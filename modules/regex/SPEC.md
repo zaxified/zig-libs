@@ -369,6 +369,8 @@ Run with `scripts/modtest regex`; the interop lane re-takes the oracles with `zi
   is the input, `replaceAllLiteral("")` removes exactly the matches, split pieces miss the matches, every match begins with
   `literalPrefix`, `quoteMeta(input)` matches the input. Inputs are sometimes repeated to ~400 bytes to reach the 32-byte
   scan; shares past `max_insts` and `4 * max_insts` reach the heap tier.
+- **Prefilter differential 2026-12-26:** random patterns in all grammars, `.longest` on and off, the Pike VM without a prefilter against the
+  Pike VM and the default engines with it: before the bytes-mode fix of that day 5 differences in 600,000 texts, after it none in 2.6 million.
 - **ctgrind:** not applicable (a regex engine; keyword review).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the
   delta runs after it.

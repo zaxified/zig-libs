@@ -36,6 +36,8 @@
 
 const std = @import("std");
 const burn = @import("burn.zig");
+const composite = @import("composite.zig");
+const messages = @import("messages.zig");
 
 pub const MlDsa44 = std.crypto.sign.mldsa.MLDSA44;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -54,12 +56,13 @@ pub const seed_length = MlDsa44.seed_length + Ed25519.KeyPair.seed_length;
 const mldsa_pk_len = MlDsa44.PublicKey.encoded_length;
 const mldsa_sig_len = MlDsa44.Signature.encoded_length;
 
-const prefix = "CompositeAlgorithmSignatures2025";
+const prefix = composite.prefix;
 const label = "COMPSIG-MLDSA44-Ed25519-SHA512";
 
-/// Longest context `M'` can carry (one length byte).
-const max_context_len = 255;
-const max_m_prime_len = prefix.len + label.len + 1 + max_context_len + Sha512.digest_length;
+const max_context_len = composite.max_context_len;
+const MPrime = composite.MPrime(label);
+const max_m_prime_len = MPrime.max_len;
+const messagePrime = MPrime.build;
 
 comptime {
     std.debug.assert(public_length == 1344);
@@ -72,23 +75,6 @@ pub const VerifyError = error{
     /// of range, a non-canonical Ed25519 key) or does not verify.
     SignatureVerificationFailed,
 };
-
-/// `M'` of draft-ietf-lamps-pq-composite-sigs-18 §4 (`ctx.len <= 255`).
-fn messagePrime(buf: *[max_m_prime_len]u8, msg: []const u8, ctx: []const u8) []const u8 {
-    std.debug.assert(ctx.len <= max_context_len);
-    var i: usize = 0;
-    @memcpy(buf[i..][0..prefix.len], prefix);
-    i += prefix.len;
-    @memcpy(buf[i..][0..label.len], label);
-    i += label.len;
-    buf[i] = @intCast(ctx.len);
-    i += 1;
-    @memcpy(buf[i..][0..ctx.len], ctx);
-    i += ctx.len;
-    Sha512.hash(msg, buf[i..][0..Sha512.digest_length], .{});
-    i += Sha512.digest_length;
-    return buf[0..i];
-}
 
 /// Verify a raw composite signature (the inner `string` of the signature
 /// blob) over `msg` with SSH's empty context.
@@ -114,6 +100,31 @@ pub fn verifyWithContext(public: *const [public_length]u8, sig: *const [signatur
         return error.SignatureVerificationFailed;
     const ed_sig = Ed25519.Signature.fromBytes(sig[mldsa_sig_len..][0..Ed25519.Signature.encoded_length].*);
     ed_sig.verify(mp, ed_pk) catch return error.SignatureVerificationFailed;
+}
+
+/// The private-key field of openssh-key-v1 and of the agent protocol (the
+/// two seeds) into `out`. False (and `out` zeroed) at any other length.
+pub fn privateFromWire(out: *[seed_length]u8, wire: []const u8) bool {
+    if (wire.len == seed_length) {
+        out.* = wire[0..seed_length].*;
+        return true;
+    }
+    std.crypto.secureZero(u8, out);
+    return false;
+}
+
+/// The inverse of `privateFromWire`, framed as the `string` it travels in.
+// secret-api-ok: writes the key's own bytes where the caller asked for them, no copy
+pub fn writePrivate(w: *std.Io.Writer, seed: *const [seed_length]u8) std.Io.Writer.Error!void {
+    try messages.writeString(w, seed);
+}
+
+/// Whether `public` decodes: any 1312 bytes are an ML-DSA-44 key (FIPS 204
+/// pkDecode has no invalid input), so this is about the Ed25519 half, which
+/// must be a canonical point.
+pub fn validPublic(public: *const [public_length]u8) bool {
+    _ = Ed25519.PublicKey.fromBytes(public[mldsa_pk_len..].*) catch return false;
+    return true;
 }
 
 /// A composite key pair held as OpenSSH holds it: the two 32-byte seeds and

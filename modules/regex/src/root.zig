@@ -4012,6 +4012,8 @@ pub const Matcher = struct {
                 const p = pf.next(text.input, pos) orelse return false;
                 if (p != pos) probe(.pike_bytes_skip);
                 pos = p;
+                // As in `runOn`: `seen` is from where the threads died.
+                cur.clear();
             }
             probe(.pike_bytes_step);
             const at_end = text.atEnd(pos);
@@ -8374,6 +8376,31 @@ test "bytes mode: the prefilter (raw first bytes, raw literal prefix) skips only
     var f = try Regex.compileOptions(gpa, "a*", .{ .syntax = .rust, .utf8 = false });
     defer f.deinit(gpa);
     try testing.expectEqual(@as(?[4]u64, null), f.prefilter.first);
+}
+
+test "bytes mode: the Pike VM's prefilter skip forgets the closure walked where the threads died" {
+    const gpa = testing.allocator;
+    // The thread that reads `a` at 1 dies at 2 on the `\b`, so the closure
+    // walked there has seen it; the scan then lands at 4, whose thread needs
+    // the same instruction.
+    const Case = struct { pattern: []const u8, input: []const u8, want: [2]?Span };
+    for ([_]Case{
+        .{ .pattern = "((?:\\Ba.|)\\b\\x00)", .input = "zabb\x00", .want = .{ .{ .start = 4, .end = 5 }, .{ .start = 4, .end = 5 } } },
+        .{ .pattern = "(?:\\Ba.|)\\b(\\x00)", .input = "zabb\x00\x00", .want = .{ .{ .start = 4, .end = 5 }, .{ .start = 4, .end = 5 } } },
+    }) |c| for ([_]bool{ true, false }) |longest| {
+        var re = try Regex.compileOptions(gpa, c.pattern, .{ .syntax = .rust, .utf8 = false, .longest = longest });
+        defer re.deinit(gpa);
+        try testing.expect(re.isMatch(c.input));
+        for ([_]bool{ true, false }) |pike_only| {
+            var m = try Matcher.init(gpa, &re);
+            defer m.deinit();
+            m.pike_only = pike_only;
+            try testing.expectEqual(c.want[0], m.find(c.input, 0));
+            var got: [2]?Span = @splat(null);
+            try testing.expect(m.captures(c.input, 0, &got));
+            try testing.expectEqual(c.want, got);
+        }
+    };
 }
 
 test "bytes mode: Matcher.find/captures by the byte-stepping find DFA give the Pike VM's answers" {

@@ -212,6 +212,11 @@ pub const Db = struct {
     /// caller contract; this is its enforcement — the same-process sibling of
     /// `Options.lock`'s cross-process `error.Locked`.
     in_txn: bool = false,
+    /// A `begin` is between its checks and its transaction: another fiber may
+    /// run while it reads the metas, and the writer lock, which belongs to the
+    /// file, would not stop this same `Db` from taking it twice. Apart from
+    /// `in_txn`, under which a read leaves `meta_rec` alone.
+    beginning: bool = false,
     /// `Options.read_only`: `begin` refuses, nothing is ever written.
     read_only: bool = false,
     /// `Options.lock == .shared`: the locks this opener holds beside others.
@@ -250,17 +255,24 @@ pub const Db = struct {
         errdefer gpa.free(lock_path);
 
         var lock_file: ?kv.Storage.Handle = null;
+        var lock_writable = true;
         if (options.lock != .none) {
             // A reader takes an existing sidecar read-only (a reader may not
             // be able to write the directory); one that was never created --
             // a store written by `copyTo` and not opened since -- is created.
-            const lh = if (options.read_only)
+            // A `.shared` reader would rather write it: its pins are cheaper then.
+            const lh = if (!options.read_only)
+                try store.open(lock_path, .open_or_create)
+            else if (options.lock == .shared)
+                store.open(lock_path, .open_or_create) catch |e| blk: {
+                    lock_writable = false;
+                    break :blk store.open(lock_path, .read_only) catch return e;
+                }
+            else
                 store.open(lock_path, .read_only) catch |e| switch (e) {
                     error.FileNotFound => try store.open(lock_path, .open_or_create),
                     else => return e,
-                }
-            else
-                try store.open(lock_path, .open_or_create);
+                };
             lock_file = lh;
         }
         errdefer if (lock_file) |lh| store.close(lh);
@@ -269,9 +281,10 @@ pub const Db = struct {
             if (!held) return error.Locked;
         }
         var shared: ?Shared = null;
+        errdefer if (shared) |*sh| sh.leave();
         if (options.lock == .shared) {
             shared = .{ .store = store, .lock = lock_file.? };
-            if (!try shared.?.join()) return error.Locked;
+            if (!try shared.?.join(lock_writable, options.read_only)) return error.Locked;
         } else if (options.lock == .exclusive and options.read_only) {
             if (!try shared_mod.joinPlainReader(store, lock_file.?)) return error.Locked;
         }
@@ -349,8 +362,10 @@ pub const Db = struct {
     fn openShared(gpa: Allocator, pager: *Pager, sh: *Shared, options: Options) OpenError!format.Meta {
         // The usual case: a store somebody finished creating. Checked like
         // any other `open` does, on a version pinned meanwhile.
-        while (try sh.pinNewest(pager, &.{})) |m| {
-            defer sh.unpin(m.txn_id);
+        var held: Shared.Held = .empty;
+        defer held.deinit(gpa);
+        while (try sh.pinNewest(gpa, pager, &held)) |m| {
+            defer sh.unpin(m.txn_id, &held);
             const file_pages = try pager.fileSizePages();
             if (!core.highWaterOk(m.high_water, file_pages)) {
                 // Too short for this version: damage, unless commits since
@@ -380,6 +395,7 @@ pub const Db = struct {
     pub fn close(self: *Db) void {
         self.commit_scratch.deinit();
         self.pager.store.close(self.pager.handle);
+        if (self.shared) |*sh| sh.leave();
         if (self.lock_file) |lh| self.pager.store.close(lh);
         self.gpa.free(self.lock_path);
         self.open_snapshots.deinit(self.gpa);
@@ -460,8 +476,8 @@ pub const Db = struct {
     /// Look up `key` in the newest committed version. Caller frees the result.
     ///
     /// With `.shared` that is the newest version any process has committed as
-    /// of this call, pinned for its length (a few system calls): many reads
-    /// that belong together are cheaper, and consistent, in a `Snapshot`.
+    /// of this call, pinned for its length: many reads that belong together
+    /// are cheaper, and consistent, in a `Snapshot`.
     pub fn get(self: *Db, gpa: Allocator, key: []const u8) GetError!?[]u8 {
         if (self.shared == null) return lookup(&self.pager, self.meta_rec.root, gpa, key);
         const v = try self.pinNewest();
@@ -553,7 +569,8 @@ pub const Db = struct {
     /// Begin a read-write transaction: buffer put/del, then `commit` (atomic,
     /// via the Fable core) or `rollback`. Single-writer — one RW txn at a
     /// time, enforced: `error.TxnInProgress` if a previous `Txn` from this
-    /// `Db` has not yet been consumed, `error.CommitFailed` if this `Db` is
+    /// `Db` has not yet been consumed or is just being begun by another fiber,
+    /// `error.CommitFailed` if this `Db` is
     /// poisoned (see `Db.poisoned`) — in both cases nothing was opened or
     /// touched.
     ///
@@ -583,8 +600,10 @@ pub const Db = struct {
     fn beginWrite(self: *Db, wait: kv.Storage.LockWait) (BeginError || error{Locked})!Txn {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.CommitFailed;
-        if (self.in_txn) return error.TxnInProgress;
+        if (self.in_txn or self.beginning) return error.TxnInProgress;
         if (self.shared) |*sh| {
+            self.beginning = true;
+            defer self.beginning = false;
             if (!(sh.lockWriter(wait) catch |e| return beginError(e))) return error.Locked;
             errdefer sh.unlockWriter();
             // No commit is under way, so the newest meta is the base whether
@@ -650,21 +669,19 @@ pub const Db = struct {
 
     /// The newest committed version, pinned until `releaseSnapshot`.
     fn pinNewest(self: *Db) GetError!Version {
-        // Room first: a pin taken must not fail to be recorded.
-        try self.open_snapshots.ensureUnusedCapacity(self.gpa, 1);
         if (self.shared) |*sh| {
-            const m = try sh.pinNewest(&self.pager, self.open_snapshots.items) orelse return error.Corrupt;
+            const m = try sh.pinNewest(self.gpa, &self.pager, &self.open_snapshots) orelse return error.Corrupt;
             // What bounds a page id read from a node. Not under an open write
             // transaction: the pager's is then that commit's own, and no other
-            // process can have moved the store on.
-            if (!self.in_txn) {
+            // process can have moved the store on. Nor back from a newer one,
+            // which another read had while this one was parked.
+            if (!self.in_txn and m.txn_id >= self.meta_rec.txn_id) {
                 self.pager.high_water = m.high_water;
                 self.meta_rec = m;
             }
-            self.open_snapshots.appendAssumeCapacity(m.txn_id);
             return .{ .root = m.root, .txn_id = m.txn_id };
         }
-        self.open_snapshots.appendAssumeCapacity(self.meta_rec.txn_id);
+        try self.open_snapshots.append(self.gpa, self.meta_rec.txn_id);
         return .{ .root = self.meta_rec.root, .txn_id = self.meta_rec.txn_id };
     }
 
@@ -681,19 +698,20 @@ pub const Db = struct {
     fn oldestReader(self: *const Db) u64 {
         var m: u64 = self.meta_rec.txn_id +| 1; // a forged `txn_id` of maxInt must not wrap
         for (self.open_snapshots.items) |t| m = @min(m, t);
+        if (self.shared) |*sh| if (sh.oldestTrying()) |t| {
+            m = @min(m, t);
+        };
         return m;
     }
 
     fn releaseSnapshot(self: *Db, txn_id: u64) void {
+        if (self.shared) |*sh| return sh.unpin(txn_id, &self.open_snapshots);
         for (self.open_snapshots.items, 0..) |t, i| {
             if (t == txn_id) {
                 _ = self.open_snapshots.swapRemove(i);
-                break;
+                return;
             }
-        } else return;
-        // The file holds one lock per version, however many reads share it.
-        if (self.shared) |*sh|
-            if (std.mem.indexOfScalar(u64, self.open_snapshots.items, txn_id) == null) sh.unpin(txn_id);
+        }
     }
 };
 
@@ -734,7 +752,13 @@ pub const LockPolicy = enum {
     /// (`error.Locked`). A process that dies leaves nothing behind to clean
     /// up. Needs a backend with byte locks, `kv.FsStorage` on Linux and a
     /// local filesystem, and none that caches pages (`pagecache`): others
-    /// answer `error.LockUnsupported`. Do not use a `Db` across `fork`.
+    /// answer `error.LockUnsupported`. Do not use a `Db` across `fork`. The start
+    /// of `<path>.lock` holds the table of readers (16 KiB); a read-only
+    /// opener that may not write it still works, with slower reads.
+    ///
+    /// Waiting for another `Db` blocks the thread, not the fiber: over a
+    /// `Storage` that suspends, two fibers of one thread do not `open` the
+    /// same store at the same time, nor `begin` on two of its `Db`s.
     ///
     /// When the newest version is damaged, `open` answers `error.Corrupt`
     /// and does not fall back to the one before it, as other processes may be
@@ -865,9 +889,7 @@ pub const Txn = struct {
             // The base cannot go while this transaction is open; the pin is
             // for a borrow that outlives it.
             const db = self.db;
-            try db.open_snapshots.ensureUnusedCapacity(db.gpa, 1);
-            try sh.pin(self.base.txn_id);
-            db.open_snapshots.appendAssumeCapacity(self.base.txn_id);
+            try sh.pin(db.gpa, self.base.txn_id, &db.open_snapshots);
             return db.lendPinned(.{ .root = self.base.root, .txn_id = self.base.txn_id }, key);
         }
         return lookupRef(&self.db.pager, self.base.root, key);

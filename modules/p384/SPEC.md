@@ -24,11 +24,11 @@ and `openssl speed` / Go's own `go test -bench` only, RustCrypto and aws-lc by t
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [openssl/openssl](https://github.com/openssl/openssl) — **reference** | C | Apache-2.0 | 30.9k | openssl-4.0.3 (2026-09-29); measured 3.5.5 | ECDH, ECDSA over any digest, PKCS#8/SPKI/PEM keys in the same library. Measured on the author's host (2026-10-13, three alternating rounds): ECDH 424–446 µs, sign 257–264 µs, verify 595–609 µs — this module 0.95–1.00×, 0.60–0.61×, 0.82–0.84× (*Performance*). |
-| [Go `crypto/ecdh` + `crypto/ecdsa`](https://pkg.go.dev/crypto/ecdsa) `P384()` | Go | BSD-3-Clause | 139k | go1.27.2; measured go1.26.0 | ECDH, ECDSA with RFC 6979 when `rand` is nil (docs), constant-time private-key operations (docs); keys through `crypto/x509`. Go's own benchmarks on the same host (2026-10-13, 3 runs): sign 305–315 µs, verify 868–876 µs, key generation 181–186 µs — this module 0.51×, 0.58×, 0.59×. (`BenchmarkECDH` 774–785 µs is not comparable: what it times per op is not stated in its docs.) |
+| [openssl/openssl](https://github.com/openssl/openssl) — **reference** | C | Apache-2.0 | 30.9k | openssl-4.0.3 (2026-09-29); measured 3.5.5 | ECDH, ECDSA over any digest, PKCS#8/SPKI/PEM keys in the same library. Measured on the author's host (2026-12-26, three alternating rounds): ECDH 402 µs, sign 243 µs, verify 550 µs — this module 0.28×, 0.15×, 0.22× (*Performance*). |
+| [Go `crypto/ecdh` + `crypto/ecdsa`](https://pkg.go.dev/crypto/ecdsa) `P384()` | Go | BSD-3-Clause | 139k | go1.27.2; measured go1.26.0 | ECDH, ECDSA with RFC 6979 when `rand` is nil (docs), constant-time private-key operations (docs); keys through `crypto/x509`. Go's own benchmarks on the same host (2026-10-13, 3 runs): sign 305–315 µs, verify 868–876 µs, key generation 181–186 µs — this module (2026-12-26) 0.12×, 0.14×, 0.16×. (`BenchmarkECDH` 774–785 µs is not comparable: what it times per op is not stated in its docs.) |
 | [RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) `p384` | Rust | Apache-2.0 OR MIT | 878 | crate 0.14.0 (2026-07-08); pushed 2026-10-05 | ECDH and ECDSA behind features, PKCS#8/SPKI/PEM codecs, hash-to-curve (README); README warns it was never audited. Not measured. |
 | [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | The **fastest** P-384 in the field (s2n-bignum kernels with formal proofs). Its main branch has run s2n-bignum's complete scalar multiplications since 2026-12-22, and so does this module: ours/theirs keygen 0.92, ECDH 0.77, sign 0.96, verify 0.99 (*Performance*). |
-| Zig `std.crypto.ecc.P384` + `sign.ecdsa` | Zig | MIT | — | Zig 0.16.0 | Portable fiat-crypto field, complete formulas and a generic windowed ladder, no base table. Same host, same bench (`bench.zig`, 2026-10-13): ECDH 1140–1167 µs, sign 1293–1311 µs, verify 2391–2456 µs — this module 0.37×, 0.12×, 0.21×. std's deterministic nonces are not RFC 6979 (it mixes a zero noise block in), so its signatures differ from ours and from OpenSSL's. |
+| Zig `std.crypto.ecc.P384` + `sign.ecdsa` | Zig | MIT | — | Zig 0.16.0 | Portable fiat-crypto field, complete formulas and a generic windowed ladder, no base table. Same host, same bench (`bench.zig`, 2026-10-13): ECDH 1140–1167 µs, sign 1293–1311 µs, verify 2391–2456 µs — this module (2026-12-26) 0.10×, 0.03×, 0.05×. std's deterministic nonces are not RFC 6979 (it mixes a zero noise block in), so its signatures differ from ours and from OpenSSL's. |
 
 **Where we are ahead:** of Zig `std` by 10–35× (ECDH, verify, sign), with the same `limbs`
 representation (`Fe` converts one to one) and std's API shape; 3.5–6.5× faster than OpenSSL 3.5.5 on every
@@ -111,8 +111,8 @@ every other target and is what the tests compare them with.
 |---|---|---|---|
 | `mulBaseCtUnburned` (key derivation, nonce commitment) | `p384_jscalarmulbase` | BMI2, ADX, AVX2 | signed multi-comb, 8 blocks of 7 teeth, 46 KiB table: 6 doublings, 57 additions |
 | the same | `p384_jscalarmulbase_alt` | any x86-64 | the same with SSE2 table scans |
-| `mul`, ECDH | `p384_jscalarmul` | BMI2, ADX | signed 5-bit windows, 16-entry affine table |
-| `mulPublic`, verification | `p384_jscalarmuldouble_VARIABLE_TIME` (`_alt` on any x86-64) | BMI2, ADX | both scalars over one run of doublings |
+| `mul`, ECDH | `p384_jscalarmul` | BMI2, ADX, AVX2 | signed 5-bit windows, 16-entry affine table |
+| `mulPublic`, verification | `p384_jscalarmuldouble_VARIABLE_TIME` (`_alt` on any x86-64) | BMI2, ADX, AVX2 | both scalars over one run of doublings |
 
 The `jscalar` forms work on plain values, outside the Montgomery domain, and are the ones AWS-LC
 calls. Their `montjscalar` twins would save the conversion at both ends (`Fe.toPlain`/`fromPlain`,

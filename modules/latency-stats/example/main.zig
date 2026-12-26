@@ -67,6 +67,15 @@ pub fn main() !void {
         .{ pct.p50, pct.p90, pct.p95, pct.p99, pct.p999, pct.max },
     );
 
+    // One histogram for each of many targets, a few samples in each: packed,
+    // so that a target costs what it recorded and not the range.
+    var one_target = try latency_stats.PackedHistogram.init(gpa, .{ .highest = 10 * std.time.ns_per_s });
+    defer one_target.deinit();
+    for (round_rtts) |sample| if (sample) |rtt_ns| try one_target.record(rtt_ns);
+    std.debug.print("packed: p99={d}ns in {d} bytes (dense: {d})\n", .{
+        one_target.valueAtPercentile(99), one_target.memorySize(), hist.counts.len * 8,
+    });
+
     // One-shot convenience over the same data must agree with the streaming
     // accumulator — a consumer that only has a finished slice (e.g. replaying
     // a log) reaches for this instead of building an Accumulator by hand.

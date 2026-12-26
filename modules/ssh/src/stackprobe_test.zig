@@ -32,6 +32,7 @@ const server = @import("server.zig");
 const messages = @import("messages.zig");
 const vectors = @import("hostkey_vectors.zig");
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const mldsa_p384 = @import("mldsa_p384.zig");
 
 const HostKey = server.HostKey;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -53,7 +54,8 @@ const verbose = false;
 
 // ── needle set ──────────────────────────────────────────────────────────────
 
-const max_windows = 16384;
+/// ML-DSA-87's packed key, s1 and s2 are 20 KiB together.
+const max_windows = 24 * 1024;
 
 const Needles = struct {
     win: [max_windows]u128 = undefined,
@@ -426,6 +428,25 @@ noinline fn callSetFromSeed() void {
     std.mem.doNotOptimizeAway(&kp_sink);
 }
 
+var kp87_sink: mldsa_p384.KeyPair = undefined;
+var kp87_seed: [mldsa_p384.seed_length]u8 = undefined;
+
+noinline fn callSetFromSeed87() void {
+    kp87_sink.setFromSeed(&kp87_seed) catch unreachable;
+    std.mem.doNotOptimizeAway(&kp87_sink);
+}
+
+var frame_cipher: transport.CipherState = undefined;
+var frame_payload: [transport.max_large_payload]u8 = undefined;
+var frame_out: [transport.large_frame_len + 64]u8 = undefined;
+
+/// A payload past `max_write_payload`, so in the 20 KiB frame.
+noinline fn callWriteLarge() void {
+    var w: std.Io.Writer = .fixed(&frame_out);
+    transport.writePacket(&w, &frame_cipher, .os, &frame_payload) catch unreachable;
+    std.mem.doNotOptimizeAway(&frame_out);
+}
+
 noinline fn callFromOpenSSH() void {
     HostKey.fromOpenSSH(&hk_sink, cur_text, null) catch unreachable;
     std.mem.doNotOptimizeAway(&hk_sink);
@@ -488,6 +509,48 @@ fn hybridNeedles(n: *Needles, kp: *const mldsa_ed25519.KeyPair, msg: ?[]const u8
         h2.squeeze(&rho);
         n.addBoth("mldsa rho'", &rho);
     } else ed25519KeyNeedles(n, &ed);
+}
+
+/// ssh-mldsa87-p384: `hybridNeedles`' set for ML-DSA-87, and the P-384
+/// scalar (for a signature over `msg`, its nonce over M' too).
+fn hybrid87Needles(n: *Needles, kp: *const mldsa_p384.KeyPair, msg: ?[]const u8) !void {
+    const Ml = mldsa_p384.MlDsa87;
+    n.addBoth("mldsa seed", kp.seed[0..32]);
+    const ec = try EcdsaP384.KeyPair.fromSecretKey(try .fromBytes(kp.seed[32..80].*));
+    var keys = Ml.newKeyFromSeed(kp.seed[0..32]);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+    n.addBoth("mldsa K", &keys.sk.key);
+    n.addImage("mldsa sk", &keys.sk.toBytes());
+    n.addImage("mldsa s1^", std.mem.asBytes(&keys.sk.s1_hat));
+    n.addImage("mldsa s2^", std.mem.asBytes(&keys.sk.s2_hat));
+    const m = msg orelse return ecdsa384Needles(n, &ec, null, null);
+
+    // M' = prefix || label || 0 || SHA-512(m) (`composite.zig`).
+    const label = "COMPSIG-MLDSA87-ECDSA-P384-SHA512";
+    var mp: [32 + label.len + 1 + 64]u8 = undefined;
+    mp[0..32].* = "CompositeAlgorithmSignatures2025".*;
+    mp[32..][0..label.len].* = label.*;
+    mp[32 + label.len] = 0;
+    Sha512.hash(m, mp[32 + label.len + 1 ..], .{});
+    // The signature is deterministic: this one has the probed call's nonce.
+    var sig_buf: [mldsa_p384.max_signature_length]u8 = undefined;
+    const sig = try kp.sign(m, &sig_buf);
+    try ecdsa384Needles(n, &ec, &mp, try ecdsaRs384(sig[Ml.Signature.encoded_length..]));
+    const Shake = std.crypto.hash.sha3.Shake256;
+    var mu: [64]u8 = undefined;
+    var h = Shake.init(.{});
+    h.update(&keys.sk.tr);
+    h.update(&.{ 0, label.len });
+    h.update(label);
+    h.update(&mp);
+    h.squeeze(&mu);
+    var rho: [64]u8 = undefined;
+    var h2 = Shake.init(.{});
+    h2.update(&keys.sk.key);
+    h2.update(&@as([32]u8, @splat(0)));
+    h2.update(&mu);
+    h2.squeeze(&rho);
+    n.addBoth("mldsa rho'", &rho);
 }
 
 fn rawSig(blob: []const u8) ![]const u8 {
@@ -688,6 +751,41 @@ test "STACKPROBE: no key, nonce or CRT residue on the dead stack after host-key 
             kp_seed = kp.seed;
             bad += try runProbe("mldsa_ed25519.KeyPair.setFromSeed", callSetFromSeed, &n);
         }
+    }
+
+    // ── ssh-mldsa87-p384: the OpenSSH-made fixture (sign + load) ──
+    {
+        try HostKey.fromOpenSSH(&cur_hk, vectors.mldsa87_p384_key, null);
+        const kp = &cur_hk.mldsa87_p384;
+        leak_src = kp.seed[0..32].*;
+        for ([_]bool{ true, false }) |signing| {
+            var n: Needles = .{};
+            try hybrid87Needles(&n, kp, if (signing) &exchange_hash else null);
+            n.sort();
+            cur_text = vectors.mldsa87_p384_key;
+            bad += if (signing)
+                try runProbe("HostKey.sign ssh-mldsa87-p384", callSign, &n)
+            else
+                try runProbe("HostKey.fromOpenSSH ssh-mldsa87-p384", callFromOpenSSH, &n);
+        }
+        var n: Needles = .{};
+        try hybrid87Needles(&n, kp, null);
+        n.sort();
+        kp87_seed = kp.seed;
+        bad += try runProbe("mldsa_p384.KeyPair.setFromSeed", callSetFromSeed87, &n);
+    }
+
+    // ── a plaintext in the large packet frame ──
+    {
+        for (&frame_payload, 0..) |*b, i| b.* = @truncate(i *% 167 +% (i >> 8) *% 31);
+        const key = caseSeed(9);
+        leak_src = key;
+        frame_cipher = .{ .chacha20_poly1305 = .{ .key_main = key, .key_header = caseSeed(10), .sequence_number = 3 } };
+        var n: Needles = .{};
+        n.addBoth("packet key", &key);
+        n.addImage("plaintext", frame_payload[0..4096]);
+        n.sort();
+        bad += try runProbe("transport.writePacket, large frame", callWriteLarge, &n);
     }
 
     // ── rsa: the fixture, both signature hashes ──

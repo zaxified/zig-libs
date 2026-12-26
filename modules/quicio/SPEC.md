@@ -272,6 +272,8 @@ that: see the CHANGELOG.
 
 ## Backlog / deferred
 
+- **`udpio.sendMany` for the answers of one turn** (2026-12-25): `Worker.turn` makes one system call for each datagram that
+  is not part of a GSO run. Measure first. Size: S.
 - **Deciding about a client later**: `incoming` answers at once. For an App that has to ask somebody else first.
 - **Another protocol on the same port**, and a socket the caller made.
 - **Hand-over in batches**: a GRO run that belongs to another worker is copied and announced datagram by datagram.

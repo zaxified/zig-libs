@@ -272,16 +272,17 @@ network policy) rather than gating the whole router with `.all`.
 
 ## Backlog / deferred
 
-- **Idle-series TTL on vectors.** client_golang has an opt-in expiry (`MetricVecOpts.TTL`, `prometheus/vec.go`
-  and `ttl.go` as of commit `07a649b5`, not in a release yet): a lookup or a mutation refreshes a child, an idle one
+- *BOUNCED (waits-external):* **Idle-series TTL on vectors.** Waits for the client_golang release that has it. client_golang has an opt-in expiry (`MetricVecOpts.TTL`, `prometheus/vec.go`
+  and `ttl.go` as of commit `07a649b5`; only in its main branch, not in 1.25.0 of 2026-10-07, checked 2026-12-26, so this
+  waits for the release that has it): a lookup or a mutation refreshes a child, an idle one
   is omitted and reclaimed at the next gather, and a cached handle of it is left to the garbage collector. It cannot
   be copied as it is (looked at 2026-12-25): `Vec.with` returns a raw pointer and a removed series is freed, so a
   sweep at scrape would turn a cached handle into a use-after-free without any call of the caller's. Expiry needs a
   handle that survives removal first (a counted handle, or the series' memory kept and marked dead). Idleness could
   then be judged at the scrape by "value unchanged since the last N scrapes", without a clock read on the hot path.
   Until then: explicit `delete` and `reset`, and the series cap. Size L.
-- **OpenMetrics 2.0 exposition.** client_golang and client_python have it as experimental; wait for the final
-  specification. Size M.
+- *BOUNCED (waits-external):* **OpenMetrics 2.0 exposition.** Waits for the final specification. client_golang and client_python have it as experimental.
+  Size M.
 - **A keyed family index: measured 2026-12-23, left out.** `Family.index` with a context that holds a per-family
   `keyedhash.Key` and hashes each label value with SipHash-1-3, folded in order. `Vec.with` with two labels went from
   about 30 to about 45 ns: bench row `counter_vec` 122.1 -> 182.4 µs for 4096 calls (+49 %, 4 rounds of each build in
