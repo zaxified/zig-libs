@@ -269,7 +269,7 @@ oscore	ReleaseFast	unprotect	1	1	2e26bd366b4eea62	ed85db89e3d7e9fd
 # — its window select compiles to a jump in ReleaseFast. It must stay >= 1.
 isis	ReleaseFast	md5	1	0	efbf836496b72c10	348beddaddc06aa1
 isis	ReleaseFast	sha256	1	0	efbf836496b72c10	a8ea418331958712
-ssh	ReleaseFast	dh	1	4	7c12dc659a5047a7	80d4e9daf14e3b8c
+ssh	ReleaseFast	dh	1	4	d47144243d315ae3	80d4e9daf14e3b8c
 # Zig 0.17.0 (2026-10-18): ffpow 3 -> 17, still the positive control (>=1). 0.17 std ff pow's
 # table select is now `cmov(ct.eql(k, i+1))` (ff.zig `powWithEncodedExponentInternal` -> `cmov`) and compiles to a jump per
 # table entry (16) instead of 2 `eql` jumps: std ff pow leaks the secret exponent's window values
@@ -296,11 +296,11 @@ ssh	ReleaseFast	ffpow	1	>=1	NO-OWN-SRC	80d4e9daf14e3b8c
 # montint's DynModint (the server-chosen prime; group14 and group16 primes
 # here) — 0 contexts in dyn/montint/limbs; the 2 in-file are stripLeadingZeros
 # on e and K (RFC 4251 §5 mpint length, as `dh`).
-ssh	ReleaseFast	gex	1	2	7c12dc659a5047a7	7ff14089563a8db7
+ssh	ReleaseFast	gex	1	2	d47144243d315ae3	7ff14089563a8db7
 # 2026-12-13: 20 -> 13. P-256 and P-384 run in the p256 / p384 modules (before: std). Left, read with
 # --stacks on both CPUs: P-256's scalar range verdict and two identity verdicts (base point, peer point),
 # then K's stripLeadingZeros / writeMpint on three curves (3, 3, 4). p384 and p521 declassify their own.
-ssh	ReleaseFast	ecdh	1	13	7c12dc659a5047a7	8683e4aaf784b64c
+ssh	ReleaseFast	ecdh	1	13	d47144243d315ae3	8683e4aaf784b64c
 # ssh pem / pemstd (2026-10-18): HostKey.fromOpenSSH on the ed25519 fixture with the base64
 # characters carrying only seed bits tainted (44 - 2 edge characters; the edges share bits with
 # the private string's 0x40 length and the public-key copy, and tainting them made every later
@@ -319,7 +319,7 @@ ssh	ReleaseFast	ecdh	1	13	7c12dc659a5047a7	8683e4aaf784b64c
 # value loaded through a tainted table index reads as defined to memcheck.
 # 2026-12-13: 3 -> 4 (x86_64 4 -> 5): std ed25519.zig PublicKey.fromBytes' check of the derived public key
 # is a jump of its own since the harness also holds the ECDSA targets; a verdict on the public key.
-ssh	ReleaseFast	pem	1	4	fdeb649548c5ec01	2ba7559fa99a2188
+ssh	ReleaseFast	pem	1	4	7f86f0c78e5de566	2ba7559fa99a2188
 ssh	ReleaseFast	pemstd	1	>=1	NO-OWN-SRC	2ba7559fa99a2188
 # ECDSA keys held in std's types, the secret work in p256 / p384 (ssh ecload / ecsign, dnssec, ocsp, tlsserver
 # load, tlsclient load; 2026-12-13). Why these rows exist: in a program whose only point multiplications are
@@ -334,8 +334,8 @@ ssh	ReleaseFast	pemstd	1	>=1	NO-OWN-SRC	2ba7559fa99a2188
 # P-256 the scalar's range verdict and the identity verdict of the product (p384 declassifies its own).
 # ecsign 10, all P-256: the range verdict (2), k's canonical check, the product's identity, three range checks on
 # s^-1's input and on r's two halves, r = 0, s = 0 and d's check: the classes of the p256 rows. P-384: none.
-ssh	ReleaseFast	ecload	1	4	fdeb649548c5ec01	11673ef9495a7a7b
-ssh	ReleaseFast	ecsign	1	10	fdeb649548c5ec01	cc188f5c33786075
+ssh	ReleaseFast	ecload	1	4	7f86f0c78e5de566	11673ef9495a7a7b
+ssh	ReleaseFast	ecsign	1	10	7f86f0c78e5de566	cc188f5c33786075
 # dnssec pair 2: P-256's range and identity verdicts. sign 10: as ssh ecsign. ocsp (P-384 only) 0 and 0.
 dnssec	ReleaseFast	sign	1	10	0ba416d01ee87a1f	684a3a3745820417
 dnssec	ReleaseFast	pair	1	2	0ba416d01ee87a1f	b6fd0d117a12eaf6
@@ -2696,7 +2696,7 @@ xmlenc	ReleaseFast	kw	1	4	ac96bf2391404f41	65e898b409f3bf26	cpu=x86_64 control=6
 # `cipher_suites`), so out_sha is its own.
 # ssh ecdh: no variant since 2026-11-18 -- the fromScalar zero verdict is declassified (ssh audit c1),
 # and portable now reads 20, equal to the plain row.
-ssh	ReleaseFast	pem	1	5	fdeb649548c5ec01	2ba7559fa99a2188	cpu=x86_64
+ssh	ReleaseFast	pem	1	5	7f86f0c78e5de566	2ba7559fa99a2188	cpu=x86_64
 # opaque login/serverke2 x25519 (rows added 2026-11-24): B only -- the three std ladder identity checks of
 # the 3DH (ephemeral and static keys), +3 over the plain row; the voprf/recover/KE3 verdicts are unchanged.
 opaque	ReleaseFast	login_x25519	1	8	7e60eaec41dce5e4	4dd6b390a25482a8	cpu=x86_64

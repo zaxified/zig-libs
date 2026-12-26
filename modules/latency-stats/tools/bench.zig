@@ -11,7 +11,7 @@
 //!
 //! The candidates (all with the same config: lowest 1, highest 3.6e12,
 //! 3 significant figures, u64/i64 counts, no resize, no atomics):
-//!   c     HdrHistogram_c 0.11.10 (CC0 / BSD-2-Clause), `hdr_histogram.c`
+//!   c     HdrHistogram_c 0.12.1 (CC0 / BSD-2-Clause), `hdr_histogram.c`
 //!         built from the pinned release tarball with `cc -O3 -march=native`
 //!         (needs `HDRHISTOGRAM_C_DIR`, see tools/README.md)
 //!   rust  `hdrhistogram` 7.6.0 (MIT OR Apache-2.0), default features off,
@@ -38,6 +38,14 @@
 //!                     one (the Rust crate and, since 2026-11-02, this module
 //!                     copy the counts instead of adding; C and Go add)
 //!   mean_stddev       mean and standard deviation of the distribution
+//! and on the packed histograms (C and Go have one; Rust has none, so these
+//! rows are run with `--alt=go`):
+//!   packed_fill       reset, then record the first 20000 values, most of
+//!                     which open a slot
+//!   packed_record     record every value into a histogram that has the slots
+//!   packed_few        1000 histograms, each: init, ten records, p99, free
+//!                     (C with one shared config, its cheapest way)
+//!   packed_percentiles  as `percentiles`
 //! The Welford `Accumulator` and `compute` (the other half of the module) have
 //! no serious foreign library: ping/fping print the same numbers from a few
 //! lines of C, and pairing them with a toy would measure nothing, so they are
@@ -69,13 +77,13 @@ const work_dir = ".zig-cache/bench-latency-stats";
 const go_dir = "modules/latency-stats/tools/go_bench";
 const c_src = "modules/latency-stats/tools/c_bench/foreign_bench.c";
 const rust_manifest = "modules/latency-stats/tools/rust_bench/Cargo.toml";
-const default_c_dir = ".zig-cache/hdrhistogram-c-0.11.10";
+const default_c_dir = ".zig-cache/hdrhistogram-c-0.12.1";
 
 const highest: u64 = 3_600_000_000_000;
 const n_values = 100_000;
 const interval: u64 = 1_000_000;
 
-const Op = enum { record, record_corrected, percentiles, merge, merge_empty, mean_stddev };
+const Op = enum { record, record_corrected, percentiles, merge, merge_empty, mean_stddev, packed_fill, packed_record, packed_few, packed_percentiles };
 const Work = bench.Work(Op);
 
 const Ctx = struct {
@@ -83,6 +91,9 @@ const Ctx = struct {
     vals: []const u64,
     h: *ls.Histogram,
     src: *const ls.Histogram,
+    ph: *ls.PackedHistogram,
+    psrc: *ls.PackedHistogram,
+    gpa: std.mem.Allocator,
 };
 
 fn once(c: *Ctx) u64 {
@@ -115,6 +126,31 @@ fn once(c: *Ctx) u64 {
         },
         .mean_stddev => {
             return @as(u64, @intFromFloat(c.src.mean())) + @as(u64, @intFromFloat(c.src.stdDev()));
+        },
+        .packed_fill => {
+            c.ph.reset();
+            for (c.vals[0..20000]) |v| c.ph.record(v) catch unreachable;
+            return c.ph.totalCount() + c.ph.populated();
+        },
+        .packed_record => {
+            const before = c.psrc.totalCount();
+            for (c.vals) |v| c.psrc.record(v) catch unreachable;
+            return c.psrc.totalCount() - before;
+        },
+        .packed_few => {
+            var sum: u64 = 0;
+            for (0..1000) |i| {
+                var p = ls.PackedHistogram.init(c.gpa, .{ .highest = highest, .sigfigs = 3 }) catch unreachable;
+                defer p.deinit();
+                for (c.vals[i * 10 ..][0..10]) |v| p.record(v) catch unreachable;
+                sum += p.valueAtPercentile(99);
+            }
+            return sum;
+        },
+        .packed_percentiles => {
+            var sum: u64 = 0;
+            for (0..1000) |j| sum +%= c.psrc.valueAtPercentile((100.0 * @as(f64, @floatFromInt(j)) + 0.7) / 1000.0);
+            return sum;
         },
     }
 }
@@ -182,6 +218,15 @@ pub fn main(init: std.process.Init) !u8 {
     for (vals) |v| src.record(v);
     var h = try ls.Histogram.init(arena, .{ .highest = highest, .sigfigs = 3 });
 
+    const packed_gpa = std.heap.smp_allocator;
+    var psrc = try ls.PackedHistogram.fromHistogram(packed_gpa, &src);
+    var ph = try ls.PackedHistogram.init(packed_gpa, .{ .highest = highest, .sigfigs = 3 });
+    {
+        var few = try ls.PackedHistogram.init(packed_gpa, .{ .highest = highest, .sigfigs = 3 });
+        for (1..11) |i| try few.record(i * 100_000);
+        std.debug.print("{s}: packed, 10 slots: {d} bytes; {d} slots: {d} bytes (dense: {d})\n", .{ bench_name, few.memorySize(), psrc.populated(), psrc.memorySize(), src.counts.len * 8 });
+    }
+
     // The foreign sides, built once, offline.
     const c_dir = init.environ_map.get("HDRHISTOGRAM_C_DIR") orelse default_c_dir;
     const c_exe = try arena.print("{s}/c_bench", .{abs});
@@ -191,13 +236,15 @@ pub fn main(init: std.process.Init) !u8 {
         const lib = try arena.print("{s}/src/hdr_histogram.c", .{c_dir});
         const lib_log = try arena.print("{s}/src/hdr_histogram_log.c", .{c_dir});
         const lib_enc = try arena.print("{s}/src/hdr_encoding.c", .{c_dir});
+        const lib_packed = try arena.print("{s}/src/hdr_packed_histogram.c", .{c_dir});
         const lib_time = try arena.print("{s}/src/hdr_time.c", .{c_dir});
         const src_dir = try arena.print("-I{s}/src", .{c_dir});
         try run(arena, io, &.{
-            "cc",    "-O3",   "-march=native", if (jcc_safe) "-Wa,-mbranches-within-32B-boundaries" else "-DNO_JCC_PADDING",
-            inc,     src_dir, c_src,           lib,
-            lib_log, lib_enc, lib_time,        "-lz",
-            "-lm",   "-o",    c_exe,
+            "cc",                       "-O3",   "-march=native", if (jcc_safe) "-Wa,-mbranches-within-32B-boundaries" else "-DNO_JCC_PADDING",
+            inc,                        src_dir, c_src,           lib,
+            lib_log,                    lib_enc, lib_time,        "-lz",
+            "-lm",                      "-o",    c_exe,           lib_packed,
+            "-DHDR_PACKED_LOG_ENABLED",
         }, null);
     }
     var cenv = try init.environ_map.clone(arena);
@@ -216,7 +263,19 @@ pub fn main(init: std.process.Init) !u8 {
         const text = try arena.alloc(u8, b64.calcSize(aw.written().len));
         _ = b64.encode(text, aw.written());
         try dir.writeFile(io, .{ .sub_path = "ours.b64", .data = text });
+        var pw: std.Io.Writer.Allocating = .init(arena);
+        try ls.wire.encodeCompressedPacked(&psrc, arena, &pw.writer);
+        try dir.writeFile(io, .{ .sub_path = "ours.bin", .data = pw.written() });
         try bench.foreignOnce(arena, io, bench_name, c_exe, abs, "interop");
+        {
+            const raw = try dir.readFileAlloc(io, "c.bin", arena, .limited(1 << 22));
+            var got = try ls.wire.decodePacked(arena, raw, .{});
+            const dense = try got.toHistogram(arena);
+            if (!std.mem.eql(u64, dense.counts, src.counts)) {
+                std.debug.print("{s}: FAILED -- C's packed histogram decodes to a different one\n", .{bench_name});
+                return 1;
+            }
+        }
         try bench.foreignOnce(arena, io, bench_name, go_exe, abs, "interop");
         for ([_][]const u8{ "c.b64", "go.b64" }) |theirs| {
             const t = try dir.readFileAlloc(io, theirs, arena, .limited(1 << 22));
@@ -236,7 +295,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const exes = [_][]const u8{ c_exe, rust_exe, go_exe };
-    const names = [_][]const u8{ "HdrHistogram_c 0.11.10", "hdrhistogram 7.6.0 (Rust)", "hdrhistogram-go v1.4.0" };
+    const names = [_][]const u8{ "HdrHistogram_c 0.12.1", "hdrhistogram 7.6.0 (Rust)", "hdrhistogram-go v1.4.0" };
     const ops = [_]struct { op: Op, wl: []const u8 }{
         .{ .op = .record, .wl = "record" },
         .{ .op = .record_corrected, .wl = "record_corrected" },
@@ -244,18 +303,26 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .op = .merge, .wl = "merge" },
         .{ .op = .merge_empty, .wl = "merge_empty" },
         .{ .op = .mean_stddev, .wl = "mean_stddev" },
+        .{ .op = .packed_fill, .wl = "packed_fill" },
+        .{ .op = .packed_record, .wl = "packed_record" },
+        .{ .op = .packed_few, .wl = "packed_few" },
+        .{ .op = .packed_percentiles, .wl = "packed_percentiles" },
     };
     var ws: std.ArrayList(Work) = .empty;
-    for (ops) |o| try ws.append(arena, .{
-        .name = o.wl,
-        .op = o.op,
-        .ref = o.wl,
-        .alt = if (alt_c != null) o.wl else null,
-        .ref_exe = @backingInt(ref_c),
-        .alt_exe = if (alt_c) |a| @backingInt(a) else 0,
-    });
+    for (ops) |o| {
+        // Rust has no packed histogram.
+        const only_with_go = std.mem.startsWith(u8, o.wl, "packed_") and (ref_c == .rust or alt_c == .rust);
+        if (!only_with_go) try ws.append(arena, .{
+            .name = o.wl,
+            .op = o.op,
+            .ref = o.wl,
+            .alt = if (alt_c != null) o.wl else null,
+            .ref_exe = @backingInt(ref_c),
+            .alt_exe = if (alt_c) |a| @backingInt(a) else 0,
+        });
+    }
 
-    var ctx: Ctx = .{ .vals = vals, .h = &h, .src = &src };
+    var ctx: Ctx = .{ .vals = vals, .h = &h, .src = &src, .ph = &ph, .psrc = &psrc, .gpa = packed_gpa };
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;

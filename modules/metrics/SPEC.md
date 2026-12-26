@@ -273,7 +273,8 @@ network policy) rather than gating the whole router with `.all`.
 ## Backlog / deferred
 
 - **Idle-series TTL on vectors.** client_golang has an opt-in expiry (`MetricVecOpts.TTL`, `prometheus/vec.go`
-  and `ttl.go` as of commit `07a649b5`, not in a release yet): a lookup or a mutation refreshes a child, an idle one
+  and `ttl.go` as of commit `07a649b5`; only in its main branch, not in 1.25.0 of 2026-10-07, checked 2026-12-26, so this
+  waits for the release that has it): a lookup or a mutation refreshes a child, an idle one
   is omitted and reclaimed at the next gather, and a cached handle of it is left to the garbage collector. It cannot
   be copied as it is (looked at 2026-12-25): `Vec.with` returns a raw pointer and a removed series is freed, so a
   sweep at scrape would turn a cached handle into a use-after-free without any call of the caller's. Expiry needs a

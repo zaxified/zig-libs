@@ -105,6 +105,48 @@ func main() {
 		}
 	case "mean_stddev":
 		op = func() uint64 { return uint64(src.Mean()) + uint64(src.StdDev()) }
+	case "packed_fill":
+		p := hdr.NewPacked(1, highest, 3)
+		op = func() uint64 {
+			p.Reset()
+			for _, v := range vals[:20000] {
+				_ = p.RecordValue(v)
+			}
+			return uint64(p.TotalCount()) + uint64(p.Populated())
+		}
+	case "packed_record", "packed_percentiles":
+		p := hdr.NewPacked(1, highest, 3)
+		for _, v := range vals {
+			_ = p.RecordValue(v)
+		}
+		op = func() uint64 {
+			before := p.TotalCount()
+			for _, v := range vals {
+				_ = p.RecordValue(v)
+			}
+			return uint64(p.TotalCount() - before)
+		}
+		if name == "packed_percentiles" {
+			op = func() uint64 {
+				var sum uint64
+				for j := 0; j < 1000; j++ {
+					sum += uint64(p.ValueAtPercentile((100.0*float64(j) + 0.7) / 1000.0))
+				}
+				return sum
+			}
+		}
+	case "packed_few":
+		op = func() uint64 {
+			var sum uint64
+			for i := 0; i < 1000; i++ {
+				p := hdr.NewPacked(1, highest, 3)
+				for _, v := range vals[i*10 : i*10+10] {
+					_ = p.RecordValue(v)
+				}
+				sum += uint64(p.ValueAtPercentile(99))
+			}
+			return sum
+		}
 	default:
 		os.Exit(5)
 	}

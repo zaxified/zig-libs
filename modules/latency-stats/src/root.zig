@@ -34,6 +34,8 @@
 const std = @import("std");
 pub const iter = @import("iter.zig");
 pub const wire = @import("wire.zig");
+const rank_scan = @import("rank.zig");
+pub const PackedHistogram = @import("packed.zig").PackedHistogram;
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -370,6 +372,14 @@ pub const Histogram = struct {
     pub const InitError = error{ InvalidConfig, OutOfMemory };
     pub const MergeError = error{IncompatibleConfig};
 
+    /// log2 of the linear sub-buckets of a bucket: enough that one step is a
+    /// relative step of at most 10^-sigfigs anywhere in it, so the smallest
+    /// power of two >= 2 * 10^sigfigs. `sigfigs` in 1-5.
+    pub fn subBucketMagnitude(sigfigs: u8) u6 {
+        const pow10 = [_]u64{ 10, 100, 1_000, 10_000, 100_000 };
+        return @intCast(std.math.log2_int_ceil(u64, 2 * pow10[sigfigs - 1]));
+    }
+
     /// Number of counter slots `init(opts)` would allocate (8 bytes each),
     /// without allocating: the memory a configuration costs. Same errors as
     /// `init` minus `OutOfMemory`. Use it to bound a `highest`/`sigfigs` that
@@ -377,8 +387,7 @@ pub const Histogram = struct {
     pub fn countsLen(opts: HistogramOptions) error{InvalidConfig}!usize {
         if (opts.lowest < 1 or opts.sigfigs < 1 or opts.sigfigs > 5) return error.InvalidConfig;
         if (opts.highest < opts.lowest *| 2) return error.InvalidConfig;
-        const pow10 = [_]u64{ 10, 100, 1_000, 10_000, 100_000 };
-        const scm: u6 = @intCast(std.math.log2_int_ceil(u64, 2 * pow10[opts.sigfigs - 1]));
+        const scm = subBucketMagnitude(opts.sigfigs);
         const unit_mag: u6 = @intCast(std.math.log2_int(u64, opts.lowest));
         if (@as(u32, unit_mag) + @as(u32, scm) > 63) return error.InvalidConfig;
         const sub_count = @as(u64, 1) << scm;
@@ -400,12 +409,7 @@ pub const Histogram = struct {
             return error.InvalidConfig;
         if (opts.highest < opts.lowest *| 2) return error.InvalidConfig;
 
-        // Enough linear sub-buckets that a single sub-bucket step is a
-        // relative step of at most 10^-sigfigs anywhere in a bucket: the
-        // smallest power of two >= 2 * 10^sigfigs.
-        const pow10 = [_]u64{ 10, 100, 1_000, 10_000, 100_000 };
-        const largest_single_unit: u64 = 2 * pow10[opts.sigfigs - 1];
-        const scm: u6 = @intCast(std.math.log2_int_ceil(u64, largest_single_unit));
+        const scm = subBucketMagnitude(opts.sigfigs);
         const unit_mag: u6 = @intCast(std.math.log2_int(u64, opts.lowest));
         if (@as(u32, unit_mag) + @as(u32, scm) > 63) return error.InvalidConfig;
 
@@ -658,27 +662,14 @@ pub const Histogram = struct {
         const target = self.rankAtPercentile(p);
         const zeroth = !(p > 0);
 
-        // Skip whole blocks of slots whose sum stays below the target (a
-        // vector add per block instead of a compare per slot), then walk the
-        // block that reaches it. `sum(counts) == total_count` (the invariant
-        // above) keeps every block sum from overflowing.
-        const W = 8;
-        var cumulative: u64 = 0;
-        var i: usize = 0;
-        while (i + W <= self.counts.len) : (i += W) {
-            const v: @Vector(W, u64) = self.counts[i..][0..W].*;
-            const block = @reduce(.Add, v);
-            if (cumulative + block >= target) break;
-            cumulative += block;
-        }
-        for (self.counts[i..], i..) |c, j| {
-            cumulative += c;
-            if (cumulative >= target) {
-                const high = self.highestEquivalentAtIndex(j);
-                return if (zeroth) self.lowestEquivalent(high) else high;
-            }
-        }
-        unreachable; // target <= total_count, so the loop always hits it
+        // Every count sits between the slots of the extremes, but for a
+        // decoded histogram that has some outside `[lowest, highest]`: there
+        // the extreme is that bound itself.
+        const first = if (self.min_value <= self.lowest) 0 else self.countsIndexOf(self.min_value);
+        const last = if (self.max_value >= self.highest) self.counts.len - 1 else self.countsIndexOf(self.max_value);
+        const at = first + rank_scan.positionAtRank(u64, self.counts[first .. last + 1], target, self.total_count);
+        const high = self.highestEquivalentAtIndex(at);
+        return if (zeroth) self.lowestEquivalent(high) else high;
     }
 
     /// The 1-based rank `max(1, round(p/100 * total))` that `valueAtPercentile`
@@ -751,6 +742,19 @@ pub const Histogram = struct {
         const b = self.bucketIndexOf(v);
         const low = self.subBucketIndexOf(v, b) << (self.unit_magnitude + b);
         return low + (self.sizeOfRangeAtBucket(b) - 1);
+    }
+
+    /// The counts slot of `v`, which must not pass the slot of `highest`: the
+    /// inverse of `slotLowest` / `slotHighest`.
+    pub fn slotOf(self: *const Histogram, v: u64) usize {
+        return self.countsIndexOf(v);
+    }
+
+    /// The value `mean` and `stdDev` take for counts slot `idx`, its middle;
+    /// 0 past the end.
+    pub fn slotMedian(self: *const Histogram, idx: usize) u64 {
+        if (idx >= self.counts.len) return 0;
+        return self.medianEquivalentAtIndex(idx);
     }
 
     /// Smallest value of counts slot `idx` (`counts[idx]`); 0 past the end.
@@ -844,6 +848,7 @@ test {
     _ = @import("sweep_test.zig");
     _ = @import("iter.zig");
     _ = @import("wire.zig");
+    _ = @import("packed_test.zig");
     _ = @import("fuzz_test.zig");
 }
 const eps = 1e-6;

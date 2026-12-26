@@ -3,7 +3,7 @@
 //! and Rust HdrHistogram tools read, and theirs back.
 //!
 //! Layout (big endian), from the published format description and checked
-//! against HdrHistogram_c 0.11.10 and hdrhistogram-go (`tools/`):
+//! against HdrHistogram_c 0.12.1 and hdrhistogram-go (`tools/`):
 //!
 //!   plain      cookie 0x1c849313 (V2 | word size 8), payload length i32,
 //!              normalizing index offset i32 (0), significant figures i32,
@@ -27,7 +27,10 @@
 const std = @import("std");
 const flate = std.compress.flate;
 const Io = std.Io;
-const Histogram = @import("root.zig").Histogram;
+const root = @import("root.zig");
+const Histogram = root.Histogram;
+const @"packed" = @import("packed.zig");
+const PackedHistogram = @"packed".PackedHistogram;
 
 pub const plain_cookie: u32 = 0x1c849303;
 pub const compressed_cookie: u32 = 0x1c849304;
@@ -56,7 +59,8 @@ pub const EncodeError = Io.Writer.Error || error{
 };
 
 pub const DecodeOptions = struct {
-    /// Most counts slots the decoded histogram may have.
+    /// Most counts slots the decoded histogram may have; for `decodePacked`
+    /// the most populated ones.
     max_counts: usize = 1 << 22,
 };
 
@@ -102,8 +106,27 @@ fn usedSlots(h: *const Histogram) usize {
     return n;
 }
 
+/// `payload` of the packed form: the same bytes from the populated slots.
+fn payloadPacked(h: *const PackedHistogram, out: ?*Io.Writer) EncodeError!usize {
+    var total: usize = 0;
+    var next_slot: usize = 0;
+    var it = h.recorded();
+    while (it.nextSlot()) |e| {
+        if (e.count > std.math.maxInt(i64)) return error.CountTooLarge;
+        var buf: [18]u8 = undefined;
+        var n: usize = 0;
+        if (e.slot != next_slot) n = putVarint(buf[0..9], -@as(i64, @intCast(e.slot - next_slot)));
+        n += putVarint(buf[n..][0..9], @intCast(e.count));
+        next_slot = e.slot + 1;
+        if (out) |w| try w.writeAll(buf[0..n]);
+        total += n;
+    }
+    return total;
+}
+
 /// Walk the payload: its length with `out == null`, else write it.
-fn payload(h: *const Histogram, out: ?*Io.Writer) EncodeError!usize {
+fn payload(h: anytype, out: ?*Io.Writer) EncodeError!usize {
+    if (@TypeOf(h) == *const PackedHistogram) return payloadPacked(h, out);
     const used = usedSlots(h);
     var total: usize = 0;
     var buf: [9]u8 = undefined;
@@ -128,6 +151,16 @@ fn payload(h: *const Histogram, out: ?*Io.Writer) EncodeError!usize {
 
 /// The plain V2 encoding of `h` to `w`.
 pub fn encode(h: *const Histogram, w: *Io.Writer) EncodeError!void {
+    return encodeAny(h, w);
+}
+
+/// The plain V2 encoding of `h`: byte for byte that of the same histogram
+/// held dense, in time of the populated slots.
+pub fn encodePacked(h: *const PackedHistogram, w: *Io.Writer) EncodeError!void {
+    return encodeAny(h, w);
+}
+
+fn encodeAny(h: anytype, w: *Io.Writer) EncodeError!void {
     const len = try payload(h, null);
     try w.writeInt(u32, plain_cookie | word_size, .big);
     try w.writeInt(i32, @intCast(len), .big);
@@ -141,9 +174,18 @@ pub fn encode(h: *const Histogram, w: *Io.Writer) EncodeError!void {
 
 /// The compressed V2 encoding of `h` to `w` (cookie, length, zlib stream).
 pub fn encodeCompressed(h: *const Histogram, gpa: std.mem.Allocator, w: *Io.Writer) EncodeError!void {
+    return encodeCompressedAny(h, gpa, w);
+}
+
+/// The compressed V2 encoding of `h`, see `encodePacked`.
+pub fn encodeCompressedPacked(h: *const PackedHistogram, gpa: std.mem.Allocator, w: *Io.Writer) EncodeError!void {
+    return encodeCompressedAny(h, gpa, w);
+}
+
+fn encodeCompressedAny(h: anytype, gpa: std.mem.Allocator, w: *Io.Writer) EncodeError!void {
     var plain: Io.Writer.Allocating = try .initCapacity(gpa, header_len + 1024);
     defer plain.deinit();
-    try encode(h, &plain.writer);
+    try encodeAny(h, &plain.writer);
     try wrapZlib(plain.written(), gpa, w);
 }
 
@@ -197,6 +239,26 @@ fn parseHeader(hdr: *const [header_len]u8) DecodeError!Header {
 /// non-empty counts slot (clamped to `lowest`/`highest`), not the exact
 /// recorded extremes; every other query agrees with the encoded histogram.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: DecodeOptions) DecodeError!Histogram {
+    return decodeAs(Histogram, gpa, bytes, opts);
+}
+
+/// `decode` into a packed histogram. The configured range costs no memory
+/// here, so `opts.max_counts` bounds the populated slots instead (and the
+/// payload, at two varints for each).
+pub fn decodePacked(gpa: std.mem.Allocator, bytes: []const u8, opts: DecodeOptions) DecodeError!PackedHistogram {
+    return decodeAs(PackedHistogram, gpa, bytes, opts);
+}
+
+/// Every check of the header against the configuration it describes and
+/// against `opts`, before anything is allocated for it.
+fn checkSize(comptime H: type, hd: Header, opts: DecodeOptions) DecodeError!void {
+    const slots = Histogram.countsLen(.{ .lowest = hd.lowest, .highest = hd.highest, .sigfigs = hd.sigfigs }) catch return error.InvalidConfig;
+    if (H == Histogram and slots > opts.max_counts) return error.TooLarge;
+    if (hd.payload_len > slots * 9) return error.BadFormat;
+    if (H == PackedHistogram and hd.payload_len > (opts.max_counts *| 2 +| 1) *| 9) return error.TooLarge;
+}
+
+fn decodeAs(comptime H: type, gpa: std.mem.Allocator, bytes: []const u8, opts: DecodeOptions) DecodeError!H {
     if (bytes.len < 8) return error.BadFormat;
     const cookie = std.mem.readInt(u32, bytes[0..4], .big);
     const base = cookie & ~@as(u32, 0xf0);
@@ -204,7 +266,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: DecodeOptions) De
         if (bytes.len < header_len) return error.BadFormat;
         const hd = try parseHeader(bytes[0..header_len]);
         if (bytes.len - header_len != hd.payload_len) return error.BadFormat;
-        return build(gpa, hd, bytes[header_len..], opts);
+        return build(H, gpa, hd, bytes[header_len..], opts);
     }
     if (base != compressed_cookie) {
         return switch (base) {
@@ -223,9 +285,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: DecodeOptions) De
     const hd = try parseHeader(&hdr);
     // Inflate no more than the header declares, and only after the
     // configuration it describes has passed the memory bound.
-    const slots = Histogram.countsLen(.{ .lowest = hd.lowest, .highest = hd.highest, .sigfigs = hd.sigfigs }) catch return error.InvalidConfig;
-    if (slots > opts.max_counts) return error.TooLarge;
-    if (hd.payload_len > slots * 9) return error.BadFormat;
+    try checkSize(H, hd, opts);
     // Deflate expands at most ~1032:1 (a 258-byte match in under 2 bits):
     // a payload longer than the stream could possibly inflate to is forged,
     // and is refused before `payload_len` bytes are allocated for it.
@@ -233,16 +293,14 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: DecodeOptions) De
     const body = try gpa.alloc(u8, hd.payload_len);
     defer gpa.free(body);
     inf.reader.readSliceAll(body) catch return error.BadFormat;
-    return build(gpa, hd, body, opts);
+    return build(H, gpa, hd, body, opts);
 }
 
-fn build(gpa: std.mem.Allocator, hd: Header, body: []const u8, opts: DecodeOptions) DecodeError!Histogram {
-    const cfg: @import("root.zig").HistogramOptions = .{ .lowest = hd.lowest, .highest = hd.highest, .sigfigs = hd.sigfigs };
-    const slots = Histogram.countsLen(cfg) catch return error.InvalidConfig;
-    if (slots > opts.max_counts) return error.TooLarge;
-    if (hd.payload_len > slots * 9) return error.BadFormat;
-    var h = Histogram.init(gpa, cfg) catch |e| return e;
+fn build(comptime H: type, gpa: std.mem.Allocator, hd: Header, body: []const u8, opts: DecodeOptions) DecodeError!H {
+    try checkSize(H, hd, opts);
+    var h: H = try .init(gpa, .{ .lowest = hd.lowest, .highest = hd.highest, .sigfigs = hd.sigfigs });
     errdefer h.deinit();
+    const slots: usize = if (H == Histogram) h.counts.len else h.slots;
     var pos: usize = 0;
     var idx: usize = 0;
     var total: u64 = 0;
@@ -252,24 +310,33 @@ fn build(gpa: std.mem.Allocator, hd: Header, body: []const u8, opts: DecodeOptio
         const v = getVarint(body, &pos) orelse return error.BadFormat;
         if (v < 0) {
             const run = std.math.cast(usize, -%v) orelse return error.BadFormat;
-            if (v == std.math.minInt(i64) or run > h.counts.len - idx) return error.BadFormat;
+            if (v == std.math.minInt(i64) or run > slots - idx) return error.BadFormat;
             idx += run;
         } else {
-            if (idx >= h.counts.len) return error.BadFormat;
+            if (idx >= slots) return error.BadFormat;
             const c: u64 = @intCast(v);
-            h.counts[idx] = c;
-            if (c != 0) {
-                total = std.math.add(u64, total, c) catch return error.BadFormat;
-                if (first == null) first = idx;
-                last = idx;
+            if (H == PackedHistogram) {
+                if (c != 0) {
+                    if (h.populated() >= opts.max_counts) return error.TooLarge;
+                    if (!try @"packed".appendDecoded(&h, idx, c)) return error.BadFormat;
+                }
+            } else {
+                h.counts[idx] = c;
+                if (c != 0) {
+                    total = std.math.add(u64, total, c) catch return error.BadFormat;
+                    if (first == null) first = idx;
+                    last = idx;
+                }
             }
             idx += 1;
         }
     }
-    h.total_count = total;
-    if (first) |f| {
-        h.min_value = @max(h.slotLowest(f), h.lowest);
-        h.max_value = @min(h.slotHighest(last), h.highest);
+    if (H == Histogram) {
+        h.total_count = total;
+        if (first) |f| {
+            h.min_value = @max(h.slotLowest(f), h.lowest);
+            h.max_value = @min(h.slotHighest(last), h.highest);
+        }
     }
     return h;
 }

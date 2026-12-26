@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Added:** `PackedHistogram`: the same distribution in memory that grows with the populated slots (indices and counts of 1, 2, 4 or 8 bytes), for a program that keeps thousands of histograms with a few values each: ten values cost 138 bytes instead of a 270 KB array. Recording can return `error.OutOfMemory` and is slower than dense (binary search, a move per new slot). `add`, `fromHistogram` / `toHistogram`, the queries of `Histogram` by value and percentile, the `recorded` iterator; `wire.encodePacked`, `encodeCompressedPacked`, `decodePacked` (same V2 bytes as dense). `Histogram.slotOf` and `slotMedian`.
+- **2026-12-26** — **Performance:** `valueAtPercentile` starts at the end the answer is closer to and at the slot of the extreme (0.33x of HdrHistogram_c 0.12.1, which had itself become about twice as fast). Same answers.
 - **2026-12-25** — **ADDITIVE:** `iter.Linear.setStep` changes the interval width while walking, for coarser buckets in the tail (HdrHistogram_c 0.12.0): the interval already laid out keeps its width.
 - **2026-12-25** — **BEHAVIOURAL:** `valueAtPercentile(0)` (also NaN or a negative percentile) returns the lowest value of the minimum's bucket, as HdrHistogram_c does, not its highest.
 - **2026-11-15** — **NEW:** `medianWith(samples: []u64, pick: enum { lower, upper }) ?u64`: `median` with the even-count middle chosen explicitly (`.upper` = element `n / 2` of the sorted order); `median` is unchanged and equals `.lower`.
