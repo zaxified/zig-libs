@@ -50,3 +50,7 @@ pub const challenge_burn = 512;
 
 /// A draw from the generator of an endpoint, whose state gives every later connection ID.
 pub const draw_burn = 1024;
+
+/// The fields of a new connection: the first half of its seed goes to `recovery` by value. The frame of
+/// `Connection.begin` is 6.3 KiB in x86_64_v3 ReleaseFast (2026-12-26); once per connection.
+pub const init_burn = 12 * 1024;

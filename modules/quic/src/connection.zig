@@ -29,6 +29,7 @@ const handshake = @import("handshake.zig");
 const ids = @import("connection_ids.zig");
 const inbound = @import("connection_receive.zig");
 const outbound = @import("connection_send.zig");
+const burn = @import("burn.zig");
 const paths = @import("connection_paths.zig");
 const mtu = @import("connection_mtu.zig");
 const Pool = @import("pool.zig").Pool;
@@ -476,6 +477,28 @@ pub const Connection = struct {
         if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
         if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions) return error.InvalidConfig;
         try cfg.check();
+        burn.run(burn.init_burn, void, begin, .{ c, &o });
+        errdefer c.release();
+        c.token = try c.gpa.dupe(u8, o.token);
+
+        var buf: [handshake.Handshake.max_parameters]u8 = undefined;
+        const n = try c.encodeParameters(&buf, &o);
+        var ticket: [resumption_len]u8 = undefined;
+        cfg.resumption(&ticket);
+        const first = try c.gpa.create([2]CryptoStream);
+        first.* = @splat(.{});
+        c.first_crypto = first;
+        c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
+        try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
+        const sink: inbound.Sink = .{ .c = c };
+        try c.tls.?.start(&sink);
+        if (c.tls.?.rememberedParameters()) |bytes| c.offerEarly(bytes);
+    }
+
+    /// All fields. In a frame of its own: parts of the seed pass through it by value.
+    fn begin(c: *Connection, o: *const Options) void {
+        const side: Side = o.tls;
+        const cfg = o.config;
         const max_ack_delay = @as(u64, cfg.max_ack_delay_ms) * ms;
         c.* = .{
             .gpa = o.pool.gpa,
@@ -515,21 +538,6 @@ pub const Connection = struct {
             .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
         };
         paths.makeKey(&c.challenge_key, o.seed);
-        errdefer c.release();
-        c.token = try c.gpa.dupe(u8, o.token);
-
-        var buf: [handshake.Handshake.max_parameters]u8 = undefined;
-        const n = try c.encodeParameters(&buf, &o);
-        var ticket: [resumption_len]u8 = undefined;
-        cfg.resumption(&ticket);
-        const first = try c.gpa.create([2]CryptoStream);
-        first.* = @splat(.{});
-        c.first_crypto = first;
-        c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
-        try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
-        const sink: inbound.Sink = .{ .c = c };
-        try c.tls.?.start(&sink);
-        if (c.tls.?.rememberedParameters()) |bytes| c.offerEarly(bytes);
     }
 
     fn encodeParameters(c: *Connection, buf: []u8, o: *const Options) error{InvalidConfig}!usize {

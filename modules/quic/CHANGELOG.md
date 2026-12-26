@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Fix**, `quic.Connection` (before the first release; found by the stack probe in a build for x86-64-v3): the first
+  16 octets of a connection's seed, the key of the packet numbers it skips, stayed on the stack after `init`. That stack is overwritten now.
 - **2026-12-25** — **ADDED:** `quic.connection.Config.streams.say_blocked` (default true, as before): off, the connection does not
   send DATA_BLOCKED and STREAM_DATA_BLOCKED. For tests of a receiver, which must not depend on them. `flow.zig` says what
   the first windows of streams that nobody reads may sum up to: 7/8 of `max_data`.
