@@ -24,7 +24,8 @@ that see a consistent snapshot without blocking the writer.
 > modes. Values larger than a page live in overflow chains; underfull nodes are
 > merged; the free end of the file is given back. Buckets (named nested key
 > spaces, bbolt's unit) and read-only openers in other processes (a shared
-> lock, as bbolt's `ReadOnly`) are in. The on-disk freelist is a page CHAIN
+> lock, as bbolt's `ReadOnly`) are in, and so are several reading and writing
+> processes at once (`.lock = .shared`, as LMDB and redb). The on-disk freelist is a page CHAIN
 > (not a single bounded page): freeing more pages than one page holds chains
 > another, so nothing is silently leaked, and chain-storage pages are recycled
 > from the freelist like tree pages (the commit reserves them *before* parking
@@ -35,7 +36,8 @@ Provenance: clean-room. Design references only — LMDB (OpenLDAP Public
 License) and BoltDB (MIT) for the copy-on-write B-tree with double-buffered
 meta pages (MVCC + atomic commit + crash-safety emergent from COW, no separate
 WAL), and TigerBeetle (Apache-2.0) for the VOPR deterministic fault-injection
-*approach*. Behavior/approach only; no third-party source consulted or
+*approach*; redb's design document (MIT OR Apache-2.0) for the byte ranges of
+the multi-process lock. Behavior/approach only; no third-party source consulted or
 copied. The comparative benchmark under `tools/` (`bench.zig` and its `go_bench/` reference side against go.etcd.io/bbolt v1.5.0, 2026-10-11) is our own tooling; it drives the reference only through its public API.
 
 ## API
@@ -100,6 +102,13 @@ _ = id;
 var ro = try kvtree.Db.open(gpa, store, "app.kvt", .{ .read_only = true });
 defer ro.close();                            // ro.begin() -> error.ReadOnly
 
+// Several processes reading AND writing at once (Linux, local filesystem). One
+// write transaction at a time in all of them: begin() waits for it, tryBegin()
+// is error.Locked. Every new read sees the newest commit, whoever made it.
+// Every process has to open the store this way.
+var shared = try kvtree.Db.open(gpa, store, "shared.kvt", .{ .lock = .shared });
+defer shared.close();
+
 // Backup and compaction in one: a full, compact copy of the newest version,
 // written to "<path>.copy", synced, then renamed into place.
 try db.copyTo(store, "app.kvt.bak");
@@ -121,7 +130,7 @@ RAM budget (it lends resident pages too, at a cache lookup per page).
 
 ## Not provided
 
-In-place compaction (`copyTo` compacts into a new file, as bbolt's `Compact` does), batching of writers from several threads (a `Db` has one owner), readers beside a running writer, and a `WriteTo` byte stream: `SPEC.md` *What is deliberately not done* and *Backlog / deferred* say why.
+In-place compaction (`copyTo` compacts into a new file, as bbolt's `Compact` does), batching of writers from several threads (a `Db` has one owner), and a `WriteTo` byte stream: `SPEC.md` *What is deliberately not done* and *Backlog / deferred* say why.
 
 ## Verify
 

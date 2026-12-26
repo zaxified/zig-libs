@@ -64,6 +64,9 @@ const bulk = @import("bulk.zig");
 
 // ── re-exports ────────────────────────────────────────────────────────────────
 
+const shared_mod = @import("shared.zig");
+const Shared = shared_mod.Shared;
+
 pub const page_size = format.page_size;
 pub const PageId = format.PageId;
 pub const Pager = pager_mod.Pager;
@@ -102,9 +105,13 @@ pub const ValueRef = struct {
     /// buffered in a `Txn` (owned by its arena: valid until `release` AND
     /// until the txn is consumed, whichever comes first).
     ref: ?kv.Storage.Ref,
+    /// `.shared` only: the version the page belongs to, kept until `release`
+    /// so that no other process reuses the page under the borrow.
+    pin: ?struct { db: *Db, txn_id: u64 } = null,
 
     pub fn release(self: *ValueRef) void {
         if (self.ref) |r| self.pager.releasePageRef(r);
+        if (self.pin) |p| p.db.releaseSnapshot(p.txn_id);
         self.* = undefined;
     }
 };
@@ -207,6 +214,13 @@ pub const Db = struct {
     in_txn: bool = false,
     /// `Options.read_only`: `begin` refuses, nothing is ever written.
     read_only: bool = false,
+    /// `Options.lock == .shared`: the locks this opener holds beside others.
+    /// `meta_rec` is then only what the last call saw, never what the next
+    /// one may trust.
+    shared: ?Shared = null,
+    /// The version known to be on media: this `Db` synced it. A commit over
+    /// any other base syncs first (see `Txn.commit`).
+    synced_txn: ?u64 = null,
 
     /// Open (or create) the store. A fresh/empty file is initialized
     /// mechanically (two meta pages + an empty-leaf root), as is one left by a
@@ -227,12 +241,16 @@ pub const Db = struct {
     /// `error.FileNotFound`, an empty file `error.NotAKvtreeFile`: a reader
     /// creates nothing. It sees the newest commit as of `open`, which no
     /// writer can move while it holds the lock.
+    ///
+    /// With `options.lock == .shared` any number of openers, read-write and
+    /// read-only, in any processes, have the store at once: see
+    /// `LockPolicy.shared`.
     pub fn open(gpa: Allocator, store: kv.Storage, path: []const u8, options: Options) OpenError!Db {
         const lock_path = try gpa.print("{s}.lock", .{path});
         errdefer gpa.free(lock_path);
 
         var lock_file: ?kv.Storage.Handle = null;
-        if (options.lock == .exclusive) {
+        if (options.lock != .none) {
             // A reader takes an existing sidecar read-only (a reader may not
             // be able to write the directory); one that was never created --
             // a store written by `copyTo` and not opened since -- is created.
@@ -247,8 +265,15 @@ pub const Db = struct {
         }
         errdefer if (lock_file) |lh| store.close(lh);
         if (lock_file) |lh| {
-            const held = if (options.read_only) try store.tryLockShared(lh) else try store.tryLockExclusive(lh);
+            const held = if (options.read_only or options.lock == .shared) try store.tryLockShared(lh) else try store.tryLockExclusive(lh);
             if (!held) return error.Locked;
+        }
+        var shared: ?Shared = null;
+        if (options.lock == .shared) {
+            shared = .{ .store = store, .lock = lock_file.? };
+            if (!try shared.?.join()) return error.Locked;
+        } else if (options.lock == .exclusive and options.read_only) {
+            if (!try shared_mod.joinPlainReader(store, lock_file.?)) return error.Locked;
         }
 
         const handle = try store.open(path, if (options.read_only) .read_only else .open_or_create);
@@ -256,43 +281,10 @@ pub const Db = struct {
         const size = try store.size(handle);
 
         var pager = Pager.init(store, handle, 0);
-        var meta_rec: format.Meta = undefined;
-        if (size == 0 and options.read_only) {
-            return error.NotAKvtreeFile;
-        } else if (size == 0) {
-            // Genuinely new: nothing exists at `path` yet, so there is
-            // nothing a mechanical init could destroy.
-            meta_rec = try initFresh(&pager);
-        } else if (size < 2 * page_size) {
-            // Too short to ever be a committed kvtree store (the smallest
-            // one is 3 pages: both metas plus the root leaf). Unless a crash
-            // cut its creation, this is someone else's file. Destroying
-            // it by silently reformatting (the previous behavior:
-            // `OpenError.NotAKvtreeFile` existed but nothing ever returned
-            // it) is exactly the failure mode that error was declared for.
-            if (options.read_only or !try unfinishedCreation(&pager, size)) return error.NotAKvtreeFile;
-            meta_rec = try initFresh(&pager);
-        } else {
-            pager.high_water = size / page_size;
-            pager.file_pages = pager.high_water;
-            meta_rec = core.recover(gpa, &pager) catch |e| switch (e) {
-                error.Unrecoverable => recreated: {
-                    if (!options.read_only and try unfinishedCreation(&pager, size))
-                        break :recreated try initFresh(&pager);
-                    // Neither meta slot decoding at all (wrong magic/version/
-                    // CRC from the start) means the bytes never had this
-                    // format's shape, as opposed to having it and then
-                    // failing the semantic/bounds checks — a real kvtree file
-                    // torn or corrupted in place. Best-effort distinction:
-                    // never destroys anything either way.
-                    if (!looksLikeKvtree(&pager)) return error.NotAKvtreeFile;
-                    return error.Corrupt;
-                },
-                error.Storage => return error.Corrupt,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            pager.high_water = meta_rec.high_water;
-        }
+        const meta_rec = if (shared) |*sh|
+            try openShared(gpa, &pager, sh, options)
+        else
+            try adopt(gpa, &pager, size, options);
 
         return .{
             .gpa = gpa,
@@ -305,7 +297,78 @@ pub const Db = struct {
             .shrink_min_pages = options.shrink_min_pages,
             .commit_scratch = .init(gpa),
             .read_only = options.read_only,
+            .shared = shared,
         };
+    }
+
+    /// The version to go on from in a file this opener has to itself, created
+    /// here when the file is new.
+    fn adopt(gpa: Allocator, pager: *Pager, size: u64, options: Options) OpenError!format.Meta {
+        var meta_rec: format.Meta = undefined;
+        if (size == 0 and options.read_only) {
+            return error.NotAKvtreeFile;
+        } else if (size == 0) {
+            // Genuinely new: nothing exists at `path` yet, so there is
+            // nothing a mechanical init could destroy.
+            meta_rec = try initFresh(pager);
+        } else if (size < 2 * page_size) {
+            // Too short to ever be a committed kvtree store (the smallest
+            // one is 3 pages: both metas plus the root leaf). Unless a crash
+            // cut its creation, this is someone else's file. Destroying
+            // it by silently reformatting (the previous behavior:
+            // `OpenError.NotAKvtreeFile` existed but nothing ever returned
+            // it) is exactly the failure mode that error was declared for.
+            if (options.read_only or !try unfinishedCreation(pager, size)) return error.NotAKvtreeFile;
+            meta_rec = try initFresh(pager);
+        } else {
+            pager.high_water = size / page_size;
+            pager.file_pages = pager.high_water;
+            meta_rec = core.recover(gpa, pager) catch |e| switch (e) {
+                error.Unrecoverable => recreated: {
+                    if (!options.read_only and try unfinishedCreation(pager, size))
+                        break :recreated try initFresh(pager);
+                    // Neither meta slot decoding at all (wrong magic/version/
+                    // CRC from the start) means the bytes never had this
+                    // format's shape, as opposed to having it and then
+                    // failing the semantic/bounds checks — a real kvtree file
+                    // torn or corrupted in place. Best-effort distinction:
+                    // never destroys anything either way.
+                    if (!looksLikeKvtree(pager)) return error.NotAKvtreeFile;
+                    return error.Corrupt;
+                },
+                error.Storage => return error.Corrupt,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            pager.high_water = meta_rec.high_water;
+        }
+
+        return meta_rec;
+    }
+
+    /// `adopt` while other processes may be reading and committing.
+    fn openShared(gpa: Allocator, pager: *Pager, sh: *Shared, options: Options) OpenError!format.Meta {
+        // The usual case: a store somebody finished creating. Checked like
+        // any other `open` does, on a version pinned meanwhile.
+        while (try sh.pinNewest(pager, &.{})) |m| {
+            defer sh.unpin(m.txn_id);
+            const file_pages = try pager.fileSizePages();
+            if (!core.highWaterOk(m.high_water, file_pages)) {
+                // Too short for this version: damage, unless commits since
+                // the pin gave back the end of the file (free pages of `m`,
+                // which no reader of it needs). Then there is a newer one.
+                const now = (try Shared.metas(pager))[0] orelse return error.Corrupt;
+                if (now.txn_id == m.txn_id) return error.Corrupt;
+                continue;
+            }
+            if (!try core.candidateValid(gpa, pager, m, file_pages)) return error.Corrupt;
+            pager.high_water = m.high_water;
+            return m;
+        }
+        // No meta at all: new, being created right now, cut short, or not a
+        // store. Nobody can be reading it, and creating is a write.
+        if (!try if (options.read_only) sh.awaitWriter() else sh.lockWriter(.wait)) return error.Locked;
+        defer sh.unlockWriter();
+        return adopt(gpa, pager, try pager.store.size(pager.handle), options);
     }
 
     /// The `std.Io` the storage's calls block in, if it has one (`FsStorage`
@@ -395,8 +458,15 @@ pub const Db = struct {
     // ── point reads (mechanical: descend the committed tree) ────────────────
 
     /// Look up `key` in the newest committed version. Caller frees the result.
+    ///
+    /// With `.shared` that is the newest version any process has committed as
+    /// of this call, pinned for its length (a few system calls): many reads
+    /// that belong together are cheaper, and consistent, in a `Snapshot`.
     pub fn get(self: *Db, gpa: Allocator, key: []const u8) GetError!?[]u8 {
-        return lookup(&self.pager, self.meta_rec.root, gpa, key);
+        if (self.shared == null) return lookup(&self.pager, self.meta_rec.root, gpa, key);
+        const v = try self.pinNewest();
+        defer self.releaseSnapshot(v.txn_id);
+        return lookup(&self.pager, v.root, gpa, key);
     }
 
     /// Look up `key` in the newest committed version **without copying the
@@ -432,7 +502,20 @@ pub const Db = struct {
     /// by running such reads on the owner fiber, which starts every commit.
     pub fn getRef(self: *Db, key: []const u8) GetRefError!?ValueRef {
         if (!self.pager.store.canLend()) return error.CannotLend;
-        return lookupRef(&self.pager, self.meta_rec.root, key);
+        if (self.shared == null) return lookupRef(&self.pager, self.meta_rec.root, key);
+        return self.lendPinned(try self.pinNewest(), key);
+    }
+
+    /// `lookupRef` in a version this call has pinned; the pin goes with the
+    /// value, or now when there is none.
+    fn lendPinned(self: *Db, v: Version, key: []const u8) GetRefError!?ValueRef {
+        errdefer self.releaseSnapshot(v.txn_id);
+        var ref = try lookupRef(&self.pager, v.root, key) orelse {
+            self.releaseSnapshot(v.txn_id);
+            return null;
+        };
+        ref.pin = .{ .db = self, .txn_id = v.txn_id };
+        return ref;
     }
 
     /// A cursor over the newest committed version (ordered iteration / scan).
@@ -457,12 +540,11 @@ pub const Db = struct {
     /// allocation scans, so a long-lived reader under a steady write load costs
     /// time per commit that grows with the commits made since (and the file
     /// grows too). Not measured; the remedy is a short-lived reader.
-    pub fn cursor(self: *Db) Allocator.Error!Cursor {
-        const pinned = self.meta_rec.txn_id;
-        try self.open_snapshots.append(self.gpa, pinned);
-        errdefer self.releaseSnapshot(pinned);
-        var c = try Cursor.init(self.gpa, &self.pager, self.meta_rec.root);
-        c.pin = .{ .db = self, .txn_id = pinned };
+    pub fn cursor(self: *Db) GetError!Cursor {
+        const v = try self.pinNewest();
+        errdefer self.releaseSnapshot(v.txn_id);
+        var c = try Cursor.init(self.gpa, &self.pager, v.root);
+        c.pin = .{ .db = self, .txn_id = v.txn_id };
         return c;
     }
 
@@ -474,10 +556,46 @@ pub const Db = struct {
     /// `Db` has not yet been consumed, `error.CommitFailed` if this `Db` is
     /// poisoned (see `Db.poisoned`) — in both cases nothing was opened or
     /// touched.
-    pub fn begin(self: *Db) (Allocator.Error || error{ CommitFailed, TxnInProgress, ReadOnly })!Txn {
+    ///
+    /// With `.shared` it first waits, blocking the calling thread, until no
+    /// other `Db` on this store has a write transaction open, in this process
+    /// or any other (`tryBegin` does not wait), and builds on the newest
+    /// version there is then. Nothing detects a deadlock: a thread that holds
+    /// a transaction of one `Db` and calls `begin` on another `Db` of the same
+    /// store waits for itself. `error.Storage` and `error.Corrupt` come only
+    /// from there: nothing was opened.
+    pub fn begin(self: *Db) BeginError!Txn {
+        return self.beginWrite(.wait) catch |e| switch (e) {
+            // Only a backend that cannot wait answers so.
+            error.Locked => error.Storage,
+            else => |x| x,
+        };
+    }
+
+    pub const BeginError = Allocator.Error || error{ CommitFailed, TxnInProgress, ReadOnly, Storage, Corrupt };
+
+    /// `begin`, but `error.Locked` at once when another `Db` has a write
+    /// transaction open. The same as `begin` unless the store is `.shared`.
+    pub fn tryBegin(self: *Db) (BeginError || error{Locked})!Txn {
+        return self.beginWrite(.no_wait);
+    }
+
+    fn beginWrite(self: *Db, wait: kv.Storage.LockWait) (BeginError || error{Locked})!Txn {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.CommitFailed;
         if (self.in_txn) return error.TxnInProgress;
+        if (self.shared) |*sh| {
+            if (!(sh.lockWriter(wait) catch |e| return beginError(e))) return error.Locked;
+            errdefer sh.unlockWriter();
+            // No commit is under way, so the newest meta is the base whether
+            // or not its writer lived to see it durable (`Txn.commit`).
+            const m = (Shared.metas(&self.pager) catch |e| return beginError(e))[0] orelse return error.Corrupt;
+            const file_pages = self.pager.fileSizePages() catch |e| return beginError(e);
+            if (!core.highWaterOk(m.high_water, file_pages)) return error.Corrupt;
+            self.pager.high_water = m.high_water;
+            self.pager.file_pages = file_pages;
+            self.meta_rec = m;
+        }
         self.in_txn = true;
         return .{
             .db = self,
@@ -485,6 +603,14 @@ pub const Db = struct {
             .changes = .{},
             .arena = std.heap.ArenaAllocator.init(self.gpa),
             .buckets = .empty,
+        };
+    }
+
+    fn beginError(e: shared_mod.Error) BeginError {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Corrupt => error.Corrupt,
+            else => error.Storage,
         };
     }
 
@@ -514,9 +640,32 @@ pub const Db = struct {
     /// Pin the current committed version for repeatable reads. The pinned root
     /// stays readable even as the writer commits newer versions — its pages are
     /// protected from reuse by the reclaim gate until the snapshot is released.
-    pub fn snapshot(self: *Db) Allocator.Error!Snapshot {
-        try self.open_snapshots.append(self.gpa, self.meta_rec.txn_id);
-        return .{ .db = self, .root = self.meta_rec.root, .txn_id = self.meta_rec.txn_id };
+    /// With `.shared` that is every process's writer.
+    pub fn snapshot(self: *Db) GetError!Snapshot {
+        const v = try self.pinNewest();
+        return .{ .db = self, .root = v.root, .txn_id = v.txn_id };
+    }
+
+    const Version = struct { root: PageId, txn_id: u64 };
+
+    /// The newest committed version, pinned until `releaseSnapshot`.
+    fn pinNewest(self: *Db) GetError!Version {
+        // Room first: a pin taken must not fail to be recorded.
+        try self.open_snapshots.ensureUnusedCapacity(self.gpa, 1);
+        if (self.shared) |*sh| {
+            const m = try sh.pinNewest(&self.pager, self.open_snapshots.items) orelse return error.Corrupt;
+            // What bounds a page id read from a node. Not under an open write
+            // transaction: the pager's is then that commit's own, and no other
+            // process can have moved the store on.
+            if (!self.in_txn) {
+                self.pager.high_water = m.high_water;
+                self.meta_rec = m;
+            }
+            self.open_snapshots.appendAssumeCapacity(m.txn_id);
+            return .{ .root = m.root, .txn_id = m.txn_id };
+        }
+        self.open_snapshots.appendAssumeCapacity(self.meta_rec.txn_id);
+        return .{ .root = self.meta_rec.root, .txn_id = self.meta_rec.txn_id };
     }
 
     /// `Snapshot.copyTo` of the newest committed version, pinned for as long
@@ -539,9 +688,12 @@ pub const Db = struct {
         for (self.open_snapshots.items, 0..) |t, i| {
             if (t == txn_id) {
                 _ = self.open_snapshots.swapRemove(i);
-                return;
+                break;
             }
-        }
+        } else return;
+        // The file holds one lock per version, however many reads share it.
+        if (self.shared) |*sh|
+            if (std.mem.indexOfScalar(u64, self.open_snapshots.items, txn_id) == null) sh.unpin(txn_id);
     }
 };
 
@@ -569,6 +721,25 @@ pub const LockPolicy = enum {
     /// rests on being the sole writer of its COW meta pages, and two
     /// independent `Db`s over one file is not something the format survives.
     exclusive,
+    /// Any number of processes at once, reading and writing, as LMDB and
+    /// redb's `MultiWriter`. One write transaction is open at a time, in all
+    /// of them together: `Db.begin` waits for it, `Db.tryBegin` does not.
+    /// Readers wait for nobody and nobody waits for them. Every `get`,
+    /// `getRef`, `cursor` and `snapshot` on a `Db` sees the newest version
+    /// committed by anyone; a `Snapshot` (or cursor) keeps its version while
+    /// others commit, and its pages out of their reach -- so one held for long
+    /// makes the file grow, whichever process holds it.
+    ///
+    /// Excludes `.exclusive` openers of either kind, both ways
+    /// (`error.Locked`). A process that dies leaves nothing behind to clean
+    /// up. Needs a backend with byte locks, `kv.FsStorage` on Linux and a
+    /// local filesystem, and none that caches pages (`pagecache`): others
+    /// answer `error.LockUnsupported`. Do not use a `Db` across `fork`.
+    ///
+    /// When the newest version is damaged, `open` answers `error.Corrupt`
+    /// and does not fall back to the one before it, as other processes may be
+    /// on it: open the store `.exclusive` to go back.
+    shared,
     /// No locking at all. For a pure in-memory `Storage`, for a caller that
     /// already has its own exclusion (e.g. a single `Store` that itself
     /// serializes access to a shard), or where the backend cannot support
@@ -690,6 +861,15 @@ pub const Txn = struct {
             .put => |p| return .{ .bytes = p.val, .pager = &self.db.pager, .ref = null },
             .del => return null,
         };
+        if (self.db.shared) |*sh| {
+            // The base cannot go while this transaction is open; the pin is
+            // for a borrow that outlives it.
+            const db = self.db;
+            try db.open_snapshots.ensureUnusedCapacity(db.gpa, 1);
+            try sh.pin(self.base.txn_id);
+            db.open_snapshots.appendAssumeCapacity(self.base.txn_id);
+            return db.lendPinned(.{ .root = self.base.root, .txn_id = self.base.txn_id }, key);
+        }
         return lookupRef(&self.db.pager, self.base.root, key);
     }
 
@@ -703,13 +883,31 @@ pub const Txn = struct {
     pub fn commit(self: *Txn) CommitError!void {
         defer self.consume();
         const tree = try self.treeOf(root_parent);
+        const db = self.db;
+        // This commit may reuse the pages the base's commit freed: pages of
+        // the version before the base. That is safe once the base is durable,
+        // and whoever committed it may have been killed before its fsync #2.
+        if (!tree.isEmpty() and db.synced_txn != self.base.txn_id) {
+            db.pager.sync() catch {
+                // A second try would report success over pages the first one
+                // may have dropped.
+                db.poisoned = true;
+                return error.CommitFailed;
+            };
+            db.synced_txn = self.base.txn_id;
+        }
+        var oldest = db.oldestReader();
+        if (db.shared) |*sh| {
+            if (sh.oldestPin(self.base.txn_id) catch return error.Storage) |t| oldest = @min(oldest, t);
+        }
         const new_meta = core.commit(
             &self.db.commit_scratch,
             &self.db.pager,
             self.base,
             tree,
-            self.db.oldestReader(),
+            oldest,
             self.db.shrink_min_pages,
+            if (db.shared) |*sh| sh else null,
         ) catch |e| {
             // CommitFailed means the outcome is indeterminate (see the error's
             // doc): `meta_rec` may already be stale relative to the file.
@@ -720,6 +918,7 @@ pub const Txn = struct {
             return e;
         };
         self.db.meta_rec = new_meta;
+        self.db.synced_txn = new_meta.txn_id;
     }
 
     pub fn rollback(self: *Txn) void {
@@ -728,6 +927,7 @@ pub const Txn = struct {
 
     fn consume(self: *Txn) void {
         self.db.in_txn = false;
+        if (self.db.shared) |*sh| sh.unlockWriter();
         for (self.buckets.items) |*b| b.changes.deinit(self.db.gpa);
         self.buckets.deinit(self.db.gpa);
         self.arena.deinit();
@@ -1584,6 +1784,8 @@ test {
     _ = @import("harness.zig");
     _ = @import("gate.zig");
     _ = @import("bulk.zig");
+    _ = @import("shared.zig");
+    _ = @import("shared_test.zig");
 }
 
 const testing = std.testing;
@@ -5720,7 +5922,7 @@ test "core.commit refuses a value past 2 GiB by its length alone" {
     var dummy: u8 = 0;
     const huge = @as([*]const u8, @ptrCast(&dummy))[0 .. format.max_value_len + 1];
     const changes = [_]core.Change{.{ .put = .{ .key = "k", .val = huge } }};
-    try testing.expectError(error.EntryTooLarge, core.commit(&db.commit_scratch, &db.pager, db.meta_rec, .{ .changes = &changes }, db.oldestReader(), 0));
+    try testing.expectError(error.EntryTooLarge, core.commit(&db.commit_scratch, &db.pager, db.meta_rec, .{ .changes = &changes }, db.oldestReader(), 0, null));
 }
 
 test "a freelist chain that rots after open is refused by the commit that reads it: a count no page holds, an entry at the high water" {

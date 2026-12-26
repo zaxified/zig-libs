@@ -235,6 +235,8 @@ pub const Meta = struct {
     version: u32 = format_v2,
 
     const crc_off = 44; // bytes [0..44) are covered by the CRC at [44..48)
+    /// All of a meta page that means anything; the rest is zeros.
+    pub const record_len = crc_off + 4;
 
     pub fn encode(self: Meta, page: *[page_size]u8) void {
         zeroPage(page);
@@ -256,6 +258,11 @@ pub const Meta = struct {
     /// CRC does not hold). A non-null result is a self-consistent meta record;
     /// whether it is the one to *adopt* is `core.recover`'s call.
     pub fn decode(page: *const [page_size]u8) ?Meta {
+        return decodeRecord(page[0..record_len]);
+    }
+
+    /// `decode` for a caller that copied only the record out of the page.
+    pub fn decodeRecord(page: *const [record_len]u8) ?Meta {
         if (!std.mem.eql(u8, page[0..4], meta_magic)) return null;
         const version = std.mem.readInt(u32, page[4..8], .little);
         if (version < format_v2 or version > format_v4) return null;

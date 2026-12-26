@@ -209,6 +209,23 @@ func main() {
 			}
 			return sum
 		}
+	case "get_txn":
+		buf := make([]byte, valLen)
+		fn = func() int {
+			sum := 0
+			for i := 0; i < getN; i++ {
+				err := db.View(func(tx *bolt.Tx) error {
+					if v := tx.Bucket(bucketName).Get(keys[perm[i]]); v != nil {
+						sum += 1 + copy(buf, v)
+					}
+					return nil
+				})
+				if err != nil {
+					fail(err)
+				}
+			}
+			return sum
+		}
 	case "scan":
 		fn = func() int {
 			sum := 0
