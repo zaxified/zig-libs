@@ -133,9 +133,30 @@ pub const IFLA_BOND = struct {
     pub const MIIMON: u16 = 3;
     pub const UPDELAY: u16 = 4;
     pub const DOWNDELAY: u16 = 5;
+    pub const PRIMARY: u16 = 11;
+    pub const PRIMARY_RESELECT: u16 = 12;
+    pub const FAIL_OVER_MAC: u16 = 13;
     pub const XMIT_HASH_POLICY: u16 = 14;
+    pub const RESEND_IGMP: u16 = 15;
+    pub const NUM_PEER_NOTIF: u16 = 16;
+    pub const ALL_SLAVES_ACTIVE: u16 = 17;
     pub const MIN_LINKS: u16 = 18;
+    pub const LP_INTERVAL: u16 = 19;
+    pub const PACKETS_PER_SLAVE: u16 = 20;
     pub const AD_LACP_RATE: u16 = 21;
+    pub const AD_SELECT: u16 = 22;
+    pub const AD_ACTOR_SYS_PRIO: u16 = 24;
+    pub const AD_USER_PORT_KEY: u16 = 25;
+    pub const TLB_DYNAMIC_LB: u16 = 27;
+    pub const PEER_NOTIF_DELAY: u16 = 28;
+    /// Linux 5.15.
+    pub const AD_LACP_ACTIVE: u16 = 29;
+    /// Linux 6.9.
+    pub const COUPLED_CONTROL: u16 = 32;
+    /// Linux 6.17.
+    pub const BROADCAST_NEIGH: u16 = 33;
+    /// Linux 7.2.
+    pub const LACP_STRICT: u16 = 34;
 };
 
 /// `IFLA_GRE_*` (linux/if_tunnel.h).
@@ -294,6 +315,8 @@ pub const IFLA_NETKIT = struct {
     pub const PEER_SCRUB: u16 = 7;
     pub const HEADROOM: u16 = 8;
     pub const TAILROOM: u16 = 9;
+    /// Linux 7.1.
+    pub const PAIRING: u16 = 10;
 };
 
 /// `IFLA_CAN_*` (linux/can/netlink.h).
@@ -972,7 +995,11 @@ pub const BondMode = enum(u8) {
     balance_alb = 6,
 };
 
-/// "bond". Intervals are milliseconds.
+/// "bond". Intervals are milliseconds. A kernel ignores an attribute it is too
+/// old for (`IFLA_BOND` has the versions); `BondInfo` shows what it took. The
+/// kernel refuses an option its mode does not have. Not typed: the ARP and NS
+/// link monitors, `use_carrier` (fixed to 1 since Linux 6.18) and
+/// `ad_actor_system`.
 pub const Bond = struct {
     mode: ?BondMode = null,
     miimon: ?u32 = null,
@@ -983,7 +1010,73 @@ pub const Bond = struct {
     xmit_hash_policy: ?u8 = null,
     /// 802.3ad: 0 = slow, 1 = fast.
     lacp_rate: ?u8 = null,
+    /// 802.3ad: whether to send LACPDUs on its own (`lacp_active`).
+    lacp_active: ?bool = null,
+    /// 802.3ad: use only ports that have a LACP partner; when false, one port
+    /// carries traffic even if none has (`lacp_strict`, Linux 7.2).
+    lacp_strict: ?bool = null,
+    /// 802.3ad: collecting and distributing change together (`coupled_control`).
+    coupled_control: ?bool = null,
+    /// 802.3ad: send ARP and ND out of every port (`broadcast_neighbor`).
+    broadcast_neighbor: ?bool = null,
+    /// 802.3ad: 0 = stable, 1 = bandwidth, 2 = count.
+    ad_select: ?u8 = null,
+    /// 802.3ad: 1..65535.
+    ad_actor_sys_prio: ?u16 = null,
+    /// 802.3ad: 0..1023.
+    ad_user_port_key: ?u16 = null,
+    /// Interface index of the preferred port. The kernel remembers a device
+    /// that is not in the bond yet by its name, but reports it once it is.
+    primary: ?u32 = null,
+    /// 0 = always, 1 = better, 2 = failure.
+    primary_reselect: ?u8 = null,
+    /// 0 = none, 1 = active, 2 = follow.
+    fail_over_mac: ?u8 = null,
+    resend_igmp: ?u32 = null,
+    /// Gratuitous ARP and unsolicited NA packets after a failover.
+    num_peer_notif: ?u8 = null,
+    peer_notif_delay: ?u32 = null,
+    all_slaves_active: ?bool = null,
+    /// Seconds between learning packets.
+    lp_interval: ?u32 = null,
+    /// balance-rr: packets per port before the next one; 0 = at random.
+    packets_per_slave: ?u32 = null,
+    tlb_dynamic_lb: ?bool = null,
 };
+
+/// Every member of `Bond` and `BondInfo` with its attribute.
+const bond_attrs = .{
+    .{ "mode", IFLA_BOND.MODE },
+    .{ "miimon", IFLA_BOND.MIIMON },
+    .{ "updelay", IFLA_BOND.UPDELAY },
+    .{ "downdelay", IFLA_BOND.DOWNDELAY },
+    .{ "xmit_hash_policy", IFLA_BOND.XMIT_HASH_POLICY },
+    .{ "min_links", IFLA_BOND.MIN_LINKS },
+    .{ "lacp_rate", IFLA_BOND.AD_LACP_RATE },
+    .{ "lacp_active", IFLA_BOND.AD_LACP_ACTIVE },
+    .{ "lacp_strict", IFLA_BOND.LACP_STRICT },
+    .{ "coupled_control", IFLA_BOND.COUPLED_CONTROL },
+    .{ "broadcast_neighbor", IFLA_BOND.BROADCAST_NEIGH },
+    .{ "ad_select", IFLA_BOND.AD_SELECT },
+    .{ "ad_actor_sys_prio", IFLA_BOND.AD_ACTOR_SYS_PRIO },
+    .{ "ad_user_port_key", IFLA_BOND.AD_USER_PORT_KEY },
+    .{ "primary", IFLA_BOND.PRIMARY },
+    .{ "primary_reselect", IFLA_BOND.PRIMARY_RESELECT },
+    .{ "fail_over_mac", IFLA_BOND.FAIL_OVER_MAC },
+    .{ "resend_igmp", IFLA_BOND.RESEND_IGMP },
+    .{ "num_peer_notif", IFLA_BOND.NUM_PEER_NOTIF },
+    .{ "peer_notif_delay", IFLA_BOND.PEER_NOTIF_DELAY },
+    .{ "all_slaves_active", IFLA_BOND.ALL_SLAVES_ACTIVE },
+    .{ "lp_interval", IFLA_BOND.LP_INTERVAL },
+    .{ "packets_per_slave", IFLA_BOND.PACKETS_PER_SLAVE },
+    .{ "tlb_dynamic_lb", IFLA_BOND.TLB_DYNAMIC_LB },
+};
+
+comptime {
+    // A member without an attribute would be dropped in silence.
+    std.debug.assert(@typeInfo(Bond).@"struct".field_names.len == bond_attrs.len);
+    std.debug.assert(@typeInfo(BondInfo).@"struct".field_names.len == bond_attrs.len);
+}
 
 /// "gre", "gretap" and "erspan" over IPv4 (4-byte addresses). The lower device is
 /// `LinkAddSpec.parent`, sent as `IFLA_GRE_LINK`. A key sets the
@@ -1096,16 +1189,18 @@ pub fn encodeVrf(gpa: Allocator, list: *std.ArrayList(u8), v: Vrf) BuildError!vo
 }
 
 pub fn encodeBond(gpa: Allocator, list: *std.ArrayList(u8), b: Bond) BuildError!void {
-    if (b.mode == null and b.miimon == null and b.updelay == null and b.downdelay == null and
-        b.min_links == null and b.xmit_hash_policy == null and b.lacp_rate == null) return;
+    var any = false;
+    inline for (bond_attrs) |m| any = any or @field(b, m[0]) != null;
+    if (!any) return;
     const d = try dataBegin(gpa, list);
-    if (b.mode) |m| try codec.appendAttrU8(gpa, list, IFLA_BOND.MODE, @backingInt(m));
-    if (b.miimon) |v| try codec.appendAttrU32(gpa, list, IFLA_BOND.MIIMON, v);
-    if (b.updelay) |v| try codec.appendAttrU32(gpa, list, IFLA_BOND.UPDELAY, v);
-    if (b.downdelay) |v| try codec.appendAttrU32(gpa, list, IFLA_BOND.DOWNDELAY, v);
-    if (b.xmit_hash_policy) |v| try codec.appendAttrU8(gpa, list, IFLA_BOND.XMIT_HASH_POLICY, v);
-    if (b.min_links) |v| try codec.appendAttrU32(gpa, list, IFLA_BOND.MIN_LINKS, v);
-    if (b.lacp_rate) |v| try codec.appendAttrU8(gpa, list, IFLA_BOND.AD_LACP_RATE, v);
+    inline for (bond_attrs) |m| if (@field(b, m[0])) |v| switch (@TypeOf(v)) {
+        BondMode => try codec.appendAttrU8(gpa, list, m[1], @backingInt(v)),
+        bool => try putBool(gpa, list, m[1], v),
+        u8 => try codec.appendAttrU8(gpa, list, m[1], v),
+        u16 => try codec.appendAttrU16(gpa, list, m[1], v),
+        u32 => try codec.appendAttrU32(gpa, list, m[1], v),
+        else => comptime unreachable,
+    };
     try codec.nestEnd(list, d);
 }
 
@@ -1299,6 +1394,9 @@ pub const NetkitPolicy = enum(u32) { forward = 0, blackhole = 2 };
 
 pub const NetkitScrub = enum(u32) { none = 0, default = 1 };
 
+/// `NETKIT_DEVICE_PAIR` / `NETKIT_DEVICE_SINGLE` (Linux 7.1).
+pub const NetkitPairing = enum(u32) { pair = 0, single = 1 };
+
 /// "netkit": a BPF-programmable device pair (`ip link add … type netkit
 /// [mode l2|l3] [peer name N]`). Both ends are created by the one request.
 pub const Netkit = struct {
@@ -1311,6 +1409,10 @@ pub const Netkit = struct {
     peer_scrub: ?NetkitScrub = null,
     headroom: ?u16 = null,
     tailroom: ?u16 = null,
+    /// `.single`: one device without a peer (Linux 7.1; an older kernel ignores
+    /// the attribute and makes a pair). It has no peer settings and no
+    /// `policy` but `.forward`: `error.InvalidKindData` otherwise.
+    pairing: ?NetkitPairing = null,
 };
 
 pub fn encodeIp6Gre(gpa: Allocator, list: *std.ArrayList(u8), g: Ip6Gre, link: ?u32) BuildError!void {
@@ -1394,6 +1496,9 @@ pub fn encodeBareudp(gpa: Allocator, list: *std.ArrayList(u8), b: Bareudp) Build
 /// the same shape as veth's `VETH_INFO_PEER`.
 pub fn encodeNetkit(gpa: Allocator, list: *std.ArrayList(u8), n: Netkit) BuildError!void {
     if (n.peer) |p| if (p.len == 0 or p.len > 15) return error.InvalidName;
+    // The kernel's own rule; it answers EOPNOTSUPP.
+    if (n.pairing == .single and (n.peer != null or n.scrub != null or n.peer_scrub != null or
+        n.peer_policy != null or (n.policy orelse .forward) != .forward)) return error.InvalidKindData;
     const d = try dataBegin(gpa, list);
     if (n.mode) |m| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.MODE, @backingInt(m));
     if (n.peer) |p| {
@@ -1409,6 +1514,7 @@ pub fn encodeNetkit(gpa: Allocator, list: *std.ArrayList(u8), n: Netkit) BuildEr
     if (n.peer_scrub) |v| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.PEER_SCRUB, @backingInt(v));
     if (n.headroom) |v| try codec.appendAttrU16(gpa, list, IFLA_NETKIT.HEADROOM, v);
     if (n.tailroom) |v| try codec.appendAttrU16(gpa, list, IFLA_NETKIT.TAILROOM, v);
+    if (n.pairing) |v| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.PAIRING, @backingInt(v));
     try codec.nestEnd(list, d);
 }
 
@@ -1459,6 +1565,26 @@ pub const BondInfo = struct {
     min_links: u32 = 0,
     xmit_hash_policy: u8 = 0,
     lacp_rate: u8 = 0,
+    /// These three are false on a kernel that does not have the option yet.
+    lacp_strict: bool = false,
+    coupled_control: bool = false,
+    broadcast_neighbor: bool = false,
+    lacp_active: bool = false,
+    ad_select: u8 = 0,
+    /// The kernel sends these two to a reader with `CAP_NET_ADMIN` only.
+    ad_actor_sys_prio: u16 = 0,
+    ad_user_port_key: u16 = 0,
+    /// Interface index; 0 when there is none.
+    primary: u32 = 0,
+    primary_reselect: u8 = 0,
+    fail_over_mac: u8 = 0,
+    resend_igmp: u32 = 0,
+    num_peer_notif: u8 = 0,
+    peer_notif_delay: u32 = 0,
+    all_slaves_active: bool = false,
+    lp_interval: u32 = 0,
+    packets_per_slave: u32 = 0,
+    tlb_dynamic_lb: bool = false,
 };
 
 /// The options of a bridge device (`ip -d link show br0`). Times are the
@@ -1608,6 +1734,8 @@ pub const NetkitInfo = struct {
     peer_scrub: u32 = 0,
     headroom: u16 = 0,
     tailroom: u16 = 0,
+    /// A `NetkitPairing` value.
+    pairing: u32 = 0,
 };
 
 /// `struct can_bittiming` (linux/can/netlink.h), 8 × u32.
@@ -1759,16 +1887,18 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
     }
     if (eql(kind, "bond")) {
         var v: BondInfo = .{};
-        while (try it.next()) |a| switch (a.type) {
-            IFLA_BOND.MODE => v.mode = try a.asU8(),
-            IFLA_BOND.MIIMON => v.miimon = try a.asU32(),
-            IFLA_BOND.UPDELAY => v.updelay = try a.asU32(),
-            IFLA_BOND.DOWNDELAY => v.downdelay = try a.asU32(),
-            IFLA_BOND.MIN_LINKS => v.min_links = try a.asU32(),
-            IFLA_BOND.XMIT_HASH_POLICY => v.xmit_hash_policy = try a.asU8(),
-            IFLA_BOND.AD_LACP_RATE => v.lacp_rate = try a.asU8(),
-            else => {},
-        };
+        while (try it.next()) |a| {
+            inline for (bond_attrs) |m| if (a.type == m[1]) {
+                const f = &@field(v, m[0]);
+                f.* = switch (@TypeOf(f.*)) {
+                    bool => try readBool(a),
+                    u8 => try a.asU8(),
+                    u16 => try a.asU16(),
+                    u32 => try a.asU32(),
+                    else => comptime unreachable,
+                };
+            };
+        }
         return .{ .bond = v };
     }
     if (eql(kind, "bridge")) {
@@ -1938,6 +2068,7 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             IFLA_NETKIT.PEER_SCRUB => v.peer_scrub = try a.asU32(),
             IFLA_NETKIT.HEADROOM => v.headroom = try a.asU16(),
             IFLA_NETKIT.TAILROOM => v.tailroom = try a.asU16(),
+            IFLA_NETKIT.PAIRING => v.pairing = try a.asU32(),
             else => {},
         };
         return .{ .netkit = v };
