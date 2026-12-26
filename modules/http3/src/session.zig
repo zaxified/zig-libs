@@ -164,6 +164,7 @@ pub fn Session(comptime T: type) type {
     return struct {
         const Self = @This();
 
+        /// Tags may be added: a `switch` over it in a program wants an `else`.
         pub const Event = union(enum) {
             /// The peer's SETTINGS.
             settings: PeerSettings,
@@ -192,7 +193,8 @@ pub fn Session(comptime T: type) type {
             read_abandoned: transport.StreamCode,
             /// The session ended the stream: the peer broke a rule, or time ran out.
             failed: transport.StreamCode,
-            /// An HTTP datagram of the request `id`, once. `payload` is valid until the next `next`. Comes behind the
+            /// An HTTP datagram of the request `id`, once. What arrived before the end of the peer's side is told before
+            /// `.end`; after a `.reset` what was not told yet may be dropped. `payload` is valid until the next `next`. Comes behind the
             /// events of the streams, so at a server after the `.head`; at a client it may come before it.
             datagram: struct { id: StreamId, payload: []const u8 },
             /// Client: another request may be possible.
@@ -697,6 +699,12 @@ pub fn Session(comptime T: type) type {
                 return .can_request;
             }
             while (true) {
+                // In front of the streams what is for a request already known: it is told before what its stream
+                // says next, which may be its end.
+                switch (s.takeDatagram(q, .known)) {
+                    .event => |event| return event,
+                    .again, .none => {},
+                }
                 while (s.pick()) |i| {
                     const st = s.streams.items[i];
                     if (s.advance(q, st)) |event| return event;
@@ -707,7 +715,7 @@ pub fn Session(comptime T: type) type {
                     }
                 }
                 // Behind the streams, so that the head of a request is read before its datagrams.
-                switch (s.takeDatagram(q)) {
+                switch (s.takeDatagram(q, .all)) {
                     .event => |event| return event,
                     // A request was ended by it, and its `.failed` is to be told.
                     .again => {},
@@ -729,7 +737,8 @@ pub fn Session(comptime T: type) type {
         const Taken = union(enum) { event: Event, again, none };
 
         /// Datagrams of the transport until one is for a request that takes it (RFC 9297 section 2.1).
-        fn takeDatagram(s: *Self, q: *T) Taken {
+        /// `.known` stops at a datagram of a request that does not take it (yet), and leaves it.
+        fn takeDatagram(s: *Self, q: *T, which: enum { known, all }) Taken {
             if (comptime !T.caps.datagrams) return .none;
             if (!s.limits.datagrams or s.closed != null) return .none;
             while (q.peekDatagram()) |bytes| {
@@ -749,6 +758,7 @@ pub fn Session(comptime T: type) type {
                 const id: StreamId = @fromBackingInt(@as(u62, @intCast(r.value)) * 4);
                 const st = s.find(id);
                 const kind: Datagrams = if (st) |x| (if (x.read_over) .refused else x.datagrams) else .refused;
+                if (which == .known and kind != .open) return .none;
                 switch (kind) {
                     .open => {
                         s.datagram_in.clearRetainingCapacity();
@@ -759,8 +769,9 @@ pub fn Session(comptime T: type) type {
                     },
                     .none => {
                         q.consumeDatagram();
-                        s.fail(q, st.?, code.datagram_error);
-                        return .again;
+                        // A cancellation of the peer's making, and counted as every such one.
+                        s.refuse(q, st.?, code.datagram_error);
+                        return if (s.closed != null) .none else .again;
                     },
                     .undecided, .refused => q.consumeDatagram(),
                 }
@@ -784,6 +795,8 @@ pub fn Session(comptime T: type) type {
                     return .{ .stopped = .{ .id = id, .code = c } };
                 }
                 s.flush(q, st);
+                // A write may have found the peer's stop: it is told now, and no event comes for it.
+                if (st.stop_code != null) continue;
                 s.takeAside(q, st);
                 if (st.abandon_code) |c| {
                     st.abandon_code = null;

@@ -447,7 +447,7 @@ pub const Exchange = struct {
         const x: *Exchange = @ptrCast(@alignCast(ctx));
         x.acquire();
         defer x.release();
-        return x.datagram_max;
+        return if (x.datagram_max) |most| @min(most, x.datagrams.?.octets) else null;
     }
 
     fn datagramSend(ctx: *anyopaque, _: u62, bytes: []const u8) datagram.SendError!void {

@@ -15,6 +15,9 @@ pub const Options = struct {
     queue: u16 = 32,
     /// Payload octets held at once.
     octets: u32 = 64 * 1024,
+    /// Server: the most octets of datagrams received and not yet read, of all requests of one connection; over it
+    /// the oldest of the connection go.
+    connection_octets: u32 = 1 << 20,
 };
 
 pub const SendError = error{
@@ -34,7 +37,7 @@ pub const ReceiveError = error{
     Closed,
     /// The wait was canceled.
     Canceled,
-    /// The datagram is longer than the buffer. It stays.
+    /// The datagram is longer than the buffer: it is dropped, and the next call gives the next one.
     BufferTooSmall,
 };
 
@@ -74,7 +77,9 @@ pub const Datagrams = struct {
 
 /// A queue of copies, bounded in number and octets. The octets are wiped before they are freed.
 pub const Queue = struct {
-    items: std.Deque([]u8) = .empty,
+    const Item = struct { bytes: []u8, seq: u64 = 0 };
+
+    items: std.Deque(Item) = .empty,
     octets: usize = 0,
 
     pub fn len(q: *const Queue) usize {
@@ -90,32 +95,39 @@ pub const Queue = struct {
         if (!q.fits(o, bytes.len)) return error.Full;
         const copy = try gpa.dupe(u8, bytes);
         errdefer gpa.free(copy);
-        try q.items.pushBack(gpa, copy);
+        try q.items.pushBack(gpa, .{ .bytes = copy });
         q.octets += copy.len;
     }
 
     /// As `push`, but the oldest make room. What can never fit is dropped.
-    pub fn pushDropping(q: *Queue, gpa: Allocator, o: Options, bytes: []const u8) void {
+    /// `seq` says when it came, among the queues that share a bound.
+    pub fn pushDropping(q: *Queue, gpa: Allocator, o: Options, bytes: []const u8, seq: u64) void {
         if (bytes.len > o.octets or o.queue == 0) return;
         while (!q.fits(o, bytes.len)) q.drop(gpa);
         // Without memory it is lost, as a datagram may be.
-        q.push(gpa, o, bytes) catch {};
+        q.push(gpa, o, bytes) catch return;
+        q.items.backPtr().?.seq = seq;
+    }
+
+    /// The `seq` of the oldest.
+    pub fn oldest(q: *const Queue) ?u64 {
+        return if (q.items.front()) |x| x.seq else null;
     }
 
     pub fn front(q: *const Queue) ?[]u8 {
-        return q.items.front();
+        return if (q.items.front()) |x| x.bytes else null;
     }
 
     /// Takes the oldest out: the caller owns it, and gives it to `free` or back with `putBack`.
     pub fn take(q: *Queue) ?[]u8 {
-        const item = q.items.popFront() orelse return null;
+        const item = (q.items.popFront() orelse return null).bytes;
         q.octets -= item.len;
         return item;
     }
 
     /// In front again. It was in the queue a moment ago, so there is room in its memory.
     pub fn putBack(q: *Queue, gpa: Allocator, item: []u8) void {
-        q.items.pushFront(gpa, item) catch return free(gpa, item);
+        q.items.pushFront(gpa, .{ .bytes = item }) catch return free(gpa, item);
         q.octets += item.len;
     }
 
@@ -128,10 +140,13 @@ pub const Queue = struct {
         free(gpa, q.take() orelse return);
     }
 
-    /// The oldest into `buf`; null when there is none. One that does not fit stays.
+    /// The oldest into `buf`; null when there is none. One that does not fit is dropped.
     pub fn read(q: *Queue, gpa: Allocator, buf: []u8) error{BufferTooSmall}!?[]u8 {
         const item = q.front() orelse return null;
-        if (item.len > buf.len) return error.BufferTooSmall;
+        if (item.len > buf.len) {
+            q.drop(gpa);
+            return error.BufferTooSmall;
+        }
         const out = buf[0..item.len];
         @memcpy(out, item);
         q.drop(gpa);
@@ -151,7 +166,7 @@ pub const Queue = struct {
 
 const testing = std.testing;
 
-test "a queue of datagrams holds what its bounds allow, gives up the oldest, and keeps one that does not fit the buffer" {
+test "a queue of datagrams holds what its bounds allow, gives up the oldest, and drops one that does not fit the buffer" {
     const gpa = testing.allocator;
     var q: Queue = .{};
     defer q.deinit(gpa);
@@ -162,16 +177,20 @@ test "a queue of datagrams holds what its bounds allow, gives up the oldest, and
     try q.push(gpa, o, "cd");
     try testing.expectError(error.Full, q.push(gpa, o, ""));
     // The oldest go until there is room.
-    q.pushDropping(gpa, o, "12345678");
+    q.pushDropping(gpa, o, "12345678", 0);
     try testing.expectEqual(1, q.len());
     try testing.expectEqual(8, q.octets);
     // Longer than all of it: dropped itself, and nothing else is.
-    q.pushDropping(gpa, o, "123456789");
+    q.pushDropping(gpa, o, "123456789", 0);
     try testing.expectEqual(1, q.len());
     var small: [4]u8 = undefined;
-    try testing.expectError(error.BufferTooSmall, q.read(gpa, &small));
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("12345678", (try q.read(gpa, &buf)).?);
+    // One that does not fit the buffer does not stand in the way of the next.
+    try q.push(gpa, o, "123456");
+    try q.push(gpa, o, "7");
+    try testing.expectError(error.BufferTooSmall, q.read(gpa, &small));
+    try testing.expectEqualStrings("7", (try q.read(gpa, &buf)).?);
     try testing.expectEqual(@as(?[]u8, null), try q.read(gpa, &buf));
     try q.push(gpa, o, "x");
     try q.push(gpa, o, "y");

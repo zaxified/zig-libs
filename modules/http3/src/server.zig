@@ -55,6 +55,7 @@ pub const Turn = enum {
 };
 
 /// A response that stays open (`ResponseWriter.detach`), by the id of its stream.
+/// Tags may be added: a `switch` over it in a program wants an `else`.
 pub const DetachedEvent = union(enum) {
     /// `Detached.push` may be called for it, from any task.
     open: u62,
@@ -63,7 +64,9 @@ pub const DetachedEvent = union(enum) {
     gone: u62,
     /// A push said `error.WouldBlock`, and there is room now for as many octets as it had: push again. Once for
     /// that push, and for the latest one if several said it; a push of as much that succeeds meanwhile takes the
-    /// event away. Never after `gone`. Another push may take the room first.
+    /// event away. Never after `gone`. Another push may take the room first. A push that was refused wakes
+    /// nobody: what was pushed before it has to be flushed, or the event waits for something else to happen.
+    /// Only a refused `push` asks for it, not a `writable` that said little.
     room: u62,
 };
 
@@ -169,6 +172,9 @@ pub const InitError = error{
     /// `Options.dispatcher` is null, or lets no handler run.
     DispatcherRequired,
 };
+
+/// The most datagrams kept of a request that no handler has begun.
+const waiting_datagrams = 4;
 
 /// What every stream may stage or hold unread, however much the others do.
 pub const min_share = 4 * 1024;
@@ -319,6 +325,10 @@ pub fn ServerConnection(comptime T: type) type {
         attentive: bool = false,
         /// The most a datagram takes, its stream's prefix included; null when none can be sent.
         dg_max: ?usize = null,
+        /// Octets received in datagrams and not yet read, of all streams; and the number of the last one. Guarded by
+        /// the gate, both.
+        dg_held: usize = 0,
+        dg_seq: u64 = 0,
         /// Some record has datagrams to send.
         dg_waiting: bool = false,
 
@@ -380,7 +390,10 @@ pub fn ServerConnection(comptime T: type) type {
             Core.drain(c);
             std.debug.assert(c.jobs.count() == 0);
             // `leave` gave their blocks back, and nobody stages for a stream that ended.
-            for (c.outs.items) |o| c.gpa.destroy(o);
+            for (c.outs.items) |o| {
+                o.deinit(c.gpa);
+                c.gpa.destroy(o);
+            }
             c.outs.deinit(c.gpa);
             c.jobs.deinit(c.gpa);
             c.session.deinit();
@@ -505,22 +518,45 @@ pub fn ServerConnection(comptime T: type) type {
                     c.dg_waiting = c.dg_waiting or d.out.len() != 0;
                     continue;
                 }
-                while (d.out.take()) |item| {
-                    c.gate.unlock();
-                    const result = c.session.sendDatagram(q, @fromBackingInt(o.id), item);
-                    c.gate.lock();
-                    result catch |err| switch (err) {
-                        error.QueueFull => {
-                            d.out.putBack(c.gpa, item);
-                            c.dg_waiting = true;
-                            return;
-                        },
-                        // Lost, as a datagram may be.
-                        else => {},
-                    };
-                    datagram.Queue.free(c.gpa, item);
-                }
+                if (!c.sendQueued(q, o, d)) return;
             }
+        }
+
+        /// The datagrams that wait to be sent for `o`, whose head is out. With the gate held, which is let go around
+        /// each. False: the transport has no room.
+        fn sendQueued(c: *Self, q: *T, o: *Out, d: *Dgrams) bool {
+            while (d.out.take()) |item| {
+                c.gate.unlock();
+                const result = c.session.sendDatagram(q, @fromBackingInt(o.id), item);
+                c.gate.lock();
+                result catch |err| switch (err) {
+                    error.QueueFull => {
+                        d.out.putBack(c.gpa, item);
+                        c.dg_waiting = true;
+                        return false;
+                    },
+                    // Lost, as a datagram may be.
+                    else => {},
+                };
+                datagram.Queue.free(c.gpa, item);
+            }
+            return true;
+        }
+
+        /// In front of the end of the response: nothing may follow that. What the transport has no room for is lost.
+        fn drainBeforeEnd(c: *Self, q: *T, o: *Out) void {
+            if (comptime !T.caps.datagrams) return;
+            if (c.opts.datagrams == null) return;
+            c.gate.lock();
+            defer c.gate.unlock();
+            if (o.dg) |d| _ = c.sendQueued(q, o, d);
+        }
+
+        fn hasDatagrams(c: *Self, o: *Out) bool {
+            if (comptime !T.caps.datagrams) return false;
+            c.gate.lock();
+            defer c.gate.unlock();
+            return if (o.dg) |d| d.out.len() != 0 else false;
         }
 
         /// A datagram of the peer for the handler of `o`.
@@ -529,10 +565,32 @@ pub fn ServerConnection(comptime T: type) type {
             c.gate.lock();
             defer c.gate.unlock();
             // Nobody is left who would read it.
-            if (o.ended or o.detached or !c.jobs.contains(id)) return;
+            const job = c.jobs.getPtr(id) orelse return;
+            if (o.ended or o.detached) return;
             const d = c.dgrams(o) orelse return;
-            d.in.pushDropping(c.gpa, c.opts.datagrams.?, bytes);
+            var bounds = c.opts.datagrams.?;
+            // Who knows when a handler comes for it: a few are kept until then.
+            if (!job.dispatched) bounds.queue = @min(bounds.queue, waiting_datagrams);
+            const before = d.in.octets;
+            c.dg_seq += 1;
+            d.in.pushDropping(c.gpa, bounds, bytes, c.dg_seq);
+            c.dg_held = c.dg_held - before + d.in.octets;
+            while (c.dg_held > bounds.connection_octets) c.dropOldestDatagram();
             c.moved = true;
+        }
+
+        /// With the gate held, and some octets held.
+        fn dropOldestDatagram(c: *Self) void {
+            var queue: ?*datagram.Queue = null;
+            var seq: u64 = std.math.maxInt(u64);
+            for (c.outs.items) |o| if (o.dg) |d| if (d.in.oldest()) |n| if (n < seq) {
+                seq = n;
+                queue = &d.in;
+            };
+            const in = queue.?;
+            const before = in.octets;
+            in.drop(c.gpa);
+            c.dg_held -= before - in.octets;
         }
 
         /// With the gate held. Null without memory.
@@ -546,7 +604,8 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// The datagrams of the request `req`, which this connection serves: an extended CONNECT other than a
         /// WebSocket, with `Options.datagrams`. Null otherwise. For the handler, on its own task; good until it
-        /// returns.
+        /// returns. `maxSize` null and `send` saying `Unsupported`: the client takes none, or its SETTINGS are not
+        /// here yet (a request may overtake them).
         pub fn datagramsOf(req: *const http.Server.Request) ?datagram.Datagrams {
             if (comptime !T.caps.datagrams) return null;
             if (req.protocol != .h3) return null;
@@ -569,7 +628,7 @@ pub fn ServerConnection(comptime T: type) type {
             c.gate.lock();
             defer c.gate.unlock();
             const most = c.dg_max orelse return null;
-            return most -| varint.len(id / 4);
+            return @min(most -| varint.len(id / 4), c.opts.datagrams.?.octets);
         }
 
         fn datagramSend(ptr: *anyopaque, id: u62, bytes: []const u8) datagram.SendError!void {
@@ -612,7 +671,12 @@ pub fn ServerConnection(comptime T: type) type {
             c.gate.lock();
             defer c.gate.unlock();
             const o = c.find(id) orelse return error.Closed;
-            if (o.dg) |d| if (try d.in.read(c.gpa, buf)) |bytes| return .{ .one = bytes };
+            if (o.dg) |d| {
+                const before = d.in.octets;
+                // Also a datagram that does not fit `buf` leaves the queue.
+                defer c.dg_held -= before - d.in.octets;
+                if (try d.in.read(c.gpa, buf)) |bytes| return .{ .one = bytes };
+            }
             if (c.gate.gone.load(.acquire) or o.ended) return error.Closed;
             if (o.request_over) return .over;
             return .{ .none = c.gate.ticket() };
@@ -662,6 +726,7 @@ pub fn ServerConnection(comptime T: type) type {
                     continue;
                 }
                 _ = c.outs.orderedRemove(i);
+                if (o.dg) |d| c.dg_held -= d.in.octets;
                 o.deinit(c.gpa);
                 c.gpa.destroy(o);
             }
@@ -1021,7 +1086,8 @@ pub fn ServerConnection(comptime T: type) type {
             }
             if (o.send_head != 0) {
                 const alone = o.sending.items.len == o.send_head;
-                const last = alone and o.send_fin and o.send_tail.items.len == 0;
+                // Datagrams go behind the head and before the end, so the end waits for them.
+                const last = alone and o.send_fin and o.send_tail.items.len == 0 and !c.hasDatagrams(o);
                 var fields: [max_head_fields]qpack.Field = undefined;
                 const list = unpack(o.sending.items[0..o.send_head], &fields);
                 c.session.sendHead(q, sid, list, last, c.now) catch |err| return c.refused(q, o, err);
@@ -1032,6 +1098,7 @@ pub fn ServerConnection(comptime T: type) type {
                 budget.* -|= o.sent;
                 if (last) return c.finished(o);
             }
+            if (o.send_fin and o.head_given) c.drainBeforeEnd(q, o);
             const rest_of = o.sending.items[o.sent..];
             const incremental = if (c.session.priorityOf(sid)) |p| p.incremental else false;
             const offer = @min(rest_of.len, @max(1, budget.*), if (incremental) piece else rest_of.len);
@@ -1398,7 +1465,9 @@ pub fn ServerConnection(comptime T: type) type {
             c.gate.lock();
             defer c.gate.unlock();
             const o = c.openDetached(id) orelse return error.StreamGone;
-            if (bytes.len > c.opts.max_staged_stream) return error.Overloaded;
+            // What there can never be room for: waiting would not help.
+            const cap: usize = @max(1, c.opts.max_staged_stream);
+            if (bytes.len > c.opts.max_staged_stream or bytes.len > @min(cap, @max(@as(usize, c.opts.max_staged), @min(cap, min_share)))) return error.Overloaded;
             if (bytes.len > c.room(o)) {
                 o.wanted = std.math.lossyCast(u32, bytes.len);
                 return error.WouldBlock;

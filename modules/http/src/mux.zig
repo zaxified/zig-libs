@@ -63,7 +63,8 @@ pub const Detached = struct {
     }
 
     /// How many body octets `push` could send on `id` right now, zero when
-    /// the stream is gone.
+    /// the stream is gone. Asking is all it does: a protocol that tells of room
+    /// does so after a refused `push`, not after a small answer here.
     pub fn writable(d: Detached, id: u62) usize {
         return d.vtable.writable(d.ptr, id);
     }

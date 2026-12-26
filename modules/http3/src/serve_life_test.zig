@@ -1353,7 +1353,7 @@ test "only the drivers of the engine know sockets, UDP and the endpoint of QUIC"
         .{ .name = "capsule.zig", .text = @embedFile("capsule.zig") },
     };
     // (HTTP datagrams of RFC 9297 are a matter of HTTP, and these files speak of them.)
-    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "UdpSocket", "packet", "quic.Connection" };
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "UdpSocket", "max_udp", "connection.Datagram", "packet", "quic.Connection" };
     for (sources) |source| for (words) |word| {
         if (std.mem.eql(u8, source.name, "carrier.zig") and std.mem.eql(u8, word, "quic.Connection")) continue;
         var lines = std.mem.splitScalar(u8, source.text, '\n');

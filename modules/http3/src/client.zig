@@ -290,6 +290,7 @@ pub const Client = struct {
     }
 
     fn check(o: *const Options) error{InvalidOptions}!void {
+        if (o.datagrams) |d| if (d.queue == 0) return error.InvalidOptions;
         const n = &o.connections;
         if (o.workers == 0 or o.workers > 256 or o.buffer == 0 or n.max == 0 or n.max_stream_window == 0 or
             n.max_connection_window == 0) return error.InvalidOptions;

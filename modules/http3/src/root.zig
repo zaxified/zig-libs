@@ -73,6 +73,7 @@ test {
     _ = @import("client_life_test.zig");
     _ = @import("client_find_test.zig");
     _ = @import("client_datagram_test.zig");
+    _ = @import("datagram_bounds_test.zig");
     _ = @import("client_dns_test.zig");
     _ = @import("client_pool_test.zig");
     _ = @import("client_trailer_test.zig");
