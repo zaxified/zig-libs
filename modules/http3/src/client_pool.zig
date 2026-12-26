@@ -693,7 +693,7 @@ pub fn Pool(comptime E: type) type {
                     x.acquire();
                     defer x.release();
                     if (x.datagrams) |o| {
-                        x.datagrams_in.pushDropping(p.gpa, o, d.payload);
+                        x.datagrams_in.pushDropping(p.gpa, o, d.payload, 0);
                         x.ring();
                     }
                 },

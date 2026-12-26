@@ -216,7 +216,7 @@ fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.Detach
 ```
 
 A push that said `error.WouldBlock` is answered by `.room` once there is room for as much again, so nothing has to be
-tried blindly.
+tried blindly. `flush` what was pushed before it: a refusal wakes nobody. A push that can never fit says `Overloaded`.
 
 **WebSockets** (RFC 9220) are off. With `.http = .{ .websocket = true, … }` the handler of HTTP/1.1 takes them here too
 (`websocket.accept` of the module `websocket`, whose README has one program for all three protocols), and
@@ -226,7 +226,8 @@ above, of which a connection may have 8.
 **Other protocols of extended CONNECT** (RFC 9220) are named: `.http = .{ .connect_protocols = &.{"chat"}, … }`. The
 handler finds the name in `req.connect_protocol`, accepts with `try rw.upgrade("chat")` and has both directions of the
 stream from `req.upgraded(rw).?`; a protocol that is not named gets 501. A client asks by
-`.upgrade = .{ .protocol = "chat" }` of `http.Client`.
+`.upgrade = .{ .protocol = "chat" }` of `http.Client`. Over HTTP/2 the server
+takes `websocket` only, so a client that falls back to TCP gets 501 for another name.
 
 **HTTP datagrams** (RFC 9297) of such a request are asked for on each side: `.http = .{ .datagrams = .{}, … }` in the
 server's options, `.datagrams = .{}` in the client's. A handler takes them with `server.datagrams(req)`, the caller of the
@@ -235,7 +236,16 @@ client with `client.datagrams(&response)`; both give null when this side did not
 ```zig
 const d = server.datagrams(req) orelse return; // after `rw.upgrade`
 var buf: [1500]u8 = undefined;
-while (try d.receive(&buf)) |payload| try d.send(payload);
+while (true) {
+    const payload = (d.receive(&buf) catch |err| switch (err) {
+        error.BufferTooSmall => continue, // that one is gone, the next may fit
+        else => return err,
+    }) orelse break;
+    d.send(payload) catch |err| switch (err) {
+        error.QueueFull, error.TooLarge => {}, // lost, as a datagram may be
+        else => return err,
+    };
+}
 ```
 
 A datagram is in one packet or not sent (`maxSize`), may be lost, and is dropped, oldest first, when the reader is slow;
@@ -243,10 +253,20 @@ A datagram is in one packet or not sent (`maxSize`), may be lost, and is dropped
 in capsules (`http3.capsule.writeDatagram`, `nextDatagram`), which both ends have to agree on; `capsule-protocol: ?1`
 is the header that says so. WebSockets have no datagrams.
 
+What was sent before a side ended its part of the request arrives before the end, as far as the path keeps the order:
+UDP may not, and a datagram behind the end of its stream is dropped. After a reset what waits may be dropped. `receive`
+has no deadline: it ends with the peer's end, the connection, or a cancel of the task; the peer's end is seen only when
+the stream's octets have been read or fit the window. `send` saying `Unsupported` at a server may also mean that the
+client's SETTINGS are not there yet.
+
 **0-RTT** is off. With `.early_data = .{}` (and `tls.tickets`) a client that comes back may send requests in its first
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
+
+**With datagrams** one client can make the server hold, besides what follows, 1 MiB of datagrams nobody has read for
+each connection (`datagrams.connection_octets`; the oldest go), 4 of a request that waits for a handler. A client holds
+up to `datagrams.octets` (64 KiB) for each such request it has open.
 
 **What one client can make the server hold** of request bodies nobody has read: `connections.max_connection_window`
 (16 MiB) in the transport, plus `http.max_unread` (1 MiB), at once and for all its requests together. Each request

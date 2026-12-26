@@ -393,6 +393,7 @@ pub const Server = struct {
 
     fn check(o: *const Options) error{InvalidOptions}!void {
         const h = &o.http;
+        if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
         if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {

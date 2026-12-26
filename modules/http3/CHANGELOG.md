@@ -11,7 +11,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `Server.datagrams(req)`, `client.Options.datagrams` with `Client.datagrams(&response)`, `http3.capsule` for the same over
   the stream, `error_code.datagram_error`. Off by default. **BREAKING** for who drives `session.Session` or writes a
   transport: the event union has the new tag `datagram` (with `session.Limits.datagrams`), `transport.Caps` has
-  `datagrams`, false by default, and with it four functions to implement.
+  `datagrams`, false by default, and with it four functions to implement. A server holds at most
+  `datagram.Options.connection_octets` unread for a connection.
+- **2026-12-26** — **Fix:** a `STOP_SENDING` that a write inside `Session.next` found first was never told, and a
+  detached response stayed until `write_timeout`. A `Detached.push` that can never fit (`max_staged` below
+  `max_staged_stream`) says `Overloaded` instead of `WouldBlock`.
 - **2026-12-26** — **ADDED (server): extended CONNECT of any protocol the server names** (RFC 9220): `server.Options.connect_protocols`.
   A handler sees `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways; a protocol not named
   gets 501. Empty by default. The client could ask for any name already (`RequestOptions.upgrade`).

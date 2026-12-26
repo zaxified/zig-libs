@@ -132,7 +132,11 @@ H3_DATAGRAM_ERROR, a stream the peer may not open with H3_ID_ERROR; for a stream
 dropped; for a request that gives datagrams no meaning (any but an extended CONNECT other than a WebSocket, or a CONNECT
 refused) the stream ends with H3_DATAGRAM_ERROR. A request has one queue each way (`datagram.Options`: 32 datagrams and
 64 KiB): a full one refuses what is sent (`QueueFull`) and drops the oldest of what is received, so a slow reader has the
-newest. `Server` and `Client` offer QUIC datagrams and say the setting only with `Options.datagrams`; without it
+newest. What a server holds received and unread is bounded for the connection too (`connection_octets`, 1 MiB, the
+oldest of the connection go), and a request no handler has begun keeps 4. A client has no bound beside its requests'
+queues: it opened them. The end waits for what was queued in front of it: what arrived before the peer's end is told
+before `.end`, a server sends queued datagrams before its FIN (what the transport has no room for then is lost), and
+after a reset what was not told may be dropped. A request killed for a stray datagram counts in `limits.resets`. `Server` and `Client` offer QUIC datagrams and say the setting only with `Options.datagrams`; without it
 nothing is allocated and nothing changes on the wire. `capsule` reads and writes the capsule protocol (section 3) over a
 tunnel's stream, for a peer or a path without datagrams; the module does not choose between the two.
 
@@ -276,6 +280,7 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
 | … by a running handler that takes nothing and holds back less than `max_unread`, over a transport with `per_stream_backpressure` | **not covered** | if that shuts the window all streams share, bodies of the others wait until the handler reads or returns: see below |
 | … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
+| datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun | the oldest dropped |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
 | a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took | reset |
 | a client that never acknowledges a whole answer | `delivery_timeout` 300 s from the end | reset |
@@ -988,6 +993,7 @@ over a kernel's QUIC sockets has to answer these.
 - **A server over QUIC sockets of the kernel**, a second `Options.Engine`, when a kernel has them.
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it
   holds.
-- **Datagrams** (2026-12-26): no wait for room to send (`QueueFull` is the answer); no interoperability run against
+- **Datagrams** (2026-12-26): `receive` takes no deadline; a detached response has none and there is no `on_datagram`;
+  one that comes before its request or before the 2xx is dropped (RFC 9297 would allow a short wait); no wait for room to send (`QueueFull` is the answer); no interoperability run against
   another implementation; speed not measured.
 - Server push: not asked for, and nghttp3 has none.
