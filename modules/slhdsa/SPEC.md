@@ -6,7 +6,7 @@
 
 **Scope:** parity — FIPS 205 as shipped in liboqs 0.16.0 (slhdsa-c) (surveyed 2026-09-30, gaps closed 2026-10-11; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-07-18 · mutation 2026-12-04 (223/227, 4 eq) · src e0f4cb97098ecd6e
+**Audit:** review 2026-07-18 · mutation 2026-12-26 (265/270, 5 eq) · src 7a334b410dd53608
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; both verify harnesses at scale 10 = 20,000 runs (a run is up to five verifications of a 17 KiB signature), SLHDSA_FUZZ) · ct 2026-09-09 (ctgrind; `prf` 9 in-file since Zig 0.17.0, 2026-10-18, was 8: `xmssPkFromSig`'s auth-path direction test on `idx_leaf` at one more unrolled address -- the index is fixed by R, which the signature publishes) · panic 2026-10-30 (sweep + blind review: nothing to fix (every verify total); pin tests only)
 
@@ -185,6 +185,10 @@ Run: `scripts/modtest slhdsa`; fuzz: `SLHDSA_FUZZ=<runs>[,<first seed>]`
   and the ACVP vectors pin them) and the stack burns (visible only to the ReleaseFast probe). One test came out of
   it, in `src/kat_test.zig`: a 255-byte context through `signPrehashDigest` / `verifyPrehashDigest`, and a
   signature over a wrong-length digest built with `signInternal`, which `verifyPrehashDigest` must refuse.
+- **Delta mutation 2026-12-26 (the four-way SHAKE walks: `shake4.zig` and their use in `engine.zig`):** 43 mutants,
+  42 killed (1 of them by hanging), 1 equivalent, 0 open, by the tests that were there. Equivalent: the shortcut for a
+  WOTS+ chain already at its end in `wotsTops` (on a lane it takes no step and is stored unchanged). The dispatch on
+  the hash family is `comptime` and has no mutant.
 - **Delta audit 2026-12-04 (src since the 2026-11-20 whole-module run, base 5d18e4086):** test-only. The diff adds `stackprobe2_test.zig` and extends `stackprobe_test.zig` (dead-stack probes and the burn-presence check); no production line changed, so no mutants were generated. The card's counts are carried and its `src` refreshed.
 
 ## Performance

@@ -1756,3 +1756,125 @@ test "SubjectPublicKeyInfo parameters: what each algorithm accepts and refuses" 
         }
     }
 }
+
+// ── edges a delta mutation run found untested ───────────────────────────────
+
+test "a certificate already on the path is not its own issuer again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const c = try testChain(&g, .{});
+    // The self-signed root is presented and nothing is trusted: the walk ends
+    // at it instead of following it into itself.
+    const presented = [_]chain_mod.CertDer{ c.presented[0], c.presented[1], c.roots[0] };
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &presented, &.{}, .{ .now_sec = certgen.t_now }));
+}
+
+test "an issuer whose subjectKeyIdentifier is not the authorityKeyIdentifier asked for is not tried" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const root_name = try g.name("Root");
+    const int_name = try g.name("Inter");
+    const k_root = certgen.key(0x61);
+    const k_int = certgen.key(0x62);
+    const ski_oid = [_]u8{ 0x55, 0x1d, 0x0e };
+    const aki_oid = [_]u8{ 0x55, 0x1d, 0x23 };
+    const ca: []const []const u8 = &.{ try g.extCa(null), try g.extKuCa() };
+    const ski_a = try g.extension(&ski_oid, false, try g.tlv(0x04, &.{"aaaa"}));
+    const aki_b = try g.extension(&aki_oid, false, try g.seq(&.{try g.tlv(0x80, &.{"bbbb"})}));
+    const root = try g.cert(.{ .subject = root_name, .issuer = root_name, .key = &k_root, .signer = &k_root, .exts = &.{ ca[0], ca[1], ski_a } });
+    const inter = try g.cert(.{ .subject = int_name, .issuer = root_name, .key = &k_int, .signer = &k_root, .exts = ca });
+    const inter_b = try g.cert(.{ .subject = int_name, .issuer = root_name, .key = &k_int, .signer = &k_root, .exts = &.{ ca[0], ca[1], aki_b } });
+    const inter_ski = try g.cert(.{ .subject = int_name, .issuer = root_name, .key = &k_int, .signer = &k_root, .exts = &.{ ca[0], ca[1], ski_a } });
+    const leaf = try g.cert(.{ .subject = try g.name("leaf"), .issuer = int_name, .key = &certgen.key(0x65), .signer = &k_int, .exts = &.{try g.extKuLeaf()} });
+    const leaf_b = try g.cert(.{ .subject = try g.name("leaf"), .issuer = int_name, .key = &certgen.key(0x65), .signer = &k_int, .exts = &.{ try g.extKuLeaf(), aki_b } });
+    const opts: chain_mod.Options = .{ .now_sec = certgen.t_now };
+    // Control.
+    _ = try chain_mod.verifyChain(testing.allocator, &.{ leaf, inter }, &.{root}, opts);
+    // The anchor's identifier is not the one the intermediate asks for.
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &.{ leaf, inter_b }, &.{root}, opts));
+    // Nor the intermediate's the one the leaf asks for.
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &.{ leaf_b, inter_ski }, &.{root}, opts));
+}
+
+/// What `verifySignedBy` is given when the signed object is a certificate.
+fn signedData(cert: []const u8) !chain_mod.SignedData {
+    const outer = try extensions.parseElement(cert, 0);
+    const tbs = try extensions.parseElement(cert, outer.slice.start);
+    const version = try extensions.parseElement(cert, tbs.slice.start);
+    const serial = try extensions.parseElement(cert, version.slice.end);
+    const inner_alg = try extensions.parseElement(cert, serial.slice.end);
+    const issuer = try extensions.parseElement(cert, inner_alg.slice.end);
+    const alg = try extensions.parseElement(cert, tbs.slice.end);
+    const oid = try extensions.parseElement(cert, alg.slice.start);
+    const sig = try extensions.parseElement(cert, alg.slice.end);
+    return .{
+        .buffer = cert,
+        .message_slice = .{ .start = outer.slice.start, .end = tbs.slice.end },
+        .signature_slice = .{ .start = sig.slice.start + 1, .end = sig.slice.end },
+        .sig_alg_oid = cert[oid.slice.start..oid.slice.end],
+        .sig_alg_params = if (oid.slice.end == alg.slice.end) null else cert[oid.slice.end..alg.slice.end],
+        .issuer_slice = issuer.slice,
+    };
+}
+
+/// `cert` with an octet behind it, counted as part of the signature.
+fn longerSignature(gpa: std.mem.Allocator, cert: []const u8) !struct { []u8, chain_mod.SignedData } {
+    const buf = try gpa.alloc(u8, cert.len + 1);
+    @memcpy(buf[0..cert.len], cert);
+    buf[cert.len] = 0;
+    var data = try signedData(cert);
+    data.buffer = buf;
+    data.signature_slice.end += 1;
+    return .{ buf, data };
+}
+
+test "verifySignedBy, ML-DSA: the set, the issuer name and the signature length" {
+    const gpa = testing.allocator;
+    const data = try signedData(mldsa.leaf44);
+    try chain_mod.verifySignedBy(data, mldsa.inter44);
+    try testing.expectError(error.CertificateSignatureAlgorithmMismatch, chain_mod.verifySignedBy(data, mldsa.inter65));
+    try testing.expectError(error.CertificateIssuerMismatch, chain_mod.verifySignedBy(data, mldsa.root44));
+    const buf, const long = try longerSignature(gpa, mldsa.leaf44);
+    defer gpa.free(buf);
+    try testing.expectError(error.CertificateSignatureInvalidLength, chain_mod.verifySignedBy(long, mldsa.inter44));
+}
+
+test "verifySignedBy, SLH-DSA: the set, the key and signature lengths, the signature" {
+    const gpa = testing.allocator;
+    const data = try signedData(slh.leaf_sha2);
+    try chain_mod.verifySignedBy(data, slh.inter_sha2);
+    const fast = try renameAlgorithm(gpa, slh.inter_sha2, &oid_slh_sha2_128s, &oid_slh_sha2_128f);
+    defer gpa.free(fast);
+    try testing.expectError(error.CertificateSignatureAlgorithmMismatch, chain_mod.verifySignedBy(data, fast));
+    // Both sides claim a set with a 48-octet key; the key has 32.
+    const oid_192s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x16 };
+    const wide = try renameAlgorithm(gpa, slh.inter_sha2, &oid_slh_sha2_128s, &oid_192s);
+    defer gpa.free(wide);
+    var as_192 = data;
+    as_192.sig_alg_oid = &oid_192s;
+    try testing.expectError(error.CertificatePublicKeyInvalid, chain_mod.verifySignedBy(as_192, wide));
+    const buf, const long = try longerSignature(gpa, slh.leaf_sha2);
+    defer gpa.free(buf);
+    try testing.expectError(error.CertificateSignatureInvalidLength, chain_mod.verifySignedBy(long, slh.inter_sha2));
+    // The last octet of the signature.
+    buf[slh.leaf_sha2.len - 1] ^= 1;
+    var damaged = data;
+    damaged.buffer = buf;
+    try testing.expectError(error.CertificateSignatureInvalid, chain_mod.verifySignedBy(damaged, slh.inter_sha2));
+}
+
+test "verifySignedBy refuses a certificate of another name, RSA-PSS and P-521 too" {
+    const pss = try signedData(&fx.inter_pss);
+    try chain_mod.verifySignedBy(pss, &fx.root_pss);
+    try testing.expectError(error.CertificateIssuerMismatch, chain_mod.verifySignedBy(pss, &fx.inter_pss));
+    const p521 = try signedData(@embedFile("data/p521/leaf521.der"));
+    try chain_mod.verifySignedBy(p521, @embedFile("data/p521/inter521.der"));
+    try testing.expectError(error.CertificateIssuerMismatch, chain_mod.verifySignedBy(p521, @embedFile("data/p521/root521.der")));
+}
+
+test "verifyMlDsaLink applies the subject's validity" {
+    try testing.expectError(error.CertificateNotYetValid, chain_mod.verifyMlDsaLink(mldsa.leaf44, mldsa.inter44, 0));
+    try testing.expectError(error.CertificateExpired, chain_mod.verifyMlDsaLink(mldsa.leaf44, mldsa.inter44, std.math.maxInt(i64)));
+}

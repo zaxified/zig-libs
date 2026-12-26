@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 (surveyed 2026-10-13; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-10-30 · mutation 2026-12-15 (119/130, 11 eq) · src 35a354b1f2046d35
+**Audit:** review 2026-10-30 · mutation 2026-12-26 (148/163, 15 eq) · src 927dd90b900723d7
 
 **Hardening:** fuzz 2026-12-26 (100,000 runs clean on the s2n-bignum paths, P384_FUZZ, 4 jobs × 25,000; 200,000 on 2026-10-13) · ct 2026-12-26 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file, native and `cpu=x86_64`; positive control `vartime` flags 9) · panic 2026-10-30 (sweep + blind review: nothing to fix (DER max already covers 48×0xff); pin tests only)
 
@@ -244,6 +244,14 @@ generate/fromSecretKey/sign/ecdh/mul in ReleaseFast: green.
 - **Source re-pin 2026-12-04 (no run):** since the 2026-11-25 mutation run the only change under `src/` is test code: the new probe file `stackprobe2_test.zig` (the `io` key generators on a deterministic `std.Io` double) and its import in `root.zig`'s test block. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 - **Delta mutation 2026-12-15** (the barrier of 2026-12-14: `ct.blackBox`, `Mont.condSub`): 14 mutants, 13 killed (12 `FAIL (TestExpectedEqual)`: a wrong mask, borrow chain, select arm or initial borrow changes the reduced value), 1 equivalent (`d1[1] ^ d2[1]` for `|`: the two overflow flags are never both set), and the barrier itself: dropping the asm (`blackBox` returning `x`) keeps every value, so no functional test can see it, and ctgrind kills it (applied by hand: ReleaseFast `mul` 0 -> 39 in-file contexts, `keygen` 0 -> 4, `sign` 0 -> 8, `ecdh` 0 -> 39). No new test.
+- **Delta mutation 2026-12-26** (the s2n-bignum wiring around the assembly: the backend dispatch in `group.zig`,
+  `mulCtS2n`, `fromS2nCt`, `toJacobianPlain`, `mulBaseS2n`, `mulDoubleS2n`, `limbs`, `mulVt`, `mulPublic`,
+  `doubleBaseVt`, `Jac.fromPlain`, `Fe.toPlain`/`fromPlain`): 33 mutants, 29 killed, 4 equivalent, 0 open. One test
+  added: on every backend the identity comes out as (0 : y : 0) with y != 0, (0 : 1 : 0) from the wrapped routines,
+  and is refused as a public input (two survivors). Equivalent: two backend choices that differ in speed only, and
+  two parts of the G test that no other curve point can satisfy. Not mutated: the generated `s2n_p384.zig` and the
+  asm operand lists (no mutants in assembly), comptime dispatch, the test-only backend switch, the `secureZero`
+  defers, and `mulCtZig`, whose code only moved.
 
 ## Performance
 

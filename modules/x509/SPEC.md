@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — thirteen chains Go 1.26.8 accepts and this module refuses, each on an RFC 5280 rule: a subject DN or a SAN directoryName outside a permitted, or inside an excluded, directoryName subtree (§4.2.1.10, §6.1.3 (b)/(c); Go does not process directoryName constraints — OpenSSL does), and an empty extendedKeyUsage on the leaf or an intermediate (§4.2.1.12 `SIZE (1..MAX)`; Go reads it as no restriction); out of 1,939 cases `zig build interop-x509` judges against Go (395 corpus + 1,544 generated), the others agree (test `lead: directoryName constraints and an empty extendedKeyUsage …`, `src/data/s2/leads.bin`) (measured 2026-10-26) · feature — a critical nameConstraints with a directoryName subtree is processed; Go refuses every such chain as an unhandled critical extension (two rows of the same run) (measured 2026-10-26)
 
-**Audit:** review 2026-12-04 · mutation 2026-12-04 (177/192, 15 eq) · src 3d0acb0f4e18841a
+**Audit:** review 2026-12-04 · mutation 2026-12-26 (247/263, 16 eq) · src 0f4ff69a3e759085
 
 **Hardening:** fuzz 2026-10-11 (200,000-run budget per harness clean, X509_FUZZ, incl. `x509-names` and `x509-policy`) · ct n/a — public certificate verification (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: trust anchors and `verifySignedBy`'s issuer reached std's parser unvalidated (an RSA key header longer than the key read past it), now through `validateForStdParse`; the duplicate-extension check capped at `max_extensions` (128); `policyMappings` work charged to a new `max_steps`; >4 GiB buffers refused before std's u32 offsets; X509_FUZZ 200,000 runs clean after it)
 
@@ -543,6 +543,12 @@ does not look at the serial. CRL entries keep their by-value match (redundant ze
 - **Source re-pin 2026-12-23 (no run, `e76d61716db68325` → `3d0acb0f4e18841a`):** `policy.zig`'s two string tables changed their type to `keyedhash.StringMap` and a test was added; a type declaration has no mutant.
 - **Delta mutation 2026-11-25:** 30 mutants, 30 killed, 0 open. Five first survived; new tests cover the serial tag in
   `safe.zig` and multi-candidate chain diagnostics.
+- **Delta mutation 2026-12-26 (the 2026-12-25 competitor delta in `chain.zig` and `extensions.zig`: distrusted keys,
+  the AlgorithmIdentifier parameters, the value tiling of extensions, `parseNameConstraints`, and the functions around
+  them):** 71 mutants, 70 killed, 1 equivalent, 0 open. 26 survived the suite; 9 new tests kill 25 of them
+  (`verifySignedBy` for every family, issuer selection by key identifier and along a path, the value parsers on a wrong
+  type). Equivalent: the test that a `nameConstraints` member ends inside its SEQUENCE (the SEQUENCE ends with the
+  value, and no element is read past the value).
 - **Delta audit 2026-12-04 (subject-side PQ fallback, commit 7805ade20: `partialSubjectParsed`, `offsetsIn`, the catch in `verifyLink`):** independent read-only review the same day (no HIGH/MEDIUM). 26 mutants: the guard `toStd() == null` (negated, forced true), the catch arm (returns the error instead of the fallback; the `else` arm rescuing every other error), each field of the placeholder `Parsed` (issuer slice swapped/empty, signature and message slices off at either end/empty, signature algorithm fixed to another ECDSA or to an RSA one, the unmapped-OID default, `not_before`/`not_after` zeroed or maxed) and `offsetsIn` start/end +-1; 23 killed, 3 equivalent. Seven first survived: three new tests killed four (the leaf's own window at each end, edited in the leaf only because the fixture chain shares one window; a non-OID commonName type in the P-384 intermediate must keep std's `CertificateFieldHasWrongDataType`; an unknown signature OID on the intermediate must keep `CertificateHasUnrecognizedObjectId` instead of the fallback's `Unsupported`). Equivalent: `subject_slice`, `pub_key_slice` and `version` of the placeholder (`verifyParsed` and `Parsed.verify` read only `issuer()`, the validity window, the signature algorithm, `message()` and `signature()` from the subject argument). Note: for a PQ-key subject the `else` arm is unreachable by construction (`parseShape` repeats every std step that precedes the key OID, so std's only possible failure there is the unrecognized key OID); the `else` mutant is killed through a classical-key subject.
 
 ## Anchoring

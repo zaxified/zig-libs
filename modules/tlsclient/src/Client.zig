@@ -5355,6 +5355,75 @@ test "writeHandshakeRecords: over 2^14 - 1 bytes splits into records with sequen
     try std.testing.expectEqualSlices(u8, &payload, got[0..n]);
 }
 
+test "KeyUpdate: one that does not fit the output stays due" {
+    var input: Reader = .fixed("");
+    var out_buf: [min_buffer_len]u8 = undefined;
+    var dw: Writer.Discarding = .init(&out_buf);
+    var c = testAppClient(&input, &dw.writer, &.{}, &.{});
+    c.key_update_pending.store(true, .release);
+    // Room for a small record, not for a KeyUpdate and one after it.
+    var small: [40]u8 = undefined;
+    const prepared = prepareCiphertextRecord(&c, &small, "x", .application_data);
+    try std.testing.expectEqual(0, prepared.ciphertext_end);
+    try std.testing.expectEqual(0, prepared.cleartext_len);
+    try std.testing.expect(c.key_update_pending.load(.acquire));
+}
+
+test "a TLS 1.2 record of more than 2^14 octets after the handshake is record_overflow, before it is opened" {
+    for ([_]struct { n: u16, err: ReadError }{
+        .{ .n = max_plaintext_len, .err = error.TlsBadRecordMac },
+        .{ .n = max_plaintext_len + 1, .err = error.TlsRecordOverflow },
+    }) |case| {
+        // Explicit nonce, `n` octets of ciphertext and a tag, all zero.
+        var rec: [5 + 8 + max_plaintext_len + 1 + 16]u8 = @splat(0);
+        const len = 5 + 8 + @as(usize, case.n) + 16;
+        rec[0..3].* = .{ @backingInt(tls.ContentType.application_data), 3, 3 };
+        mem.writeInt(u16, rec[3..5], @intCast(len - 5), .big);
+        var input: Reader = .fixed(rec[0..len]);
+        var out_buf: [min_buffer_len]u8 = undefined;
+        var dw: Writer.Discarding = .init(&out_buf);
+        var read_buf: [max_ciphertext_len]u8 = undefined;
+        var c = testAppClient(&input, &dw.writer, &.{}, &read_buf);
+        c.tls_version = .tls_1_2;
+        c.application_cipher = .{ .AES_128_GCM_SHA256 = .{ .tls_1_2 = .{
+            .client_write_MAC_key = .{},
+            .server_write_MAC_key = .{},
+            .client_write_key = @splat(3),
+            .server_write_key = @splat(4),
+            .client_write_IV = @splat(5),
+            .server_write_IV = @splat(6),
+            .client_salt = @splat(7),
+        } } };
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(@as(?ReadError, case.err), c.read_err);
+    }
+}
+
+test "TLS 1.2 record limit: an unbuffered writer is told too, whichever slice is the one not sent" {
+    var input: Reader = .fixed("");
+    var out_buf: [min_buffer_len]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    for ([_][]const []const u8{ &.{"cd"}, &.{ "ab", "cd" } }) |data| {
+        var c = testAppClient(&input, &out, &.{}, &.{});
+        c.tls_version = .tls_1_2;
+        c.application_cipher = .{ .AES_128_GCM_SHA256 = .{ .tls_1_2 = .{
+            .client_write_MAC_key = .{},
+            .server_write_MAC_key = .{},
+            .client_write_key = @splat(3),
+            .server_write_key = @splat(4),
+            .client_write_IV = @splat(5),
+            .server_write_IV = @splat(6),
+            .client_salt = @splat(7),
+        } } };
+        c.write_seq = tls12_record_limit;
+        var slices: [2][]const u8 = undefined;
+        @memcpy(slices[0..data.len], data);
+        try std.testing.expectError(error.WriteFailed, c.writer.writeVec(slices[0..data.len]));
+        try std.testing.expectEqual(@as(?WriteError, error.RecordLimit), c.write_err);
+        try std.testing.expectEqual(0, out.end);
+    }
+}
+
 /// A TLS 1.3 client past its handshake (AES-128-GCM, fixed keys) writing
 /// into `output` from `write_buffer` and decrypting into `read_buffer`.
 fn testAppClient(input: *Reader, output: *Writer, write_buffer: []u8, read_buffer: []u8) Client {

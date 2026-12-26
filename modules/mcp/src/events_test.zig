@@ -1472,3 +1472,546 @@ test "model: whatever the order of emits, polls and full transports, a client mi
         try testing.expectEqual(emitted, seen[0]);
     }
 }
+
+// ── edges a delta mutation run found untested ───────────────────────────────
+
+test "cursor epochs start at random, and an object serves one server, a server one object" {
+    const gpa = testing.allocator;
+    var a: Events = try .init(gpa, testing.io, .{});
+    defer a.deinit();
+    var b: Events = try .init(gpa, testing.io, .{});
+    defer b.deinit();
+    try testing.expect(a.next_epoch != b.next_epoch);
+    var one = mcp.Server.init(gpa, .{ .name = "t", .version = "1" });
+    defer one.deinit();
+    var two = mcp.Server.init(gpa, .{ .name = "t", .version = "1" });
+    defer two.deinit();
+    try a.attach(&one);
+    try testing.expectError(error.AlreadyAttached, a.attach(&two));
+    try testing.expectError(error.AlreadyAttached, b.attach(&one));
+}
+
+test "removeType and terminate leave other types alone; the longest line grows with the longest name" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    const none = r.events.maxLineBytes();
+    try r.events.addType(simple);
+    try testing.expectEqual(none + 6, r.events.maxLineBytes());
+    try r.events.addType(.{ .name = "other", .description = "d" });
+    try testing.expectEqual(none + 6 * 5, r.events.maxLineBytes());
+    _ = try r.send(0, null, "1", "events/stream", "\"name\":\"other\"");
+    // What the other stream still lacks is not sent by an `emit` of this type.
+    r.channels[0].room = 0;
+    try testing.expectEqual(0, try r.emit("other", "{}"));
+    r.channels[0].room = std.math.maxInt(usize);
+    try testing.expectEqual(0, try r.emit("x", "{}"));
+    try testing.expectEqual(0, try r.events.terminate(r.sink(), "x", ev.forbidden("no"), null));
+    try testing.expect(r.events.removeType(r.sink(), "x", .removed));
+    try testing.expectEqual(1, r.events.subscriptionCount());
+}
+
+test "an event exactly as old as the ring and the client allow is still there" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .ring_age_ms = 1000 });
+    defer r.deinit();
+    try r.events.addType(simple);
+    _ = try r.emit("x", "{}");
+    r.advance(1000);
+    const got = try r.poll("\"name\":\"x\",\"cursor\":\"e0000000000000abc.0\"");
+    try testing.expectEqual(1, std.mem.count(u8, got, "eventId"));
+    try testing.expect(std.mem.find(u8, got, "\"truncated\":false") != null);
+}
+
+test "a heartbeat_ms below the floor is raised to it, and no client is granted more" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .heartbeat_ms = 1000 });
+    defer r.deinit();
+    try r.events.addType(simple);
+    try testing.expect(std.mem.find(u8, try r.stream("\"name\":\"x\""), "\"heartbeatMs\":5000") != null);
+    r.events.options.heartbeat_ms = 30_000;
+    try testing.expect(std.mem.find(u8, try r.send(1, null, "1", "events/stream", "\"name\":\"x\",\"heartbeatMs\":60000"), "\"heartbeatMs\":30000") != null);
+}
+
+test "opening a stream: expired leases make room, a failed first write leaves nothing" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .max_subscriptions = 1, .lease_ms = 1000 });
+    defer r.deinit();
+    var gate: Gate = .{};
+    try r.events.addType(gate.hooked());
+    _ = try r.poll("\"name\":\"x\"");
+    r.advance(1000);
+    // No `tick` ran: the request itself ends the lease.
+    try testing.expect(std.mem.find(u8, try r.stream("\"name\":\"x\""), "events/active") != null);
+    try testing.expect(r.events.cancelStream(0, "1"));
+
+    r.channels[0].room = 0;
+    try testing.expectError(error.WriteFailed, r.stream("\"name\":\"x\""));
+    try testing.expectEqual(0, r.events.subscriptionCount());
+
+    // The first line fits, the replay behind it does not.
+    r.channels[0].room = std.math.maxInt(usize);
+    _ = try r.emit("x", "{}");
+    r.channels[0].room = 250;
+    try testing.expectError(error.WriteFailed, r.stream("\"name\":\"x\",\"cursor\":\"e0000000000000abc.0\""));
+    try testing.expectEqual(0, r.events.subscriptionCount());
+}
+
+test "a new stream of an emit-fed type replays nothing without a cursor" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(simple);
+    _ = try r.emit("x", "{}");
+    const got = try r.stream("\"name\":\"x\"");
+    try testing.expectEqual(0, std.mem.count(u8, got, "eventId"));
+    try testing.expectEqual(1000, r.events.tick(r.sink()));
+    try testing.expectEqualStrings("", r.took(0)[got.len..]);
+}
+
+test "forgetPeer ends the streams of that peer only" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(simple);
+    _ = try r.send(0, null, "1", "events/stream", "\"name\":\"x\"");
+    _ = try r.send(1, null, "1", "events/stream", "\"name\":\"x\"");
+    r.server.forgetPeer(1);
+    try testing.expectEqual(1, r.events.subscriptionCount());
+}
+
+test "events/list: a push-only type without push is not listed, and poll is offered only by who has it" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(.{ .name = "pushed", .description = "d", .poll = false });
+    const with = try r.send(0, null, "1", "events/list", "");
+    try testing.expect(std.mem.find(u8, with, "\"delivery\":[\"push\"]") != null);
+    r.server.push = false;
+    try testing.expect(std.mem.find(u8, try r.send(0, null, "1", "events/list", ""), "pushed") == null);
+}
+
+test "eventsListChanged is not granted by a server without events" {
+    var server = mcp.Server.init(testing.allocator, .{ .name = "t", .version = "1" });
+    defer server.deinit();
+    server.push = true;
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try server.handleMessageAs("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscriptions/listen\",\"params\":{\"notifications\":{\"eventsListChanged\":true}," ++ meta_2026 ++ "}}", &aw.writer, 0, null);
+    try testing.expect(std.mem.find(u8, aw.written(), "eventsListChanged") == null);
+}
+
+test "parameters a request cannot have" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(simple);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const answer = try r.events.answerPoll(arena.allocator(), .{ .integer = 1 }, null);
+    try testing.expectEqualStrings("Invalid params", answer.refused.message);
+    const long: [ev.max_cursor_len + 1]u8 = @splat('e');
+    try testing.expect(std.mem.find(u8, try r.poll("\"name\":\"x\",\"cursor\":\"" ++ long ++ "\""), "Invalid cursor") != null);
+    try testing.expect(std.mem.find(u8, try r.poll("\"name\":\"x\",\"maxEvents\":-1.0"), "Invalid maxEvents") != null);
+}
+
+test "text that only looks like a cursor of this ring is not a position in it" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(simple);
+    for (0..12) |_| _ = try r.emit("x", "{}");
+    const own = try r.poll("\"name\":\"x\",\"cursor\":\"e0000000000000abc.1\"");
+    try testing.expect(std.mem.find(u8, own, "\"truncated\":false") != null);
+    for ([_][]const u8{
+        "e0000000000000abc.000000000000000000001",
+        "x0000000000000abc.1",
+        "e0000000000000abc 1",
+        "e00000000000_0abc.1",
+        "e0000000000000abc.1_0",
+        "e0000000000000abc.+1",
+    }) |cursor| {
+        var buf: [128]u8 = undefined;
+        const got = try r.poll(try std.mem.print(&buf, "\"name\":\"x\",\"cursor\":\"{s}\"", .{cursor}));
+        try testing.expect(std.mem.find(u8, got, "\"truncated\":true") != null);
+        try testing.expectEqual(0, std.mem.count(u8, got, "eventId"));
+    }
+}
+
+test "leases: one per type; a renewed one keeps its id; a checked type suggests half the lease" {
+    const Seen = struct {
+        var ids: [4]u64 = undefined;
+        var n: usize = 0;
+        fn check(_: ?*anyopaque, c: *ev.Check) bool {
+            ids[n] = c.subscriber.id;
+            n += 1;
+            c.next = "c";
+            return true;
+        }
+        fn subscribe(_: ?*anyopaque, _: *const ev.Subscriber) ?mcp.ProtocolError {
+            return null;
+        }
+    };
+    Seen.n = 0;
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .lease_ms = 10_000 });
+    defer r.deinit();
+    try r.events.addType(.{ .name = "x", .description = "d", .check = Seen.check, .on_subscribe = Seen.subscribe });
+    try r.events.addType(.{ .name = "y", .description = "d", .check = Seen.check, .on_subscribe = Seen.subscribe });
+    try testing.expect(std.mem.find(u8, try r.poll("\"name\":\"x\""), "\"nextPollMs\":5000") != null);
+    _ = try r.poll("\"name\":\"x\"");
+    try testing.expectEqual(Seen.ids[0], Seen.ids[1]);
+    try testing.expect(Seen.ids[0] != 0);
+    _ = try r.poll("\"name\":\"y\"");
+    try testing.expectEqual(2, r.events.subscriptionCount());
+}
+
+test "a caller without a principal is not the one who has a name" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .max_per_principal = 1 });
+    defer r.deinit();
+    try r.events.addType(simple);
+    const alice: mcp.AuthInfo = .{ .subject = "alice" };
+    _ = try r.send(0, &alice, "1", "events/stream", "\"name\":\"x\"");
+    try testing.expect(std.mem.find(u8, try r.send(1, null, "1", "events/stream", "\"name\":\"x\""), "events/active") != null);
+}
+
+test "a check's cursor that is too long or not UTF-8 is an error" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    var s: Script = .{};
+    try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+    const long: [ev.max_cursor_len + 1]u8 = @splat('c');
+    for ([_][]const u8{ &long, "\xff" }) |next| {
+        s.next = next;
+        try testing.expect(std.mem.find(u8, try r.poll("\"name\":\"x\""), "no valid cursor") != null);
+    }
+    // Exactly as old as `maxAgeMs` allows is not too old.
+    const one = [_]ev.Event{.{ .id = "1", .data = "{}", .time_ms = spec_time - 1000 }};
+    s = .{ .events = &one, .next = "c" };
+    const got = try r.poll("\"name\":\"x\",\"cursor\":\"c\",\"maxAgeMs\":1000");
+    try testing.expectEqual(1, std.mem.count(u8, got, "eventId"));
+    try testing.expect(std.mem.find(u8, got, "\"truncated\":false") != null);
+}
+
+test "what a select function hands back is checked unless it is the event itself" {
+    const Change = struct {
+        fn select(_: ?*anyopaque, _: std.mem.Allocator, _: *const ev.Subscriber, e: *ev.Event) bool {
+            // The same start and a shorter end is not the same text.
+            if (std.mem.eql(u8, e.key, "data")) e.data = e.data[0 .. e.data.len - 1];
+            if (std.mem.eql(u8, e.key, "meta")) e.meta_json = e.meta_json[0 .. e.meta_json.len - 1];
+            // Another text of the same length.
+            if (std.mem.eql(u8, e.key, "other")) e.meta_json = "{\"b\":2}";
+            return true;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(.{ .name = "x", .description = "d", .select = Change.select });
+    _ = try r.stream("\"name\":\"x\"");
+    _ = r.took(0);
+    for ([_][]const u8{ "data", "meta" }) |key| {
+        try testing.expectEqual(0, try r.events.emit(r.sink(), "x", .{ .data = "{}", .meta_json = "{\"a\":1}", .key = key }));
+    }
+    try testing.expectEqualStrings("", r.took(0));
+    try testing.expectEqual(2, r.problems[@backingInt(ev.Problem.invalid)]);
+    try testing.expectEqual(1, try r.events.emit(r.sink(), "x", .{ .data = "{}", .meta_json = "{\"a\":1}", .key = "other" }));
+    try testing.expect(std.mem.find(u8, r.took(0), "\"b\":2") != null);
+}
+
+test "an event's bounds hold for the text given and for the compact one" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .max_event_bytes = 20 });
+    defer r.deinit();
+    try r.events.addType(simple);
+    // Over the limit as given, within it compact: the given one counts.
+    try testing.expectError(error.EventTooLarge, r.emit("x", "{                    }"));
+    try testing.expectError(error.EventTooLarge, r.events.emit(r.sink(), "x", .{ .data = "{                 }", .key = "ab" }));
+    // Within it as given, over it compact.
+    try testing.expectError(error.EventTooLarge, r.emit("x", "{\"a\":1e20}"));
+    // An empty `_meta` is none.
+    _ = try r.events.emit(r.sink(), "x", .{ .data = "{}", .meta_json = "{}" });
+    try testing.expectEqual(null, std.mem.find(u8, try r.poll("\"name\":\"x\",\"cursor\":\"e0000000000000abc.0\""), "\"data\":{},\"_meta\""));
+}
+
+test "JSON nested or wide beyond the server's bounds is not taken from the application either" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .max_event_bytes = 64 * 1024 });
+    defer r.deinit();
+    try r.events.addType(simple);
+    const depth = mcp.max_json_depth;
+    const deep = "{\"a\":" ++ @as([depth]u8, @splat('[')) ++ @as([depth]u8, @splat(']')) ++ "}";
+    try testing.expectError(error.InvalidEvent, r.emit("x", deep));
+    var wide: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer wide.deinit();
+    try wide.writer.writeByte('{');
+    for (0..1001) |i| try wide.writer.print("{s}\"{d}\":0", .{ if (i == 0) "" else ",", i });
+    try wide.writer.writeByte('}');
+    try testing.expectError(error.InvalidEvent, r.emit("x", wide.written()));
+    // An error's `data` nested too deep is left out; wrapping names it.
+    _ = try r.stream("\"name\":\"x\"");
+    _ = r.took(0);
+    _ = try r.events.terminate(r.sink(), "x", .{ .code = 1, .message = "m", .data_json = deep }, null);
+    try testing.expect(std.mem.find(u8, r.took(0), "\"message\":\"m\"}") != null);
+    _ = try r.stream("\"name\":\"x\"");
+    _ = r.took(0);
+    _ = try r.events.terminate(r.sink(), "x", .{ .code = 1, .message = "m", .data_json = "[1]", .wrap_data = "w" }, null);
+    try testing.expect(std.mem.find(u8, r.took(0), "\"data\":{\"w\":[1]}") != null);
+}
+
+test "authorize is repeated once an interval, and a tick says when" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .reauthorize_ms = 500 });
+    defer r.deinit();
+    var gate: Gate = .{};
+    try r.events.addType(.{ .name = "x", .description = "d", .authorize = Gate.authorize, .ctx = &gate });
+    _ = try r.stream("\"name\":\"x\"");
+    try testing.expectEqual(500, r.events.tick(r.sink()));
+    r.advance(500);
+    _ = r.events.tick(r.sink());
+    const asked = gate.asked;
+    r.advance(1);
+    try testing.expectEqual(499, r.events.tick(r.sink()));
+    try testing.expectEqual(asked, gate.asked);
+}
+
+test "a stream that passed over what it lacked is behind no more" {
+    const Gone = struct {
+        fn select(ctx: ?*anyopaque, _: std.mem.Allocator, _: *const ev.Subscriber, _: *ev.Event) bool {
+            const keep: *bool = @ptrCast(@alignCast(ctx.?));
+            return keep.*;
+        }
+    };
+    var keep = true;
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(.{ .name = "x", .description = "d", .select = Gone.select, .ctx = &keep });
+    _ = try r.stream("\"name\":\"x\",\"heartbeatMs\":5000");
+    r.channels[0].room = 0;
+    _ = try r.emit("x", "{}");
+    // By now it is not for this stream any more.
+    keep = false;
+    r.channels[0].room = std.math.maxInt(usize);
+    _ = r.events.tick(r.sink());
+    // Later one heartbeat does not fit, the next one does.
+    r.channels[0].room = 0;
+    r.advance(5000);
+    _ = r.events.tick(r.sink());
+    r.channels[0].room = std.math.maxInt(usize);
+    r.advance(1000);
+    _ = r.events.tick(r.sink());
+    r.advance(5000);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(1, r.events.subscriptionCount());
+    // And one that takes nothing from now on is let go.
+    r.channels[0].room = 0;
+    for (0..2) |_| {
+        r.advance(5000);
+        _ = r.events.tick(r.sink());
+    }
+    try testing.expectEqual(0, r.events.subscriptionCount());
+}
+
+test "an emit whose newest event is passed over does not count the stream" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(.{ .name = "x", .description = "d", .select = Pick.byTeam });
+    _ = try r.stream("\"name\":\"x\",\"arguments\":{\"team\":\"a\"}");
+    r.channels[0].room = 0;
+    try testing.expectEqual(0, try r.events.emit(r.sink(), "x", .{ .data = "{}", .key = "a" }));
+    r.channels[0].room = std.math.maxInt(usize);
+    _ = r.took(0);
+    try testing.expectEqual(0, try r.events.emit(r.sink(), "x", .{ .data = "{}", .key = "b" }));
+    try testing.expectEqual(1, std.mem.count(u8, r.took(0), "eventId"));
+}
+
+test "a call of tick is bounded by what it sends and what it only looks at" {
+    const Never = struct {
+        fn select(_: ?*anyopaque, _: std.mem.Allocator, _: *const ev.Subscriber, _: *ev.Event) bool {
+            return false;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(.{ .name = "x", .description = "d" });
+    try r.events.addType(.{ .name = "none", .description = "d", .select = Never.select });
+    var id_buf: [8]u8 = undefined;
+    // 24 streams of two events of 30 KB each: over 1 MiB of lines.
+    for (0..24) |i| _ = try r.send(0, null, try std.mem.print(&id_buf, "{d}", .{i}), "events/stream", "\"name\":\"x\"");
+    r.channels[0].room = 0;
+    const big = "{\"d\":\"" ++ @as([30_000]u8, @splat('a')) ++ "\"}";
+    for (0..2) |_| _ = try r.emit("x", big);
+    r.channels[0].room = std.math.maxInt(usize);
+    _ = r.took(0);
+    try testing.expectEqual(0, r.events.tick(r.sink()));
+    try testing.expect(std.mem.count(u8, r.took(0), "eventId") < 48);
+    while (r.events.tick(r.sink()) == 0) {}
+    for (0..24) |i| try testing.expect(r.events.cancelStream(0, try std.mem.print(&id_buf, "{d}", .{i})));
+
+    // 6 streams with 1000 events to pass over each: 256 counted for each.
+    for (0..6) |i| _ = try r.send(1, null, try std.mem.print(&id_buf, "{d}", .{i}), "events/stream", "\"name\":\"none\"");
+    r.channels[1].closed = true;
+    for (0..1000) |_| _ = try r.emit("none", "{}");
+    r.channels[1].closed = false;
+    try testing.expectEqual(0, r.events.tick(r.sink()));
+    while (r.events.tick(r.sink()) == 0) {}
+}
+
+test "what a check hands in counts into a tick's work, sent or not" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .check_interval_ms = 1000 });
+    defer r.deinit();
+    var s: Script = .{};
+    try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+    var id_buf: [8]u8 = undefined;
+    for (0..12) |i| _ = try r.send(0, null, try std.mem.print(&id_buf, "{d}", .{i}), "events/stream", "\"name\":\"x\"");
+    // Ten events without an id each: left out, 200 KB of them looked at.
+    const data = "{\"d\":\"" ++ @as([20_000]u8, @splat('a')) ++ "\"}";
+    const unusable: [10]ev.Event = @splat(.{ .data = data });
+    s = .{ .events = &unusable, .next = "c" };
+    r.advance(1000);
+    try testing.expectEqual(0, r.events.tick(r.sink()));
+    try testing.expect(s.calls <= 6);
+}
+
+test "a truncation that had no room is told once, and no check runs before it went out" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .check_interval_ms = 1000 });
+    defer r.deinit();
+    var s: Script = .{};
+    try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+    _ = try r.stream("\"name\":\"x\"");
+    _ = r.took(0);
+    s = .{ .next = "c1", .truncated = true };
+    r.channels[0].room = 0;
+    r.advance(1000);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(1, s.calls);
+    r.advance(5000);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(1, s.calls);
+    // It goes out, and the upstream is asked in the same call.
+    r.channels[0].room = std.math.maxInt(usize);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(2, s.calls);
+    try testing.expectEqual(1, std.mem.count(u8, r.took(0), "events/active"));
+}
+
+test "a line that could not be kept is read again later, not at once" {
+    for (0..200) |fail_at| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var r: Rig = undefined;
+        try r.init(failing.allocator(), .{ .check_interval_ms = 1000 });
+        defer r.deinit();
+        var s: Script = .{};
+        try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+        _ = try r.stream("\"name\":\"x\"");
+        s = .{ .next = "c1", .truncated = true };
+        r.channels[0].room = 0;
+        failing.fail_index = failing.alloc_index + fail_at;
+        r.advance(1000);
+        _ = r.events.tick(r.sink());
+        const done = !failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        const calls = s.calls;
+        r.advance(1);
+        _ = r.events.tick(r.sink());
+        try testing.expectEqual(calls, s.calls);
+        if (done) break;
+    }
+}
+
+test "what a slow client took is found again when the upstream cuts its pages elsewhere" {
+    const data = "{\"d\":\"" ++ @as([100]u8, @splat('a')) ++ "\"}";
+    const ab = [_]ev.Event{ .{ .id = "a", .data = data }, .{ .id = "b", .data = data }, .{ .id = "c", .data = data } };
+    const de = [_]ev.Event{ .{ .id = "d", .data = data }, .{ .id = "e", .data = data } };
+    // `has_more` false: from the start at once. True with room to ask for
+    // more: ask for more first. True with nothing left to ask for: from the start.
+    for ([_]struct { more: bool, page: usize, events: usize, ticks: usize }{
+        .{ .more = false, .page = 100, .events = 3, .ticks = 1 },
+        .{ .more = true, .page = 10, .events = 3, .ticks = 8 },
+        .{ .more = true, .page = 3, .events = 3, .ticks = 1 },
+    }) |case| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, .{ .default_poll_events = case.page, .check_interval_ms = 1000 });
+        defer r.deinit();
+        var s: Script = .{};
+        try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+        _ = try r.stream("\"name\":\"x\"");
+        _ = r.took(0);
+        // Room for two of the three.
+        s = .{ .events = ab[0..case.events], .next = "c1", .has_more = true };
+        r.channels[0].room = 700;
+        r.advance(1000);
+        _ = r.events.tick(r.sink());
+        try testing.expectEqual(2, std.mem.count(u8, r.took(0), "eventId"));
+        s = .{ .events = &de, .next = "c2", .has_more = case.more };
+        r.channels[0].room = std.math.maxInt(usize);
+        for (0..case.ticks) |_| _ = r.events.tick(r.sink());
+        const got = r.took(0);
+        try testing.expect(std.mem.find(u8, got, "\"eventId\":\"d\"") != null);
+    }
+}
+
+test "the number of events asked for follows what a client takes" {
+    for ([_]usize{ 10, 20_000 }) |size| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, .{ .default_poll_events = 10, .check_interval_ms = 1000 });
+        defer r.deinit();
+        var log: Log = .{ .n = 0, .size = size };
+        try r.events.addType(log.eventType());
+        _ = try r.stream("\"name\":\"x\",\"cursor\":\"0\"");
+        _ = r.took(0);
+        // Room for one line: the second of the page does not fit.
+        log.n = 60;
+        r.channels[0].room = size + 300;
+        r.advance(1000);
+        _ = r.events.tick(r.sink());
+        r.channels[0].room = std.math.maxInt(usize);
+        _ = r.took(0);
+        var handed = log.handed;
+        const checks = log.checks;
+        _ = r.events.tick(r.sink());
+        try testing.expectEqual(2, log.handed - handed);
+        var most: usize = 0;
+        for (0..40) |_| {
+            handed = log.handed;
+            _ = r.events.tick(r.sink());
+            most = @max(most, log.handed - handed);
+        }
+        // Small events: up to a whole page again. Large ones, where those two
+        // already are half a page's bytes: no more than was taken.
+        try testing.expectEqual(@as(usize, if (size == 10) 10 else 2), most);
+        try testing.expect(log.checks > checks);
+    }
+}
+
+test "a new checked stream is not asked again before its interval, and a kept line counts into a tick's work" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .check_interval_ms = 1000 });
+    defer r.deinit();
+    var s: Script = .{};
+    try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+    var id_buf: [8]u8 = undefined;
+    for (0..16) |i| _ = try r.send(0, null, try std.mem.print(&id_buf, "{d}", .{i}), "events/stream", "\"name\":\"x\"");
+    _ = r.took(0);
+    while (r.events.tick(r.sink()) == 0) {}
+    try testing.expectEqual(16, s.calls);
+    // A line of 30 KB kept for each.
+    const data = "{\"d\":\"" ++ @as([30_000]u8, @splat('a')) ++ "\"}";
+    const one = [_]ev.Event{.{ .id = "1", .data = data }};
+    s = .{ .events = &one, .next = "c" };
+    r.channels[0].room = 0;
+    r.advance(1000);
+    while (r.events.tick(r.sink()) == 0) {}
+    s = .{ .next = "c" };
+    r.channels[0].room = std.math.maxInt(usize);
+    try testing.expectEqual(0, r.events.tick(r.sink()));
+    const sent = std.mem.count(u8, r.took(0), "eventId");
+    try testing.expect(sent > 0 and sent < 16);
+}
