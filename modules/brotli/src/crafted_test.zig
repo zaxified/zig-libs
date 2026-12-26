@@ -284,6 +284,11 @@ test "crafted: a window over Options.max_window_bits is refused before anything 
     var in: std.Io.Reader = .fixed(w.bytes.items);
     var out: std.Io.Writer = .fixed(&buf);
     try testing.expectError(error.WindowTooLarge, brotli.decompressStream(none, &in, &out, limit));
+    var pull_in: std.Io.Reader = .fixed(w.bytes.items);
+    var pull: brotli.Decompressor = .init(testing.allocator, &pull_in, &.{}, limit);
+    defer pull.deinit();
+    try testing.expectError(error.ReadFailed, pull.reader.stream(&out, .unlimited));
+    try testing.expectEqual(@as(?brotli.Decompressor.Error, error.WindowTooLarge), pull.err);
     // At the limit, and by default, the stream is accepted.
     for ([_]brotli.Options{ .{ .max_window_bits = 24 }, .{} }) |opts| {
         const got = try brotli.decompress(testing.allocator, w.bytes.items, opts);
