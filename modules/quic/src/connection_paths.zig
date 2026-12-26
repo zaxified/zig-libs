@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! The addresses of a peer (RFC 9000 §8.2, §9). A connection sends on one path. A second one exists
-//! while a new address is proved, and lies in memory taken for that time.
+//! The paths of a connection (RFC 9000 §8.2, §9). It sends on one. A second one exists while a new
+//! address is proved, and lies in memory taken for that time.
 //!
 //! A server goes to a new address with the first packet that is authentic, has the highest number so
 //! far and says more than a probe does. It sends there at most three times what came from there, and
@@ -10,7 +10,8 @@
 //! so the peer wins against somebody who copies its packets and sends them from elsewhere (§9.3.3).
 //!
 //! What a peer can cause is a slot, never a queue: `max_paths` addresses, one answer for each, one
-//! validation. A client goes nowhere: its server has one address (§9).
+//! validation. A client never follows its server: that one has one address (§9). It moves by its own
+//! will (`migrate`): it takes the new path at once, proves it, and goes back if that fails.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -44,6 +45,7 @@ pub const Path = struct {
     /// most three times what it received.
     validated: bool,
     /// Its host has shown that, at another port, and the handshake is not over: no limit until it is.
+    /// At a client always: its server's address is the one it has had.
     trusted: bool = false,
     /// The connection began here, so its first Initial packets went here.
     began: bool = false,
@@ -281,9 +283,39 @@ pub fn idsChanged(c: *Connection, before: u62) void {
         } else if (c.remote_ids.spare()) |seq| {
             take(c, seq);
             p.theirs = seq;
-        } else remove(c, s, @intCast(i));
+        } else if (c.side == .server) remove(c, s, @intCast(i));
+        // A client keeps its way back, and `refill` gives it an ID when the server has sent one.
     };
     freeIfEmpty(c);
+    c.paths_changed +%= 1;
+}
+
+/// Client: a packet that came to `local`, addressed to `used` of ours. The path to return to, if it came on that
+/// one and not on the one in use. A client's two paths have the server's one address, so the local label
+/// tells them apart. A socket on a wildcard has one label for both: then the server does, which sends to each
+/// with another of our connection IDs (§9.5).
+pub fn older(c: *Connection, local: *const Address, used: ?u62) ?*Path {
+    if (c.side != .client) return null;
+    const s = c.side_paths orelse return null;
+    const p = &s.slots[s.fallback orelse return null].?;
+    if (!local.eql(&p.local)) return null;
+    if (!p.local.eql(&c.path.local)) return p;
+    // Without connection IDs of ours nothing tells them apart, and one socket serves both.
+    if (c.local_ids.len == 0) return null;
+    const seq = used orelse return null;
+    return if (p.ours == seq and c.path.ours != seq) p else null;
+}
+
+/// Client: the path to return to has lost its connection ID to the server's `retire_prior_to`. The next unused
+/// one is its.
+fn refill(c: *Connection) void {
+    if (c.side != .client) return;
+    const s = c.side_paths orelse return;
+    const p = &s.slots[s.fallback orelse return].?;
+    if (c.remote_ids.cidOf(p.theirs) != null) return;
+    const seq = c.remote_ids.spare() orelse return;
+    take(c, seq);
+    p.theirs = seq;
     c.paths_changed +%= 1;
 }
 
@@ -291,6 +323,7 @@ pub fn idsChanged(c: *Connection, before: u62) void {
 /// packet went to yet (§9.5), and gives its own up (`Remote.renewal`). Twice at most: one that came late may have a number
 /// below the one in use.
 pub fn renew(c: *Connection) void {
+    refill(c);
     if (c.state != .confirmed or !c.path.validated or c.validation.ends_at != null) return;
     for (0..2) |_| {
         const seq = c.remote_ids.renewal() orelse return;
@@ -303,6 +336,59 @@ pub fn renew(c: *Connection) void {
         giveUp(c, before);
         c.paths_changed +%= 1;
     }
+}
+
+// ── moving by our own will ──────────────────────────────────────────────────
+
+pub const MigrateError = error{
+    /// A server does not move.
+    NotClient,
+    /// The connection is closing or over.
+    Closed,
+    /// Before that a client may not move (RFC 9000 §9).
+    HandshakeNotConfirmed,
+    /// The server said `disable_active_migration`.
+    Disabled,
+    /// The server has given no connection ID that no packet went to yet, or takes none (§9.5). It
+    /// gives more after one is retired, a round trip later.
+    NoConnectionId,
+    OutOfMemory,
+};
+
+/// `Connection.migrate`.
+pub fn migrate(c: *Connection, local: Address) MigrateError!void {
+    if (c.side != .client) return error.NotClient;
+    if (c.isOver()) return error.Closed;
+    if (c.state != .confirmed) return error.HandshakeNotConfirmed;
+    if (c.peer_no_migration) return error.Disabled;
+    if (c.remote_ids.cid().len == 0) return error.NoConnectionId;
+    const seq = c.remote_ids.spare() orelse return error.NoConnectionId;
+    const s = sideOf(c) orelse return error.OutOfMemory;
+
+    var before = c.path;
+    before.theirs = inUse(c);
+    before.ask = false;
+    c.path = .{ .local = local, .remote = before.remote, .validated = false, .trusted = true };
+    _ = c.remote_ids.use(seq);
+    // §9.4: whether our host is another one now cannot be seen from here, so everything begins anew.
+    // While a move is open there is a fallback, so an unproved path never becomes one.
+    if (s.fallback == null) {
+        c.recovery.leavePath(c.now, &s.recovery);
+        const i = freeSlot(c, s);
+        s.slots[i] = before;
+        s.fallback = i;
+        s.sent_since = c.recovery.numbers();
+    } else {
+        // Moved again before the proof: the path between is given up, the proved one stays.
+        c.recovery.replacePath(c.now);
+        giveUp(c, before.theirs);
+    }
+    // An ACK that went the old way may be lost with it.
+    c.recovery.acknowledgeAgain();
+    c.notices.migrated = false;
+    c.stats.paths_followed += 1;
+    changed(c, false);
+    begin(c);
 }
 
 // ── from path to path ───────────────────────────────────────────────────────
@@ -576,8 +662,13 @@ fn succeeded(c: *Connection) void {
     c.validation = .{};
     c.path.asked = 0;
     c.stats.paths_validated += 1;
-    // Where the connection began is no other address, though the proof may have come only now.
-    if (!c.path.began) c.notices.path_changed = true;
+    if (c.side == .client) {
+        c.notices.migrated = true;
+        c.migration_proved = true;
+    } else if (!c.path.began) {
+        // Where the connection began is no other address, though the proof may have come only now.
+        c.notices.path_changed = true;
+    }
     if (c.side_paths) |s| {
         if (s.fallback) |i| c.host_changed = !sameHost(&s.slots[i].?.remote, &c.path.remote);
         for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));
@@ -591,6 +682,19 @@ fn succeeded(c: *Connection) void {
 fn failed(c: *Connection) void {
     c.validation = .{};
     c.stats.paths_failed += 1;
-    if (c.side_paths) |s| if (s.fallback != null) return back(c);
+    if (c.side_paths) |s| if (s.fallback) |i| {
+        if (c.side == .client) {
+            c.notices.migrated = true;
+            c.migration_proved = false;
+            refill(c);
+            const p = &s.slots[i].?;
+            // Nothing may go there with an ID that the server has retired, or with that of another path.
+            if (c.remote_ids.cidOf(p.theirs) == null) {
+                c.path.local = p.local;
+                return c.over(.path_lost);
+            }
+        }
+        return back(c);
+    };
     c.over(.path_lost);
 }

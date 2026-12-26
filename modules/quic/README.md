@@ -79,6 +79,23 @@ while (e.next(now)) |h| {
 - **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first
   octet of every connection ID names its worker, for a socket filter to steer by; what comes to the wrong one all
   the same is handed over once, also in the middle of a handshake, so workers may come and go.
+- **Behind a balancer** that routes by connection ID (QUIC-LB, draft-ietf-quic-load-balancers), make the IDs yourself. The
+  first octet has the configuration in its top three bits (`0b111`: not routable) and here the length below; then the server,
+  which the draft has you encrypt (not shown: in the clear, IDs of one connection can be linked):
+
+  ```zig
+  const config_id = 1; // 0 to 6
+  fn make(_: ?*anyopaque, out: []u8, r: quic.endpoint.CidGenerator.Request) void {
+      @memcpy(out, r.random); // never the same ID twice
+      out[0] = config_id << 5 | @as(u8, @intCast(out.len - 1));
+      out[1] = my_server_id;
+      out[2] = r.worker;
+  }
+  fn workerOf(_: ?*anyopaque, cid: []const u8) ?u8 { // any octets may come here
+      return if (cid.len < 3 or cid[0] >> 5 != config_id) null else cid[2];
+  }
+  // .cid_generator = .{ .make = make, .workerOf = workerOf },
+  ```
 - **Several connections of one client** in a day: keep the token of `Notice.new_token` and give it to the next `connect`.
 - Bounds, the order of calls with reasons, and what one connection costs: [`SPEC.md`](SPEC.md) § Endpoint. The last part of
   `example/main.zig` is a server and its clients.
@@ -107,7 +124,7 @@ c.receive(now, .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = d
 // then always the same four:
 while (c.transmit(now, &buf, 16)) |t| send(t.remote, buf[0..t.len], t.segment_size, t.ecn); // GSO: one size, last shorter
 const deadline = c.nextTimeout(); // call `handleTimeout` then
-while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed
+while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed, migrated
 while (c.event()) |e| ...         // streams, then `closed`, the last one
 ```
 
@@ -119,6 +136,21 @@ while (c.event()) |e| ...         // streams, then `closed`, the last one
   `early_data_rejected` every stream is gone and the request has to be sent again.
 - Bounds on what a peer can cost, the closing rules and the memory of a connection: [`SPEC.md`](SPEC.md)
   § Connection. The third part of `example/main.zig` is a whole program with both sides.
+
+## Migration
+
+A client whose network changed says so; the server follows, and if nobody answers there the client goes back:
+
+```zig
+c.migrate(now, new_local_address) catch |err| switch (err) {
+    error.HandshakeNotConfirmed, error.NoConnectionId => {}, // later
+    error.NotClient, error.Closed, error.Disabled, error.OutOfMemory => return err,
+};
+// `transmit` as always, from the new address. `Notice.migrated`: `proved`, or back at the one before (or over).
+// Keep the old socket until then, and give what comes to it to `receive` with its own local address.
+```
+
+With an `Endpoint`: `e.get(h).?.migrate(now, address)`, then `e.wake(h)`. → [`SPEC.md`](SPEC.md) § Moving by our own will.
 
 ## Datagrams
 
