@@ -315,6 +315,32 @@ pub const Stats = struct {
     datagrams_dropped_send: u64 = 0,
 };
 
+/// What an operator watches of one connection, as `Connection.info` gives it: a copy, of the path
+/// in use. After the connection moved to another path, everything but `stats` begins anew.
+pub const Info = struct {
+    /// Null until the first sample of this path: nothing was measured yet.
+    rtt: ?Rtt,
+    /// Octets the congestion controller allows in flight.
+    congestion_window: u64,
+    /// Octets sent and neither acknowledged nor given up.
+    bytes_in_flight: u64,
+    /// In octets; null while there is none, which is before the first congestion.
+    slow_start_threshold: ?u64,
+    /// The largest UDP payload sent on this path now (RFC 9000 §14).
+    max_datagram: u16,
+    /// The counters of the whole connection, all paths.
+    stats: Stats,
+
+    /// Nanoseconds (RFC 9002 §5).
+    pub const Rtt = struct {
+        latest: u64,
+        min: u64,
+        smoothed: u64,
+        /// The mean deviation, RFC 9002's rttvar.
+        variance: u64,
+    };
+};
+
 pub const State = enum { handshaking, connected, confirmed, closing, draining, finished };
 
 /// The CRYPTO data of one packet number space.
@@ -1357,6 +1383,26 @@ pub const Connection = struct {
             if (!own.stream.isEmpty()) try c.streams.onLost(own.stream);
         }
     };
+
+    /// Round trip, window and counters as they are now. Reads the connection and nothing else: no
+    /// allocation, and a connection nobody asks pays nothing for it.
+    pub fn info(c: *const Connection) Info {
+        const p = &c.recovery.current;
+        const threshold = p.congestion.threshold();
+        return .{
+            .rtt = if (p.rtt.first_sample == null) null else .{
+                .latest = p.rtt.latest,
+                .min = p.rtt.min,
+                .smoothed = p.rtt.smoothed,
+                .variance = p.rtt.variance,
+            },
+            .congestion_window = p.congestion.window(),
+            .bytes_in_flight = p.in_flight,
+            .slow_start_threshold = if (threshold == congestion.no_threshold) null else threshold,
+            .max_datagram = c.max_datagram,
+            .stats = c.stats,
+        };
+    }
 
     /// Totals a test compares.
     pub fn inspect(c: *const Connection) struct { bytes_in_flight: u64, sent_sum: u64 } {

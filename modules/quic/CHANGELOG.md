@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `quic.Connection.info`, the figures of a live connection (`quic.connection.Info`): round trip (null until
+  measured), congestion window, octets in flight, slow-start threshold, datagram size in use, and the counters of `Stats`.
 - **2026-12-26** — `peekDatagram` returns `ReceivedDatagram` (`bytes`, `early` for 0-RTT). A datagram that can never
   be sent is `TooLarge`, not queued; unsent ones are dropped when the connection closes or idles out. Metrics are told
   once per received packet, and every qlog record names its connection (`group_id`).

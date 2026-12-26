@@ -551,3 +551,39 @@ test "connection: a copier who is always faster stops nothing once the handshake
     };
     try testing.expect(w.paths.followed > 18 and w.paths.failed > 0);
 }
+
+test "connection: info gives nothing for the round trip before a sample, then what was measured" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w } });
+    defer d.deinit();
+    const c = d.client();
+    const before = c.info();
+    try testing.expectEqual(@as(?quic.connection.Info.Rtt, null), before.rtt);
+    try testing.expectEqual(@as(?u64, null), before.slow_start_threshold);
+    try testing.expectEqual(quic.congestion.initialWindow(1200), before.congestion_window);
+    try testing.expectEqual(@as(u64, 0), before.bytes_in_flight);
+    try testing.expectEqual(@as(u16, 1200), before.max_datagram);
+
+    try d.connect();
+    const after = c.info();
+    const rtt = after.rtt.?;
+    try testing.expectEqual(c.recovery.current.rtt.smoothed, rtt.smoothed);
+    try testing.expect(rtt.min != 0 and rtt.min <= rtt.smoothed and rtt.min <= rtt.latest);
+    try testing.expectEqual(c.stats, after.stats);
+    try testing.expect(after.stats.packets_sent != 0 and after.stats.packets_received != 0);
+
+    // A lost packet ends slow start, and then there is a threshold.
+    const id = try c.openStream(.bidi);
+    const chunk: [4000]u8 = @splat('i');
+    _ = try c.write(id, &chunk);
+    _ = try d.send(0);
+    d.lose(1);
+    try d.wait(5_000 * ms);
+    const lost = c.info();
+    try testing.expect(lost.stats.packets_lost != 0);
+    try testing.expect(lost.slow_start_threshold != null);
+    try testing.expectEqual(c.inspect().bytes_in_flight, lost.bytes_in_flight);
+}
