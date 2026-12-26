@@ -241,17 +241,15 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
             }
         }
         acked = acked or f == .ack;
-        if (f == .path_challenge) {
-            // One answer is owed at a time, to the newest question: not to one that was overtaken. A server asks a
-            // client on the move at both its addresses, and the old one may be read last, the proof done.
-            if (c.path.answer != null and largest != null and o.pn < largest.?) continue;
-        }
         // §8.2.2: the answer goes where the question came, which for a client on the move may be the path it left.
         // Looked up for this frame: one before it may have ended that path.
         if (f == .path_challenge) if (local) |l| if (paths.older(c, l, used)) |old| {
             old.answer = f.path_challenge;
             continue;
         };
+        // One answer is owed on a path at a time, to the newest question: not to one that was overtaken. A server asks
+        // a client on the move at both its addresses, and the old one may be read last, the proof done.
+        if (f == .path_challenge and c.path.answer != null and largest != null and o.pn < largest.?) continue;
         onFrame(c, &f, it.frameType(), level, used);
         if (c.isOver()) return .authentic;
     }
