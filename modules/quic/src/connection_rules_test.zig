@@ -150,6 +150,7 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
         var x = plain;
         x.version = version;
         x.config.grease = grease;
+        x.config.migration = grease;
         var b: Bench = try .init(x, null);
         defer b.deinit();
         for (&b.d.ends, [_]quic.Side{ .client, .server }) |*e, side| {
@@ -157,8 +158,8 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
             const bytes = h.params[0..h.params_len];
             try testing.expectEqual(grease, try hasReserved(bytes));
             const p = try transport_params.parse(bytes, side);
-            // The client may move, and its server follows. A client follows nobody.
-            try testing.expectEqual(side == .client, p.disable_active_migration);
+            // The client may move if its server follows. A client follows nobody.
+            try testing.expectEqual(side == .client or !x.config.migration, p.disable_active_migration);
             try testing.expectEqual(@as(u62, 2048), p.max_udp_payload_size);
             const v = p.version_information.?;
             try testing.expectEqual(version.wire(), v.chosen);

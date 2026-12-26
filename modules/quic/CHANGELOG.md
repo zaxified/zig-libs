@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `quic.connection.Config.migration`; false: a server tells clients not to move (`disable_active_migration`) and drops what comes from another IP address.
 - **2026-12-26** — **ADDED:** how much goes to an address before it is proved: `quic.endpoint.Config.unproved_factor` and `quic.connection.Options.unproved_factor`, 1 to
   3 times what came from there (3, the default, is RFC 9000 §8.1 as before; below it the IP and UDP headers count). `quic.endpoint.AddressCheck` and `Config.address_check`: this and
   the number of handshakes from which a Retry is sent, as one value that may change while endpoints run. `retry_from.handshakes` 0 asks every new client.

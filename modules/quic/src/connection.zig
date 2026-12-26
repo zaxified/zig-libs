@@ -105,6 +105,12 @@ pub const Config = struct {
     /// A reserved transport parameter, the fixed bit at random where the peer allows it
     /// (RFC 9000 §18.1, RFC 9287), so that nothing on the way learns to rely on their absence.
     grease: bool = true,
+    /// Server: a client may go on from another IP address (RFC 9000 §9), as a phone does that leaves the Wi-Fi. False:
+    /// clients are told not to (`disable_active_migration`), and what comes from another host all the same is dropped
+    /// without a word, so that such a connection ends by its idle timeout. For a server behind something that spreads
+    /// datagrams by address. Another port of the same host is followed either way, and asked for a proof as ever: that
+    /// is a NAT that forgot, and nothing the client did (§9). A client always tells its server not to move.
+    migration: bool = true,
     handshake: handshake.Limits = .{},
     /// Unreliable datagrams (RFC 9221).
     datagrams: Datagrams = .{},
@@ -663,7 +669,7 @@ pub const Connection = struct {
             // What fits into a chunk: a packet that comes before its keys has to be kept.
             .max_udp_payload_size = std.math.clamp(c.pool.chunk_size, mtu.least, 65527),
             // A server follows its client. A client has nobody to follow: its server has one address.
-            .disable_active_migration = c.side == .client,
+            .disable_active_migration = c.side == .client or !cfg.migration,
         };
         c.streams.transportParameters(&p);
         // A client that could not follow a change of version offers no other (RFC 9368 §2.3).

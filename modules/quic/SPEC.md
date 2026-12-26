@@ -702,8 +702,9 @@ its own (`Side`), so an idle connection does not pay for it. All of it is in `co
 **Who moves.** The client is moved by a NAT or by its own network; the server follows, with the first packet that is
 authentic, has the highest number so far and holds more than probing frames (§9.3). That is before the address is proved,
 so nothing waits for a round trip. An address from which only probes come is answered there and moves nobody. A client
-moves by its own will only when asked (→ *Moving by our own will*). Only a client sends `disable_active_migration`: its
-server has one address, and is not followed to another.
+moves by its own will only when asked (→ *Moving by our own will*). A client always sends `disable_active_migration`: its
+server has one address, and is not followed to another. A server sends it with `Config.migration` off. What comes from another IP address all the
+same is then dropped before anything of it is read (§9 allows that, and no reset); another port of the same address is a NAT, and followed as ever.
 
 | | |
 |---|---|

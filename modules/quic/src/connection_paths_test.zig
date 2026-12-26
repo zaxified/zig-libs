@@ -970,6 +970,36 @@ test "paths: an old packet moves nobody" {
     try testing.expectEqual(null, s.side_paths);
 }
 
+test "paths: without migration another host is not followed and hears nothing, another port is" {
+    for ([_]bool{ false, true }) |migration| {
+        var with = plain;
+        with.config.migration = migration;
+        var b: Bench = try .connected(plain, with);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        try testing.expectEqual(!migration, d.client().peer_no_migration);
+        const got = s.stats.datagrams_received;
+        d.arrive(host(0), try d.forge(0, &.{.ping}, .{ .pad_to = 1200 }));
+        try testing.expectEqual(migration, at(s, host(0)));
+        if (migration) continue;
+        try testing.expect(at(s, home) and s.path.validated and s.side_paths == null and s.stats.dropped_address == 1);
+        try testing.expectEqual(got, s.stats.datagrams_received);
+        try testing.expectEqual(@as(usize, 0), try d.send(1));
+        // Nor is a question answered there.
+        d.arrive(host(0), try d.forge(0, &.{.{ .path_challenge = @splat(7) }}, .{ .pad_to = 1200 }));
+        try testing.expect(s.side_paths == null and try d.send(1) == 0 and s.stats.dropped_address == 2);
+        // A NAT that forgot.
+        d.outside = port(1);
+        d.client().ping_owed = true;
+        try d.wait(1000 * ms);
+        try testing.expect(at(s, port(1)) and s.path.validated and s.stats.paths_validated == 1);
+        // And its host is the one that counts from there on.
+        d.arrive(host(0), try d.forge(0, &.{.ping}, .{ .pad_to = 1200 }));
+        try testing.expect(at(s, port(1)) and !s.isOver());
+    }
+}
+
 test "paths: an address is proved for the caller when the handshake is over, and again after a change" {
     var b: Bench = try .init(plain, null);
     defer b.deinit();

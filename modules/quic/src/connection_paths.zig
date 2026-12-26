@@ -167,6 +167,8 @@ pub const Validation = struct {
 pub fn admit(c: *Connection, d: *const connection.Datagram) bool {
     // RFC 9000 §9: a client drops what comes from an address its server does not have.
     if (c.side == .client or c.state == .closing) return false;
+    // A server that wants no migration may drop what comes that way (§9). Another port is a NAT.
+    if (!c.config.migration and !sameHost(&c.path.remote, &d.remote)) return false;
     if (known(c, &d.remote)) |p| p.heard(c, d.bytes.len) else c.stats.unproved_octets_received += d.bytes.len;
     return true;
 }
