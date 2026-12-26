@@ -2285,3 +2285,63 @@ test "a CertificateRequest of exactly 2^14 octets whose last record goes on: onl
     ov.handshake_buffer = long_hb[0..16383];
     try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(out.buffered(), null).init_err);
 }
+
+// ── edges a delta mutation run found untested ───────────────────────────────
+
+test "a HelloRetryRequest with legacy_version 0x0304 and no supported_versions is illegal_parameter" {
+    try ensureTemplates();
+    var rec: [300]u8 = undefined;
+    const n = hrr(&rec, .AES_128_GCM_SHA256).len;
+    // Control: as built, the second hello is sent and the input ends.
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(rec[0..n], null).init_err);
+    // Take supported_versions (six octets) from the front of the extensions,
+    // which leaves the cookie, and say TLS 1.3 in legacy_version instead.
+    std.mem.copyForwards(u8, rec[n - 14 .. n - 6], rec[n - 8 .. n]);
+    std.mem.writeInt(u16, rec[n - 16 ..][0..2], 8, .big);
+    std.mem.writeInt(u16, rec[3..5], @intCast(n - 6 - 5), .big);
+    std.mem.writeInt(u24, rec[6..9], @intCast(n - 6 - 9), .big);
+    rec[10] = 4;
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), runClient(rec[0 .. n - 6], null).init_err);
+}
+
+test "a CertificateRequest of 2^14 + 1 octets needs no handshake_buffer" {
+    try ensureTemplates();
+    var short: [4096]u8 = undefined;
+    const n = try buildFlight12(&short, .{});
+    const done_at = n - (5 + 4); // ServerHelloDone, the last record
+    // ecdsa_sign, ecdsa_secp256r1_sha256, then 54 CA names of 300 octets and
+    // one of 63: 16385 octets, what `init` joins by itself.
+    var msg: [(1 << 14) + 1]u8 = undefined;
+    var w = Writer.fixed(&msg);
+    w.writeByte(@backingInt(tls.HandshakeType.certificate_request)) catch unreachable;
+    w.writeInt(u24, msg.len - 4, .big) catch unreachable;
+    w.writeAll(&.{ 1, 64, 0, 2, 4, 3 }) catch unreachable;
+    w.writeInt(u16, 54 * 302 + 65, .big) catch unreachable;
+    for (0..55) |i| {
+        const len: u16 = if (i < 54) 300 else 63;
+        w.writeInt(u16, len, .big) catch unreachable;
+        w.splatByteAll(0x30, len) catch unreachable;
+    }
+    try testing.expectEqual(msg.len, w.end);
+    var out = Writer.fixed(&long_in);
+    out.writeAll(short[0..done_at]) catch unreachable;
+    putPlain(&out, msg[0..9000]);
+    putPlain(&out, msg[9000..]);
+    out.writeAll(short[done_at..n]) catch unreachable;
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(out.buffered(), null).init_err);
+}
+
+test "a Certificate longer than the lent handshake_buffer is refused at its first record" {
+    try ensureTemplates();
+    var probe: [long_entries * long_extra + 4096]u8 = undefined;
+    const need = longCertificate(&probe, false).len;
+    _ = try longFlight12(&long_in, "");
+    const sh_len = 5 + @as(usize, std.mem.readInt(u16, long_in[3..5], .big));
+    const first = long_in[0 .. sh_len + 5 + 9000];
+    defer ov = .{};
+    ov.handshake_buffer = long_hb[0 .. need - 1];
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(first, null).init_err);
+    // Control: with room for it the client waits for the rest.
+    ov.handshake_buffer = long_hb[0..need];
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(first, null).init_err);
+}

@@ -451,7 +451,8 @@ fn longName(buf: []u8, n: usize) []u8 {
 
 test "ech validPublicName: a last label of digits, or 0x and hex digits, is skipped (RFC 9849 §6.1.7)" {
     for ([_][]const u8{ "a.123", "a.0", "a.0x1f", "a.0X1F", "a.0x", "public.example.1" }) |n| try testing.expect(!validPublicName(n));
-    for ([_][]const u8{ "a.x1", "a.0x1g", "a.1a", "a.00y", "123.example", "0x1.a" }) |n| try testing.expect(validPublicName(n));
+    // "ax" has the `x` of a hex prefix without its `0`.
+    for ([_][]const u8{ "a.x1", "a.0x1g", "a.1a", "a.00y", "123.example", "0x1.a", "example.ax" }) |n| try testing.expect(validPublicName(n));
 }
 
 test "mutation 2026-11-28: validPublicName accepts 253 octets and refuses 254; upper case letters are LDH" {

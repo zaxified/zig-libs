@@ -8185,6 +8185,10 @@ test "parseLink: the added top-level attributes and a hostile kind data" {
     const wide = (try parseLink(list.items)).?;
     try testing.expectEqual(@as(?u64, 1 << 40), wide.max_pacing_offload_horizon);
     try testing.expectEqual(@as(?u16, null), wide.headroom);
+    // Neither width: no value, which is not the same as 0 ("cannot pace").
+    list.shrinkRetainingCapacity(ifinfomsg_len);
+    try codec.appendAttrU16(gpa, &list, IFLA_MAX_PACING_OFFLOAD_HORIZON, 7);
+    try testing.expectEqual(@as(?u64, null), (try parseLink(list.items)).?.max_pacing_offload_horizon);
     // A bad width on any of them is an error, as for the older attributes.
     list.shrinkRetainingCapacity(ifinfomsg_len);
     try codec.appendAttrU16(gpa, &list, IFLA_GROUP, 2);

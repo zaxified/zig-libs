@@ -1523,6 +1523,28 @@ test "s2n: every backend's s·P + t·G and s·P == RCB reference, Z ≠ 1, small
     }
 }
 
+test "s2n: every backend gives the identity one representation and refuses it as a public input" {
+    defer test_hooks.forced = null;
+    const G = P384.basePoint;
+    var n = nBytes();
+    std.mem.reverse(u8, &n);
+    var one: [48]u8 = @splat(0);
+    one[0] = 1;
+    for (std.enums.values(Backend)) |b| {
+        if (!b.available()) continue;
+        test_hooks.forced = b;
+        for ([_][48]u8{ @splat(0), n }) |s| {
+            // (0 : y : 0), y ≠ 0, which the complete formulas take; not merely z = 0.
+            for ([_]P384{ P384.mulBaseCtUnburned(&s), P384.mulCt(G, &s) }) |got| {
+                try testing.expect(got.x.isZero() and !got.y.isZero() and got.z.isZero());
+                // The wrapped routines' identity is rewritten to (0 : 1 : 0).
+                if (b != .zig) try testing.expect(got.y.equivalent(field.Fe.one));
+            }
+        }
+        try testing.expectError(error.IdentityElement, P384.identityElement.mulPublic(one, .little));
+    }
+}
+
 /// `mulPublic(p, s)` and `mulDoubleBasePublic(g, t, p, s)` against the reference.
 fn expectSumVt(p: P384, s: [48]u8, g: P384, t: [48]u8) !void {
     const sp = mulRcbReference(p, s);

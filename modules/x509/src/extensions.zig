@@ -1057,3 +1057,30 @@ test "parseElement REJECT: a long-form length that overflows start + length in u
     try std.testing.expectEqual(@as(u32, 3), e.slice.start);
     try std.testing.expectEqual(@as(u32, 5), e.slice.end);
 }
+
+test "each value parser refuses a value of another type, and odd keyUsage bit strings" {
+    const WrongType = error.CertificateFieldHasWrongDataType;
+    const set = [_]u8{ 0x31, 0x00 };
+    try std.testing.expectError(WrongType, parseBasicConstraints(&set));
+    try std.testing.expectError(WrongType, parseKeyUsage(&set));
+    try std.testing.expectError(WrongType, parseExtKeyUsage(&set));
+    try std.testing.expectError(WrongType, parseNameConstraints(&.{ 0x31, 0x04, 0xa0, 0x02, 0x30, 0x00 }));
+    // No unused-bits octet, and more than seven unused bits.
+    try std.testing.expectError(error.CertificateHasInvalidBitString, parseKeyUsage(&.{ 0x03, 0x00 }));
+    try std.testing.expectError(error.CertificateHasInvalidBitString, parseKeyUsage(&.{ 0x03, 0x02, 0x08, 0x80 }));
+    // Bits the string declares unused are not set, whatever they hold.
+    const ku = try parseKeyUsage(&.{ 0x03, 0x02, 0x07, 0xff });
+    try std.testing.expect(ku.digital_signature and !ku.non_repudiation and !ku.encipher_only);
+    // A second permittedSubtrees.
+    try std.testing.expectError(WrongType, parseNameConstraints(&.{ 0x30, 0x08, 0xa0, 0x02, 0x30, 0x00, 0xa0, 0x02, 0x30, 0x00 }));
+}
+
+test "checkValueTiling judges the id-ce extensions it names, by the whole OID" {
+    // One element with an octet behind it.
+    const junk = [_]u8{ 0x05, 0x00, 0x00 };
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, checkValueTiling(&.{ 0x55, 0x1d, 0x0f }, &junk));
+    try checkValueTiling(&.{ 0x2a, 0x1d, 0x0f }, &junk);
+    try checkValueTiling(&.{ 0x55, 0x1c, 0x0f }, &junk);
+    // nameConstraints with neither list.
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, checkValueTiling(&.{ 0x55, 0x1d, 0x1e }, &.{ 0x30, 0x00 }));
+}
