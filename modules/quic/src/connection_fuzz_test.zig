@@ -386,7 +386,7 @@ const Run = struct {
         const c = r.end(side);
         const e = &r.ends[side];
         while (c.peekDatagram()) |got| {
-            if (got.len > c.config.datagrams.max_frame_size) return error.DatagramTooLarge;
+            if (got.bytes.len > c.config.datagrams.max_frame_size) return error.DatagramTooLarge;
             mark(.datagram_taken);
             c.consumeDatagram();
         }

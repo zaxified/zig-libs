@@ -78,6 +78,9 @@ pub const free_tickets = 8;
 /// Connection IDs the peer may retire in one round trip without a word.
 pub const free_retirements = 16;
 
+/// A DATAGRAM frame with a Length field and no data.
+const min_datagram_frame = 2;
+
 /// The same for many connections, borrowed by each until its `deinit`.
 pub const Config = struct {
     streams: streams_mod.Config = .{},
@@ -158,7 +161,7 @@ pub const Config = struct {
         return true;
     }
 
-    /// The limits as a ticket carries them: a format octet and six numbers.
+    /// The limits as a ticket carries them: a format octet and seven numbers.
     fn resumption(c: *const Config, out: *[resumption_len]u8) void {
         const s = &c.streams;
         out[0] = 2;
@@ -486,6 +489,11 @@ pub const Connection = struct {
     peer_datagram: u62 = 0,
     /// `sendDatagram` refused for lack of room.
     datagram_blocked: bool = false,
+    /// `Notice.datagram_room` was raised without anything being sent: `nextTimeout` is now, so that
+    /// an owner that takes notices before `transmit` comes back for it.
+    datagram_room_unseen: bool = false,
+    /// The size of the last buffer `transmit` could use: a datagram it cannot carry would block the rest.
+    transmit_room: u16 = std.math.maxInt(u16),
     /// Streams and datagrams both wait: whose turn it is to go first.
     datagram_turn: bool = false,
     events: packed struct(u8) { early_rejected: bool = false, bidi_available: bool = false, uni_available: bool = false, closed: bool = false, closed_taken: bool = false, _: u3 = 0 } = .{},
@@ -784,6 +792,7 @@ pub const Connection = struct {
     /// Whatever is due by `now`.
     pub fn handleTimeout(c: *Connection, now: Instant) void {
         c.advance(now);
+        c.datagram_room_unseen = false;
         switch (c.state) {
             .finished => return,
             .closing, .draining => {
@@ -827,6 +836,7 @@ pub const Connection = struct {
             .closing, .draining => return c.over_at orelse c.now,
             .handshaking, .connected, .confirmed => {},
         }
+        if (c.datagram_room_unseen) return c.now;
         var t = c.recovery.nextTimeout();
         for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, paths.deadline(c) }) |x| {
             if (x) |at| t = @min(at, t orelse at);
@@ -912,6 +922,14 @@ pub const Connection = struct {
         c.events.closed = true;
         c.close_owed = true;
         c.dropKept();
+        c.dropUnsent();
+    }
+
+    /// What waits to be sent never will be: wiped now, not at `deinit`. What was received stays to
+    /// be read, as stream data does.
+    fn dropUnsent(c: *Connection) void {
+        c.datagram_out.clear(c.gpa);
+        c.datagram_blocked = false;
     }
 
     /// The closing or draining period: three PTO (RFC 9000 §10.2) from the first call that has a
@@ -927,6 +945,7 @@ pub const Connection = struct {
             c.closed = w;
             c.events.closed = true;
             c.dropKept();
+            c.dropUnsent();
             c.tellClosed();
         }
         c.moveTo(.draining);
@@ -940,6 +959,7 @@ pub const Connection = struct {
         c.tellClosed();
         c.moveTo(.finished);
         c.dropKept();
+        c.dropUnsent();
     }
 
     /// `n` useless frames.
@@ -999,6 +1019,7 @@ pub const Connection = struct {
         }
         if (c.notices.datagram_room) {
             c.notices.datagram_room = false;
+            c.datagram_room_unseen = false;
             return .datagram_room;
         }
         // The next address may be there before the last one was told, and is not proved yet.
@@ -1103,19 +1124,20 @@ pub const Connection = struct {
         /// The peer takes no DATAGRAM frames, or has not said yet (before the handshake is done,
         /// without 0-RTT).
         Unsupported,
-        /// More than `maxDatagramPayload` now.
+        /// More than `maxDatagramPayload` now, or more than the send queue could ever hold.
         TooLarge,
         /// The send queue is full (`Config.datagrams.send`); `Notice.datagram_room` follows.
         QueueFull,
         OutOfMemory,
     };
 
-    /// The most octets `sendDatagram` takes now: what the peer's limit and one packet of the path in use
-    /// leave, the header and tag taken off. Null: datagrams cannot be sent. It changes with the path's
+    /// The most octets `sendDatagram` takes now: what the peer's limit, one packet of the path in use (or
+    /// of the last buffer given to `transmit`) and the send queue allow. Null: datagrams cannot be sent,
+    /// also when the peer's limit is under 2 octets: only frames with a Length field are written. It changes with the path's
     /// size, so it is a hint, not a promise.
     pub fn maxDatagramPayload(c: *const Connection) ?usize {
-        if (c.isOver() or c.peer_datagram == 0) return null;
-        return outbound.maxDatagramPayload(c);
+        if (c.isOver() or c.peer_datagram < min_datagram_frame or c.config.datagrams.send.count == 0) return null;
+        return @min(outbound.maxDatagramPayload(c), c.config.datagrams.send.octets);
     }
 
     /// One datagram, sent once, in one packet: not repeated when it is lost, and delivered in any order
@@ -1124,9 +1146,11 @@ pub const Connection = struct {
     /// and be replayed, and is dropped if the server refuses 0-RTT.
     pub fn sendDatagram(c: *Connection, bytes: []const u8) DatagramError!void {
         if (c.isOver()) return error.Closed;
-        if (c.peer_datagram == 0) return error.Unsupported;
-        if (bytes.len > outbound.maxDatagramPayload(c)) return error.TooLarge;
-        c.datagram_out.push(c.gpa, c.config.datagrams.send, bytes) catch |err| switch (err) {
+        if (c.peer_datagram < min_datagram_frame) return error.Unsupported;
+        const limits = c.config.datagrams.send;
+        // What could never leave is refused now: no `datagram_room` would come for it.
+        if (bytes.len > outbound.maxDatagramPayload(c) or bytes.len > limits.octets or limits.count == 0) return error.TooLarge;
+        c.datagram_out.push(c.gpa, limits, bytes, false) catch |err| switch (err) {
             error.Full => {
                 c.datagram_blocked = true;
                 return error.QueueFull;
@@ -1135,11 +1159,17 @@ pub const Connection = struct {
         };
     }
 
+    pub const ReceivedDatagram = struct {
+        bytes: []const u8,
+        /// It came in a 0-RTT packet and may be a replay (RFC 8470), however late it is read.
+        early: bool,
+    };
+
     /// The oldest datagram received and not yet consumed, without a copy; null when there is none. Valid
-    /// until the next `receive`, `consumeDatagram` or `close`. What `earlyData` says to be early may be
-    /// a replay.
-    pub fn peekDatagram(c: *const Connection) ?[]const u8 {
-        return c.datagram_in.front();
+    /// until the next `receive`, `consumeDatagram` or `close`.
+    pub fn peekDatagram(c: *const Connection) ?ReceivedDatagram {
+        const item = c.datagram_in.front() orelse return null;
+        return .{ .bytes = item.bytes, .early = item.early };
     }
 
     /// Takes what `peekDatagram` gave away.

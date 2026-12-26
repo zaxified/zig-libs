@@ -5,11 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — `peekDatagram` returns `ReceivedDatagram` (`bytes`, `early` for 0-RTT). A datagram that can never
+  be sent is `TooLarge`, not queued; unsent ones are dropped when the connection closes or idles out. Metrics are told
+  once per received packet, and every qlog record names its connection (`group_id`).
 - **2026-12-26** — **ADDED:** qlog. `quic.connection.Config.qlog` takes a `quic.qlog.Sink`, told of each packet sent, received and lost, the
   transport parameters, state changes, recovery metrics and the close, without any key, token or content; `quic.qlog.Writer` writes a
   file that qvis reads (`qlog_version` 0.3, JSON-SEQ). Off by default.
 - **2026-12-26** — **ADDED:** DATAGRAM frames (RFC 9221). Off by default: `quic.connection.Config.datagrams.max_frame_size`
-  says what is taken, the peer's parameter what may be sent. New: `Connection.sendDatagram`, `maxDatagramPayload`, `peekDatagram`,
+  says what is taken, the peer's parameter what may be sent. A received datagram says whether it came in 0-RTT (`early`). New: `Connection.sendDatagram`, `maxDatagramPayload`, `peekDatagram`,
   `consumeDatagram`, `Notice.datagram_room`, `Stats.datagram_frames_received`, `datagram_frames_sent`,
   `datagrams_dropped_receive`, `datagrams_dropped_send`, `transport_params.Parameters.max_datagram_frame_size`.
   **BREAKING:** `quic.frame.Kind` and `Frame` have a member `datagram`, `Notice` a member `datagram_room` (a `switch` over them

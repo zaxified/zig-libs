@@ -218,20 +218,29 @@ challenge to another address carries none.
   number. A queued datagram that no longer fits (the size of the path shrank, or the peer's connection ID grew) is
   dropped and counted. An ACK that is not due yet leaves room for the datagram that waits, or with a peer that keeps
   sending one of full size would never fit beside it.
+- **Smaller buffers.** A datagram that the last buffer given to `transmit` cannot carry is dropped too, or it would
+  hold back everything behind it; the three-times limit only delays. Room made by such a drop is said at once
+  (`nextTimeout` is now).
+- **Never.** A payload larger than the send queue's octets (or with a count of 0) is `TooLarge`, not `QueueFull`.
+- **Probes.** With datagrams waiting a probe timeout sends them as its new data (ack-eliciting, RFC 9002 §6.2.4)
+  instead of repeating stream data, which then waits for the loss to be declared.
+- **Closing.** What waits to be sent is wiped when the connection closes, drains or times out; what was received stays
+  to be read until consumed or `deinit`.
 - **Bounds.** Each queue is bounded in octets and in number (`Config.datagrams.send`, `recv`; 64 KiB and 64). A full send
   queue refuses (`QueueFull`, then `Notice.datagram_room`): the caller knows what to give up. A full receive queue drops its
   oldest, because no flow control exists and RFC 9221 §5.3 allows dropping. Without memory the new one is dropped, the
   connection is not closed: nothing was promised. Payloads are wiped before they are freed.
 - **0-RTT.** A client sends under the remembered limit; a server that accepts 0-RTT and now says less is a
-  PROTOCOL_VIOLATION (§3). The server's ticket carries the limit, so a server that lowered it refuses the 0-RTT. After a
-  refusal the send queue is emptied. What arrives early may be a replay.
+  PROTOCOL_VIOLATION (§3). A datagram from a 0-RTT packet is marked `early` whenever
+  it is read. The server's ticket carries the limit, so a server that lowered it refuses the 0-RTT. After a refusal the
+  send queue is emptied. What arrives early may be a replay.
 
 | Attack | Bound |
 |---|---|
 | a flood of datagrams that nobody takes | 64 of them and 64 KiB held, the rest replaces the oldest (counted) |
-| a flood of empty frames in one packet | the same count; each costs one allocation, no scan |
+| a flood of empty frames in one packet | the same count of 64 held; no scan, and an empty payload is not allocated |
 | a DATAGRAM not offered, or over the limit | PROTOCOL_VIOLATION, also with a length field written longer than needed |
-| a limit in the peer's parameters of 0, 1 or 2^62-1 | payload 0 or what one packet of ours holds; no arithmetic on it beyond a `min` |
+| a limit in the peer's parameters of 0, 1 or 2^62-1 | 0 and 1: nothing is sent (RFC 9221 would allow an empty 0x30 frame for 1, which we do not write); 2^62-1: what one packet of ours holds, a `min` |
 | datagrams to an unproved address | the three-times limit: nothing beyond what it allows leaves |
 
 ## qlog
@@ -600,7 +609,7 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
   next read key exists ahead of time, so an update costs no time a peer could see. At the confidentiality
   limit without a possible update, and at the integrity limit, the connection closes with AEAD_LIMIT_REACHED.
 - **0-RTT** is off unless both TLS configurations have it. A server takes it only when no limit has become smaller
-  since the ticket (`Config.acceptEarly` compares six numbers the ticket carries); a client whose offer was accepted
+  since the ticket (`Config.acceptEarly` compares seven numbers the ticket carries); a client whose offer was accepted
   closes if a new limit is smaller (RFC 9000 §7.4.1). A rejection is one call each in streams and recovery, then
   `early_data_rejected`. `earlyData` says that what is read may be a replay.
 - **Secrets** are given by pointer, wiped at each discard and in `deinit`, and never copied outside `KeyRing` and

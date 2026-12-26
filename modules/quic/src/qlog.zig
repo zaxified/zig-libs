@@ -172,8 +172,10 @@ pub noinline fn tellPacket(sink: *const Sink, origin: *const Origin, sent: bool,
     sink.event(sink.ctx, origin, &ev);
 }
 
-/// Writes one connection's events as a qlog file. After a failed write nothing more is written;
-/// `failed` says so. The caller flushes.
+/// Writes events as a qlog file. Every record carries its connection's `group_id` (the client's first
+/// Destination Connection ID), so the connections of a shared `Config` stay apart in one file; the
+/// header's `vantage_point` is the side of the first event, so keep clients and servers in files of
+/// their own. After a failed write nothing more is written; `failed` says so. The caller flushes.
 pub const Writer = struct {
     out: *std.Io.Writer,
     started: bool = false,
@@ -203,7 +205,8 @@ pub const Writer = struct {
                 "\"vantage_point\":{{\"type\":\"{t}\"}},\"common_fields\":{{\"group_id\":\"{x}\"," ++
                 "\"time_format\":\"relative\",\"reference_time\":0,\"protocol_type\":[\"QUIC\"]}}}}}}\n", .{ origin.side, origin.odcid.slice() });
         }
-        try out.writeAll("\x1e{\"time\":");
+        // Each record names its connection: a shared sink would else mix them into the first one's trace.
+        try out.print("\x1e{{\"group_id\":\"{x}\",\"time\":", .{origin.odcid.slice()});
         try millis(out, origin.now);
         try out.writeAll(",\"name\":\"");
         try out.writeAll(switch (ev.*) {
