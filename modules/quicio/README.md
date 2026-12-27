@@ -241,7 +241,8 @@ that thread call `stop`: then there is only that thread to wait for.
   datagrams. Look at `Stats.kernel_drops`.
 - **Clients that forge addresses.** `Stats.unproved_octets_sent` to
   `unproved_octets_received` is what the server is worth to them: at most 3 to 1
-  as it is, at most 1 to 1 with `unproved_factor = 1`, headers included.
+  as it is, at most 1 to 1 with `unproved_factor = 1`. Below 3 both figures
+  have the headers of IP and UDP in them, as the limit has.
 - **`stop` takes as long as `grace_ns + close_ns`** at the most (less when no
   peer is there any more, SPEC "Start and stop"), and what `gone` takes: an
   App that waits in `gone` holds the thread, and nothing here can end it.

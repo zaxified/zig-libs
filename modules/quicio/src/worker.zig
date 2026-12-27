@@ -205,8 +205,9 @@ pub const Stats = struct {
     packets_lost: u64 = 0,
     octets_sent: u64 = 0,
     octets_received: u64 = 0,
-    /// UDP payload from addresses that had not proved themselves when it came, and to such: that of the connections and
-    /// of the endpoint together, so these answers are among them.
+    /// From addresses that had not proved themselves when it came, and to such: that of the connections and of the endpoint
+    /// together, so these answers are among them. In the octets the limit counts: UDP payload, and with an `unproved_factor` below
+    /// 3 the headers of IP and UDP too, so the second is never more than that many times the first.
     unproved_octets_received: u64 = 0,
     unproved_octets_sent: u64 = 0,
     /// Of the endpoint, as `quic.endpoint.Stats` has them; here any thread may read them.
