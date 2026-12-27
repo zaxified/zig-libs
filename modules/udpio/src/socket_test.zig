@@ -1495,3 +1495,226 @@ test "adopt: the caller's DSCP is on what is sent with an ECN mark, and larger b
     } else return error.NoTos;
     try testing.expectEqual(@as(u8, 0xb8) | @backingInt(root.Ecn.ect0), got);
 }
+
+fn setInt(fd: linux.fd_t, level: i32, name: u32, value: u32) void {
+    _ = linux.setsockopt(fd, level, name, std.mem.asBytes(&value), 4);
+}
+
+/// The first octet of the control message `level` / `kind` of a received datagram.
+fn controlOctet(c: []const u8, level: i32, kind: i32) !u8 {
+    var at: usize = 0;
+    while (at + 16 < c.len) {
+        const len = std.mem.readInt(usize, c[at..][0..@sizeOf(usize)], .native);
+        if (std.mem.readInt(i32, c[at + 8 ..][0..4], .native) == level and
+            std.mem.readInt(i32, c[at + 12 ..][0..4], .native) == kind) return c[at + 16];
+        if (len == 0) break;
+        at += std.mem.alignForward(usize, len, 8);
+    }
+    return error.NoSuchMessage;
+}
+
+test "adopt: what was left on the socket and is not asked for is off" {
+    const rc = linux.socket(linux.AF.INET6, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return testkit.skip("no IPv6 sockets here", .{});
+    const fd: linux.fd_t = @intCast(rc);
+    var name: linux.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = one6.ip6.bytes, .scope_id = 0 };
+    if (linux.errno(linux.bind(fd, @ptrCast(&name), @sizeOf(linux.sockaddr.in6))) != .SUCCESS) {
+        _ = linux.close(fd);
+        return testkit.skip("no IPv6 loopback here", .{});
+    }
+    const control = @import("control.zig");
+    setInt(fd, linux.SOL.IP, linux.IP.RECVERR, 1);
+    setInt(fd, linux.SOL.IPV6, linux.IPV6.RECVERR, 1);
+    setInt(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, control.sof.software | control.sof.opt_id);
+    setInt(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, 1);
+    setInt(fd, linux.IPPROTO.UDP, linux.UDP.SEGMENT, 3);
+    setInt(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 1);
+    setInt(fd, linux.SOL.IPV6, linux.IPV6.TCLASS, 0xb8);
+    var s = try Socket.adopt(fd, .{ .gro = false, .gso = false });
+    defer s.close(io);
+    try testing.expectEqual(@as(u32, 0), getInt(s, linux.SOL.IP, linux.IP.RECVERR));
+    try testing.expectEqual(@as(u32, 0), getInt(s, linux.SOL.IPV6, linux.IPV6.RECVERR));
+    try testing.expectEqual(@as(u32, 0), getInt(s, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD));
+    try testing.expectEqual(@as(u32, 0), getInt(s, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD));
+    try testing.expectEqual(@as(u32, 0), getInt(s, linux.IPPROTO.UDP, linux.UDP.SEGMENT));
+    try testing.expectEqual(@as(u32, 0), getInt(s, linux.IPPROTO.UDP, linux.UDP.GRO));
+    try testing.expect(!s.gso and !s.gro and !s.errors and !s.stamps);
+    try testing.expectEqual(@as(u6, 0xb8 >> 2), s.dscp.ip6);
+
+    // The traffic class of an IPv6 socket is on what is sent with a mark, in one call and in many.
+    var rx = try bind(one6, .{ .gro = false });
+    defer rx.close(io);
+    const to = withPort(one6, portOf(rx.address()));
+    var area: Area(4, 64) = .{};
+    const b = area.batch();
+    try s.send(io, .{ .to = &to, .data = "one", .ecn = .ect0 });
+    _ = try rx.receive(io, b, patience);
+    try testing.expectEqual(@as(u8, 0xb8 | 2), try controlOctet(&b.controls[0].bytes, linux.SOL.IPV6, linux.IPV6.TCLASS));
+}
+
+test "adopt: a buffer asked for above what the socket has is set" {
+    const fd = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    setInt(fd, linux.SOL.SOCKET, linux.SO.RCVBUF, 4096);
+    setInt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, 4096);
+    var s = try Socket.adopt(fd, .{ .recv_buffer = 65536, .send_buffer = 65536 });
+    defer s.close(io);
+    try testing.expectEqual(@as(u32, 131072), getInt(s, linux.SOL.SOCKET, linux.SO.RCVBUF));
+    try testing.expectEqual(@as(u32, 131072), getInt(s, linux.SOL.SOCKET, linux.SO.SNDBUF));
+}
+
+test "transmit timestamps alone: a stamp wakes a receive, of a bound and of an adopted socket" {
+    for ([_]bool{ false, true }) |adopted| {
+        var tx = if (adopted)
+            try Socket.adopt(try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true), .{ .tx_timestamps = true })
+        else
+            try bind(ip4(1, 0), .{ .tx_timestamps = true });
+        defer tx.close(io);
+        var rx = try bind(ip4(1, 0), .{});
+        defer rx.close(io);
+        const to = ip4(1, portOf(rx.address()));
+        try tx.send(io, .{ .to = &to, .data = "x", .tx_timestamp = .{} });
+        var area: Area(1, 64) = .{};
+        try testing.expectEqual(@as(usize, 0), (try tx.receive(io, area.batch(), patience)).len);
+        var out: [2]root.Queued = undefined;
+        try testing.expectEqual(@as(usize, 1), (try tx.takeQueued(&out)).len);
+    }
+}
+
+test "adopt: with the error queue asked for, what it holds stays and reports are sent past" {
+    const fd = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    setInt(fd, linux.SOL.IP, linux.IP.RECVERR, 1);
+    const closed = try closedPort(ip4(1, 0));
+    var name: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, portOf(closed)), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sendto(fd, "x", 1, 0, @ptrCast(&name), @sizeOf(linux.sockaddr.in))));
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), linux.poll(&fds, 1, 5000));
+
+    var s = try Socket.adopt(fd, .{ .recv_errors = true });
+    defer s.close(io);
+    try testing.expect(s.errors and s.own_wait and !s.stamps);
+    var out: [2]root.QueuedError = undefined;
+    try testing.expectEqual(@as(usize, 1), (try s.takeErrors(&out)).len);
+
+    var area: Area(1, 64) = .{};
+    try s.send(io, .{ .to = &closed, .data = "x" });
+    try testing.expectEqual(@as(usize, 0), (try s.receive(io, area.batch(), patience)).len);
+    try s.send(io, .{ .to = &closed, .data = "x" });
+    try testing.expect((try s.takeErrors(&out)).len >= 1);
+}
+
+test "adopt: a socket left with a receive time limit is waited for by the module" {
+    const fd = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    const limit: linux.timeval = .{ .sec = 0, .usec = 5000 };
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&limit), @sizeOf(linux.timeval))));
+    var s = try Socket.adopt(fd, .{});
+    defer s.close(io);
+    try testing.expect(s.own_wait);
+    var area: Area(1, 64) = .{};
+    try testing.expectError(error.Timeout, s.receive(io, area.batch(), brief));
+}
+
+test "adopt: hardware receive times are asked of the kernel" {
+    const control = @import("control.zig");
+    var s = try bind(ip4(1, 0), .{ .rx_hardware_timestamps = true });
+    defer s.close(io);
+    try testing.expectEqual(control.sof.rx_hardware | control.sof.raw_hardware, getInt(s, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD));
+}
+
+test "adopt: a datagram socket that is not UDP is refused" {
+    // What of these can be made here: ping and UDP-Lite sockets, a raw one of protocol UDP, and a packet
+    // socket whose protocol number is that of UDP. The last two need a privilege.
+    const kinds = [_][3]u32{
+        .{ linux.AF.INET, linux.SOCK.DGRAM, linux.IPPROTO.ICMP },
+        .{ linux.AF.INET, linux.SOCK.DGRAM, 136 },
+        .{ linux.AF.INET, linux.SOCK.RAW, linux.IPPROTO.UDP },
+        .{ linux.AF.PACKET, linux.SOCK.DGRAM, linux.IPPROTO.UDP },
+    };
+    var made: usize = 0;
+    for (kinds) |k| {
+        const rc = linux.socket(k[0], k[1] | linux.SOCK.CLOEXEC, k[2]);
+        if (linux.errno(rc) != .SUCCESS) continue;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        made += 1;
+        try testing.expectError(error.NotUdpSocket, Socket.adopt(fd, .{}));
+    }
+    if (made == 0) return testkit.skip("none of the sockets can be made here", .{});
+}
+
+test "adopt: a message's own DSCP wins over the socket's, on every path" {
+    const fd = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    setInt(fd, linux.SOL.IP, linux.IP.TOS, 0xb8);
+    var s = try Socket.adopt(fd, .{});
+    defer s.close(io);
+    var rx = try bind(ip4(1, 0), .{ .gro = false });
+    defer rx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    var area: Area(1, 64) = .{};
+    const b = area.batch();
+    for ([_]struct { root.Dscp, u8 }{
+        .{ .{ .ip4 = 10 }, 10 << 2 | 2 },
+        // It names one for the other family only: this one goes without.
+        .{ .{ .ip6 = 10 }, 2 },
+        .{ .{}, 0xb8 | 2 },
+    }) |case| {
+        try s.send(io, .{ .to = &to, .data = "one", .ecn = .ect0, .dscp = case[0] });
+        _ = try rx.receive(io, b, patience);
+        try testing.expectEqual(case[1], try controlOctet(&b.controls[0].bytes, linux.SOL.IP, linux.IP.TOS));
+    }
+    // Many in one call, and segments sent one by one.
+    try testing.expectEqual(null, s.sendMany(io, &.{.{ .to = &to, .data = "many", .ecn = .ect0 }}).err);
+    _ = try rx.receive(io, b, patience);
+    try testing.expectEqual(@as(u8, 0xb8 | 2), try controlOctet(&b.controls[0].bytes, linux.SOL.IP, linux.IP.TOS));
+    s.gso = false;
+    try s.send(io, .{ .to = &to, .data = "segments", .segment_size = 4, .ecn = .ect0 });
+    for (0..2) |_| {
+        _ = try rx.receive(io, b, patience);
+        try testing.expectEqual(@as(u8, 0xb8 | 2), try controlOctet(&b.controls[0].bytes, linux.SOL.IP, linux.IP.TOS));
+    }
+}
+
+test "many: GSO refused, a split message and a later refusal are counted as they went" {
+    var rx = try bind(ip4(1, 0), roomy);
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    var data: [1505]u8 = undefined;
+    fill(&data);
+    var out: [1505]u8 = undefined;
+    var sizes: [160]usize = undefined;
+    var area: Area(64, 2048) = .{};
+
+    tx.gso = true;
+    tx.gso_fault = .IO;
+    var r = tx.trySendMany(&.{.{ .to = &to, .data = data[0..300], .segment_size = 100 }});
+    try testing.expectEqual(null, r.err);
+    try testing.expectEqual(@as(usize, 1), r.count);
+    _ = try drainInto(&rx, &area, &out, 300, &sizes);
+    tx.gso_fault = null;
+
+    // The split message stops after its first system call, and goes on from there.
+    tx.gso = false;
+    tx.again_after = 1;
+    tx.again_faults = 1;
+    r = tx.trySendMany(&.{.{ .to = &to, .data = &data, .segment_size = 10 }});
+    try testing.expectEqual(null, r.err);
+    try testing.expectEqual(@as(usize, 1), r.count);
+    _ = try drainInto(&rx, &area, &out, data.len, &sizes);
+    try testing.expectEqual(@as(usize, 0), (try rx.tryReceive(area.batch())).len);
+
+    // A later message the kernel refuses (broadcast, not allowed on the socket): only the first went.
+    const everyone: IpAddress = .{ .ip4 = .{ .bytes = @splat(255), .port = 9 } };
+    r = tx.trySendMany(&.{ .{ .to = &to, .data = "a" }, .{ .to = &everyone, .data = "b" }, .{ .to = &to, .data = "c" } });
+    try testing.expectEqual(@as(usize, 1), r.count);
+    try testing.expect(r.err != null);
+
+    // An interrupted call is made again.
+    tx.report_fault = .INTR;
+    tx.report_faults = 1;
+    try tx.send(io, .{ .to = &to, .data = "again" });
+
+    // Nothing to send is nothing wrong, also without system calls.
+    var wrapped = Socket.wrap(tx.net, .{ .syscalls = false });
+    try testing.expectEqual(null, wrapped.trySendMany(&.{}).err);
+}
