@@ -1577,9 +1577,13 @@ const Timed = struct {
         entered: u32 = 0,
         /// `/some` takes that many octets first, or `/leaves` returns.
         take: u32 = 0,
+        /// A handler waits for its body first.
+        read: bool = false,
         send: []const u8 = ping,
     };
 
+    const second = std.time.ns_per_s;
+    const hour = 3600 * second;
     const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x00" ++ "12345678";
     const window = 65_535;
 
@@ -1589,6 +1593,7 @@ const Timed = struct {
     go: std.atomic.Value(u32) = .init(0),
     taken: std.atomic.Value(u32) = .init(0),
     over: std.atomic.Value(bool) = .init(false),
+    waits: h2_server.Waits = .{},
     reader: Reader,
 
     fn stream(r: *Reader, w: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
@@ -1602,6 +1607,7 @@ const Timed = struct {
         until(&t.entered, step.entered);
         const all = t.go.fetchAdd(step.take, .release) + step.take;
         until(&t.taken, all);
+        while (step.read and !t.waits.state.load(.monotonic).body) std.Thread.yield() catch {};
         clock_ns += step.after;
         try w.writeAll(step.send);
         return step.send.len;
@@ -1609,7 +1615,8 @@ const Timed = struct {
 
     fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         const t: *Timed = @ptrCast(@alignCast(req.context.?));
-        if (std.mem.eql(u8, req.path, "/count"))
+        if (std.mem.eql(u8, req.path, "/work")) clock_ns += hour;
+        if (std.mem.eql(u8, req.path, "/count") or std.mem.eql(u8, req.path, "/read") or std.mem.eql(u8, req.path, "/work"))
             return rw.writer().print("{d}", .{try req.reader().discardRemaining()});
         const some = std.mem.eql(u8, req.path, "/some");
         _ = t.entered.fetchAdd(1, .release);
@@ -1637,6 +1644,10 @@ const Timed = struct {
 
     /// What the client sees of each request in `ids`, after all of `steps`.
     fn answers(arena: Allocator, limits: h2_server.Limits, steps: []const Step, ids: []const u31) ![]const u8 {
+        return answersOf(arena, limits, steps, ids, true);
+    }
+
+    fn answersOf(arena: Allocator, limits: h2_server.Limits, steps: []const Step, ids: []const u31, dispatched: bool) ![]const u8 {
         clock_ns = 0;
         var vtable = testing.io.vtable.*;
         vtable.now = read;
@@ -1651,12 +1662,15 @@ const Timed = struct {
         defer threads.join();
         var d = threads.dispatcher();
         d.max_concurrent_handlers = 2;
+        h2_server.test_clock = io;
+        defer h2_server.test_clock = null;
         var out: Writer.Allocating = .init(arena);
         h2_server.serve(testing.allocator, .{
             .handler = site,
             .context = &t,
             .stream_request = streamed,
-            .dispatcher = d,
+            .dispatcher = if (dispatched) d else null,
+            .waits = if (limits.body_rate != 0) &t.waits else null,
             .limits = limits,
         }, &t.reader, &out.writer);
         var peer: Peer = .init(.{});
@@ -1732,6 +1746,95 @@ test "mux: over HTTP/2 a body the server collects may stand still for body_timeo
     const ages: []const Timed.Step = &.{ .{ .send = post }, .{ .after = std.math.maxInt(u64) }, .{ .send = Timed.data(1, 3, true) } };
     try testing.expectEqualStrings("1: :status=200 content-length=1 | 3 | end", try Timed.answers(arena, .{ .body_timeout = 0 }, ages, &.{1}));
     try testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), (h2_server.Limits{}).body_timeout);
+}
+
+test "mux: over HTTP/2 a body has to bring body_rate over each body_timeout" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Ten octets in each second.
+    const limits: h2_server.Limits = .{ .body_timeout = Timed.second, .body_rate = 10 };
+    const late = "1: reset canceled";
+    const tenth = Timed.second / 10;
+    const T = Timed;
+    // Collected, and read by a handler: one rule.
+    inline for (.{ "/count", "/read" }) |path| {
+        const post = T.hello ++ comptime T.open(1, "POST", path, false);
+        const long = comptime T.data(1, 30, false);
+        const padded = "\x00\x00\x1f\x00\x08\x00\x00\x00\x01\x15" ++ "123456789" ++ @as([21]u8, @splat(0));
+        for ([_]struct { steps: []const T.Step, ends: []const u8 = late }{
+            // Nine octets at once or one at a time are too few, ten are enough;
+            // the next second begins at nothing.
+            .{ .steps = &.{ .{ .read = true, .send = T.data(1, 9, false) }, .{ .after = T.second } } },
+            .{ .steps = &.{ .{ .read = true, .send = T.data(1, 5, false) }, .{ .after = 9 * tenth, .send = T.data(1, 4, false) }, .{ .after = tenth } } },
+            .{ .steps = &.{ .{ .read = true, .send = T.data(1, 9, false) }, .{ .after = 9 * tenth, .send = T.data(1, 1, false) }, .{ .after = tenth }, .{ .after = T.second } } },
+            .{ .steps = &.{ .{ .read = true, .send = T.data(1, 10, false) }, .{ .after = T.second, .send = T.data(1, 10, false) }, .{ .after = T.second - 1, .send = T.data(1, 1, true) } }, .ends = "1: :status=200 content-length=2 | 21 | end" },
+            // They count when they are here, not when their frame is whole; what
+            // fills a frame up does not.
+            .{ .steps = &.{ .{ .read = true, .send = long[0..17] }, .{ .after = T.second, .send = long[17..18] } } },
+            .{ .steps = &.{ .{ .read = true, .send = long[0..19] }, .{ .after = T.second, .send = long[19..29] }, .{ .after = T.second, .send = long[29..] }, .{ .send = T.data(1, 0, true) } }, .ends = "1: :status=200 content-length=2 | 30 | end" },
+            .{ .steps = &.{ .{ .read = true, .send = padded[0..25] }, .{ .after = T.second, .send = padded[25..] } } },
+            // The end needs no rate.
+            .{ .steps = &.{ .{ .read = true, .send = T.data(1, 1, false) }, .{ .after = T.second - 1, .send = T.data(1, 0, true) }, .{ .after = T.hour } }, .ends = "1: :status=200 content-length=1 | 1 | end" },
+        }, 0..) |x, i| {
+            errdefer std.debug.print("{s}, case {d}\n", .{ path, i });
+            // (The first step is met once the head is taken.)
+            const all = try std.mem.concat(arena, T.Step, &.{ &.{.{ .send = post }}, x.steps });
+            try testing.expectEqualStrings(x.ends, try T.answersOf(arena, limits, all, &.{1}, false));
+        }
+    }
+    // The connection goes on, and with a dispatcher the clock of a handler that
+    // waits runs as well.
+    const get_3 = T.open(3, "GET", "/count", true);
+    for ([_]bool{ true, false }) |dispatched| {
+        const steps: []const T.Step = &.{ .{ .send = T.hello ++ T.open(1, "POST", "/read", false) }, .{ .read = true, .after = T.second }, .{ .send = get_3 } };
+        try testing.expectEqualStrings(late ++ ", 3: :status=200 content-length=1 | 0 | end", try T.answersOf(arena, limits, steps, &.{ 1, 3 }, dispatched));
+        const soon: []const T.Step = &.{ steps[0], .{ .read = true, .after = T.second - 1 }, .{ .send = T.data(1, 2, true) } };
+        try testing.expectEqualStrings("1: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, limits, soon, &.{1}, dispatched));
+    }
+    // Without a limit there is no rate, and without a rate a handler waits by
+    // other rules.
+    for ([_]h2_server.Limits{ .{ .body_timeout = 0, .body_rate = 10 }, .{ .body_timeout = T.second } }) |none| {
+        const steps: []const T.Step = &.{ .{ .send = T.hello ++ T.open(1, "POST", "/read", false) }, .{ .after = T.hour }, .{ .send = T.data(1, 2, true) } };
+        try testing.expectEqualStrings("1: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, none, steps, &.{1}, false));
+    }
+    try testing.expectEqual(0, (h2_server.Limits{}).body_rate);
+}
+
+test "mux: over HTTP/2 the time of a body is the time somebody waits for it and there is room" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    for ([_]u32{ 0, 10 }) |rate| {
+        errdefer std.debug.print("rate {d}\n", .{rate});
+        const limits: h2_server.Limits = .{ .body_timeout = T.second, .body_rate = rate };
+        // Another request's handler has the connection for an hour, then the
+        // client still has all of its second.
+        const busy: []const T.Step = &.{
+            .{ .send = T.hello ++ T.open(1, "POST", "/count", false) },
+            .{ .send = T.open(3, "GET", "/work", true) },
+            .{ .after = T.second - 1 },
+            .{ .send = T.data(1, 2, true) },
+        };
+        try testing.expectEqualStrings("1: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, limits, busy, &.{1}, false));
+        const slow: []const T.Step = &.{ busy[0], busy[1], busy[2], .{ .after = 1 } };
+        try testing.expectEqualStrings("1: reset canceled", try T.answersOf(arena, limits, slow, &.{1}, false));
+        // A handler that does something else.
+        const idle: []const T.Step = &.{ .{ .send = T.hello ++ T.open(1, "POST", "/idle", false) }, .{ .entered = 1, .after = T.hour }, .{ .after = T.hour } };
+        try testing.expect(std.mem.find(u8, try T.answers(arena, limits, idle, &.{1}), "canceled") == null);
+        // Our own window is shut, by octets of another request.
+        var shut = limits;
+        shut.max_unread = 0;
+        shut.unread_timeout = 0;
+        const held: []const T.Step = &.{
+            .{ .send = T.hello ++ T.open(1, "POST", "/idle", false) ++ T.open(3, "POST", "/count", false) },
+            .{ .entered = 1, .send = T.data(1, T.window, false) },
+            .{ .after = T.hour },
+            .{ .after = T.hour },
+        };
+        try testing.expectEqualStrings("3: ", try T.answers(arena, shut, held, &.{3}));
+    }
 }
 
 test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeout" {

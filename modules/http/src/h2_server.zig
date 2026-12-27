@@ -409,8 +409,12 @@ pub const Options = struct {
 /// up to date whenever the connection waits for its client.
 pub const Waits = struct {
     state: std.atomic.Value(State) = .init(.{}),
-    /// Octets of request bodies that arrived, and of response bodies that went
-    /// out within the client's credit, over all streams and without framing.
+    /// How often octets of the client were taken in. Wraps. While this stands
+    /// still nothing of what is above the transport came, not a frame's first
+    /// octet, and `Limits.body_timeout` cannot be judged.
+    heard: std.atomic.Value(u32) = .init(0),
+    /// Octets of request bodies that arrived (as they do, not frame by frame),
+    /// and of response bodies that went out within the client's credit, over all streams and without framing.
     /// Both wrap. A client that has a response one octet at a time costs the
     /// wire forty times as much, and shows here as what it is.
     received: std.atomic.Value(usize) = .init(0),
@@ -438,7 +442,11 @@ pub const Waits = struct {
         /// A response was left open (`ResponseWriter.detach`). What it waits
         /// for, only its owner knows: it is in none of the above.
         detached: bool = false,
-        _: u3 = 0,
+        /// The connection's task reads, or waits to. False while it sends, runs a
+        /// handler (without a dispatcher) or `Options.on_detached_idle`: what the
+        /// states above miss may then have arrived already.
+        reading: bool = false,
+        _: u2 = 0,
         /// Changes when a head has become whole: a `head` seen twice with the
         /// same number is the same head. Wraps.
         heads: u24 = 0,
@@ -509,14 +517,33 @@ pub const Limits = struct {
     max_unproductive_frames: u32 = 1024,
     /// How long a request whose body the server collects may bring no octet of
     /// it and not its end, waiting trailers included. Then its stream is reset
-    /// (CANCEL). The clock of `http3`'s `Limits.body_timeout`: a body that a
-    /// handler reads waits by the dispatcher's rules (`stall_timeout_ms`, or
-    /// the embedder's cancelation) instead. 0: for ever. In nanoseconds.
+    /// (CANCEL), and the connection goes on. The clock of `http3`'s
+    /// `Limits.body_timeout`: a body that a handler reads waits by the
+    /// dispatcher's rules (`stall_timeout_ms`, or the embedder's cancelation)
+    /// instead, unless there is a `body_rate`. 0: for ever, and no rate either.
+    /// In nanoseconds.
+    ///
+    /// The clock runs only while the peer is to blame: while the connection is
+    /// being read, and there is room for the body in the stream's window and in
+    /// the connection's. Without a dispatcher a handler keeps the connection
+    /// from being read, and the clocks of the others stand still meanwhile.
     ///
     /// This one and `unread_timeout` are looked at when the connection brings
     /// something. One that brings nothing at all is ended by the read timeout
     /// of its transport (`Server.Options.read_timeout_ms`), not by them.
     body_timeout: u64 = 60 * std.time.ns_per_s,
+    /// The least a body has to bring, in octets a second over a `body_timeout`:
+    /// one octet now and then is not enough any more. 0: it is.
+    ///
+    /// With a rate `body_timeout` is a window that is judged at its end: a body
+    /// that brought less than `body_rate` times its length is late, else the next
+    /// one begins. It holds as well for a body that a handler reads, whose clock
+    /// runs only while the handler waits for octets and none are here. Counted
+    /// are octets of the body as they arrive, those of a DATA frame that is not
+    /// whole included, padding not. Never for a tunnel. A long exchange in both
+    /// directions whose client is quiet for a while (gRPC) is a late body by this
+    /// rule: hence no rate unless one is set.
+    body_rate: u32 = 0,
     /// Octets of the bodies that handlers read, arrived and not taken yet, of
     /// all requests together, above which the client gets no more room on the
     /// connection. Null: no limit but the streams' own windows, so at most
@@ -541,6 +568,9 @@ pub const Limits = struct {
     /// `Options.unread_timeout`. 0: for ever. In nanoseconds.
     unread_timeout: u64 = 60 * std.time.ns_per_s,
 };
+
+/// Tests only: the clock of a connection without a dispatcher.
+pub var test_clock: ?std.Io = null;
 
 /// Serve HTTP/2 requests from `in`, responding on `out`, until the peer
 /// hangs up, sends GOAWAY (and all its streams finish), or a connection
@@ -764,6 +794,10 @@ const Session = struct {
     /// Requests that are collected before their handler starts and are not whole,
     /// as `clocks` last counted them.
     collecting: u32 = 0,
+    /// Octets of the DATA frame that is not whole yet, counted already.
+    partial: usize = 0,
+    /// The connection's task is in a read, or about to be.
+    reading: bool = false,
     /// Request streams in flight, in arrival order (served in that order).
     ///
     /// A job STAYS here while its handler runs — the streaming surfaces need
@@ -861,13 +895,27 @@ const Session = struct {
             .body = s.gate.awaiting_body + s.collecting != 0 and s.conn.conn_recv_window > 0,
             .credit = s.gate.awaiting_credit != 0,
             .detached = s.detached.items.len != 0,
+            .reading = s.reading,
             .heads = @truncate(s.conn.blocks),
         }, .monotonic);
     }
 
-    /// `mux`: whether a handler's wait is to be published.
+    /// `mux`: whether a handler's wait is to be published, or timed.
     pub fn wantsWaits(s: *const Session) bool {
-        return s.opts.waits != null;
+        return s.opts.waits != null or s.opts.limits.body_rate != 0;
+    }
+
+    /// `mux`: the handler of `id` begins to wait for octets of its body, or
+    /// stops. **Caller holds the lock.**
+    pub fn awaitsBody(s: *Session, id: u31, begins: bool) void {
+        const job = s.jobs.getPtr(id) orelse return;
+        job.reads = begins;
+        if (begins) {
+            if (s.reading and job.runs == null and s.bodyIsDue(job)) job.runs = s.awake();
+        } else if (job.runs) |from| {
+            job.waited +|= s.awake() -| from;
+            job.runs = null;
+        }
     }
 
     /// `mux`: a handler begins to wait for credit. **Caller holds the lock.**
@@ -1304,6 +1352,7 @@ const Session = struct {
             s.gate.lock();
             defer s.unlockOwner();
             s.flushWire() catch return error.Closed;
+            s.startClocks();
         }
         _ = s.in.peekGreedy(1) catch return error.Closed; // EOF/timeout/reset
         s.gate.lock();
@@ -1311,6 +1360,8 @@ const Session = struct {
         // Runs before the unlock: whatever this batch carried (credit, DATA,
         // a reset) is visible to a woken worker the moment it holds the lock.
         defer s.gate.announce();
+        s.stopClocks();
+        if (s.opts.waits) |w| w.heard.store(w.heard.raw +% 1, .monotonic);
         const bytes = s.in.buffered();
         var chunk: []const u8 = bytes;
         s.in.toss(bytes.len);
@@ -1318,6 +1369,7 @@ const Session = struct {
             const res = s.conn.recv(chunk, &s.wire, &s.events);
             chunk = ""; // continuation rounds only drain the internal buffer
             s.processEvents();
+            s.countPartial();
             s.clocks();
             // Before the handler of a stream that just arrived runs: with no
             // dispatcher it runs on this task, and the loop's own publish is
@@ -1484,6 +1536,9 @@ const Session = struct {
     /// The stream-level grant is skipped once the stream has ended, where more
     /// credit would be dead weight.
     fn onData(s: *Session, d: @FieldType(h2.Event, "data")) void {
+        // The frame that was not whole is the first to be so.
+        const counted = s.partial;
+        s.partial = 0;
         const job = s.jobs.getPtr(d.stream_id) orelse {
             // Not ours to hold — a stream we reset, refused or already
             // finished. §6.9.1: account for it now or the shared window
@@ -1493,16 +1548,31 @@ const Session = struct {
             if (s.offerConn() or staged) s.flushWire() catch {};
             return;
         };
-        if (s.opts.waits) |w| w.received.store(w.received.raw +% d.data.len, .monotonic);
+        s.countBody(job, d.data.len - counted);
         s.conn_unsent += d.data.len;
         job.owed += d.data.len;
-        job.pieces +%= @intFromBool(d.data.len != 0);
         const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
         if (!whole) return s.malformed(d.stream_id);
         // Streaming is consumption-driven: `StreamBody` returns the stream's
         // credit when the handler actually takes the octets. Buffered is
         // arrival-driven (see above). Padding octets are the layer's own business.
         if (!job.streaming) s.credit(d.stream_id, d.data.len) else _ = s.offerConn();
+    }
+
+    fn countBody(s: *Session, job: *Job, n: usize) void {
+        job.arrived += n;
+        if (s.opts.waits) |w| w.received.store(w.received.raw +% n, .monotonic);
+    }
+
+    /// What is here of a DATA frame that is not whole: a large one of a slow
+    /// client takes longer than any clock.
+    fn countPartial(s: *Session) void {
+        // A frame was taken, so the one counted before is over, whatever it came to.
+        if (s.conn.recv_pos != 0) s.partial = 0;
+        const d = s.conn.dataBegun() orelse return;
+        const job = s.jobs.getPtr(d.stream_id) orelse return;
+        s.countBody(job, d.octets - s.partial);
+        s.partial = d.octets;
     }
 
     /// The request breaks the rules after its head: a stream error (§8.1.1). A
@@ -1694,20 +1764,22 @@ const Session = struct {
         };
         while (i < s.jobs.count()) {
             const job = &s.jobs.values()[i];
-            const clock = s.clockOf(job) orelse {
-                job.since = null;
-                i += 1;
-                continue;
-            };
-            const t = now orelse @as(u64, @intCast(std.Io.Clock.awake.now(s.gate.io orelse Gate.futexIo()).nanoseconds));
-            now = t;
-            if (job.since == null or job.mark != clock.mark) {
-                job.since = t;
-                job.mark = clock.mark;
-            }
-            if (t - job.since.? < clock.limit) {
-                i += 1;
-                continue;
+            if (!s.bodyIsLate(job)) {
+                const clock = s.clockOf(job) orelse {
+                    job.since = null;
+                    i += 1;
+                    continue;
+                };
+                const t = now orelse s.awake();
+                now = t;
+                if (job.since == null or job.mark != clock.mark) {
+                    job.since = t;
+                    job.mark = clock.mark;
+                }
+                if (t - job.since.? < clock.limit) {
+                    i += 1;
+                    continue;
+                }
             }
             // Either way this one has no clock any more, or is gone: `i` stays.
             const id: u31 = @intCast(job.id);
@@ -1723,17 +1795,71 @@ const Session = struct {
         }
     }
 
+    fn awake(s: *const Session) u64 {
+        const own = if (@import("builtin").is_test) test_clock orelse Gate.futexIo() else Gate.futexIo();
+        return @intCast(std.Io.Clock.awake.now(s.gate.io orelse own).nanoseconds);
+    }
+
+    /// Somebody waits for octets of this body and the peer can send them.
+    fn bodyIsDue(s: *Session, job: *const Job) bool {
+        const l = &s.opts.limits;
+        if (l.body_timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
+        if (job.streaming and (l.body_rate == 0 or !job.reads)) return false;
+        const st = s.conn.stream(@intCast(job.id)) orelse return false;
+        return st.recv_window > 0 and s.conn.conn_recv_window > 0;
+    }
+
+    /// The clocks of `Limits.body_timeout` run while the connection is read, and
+    /// for no longer: `pump` around its wait. **Caller holds the lock.** The time
+    /// is asked for only when a body is due.
+    fn startClocks(s: *Session) void {
+        s.reading = true;
+        s.publishIdle();
+        var now: ?u64 = null;
+        for (s.jobs.values()) |*job| {
+            if (job.runs != null or !s.bodyIsDue(job)) continue;
+            if (now == null) now = s.awake();
+            job.runs = now;
+        }
+    }
+
+    fn stopClocks(s: *Session) void {
+        s.reading = false;
+        var now: ?u64 = null;
+        for (s.jobs.values()) |*job| {
+            const from = job.runs orelse continue;
+            if (now == null) now = s.awake();
+            job.waited +|= now.? -| from;
+            job.runs = null;
+        }
+    }
+
+    /// Whether this body's window is over and too little of it came
+    /// (`Limits.body_rate`). One that brought enough gets the next window.
+    fn bodyIsLate(s: *const Session, job: *Job) bool {
+        const l = &s.opts.limits;
+        if (l.body_timeout == 0 or job.complete or job.over_cap or job.rst) return false;
+        const came = job.arrived - job.base;
+        const over = job.waited >= l.body_timeout;
+        if (over) {
+            const least = @as(u128, l.body_rate) * l.body_timeout / std.time.ns_per_s;
+            if (came < @max(1, least)) return true;
+        }
+        // Without a rate every octet begins the window again.
+        if (over or (l.body_rate == 0 and came != 0)) {
+            job.waited = 0;
+            job.base = job.arrived;
+        }
+        return false;
+    }
+
     const Clock = struct { limit: u64, mark: u32 };
 
-    /// The clock `job` is under: how long it may run, and a number that is
-    /// another one as soon as it starts again.
+    /// The clock of `unread_timeout` for `job`, if it is under it: how long it may
+    /// run, and a number that is another one as soon as it starts again.
     fn clockOf(s: *const Session, job: *const Job) ?Clock {
         const l = &s.opts.limits;
-        if (job.rst or job.over_cap) return null;
-        if (!job.streaming) {
-            if (job.complete or l.body_timeout == 0) return null;
-            return .{ .limit = l.body_timeout, .mark = job.pieces };
-        }
+        if (job.rst or !job.streaming) return null;
         // A tunnel holds up nobody (`aboveUnread`).
         if (job.owed == 0 or job.tunnel or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
         return .{ .limit = l.unread_timeout, .mark = s.opened +% @intFromBool(job.dispatched) };
@@ -7608,6 +7734,7 @@ const WaitsReader = struct {
         received: ?usize = null,
         sent: ?usize = null,
         starved: ?u32 = null,
+        heard: ?u32 = null,
         /// Set once all of that was seen.
         seen: ?*std.atomic.Value(bool) = null,
         bytes: []const u8 = "",
@@ -7623,10 +7750,14 @@ const WaitsReader = struct {
 
     fn holds(wr: *const WaitsReader, st: Step) bool {
         const w = &wr.waits;
-        if (w.state.load(.monotonic) != st.state) return false;
+        // Asked from within the connection's read.
+        var state = st.state;
+        state.reading = true;
+        if (w.state.load(.monotonic) != state) return false;
         if (st.received) |n| if (w.received.load(.monotonic) != n) return false;
         if (st.sent) |n| if (w.sent.load(.monotonic) != n) return false;
         if (st.starved) |n| if (w.starved.load(.monotonic) != n) return false;
+        if (st.heard) |n| if (w.heard.load(.monotonic) != n) return false;
         return true;
     }
 
@@ -7704,7 +7835,7 @@ test "waits: without a dispatcher, a head, a body, credit, and nothing" {
     const echo_a = try c.data(3, "0123456789", false);
     const echo_b = try c.data(3, "ab", true);
     const count = try c.open("POST", "/stream-count", false); // 5
-    const count_a = try c.data(5, "x", false);
+    const count_a = try c.data(5, "xyz", false);
     const count_b = try c.data(5, "", true);
     // A head in two frames.
     const whole = try c.open("GET", "/hello", true); // 7
@@ -7719,8 +7850,8 @@ test "waits: without a dispatcher, a head, a body, credit, and nothing" {
         .{ .bytes = hello[0..10] },
         .{ .state = .{ .head = true }, .bytes = hello[10..] },
         // Too little to say what it is, then the head of a frame, then nearly all.
-        .{ .bytes = big[0..3] },
-        .{ .bytes = big[3..9] },
+        .{ .heard = 2, .bytes = big[0..3] },
+        .{ .heard = 3, .bytes = big[3..9] },
         .{ .state = .{ .head = true }, .bytes = big[9 .. big.len - 1] },
         .{ .state = .{ .head = true }, .sent = 0, .starved = 0, .bytes = big[big.len - 1 ..] },
         .{ .state = credit, .sent = 64, .starved = 1, .bytes = one },
@@ -7729,8 +7860,11 @@ test "waits: without a dispatcher, a head, a body, credit, and nothing" {
         .{ .state = with(body, 2), .received = 0, .bytes = echo_a },
         .{ .state = with(body, 2), .received = 10, .bytes = echo_b },
         .{ .state = .{ .heads = 2 }, .received = 12, .bytes = count },
-        .{ .state = with(body, 3), .bytes = count_a },
-        .{ .state = with(body, 3), .received = 13, .bytes = count_b },
+        // An octet counts when it is here, not when its frame is whole.
+        .{ .state = with(body, 3), .bytes = count_a[0..10] },
+        .{ .state = with(body, 3), .received = 13, .bytes = count_a[10..11] },
+        .{ .state = with(body, 3), .received = 14, .bytes = count_a[11..] },
+        .{ .state = with(body, 3), .received = 15, .bytes = count_b },
         .{ .state = .{ .heads = 3 }, .bytes = split_a },
         .{ .state = .{ .head = true, .heads = 3 }, .bytes = split_b },
         .{ .state = .{ .heads = 4 } },

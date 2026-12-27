@@ -1243,6 +1243,24 @@ in a read, so it looks at the clocks after each batch the peer sent: while nothi
 timeout runs, and it is the shorter one in `Server`. The clock is read only while a request is under one, so a request
 that comes whole costs no clock read.
 
+**A body's rate** (2026-12-26). `Limits.body_timeout` and `Limits.body_rate` are one clock with one rule, the same in every
+protocol that has them:
+
+- The clock of a request's body runs while somebody waits for its octets and the peer can send them: the server collects the
+  body, or (only with a rate) its handler is in a read and nothing is here; the connection is being read; there is room in the
+  stream's window and in the connection's. Otherwise it stands still, and goes on from there.
+- Counted are octets of the body as they arrive, those of a frame that is not whole included, padding not.
+- With `body_rate` 0 every octet begins the window again, so a body is late when the clock has run for `body_timeout` without
+  one. With a rate the window is judged when the clock has run for `body_timeout`: fewer octets than `body_rate` times
+  `body_timeout` are too few, else the next window begins at nothing.
+- A body that is late: its stream is reset with CANCEL, a handler's read fails, the connection goes on. The end of the body
+  ends the clock. A tunnel has none.
+
+`h2_server` keeps it in `Job.arrived`, `base`, `waited`, `runs` and `reads`; `startClocks` and `stopClocks` stand around the
+read of the connection, `awaitsBody` around a handler's wait, `bodyIsLate` judges after each batch. It cannot judge while
+nothing comes at all (`Waits.heard` stands still): that is for the owner of the transport, as before. The clock is read only
+while a body is due. Responses have no rule of this kind here: how much of one is with the client only the transport knows.
+
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
