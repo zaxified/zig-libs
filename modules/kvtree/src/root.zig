@@ -2399,6 +2399,48 @@ test "a store that held data is never taken for an unfinished creation" {
     try expectRefused(&short);
 }
 
+test "unfinished creation: more than three pages is refused, and a read-only open of a short one writes nothing" {
+    const long: [4 * page_size]u8 = @splat(0);
+    try expectRefused(&long);
+
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    const short: [page_size]u8 = @splat(0);
+    try sim.installFile("r.kvt", &short);
+    try testing.expectError(error.NotAKvtreeFile, Db.open(testing.allocator, sim.storage(), "r.kvt", .{ .read_only = true }));
+    try testing.expectEqualSlices(u8, &short, sim.fileContent("r.kvt").?);
+}
+
+test "creation writes no meta before the root page is synced" {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var wrap = FailNthSync{ .inner = sim.storage(), .fail_at = 1 };
+    if (Db.open(testing.allocator, wrap.storage(), "o.kvt", .{ .lock = .none })) |opened| {
+        var db = opened;
+        db.close();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    for (sim.fileContent("o.kvt").?) |byte| try testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "a failed sync of the base before a commit poisons the Db" {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    {
+        var db = try Db.open(testing.allocator, sim.storage(), "b.kvt", .{});
+        defer db.close();
+        try db.put("a", "1");
+    }
+    // This Db has not synced the version it opened, so its first commit does.
+    var wrap = FailNthSync{ .inner = sim.storage(), .fail_at = 1 };
+    var db = try Db.open(testing.allocator, wrap.storage(), "b.kvt", .{ .lock = .none });
+    defer db.close();
+    try testing.expectError(error.CommitFailed, db.put("a", "2"));
+    try testing.expectError(error.CommitFailed, db.begin());
+}
+
 test "read-only open of an unfinished creation writes nothing" {
     var sim = kv.SimStorage.init(testing.allocator);
     defer sim.deinit();
