@@ -304,6 +304,11 @@ headers too), so the second is never more than the factor times the first, `retr
 **A connection without a request.** `connections.idle_timeout_ms` is silence of the transport, and a client that sends PINGs is not silent. `http.request_idle_timeout`
 (nanoseconds, 0: off) ends a connection that has had no request for so long whatever else comes, with the two GOAWAYs of a stop. An open event stream or WebSocket is a request.
 
+**A client that is slow on purpose.** By default one octet a minute keeps a body or an answer going. `http.limits.body_rate` and `http.write_rate` (octets a second, 0: off) make a
+window out of `http.limits.body_timeout` and `http.write_timeout`: a body that brought less than that while somebody waited for it, or an answer of which the client took less than that and not
+even what waited at first, loses its stream; the connection goes on. A client that takes all it is sent is never late. Leave `body_rate` off, or `body_timeout` at 0, for a server with exchanges in both
+directions whose client may be quiet (gRPC streams); tunnels have no such limit.
+
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
 the start. Whoever has it can end every connection.

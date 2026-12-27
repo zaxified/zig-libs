@@ -96,6 +96,18 @@ pub const Limits = struct {
     head_timeout: u64 = 10 * second,
     /// Server: how long an unfinished request may bring nothing, waiting trailers included. 0: none.
     body_timeout: u64 = 60 * second,
+    /// `ServerConnection` alone keeps it; a `Session` by itself does not know whether somebody waits, and does not look at
+    /// it. The least a body has to bring, in octets a second over a `body_timeout`: one octet now and then is not
+    /// enough any more. 0: it is.
+    ///
+    /// With a rate `body_timeout` is a window that is judged at its end: a body that brought less than `body_rate`
+    /// times its length is late, else the next one begins. It holds as well for a body that a handler reads, whose
+    /// clock runs only while the handler waits for octets and none are here (looked at 16 times in a window), and
+    /// for none while octets of any request are held back here, which can shut the window they share. Counted are
+    /// octets of the body as they arrive, those of a DATA frame that is not whole included. Never for a tunnel. A
+    /// long exchange in both directions whose client is quiet for a while (gRPC) is a late body by this rule: hence
+    /// no rate unless one is set.
+    body_rate: u32 = 0,
     /// Server: requests lost before they are answered by what the peer did: its reset or stop, or a
     /// message of its that the server has to give up.
     resets: Rate = .{ .burst = 100, .per_second = 10 },

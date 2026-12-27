@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED (server): `session.Limits.body_rate` and `server.Options.write_rate`,** octets a second, 0 (off) by default. With them `body_timeout` and `write_timeout` are windows, and one octet
+  now and then does not renew them: a body has to bring the rate while somebody waits for it, also one that a handler reads as it comes, which had no limit here; an answer is late when the client took less than the rate
+  and less than what waited when the window began. The stream is reset, the connection goes on. `body_rate` is the rule of `http.h2_server.Limits.body_rate`; a `Session` used without the server does not look at it.
 - **2026-12-27** — **`Admission.proved` (not yet released):** it names the first address the client proved. A client whose address changed during the handshake and that proves none is ended after another `handshake_timeout_ms`.
   Documented: a client that came back from any Retry, also one the server sent by itself, has `Client.proved` in `admit` and is counted there; the gate of the README counts in both places.
 - **2026-12-27** — `AddressCheck.retry_from`, not yet released: from 2000 handshakes under way on every new client is asked, whatever it says. `stats().transport.unproved_octets_*` count headers where the limit does.

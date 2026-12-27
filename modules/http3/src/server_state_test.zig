@@ -1006,6 +1006,333 @@ test "a body the server collects has a minute between its octets" {
     }
 }
 
+/// Lets `ns` pass with a turn at every deadline, as an owner that sleeps until then. Ends early when `id` is gone.
+fn ticks(r: anytype, id: transport.StreamId, ns: u64) !void {
+    r.h.tick = 0;
+    const end = r.h.now + ns;
+    const w: harness.Watchdog = .start();
+    while (true) {
+        try r.within(&w);
+        for (0..5) |_| _ = try r.turn();
+        if (r.turn_was == .again) continue;
+        if (r.h.now >= end or r.conn.find(@backingInt(id)) == null) return;
+        r.h.now = @min(end, r.conn.nextDeadline() orelse end);
+    }
+}
+
+/// Turns until the handler of `id` has read all there is and waits for more.
+fn awaited(r: anytype, id: transport.StreamId) !void {
+    const w: harness.Watchdog = .start();
+    while (true) {
+        try r.within(&w);
+        for (0..3) |_| _ = try r.turn();
+        r.conn.gate.lock();
+        defer r.conn.gate.unlock();
+        const o = r.conn.find(@backingInt(id)) orelse return error.Gone;
+        const job = r.conn.jobs.getPtr(@backingInt(id)) orelse return error.Gone;
+        if (o.awaits and job.owed == 0 and !o.more_body) return;
+    }
+}
+
+const span = 16 * second;
+
+/// Ten octets a second over sixteen seconds: 160 in a window.
+fn rated(p: *Probe) server.Options {
+    var o = p.options();
+    o.limits.body_timeout = span;
+    o.limits.body_rate = 10;
+    return o;
+}
+
+test "body_rate: a body has to bring that much in every window, collected or read as it comes" {
+    const body: [160]u8 = @splat('b');
+    inline for (both) |T| for ([_]bool{ false, true }) |streamed| for ([_]usize{ 159, 160 }) |octets| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        if (streamed) o.stream_request = always;
+        try r.init(.{ .options = o, .threads = true, .client = patient });
+        defer r.deinit();
+        const id = try r.request(&postTo("/up"), false);
+        for (0..5) |_| _ = try r.turn();
+        if (streamed) try awaited(&r, id);
+        // Twice enough, the first time as one piece and the second in two; then as many as the case says.
+        for ([_][2]usize{ .{ 160, 0 }, .{ 1, 159 }, .{ 1, octets - 1 } }) |parts| {
+            for (parts) |n| {
+                try r.send(id, body[0..n], false);
+                if (streamed) try awaited(&r, id);
+                try ticks(&r, id, span / 2);
+                try r.sound();
+            }
+        }
+        if (octets == 160) {
+            try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+            // One that brings nothing from here is late a window later, not before.
+            try ticks(&r, id, span - second);
+            try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+            try ticks(&r, id, second);
+        }
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
+        try testing.expectEqual(@as(u32, @intFromBool(streamed)), p.failed.load(.acquire));
+        // The connection lives.
+        const next = try r.request(&get, true);
+        try r.run();
+        try testing.expectEqualStrings("ok", r.seen(next).body.items);
+        try r.empty();
+    };
+}
+
+test "body_rate: the octets of a DATA frame that never gets whole count" {
+    inline for (both) |T| for ([_]usize{ 159, 160 }) |octets| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = rated(&p), .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        const id = try r.request(&postTo("/up"), false);
+        try r.run();
+        // DATA, 16383 octets.
+        var bytes: [163]u8 = @splat('b');
+        bytes[0..3].* = .{ 0x00, 0x7f, 0xff };
+        try testing.expectEqual(octets + 3, try r.h.t(.client).write(id, bytes[0 .. octets + 3]));
+        try ticks(&r, id, span - 1);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        try ticks(&r, id, second);
+        try testing.expectEqual(@as(?u62, if (octets == 160) null else code.request_cancelled), lost(r.seen(id)));
+    };
+}
+
+test "body_rate: no clock while the handler does something else, nor while octets are held back here" {
+    inline for (both) |T| for ([_]bool{ false, true }) |holds| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        o.stream_request = always;
+        o.unread_timeout = 0;
+        o.max_unread_stream = 8000;
+        try r.init(.{ .options = o, .threads = true, .client = patient });
+        defer r.deinit();
+        defer p.go.store(true, .release);
+        defer p.free.store(true, .release);
+        const id = try r.request(&postTo("/idle"), false);
+        try r.until(&p.entered, 1);
+        const other = if (holds) try r.request(&postTo("/hold"), false) else null;
+        const body: [9000]u8 = @splat('b');
+        if (other) |x| {
+            try r.until(&p.entered, 2);
+            try r.send(x, &body, false);
+            // Now this one waits, and the other's octets are in the way.
+            p.go.store(true, .release);
+            try awaited(&r, id);
+        }
+        try ticks(&r, id, 10 * span);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        try r.sound();
+        // Its handler alone takes no turn of the owner.
+        if (!holds) try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+        if (other) |x| {
+            p.free.store(true, .release);
+            // It wants more than it will get, so it is late as well.
+            try awaited(&r, x);
+        } else {
+            p.go.store(true, .release);
+            try awaited(&r, id);
+        }
+        const from = r.h.now;
+        while (lost(r.seen(id)) == null and r.h.now < from + 3 * span) try ticks(&r, id, second);
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
+        // With the other in its way it had a look in every sixteenth, none of which counted.
+        try testing.expect(r.h.now - from >= span and r.h.now - from <= span + 2 * second);
+        if (other) |x| try ticks(&r, x, 2 * span);
+        try r.run();
+        try r.empty();
+    };
+}
+
+test "without body_rate a body that a handler reads may take for ever, an octet at a time or none" {
+    inline for (both) |T| for ([_]session.Limits{ .{}, .{ .body_timeout = 0, .body_rate = 1000 } }) |limits| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.limits = limits;
+        o.stream_request = always;
+        try r.init(.{ .options = o, .threads = true, .client = patient });
+        defer r.deinit();
+        const id = try r.request(&postTo("/up"), false);
+        try r.until(&p.entered, 1);
+        for (0..10) |_| {
+            r.h.now += 600 * second;
+            for (0..5) |_| _ = try r.turn();
+            try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+        }
+        try r.send(id, "x", true);
+        try r.run();
+        try testing.expectEqualStrings("x", r.seen(id).body.items);
+        try r.empty();
+    };
+}
+
+test "body_rate leaves tunnels alone" {
+    const connect = [_]harness.Field{
+        field(":method", "CONNECT"),    field(":protocol", "websocket"), field(":scheme", "https"),
+        field(":authority", "example"), field(":path", "/ws"),
+    };
+    const Echo = struct {
+        fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+            try rw.upgrade("websocket");
+            const up = req.upgraded(rw).?;
+            _ = up.reader.streamRemaining(up.writer) catch {};
+        }
+    };
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        o.handler = Echo.handler;
+        o.websocket = true;
+        try r.init(.{ .options = o, .threads = true, .client = patient });
+        defer r.deinit();
+        try r.run();
+        const id = try r.request(&connect, false);
+        const w: harness.Watchdog = .start();
+        while (r.seen(id).heads == 0) {
+            try r.within(&w);
+            _ = try r.turn();
+        }
+        try ticks(&r, id, 10 * span);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        try r.send(id, "", true);
+        try r.run();
+        try r.empty();
+    }
+}
+
+/// Reads for the client until the transport of the server took more of the response: how much. It asks for more in pieces
+/// of its own choice.
+fn takes(r: anytype, id: transport.StreamId) !usize {
+    const o = r.conn.find(@backingInt(id)).?;
+    const w: harness.Watchdog = .start();
+    while (o.taken_since == 0) {
+        try r.within(&w);
+        var one: [1]u8 = undefined;
+        _ = r.h.ses(.client).readBody(r.h.t(.client), id, &one, r.h.now) catch 0;
+        _ = try r.turn();
+    }
+    return o.taken_since;
+}
+
+test "write_rate: a response is late when neither what waited at first was taken nor write_rate" {
+    inline for (both) |T| for ([_]enum { rate, mark, neither }{ .rate, .mark, .neither }) |enough| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.write_timeout = second;
+        o.write_rate = 100;
+        try r.init(.{ .options = o, .config = tight(T), .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        r.h.end(.client).read = false;
+        const id = try r.request(&to("/events"), true);
+        try r.run();
+        const d = p.streams.?;
+        const x: [40_000]u8 = @splat('x');
+        // Until the transport takes no more. What it leaves is what the client has to take.
+        const out = r.conn.find(@backingInt(id)).?;
+        while (out.stuck_since == null) {
+            try d.push(@backingInt(id), x[0..500]);
+            try d.flush();
+            try r.run();
+        }
+        const start = out.stuck_since.?;
+        const queued = out.queued.?;
+        try testing.expectEqual(out.held, queued);
+        try testing.expectEqual(@as(usize, 0), out.taken_since);
+        try testing.expect(queued != 0 and queued <= 500);
+        // More that waits behind does not count.
+        r.h.now += second / 2;
+        try d.push(@backingInt(id), &x);
+        try d.flush();
+        try r.run();
+        try testing.expectEqual(queued, out.queued.?);
+        try testing.expectEqual(start + second, r.conn.nextDeadline().?);
+        const taken = try takes(&r, id);
+        // At the bound on either side, or an octet short of both.
+        r.conn.opts.write_rate = @intCast(if (enough == .rate) taken else taken + 1);
+        out.queued = if (enough == .mark) taken else taken + 1;
+        r.h.now = start + second - 1;
+        try r.run();
+        try testing.expect(!out.over);
+        r.h.now += 1;
+        try r.run();
+        try testing.expectEqual(@as(usize, @intFromBool(enough == .neither)), p.gone.items.len);
+        if (enough != .neither) {
+            // The next window begins, and the mark is what waits now.
+            try testing.expectEqual(start + second, out.stuck_since.?);
+            try testing.expectEqual(out.held, out.queued.?);
+            try testing.expectEqual(@as(usize, 0), out.taken_since);
+            r.h.now += second;
+            try r.run();
+            try testing.expectEqual(@as(usize, 1), p.gone.items.len);
+        }
+        r.h.end(.client).read = true;
+        r.h.end(.client).slow = 1 << 20;
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
+        try r.empty();
+    };
+}
+
+test "write_rate: who takes all it is sent is never late, however little; without a rate one octet is enough" {
+    inline for (both) |T| for ([_]u32{ 0, 1_000_000 }) |rate| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.write_timeout = span;
+        o.write_rate = rate;
+        try r.init(.{ .options = o, .config = tight(T), .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        const id = try r.request(&to("/events"), true);
+        try r.run();
+        const d = p.streams.?;
+        for (0..100) |_| {
+            try d.push(@backingInt(id), "a tick of the clock");
+            try d.flush();
+            try r.wait(second);
+        }
+        const out = r.conn.find(@backingInt(id)).?;
+        try testing.expectEqual(@as(?u64, null), out.stuck_since);
+        try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+        if (rate == 0) {
+            r.h.end(.client).read = false;
+            const x: [20_000]u8 = @splat('x');
+            try d.push(@backingInt(id), &x);
+            try d.flush();
+            try r.run();
+            for (0..5) |_| {
+                r.h.now = r.conn.nextDeadline().? - 1;
+                out.taken_since = 0;
+                _ = try takes(&r, id);
+            }
+            r.h.end(.client).read = true;
+            r.h.end(.client).slow = 1 << 20;
+        }
+        try testing.expectEqual(@as(usize, 0), p.gone.items.len);
+        d.close(@backingInt(id));
+        try r.run();
+        try testing.expect(r.seen(id).ended);
+        try r.empty();
+    };
+}
+
 test "trailers are octets too: the end may come a minute behind them" {
     inline for (both) |T| {
         var p: Probe = .{};

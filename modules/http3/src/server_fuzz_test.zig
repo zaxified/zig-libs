@@ -648,6 +648,7 @@ fn Run(comptime T: type, comptime Src: type) type {
             };
             d.max_concurrent_handlers = if (narrow) 1 else 1 + upTo(src, 3);
             const buffer = 64 + upTo(src, 3000);
+            const rate = if (chance(src, 2)) 1 + upTo(src, 1000) else 0;
             try s.r.init(.{
                 .options = .{
                     .handler = site,
@@ -658,6 +659,8 @@ fn Run(comptime T: type, comptime Src: type) type {
                     .on_detached_ctx = &s.w,
                     .wake = wake,
                     .wake_ctx = s,
+                    .limits = .{ .max_field_section_size = 16 * 1024, .body_rate = rate },
+                    .write_rate = rate,
                     .max_staged_stream = 1 + upTo(src, 5000),
                     .max_staged = upTo(src, 10_000),
                     .max_unread_stream = 1 + upTo(src, 5000),

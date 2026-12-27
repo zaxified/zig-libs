@@ -127,7 +127,8 @@ pub const Options = struct {
     dispatcher: ?mux.Dispatcher = null,
 
     /// The session's. `stuck_reader` is not used (see `unread_timeout`); `body_timeout` holds for a
-    /// body the server collects, a handler that reads one waits by the dispatcher's rules.
+    /// body the server collects, a handler that reads one waits by the dispatcher's rules, unless there is a
+    /// `body_rate`.
     limits: session.Limits = .{ .max_field_section_size = 16 * 1024 },
     /// Response octets a handler may leave for the owner, for one stream and for all of them. Every
     /// stream may have `min_share` whatever the others have.
@@ -147,6 +148,14 @@ pub const Options = struct {
     unread_timeout: u64 = 60 * second,
     /// How long the transport may take nothing of the octets that wait for it. 0: for ever.
     write_timeout: u64 = 60 * second,
+    /// The least of a response the client has to take while octets of it wait for the transport, in octets a second
+    /// over a `write_timeout`: one octet now and then is not enough any more. 0: it is.
+    ///
+    /// With a rate `write_timeout` is a window that is judged at its end: a response is late if the client has not
+    /// taken all that waited when the window began, and took less than `write_rate` times its length. Else the next
+    /// one begins. So a client that takes what it is sent is never late, however little that is (events, small
+    /// messages). What the transport took counts as taken: its own buffer is `delivery_timeout`'s.
+    write_rate: u32 = 0,
     /// How long the peer may take to have a whole response, once the transport has all of it.
     /// 0: for ever.
     delivery_timeout: u64 = 300 * second,
@@ -188,6 +197,8 @@ pub const min_share = 4 * 1024;
 pub const turn_octets = 256 * 1024;
 /// A piece of an incremental response before the next one has its turn (RFC 9218 section 10).
 const piece = 16 * 1024;
+/// How often in a window of `Limits.body_rate` it is looked whether somebody waits for the body.
+const looks_a_window = 16;
 /// The first block of a response: a head and a short body.
 const first_block = 2 * 1024;
 /// Fields of a response head: 32 of a handler and the server's own, or those of its own answers.
@@ -232,6 +243,10 @@ pub fn ServerConnection(comptime T: type) type {
             held: usize = 0,
             /// Counts the times a handler took body octets.
             reads: u32 = 0,
+            /// With `body_rate`: the handler waits for body octets; the next look at who waits for them, null while the
+            /// clock stands, which is until the handler waits.
+            awaits: bool = false,
+            look_at: ?u64 = null,
             detached: bool = false,
             /// Made at the first datagram, either way.
             dg: ?*Dgrams = null,
@@ -266,6 +281,13 @@ pub fn ServerConnection(comptime T: type) type {
             read_over: bool = false,
             last_in: u64,
             stuck_since: ?u64 = null,
+            /// With `write_rate`, of the window that began at `stuck_since`: octets that waited then, null until they
+            /// are counted, and what was taken since.
+            queued: ?usize = null,
+            taken_since: usize = 0,
+            /// With `body_rate`: the looks of this window that found somebody waiting, and octets that came in it.
+            looks: u8 = 0,
+            came: u64 = 0,
             finished_at: u64 = 0,
             unread_since: ?u64 = null,
             reads_seen: u32 = 0,
@@ -365,6 +387,11 @@ pub fn ServerConnection(comptime T: type) type {
         look: bool = false,
         deadline: ?u64 = null,
         body_timeout: u64,
+        /// With `body_rate`: between two looks at a body, else 0; the next one of any; and that a handler began to
+        /// wait whose body had no clock, guarded by the gate.
+        look_every: u64 = 0,
+        looks_due: ?u64 = null,
+        roused: bool = false,
 
         /// In place: handlers keep pointers to it, so it must not move. `gpa` is used by handlers on
         /// their tasks. Nothing is allocated yet.
@@ -384,6 +411,7 @@ pub fn ServerConnection(comptime T: type) type {
                 .session = .init(gpa, .server, limits),
                 .body_timeout = options.limits.body_timeout,
             };
+            if (options.limits.body_rate != 0 and c.body_timeout != 0) c.look_every = std.math.divCeil(u64, c.body_timeout, looks_a_window) catch unreachable;
             // The core looks at them when it takes the first request. A 431 may go out before that.
             c.opts.server_name = mux.usableValue(options.server_name);
             c.opts.alt_svc = mux.usableValue(options.alt_svc);
@@ -464,6 +492,8 @@ pub fn ServerConnection(comptime T: type) type {
             }
             c.gate.lock();
             c.attended = true;
+            // Before anything that came is handed out: then a handler is busy with that.
+            if (c.look_every != 0 and (c.roused or now >= c.looks_due orelse std.math.maxInt(u64))) c.lookAtBodies();
             c.gate.unlock();
             // The octets left lying in the last turn may be what a head behind them waits for.
             if (c.holdsBack()) c.session.holdHeads(now, if (c.opts.unread_timeout == 0) std.math.maxInt(u64) else c.opts.unread_timeout);
@@ -788,6 +818,11 @@ pub fn ServerConnection(comptime T: type) type {
                     };
                     const o = c.find(@backingInt(x.id)) orelse return;
                     o.last_in = c.now;
+                    if (c.look_every != 0) {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        c.beginBody(o);
+                    }
                     // The session checks more than `takeTrailers` does, so this is only its contract.
                     if (!ok) c.giveUp(q, o, code.message_error);
                 },
@@ -883,6 +918,7 @@ pub fn ServerConnection(comptime T: type) type {
             if (at < c.outs.items.len and c.outs.items[at].id == id) return null;
             const o = c.gpa.create(Out) catch return null;
             o.* = .{ .id = id, .last_in = c.now };
+            c.beginBody(o);
             c.gate.lock();
             defer c.gate.unlock();
             c.outs.insert(c.gpa, at, o) catch {
@@ -1001,9 +1037,19 @@ pub fn ServerConnection(comptime T: type) type {
             var freed = false;
             for (c.outs.items) |o| {
                 if (o.taken != 0) {
+                    o.taken_since +|= o.taken;
                     c.unhold(o, o.taken);
                     o.taken = 0;
                     freed = true;
+                }
+                if (c.opts.write_rate != 0 and o.stuck_since != null) {
+                    if (o.held == 0) {
+                        o.stuck_since = null;
+                    } else if (o.queued == null) {
+                        // What the transport took in this round it took before the window.
+                        o.queued = o.held;
+                        o.taken_since = 0;
+                    }
                 }
                 // Blocks are kept for a handler that goes on, not for a stream that is done or quiet.
                 if (o.staged.items.len == 0 and !o.waits() and (o.fin or o.detached)) {
@@ -1119,10 +1165,10 @@ pub fn ServerConnection(comptime T: type) type {
                 o.sent += n;
                 o.taken += n;
                 budget.* -|= n;
-                if (n != 0) o.stuck_since = null;
+                if (n != 0 and c.opts.write_rate == 0) o.stuck_since = null;
                 if (n < offer) {
                     o.blocked = true;
-                    if (o.stuck_since == null) o.stuck_since = c.now;
+                    if (o.stuck_since == null) c.beginWrite(o);
                     return;
                 }
                 if (last) return c.finished(o);
@@ -1198,6 +1244,7 @@ pub fn ServerConnection(comptime T: type) type {
                     used = @max(used, n);
                     budget.* -|= n;
                     o.last_in = c.now;
+                    o.came +|= n;
                     c.fed_at = c.now;
                     c.gate.lock();
                     defer c.gate.unlock();
@@ -1236,6 +1283,7 @@ pub fn ServerConnection(comptime T: type) type {
         fn clockOf(c: *const Self, o: *const Out) ?u64 {
             if (o.over) return null;
             var at: ?u64 = null;
+            // With `write_rate` the end of a window; whether that is the end of the response, `clocks` says.
             const l = &c.opts;
             if (o.stuck_since) |t| if (l.write_timeout != 0) {
                 at = t +| l.write_timeout;
@@ -1245,12 +1293,75 @@ pub fn ServerConnection(comptime T: type) type {
             return at;
         }
 
-        /// A body the server collects and that brings nothing.
-        fn bodyClock(c: *Self, o: *const Out) ?u64 {
+        /// The request of `o` while more of its body is to come that somebody will want. With the gate held.
+        fn bodyDue(c: *Self, o: *const Out) ?*mux.Job {
             if (c.body_timeout == 0 or o.read_over or o.over) return null;
             const job = c.jobs.getPtr(o.id) orelse return null;
-            if (job.streaming or job.over_cap) return null;
-            return o.last_in +| c.body_timeout;
+            if (job.over_cap or job.tunnel or (job.streaming and c.look_every == 0)) return null;
+            return job;
+        }
+
+        /// When `o` has to be looked at for its body: without a rate it is late then. With the gate held.
+        fn bodyClock(c: *Self, o: *const Out) ?u64 {
+            _ = c.bodyDue(o) orelse return null;
+            return if (c.look_every != 0) o.look_at else o.last_in +| c.body_timeout;
+        }
+
+        /// A window of `body_rate` begins. With the gate held, once others know of `o`.
+        fn beginBody(c: *Self, o: *Out) void {
+            if (c.look_every == 0) return;
+            o.look_at = c.now +| c.look_every;
+            o.looks = 0;
+            o.came = 0;
+        }
+
+        /// The looks of `body_rate` that are due. With the gate held.
+        fn lookAtBodies(c: *Self) void {
+            c.roused = false;
+            const holds = c.holdsBack();
+            for (c.outs.items) |o| {
+                const job = c.bodyDue(o) orelse continue;
+                const waits = !job.streaming or (o.awaits and job.owed == 0);
+                if (o.look_at) |at| {
+                    if (c.now < at) continue;
+                    // The clock stands, and `awaitsBody` starts it again.
+                    if (!waits) {
+                        o.look_at = null;
+                        continue;
+                    }
+                    if (!holds) o.looks += 1;
+                } else if (!waits) continue;
+                o.look_at = c.now +| c.look_every;
+            }
+        }
+
+        /// The window of the body is over and too little came in it. If enough did, the next one begins.
+        fn bodyLate(c: *Self, o: *Out) bool {
+            if (o.looks < looks_a_window) return false;
+            if (tooLittle(o.came, c.opts.limits.body_rate, c.body_timeout)) return true;
+            c.beginBody(o);
+            return false;
+        }
+
+        /// Octets of the response wait, and the transport takes no more of them.
+        fn beginWrite(c: *Self, o: *Out) void {
+            o.stuck_since = c.now;
+            o.queued = null;
+            o.taken_since = 0;
+        }
+
+        /// With `write_rate`: `write_timeout` is over. Whether too little was taken in it; if not, the next window
+        /// begins, when there is something to wait for. With the gate held.
+        fn writeLate(c: *Self, o: *Out) bool {
+            const l = &c.opts;
+            const since = o.stuck_since orelse return false;
+            if (l.write_rate == 0 or l.write_timeout == 0 or o.over or o.fin_given or c.now < since +| l.write_timeout) return false;
+            if (o.blocked and o.taken_since < o.queued orelse 0 and tooLittle(o.taken_since, l.write_rate, l.write_timeout)) return true;
+            if (o.blocked) {
+                c.beginWrite(o);
+                o.queued = o.held;
+            } else o.stuck_since = null;
+            return false;
         }
 
         /// A running handler has no octets of its request left to read, and the transport has none. With the gate
@@ -1306,7 +1417,8 @@ pub fn ServerConnection(comptime T: type) type {
                 const o = c.outs.items[i];
                 c.gate.lock();
                 c.watchUnread(o, starving);
-                const body = c.bodyClock(o);
+                const late = (c.look_every != 0 and c.bodyDue(o) != null and c.bodyLate(o)) or c.writeLate(o);
+                const body = if (c.look_every == 0) c.bodyClock(o) else null;
                 if (o.unstarted) if (o.unread_since) |t| if (c.now >= t +| c.opts.unread_timeout) {
                     // It has no handler, and here, before the gate opens, it gets out of reach of any:
                     // a handler that returns starts the next one. The client may send it again.
@@ -1320,7 +1432,7 @@ pub fn ServerConnection(comptime T: type) type {
                     any = true;
                 }
                 c.gate.unlock();
-                for ([_]?u64{ c.clockOf(o), body }) |k| if (k) |at| {
+                for ([_]?u64{ c.clockOf(o), body, if (late) c.now else null }) |k| if (k) |at| {
                     if (c.now < at or o.over) continue;
                     c.giveUp(q, o, code.request_cancelled);
                     any = true;
@@ -1333,9 +1445,14 @@ pub fn ServerConnection(comptime T: type) type {
         fn nextClock(c: *Self) ?u64 {
             if (c.left) return null;
             var best: ?u64 = c.session.nextDeadline(c.now);
-            for (c.outs.items) |o| for ([_]?u64{ c.clockOf(o), c.bodyClock(o) }) |k| if (k) |at| {
-                best = @min(best orelse at, at);
-            };
+            c.looks_due = null;
+            for (c.outs.items) |o| {
+                const body = c.bodyClock(o);
+                if (body) |at| c.looks_due = @min(c.looks_due orelse at, at);
+                for ([_]?u64{ c.clockOf(o), body }) |k| if (k) |at| {
+                    best = @min(best orelse at, at);
+                };
+            }
             switch (c.phase) {
                 .announced, .lingering => {
                     const at = c.phase_since +| c.opts.goaway_grace;
@@ -1670,6 +1787,22 @@ pub fn ServerConnection(comptime T: type) type {
             if (c.reads_wait and n != 0) c.readOn();
         }
 
+        /// `body_rate` needs to know when a handler waits.
+        pub fn wantsWaits(c: *const Self) bool {
+            return c.look_every != 0;
+        }
+
+        pub fn starves(_: *Self) void {}
+
+        pub fn awaitsBody(c: *Self, id: StreamId, begins: bool) void {
+            const o = c.find(id) orelse return;
+            o.awaits = begins;
+            const job = c.jobs.getPtr(id) orelse return;
+            if (!begins or o.look_at != null or job.tunnel or job.complete) return;
+            c.roused = true;
+            c.mark();
+        }
+
         fn readOn(c: *Self) void {
             c.reads_wait = false;
             c.mark();
@@ -1740,6 +1873,11 @@ fn unpack(bytes: []const u8, out: *[max_head_fields]qpack.Field) []const qpack.F
         at += 8 + name.len + value.len;
     }
     return out[0..n];
+}
+
+/// `octets` in `time` nanoseconds are fewer than `rate` a second. None are, whatever the rate and the time.
+fn tooLittle(octets: u64, rate: u32, time: u64) bool {
+    return octets == 0 or @as(u128, octets) * second < @as(u128, rate) * time;
 }
 
 /// Octets of the first of the heads in `bytes`: up to the next `:status`.

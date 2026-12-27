@@ -275,7 +275,8 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 |---|---|---|
 | a head | `limits.max_field_section_size` 16 KiB, as over HTTP/2; the session's SETTINGS say it | 431, with a body also when the method is not known: it may be in what was not read, so an answer to HEAD can have one here |
 | a head that stays half | `limits.head_timeout` 10 s. While octets of another request are left in the transport this clock stands still, for `unread_timeout` 60 s at most: so 70 s after the stream appeared at the latest | reset, H3_REQUEST_REJECTED |
-| a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets | 413; reset |
+| a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets, or with `limits.body_rate` (off) that many octets a second in every window of it | 413; reset |
+| a body the handler reads, that stops or trickles while the handler waits for it | `limits.body_rate` (off) over `limits.body_timeout`; without it only the dispatcher's `stall_timeout_ms` | reset, the read fails |
 | a body the handler reads, not taken | `max_unread_stream` 64 KiB, `max_unread` 1 MiB; 4 KiB for every stream whatever the others have | the rest stays in the transport, the peer is slowed down |
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
 | … by a running handler that takes nothing and holds back less than `max_unread`, over a transport with `per_stream_backpressure` | **not covered** | if that shuts the window all streams share, bodies of the others wait until the handler reads or returns: see below |
@@ -283,11 +284,27 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 | datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun | the oldest dropped |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
 | a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took | reset |
+| a client that takes an octet of them now and then | `write_rate` (off) over `write_timeout`, unless it took all that waited when the window began | reset |
 | a client that never acknowledges a whole answer | `delivery_timeout` 300 s from the end | reset |
 | cancels while handlers run (CVE-2023-44487) | records ≤ `limits.max_streams_bidi` + `max_concurrent_handlers`; `limits.resets` | rejected; connection closed |
 | requests of one connection | `max_requests` 10 000, as over HTTP/2 | drained |
 | one connection beside others | a turn: 8 rounds, 256 KiB | `.again` |
 | responses beside uploads | half of what is left of a turn's octets is kept for bodies while a request still brings one; what they do not use goes to the responses in the next round | the response goes on in the next turn |
+
+**The rates** (2026-12-27), both off by default. `limits.body_rate` is the rule of `h2_server.Limits.body_rate` (`http` SPEC, "A body's
+rate"), `write_rate` its counterpart for answers.
+
+- *Who waits for a body* only the handler knows (`awaitsBody`), and it has no clock; to wake the owner at each wait would cost a turn for each
+  packet of an upload. So the owner looks 16 times in a window whether somebody waits, before it hands out what came with the same turn. A look that
+  finds nobody stops the clock, and the next wait wakes the owner once to start it again. A look that finds octets of any request held back does not
+  count: they can shut the window all streams share, and the contract does not show that. A window is so 16 looks that found somebody waiting; the
+  error is a sixteenth for each time a handler goes back to work.
+- *A tunnel* has no such clock. Its answers have the one of `write_rate`, like any other.
+- *An answer* has a clock only while octets of it wait and the transport takes no more. What waits when a window begins is the mark: a client that
+  has taken so much by its end took what it was sent, and how fast more came in the meantime is the handler's affair. Under the mark and under the rate it
+  is late. What lies in the transport's buffer counts as taken; the end of that is `delivery_timeout`.
+- Neither reads a clock or takes a step for a packet beside adding octets where they were counted already; a wait of a handler takes the gate twice more
+  with `body_rate`.
 
 The row of waiting requests is there against a deadlock. Handlers are few and may wait for their bodies; the octets
 of the requests behind them stay in the transport and can use up the window all streams share, so that nothing more

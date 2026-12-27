@@ -323,6 +323,10 @@ pub fn Rig(comptime T: type) type {
             try std.testing.expectEqual(unread, c.unread_total);
             // One told to sleep until a time that is past would never sleep.
             if (r.turn_was == .wait and !c.left) if (c.nextDeadline()) |at| if (at <= c.now) return error.DeadlinePassed;
+            if (c.look_every != 0 and r.turn_was == .wait and !c.left and !c.want.load(.acquire)) for (c.outs.items) |o| {
+                const job = c.jobs.getPtr(o.id) orelse continue;
+                if (o.look_at == null and o.awaits and job.owed == 0 and !job.tunnel and !o.over and !o.read_over) return error.NobodyLooks;
+            };
             // An owner told to sleep without a limit: whatever is open waits for a handler, for the
             // application or for the peer's next octet, never for this server.
             if (r.turn_was != .wait or c.left or c.want.load(.acquire) or c.nextDeadline() != null) return;
