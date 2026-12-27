@@ -3014,11 +3014,11 @@ fn containerGuards(comptime M: type, comptime parse: anytype) !void {
     // comparison fails (its callers wipe too; this is the body's own guarantee).
     var out: M.KeyPair = undefined;
     try t.expectError(error.InvalidPrivateKey, parseHybridBody(M, &out, mldsaContainer(M, &buf, &kp, .{ .container_pub_flipped = true }), ""));
+    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
     // A private field that is refused must not leave a zero seed to be used: a
     // file whose public key is the zero seed's is refused all the same.
     const zero = M.KeyPair.fromSeed(&@splat(0)) catch return; // no key for a P-384 scalar of 0
     try t.expectError(error.InvalidPrivateKey, parse(&out, mldsaContainer(M, &buf, &zero, .{ .private_long = true }), ""));
-    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
 }
 
 test "a hybrid host key through every KEX method: the reply buffers hold K_S and the 2.5 and 4.7 KiB signatures" {
