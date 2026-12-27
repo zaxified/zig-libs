@@ -583,8 +583,10 @@ def py_verdict(schema, doc):
 
 def ajv_verdicts(cases):
     lines = ''.join(json.dumps({'schema': s, 'doc': d}) + '\n' for s, d in cases)
-    out = subprocess.run(['bun', os.path.join(HERE, 'ajv_verdicts.js')], input=lines, capture_output=True,
-                         text=True, check=True).stdout.split('\n')
+    run = subprocess.run(['bun', os.path.join(HERE, 'ajv_verdicts.js')], input=lines, capture_output=True, text=True)
+    if run.returncode != 0:
+        sys.exit('ajv_verdicts.js under bun failed (%d): %s' % (run.returncode, run.stderr.strip()))
+    out = run.stdout.split('\n')
     ver = out[0]
     res = []
     for v in out[1:1 + len(cases)]:

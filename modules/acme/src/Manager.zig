@@ -2149,3 +2149,34 @@ test "mutation 2026-11-12: ratioRenewAt treats a certificate that expires before
     try std.testing.expectEqual(@as(i64, 1000), ratioRenewAt(2000, 1000, 1));
     try std.testing.expectEqual(@as(i64, 2000), ratioRenewAt(2000, 1000, 0));
 }
+
+test "mutation 2026-12-27: an ML-DSA leaf whose SPKI algorithm carries parameters is a key mismatch" {
+    const gpa = std.testing.allocator;
+    const SigningCa = @import("signing_ca_test.zig").SigningCa;
+    var kp: x509.MlDsaKeyPair = .{ .set = .ml_dsa_44, .seed = @splat(0x31) };
+    const csr = try x509.csrDer(gpa, &kp, &.{"a.example"});
+    defer gpa.free(csr);
+    var ca = try SigningCa.init(gpa, 7, 1735689600, 2051222400);
+    defer ca.deinit(gpa);
+    const chain = try ca.issue(gpa, csr, 1767225600, 1767225600 + 86400);
+    defer gpa.free(chain);
+    const key = try x509.mlDsaPrivateKeyToPem(gpa, &kp);
+    defer gpa.free(key);
+    const leaf = try x509.pemDecode(gpa, "CERTIFICATE", chain);
+    defer gpa.free(leaf);
+    try checkKey(gpa, leaf, key);
+
+    // NULL parameters after the OID in the SubjectPublicKeyInfo: the three
+    // enclosing lengths (certificate, tbs, SPKI) grow by two.
+    const alg = "\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x11";
+    const at = std.mem.find(u8, leaf, alg).?;
+    const odd = try std.mem.concat(gpa, u8, &.{ leaf[0 .. at + alg.len], "\x05\x00", leaf[at + alg.len ..] });
+    defer gpa.free(odd);
+    odd[at + 1] += 2;
+    for ([_]usize{ 0, 4, at - 4 }) |seq| {
+        try std.testing.expectEqualSlices(u8, "\x30\x82", odd[seq..][0..2]);
+        const len = std.mem.readInt(u16, odd[seq + 2 ..][0..2], .big);
+        std.mem.writeInt(u16, odd[seq + 2 ..][0..2], len + 2, .big);
+    }
+    try std.testing.expectError(error.KeyMismatch, checkKey(gpa, odd, key));
+}

@@ -528,6 +528,18 @@ test "SegQueue popExclusive drains in order across blocks and leaves the queue u
     }
 }
 
+test "SegQueue popExclusive marks its slots read, so blocks are reused" {
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var q = try SegQueue(u64, .{ .block_slots = 3 }).init(counting.allocator());
+    defer q.deinit();
+    for (0..300) |i| {
+        try q.push(i);
+        try testing.expectEqual(@as(?u64, i), q.popExclusive());
+    }
+    // A hundred laps; without reuse each one would allocate a block.
+    try testing.expect(counting.allocations <= 4);
+}
+
 test "SegQueue pop and popExclusive take turns" {
     var q = try SegQueue(u64, .{ .block_slots = 3 }).init(testing.allocator);
     defer q.deinit();

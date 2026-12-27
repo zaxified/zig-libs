@@ -736,7 +736,7 @@ fn mqttzVsBroker(gpa: std.mem.Allocator, io: std.Io) !void {
         else => false,
     };
     if (!good or std.mem.indexOf(u8, r.stderr, "done\n") == null) {
-        std.debug.print("mqttz driver failed:\n{s}\n{s}\n", .{ r.stdout, r.stderr });
+        std.debug.print("mqttz driver failed ({any}):\n{s}\n{s}\n", .{ r.term, r.stdout, r.stderr });
         return error.MqttzFailed;
     }
     std.debug.print("{s}", .{r.stderr});

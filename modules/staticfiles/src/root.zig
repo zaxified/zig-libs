@@ -6590,3 +6590,69 @@ test "a cancel that stops a request's file read stays pending" {
     const Read = @import("testkit").cancel.At("fileReadPositional");
     try Read.arrivesAt(0, false, CanceledCalls.request, .{ Read.io(), f.root });
 }
+
+const CanceledOpens = struct {
+    /// `openWithinRoot` must fail; the caller checks the request stays pending.
+    fn open(io: Io, root: Dir, rel: []const u8, opts: Options) !void {
+        if (openWithinRoot(root, io, rel, opts)) |o| {
+            var opened = o;
+            opened.close(io);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    fn list(io: Io, root: Dir) !void {
+        var h = Handler.init(io, root, .{ .directory_listing = true });
+        var out: [2048]u8 = undefined;
+        _ = get(&h, "/sub/", &out);
+    }
+    /// A directory request under `follow_symlinks`: its containment check.
+    fn followDir(io: Io, root: Dir) !void {
+        var h = Handler.init(io, root, .{ .follow_symlinks = true });
+        var out: [2048]u8 = undefined;
+        _ = get(&h, "/sub/", &out);
+    }
+};
+
+test "a cancel that stops a stat or a containment check of an open stays pending" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const follow: Options = .{ .follow_symlinks = true };
+    const Stat = @import("testkit").cancel.At("fileStat");
+    const Real = @import("testkit").cancel.At("fileRealPath");
+    const DirReal = @import("testkit").cancel.At("dirRealPath");
+    const Link = @import("testkit").cancel.At("dirStatFile");
+    try Stat.arrivesAt(0, false, CanceledOpens.open, .{ Stat.io(), f.root, "hello.txt", Options{} });
+    try Stat.arrivesAt(0, false, CanceledOpens.open, .{ Stat.io(), f.root, "", Options{} }); // the index
+    for (0..2) |n| {
+        try Real.arrivesAt(n, false, CanceledOpens.open, .{ Real.io(), f.root, "hello.txt", follow });
+        try DirReal.arrivesAt(n, false, CanceledOpens.followDir, .{ DirReal.io(), f.root });
+    }
+    // The stat that tells a symlinked directory component from a missing one.
+    try Link.arrivesAt(0, false, CanceledOpens.open, .{ Link.io(), f.root, "linkdir/loot.txt", Options{} });
+}
+
+test "a cancel that stops a directory listing stays pending" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const Read = @import("testkit").cancel.At("dirRead");
+    // Before the first entry, and between it and the end.
+    for (0..2) |n| try Read.arrivesAt(n, false, CanceledOpens.list, .{ Read.io(), f.root });
+}
+
+test "a cancel that stops the kind lookup of an entry fails the snapshot" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const Stat = @import("testkit").cancel.At("dirStatFile");
+    // A file system that reports no kinds, so each entry is looked up.
+    const NoKinds = struct {
+        fn read(u: ?*anyopaque, r: *Dir.Reader, entries: []Dir.Entry) Dir.Reader.Error!usize {
+            const n = try testing.io.vtable.dirRead(u, r, entries);
+            for (entries[0..n]) |*e| e.kind = .unknown;
+            return n;
+        }
+    };
+    var vtable = Stat.io().vtable.*;
+    vtable.dirRead = NoKinds.read;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    try Stat.arrivesAt(0, false, CanceledCalls.snapshot, .{ io, f.root });
+}

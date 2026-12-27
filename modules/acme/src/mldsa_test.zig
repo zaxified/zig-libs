@@ -160,6 +160,8 @@ test "ML-DSA JWS: a validly signed one whose AKP JWK is wrong is refused by name
         .{ "{\"alg\":\"ML-DSA-44\",\"jwk\":{\"alg\":\"ML-DSA-44\",\"kty\":\"AKP\",\"pub\":\"" ++ pub44[0 .. pub44.len - 1] ++ "=\"}}", error.MalformedJws },
         // A signature of another set's length, under that set's name or none.
         .{ "{\"alg\":\"ML-DSA-65\",\"jwk\":{\"alg\":\"ML-DSA-65\",\"kty\":\"AKP\",\"pub\":\"" ++ pub65 ++ "\"}}", error.MalformedJws },
+        // The length is judged before the JWK is looked at.
+        .{ "{\"alg\":\"ML-DSA-65\",\"jwk\":{\"alg\":\"ML-DSA-65\",\"kty\":\"EC\",\"pub\":\"" ++ pub65 ++ "\"}}", error.MalformedJws },
         .{ "{\"alg\":\"ES256\",\"kid\":\"k\"}", error.MalformedJws },
         .{ "{\"alg\":\"ML-DSA-45\",\"kid\":\"k\"}", error.MalformedJws },
         .{ "{\"alg\":\"ml-dsa-44\",\"kid\":\"k\"}", error.MalformedJws },
@@ -258,4 +260,33 @@ test "onOwnStack: the thread's stack keeps 512 KiB free in every build mode" {
         try r;
         try mldsa.verify(E.set, &pk, &sig, "m");
     }
+}
+
+test "ML-DSA public keys compare by their bytes" {
+    var a: jws.MlDsa44.KeyPair = undefined;
+    var b: jws.MlDsa44.KeyPair = undefined;
+    try jws.MlDsa44.KeyPair.generateDeterministicInto(&a, &zero_seed);
+    try jws.MlDsa44.KeyPair.generateDeterministicInto(&b, &@as([32]u8, @splat(7)));
+    try testing.expect(jws.publicOfPair(&a).eql(jws.publicOfPair(&a)));
+    try testing.expect(!jws.publicOfPair(&a).eql(jws.publicOfPair(&b)));
+}
+
+test "a `both` form key with no thread to check it is ThreadUnavailable, not a malformed key" {
+    const keycodec = @import("keycodec");
+    const Impl = x509.MlDsa.ml_dsa_44.Impl();
+    const keys = Impl.newKeyFromSeed(&zero_seed);
+    const sk = keys.sk.toBytes();
+    var buf: [keycodec.max_private_der_len * 2]u8 = undefined;
+    const pem = try keycodec.writePrivateKeyPem(&buf, .{
+        .algorithm = .ml_dsa_44,
+        .encoding = .pkcs8,
+        .secret = &zero_seed,
+        .expanded = &sk,
+        .pq_form = .both,
+    });
+    var any: jws.AnyKeyPair = undefined;
+    try x509.privateKeyFromPem(&any, gpa, pem);
+    defer ownstack.test_refuse_threads = false;
+    ownstack.test_refuse_threads = true;
+    try testing.expectError(error.ThreadUnavailable, x509.privateKeyFromPem(&any, gpa, pem));
 }

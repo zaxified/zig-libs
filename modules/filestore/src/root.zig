@@ -2511,3 +2511,142 @@ test "a cancel arriving mid-operation leaves no half of a record and its expiry"
     try cancelArrivesAt(1, putTtlRecord, .{hooked});
     try std.testing.expectEqualStrings("new", (try store.getBytes(arena.allocator(), "k", "b")).?);
 }
+
+fn casPutOverExpired(store: Store) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try store.casPutBytes(arena.allocator(), "k", "c", "new", null);
+}
+
+fn writeOneFile(io: std.Io, dir: std.Io.Dir) !void {
+    try writeFileAtomic(io, dir, "f", "x", .{});
+}
+
+fn eraseInterrupted(store: Store) !void {
+    try std.testing.expectError(error.Canceled, store.eraseKind("k"));
+    std.testing.io.recancel();
+}
+
+test "a cancel arriving mid-operation: casPutBytes, putWithTTL and writeFileAtomic finish the change" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var hooked = store;
+    hooked.io = Arrival.hook();
+
+    // Arrives at the delete of the expired record's sidecar.
+    try store.putWithTTL("k", "c", "old", 0);
+    try cancelArrivesAt(0, casPutOverExpired, .{hooked});
+    try std.testing.expectEqualStrings("new", (try store.getBytes(arena.allocator(), "k", "c")).?);
+
+    // Arrives at the first rename, the sidecar's: the record follows.
+    try store.putBytes("k", "b", "old");
+    try cancelArrivesAt(0, putTtlRecord, .{hooked});
+    try std.testing.expectEqualStrings("new", (try store.getBytes(arena.allocator(), "k", "b")).?);
+
+    try cancelArrivesAt(0, writeOneFile, .{ Arrival.hook(), tmp.dir });
+    var got: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("x", try tmp.dir.readFile(std.testing.io, "f", &got));
+}
+
+test "a cancel arriving inside eraseKind takes the sidecar with its record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var hooked = store;
+    hooked.io = Arrival.hook();
+
+    try store.putWithTTL("k", "e", "old", 0);
+    try cancelArrivesAt(0, eraseInterrupted, .{hooked});
+    // A sidecar left behind would expire this record at once.
+    try store.putBytes("k", "e", "again");
+    try std.testing.expectEqualStrings("again", (try store.getBytes(arena.allocator(), "k", "e")).?);
+}
+
+/// Test aid: the cancel request arrives at the second open of a file.
+const AtSecondOpen = struct {
+    var opens: usize = 0;
+    var vtable: std.Io.VTable = undefined;
+
+    fn hook() std.Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.dirOpenFile = dirOpenFile;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        opens += 1;
+        if (opens == 2) std.testing.io.vtable.recancel(userdata);
+        return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+    }
+};
+
+fn sweepOne(store: Store) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try store.sweep(arena.allocator(), "k"));
+}
+
+test "a cancel arriving at sweep's second look at the deadline does not stop the removal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    var hooked = store;
+    hooked.io = AtSecondOpen.hook();
+    AtSecondOpen.opens = 0;
+
+    try store.putWithTTL("k", "s", "old", 0);
+    const Task = struct {
+        fn run(s: Store) anyerror!void {
+            const tio = std.testing.io;
+            // Take the cancel, so that the hook can arm it again.
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            try sweepOne(s);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{hooked});
+    try task.cancel(std.testing.io);
+}
+
+test "an entry without a type is asked about, and a canceled question is not a missing record" {
+    const Hook = struct {
+        var vtable: std.Io.VTable = undefined;
+
+        fn dirRead(userdata: ?*anyopaque, r: *std.Io.Dir.Reader, out: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
+            const n = try std.testing.io.vtable.dirRead(userdata, r, out);
+            for (out[0..n]) |*e| e.kind = .unknown;
+            return n;
+        }
+
+        fn canceledStat(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            return error.Canceled;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    try store.putBytes("k", "a", "x");
+
+    Hook.vtable = std.testing.io.vtable.*;
+    Hook.vtable.dirRead = Hook.dirRead;
+    var hooked = store;
+    hooked.io = .{ .userdata = std.testing.io.userdata, .vtable = &Hook.vtable };
+    {
+        var it = try hooked.iterate("k");
+        defer it.deinit();
+        try std.testing.expectEqualStrings("a", (try it.next()).?);
+    }
+    Hook.vtable.dirStatFile = Hook.canceledStat;
+    var it = try hooked.iterate("k");
+    defer it.deinit();
+    try std.testing.expectError(error.Canceled, it.next());
+}

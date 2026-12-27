@@ -6601,6 +6601,8 @@ const DroppingPeer = struct {
     io: std.Io,
     listener: *std.Io.net.Server,
     drop_posts: u32,
+    /// Answer every POST with bytes that are no HTTP response.
+    garbage: bool = false,
     posts: std.atomic.Value(u32) = .init(0),
     nonces: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(u32) = .init(0),
@@ -6636,6 +6638,11 @@ const DroppingPeer = struct {
                 try sw.interface.print("HTTP/1.1 200 OK\r\nReplay-Nonce: nonce{d}\r\nContent-Length: 0\r\n\r\n", .{n});
             } else {
                 if (p.posts.fetchAdd(1, .acq_rel) < p.drop_posts) return;
+                if (p.garbage) {
+                    try sw.interface.writeAll("nonsense\r\n\r\n");
+                    try sw.interface.flush();
+                    return;
+                }
                 try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
             }
             try sw.interface.flush();
@@ -6652,7 +6659,7 @@ const DroppingPeer = struct {
 
 /// One signed POST of `payload` against a `DroppingPeer`; `want_status` null:
 /// it must fail with `HttpFailed`.
-fn postThroughDrops(payload: []const u8, drop_posts: u32, want_status: ?u16, want_posts: u32) !void {
+fn postThroughDrops(payload: []const u8, drop_posts: u32, want_status: ?u16, want_posts: u32, garbage: bool) !void {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -6661,7 +6668,7 @@ fn postThroughDrops(payload: []const u8, drop_posts: u32, want_status: ?u16, wan
         return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
-    var peer: DroppingPeer = .{ .io = io, .listener = &listener, .drop_posts = drop_posts };
+    var peer: DroppingPeer = .{ .io = io, .listener = &listener, .drop_posts = drop_posts, .garbage = garbage };
     const th = try std.Thread.spawn(.{}, DroppingPeer.run, .{&peer});
     defer th.join();
     defer peer.release(port);
@@ -6693,15 +6700,19 @@ fn postThroughDrops(payload: []const u8, drop_posts: u32, want_status: ?u16, wan
 }
 
 test "a lost POST-as-GET goes round once more with a new nonce" {
-    try postThroughDrops("", 1, 200, 2);
+    try postThroughDrops("", 1, 200, 2, false);
 }
 
 test "a lost POST-as-GET is repeated once, not twice" {
-    try postThroughDrops("", 2, null, 2);
+    try postThroughDrops("", 2, null, 2, false);
 }
 
 test "a lost POST with a payload is not sent again" {
-    try postThroughDrops("{}", 1, null, 1);
+    try postThroughDrops("{}", 1, null, 1, false);
+}
+
+test "a POST-as-GET answered with garbage is not repeated: only a lost one is" {
+    try postThroughDrops("", 0, null, 1, true);
 }
 
 test "review M2: a CA that stalls mid-body ends in Timeout (body_timeout_ms)" {
@@ -8900,4 +8911,59 @@ test "ML-DSA certificate key: the CSR and the PEM readers from a 256 KiB stack, 
         t.join();
         if (r.err) |err| return err;
     }
+}
+
+test "no thread: RSA keygen, the ML-DSA CSR and an ML-DSA account signature report ThreadUnavailable" {
+    const ownstack_ = @import("ownstack.zig");
+    defer ownstack_.test_refuse_threads = false;
+    const Case = struct { cert_alg: CertKeyAlg, ml_account: bool };
+    for ([_]Case{
+        .{ .cert_alg = .rs256, .ml_account = false },
+        .{ .cert_alg = .ml_dsa_65, .ml_account = false },
+        .{ .cert_alg = .es256, .ml_account = true },
+    }) |case| {
+        var lab: Lab = undefined;
+        try lab.start(false);
+        defer lab.stop();
+        var zone: TestZone = .{};
+        lab.mock.mode = .dns_01;
+        lab.mock.zone = &zone;
+        var es: jws.KeyPair = undefined;
+        try jws.Es256.KeyPair.generateDeterministicInto(&es, &@as([32]u8, @splat(93)));
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&es));
+        var ml = labKey(jws.MlDsa65, 141);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&ml));
+        const options: Options = .{
+            .challenge_type = .dns_01,
+            .dns_publisher = zone.publisher(),
+            .cert_key_alg = case.cert_alg,
+        };
+        ownstack_.test_refuse_threads = true;
+        defer ownstack_.test_refuse_threads = false;
+        if (case.ml_account) {
+            var c = lab.client(&ml, options);
+            defer c.deinit();
+            try testing.expectError(error.ThreadUnavailable, c.obtain(&.{MockCa.domain}));
+        } else {
+            var c = lab.client(&es, options);
+            defer c.deinit();
+            try testing.expectError(error.ThreadUnavailable, c.obtain(&.{MockCa.domain}));
+        }
+    }
+}
+
+test "downloadChain: a CERTIFICATE block that does not decode is refused and nothing leaks" {
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    try jws.Es256.KeyPair.generateDeterministicInto(&account_key, &@as([32]u8, @splat(94)));
+    lab.mock.mode = .dns_01;
+    lab.mock.zone = &zone;
+    lab.mock.chain_head = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    var c = lab.client(&account_key, .{ .challenge_type = .dns_01, .dns_publisher = zone.publisher() });
+    defer c.deinit();
+    try testing.expectError(error.MalformedResponse, c.obtain(&.{MockCa.domain}));
 }

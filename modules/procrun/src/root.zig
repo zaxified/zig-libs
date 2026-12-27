@@ -4554,6 +4554,9 @@ test "Spec.pass_fds: a closed number is an error, also one the spawner's own pip
     for (free) |n| {
         const fds = [_]std.Io.File{.{ .handle = n, .flags = .{ .nonblocking = false } }};
         try testing.expectError(error.Unexpected, run(testing.allocator, io, .{ .argv = &.{"true"}, .pass_fds = &fds }, ""));
+        // Every entry is checked, not the first one.
+        const behind = [_]std.Io.File{ f, fds[0] };
+        try testing.expectError(error.Unexpected, run(testing.allocator, io, .{ .argv = &.{"true"}, .pass_fds = &behind }, ""));
         // Without capture pipes the error pipe gets a low number.
         try testing.expectError(error.Unexpected, spawnChild(testing.allocator, io, .{
             .argv = &.{"true"},
