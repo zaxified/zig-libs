@@ -48,6 +48,9 @@ pub const SendProgress = struct {
 /// Frames of one packet, at most. It bounds what one `Record` keeps alive: the state for packets in
 /// flight is at most this many 32-octet entries for each packet the caller has not reported yet.
 pub const max_frames_per_packet = 64;
+/// What a stream may hold while the pool is `tight`, if `Config.send_stream_share` is less: with nothing of its own on the
+/// way a writer that waits would hear of nothing.
+const least_share = 4 << 10;
 /// Frames that a table keeps room for when nothing is in flight.
 const idle_descs = 8;
 
@@ -736,9 +739,21 @@ pub const Streams = struct {
         return st;
     }
 
+    /// `Config.send_conn_cap`, which counts as used up while the pool is tight. So it moves, and a writer that waits must
+    /// not depend on it alone: it holds its share by then, and what of that is acknowledged wakes it.
+    fn connCap(s: *const Streams) u64 {
+        return if (s.pool.tight) 0 else s.config.send_conn_cap;
+    }
+
     fn room(s: *const Streams, st: *const Stream) u64 {
-        const shared = s.config.send_conn_cap -| s.held;
-        return @min(s.config.send_stream_cap -| st.send.held, @max(shared, s.config.send_stream_share -| st.send.held));
+        const shared = s.connCap() -| s.held;
+        const share: u64 = if (s.pool.tight) @max(least_share, s.config.send_stream_share) else s.config.send_stream_share;
+        return @min(s.config.send_stream_cap -| st.send.held, @max(shared, share -| st.send.held));
+    }
+
+    /// How far a window may grow. 0, which leaves it as it is, while the pool is tight.
+    fn growth(s: *const Streams, most: u64) u64 {
+        return if (s.pool.tight) 0 else most;
     }
 
     /// Copies what fits under the send caps and returns how much, possibly 0; after a short write
@@ -753,7 +768,7 @@ pub const Streams = struct {
         // Short: at a cap, or out of memory part of the way. Either way `writable` follows.
         if (n < bytes.len) {
             st.flags.want_write = true;
-            if (s.config.send_conn_cap <= s.held) s.wait(st);
+            if (s.connCap() <= s.held) s.wait(st);
         }
         s.updateSched(st);
         return n;
@@ -1104,7 +1119,7 @@ pub const Streams = struct {
     fn writeConnection(s: *Streams, p: *Packet, now: u64, rtt: u64) void {
         if (s.max_data_owed) {
             if (s.window.due(s.consumed, s.recv_high, s.peer_blocked)) {
-                _ = s.window.advance(s.consumed, now, rtt, s.config.max_data_window);
+                _ = s.window.advance(s.consumed, now, rtt, s.growth(s.config.max_data_window));
                 s.peer_blocked = false;
             }
             if (s.control(p, .{ .max_data = @intCast(s.window.limit) }, .max_data, 0, s.window.limit))
@@ -1151,9 +1166,9 @@ pub const Streams = struct {
             if (st.recv.finalSize() == null) {
                 if (st.window.due(st.recv.read_off, st.recv.high(), st.flags.peer_blocked)) {
                     st.flags.peer_blocked = false;
-                    _ = st.window.advance(st.recv.read_off, now, rtt, s.config.max_stream_window);
+                    _ = st.window.advance(st.recv.read_off, now, rtt, s.growth(s.config.max_stream_window));
                     // The connection window keeps half as much again as the largest stream window.
-                    const least = @min(st.window.size + st.window.size / 2, s.config.max_data_window);
+                    const least = @min(st.window.size + st.window.size / 2, s.growth(s.config.max_data_window));
                     if (least > s.window.size) {
                         s.window.size = least;
                         s.window.limit = @max(s.window.limit, s.consumed + least);
@@ -1247,7 +1262,8 @@ pub const Streams = struct {
     /// Tells the writers waiting for the connection's cap, in the order they began to wait. They
     /// keep their places until they write something: then the one that took the room is last.
     fn wakeConnWriters(s: *Streams) void {
-        if (s.held >= s.config.send_conn_cap) return;
+        // Without a share a writer may wait that holds nothing, so while the pool is tight nothing of its own wakes it.
+        if (s.held >= s.connCap() and !(s.pool.tight and s.config.send_stream_share == 0)) return;
         for (s.waiters.items) |id| {
             const st = s.find(id).?;
             if (st.flags.want_write and s.room(st) != 0) {
@@ -1260,9 +1276,9 @@ pub const Streams = struct {
     fn wake(s: *Streams, st: *Stream) void {
         if (!st.flags.want_write) return;
         // A waiter has its turn in `wakeConnWriters`, except for its own share.
-        if (st.flags.in_wait and s.held < s.config.send_conn_cap) return;
+        if (st.flags.in_wait and s.held < s.connCap()) return;
         if (s.room(st) == 0) {
-            if (s.held >= s.config.send_conn_cap) s.wait(st);
+            if (s.held >= s.connCap()) s.wait(st);
             return;
         }
         st.flags.want_write = false;

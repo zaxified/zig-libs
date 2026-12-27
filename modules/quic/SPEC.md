@@ -1137,6 +1137,7 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 2 | everything else a half-open connection takes: 4 packets kept, 16 KiB of CRYPTO with a gap | 28,060 octets when it is accepted with half a ClientHello, 32,620 with a whole one, 49,100 at most (measured; without AES instructions 95,948, 100,508 and 116,988). These packets are not dropped, or nobody would come through; so both numbers of octets say when no more is taken in, and those that are in may still grow by 21,040 each (→ *What it costs*). `Stats.half_open` says what is held then, every octet of it | the handshake's own time, 10 s |
 | 2 | Handshake and 1-RTT packets that wait for their keys | no way past the limits (a test): the server has the keys of the Handshake level as soon as the ClientHello is whole, and nobody can have made a packet with them before; 1-RTT is read with the client's Finished, and from then on the connection is no handshake but one like any other, within its flow control, also when one of these packets ends it at once | — |
 | 2 | real addresses | `max_connections` | CONNECTION_REFUSED for who has proved its address, within the rate; silence for others |
+| 2 | real addresses that ask for much and take little, or send what nobody reads | each connection within its flow control and `send_conn_cap`; all together only with `Config.ceiling`, see "The ceiling" | slower, then refused, then closed |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than anything that causes one, so one in a row at most; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
@@ -1148,6 +1149,23 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 its owner may store anew at any time. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
 `retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
 Retry (its host was proved within the day), and has the limit of 1 all the same.
+
+**The ceiling** (`Config.ceiling`, 2026-12-27; null, the default: none). Each bound above is one connection's, and `max_connections` times the most that one may hold is more than a machine has: `max_waiting`,
+`retry_from` and `drop_from` count handshakes only. A ceiling is a number of octets for everything the endpoint's connections hold. It is looked at once in each `receive` and each `next`, and does three things:
+
+| Held | What happens |
+|---|---|
+| from ¾ (`Pressure.tight`) | no receive window grows, and a stream may keep `send_stream_share` of unacknowledged octets, at least 4 KiB, and no part of `send_conn_cap`. **Nobody stands still:** credit that was given holds, a window whose octets were read is given back as before, and each stream has a share of its own, so whoever waits for room gets it when the peer acknowledges |
+| from all of it (`full`) | an Initial that would open a connection gets CONNECTION_REFUSED within `answers_per_second`, before anything is kept or computed for it (`Stats.memory_refused`) |
+| above it | connections are closed with `close_code` until ⅞ are held (`Stats.memory_closed`), those first whose octets would take longest to go |
+
+*Which goes first:* the most octets held for each octet **taken**, on a scale of powers of two. Taken is what the peer acknowledged of streams and what the application read of the peer's, in the last one to two seconds (looks are a second apart, and
+only under pressure). So a fast download that holds megabytes stays before one that holds a tenth and takes a trickle, and who has just come has a grace of 16 KiB. A connection that is idle and holds little is no use to close and is
+among the last. It walks over all connections, twice at most, which nothing else here does; when it did not find enough, it does not try again for 10 ms.
+
+*What is counted:* chunks and small blocks the pool gave out and keeps, the state and keys of each connection, clients that wait, and what the owner adds: `Connection.beside` for one connection, and `Ceiling.shared` for what any thread allocates for any of them.
+*What is not:* the tables of `max_connections`, the owner's buffers, what `connect` opens is counted but not held back. *How far it may be passed:* by what one turn adds, and by what other threads add to `shared` between two looks. One turn that began below ¾ may add `send_conn_cap` (4 MiB), one above it the shares of its streams, so a ceiling of less than four times `send_conn_cap` may be passed by some of that. The streams' memory of a closed connection is back at
+once, its state and keys three PTO later; that part is not counted again when the next one is chosen, or a burst would close more than it has to; but it is when a new client asks. Without a ceiling the cost is one test of a null in each of the two calls.
 
 **No number of handshakes turns the question off.** Half of the places that are left, and half of the handshakes of `drop_from` (2,000 of 4,000), are the most that clients who proved nothing may have. Were the
 bound `drop_from` itself, nobody would be asked before all are turned away, and a flood of forged addresses could have every place.
@@ -1203,7 +1221,7 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
 
 | | |
 |---|---|
-| tables, allocated at the start | 213 octets for each of `max_connections`, 190 to 250 as the table of names is a power of two |
+| tables, allocated at the start | 237 octets for each of `max_connections`, 214 to 274 as the table of names is a power of two |
 | an idle connection, with everything in the numbers | 7,925 octets at the server, 7,916 at the client, and the tables; 752 more while an address is proved |
 | a handshake at the server, from `accept` to the client's Finished | 28,060 octets with half a ClientHello, 33,400 once it is answered (33,800 if the ClientHello took two datagrams), 49,100 at most. **Without AES instructions**, where the schedules of the keys are bitsliced: 95,948, 101,300 (101,700) and 116,988 |
 | **handshakes at the worst moment, all together** (`drop_from` full, and each of them then takes all it can get) | **196 MB (187 MiB)**: 4,000 times 49,100 octets. **Without AES instructions 164 MB (156 MiB)**: `drop_from.octets` is full with 1,400, and they grow to 116,988 octets. In general no more than `drop_from.octets` and 21,040 for each. Clients that wait are 0.5 MiB more |
@@ -1222,7 +1240,7 @@ Time (`zig build bench-quic`, `BENCH_ENDPOINT=100,100000`; ReleaseFast, i7-7920H
 | `nextTimeout` | 2.7 ns | 2.7 ns |
 | another deadline for one connection, in the heap | 18 ns | 34 ns |
 
-Nothing walks over connections: a search for a name nobody has looks at eight places on average in a table as full as it gets, with 3,000 rows and with 96,000 (a test counts them). What is left between the
+Nothing walks over connections but a ceiling under pressure: a search for a name nobody has looks at eight places on average in a table as full as it gets, with 3,000 rows and with 96,000 (a test counts them). What is left between the
 columns is supposed to be cache misses, which were not measured: the 100,000 connections of this benchmark hold 1.1 GB, and each one is drawn at random.
 
 ### Verification of the endpoint
@@ -1248,6 +1266,11 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
 - **Against quic-go**: three cases of `tools/interop.zig`, → *Verification of the connection*.
 - **Fuzz** `quic-endpoint` (`endpoint_fuzz_test.zig`): datagrams of any content, true ones changed, time that jumps, a server that starts again with nothing, keys exchanged, sockets full, an allocator that fails, and the owner's calls in any order
   with handles and ids that are good, old or made up; every table against every other after each step (`town.audit`). 20,000 seeds in 94 s (ReleaseSafe), each label reached, clean. It found an endpoint whose `nextTimeout` stayed in the past once its time to close was over.
+  Since 2026-12-27 half of the seeds have a ceiling of 128 KiB to half a megabyte, and what the owner holds beside it comes and goes: 5,000 seeds in 93 s, each label reached, clean. (Seed 610 first failed for the book's own mistake: a datagram that was to come from elsewhere came from where it did come from, and
+  was not counted as proof.)
+- **The ceiling** (`endpoint_ceiling_test.zig`, 2026-12-27): 1,000 slow clients (240 octets a second, 100 answers of 1 MiB asked for by each) come within two seconds against 64 MiB, and those that were closed come again for five more: **at most 68,554,070 octets in use**, 1.4 MiB above the ceiling where one turn may add the shares of 100 streams, 1,161 connections closed
+  and 1 client refused out of 1,200 (the memory stands between ⅞ and the whole most of the time, so newcomers get in and somebody slow goes). 20 clients beside them get each of their 15 answers of 300,000 octets whole. When all have gone nothing is in use, and a new client is served. Further: each level to the octet; refusals within the rate; every
+  transfer ends while the pressure comes and goes, with loss; three fast downloads stay while 100 slow connections come; idle ones are not taken for slow; no closing twice for what is on its way back; an allocator that fails at 30 moments at the ceiling. Each of the three steps taken out turns one of them red.
 - **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
   neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
 - **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).

@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED:** `Options.endpoint.ceiling`, for each worker: the most its connections may hold together (`quic.endpoint.Ceiling`). An App with a `pub fn ceiling(*App) *quic.endpoint.Ceiling.Shared` adds what it
+  holds for them itself; a `shared` in the options is `InvalidConfig`. `Stats.memory_held` (of now), `memory_refused`, `memory_closed`.
+
 - **2026-12-27** — `Stats.unproved_octets_received` and `unproved_octets_sent` (not yet released) count the headers of IP and UDP with an `unproved_factor` below 3, as the limit does.
 - **2026-12-26** — **ADDED:** `Group.setAddressCheck` and `Group.addressCheck`, from any thread while the group runs: when new clients have to prove their address, and how much goes there before. It begins
   with `Options.endpoint.retry_from.handshakes` and `unproved_factor`; an `address_check` of the caller's in `Options.endpoint` is `InvalidConfig`.

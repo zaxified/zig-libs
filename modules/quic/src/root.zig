@@ -54,6 +54,7 @@ pub const Address = types.Address;
 pub const Side = types.Side;
 pub const Dir = types.Dir;
 pub const Ecn = types.Ecn;
+pub const Pressure = types.Pressure;
 pub const StreamId = types.StreamId;
 pub const Cid = types.Cid;
 pub const max_cid_len = types.max_cid_len;
@@ -134,6 +135,7 @@ test {
     _ = @import("endpoint_parts_test.zig");
     _ = @import("endpoint_rules_test.zig");
     _ = @import("endpoint_paths_test.zig");
+    _ = @import("endpoint_ceiling_test.zig");
     _ = @import("endpoint_load_test.zig");
     _ = @import("endpoint_attack_test.zig");
     _ = @import("endpoint_fuzz_test.zig");

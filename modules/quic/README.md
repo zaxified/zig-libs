@@ -80,6 +80,8 @@ while (e.next(now)) |h| {
   var check: quic.endpoint.AddressCheck.Shared = .init(.{}); // Config: .address_check = &check
   check.store(.{ .retry_from = 0, .unproved_factor = 1 }, .monotonic); // any thread; for clients that come from now on
   ```
+- **Memory of all connections.** Each is bounded, by some megabytes; for all together set `Config.ceiling = .{ .octets = … }`. From three quarters on everybody gets only what it needs to go on, at the ceiling new clients
+  are refused, above it connections are closed, those first that take least of what is held for them. `Stats.memory_held` says where it stands. See SPEC, "The ceiling", for what is not counted.
 - **Clients that move** to another IP address are followed; `connection.Config.migration = false` tells them not to, and does not hear them there.
 - **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
   host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a

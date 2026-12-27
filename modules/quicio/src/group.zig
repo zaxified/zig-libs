@@ -93,6 +93,9 @@ pub const StopOptions = struct {
 ///   token of the last seven days that may still clear the bit in their first packets (RFC 9287 section 3.1):
 ///   switch `grease` off that long before the hook is added.
 /// - `fn stayed(*App, *Conn, *quic.Connection, StayError) void`, if there is one: `Worker.move` could not move it.
+/// - `fn ceiling(*App) *quic.endpoint.Ceiling.Shared`, if there is one, asked by `init` when `Options.endpoint.ceiling` is set: where
+///   the App counts what it holds for its connections beside the endpoint, and reads how much is left. One for each
+///   App, where it stays until `deinit`. An `Options.endpoint.ceiling` that names one is `InvalidConfig`.
 /// - `fn idle(*App) bool`, if there is one: may the worker leave? Asked when the group has stopped and the
 ///   last `gone` was called, and after each turn from then on: until it says true tasks are run, and nothing else.
 ///   Whoever makes it true posts a task.
@@ -158,6 +161,7 @@ pub fn Group(comptime App: type) type {
                 (sockets == null and n > 1 and !o.shared_port and o.address.?.getPort() != 0) or
                 (n > 1 and o.shared_port and o.handed == 0)) return error.InvalidConfig;
             if (o.endpoint.address_check != null) return error.InvalidConfig;
+            if (o.endpoint.ceiling) |x| if (x.shared != null) return error.InvalidConfig;
             if (@hasDecl(App, "nonQuic") and o.endpoint.connection.grease) return error.InvalidConfig;
             g.* = .{
                 .gpa = gpa,

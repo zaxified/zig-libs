@@ -535,6 +535,9 @@ pub const Connection = struct {
     /// Set by an owner that has no memory for 0-RTT now: `receive` drops such packets, and those that
     /// wait for their keys. Their client sends the data again.
     refuse_early: bool = false,
+    /// Octets that whoever runs over the connection holds for it now. The owner's to set; `Endpoint` counts them when it looks who
+    /// holds most (`endpoint.Config.ceiling`).
+    beside: u64 = 0,
 
     /// When the idle timer started: the last packet received, or the first one sent after it.
     idle_from: Instant,

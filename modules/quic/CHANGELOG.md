@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED: a ceiling on the memory of all connections together,** `quic.endpoint.Config.ceiling` (`quic.endpoint.Ceiling`; null, the default, is none). From three quarters on windows stop growing and each stream keeps
+  only its share of unacknowledged octets, at the ceiling new clients get CONNECTION_REFUSED, above it connections are closed, those first that take least of what is held for them. `Stats.memory_held`, `memory_refused`, `memory_closed`;
+  `quic.Connection.beside`, `Ceiling.shared` and `quic.Pressure` for an owner that holds memory for connections itself. The tables of an endpoint take 24 octets more for each of `max_connections`.
 - **2026-12-27** — **ADDED:** `quic.Connection.sendProgress(id)` (`quic.connection.SendProgress`; the same of `quic.streams.Streams`): octets of a stream written and acknowledged, those acknowledged on all streams, and whether the rest
   waits for its turn (priority, congestion window, the connection's credit) or for the peer.
 - **2026-12-27** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake ended without a proof of any address, because its address changed on the way, has `handshake_timeout_ms` for the first

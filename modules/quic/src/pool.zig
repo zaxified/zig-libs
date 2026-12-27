@@ -20,6 +20,9 @@ pub const Pool = struct {
     /// Small blocks kept for reuse, one list per size; a list takes the size of the first block
     /// given to it.
     small: [small_classes]Small = @splat(.{}),
+    /// Its owner has little left for all that allocate from it together (`endpoint.Config.ceiling`): streams take no
+    /// more than they need to go on.
+    tight: bool = false,
 
     /// Blocks up to this size are kept.
     pub const small_max = 256;

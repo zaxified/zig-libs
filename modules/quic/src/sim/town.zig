@@ -30,6 +30,28 @@ pub fn octet(id: StreamId, at: usize) u8 {
     return @truncate(at *% 31 +% at / 256 +% @as(usize, @intCast(@backingInt(id))) *% 7);
 }
 
+/// `octet` of all of `out`, by rows of 256 with one step between their octets.
+fn octets(out: []u8, id: StreamId, from: usize) void {
+    const V = @Vector(16, u8);
+    const steps: V = comptime blk: {
+        var x: [16]u8 = undefined;
+        for (&x, 0..) |*b, i| b.* = @truncate(i * 31);
+        break :blk x;
+    };
+    var i: usize = 0;
+    while (i < out.len) {
+        const at = from + i;
+        const first = octet(id, at);
+        if (out.len - i >= 16 and at % 256 <= 240) {
+            out[i..][0..16].* = steps +% @as(V, @splat(first));
+            i += 16;
+        } else {
+            out[i] = first;
+            i += 1;
+        }
+    }
+}
+
 /// What the workers of a town share, if a test gives them nothing else.
 pub const token_key: [32]u8 = "the static key of all our tokens".*;
 pub const other_token_key: [32]u8 = "a key nobody else has, for a day".*;
@@ -91,6 +113,10 @@ pub const Job = struct {
     token: bool = false,
     /// A key share that makes the ClientHello longer than one datagram.
     wide: bool = false,
+    /// Not 0: it takes so many octets a second of all it asked for, and no more, in one round.
+    rate: u32 = 0,
+    /// Not that of the town.
+    config: ?*const connection.Config = null,
 };
 
 pub const End = enum { running, done, refused, bad_token, reset, idle, no_handshake, version, peer, local, no_memory };
@@ -112,7 +138,7 @@ pub const Story = struct {
     accepted: ?Address = null,
 };
 
-const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false };
+const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false, stuck: ?[2]u64 = null };
 
 /// The application at one end of a connection.
 pub const App = struct {
@@ -124,12 +150,15 @@ pub const App = struct {
     connected: bool = false,
     round: u8 = 0,
     again_at: ?u64 = null,
-    streams: [8]Stream = @splat(.{}),
+    streams: [100]Stream = @splat(.{}),
     count: u8 = 0,
+    /// With `Job.rate`.
+    sip_at: u64 = 0,
     held: ?*Held = null,
 
     /// When it wants a turn, for `rearm`.
     pub fn due(a: *const App, c: *const Connection) ?u64 {
+        if (a.job.rate != 0 and a.connected and !c.isOver()) return a.sip_at;
         const at = a.again_at orelse return null;
         return if (c.isOver() or at == std.math.maxInt(u64)) null else at;
     }
@@ -144,6 +173,8 @@ pub const Worker = struct {
     cfg: endpoint.Config,
     apps: []App,
     full_until: u64 = 0,
+    /// With `endpoint.Config.ceiling`: the most that was held after any call that may add to it.
+    peak: usize = 0,
     out: [12 * 1200]u8 = undefined,
     /// The batch the socket did not take.
     unsent: ?connection.Transmit = null,
@@ -212,8 +243,13 @@ pub const Worker = struct {
         if (w.e.nextTimeout()) |at| if (at <= t.now) return error.TimerNotInFuture;
     }
 
+    fn measure(w: *Worker) void {
+        if (w.cfg.ceiling != null) w.peak = @max(w.peak, w.e.inUse());
+    }
+
     fn turn(w: *Worker, h: endpoint.Handle) !void {
         const t = w.town;
+        defer w.measure();
         const c = w.e.get(h) orelse return error.TurnOfNobody;
         const a = &w.apps[h.index];
         if (!a.used or a.handle != h) return error.TurnOfNobody;
@@ -327,12 +363,19 @@ pub const Worker = struct {
                 if (s.asked == 4) c.consume(s.id, 0);
             }
             if (s.asked < 4) continue;
+            // Room comes back with what is acknowledged, or as the pool finds more of it: until then there is no use in trying.
+            const seen: [2]u64 = .{ c.streams.send_acked, @intFromBool(c.streams.pool.tight) };
+            if (s.stuck) |x| if (std.mem.eql(u64, &x, &seen)) continue;
+            s.stuck = null;
             var buf: [1500]u8 = undefined;
             while (s.moved < s.want) {
                 const n = @min(buf.len, s.want - s.moved);
-                for (buf[0..n], s.moved..) |*b, i| b.* = octet(s.id, i);
-                const k = c.write(s.id, buf[0..n]) catch 0;
-                if (k == 0) break;
+                octets(buf[0..n], s.id, s.moved);
+                const k = c.write(s.id, buf[0..n]) catch break;
+                if (k == 0) {
+                    s.stuck = seen;
+                    break;
+                }
                 s.moved += @intCast(k);
             }
             if (s.moved == s.want) {
@@ -364,7 +407,7 @@ pub const Worker = struct {
                 if (n != 4) return error.ShortWrite;
                 try c.finish(s.id);
             }
-            while (!s.over) {
+            while (!s.over and a.job.rate == 0) {
                 const r = c.peek(s.id) catch break;
                 for (r.bytes, s.moved..) |b, i| if (b != octet(s.id, i)) return error.WrongOctet;
                 const n = r.bytes.len;
@@ -378,6 +421,16 @@ pub const Worker = struct {
                 }
             }
             over += @intFromBool(s.over);
+        }
+        if (a.job.rate != 0 and t.now >= a.sip_at) {
+            a.sip_at = t.now + 1000 * ms;
+            var left: usize = a.job.rate;
+            for (a.streams[0..a.job.streams]) |*s| if (s.open and left != 0) {
+                const r = c.peek(s.id) catch continue;
+                const n = @min(left, r.bytes.len);
+                c.consume(s.id, n);
+                left -= n;
+            };
         }
         if (over < a.job.streams or !a.connected) return;
         a.round += 1;
@@ -730,6 +783,7 @@ pub const Town = struct {
             while (at < whole.bytes.len) : (at += each) p.received(@min(each, whole.bytes.len - at));
         };
         const before = silent(w);
+        defer w.measure();
         defer if (silent(w) != before) {
             var at: usize = 0;
             const each = if (whole.segment_size == 0) whole.bytes.len else whole.segment_size;
@@ -823,6 +877,7 @@ pub const Town = struct {
             .local = h.address,
             .remote = t.hosts[0].address,
             .tls = &held.options,
+            .config = job.config,
             .version = job.version,
             .given_up = job.given_up,
             .token = if (job.token) h.token[0..h.token_len] else "",
@@ -888,6 +943,13 @@ pub fn audit(e: *Endpoint) !void {
             if (e.findReset(e.routes.ofReset(from.token, from.remote), from.token, from.remote) == null) return error.LostReset;
         }
     }
+    var going: u64 = 0;
+    for (e.slots) |*x| {
+        going += x.going;
+        if (x.going != 0 and (x.c == null or !x.c.?.isOver())) return error.GoingAndNotClosed;
+    }
+    if (going != e.going) return error.WrongGoing;
+    if (e.pool.tight != (e.level != .easy) or (e.cfg.ceiling == null and e.level != .easy)) return error.WrongLevel;
     if (used != e.used or used != s.connections) return error.WrongUsed;
     var waiting: u32 = 0;
     for (e.waiting) |*w| waiting += @intFromBool(w.used);

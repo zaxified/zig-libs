@@ -65,6 +65,9 @@ const Label = enum {
     larger,
     batch_kept,
     early_waited,
+    memory_refused,
+    memory_closed,
+    tight,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -83,6 +86,8 @@ fn Run(comptime S: type) type {
         src: *S,
         failing: [2]std.testing.FailingAllocator,
         starving: bool,
+        /// Of `Ceiling`: nobody's memory, but counted.
+        beside: endpoint.Ceiling.Shared = .{},
         /// Named once, and used whatever became of them.
         handles: [16]struct { w: *Worker, h: endpoint.Handle } = undefined,
         handles_n: usize = 0,
@@ -176,8 +181,9 @@ fn Run(comptime S: type) type {
                     @memcpy(x.bytes[0..x.len], f.bytes);
                     // Or it comes from elsewhere, and only from there.
                     if (r.src.index(4) == 0) {
-                        f.from = r.anyone();
-                        f.proves = false;
+                        const other = r.anyone();
+                        f.proves = f.proves and other.eql(&f.from); // it may be the same one
+                        f.from = other;
                     }
                     r.saved_n += 1;
                 }
@@ -277,6 +283,7 @@ fn Run(comptime S: type) type {
                     if (c.stats.paths_followed > c.stats.paths_validated + c.stats.paths_failed and c.side_paths == null and c.path.validated) mark(.returned);
                     if (c.max_datagram > 1200) mark(.larger);
                 };
+                if (w.e.level == .tight) mark(.tight);
             }
         }
     };
@@ -310,6 +317,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .pool = .{ .max_free = @intCast(src.index(4)) },
         .unix_at_zero = if (src.index(8) == 0) @bitCast(src.value(u64)) else 1_797_984_000,
         .unproved_factor = 1 + @as(u8, @intCast(src.index(3))),
+        // From where one handshake fills it to where a few connections with full buffers do.
+        .ceiling = if (src.index(2) == 0) .{ .octets = endpoint.Ceiling.least + src.index(400_000), .close_code = 9, .shared = &r.beside } else null,
     };
     const client: endpoint.Config = .{
         .connection = undefined,
@@ -350,7 +359,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             const f = &r.failing[src.index(2)];
             f.fail_index = f.alloc_index + src.index(6);
         }
-        switch (src.index(16)) {
+        switch (src.index(17)) {
             0...3 => _ = t.connect(src.index(t.o.clients), .{
                 .streams = 1 + @as(u8, @intCast(src.index(3))),
                 .octets = @intCast(src.index(3000)),
@@ -373,6 +382,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             10 => try r.noise(),
             11, 12 => try r.tamper(),
             13, 14 => try r.meddle(),
+            // What the owner holds for its connections comes and goes, up to more than there is.
+            15 => if (server.ceiling) |x| r.beside.octets.store(if (src.index(2) == 0) 0 else src.index(@intCast(x.octets + x.octets / 8)), .monotonic),
             else => switch (src.index(8)) {
                 0 => {
                     const x = &t.hosts[0].workers[src.index(t.o.workers)];
@@ -398,8 +409,9 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                         if (t.air.items.len == 0) break;
                         const f = &t.air.items[src.index(t.air.items.len)];
                         if (!f.to.eql(&t.hosts[0].address) or f.bytes.len == 0 or f.bytes[0] & 0x80 != 0) continue;
-                        f.from = r.anyone();
-                        f.proves = false;
+                        const other = r.anyone();
+                        f.proves = f.proves and other.eql(&f.from); // it may be the same one
+                        f.from = other;
                         break;
                     }
                     try t.run(4000 * ms);
@@ -416,6 +428,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     }
 
     // Nothing more happens to them, and all of them come to an end. Those that stay go by their timer.
+    r.beside.octets.store(0, .monotonic);
     t.o.loss = 0;
     t.o.full = 0;
     if (t.rebinds != 0) mark(.rebound);
@@ -445,7 +458,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         }
         if (x.e.inUse() != 0 or x.e.routes.len != 0 or x.e.timers.len != 0 or s.half_open.octets != 0) return error.SomethingLeft;
         if (x.e.nextTimeout() != null) return error.WaitsForNothing;
-        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
+        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid }, .{ "memory_refused", .memory_refused }, .{ "memory_closed", .memory_closed } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
     }
     for (t.ends.items) |end| switch (end) {
         .running => {},

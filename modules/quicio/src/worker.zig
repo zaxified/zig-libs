@@ -220,12 +220,16 @@ pub const Stats = struct {
     resets: u64 = 0,
     bad_tokens: u64 = 0,
     dropped_full: u64 = 0,
+    /// With `Options.endpoint.ceiling`; the first is what was held at the last turn, not a sum.
+    memory_held: u64 = 0,
+    memory_refused: u64 = 0,
+    memory_closed: u64 = 0,
 };
 
 /// The members of `Stats` that are summed from connections, those copied from the endpoint, and those of the first to which
 /// the endpoint adds its own.
 const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" } ++ of_both;
-const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "retry_clients", "refusals", "retries", "resets", "bad_tokens", "dropped_full" };
+const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "retry_clients", "refusals", "retries", "resets", "bad_tokens", "dropped_full", "memory_held", "memory_refused", "memory_closed" };
 const of_both = [_][]const u8{ "unproved_octets_received", "unproved_octets_sent" };
 
 /// What the workers of a group have in common.
@@ -425,6 +429,9 @@ pub fn Worker(comptime App: type) type {
             var seed: [32]u8 = undefined;
             defer secureZero(u8, &seed);
             shared.io.randomSecure(&seed) catch return error.SystemResources;
+            if (@hasDecl(App, "ceiling")) if (w.cfg.ceiling) |*x| {
+                x.shared = app.ceiling();
+            };
             try w.e.init(gpa, &w.cfg, &seed);
         }
 

@@ -74,6 +74,39 @@ pub const AddressCheck = packed struct(u64) {
     pub const Shared = std.atomic.Value(AddressCheck);
 };
 
+/// What all connections of an endpoint may hold together: `Config.ceiling`. Every other bound is one of a connection, and
+/// many slow clients have as many times that.
+///
+/// - From three quarters on nobody gets more than it needs: no receive window grows, and a stream is given
+///   `streams.Config.send_stream_share` to write, as if `send_conn_cap` were used up.
+/// - From the whole of it on a new client is told CONNECTION_REFUSED, before a connection is made for it.
+/// - Above it connections are closed until seven eighths are left. What was promised to those that are in may still come, so only
+///   that is the end of it. First goes who would need longest to take what is held for it, at the pace of the last
+///   one to two seconds: octets held, over octets acknowledged and read since then (and 16 KiB, so that one with
+///   little to take is not first).
+///
+/// Looked at once for each `receive` and `next`, so what one of them, or one turn, adds may be above it.
+pub const Ceiling = struct {
+    /// Counted against `Endpoint.inUse` and `shared` together. The tables made at the start and what the pool keeps for reuse are not
+    /// in it. At least `least`.
+    octets: u64,
+    /// Of the application: what those hear that are closed.
+    close_code: u62 = 0,
+    /// For what runs over the connections: one for each endpoint, borrowed.
+    shared: ?*Shared = null,
+
+    /// One handshake needs up to 100 KB.
+    pub const least = 128 << 10;
+
+    pub const Shared = struct {
+        /// Octets held for connections beside the endpoint. Whoever takes and gives them back adds and subtracts, on any thread. Tell
+        /// each connection its part by `Connection.beside`.
+        octets: std.atomic.Value(usize) = .init(0),
+        /// As the endpoint found it last, for others to hold back too. The endpoint alone writes it.
+        level: std.atomic.Value(types.Pressure) = .init(.easy),
+    };
+};
+
 /// Connection IDs of the caller's own layout, for a balancer in front of the servers that routes by
 /// them (draft-ietf-quic-load-balancers). Borrowed with `ctx` by `Config`, called on the thread of the
 /// endpoint. IDs of one connection must not be linkable by others (RFC 9000 §5.1): encrypting what
@@ -113,7 +146,7 @@ pub const Config = struct {
     server: bool,
     /// What a server speaks, 1 to 4 of them. Others are answered with this list.
     versions: []const Version = &.{ .v1, .v2 },
-    /// Connections at once, clients that wait included. The tables for them, 250 octets each at
+    /// Connections at once, clients that wait included. The tables for them, 274 octets each at
     /// most, are allocated at the start.
     max_connections: u32 = 10_000,
     max_waiting: u16 = 64,
@@ -137,6 +170,8 @@ pub const Config = struct {
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
     drop_from: Load = .{ .handshakes = 4000, .octets = 128 << 20 },
+    /// What all connections may hold together. Null: nothing but the bounds of each. `connect` is not held back by it.
+    ceiling: ?Ceiling = null,
     /// Octets of a connection ID of ours, 8 to 20. An endpoint without `server` may take 0: then it
     /// has one connection to each server address at most.
     cid_len: u8 = 8,
@@ -191,6 +226,7 @@ pub const Config = struct {
             if (c.cid_len != 0 or c.server or c.workers != 1) return error.InvalidConfig;
         }
         if (c.cid_generator != null and c.cid_len == 0) return error.InvalidConfig;
+        if (c.ceiling) |x| if (x.octets < Ceiling.least) return error.InvalidConfig;
         if (c.server and (c.versions.len == 0 or c.versions.len > connection.max_versions or c.max_waiting == 0 or
             // A datagram of a client is kept in one chunk.
             c.pool.chunk_size < c.connection.max_datagram)) return error.InvalidConfig;
@@ -291,6 +327,8 @@ pub const Stats = struct {
     connections: u32 = 0,
     waiting: u32 = 0,
     half_open: Load = .{ .handshakes = 0, .octets = 0 },
+    /// With `Config.ceiling`: octets held at the last `receive` or `next`, `Ceiling.Shared.octets` among them.
+    memory_held: u64 = 0,
     /// Since `init`.
     datagrams: u64 = 0,
     accepted: u64 = 0,
@@ -334,6 +372,10 @@ pub const Stats = struct {
     dropped_unknown: u64 = 0,
     /// New clients there was no place for.
     dropped_full: u64 = 0,
+    /// First datagrams of new clients turned away because of `Config.ceiling`, also those that `answers_per_second` left without an
+    /// answer, and connections closed for it.
+    memory_refused: u64 = 0,
+    memory_closed: u64 = 0,
     /// More datagrams of a client that waits than are kept, or no memory for them.
     dropped_waiting: u64 = 0,
     /// 0-RTT packets for a handshake under way that `Config.retry_from` had no room for.
@@ -418,6 +460,12 @@ const Slot = struct {
     paths_seen: u32 = 0,
     /// While `half_open`: what it holds.
     octets: i64 = 0,
+    /// With `Config.ceiling`: what its peer had taken at the last look, and at the one before.
+    took: [2]u64 = .{ 0, 0 },
+    /// Closed for the ceiling: about what will come back once it is gone.
+    going: u64 = 0,
+    /// How soon it goes, among those of one pass.
+    rank: u8 = 0,
 };
 const no_seq = std.math.maxInt(u64);
 
@@ -474,6 +522,15 @@ pub const Endpoint = struct {
     seen: usize = 0,
     /// Of `Config.address_check`, or of the two fields it stands for, as it was at the last `receive`.
     check: AddressCheck = .{},
+
+    /// By `Config.ceiling`, as `weigh` found it.
+    level: types.Pressure = .easy,
+    /// When it was last looked what everybody took.
+    looked: ?Instant = null,
+    /// The sum of `Slot.going`.
+    going: u64 = 0,
+    /// After a pass that did not find enough to close: not again before.
+    shed_from: Instant = 0,
 
     close_by: ?Instant = null,
     /// `next` was asked after `close_by`: `nextTimeout` names it no more.
@@ -562,6 +619,7 @@ pub const Endpoint = struct {
         e.settle();
         e.check = if (e.cfg.address_check) |x| x.load(.monotonic) else .{ .retry_from = e.cfg.retry_from.handshakes, .unproved_factor = e.cfg.unproved_factor };
         e.check.unproved_factor = std.math.clamp(e.check.unproved_factor, 1, paths.max_factor);
+        e.weigh(now);
         while (batch.take()) |d| {
             e.counters.datagrams += 1;
             if (d.remote.getPort() == 0) {
@@ -983,6 +1041,10 @@ pub const Endpoint = struct {
             e.counters.dropped_full += 1;
             return null;
         }
+        if (e.level == .full) {
+            e.counters.memory_refused += 1;
+            return .{ .reply = e.refusal(now, &in, .connection_refused, reply) orelse return null };
+        }
         if (e.reached(e.cfg.drop_from)) {
             e.counters.dropped_full += 1;
             return null;
@@ -1300,6 +1362,7 @@ pub const Endpoint = struct {
         e.timers.remove(i);
         e.unlink(i);
         if (s.half_open) e.forgetLoad(s);
+        e.going -= s.going;
         e.destroy(s.c.?);
         s.* = .{ .generation = s.generation +% 1, .next = e.free };
         e.free = i;
@@ -1314,6 +1377,7 @@ pub const Endpoint = struct {
     pub fn next(e: *Endpoint, now: Instant) ?Handle {
         e.settle();
         if (e.close_by) |by| e.close_told = by <= now;
+        e.weigh(now);
         // One each time, so neither what comes nor what is due can hold up the other.
         if (e.timers.first()) |t| if (t.at <= now) {
             e.timers.remove(t.slot);
@@ -1371,6 +1435,7 @@ pub const Endpoint = struct {
         e.settle();
         const s = e.slotOf(h) orelse return;
         e.identify(h.index);
+        if (s.going != 0) e.expect(s);
         if (s.list == .held) return;
         const own = s.c.?.nextTimeout();
         const first = if (own) |t| @min(t, also orelse t) else also;
@@ -1463,6 +1528,105 @@ pub const Endpoint = struct {
         if (i == none) return;
         e.measured = none;
         e.charge(i, e.seen);
+    }
+
+    // ── the ceiling ─────────────────────────────────────────────────────────
+
+    /// So long lies between two looks at what everybody took.
+    const look_every = std.time.ns_per_s;
+    /// Counted as taken by everybody.
+    const patience = 16 << 10;
+
+    /// What is held against `Config.ceiling`, and what follows from it.
+    fn weigh(e: *Endpoint, now: Instant) void {
+        const top = if (e.cfg.ceiling) |*x| x else return;
+        const held = e.holdsAll(top);
+        e.counters.memory_held = held;
+        const level: types.Pressure = if (held >= top.octets) .full else if (held >= top.octets - top.octets / 4) .tight else .easy;
+        if (level != e.level) {
+            e.level = level;
+            e.pool.tight = level != .easy;
+            if (top.shared) |x| x.level.store(level, .monotonic);
+        }
+        if (level == .easy) return;
+        if (if (e.looked) |t| now -| t >= look_every else true) e.look(now);
+        if (held > top.octets and now >= e.shed_from and held -| e.going > top.octets - top.octets / 8) e.shed(now, top);
+    }
+
+    fn holdsAll(e: *const Endpoint, top: *const Ceiling) u64 {
+        return e.inUse() + if (top.shared) |x| x.octets.load(.monotonic) else 0;
+    }
+
+    /// What the peer took, and what it sent that was read.
+    fn tookOf(c: *const Connection) u64 {
+        return c.streams.send_acked + c.streams.consumed;
+    }
+
+    /// About what goes with it. What is out of order counts with its gaps.
+    fn holdsOf(c: *const Connection) u64 {
+        return @sizeOf(Connection) + c.streams.held + (c.streams.recv_high -| c.streams.consumed) + c.beside;
+    }
+
+    fn look(e: *Endpoint, now: Instant) void {
+        e.looked = now;
+        for (e.slots) |*s| if (s.c) |c| {
+            s.took = .{ s.took[1], tookOf(c) };
+        };
+    }
+
+    /// Four steps for each doubling of the time it would need to take what it holds. Not 0.
+    fn rankOf(held: u64, took: u64) u8 {
+        const x = @max(4, (held *| 256) / (took +| patience));
+        const log = std.math.log2_int(u64, x);
+        return @intCast(@as(u64, log) * 4 + (x >> (log - 2) & 3));
+    }
+
+    /// Closes connections until seven eighths are left. Two passes over the slots, however many go: the first finds the rank
+    /// from which on it is enough.
+    fn shed(e: *Endpoint, now: Instant, top: *const Ceiling) void {
+        const goal = top.octets - top.octets / 8;
+        var sums: [256]u64 = @splat(0);
+        for (e.slots) |*s| {
+            const c = s.c orelse continue;
+            s.rank = 0;
+            if (c.isOver()) continue;
+            const held = holdsOf(c);
+            s.rank = rankOf(held, tookOf(c) -| s.took[0]);
+            sums[s.rank] += held;
+        }
+        const excess = e.holdsAll(top) -| e.going -| goal;
+        var least: usize = sums.len - 1;
+        var sum = sums[least];
+        while (sum < excess and least > 1) {
+            least -= 1;
+            sum += sums[least];
+        }
+        passes: for ([_]bool{ true, false }) |above| for (e.slots, 0..) |*s, i| {
+            if (s.c == null or s.rank == 0 or (if (above) s.rank <= least else s.rank != least)) continue;
+            if (e.holdsAll(top) -| e.going <= goal) break :passes;
+            e.expel(@intCast(i), top.close_code);
+        };
+        // What was closed is not gone yet, or nobody is left whom it would help to close: no pass for each datagram because of that.
+        if (e.holdsAll(top) > top.octets) e.shed_from = now +| 10 * std.time.ns_per_ms;
+    }
+
+    /// Its streams are gone at once. The rest goes with the connection, three probe timeouts later.
+    fn expel(e: *Endpoint, i: u32, code: u62) void {
+        const s = &e.slots[i];
+        const before = if (s.half_open) e.inUse() else 0;
+        s.c.?.close(code, "");
+        if (s.half_open) e.charge(i, before);
+        s.rank = 0;
+        e.expect(s);
+        e.push(i);
+        e.counters.memory_closed += 1;
+    }
+
+    /// What will come back without another connection being closed for it.
+    fn expect(e: *Endpoint, s: *Slot) void {
+        const now = @sizeOf(Connection) + s.c.?.beside;
+        e.going = e.going - s.going + now;
+        s.going = now;
     }
 
     // ── the end ─────────────────────────────────────────────────────────────
