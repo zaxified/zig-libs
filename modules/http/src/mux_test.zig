@@ -1579,6 +1579,8 @@ const Timed = struct {
         take: u32 = 0,
         /// A handler waits for its body first.
         read: bool = false,
+        /// What `Waits.received` has to say before it.
+        received: ?usize = null,
         send: []const u8 = ping,
     };
 
@@ -1594,6 +1596,7 @@ const Timed = struct {
     taken: std.atomic.Value(u32) = .init(0),
     over: std.atomic.Value(bool) = .init(false),
     waits: h2_server.Waits = .{},
+    miscount: ?struct { step: usize, is: usize, is_due: usize } = null,
     reader: Reader,
 
     fn stream(r: *Reader, w: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
@@ -1603,6 +1606,10 @@ const Timed = struct {
             return error.EndOfStream;
         }
         const step = t.steps[t.next];
+        if (step.received) |n| {
+            const is = t.waits.received.load(.monotonic);
+            if (is != n and t.miscount == null) t.miscount = .{ .step = t.next, .is = is, .is_due = n };
+        }
         t.next += 1;
         until(&t.entered, step.entered);
         const all = t.go.fetchAdd(step.take, .release) + step.take;
@@ -1674,6 +1681,10 @@ const Timed = struct {
             .waits = if (limits.body_rate != 0) &t.waits else null,
             .limits = limits,
         }, &t.reader, &out.writer);
+        if (t.miscount) |m| {
+            std.debug.print("before step {d}: {d} octets counted, {d} came\n", .{ m.step, m.is, m.is_due });
+            return error.Miscounted;
+        }
         var peer: Peer = .init(.{});
         defer peer.deinit();
         try peer.conn.sendPreface(&peer.wire);
@@ -1866,6 +1877,114 @@ test "mux: over HTTP/2 the end of a frame of a body that was late is not counted
     };
     const limits: h2_server.Limits = .{ .body_timeout = T.second, .body_rate = 10 };
     try testing.expectEqualStrings("1: reset canceled, 3: :status=200 content-length=1 | 1 | end", try T.answersOf(arena, limits, late, &.{ 1, 3 }, false));
+}
+
+/// A connection made of a seed: up to eight uploads whose frames take turns, cut
+/// into reads anywhere, some answered before their body came (the server resets
+/// them), some reset by their client, some late.
+const Cut = struct {
+    const Upload = struct {
+        early: bool,
+        opened: bool = false,
+        /// Nothing of it counts any more.
+        gone: bool = false,
+        complete: bool = false,
+        sent: usize = 0,
+        ended: bool = false,
+    };
+    const Frame = struct { upload: usize, kind: enum { open, data, last, reset }, end: usize, data: [2]usize = .{ 0, 0 } };
+
+    fn run(arena: Allocator, seed: u64) !void {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var uploads: [8]Upload = undefined;
+        const n = r.intRangeAtMost(usize, 1, uploads.len);
+        for (uploads[0..n]) |*u| u.* = .{ .early = r.uintLessThan(u8, 3) == 0 };
+        var wire: std.ArrayList(u8) = .empty;
+        var frames: std.ArrayList(Frame) = .empty;
+        try wire.appendSlice(arena, Timed.hello);
+        var begun: usize = 0;
+        for (0..r.intRangeAtMost(usize, n, 40)) |_| {
+            const i = if (begun < n and r.boolean()) begun else if (begun == 0) 0 else r.uintLessThan(usize, begun);
+            const u = &uploads[i];
+            const at = wire.items.len;
+            const id = std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(2 * i + 1)));
+            if (i == begun) {
+                begun += 1;
+                const request = if (u.early) comptime Timed.open(1, "POST", "/early", false) else comptime Timed.open(1, "POST", "/count", false);
+                try wire.appendSlice(arena, request);
+                wire.items[at + 5 ..][0..4].* = id;
+                try frames.append(arena, .{ .upload = i, .kind = .open, .end = wire.items.len });
+            } else if (u.ended) {
+                continue;
+            } else if (r.uintLessThan(u8, 12) == 0) {
+                u.ended = true;
+                try wire.appendSlice(arena, "\x00\x00\x04\x03\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00\x00\x08");
+                wire.items[at + 5 ..][0..4].* = id;
+                try frames.append(arena, .{ .upload = i, .kind = .reset, .end = wire.items.len });
+            } else {
+                const len = r.uintAtMost(usize, if (r.uintLessThan(u8, 8) == 0) 3000 else 60);
+                const pad: ?u8 = if (r.uintLessThan(u8, 4) == 0) r.int(u8) else null;
+                u.ended = r.uintLessThan(u8, 5) == 0;
+                u.sent += len;
+                const all = len + if (pad) |p| @as(usize, p) + 1 else 0;
+                try wire.appendSlice(arena, &.{ 0, @intCast(all >> 8), @truncate(all), 0, @as(u8, if (u.ended) 1 else 0) | @as(u8, if (pad != null) 8 else 0) });
+                try wire.appendSlice(arena, &id);
+                if (pad) |p| try wire.append(arena, p);
+                const from = wire.items.len;
+                try wire.appendNTimes(arena, '0', all - @intFromBool(pad != null));
+                try frames.append(arena, .{ .upload = i, .kind = if (u.ended) .last else .data, .end = wire.items.len, .data = .{ from, from + len } });
+            }
+        }
+
+        // Read by read, what a session has to have counted by then.
+        var steps: std.ArrayList(Timed.Step) = .empty;
+        const small = r.boolean();
+        var at: usize = 0;
+        var came: usize = 0;
+        while (at < wire.items.len) {
+            const to = @min(wire.items.len, at + 1 + r.uintLessThan(usize, if (small and at > Timed.hello.len) 24 else 600));
+            const late = r.uintLessThan(u8, 16) == 0;
+            try steps.append(arena, .{ .received = came, .after = if (late) Timed.second else 0, .send = wire.items[at..to] });
+            const before = uploads;
+            for (frames.items) |f| {
+                const u = &uploads[f.upload];
+                if (!u.gone) came += @min(f.data[1], to) -| @max(f.data[0], at);
+                if (f.end > to or f.end <= at) continue;
+                switch (f.kind) {
+                    .open => u.opened = true,
+                    .data => {},
+                    .last => u.complete = true,
+                    .reset => u.gone = true,
+                }
+            }
+            for (uploads[0..n], before[0..n]) |*u, was| {
+                if (u.opened and !u.complete and (u.early or (late and was.opened))) u.gone = true;
+            }
+            at = to;
+        }
+        try steps.append(arena, .{ .received = came });
+        var ids: std.ArrayList(u31) = .empty;
+        var text: Writer.Allocating = .init(arena);
+        for (uploads[0..n], 0..) |u, i| if (u.complete and !u.gone and !u.early) {
+            const id: u31 = @intCast(2 * i + 1);
+            try text.writer.print("{s}{d}: :status=200 content-length={d} | {d} | end", .{ if (ids.items.len == 0) "" else ", ", id, std.fmt.count("{d}", .{u.sent}), u.sent });
+            try ids.append(arena, id);
+        };
+        // Late is who was waited for at a step that takes a second.
+        const limits: h2_server.Limits = .{ .body_timeout = Timed.second, .body_rate = 1_000_000 };
+        try testing.expectEqualStrings(text.written(), try Timed.answersOf(arena, limits, steps.items, ids.items, false));
+    }
+};
+
+test "mux: over HTTP/2 the octets of bodies are counted once each, for their own stream, however they are cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for (0..2000) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        try Cut.run(arena_state.allocator(), seed);
+        _ = arena_state.reset(.retain_capacity);
+    }
 }
 
 test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeout" {
