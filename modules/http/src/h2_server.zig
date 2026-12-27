@@ -794,8 +794,6 @@ const Session = struct {
     /// Requests that are collected before their handler starts and are not whole,
     /// as `clocks` last counted them.
     collecting: u32 = 0,
-    /// Octets of the DATA frame that is not whole yet, counted already.
-    partial: usize = 0,
     /// The connection's task is in a read, or about to be.
     reading: bool = false,
     /// Request streams in flight, in arrival order (served in that order).
@@ -1536,9 +1534,6 @@ const Session = struct {
     /// The stream-level grant is skipped once the stream has ended, where more
     /// credit would be dead weight.
     fn onData(s: *Session, d: @FieldType(h2.Event, "data")) void {
-        // The frame that was not whole is the first to be so.
-        const counted = s.partial;
-        s.partial = 0;
         const job = s.jobs.getPtr(d.stream_id) orelse {
             // Not ours to hold — a stream we reset, refused or already
             // finished. §6.9.1: account for it now or the shared window
@@ -1548,7 +1543,8 @@ const Session = struct {
             if (s.offerConn() or staged) s.flushWire() catch {};
             return;
         };
-        s.countBody(job, d.data.len - counted);
+        s.countBody(job, d.data.len - job.begun);
+        job.begun = 0;
         s.conn_unsent += d.data.len;
         job.owed += d.data.len;
         const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
@@ -1565,14 +1561,14 @@ const Session = struct {
     }
 
     /// What is here of a DATA frame that is not whole: a large one of a slow
-    /// client takes longer than any clock.
+    /// client takes longer than any clock. Its stream keeps the number: the codec
+    /// shows nothing of the frame's end once we have reset that stream, and the
+    /// next frame is another's.
     fn countPartial(s: *Session) void {
-        // A frame was taken, so the one counted before is over, whatever it came to.
-        if (s.conn.recv_pos != 0) s.partial = 0;
         const d = s.conn.dataBegun() orelse return;
         const job = s.jobs.getPtr(d.stream_id) orelse return;
-        s.countBody(job, d.octets - s.partial);
-        s.partial = d.octets;
+        s.countBody(job, d.octets - job.begun);
+        job.begun = d.octets;
     }
 
     /// The request breaks the rules after its head: a stream error (§8.1.1). A
