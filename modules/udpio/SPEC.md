@@ -6,7 +6,7 @@
 
 **Scope:** parity — quinn-udp 0.6.3 (surveyed 2026-12-26); on Linux everything it does is here, and more (steering, error queue with send stamps)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-27 (218/235, 17 eq) · src 18e48f3b55b01d91
+**Audit:** review 2026-12-23 · mutation 2026-12-27 (228/245, 17 eq) · src e5b1bae09014c516
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract)
 
@@ -156,6 +156,9 @@ refuses; the DSCP of a message against that of the socket on every send path; a 
 without the error queue option; `trySendMany` over a refused GSO, a split message and a refused later message. Two
 of the refused kinds (ping and raw sockets) need the ping group range or a privilege and are left out where neither
 is there.
+
+**Mutation 2026-12-27** (delta: the error arms of a receive and of a send, and the partial return of `takeQueued` and
+`takeErrors`, Debug): 10 mutants, 10 killed, none open.
 
 Tests that need an interface MTU run in a forked child with its own user and network namespace and skip by name where
 that is not permitted.
