@@ -227,6 +227,28 @@ test "datagrams nobody read are freed when a driver gives the connection up" {
     r.deinit();
 }
 
+test "datagrams nobody has read go when the connection is past its allowance" {
+    const Shared = @import("quic").endpoint.Ceiling.Shared;
+    var shared: Shared = .{};
+    var own: std.atomic.Value(usize) = .init(1000);
+    var r: Rig(StreamsTransport) = undefined;
+    try r.init(.{ .options = .{ .handler = idle, .connect_protocols = &.{"chat"}, .datagrams = .{}, .ceiling = &shared, .own = &own } });
+    defer r.deinit();
+    r.auto = false;
+    try r.run();
+    shared.allowance.store(100_000, .monotonic);
+    _ = try r.request(&chat_fields, false);
+    try r.run();
+    const list = [_][]const u8{ "\x00one", "\x00two" };
+    r.h.t(.server).datagrams_in = &list;
+    for (0..3) |_| _ = try r.turn();
+    try testing.expectEqual(@as(u64, 6), r.conn.queued().unread);
+    try testing.expectEqual(@as(u64, 6), r.conn.queued().spare);
+    shared.allowance.store(500, .monotonic);
+    try r.run();
+    try testing.expectEqual(@as(u64, 0), r.conn.queued().unread);
+}
+
 const Hold = struct {
     fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
         const name = req.connect_protocol orelse return find.Origin.answer(req, rw);

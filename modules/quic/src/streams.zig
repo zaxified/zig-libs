@@ -335,6 +335,8 @@ pub const Streams = struct {
     congestion_window: u64 = std.math.maxInt(u64),
     /// What the connection holds beside its streams, for `Pool.allowance`; whoever sets that keeps it.
     others: u64 = 0,
+    /// Of that, what the owner holds of requests that wait, up to half of `credit_kept`: the peer gets so much less credit for more.
+    waiting: u16 = 0,
     /// Streams with `Flags.past`, at most `past_most`.
     past: u8 = 0,
 
@@ -786,7 +788,8 @@ pub const Streams = struct {
     }
 
     /// `Config.send_conn_cap`, or what is left of the allowance, which moves, or `reach`. A writer that waits need not be told
-    /// when the allowance rises: some stream of the connection holds octets then, and their acknowledgement tells it.
+    /// when the allowance rises: either octets of the connection are under way, and their acknowledgement tells it, or it has no
+    /// credit, and that tells it.
     fn connCap(s: *const Streams) u64 {
         const cap = @min(s.config.send_conn_cap, s.pool.allowance -| s.others -| s.unread());
         return if (s.pool.pressed) @min(cap, s.reach()) else cap;
@@ -830,6 +833,7 @@ pub const Streams = struct {
     pub fn windowIs(s: *Streams, octets: u64) void {
         const grew = octets > s.congestion_window;
         s.congestion_window = octets;
+        // Without pressure it gives nobody room.
         if (grew and s.pool.pressed) s.wakeConnWriters();
     }
 
@@ -859,10 +863,16 @@ pub const Streams = struct {
         return @min(most, s.pool.allowance);
     }
 
+    /// What waits at the owner now.
+    pub fn waits(s: *Streams, octets: u64) void {
+        s.waiting = @min(octets, credit_kept / 2);
+    }
+
     /// Unread octets of the connection for which credit is given. Streams whose octets nobody reads yet may hold more than
     /// the allowance, since they were given their windows before; those that are read go on all the same.
     fn unreadMost(s: *const Streams) u64 {
-        return @max(s.pool.allowance, s.unread() + credit_kept);
+        // Both are of the part laid aside.
+        return @max(s.pool.allowance, s.unread() + credit_kept - s.waiting);
     }
 
     /// The same of one stream. Whoever reads it reads all of it, so a little is enough to go on.
@@ -1146,7 +1156,8 @@ pub const Streams = struct {
         st.flags.blocked_sent = false;
         st.flags.ctl_blocked = false;
         s.updateSched(st);
-        if (!s.pool.pressed) return;
+        // Past its allowance the connection may have nothing under way whose acknowledgement would tell it.
+        if (!s.isTight()) return;
         s.wake(st);
         s.wakeConnWriters();
     }
@@ -1156,6 +1167,7 @@ pub const Streams = struct {
         s.send_max = max;
         s.data_blocked_sent = false;
         s.data_blocked_owed = false;
+        // Without pressure it gives nobody room, only what is written goes on, and its acknowledgement tells.
         if (s.pool.pressed) s.wakeConnWriters();
     }
 

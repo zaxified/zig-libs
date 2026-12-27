@@ -22,7 +22,24 @@ const mib = 1 << 20;
 
 const large = 60_000;
 
+/// Handlers of "/hold", "/events" and "/socket" stand until it is true.
+var go_on: std.atomic.Value(bool) = .init(true);
+
 fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+    if (req.connect_protocol) |name| {
+        try rw.upgrade(name);
+        const w = req.upgraded(rw).?.writer;
+        try w.writeAll("open");
+        try w.flush();
+    }
+    if (std.mem.eql(u8, req.path, "/events")) {
+        try rw.writeAll("data: open\n\n");
+        try rw.flush();
+    }
+    for ([_][]const u8{ "/hold", "/events", "/socket" }) |path| if (std.mem.eql(u8, req.path, path)) {
+        while (!go_on.load(.acquire)) try h.io.sleep(.fromMilliseconds(2), .awake);
+        if (path.len > 5) return;
+    };
     if (std.mem.eql(u8, req.path, "/ok")) return rw.writeAll("ok");
     if (req.method == .post) return rw.writer().print("{d}", .{try req.reader().discardRemaining()});
     var piece: [1000]u8 = undefined;
@@ -109,7 +126,7 @@ test "max_memory: slow clients cannot make the server hold more, others are serv
     }.f);
 }
 
-test "max_memory: bodies that are collected count for who sends them, and that one is closed" {
+test "max_memory: of bodies that are collected the oldest stays and the others are rejected, and who brings more than the whole in one is closed" {
     var s: serve.Server = undefined;
     var o = options(8 * mib);
     o.http.max_body_bytes = 64 * mib; // of a connection
@@ -127,9 +144,24 @@ test "max_memory: bodies that are collected count for who sends them, and that o
     var calls: [20]Call = @splat(.{ .fields = h.request("POST", "/"), .upload = 900_000, .hold_end = true });
     var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls, .stay = true };
     defer v.deinit();
-    errdefer for (&calls) |*x| std.debug.print("{d} {t}, ", .{ x.sent, x.end });
-    try c.run(&v);
-    try testing.expectEqual(@as(?@TypeOf(v.closed.?), .{ .application = code.excessive_load }), v.closed);
+    try c.send(&v);
+    try c.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            for (x.calls[1..]) |*y| if (y.end == .open) return false;
+            return x.calls[0].sent == 900_000;
+        }
+    }.f);
+    for (calls[1..]) |*x| try testing.expect(x.end == .reset and x.code == code.request_rejected);
+    try testing.expectEqual(Call.End.open, calls[0].end);
+    try testing.expectEqual(@as(u64, 0), s.stats().transport.memory_closed);
+    try testing.expectEqual(@as(u64, 19), s.stats().rejected);
+    c.quit(&v);
+    // 9 MB in one.
+    var big = [_]Call{.{ .fields = h.request("POST", "/"), .upload = 9_000_000, .hold_end = true }};
+    var w: Visit = .{ .client = &c, .remote = s.address(), .calls = &big, .stay = true };
+    defer w.deinit();
+    try c.run(&w);
+    try testing.expectEqual(@as(?@TypeOf(w.closed.?), .{ .application = code.excessive_load }), w.closed);
     try testing.expectEqual(@as(u64, 1), s.stats().transport.memory_closed);
     try testing.expect(!idle.over());
     c.leave(&idle);
@@ -256,6 +288,453 @@ test "max_memory: clients that fall silent have all they hold for one write_time
     try fallSilent("/large", 300_000);
 }
 
+const filler: [15_800]u8 = @splat('q');
+const long_head = [_]h.Field{
+    .{ .name = ":method", .value = "GET" },
+    .{ .name = ":scheme", .value = "https" },
+    .{ .name = ":authority", .value = "localhost" },
+    .{ .name = ":path", .value = "/large" },
+    .{ .name = "cookie", .value = &filler },
+};
+
+/// `crowd` clients come while all is empty, then each asks for 99 pages, a few at a time, and takes no answer. Three honest uploads
+/// are under way meanwhile.
+fn manyWait(comptime crowd: usize, top: u64, call: Call) !void {
+    const calls = try testing.allocator.alloc([100]Call, crowd);
+    defer testing.allocator.free(calls);
+    const bad = try testing.allocator.alloc(Visit, crowd);
+    defer testing.allocator.free(bad);
+    var bodies: [3][1]Call = @splat(@splat(.{ .fields = h.request("POST", "/"), .upload = 60_000, .hold_end = true }));
+    var honest: [3]Visit = undefined;
+    var o = options(top);
+    o.http.max_body_bytes = 64 * mib;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    var c: Client = undefined;
+    try c.init(s.address());
+    // It acknowledges everything and gives next to no credit for answers.
+    const config: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 }, .keep_alive_ms = 200 };
+    for (&honest, &bodies) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true };
+    defer for (&honest) |*v| v.deinit();
+    for (bad, calls) |*v, *x| {
+        x[0] = .{ .fields = h.request("GET", "/ok") };
+        for (x[1..]) |*y| {
+            y.* = call;
+            y.go = false;
+            y.appetite = 0;
+        }
+        v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    }
+    defer for (bad) |*v| v.deinit();
+    defer c.deinit();
+    for (&honest) |*v| try c.send(v);
+    for (bad) |*v| try c.send(v);
+    try h.io.sleep(.fromMilliseconds(1000), .awake);
+    const before = s.stats();
+    var most: u64 = 0;
+    for (1..100) |k| {
+        for (bad) |*v| c.change(v, k, struct {
+            fn f(i: usize, x: *Visit) void {
+                x.calls[i].go = true;
+            }
+        }.f);
+        most = @max(most, s.stats().transport.memory_held);
+        try h.io.sleep(.fromMilliseconds(30), .awake);
+    }
+    for (0..100) |_| {
+        most = @max(most, s.stats().transport.memory_held);
+        try h.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const t = s.stats().transport;
+    var gone: usize = 0;
+    for (&honest) |*v| gone += @intFromBool(v.over());
+    var bad_gone: usize = 0;
+    var rejected: usize = 0;
+    var wire: u64 = 0;
+    for (bad) |*v| {
+        bad_gone += @intFromBool(v.over());
+        wire = @max(wire, v.on_wire);
+        c.lock.lockUncancelable(h.io);
+        defer c.lock.unlock(h.io);
+        for (v.calls) |*x| rejected += @intFromBool(x.end == .reset and x.code == code.request_rejected);
+    }
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{d} clients with 99 requests of {d} octets: ceiling {d}, held before {d} by {d}, most {d}, now {d}; closed {d}: honest {d} of 3, of the others {d}; {d} requests rejected; refused {d}; each sent {d}\n", .{ crowd, if (call.half != 0) call.half else call.fields[call.fields.len - 1].value.len, top, before.transport.memory_held, before.connections, most, t.memory_held, t.memory_closed, gone, bad_gone, rejected, t.memory_refused, wire });
+    try testing.expectEqual(@as(usize, 0), gone);
+    try testing.expect(most <= top + top / 16);
+    // The server counts more: of a head that was only half sent the client here hears nothing.
+    try testing.expect(s.stats().rejected >= rejected and s.stats().rejected > 100);
+}
+
+test "max_memory: what a closed upload held is free although its handler has not returned, so no more are closed than have to be" {
+    const top = mib + mib / 2;
+    go_on.store(false, .release);
+    defer go_on.store(true, .release);
+    var bodies: [24][1]Call = @splat(@splat(.{ .fields = h.request("POST", "/hold"), .upload = 90_000, .go = false }));
+    var all: [24]Visit = undefined;
+    var o = options(top);
+    o.http.max_body_bytes = mib;
+    o.http.stream_request = struct {
+        fn f(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+            return true;
+        }
+    }.f;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    defer go_on.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    for (&all, &bodies) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true };
+    defer for (&all) |*v| v.deinit();
+    defer c.deinit();
+    // They come while all is empty, with the credit of that moment.
+    for (&all) |*v| try c.send(v);
+    try h.io.sleep(.fromMilliseconds(600), .awake);
+    for (&all) |*v| c.change(v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[0].go = true;
+        }
+    }.f);
+    try h.io.sleep(.fromMilliseconds(1500), .awake);
+    const t = s.stats();
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 uploads of 90,000 nobody reads: ceiling {d}, held {d}, closed {d}, connections {d}\n", .{ top, t.transport.memory_held, t.transport.memory_closed, t.connections });
+    try testing.expect(t.transport.memory_closed != 0 and t.transport.memory_closed < 16);
+    // No handler has returned, and what each has for itself is not free.
+    try testing.expect(t.transport.memory_held <= top + t.transport.memory_closed * 36_000);
+    go_on.store(true, .release);
+    var whole: usize = 0;
+    for (&all) |*v| {
+        try c.until(v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.over() or x.calls[0].end != .open;
+            }
+        }.f);
+        whole += @intFromBool(v.calls[0].end == .whole);
+    }
+    try testing.expectEqual(24 - t.transport.memory_closed, whole);
+}
+
+test "max_memory: datagrams nobody reads keep to the ceiling, and nobody is closed for them" {
+    const top = 4 * mib;
+    go_on.store(false, .release);
+    defer go_on.store(true, .release);
+    const tunnel = [_]h.Field{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "chat" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "/hold" },
+    };
+    var calls: [24][2]Call = @splat(@splat(.{ .fields = &tunnel, .hold_end = true, .datagrams = 1000 }));
+    var bad: [24]Visit = undefined;
+    var o = options(top);
+    o.http.connect_protocols = &.{"chat"};
+    o.http.datagrams = .{ .queue = 2000, .octets = mib };
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    defer go_on.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    const config: quic.connection.Config = .{ .datagrams = .{ .max_frame_size = 1400 }, .keep_alive_ms = 100 };
+    for (&bad, &calls) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config, .limits = .{ .datagrams = true } };
+    defer for (&bad) |*v| v.deinit();
+    defer c.deinit();
+    for (&bad) |*v| try c.send(v);
+    var most: u64 = 0;
+    for (0..300) |_| {
+        most = @max(most, s.stats().transport.memory_held);
+        try h.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const t = s.stats().transport;
+    var unsent: usize = 0;
+    for (&calls) |*x| for (x) |*y| {
+        unsent += y.datagrams;
+    };
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 clients with 2 tunnels and {d} datagrams of 1000 octets in all: ceiling {d}, most {d}, now {d}, closed {d}\n", .{ 48_000 - unsent, top, most, t.memory_held, t.memory_closed });
+    try testing.expect(unsent < 24_000);
+    try testing.expectEqual(@as(u64, 0), t.memory_closed);
+    try testing.expect(most > top / 2 and most <= top + top / 16);
+}
+
+test "max_memory: beside an open event stream and an open WebSocket small requests are served, also when nothing is left" {
+    const top = 2 * mib;
+    go_on.store(false, .release);
+    defer go_on.store(true, .release);
+    const socket = [_]h.Field{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "/socket" },
+        .{ .name = "sec-websocket-version", .value = "13" },
+    };
+    const events = h.request("GET", "/events");
+    // One connection has the one, one the other, one both.
+    const opens = [3][2][]const h.Field{ .{ events, events }, .{ &socket, &socket }, .{ events, &socket } };
+    var calls: [3][10]Call = undefined;
+    var open: [3]Visit = undefined;
+    var others: [24][99]Call = @splat(@splat(.{ .fields = h.request("GET", "/large"), .appetite = 0 }));
+    var bad: [24]Visit = undefined;
+    var o = options(top);
+    o.http.websocket = true;
+    o.handlers.per_connection = 4;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    defer go_on.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    for (&open, &calls, &opens) |*v, *x, two| {
+        for (x, 0..) |*y, i| y.* = .{ .fields = if (i < 2) two[i] else h.request("GET", "/ok"), .go = i < 2, .hold_end = i < 2 and two[i].ptr == &socket };
+        v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true };
+    }
+    defer for (&open) |*v| v.deinit();
+    const config: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 }, .keep_alive_ms = 200 };
+    for (&bad, &others) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    defer for (&bad) |*v| v.deinit();
+    defer c.deinit();
+    for (&open) |*v| {
+        try c.send(v);
+        try c.until(v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.calls[0].body.items.len != 0 and x.calls[1].body.items.len != 0;
+            }
+        }.f);
+    }
+    for (&bad) |*v| try c.send(v);
+    try h.io.sleep(.fromMilliseconds(1200), .awake);
+    const full = s.stats().transport;
+    // An eighth of what is free is less than two handlers have for themselves.
+    try testing.expect((top -| full.memory_held) / 8 < 2 * server.handlerOwn(4096));
+    var took: i64 = 0;
+    // One after another, and then four at once.
+    for ([_]struct { usize, usize }{ .{ 2, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 6 }, .{ 6, 10 } }) |part| for (&open) |*v| {
+        const began = std.Io.Clock.awake.now(h.io);
+        c.change(v, part, struct {
+            fn f(p: @TypeOf(part), x: *Visit) void {
+                for (x.calls[p[0]..p[1]]) |*y| y.go = true;
+            }
+        }.f);
+        try c.until(v, part, struct {
+            fn f(p: @TypeOf(part), x: *Visit) bool {
+                for (x.calls[p[0]..p[1]]) |*y| if (y.end == .open) return false;
+                return true;
+            }
+        }.f);
+        took = @max(took, began.durationTo(std.Io.Clock.awake.now(h.io)).toMilliseconds());
+        for (v.calls[part[0]..part[1]]) |*y| {
+            try testing.expectEqual(Call.End.whole, y.end);
+            try testing.expectEqualStrings("ok", y.body.items);
+        }
+        for (v.calls[0..2]) |*y| try testing.expectEqual(Call.End.open, y.end);
+    };
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("beside open streams: held {d} of {d}, now {d}; the longest wait of a small request {d} ms\n", .{ full.memory_held, top, s.stats().transport.memory_held, took });
+    try testing.expect(took < 1000);
+}
+
+test "a handler takes what the server reckons with, with a small response buffer and a large one" {
+    for ([_]usize{ 1000, 4096, 100_000 }) |buffer| {
+        go_on.store(false, .release);
+        defer go_on.store(true, .release);
+        var o = options(64 * mib);
+        o.http.response_buffer_size = buffer;
+        o.handlers.per_connection = 8;
+        o.http.stream_request = struct {
+            fn f(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+                return true;
+            }
+        }.f;
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, o);
+        defer s.deinit();
+        defer go_on.store(true, .release);
+        var c: Client = undefined;
+        try c.init(s.address());
+        defer c.deinit();
+        var calls: [9]Call = @splat(.{ .fields = h.request("GET", "/hold"), .go = false });
+        calls[0] = .{ .fields = h.request("GET", "/ok") };
+        var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls, .stay = true };
+        defer v.deinit();
+        try c.send(&v);
+        try c.until(&v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.calls[0].end != .open;
+            }
+        }.f);
+        try h.io.sleep(.fromMilliseconds(50), .awake);
+        const before = s.stats().transport.memory_held;
+        c.change(&v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                for (x.calls[1..]) |*y| y.go = true;
+            }
+        }.f);
+        try h.wait(&s, struct {
+            fn f(x: *serve.Server) bool {
+                return x.stats().running == 8;
+            }
+        }.f);
+        try h.io.sleep(.fromMilliseconds(50), .awake);
+        const each = (s.stats().transport.memory_held - before) / 8;
+        const said = server.handlerOwn(buffer);
+        if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a handler with a buffer of {d}: {d} with its request, reckoned {d}\n", .{ buffer, each, said });
+        try testing.expect(each > said * 3 / 4 and each < said + said / 4 + 3000);
+        go_on.store(true, .release);
+        try c.until(&v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                for (x.calls) |*y| if (y.end == .open) return false;
+                return true;
+            }
+        }.f);
+    }
+}
+
+/// A page of 100 small requests at once, beside `crowd` clients that take none of the answers they asked for. What is rejected is
+/// asked for again, by the same client over a new connection. Whole in the end; the result is how many were rejected at first.
+fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
+    const calls = try testing.allocator.alloc([each]Call, crowd);
+    defer testing.allocator.free(calls);
+    const bad = try testing.allocator.alloc(Visit, crowd);
+    defer testing.allocator.free(bad);
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, options(top));
+    defer s.deinit();
+    var c: Client = undefined;
+    try c.init(s.address());
+    const config: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 }, .keep_alive_ms = 200 };
+    for (bad, calls) |*v, *x| {
+        x.* = @splat(.{ .fields = h.request("GET", "/large"), .appetite = 0 });
+        v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    }
+    defer for (bad) |*v| v.deinit();
+    defer c.deinit();
+    for (bad) |*v| try c.send(v);
+    try h.io.sleep(.fromMilliseconds(700), .awake);
+    const before = s.stats().transport;
+    var browser: Client = undefined;
+    try browser.init(s.address());
+    defer browser.deinit();
+    const began = std.Io.Clock.awake.now(h.io);
+    var first: usize = 0;
+    var left: usize = 100;
+    var visits: usize = 0;
+    while (left != 0) : (visits += 1) {
+        try testing.expect(visits < 40);
+        var page: [100]Call = @splat(.{ .fields = h.request("GET", "/ok") });
+        var v: Visit = .{ .client = &browser, .remote = s.address(), .calls = page[0..left] };
+        defer v.deinit();
+        try browser.run(&v);
+        var rejected: usize = 0;
+        for (page[0..left]) |*x| switch (x.end) {
+            .whole => try testing.expectEqualStrings("ok", x.body.items),
+            else => {
+                try testing.expectEqual(@as(u62, code.request_rejected), x.code);
+                rejected += 1;
+            },
+        };
+        if (visits == 0) first = rejected;
+        left = rejected;
+    }
+    const took = began.durationTo(std.Io.Clock.awake.now(h.io)).toMilliseconds();
+    const t = s.stats().transport;
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a page of 100 beside {d} slow ones with {d} requests each: ceiling {d}, held {d} before; {d} rejected at first, whole after {d} visits and {d} ms; closed {d}, refused {d}\n", .{ crowd, each, top, before.memory_held, first, visits, took, t.memory_closed, t.memory_refused });
+    try testing.expectEqual(@as(u64, 0), t.memory_closed);
+    return first;
+}
+
+test "max_memory: a page of 100 requests at once is served beside 100 slow clients and none is rejected; with little left those are that pass their part, and come through when they are sent again" {
+    try testing.expectEqual(@as(usize, 0), try pageBeside(100, 1, 64 * mib));
+    try testing.expect(try pageBeside(24, 99, 2 * mib) != 0);
+}
+
+/// The ceiling of the two below: `HTTP3_CROWD=<octets>`.
+fn crowded() !u64 {
+    return std.fmt.parseInt(u64, testkit.getEnv("HTTP3_CROWD") orelse return 8 * mib, 10);
+}
+
+/// Clients come one after another until one is refused, each with 99 requests at once and no wish for an answer.
+fn untilRefused(top: u64, call: Call) !void {
+    // One client has room for 256.
+    const many = testkit.getEnv("HTTP3_CROWD") != null;
+    const most_clients: usize = if (many) 1250 else 250;
+    const calls = try testing.allocator.alloc([99]Call, most_clients);
+    defer testing.allocator.free(calls);
+    const bad = try testing.allocator.alloc(Visit, most_clients);
+    defer testing.allocator.free(bad);
+    var s: serve.Server = undefined;
+    var o = options(top);
+    o.connections.max = 2000;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    var some: [5]Client = undefined;
+    for (&some) |*c| try c.init(s.address());
+    const config: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 }, .keep_alive_ms = 200 };
+    for (bad, calls, 0..) |*v, *x, i| {
+        for (x) |*y| {
+            y.* = call;
+            y.appetite = 0;
+        }
+        v.* = .{ .client = &some[if (many) i % 5 else 0], .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    }
+    defer for (bad) |*v| v.deinit();
+    defer for (&some) |*c| c.deinit();
+    var most: u64 = 0;
+    // How long at a stretch it was passed.
+    var above: i64 = 0;
+    var under = std.Io.Clock.awake.now(h.io);
+    const Look = struct {
+        fn at(server_: *serve.Server, whole: u64, m: *u64, a: *i64, u: *std.Io.Timestamp) void {
+            const held = server_.stats().transport.memory_held;
+            m.* = @max(m.*, held);
+            const now = std.Io.Clock.awake.now(h.io);
+            if (held > whole) a.* = @max(a.*, u.durationTo(now).toMilliseconds()) else u.* = now;
+        }
+    };
+    var came: usize = 0;
+    while (came < bad.len and s.stats().transport.memory_refused == 0) : (came += 1) {
+        try bad[came].client.send(&bad[came]);
+        for (0..5) |_| {
+            try h.io.sleep(.fromMilliseconds(5), .awake);
+            Look.at(&s, top, &most, &above, &under);
+        }
+    }
+    for (0..500) |i| {
+        Look.at(&s, top, &most, &above, &under);
+        if (i >= 100 and s.stats().transport.memory_held <= top) break;
+        try h.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const t = s.stats();
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("one after another, 99 requests of {d} octets each: ceiling {d}, {d} came, {d} are there, refused {d}, closed {d}, most {d}, above it for {d} ms at most, now {d}\n", .{ if (call.half != 0) call.half else call.fields[call.fields.len - 1].value.len, top, came, t.connections, t.transport.memory_refused, t.transport.memory_closed, most, above, t.transport.memory_held });
+    try testing.expect(t.transport.memory_refused != 0);
+    try testing.expectEqual(@as(u64, 0), t.transport.memory_closed);
+    // All of them can send at once what each always has credit for, and long heads make them do it.
+    try testing.expect(most <= top + if (call.half == 0) top / 16 else t.connections * (16 << 10));
+    // It does not stay there.
+    try testing.expect(above < 3000);
+}
+
+test "max_memory: clients whose requests wait keep to the ceiling however many come, until new ones are refused" {
+    try untilRefused(try crowded(), .{ .fields = h.request("GET", "/large") });
+}
+
+test "max_memory: clients with half a head keep to the ceiling however many come, until new ones are refused" {
+    try untilRefused(try crowded(), .{ .fields = h.request("GET", "/large"), .half = 15_000 });
+}
+
+test "max_memory: small requests that wait keep to the ceiling, and no upload is closed for them" {
+    try manyWait(24, 2 * mib, .{ .fields = h.request("GET", "/large") });
+}
+
+test "max_memory: long heads of requests that wait keep to the ceiling, and no upload is closed for them" {
+    try manyWait(24, 8 * mib, .{ .fields = &long_head });
+    try manyWait(12, 8 * mib, .{ .fields = &long_head });
+}
+
+test "max_memory: heads that do not come to their end keep to the ceiling, and no upload is closed for them" {
+    try manyWait(24, 8 * mib, .{ .fields = h.request("GET", "/large"), .half = 15_000 });
+}
+
 var hold: std.atomic.Value(bool) = .init(true);
 var running: std.atomic.Value(u32) = .init(0);
 
@@ -267,7 +746,12 @@ fn busy(req: *Request, rw: *ResponseWriter) anyerror!void {
     while (hold.load(.monotonic)) try h.io.sleep(.fromMilliseconds(5), .awake);
 }
 
-test "max_memory: what handlers hold for clients that have gone does not close those that are there" {
+test "max_memory: what handlers hold for clients that have gone does not close those that are there, nor what they hold for those that stay" {
+    try handlersHold(true);
+    try handlersHold(false);
+}
+
+fn handlersHold(gone: bool) !void {
     hold.store(true, .monotonic);
     var o = h.plain(busy, null);
     o.connections.max_memory = 4 * mib;
@@ -294,7 +778,7 @@ test "max_memory: what handlers hold for clients that have gone does not close t
             if (running.load(.monotonic) > i) break;
             try h.io.sleep(.fromMilliseconds(5), .awake);
         }
-        c.leave(v);
+        if (gone) c.quit(v);
     }
     try h.io.sleep(.fromMilliseconds(700), .awake);
     // Anything that arrives has the worker look.
@@ -303,10 +787,17 @@ test "max_memory: what handlers hold for clients that have gone does not close t
     defer late.deinit();
     try c.run(&late);
     const t = s.stats().transport;
-    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("held {d} by {d} handlers without a client: {d} refused, {d} closed\n", .{ t.memory_held, running.load(.monotonic), t.memory_refused, t.memory_closed });
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("held {d} by {d} handlers, their clients gone: {}: {d} refused, {d} closed\n", .{ t.memory_held, running.load(.monotonic), gone, t.memory_refused, t.memory_closed });
     try testing.expect(running.load(.monotonic) >= 3);
-    // An upload that is just being collected may go for what it has brought itself.
-    try testing.expect(t.memory_closed <= 1);
+    if (gone) {
+        // It is nobody's: new ones are refused, and nobody is closed for it.
+        try testing.expect(t.memory_refused != 0);
+        try testing.expect(t.memory_closed <= 1);
+    } else {
+        // To close who has a handler would free nothing. An upload that is just being collected goes for what it has brought itself.
+        try testing.expectEqual(@as(u64, bad.len), running.load(.monotonic) + t.memory_closed + t.memory_refused);
+        try testing.expect(t.memory_held <= o.connections.max_memory);
+    }
     for (&idle) |*v| try testing.expect(!v.over());
     for (&idle) |*v| c.leave(v);
 }
@@ -315,6 +806,8 @@ const Streams = struct {
     shared: quic.endpoint.Ceiling.Shared = .{},
     own: std.atomic.Value(usize) = .init(0),
     detached: ?http.mux.Detached = null,
+    read: ?u64 = null,
+    failed: bool = false,
 
     fn handle(req: *Request, rw: *ResponseWriter) anyerror!void {
         if (std.mem.eql(u8, req.path, "/ok")) return rw.writeAll("ok");
@@ -372,14 +865,154 @@ test "past the allowance requests begin one at a time, all are answered, and wha
     }
 }
 
+fn turnedAway(r: anytype, ids: []const harness.StreamId) usize {
+    var n: usize = 0;
+    for (ids) |id| n += @intFromBool((r.seen(id).reset orelse r.seen(id).failed) == @as(?u62, code.request_rejected));
+    return n;
+}
+
+test "requests that wait have a quarter of the allowance: the newest go, also of those that were let in with more, and four small ones stay" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options(), .max_handlers = 1 });
+        defer r.deinit();
+        r.auto = false;
+        x.shared.allowance.store(8 * mib, .monotonic);
+        var ids: [12]harness.StreamId = undefined;
+        for (ids[0..10]) |*id| id.* = try r.request(&to("/ok"), true);
+        try r.run();
+        // One has a handler.
+        const each = r.conn.queued().waiting / 9;
+        try testing.expect(each > 1000 and each < waiting_part / 8);
+        try testing.expectEqual(@as(usize, 0), turnedAway(&r, ids[0..10]));
+        // The rig counts nothing; more than any part of an allowance here.
+        x.own.store(mib, .monotonic);
+        x.shared.allowance.store(4 * 6 * each, .monotonic);
+        try r.run();
+        try testing.expectEqual(@as(usize, 0), turnedAway(&r, ids[0..7]));
+        try testing.expectEqual(@as(usize, 3), turnedAway(&r, ids[7..10]));
+        try testing.expectEqual(6 * each, r.conn.queued().waiting);
+        try testing.expect(r.conn.queued().spare != 0);
+        // One octet less is one request less, and with nothing left what fits into the part laid aside.
+        x.shared.allowance.store(4 * 6 * each - 4, .monotonic);
+        try r.run();
+        try testing.expectEqual(5 * each, r.conn.queued().waiting);
+        x.shared.allowance.store(0, .monotonic);
+        try r.run();
+        try testing.expectEqual(4 * each, r.conn.queued().waiting);
+        try testing.expectEqual(@as(u64, 0), r.conn.queued().spare);
+        // What comes now is not kept.
+        for (ids[10..]) |*id| id.* = try r.request(&to("/ok"), true);
+        try r.run();
+        try testing.expectEqual(@as(usize, 2), turnedAway(&r, ids[10..]));
+        try testing.expectEqual(4 * each, r.conn.queued().waiting);
+        // Those that stayed are answered, and who asks again when there is room as well.
+        x.shared.allowance.store(8 * mib, .monotonic);
+        r.auto = true;
+        for (ids[10..]) |*id| id.* = try r.request(&to("/ok"), true);
+        try r.run();
+        // A kernel hands streams out in an order of its own, so those that stayed need not be the first five.
+        try testing.expectEqual(@as(usize, 5), turnedAway(&r, ids[0..10]));
+        for (ids[0..10]) |id| if (turnedAway(&r, &.{id}) == 0) try testing.expectEqualStrings("ok", r.seen(id).body.items);
+        for (ids[10..]) |id| try testing.expectEqualStrings("ok", r.seen(id).body.items);
+        try r.empty();
+    }
+}
+
+test "with next to nothing free one request with a long head waits all the same, above the ceiling it is rejected, and an upload waits even then" {
+    inline for (harness.both) |T| for ([_]bool{ false, true }) |upload| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options(), .max_handlers = 1 });
+        defer r.deinit();
+        r.auto = false;
+        x.own.store(mib, .monotonic);
+        x.shared.allowance.store(8 * mib, .monotonic);
+        const first = try r.request(&to("/ok"), true);
+        try r.run();
+        var fields = harness.get ++ [_]@TypeOf(harness.get[0]){.{ .name = "cookie", .value = filler[0..10_000] }};
+        fields[3].value = "/ok";
+        if (upload) {
+            fields[0].value = "POST";
+            fields[4].value = "short";
+        }
+        const id = try r.request(&fields, !upload);
+        if (upload) try r.send(id, filler[0..12_000], true);
+        try r.run();
+        x.shared.allowance.store(0, .monotonic);
+        try r.run();
+        try testing.expectEqual(@as(usize, 0), turnedAway(&r, &.{id}));
+        x.shared.over.store(true, .monotonic);
+        try r.run();
+        try testing.expectEqual(@as(usize, @intFromBool(!upload)), turnedAway(&r, &.{id}));
+        r.auto = true;
+        while (r.tasks.one()) {}
+        try r.run();
+        for ([_]harness.StreamId{ first, id }) |k| if (turnedAway(&r, &.{k}) == 0) try testing.expectEqualStrings("ok", r.seen(k).body.items);
+        try r.empty();
+    };
+}
+
+const waiting_part = quic.endpoint.Ceiling.aside;
+
+test "a lost request gives back at once what its handler has not read, and a body that came whole stays unless we closed" {
+    const Case = enum { reset, whole, ours };
+    inline for (harness.both) |T| for ([_]Case{ .reset, .whole, .ours }) |case| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        var o = x.options();
+        o.handler = struct {
+            fn f(req: *Request, rw: *ResponseWriter) anyerror!void {
+                const s: *Streams = @ptrCast(@alignCast(req.context.?));
+                s.read = req.reader().discardRemaining() catch |err| {
+                    s.failed = true;
+                    return err;
+                };
+                try rw.writeAll("ok");
+            }
+        }.f;
+        o.context = &x;
+        o.stream_request = struct {
+            fn f(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+                return true;
+            }
+        }.f;
+        try r.init(.{ .options = o });
+        defer r.deinit();
+        r.auto = false;
+        var post = harness.post;
+        post[3].value = "/";
+        const id = try r.request(&post, false);
+        const body: [40_000]u8 = @splat('b');
+        try r.send(id, &body, case != .reset);
+        try r.run();
+        try testing.expectEqual(@as(u64, body.len), r.conn.queued().unread);
+        switch (case) {
+            .reset => r.h.ses(.client).abort(r.h.t(.client), id, code.request_cancelled),
+            .whole => r.h.ses(.client).close(r.h.t(.client), code.no_error),
+            .ours => r.conn.close(r.h.t(.server), code.excessive_load),
+        }
+        try r.run();
+        const left = r.conn.queued().unread;
+        if (case == .whole) try testing.expectEqual(@as(u64, body.len), left) else try testing.expect(left <= 4096);
+        // The handler, which runs only now, is not told that a part is all of it.
+        _ = r.tasks.work();
+        try testing.expectEqual(case != .whole, x.failed);
+        if (case == .whole) try testing.expectEqual(@as(?u64, body.len), x.read);
+        try r.run();
+        try testing.expectEqual(@as(u64, 0), r.conn.queued().unread);
+    };
+}
+
 test "what a handler may leave counts for a second, and one that takes its time does not keep the others from beginning" {
     inline for (harness.both) |T| {
         var x: Streams = .{};
         var r: harness.Rig(T) = undefined;
         try r.init(.{ .options = x.options() });
         defer r.deinit();
-        // Four times what each may leave: with what the connection is itself there is room for three. And one more.
-        x.shared.allowance.store(100_000, .monotonic);
+        // Room for what the connection is itself and for three, each with what it may leave and what it takes for itself. And one more.
+        x.shared.allowance.store(340_000, .monotonic);
         x.own.store(5000, .monotonic);
         r.auto = false;
         var ids: [9]harness.StreamId = undefined;
@@ -387,15 +1020,17 @@ test "what a handler may leave counts for a second, and one that takes its time 
         try r.run();
         try testing.expectEqual(@as(usize, 4), r.tasks.queue.items.len);
         try testing.expect(r.conn.nextDeadline().? <= r.h.now + second);
-        r.h.now = r.conn.nextDeadline().?;
+        // They did not all begin in the same turn.
+        r.h.now = r.conn.nextDeadline().? + 10 * std.time.ns_per_ms;
         try r.run();
         // As many as there may be in any case.
         try testing.expectEqual(@as(usize, 8), r.tasks.queue.items.len);
         r.auto = true;
         try r.run();
         for (ids) |id| try testing.expectEqualStrings("ok", r.seen(id).body.items);
-        // With nothing at all to have one begins each second.
+        // With nothing at all to have one begins each second. Nothing is said to be held, or five of them would be rejected.
         x.shared.allowance.store(0, .monotonic);
+        x.own.store(0, .monotonic);
         r.auto = false;
         for (&ids) |*id| id.* = try r.request(&to("/ok"), true);
         for (1..5) |n| {
@@ -436,6 +1071,8 @@ test "handlers that begin to write after their first second pass the bound by wh
         var r: harness.Rig(T) = undefined;
         try r.init(.{ .options = o, .threads = true });
         defer r.deinit();
+        // Before the rig waits for them, also when the test fails.
+        defer Late.go.store(1, .release);
         // Nothing to have: 4 KiB each. With 120,000 it is a quarter of that, and 16 KiB when half of the whole is used.
         const allowance: u64 = if (pressed) 120_000 else 0;
         const each: usize = if (pressed) server.pressed_stage else server.min_share;
@@ -444,7 +1081,8 @@ test "handlers that begin to write after their first second pass the bound by wh
         var ids: [8]harness.StreamId = undefined;
         for (&ids) |*id| id.* = try r.request(&to("/late"), true);
         for (1..9) |n| {
-            try r.until(&Late.began, if (pressed) 1 else @intCast(n));
+            // Each second at least one more, and those of the seconds before do not count any more.
+            try r.until(&Late.began, @intCast(n));
             r.h.now += second;
         }
         try r.until(&Late.began, 8);

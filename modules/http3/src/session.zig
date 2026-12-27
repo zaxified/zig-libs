@@ -2001,6 +2001,16 @@ pub fn Session(comptime T: type) type {
             }
         }
 
+        /// What a stream costs without what it holds.
+        pub const stream_size = @sizeOf(Stream) + @sizeOf(*Stream);
+
+        /// The stream at `i` below `live()`, the oldest first. `head`: what is held of a head that is not whole.
+        pub fn nth(s: *const Self, i: usize) struct { id: StreamId, head: ?usize } {
+            const st = s.streams.items[i];
+            const whole = st.phase != .head or st.read_over;
+            return .{ .id = st.id, .head = if (whole) null else st.payload.capacity + st.taken.capacity };
+        }
+
         /// Request streams the session holds state for.
         pub fn live(s: *const Self) usize {
             return s.streams.items.len;

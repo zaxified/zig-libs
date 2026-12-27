@@ -676,10 +676,10 @@ connections of an endpoint and are not in the numbers.
 
 | | Octets | Of these |
 |---|--:|---|
-| idle, client | 7,867 | the object 7,312; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
-| idle, server | 7,716 | the same without a certificate |
+| idle, client | 8,187 | the object 7,632; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
+| idle, server | 8,036 | the same without a certificate |
 | **bound held by a test** | **8,192** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
-| server, half open | 33,340 | TLS: joiner 9,220, flight 3,846, object 3,312; the object 7,312; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 688; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
+| server, half open | 33,740 | TLS: joiner 9,220, flight 3,848, object 3,360; the object 7,632; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
 | server, before the first octet | 28 KB | |
@@ -1158,17 +1158,18 @@ what is neither held nor laid aside: 16 KiB (`Ceiling.aside`) are laid aside for
 |---|---|
 | writing | the octets a connection holds unacknowledged and unsent are no more than what is left of its allowance (`send_conn_cap` stays the most). Past it three streams at a time may hold 4 KiB each, in turn, for octets their credit lets go |
 | writing, from half of the ceiling on (`Shared.pressed`, off again at 7/16) | besides, no more than two congestion windows, or what is in flight and what the peer gives credit for if that is less, and 16 KiB (`streams.ahead`) |
-| credit | no window is raised further than the allowance above what was read; 16 KiB of the connection's credit are always there for a stream that is read, and 8 KiB of a stream's. A new client is told windows that together are no more than the allowance, all smaller by one factor, and 0-RTT is refused then: it was sent under the larger ones the client remembers. Credit once given stays |
+| credit | no window is raised further than the allowance above what was read; 16 KiB of the connection's credit are always there for a stream that is read, less what the owner says waits (`Beside.waiting`) but 8 KiB at least, and 8 KiB of a stream's. A new client is told windows that together are no more than the allowance, all smaller by one factor, and 0-RTT is refused then: it was sent under the larger ones the client remembers. Credit once given stays |
 | new clients | with an allowance of 64 KiB or less (or a 64th of the ceiling, if that is less) an Initial that would open a connection gets CONNECTION_REFUSED within `answers_per_second`, before anything is kept or computed for it (`Stats.memory_refused`) |
 | handshakes | a Retry is asked for when they hold an eighth of the ceiling, or `retry_from.octets` if that is less |
-| closing, the last resort | above the ceiling, and only down to it, connections are closed with `close_code` for received octets that nobody has read (`Stats.memory_closed`), those with the most first and none with less than 4 KiB. What was written closes nobody |
+| what the owner can give back | above the ceiling each connection whose owner says it has some (`Beside.spare`) is given one turn, behind all that have one anyway: what just came for those is unread only until then. `Ceiling.Shared.over` says at each turn whether that is still so. Nobody is closed before the last of them had it |
+| closing, the last resort | still above the ceiling, and only down to it, connections are closed with `close_code` for received octets that nobody has read (`Stats.memory_closed`), those with the most first and none with less than 4 KiB. What was written closes nobody |
 
 *Why an eighth is not enough.* It would share fairly among clients that give back when the allowance falls. A slow client gives nothing back, so each one more leaves seven eighths of what was free, and some 36 of them would have new clients refused. Hence the
 rule from half on. Held is then only what is not acknowledged, at most the congestion window, which a silent client loses; or what waits for the window; or 16 KiB. Who wants more has to take octets as fast as they come, and then they are not held. An honest
 fast client keeps two windows, which is what it needs. The credit is looked at for the connection and for each stream: all octets past the credit of their own stream or of the connection share the 16 KiB.
 
-*Who wakes a writer that waits:* an acknowledgement, credit of the connection or of a stream, a congestion window that grew, and the end of the pressure, for which the endpoint walks over all connections once and gives those that wait a turn. An allowance that rises tells
-nobody: whoever waits has octets under way, and their acknowledgement comes.
+*Who wakes a writer that waits:* an acknowledgement, credit of the connection or of a stream, a congestion window that grew, and the end of the pressure, for which the endpoint walks over all connections once and gives those that wait a turn. Credit of a stream does it with or without
+pressure: a connection that is past its allowance by what it holds beside its answers may have nothing under way. An allowance that rises tells nobody: whoever waits has octets under way, and their acknowledgement comes, or has no credit, and then that comes.
 
 *Measured* (`endpoint_ceiling_test.zig` with `QUIC_CEILING_FIRST=20971520 QUIC_SIM_STATS=1`; as it is the suite has half of the ceiling and 50 slow ones; 64 MiB, 100 answers of 1 MiB asked for by each slow client, one download of 10 MiB over a round trip of 100 ms beside them):
 
@@ -1183,13 +1184,14 @@ nobody: whoever waits has octets under way, and their acknowledgement comes.
 **What is not promised.** *A client that takes much, fast, and then falls silent* keeps all that was in flight until its connection ends: its window was large by right, and nothing takes the octets back. The last two rows say how few of them fill the ceiling. They cost whoever
 does it that much of real traffic each, and nobody else is closed for them. But from some 41 to 59 of them for each 64 MiB new clients are refused, and others are slower before that
 (11.06 s instead of 4.56 s beside 36). One that sends nothing any more goes by the idle timeout. One that sends PINGs stays: no clock of `quic` ends it, so what runs over the connection has to close it, by `SendProgress.out_all` and `acked_all` (`http3` does after a `write_timeout`). In the runs of the
-table the idle timeout was 600 s, so nothing ended them. What helps: a larger ceiling, a shorter clock, a limit of connections for each address. *An honest upload* whose reader is slow goes if it is the one with most unread octets when
+table the idle timeout was 600 s, so nothing ended them. One that acknowledges a little at a time is ended by neither: `http3`'s least rate asks for so few octets that it can keep what it has for some 17
+windows, a quarter of an hour (reckoned; its SPEC). What helps: a larger ceiling, a shorter clock, a limit of connections for each address. *An honest upload* whose reader is slow goes if it is the one with most unread octets when
 the ceiling is passed: that is the one case left in which a client that does nothing wrong is closed. *Idle connections* cost their state and the 16 KiB: 8,140 octets and
 16,384, so about 2,700 for each 64 MiB have a place before new ones are refused (644 in 16 MiB, measured), and fewer with state of what runs over them (`http3`: about 2,300).
 
-*What is counted:* chunks and small blocks the pool gave out and keeps, the state and keys of each connection, clients that wait, and what the owner adds: `Connection.beside` for one connection, and `Ceiling.shared` for what any thread allocates for any of them. What no
+*What is counted:* chunks and small blocks the pool gave out and keeps, the state and keys of each connection, clients that wait, and what the owner adds: `Connection.beside` for one connection (in it what counts as unread, what waits to be written, and what waits to be worked on: these three are taken from the 16 KiB laid aside, the last from half of it at most), and `Ceiling.shared` for what any thread allocates for any of them. What no
 connection says is its own (handlers whose client has gone) counts, closes nobody, and has new clients refused.
-*What is not:* the tables of `max_connections`, the owner's buffers; what `connect` opens is counted but not held back. *How far it may be passed:* by what one turn adds, by handshakes (up to 100 KB each, 16 KiB laid aside), and by what other threads add to `shared` between two looks.
+*What is not:* the tables of `max_connections`, the owner's buffers; what `connect` opens is counted but not held back. *How far it may be passed:* by octets that come at once for credit given earlier, until they are read or somebody is closed for them; by what an owner holds that it does not say or cannot give back (for `http3` what its handlers have for themselves); by handshakes (up to 100 KB each, 16 KiB laid aside), and by what other threads add to `shared` between two looks.
 The streams' memory of a closed connection is back at once, its state and keys three PTO later; that part is not counted again when the next one is chosen, or a burst would close more than it has to; but it is when a new client asks. When there is nobody to
 close it does not look again for 10 ms. Without a ceiling the cost is one test of a null in each of the two calls.
 
@@ -1295,7 +1297,7 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
   Since 2026-12-27 half of the seeds have a ceiling of 128 KiB to half a megabyte, and what the owner holds beside it, for a connection or for none, comes and goes: 5,000 seeds in 265 s (Debug), each label reached, clean. (Seed 610 first failed for the book's own mistake: a datagram that was to come from elsewhere came from where it did come from, and
   was not counted as proof.)
 - **The ceiling** (`endpoint_ceiling_test.zig`, 2026-12-27): the table above; 1,000 slow clients (240 octets a second, 100 answers of 1 MiB asked for by each) come within two seconds against 64 MiB, and those that were turned away come again for eight more: 562 of 1,232 are refused, **none is closed**, 20 clients beside
-  them have each of their 15 answers of 300,000 octets whole, and after no turn was more than the ceiling in use. Within one it was 74,430,899 octets, 11 % above: 50 clients had their 100 requests arrive at one moment, and the first octets of each stream have a chunk until they are read. 1,000 clients send 100,000 octets each that nobody reads, at once: 437 are
+  them have each of their 15 answers of 300,000 octets whole, and after no turn was more than the ceiling in use. Within one it was 74,430,899 octets, 11 % above: 50 clients had their 100 requests arrive at one moment, and the first octets of each stream have a chunk until they are read. That goes by with the turn; what an owner makes of them and then lets wait does not, so it has to give it back when it is asked (`Beside.waiting`, `spare`). 1,000 clients send 100,000 octets each that nobody reads, at once: 437 are
   closed, at most 70,430,297 octets are held (5 % above), none of 20 downloads beside them is closed, nor an upload whose reader keeps up. Further: the allowance to the octet; refusals within the rate; every transfer ends while the allowance comes and goes, with loss, and also with
   none at all; clients that look as if they took much, or forge RESET_STREAM of a large final size, have nobody closed; idle ones have nobody closed; no closing twice for what is on its way back, and none for what no connection holds; an allocator that fails at 30 moments. In `streams_test.zig` each of
   the things that wake a writer is the only one that comes. Each of the uses taken out, one at a time (the cap of writing, the rule from half on, the credit of the connection, the first windows, refusing, closing), turns one to four of

@@ -117,6 +117,9 @@ pub const Ceiling = struct {
         allowance: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
         /// Hold nothing ready that the connection does not take soon. The connections that wait get a turn when it ends.
         pressed: std.atomic.Value(bool) = .init(false),
+        /// More is held than the ceiling: give back whatever can be. It is weighed anew before each turn, so when some of the connections
+        /// did it the others need not.
+        over: std.atomic.Value(bool) = .init(false),
     };
 };
 
@@ -545,6 +548,9 @@ pub const Endpoint = struct {
     going: u64 = 0,
     /// After a pass that did not find enough to close: not again before.
     shed_from: Instant = 0,
+    /// Since the ceiling was passed, owners were asked for what they can give back: the last of them that has not had its turn.
+    asked: bool = false,
+    asked_last: u32 = none,
 
     close_by: ?Instant = null,
     /// `next` was asked after `close_by`: `nextTimeout` names it no more.
@@ -1413,6 +1419,7 @@ pub const Endpoint = struct {
         const s = &e.slots[i];
         const c = s.c.?;
         c.streams.others = @sizeOf(Connection) + c.beside.octets;
+        c.streams.waits(c.beside.waiting);
         if (c.nextTimeout()) |t| if (t <= now) {
             const before = if (s.half_open) e.inUse() else 0;
             c.handleTimeout(now);
@@ -1500,6 +1507,7 @@ pub const Endpoint = struct {
             .ready => &e.ready,
             .held => &e.held,
         };
+        if (i == e.asked_last) e.asked_last = none;
         if (s.prev == none) l.first = s.next else e.slots[s.prev].next = s.next;
         if (s.next == none) l.last = s.prev else e.slots[s.next].prev = s.prev;
         s.list = .none;
@@ -1575,7 +1583,30 @@ pub const Endpoint = struct {
         }
         e.crowded = allowance <= @min(Ceiling.none_from, top.octets / 64);
         if (top.shared) |x| x.allowance.store(allowance, .monotonic);
-        if (held -| e.going > top.octets and now >= e.shed_from) e.shed(now, top);
+        const over = held -| e.going > top.octets;
+        if (top.shared) |x| x.over.store(over, .monotonic);
+        if (!over) {
+            e.asked = false;
+            e.asked_last = none;
+        } else if (e.asked_last != none) {
+            // Not before all of them had it: a worker with much to do needs a while for that.
+        } else if (now >= e.shed_from) {
+            if (e.asked or !e.ask()) e.shed(now, top);
+        }
+    }
+
+    /// Gives a turn to all whose owner has something to give back, behind those that have one anyway: what came for them is unread only
+    /// until then. False: there is nobody. Once, until the ceiling is reached again: what comes meanwhile finds no allowance and is not
+    /// kept.
+    fn ask(e: *Endpoint) bool {
+        for (e.slots, 0..) |*s, i| {
+            const c = s.c orelse continue;
+            if (c.isOver() or c.beside.spare == 0) continue;
+            e.push(@intCast(i));
+        }
+        e.asked = true;
+        e.asked_last = e.ready.last;
+        return e.asked_last != none;
     }
 
     /// Whoever waits for room may have some now, and nothing of its own tells it.
@@ -1592,11 +1623,12 @@ pub const Endpoint = struct {
         return e.inUse() + if (top.shared) |x| x.octets.load(.monotonic) else 0;
     }
 
-    /// `Ceiling.aside`, less what it holds already of what a connection holds more or less of.
+    /// `Ceiling.aside`, less what it holds already of what a connection holds more or less of. What waits takes no more than half of it:
+    /// a peer whose requests wait can send as much again as one whose do not, and all of them can at once.
     fn layAside(e: *Endpoint, s: *Slot) void {
         if (e.cfg.ceiling == null) return;
         const c = s.c.?;
-        const now: u32 = if (c.isOver()) 0 else @intCast(Ceiling.aside -| (c.streams.holds() + c.beside.unread + c.beside.unsent));
+        const now: u32 = if (c.isOver()) 0 else @intCast(Ceiling.aside -| (c.streams.holds() + c.beside.unread + c.beside.unsent + @min(c.beside.waiting, Ceiling.aside / 2)));
         e.aside = e.aside - s.aside + now;
         s.aside = now;
     }

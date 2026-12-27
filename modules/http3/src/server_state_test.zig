@@ -483,7 +483,7 @@ test "a client that acknowledges nothing of any answer is closed after one write
         const from = r.h.now;
         while (closedFor(&r) == null) {
             try testing.expect(r.h.now < from + 2 * span);
-            r.h.now = r.conn.nextDeadline().?;
+            r.h.now = r.conn.nextDeadline() orelse return error.NobodyWillCloseIt;
             try r.run();
         }
         try testing.expectEqual(@as(?u62, code.excessive_load), closedFor(&r));

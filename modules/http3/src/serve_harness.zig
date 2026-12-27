@@ -127,6 +127,10 @@ pub const Call = struct {
     trailers: []const Field = &.{},
     /// Not sent before this is true.
     go: bool = true,
+    /// Not the request, but so many octets of a head of 15,800, and nothing more.
+    half: usize = 0,
+    /// Datagrams of 1000 octets, once the head of the answer is there.
+    datagrams: usize = 0,
     /// The end of the request is held back.
     hold_end: bool = false,
     /// How many octets of the answer it takes; the rest stays where it is.
@@ -172,6 +176,8 @@ pub const Visit = struct {
     token: []const u8 = "",
     /// Stays when all calls are over, until `Client.leave`.
     stay: bool = false,
+    /// Closes the connection now, whatever is open. Under the lock.
+    quits: bool = false,
     /// Unidirectional streams of a reserved type to open once the first call is over, as many as the server
     /// gives credit for at a time.
     grease: u32 = 0,
@@ -277,6 +283,10 @@ const App = struct {
         const done = for (v.calls) |*c| {
             if (c.end == .open) break false;
         } else true;
+        if (v.quits) {
+            s.h3.close(&s.carrier, code.no_error);
+            return .again;
+        }
         if (done and !v.stay) if (v.kept == null or v.kept.?.ticket_len != 0) {
             s.h3.close(&s.carrier, code.no_error);
             return .again;
@@ -364,6 +374,15 @@ const App = struct {
             if (!c.go or c.end != .open) return false;
             // A tunnel is asked for when the server has said that it has them.
             if (std.mem.eql(u8, c.fields[1].name, ":protocol") and s.h3.offersConnect() == null) return false;
+            if (c.half != 0) {
+                const id = q.openStream(.bidi) catch return false;
+                // HEADERS, and its length.
+                const head = "\x01\x7d\xb8" ++ comptime &@as([15_800:0]u8, @splat(0));
+                _ = q.write(id, head[0..c.half]) catch |err| std.debug.panic("client: {t}", .{err});
+                c.id = id;
+                c.sent_end = true;
+                return true;
+            }
             c.early = q.earlyData();
             c.id = s.h3.request(q, c.fields, bare, now) catch |err| switch (err) {
                 error.StreamLimit => return false,
@@ -391,6 +410,11 @@ const App = struct {
             c.end = .reset;
             c.sent_end = true;
             return true;
+        }
+        while (c.datagrams != 0 and c.text.items.len != 0) {
+            s.h3.sendDatagram(q, id, &@as([1000]u8, @splat('d'))) catch break;
+            c.datagrams -= 1;
+            any = true;
         }
         while (!c.sent_end) {
             var buf: [8192]u8 = undefined;
@@ -472,6 +496,14 @@ pub const Client = struct {
         c.change(v, {}, struct {
             fn f(_: void, x: *Visit) void {
                 x.stay = false;
+            }
+        }.f);
+    }
+
+    pub fn quit(c: *Client, v: *Visit) void {
+        c.change(v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                x.quits = true;
             }
         }.f);
     }

@@ -1916,6 +1916,80 @@ test "a pressed pool: a writer holds two windows, or what it has credit for, and
     }
 }
 
+test "past its allowance a writer with nothing under way is woken by credit of its stream, pressed or not" {
+    for ([_]bool{ true, false }) |pressed| {
+        var o: One = undefined;
+        o.pool = Pool.init(testing.allocator, .{});
+        o.s = Streams.init(&o.pool, .server, .{});
+        defer o.deinit();
+        const s = &o.s;
+        s.setPeerLimits(&.{ .initial_max_data = 1 << 20, .initial_max_stream_data_bidi_local = 4096, .initial_max_streams_bidi = 10 });
+        // What the connection holds beside this answer, an upload of its own for example, is all it may.
+        o.pool.allowance = 100_000;
+        o.pool.pressed = pressed;
+        s.others = 100_000;
+        const id = sid(0);
+        try ok(s, data(0, 0, "x", true));
+        while (s.event()) |_| {}
+        const bytes: [20_000]u8 = @splat('x');
+        try testing.expectEqual(@as(usize, 4096), try s.write(id, &bytes));
+        var p: Sent = .{};
+        while (s.held != 0) try flushOne(s, &p, 1200);
+        while (s.event()) |_| try testing.expectEqual(@as(usize, 0), try s.write(id, &bytes));
+        // No acknowledgement comes any more. The client reads.
+        try ok(s, .{ .max_stream_data = .{ .id = id, .max = 40_000 } });
+        try expectEvents(s, &.{.{ .writable = id }});
+        try testing.expectEqual(@as(usize, 4096), try s.write(id, &bytes));
+    }
+}
+
+test "past its allowance a peer gets less credit for what waits, down to half" {
+    for ([_][2]u64{ .{ 0, 16 << 10 }, .{ 5000, (16 << 10) - 5000 }, .{ 100_000, 8 << 10 } }) |x| {
+        var o: One = undefined;
+        o.init(testing.allocator, .server, .{ .max_data = 16 << 10, .stream_data_bidi_remote = 16 << 10 });
+        defer o.deinit();
+        const s = &o.s;
+        o.pool.allowance = 0;
+        s.waits(x[0]);
+        try ok(s, .{ .reset_stream = .{ .id = sid(0), .code = 7, .final_size = 16_000 } });
+        var p: Sent = .{};
+        try flushOne(s, &p, 100);
+        try p.expectKinds(&.{.max_data});
+        try testing.expectEqual(@as(u62, @intCast(16_000 + x[1])), p.frames[0].max_data);
+        drainEvents(s);
+    }
+}
+
+test "past its allowance and without pressure, writers that wait for credit of the connection go on when it comes" {
+    var o: One = undefined;
+    o.pool = Pool.init(testing.allocator, .{});
+    o.s = Streams.init(&o.pool, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    s.setPeerLimits(&.{ .initial_max_data = 4096, .initial_max_stream_data_uni = 1 << 20, .initial_max_streams_uni = 10 });
+    o.pool.allowance = 100_000;
+    s.others = 100_000;
+    const bytes: [20_000]u8 = @splat('x');
+    var all: [6]StreamId = undefined;
+    var left: [6]usize = @splat(bytes.len);
+    for (&all, &left) |*id, *n| {
+        id.* = try s.openStream(.uni);
+        n.* -= try s.write(id.*, &bytes);
+    }
+    var p: Sent = .{};
+    for (1..60) |k| {
+        for (0..20) |_| {
+            try flushOne(s, &p, 1200);
+            while (s.event()) |e| {
+                const i = std.mem.findScalar(StreamId, &all, e.writable).?;
+                left[i] -= try s.write(all[i], bytes[0..left[i]]);
+            }
+        }
+        try ok(s, .{ .max_data = @intCast(4096 * (k + 1)) });
+    }
+    try testing.expectEqual(@as([6]usize, @splat(0)), left);
+}
+
 test "a pressed pool: many streams without credit hold 16 KiB together, and one the peer reads goes through all the same" {
     var o: One = undefined;
     const first = try pressedWriter(&o, 1 << 30, 2000, 12_000, 2000 + streams_mod.ahead);

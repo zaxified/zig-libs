@@ -258,9 +258,10 @@ const App = struct {
         };
         const turn = h3.drive(&conn.*.carrier, now);
         // What a handler still has after `.done` is no longer the connection's to give back.
+        comptime std.debug.assert(server.waiting_aside == quic.endpoint.Ceiling.aside);
         if (a.counts) c.beside = if (turn == .done) .{} else blk: {
             const x = h3.queued();
-            break :blk .{ .octets = @sizeOf(Peer) + conn.*.held.own.load(.monotonic), .unread = x.unread, .unsent = x.unsent };
+            break :blk .{ .octets = @sizeOf(Peer) + conn.*.held.own.load(.monotonic), .unread = x.unread, .unsent = x.unsent, .waiting = std.math.lossyCast(u32, x.waiting), .spare = std.math.lossyCast(u32, x.spare) };
         };
         return switch (turn) {
             .again => .again,

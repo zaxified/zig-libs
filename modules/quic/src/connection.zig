@@ -599,6 +599,11 @@ pub const Connection = struct {
         /// In it: what the peer sent and nobody read, and what waits to be written.
         unread: u64 = 0,
         unsent: u64 = 0,
+        /// In it, and in neither of the two: what waits to be worked on.
+        waiting: u32 = 0,
+        /// What the owner gives back by itself in a turn it is given above the ceiling (`Ceiling.Shared.over`). It is asked for
+        /// that before any connection is closed.
+        spare: u32 = 0,
     };
 
     /// About what goes with the connection: itself, what streams hold, `beside`. Unread octets count with their gaps.

@@ -69,6 +69,7 @@ const Label = enum {
     memory_closed,
     cut_short,
     pressed,
+    asked,
     ahead,
     past,
 };
@@ -288,6 +289,7 @@ fn Run(comptime S: type) type {
                 };
                 if (w.cfg.ceiling != null and w.e.pool.allowance < 60_000) mark(.cut_short);
                 if (w.e.pool.pressed) mark(.pressed);
+                if (w.e.asked) mark(.asked);
                 for (w.e.slots) |*x| if (x.c) |c| {
                     if (c.streams.past != 0) mark(.past);
                     if (w.e.pool.pressed and c.streams.beyond != 0) mark(.ahead);
@@ -403,7 +405,10 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                 const from = src.index(slots.len);
                 for (0..slots.len) |k| if (slots[(from + k) % slots.len].c) |c| {
                     const part = if (src.index(2) == 0) all else src.index(all + 1);
-                    c.beside = .{ .octets = part, .unread = src.index(part + 1) };
+                    const unread = src.index(part + 1);
+                    // No choice of their own: every second time half of the rest waits, and half of that can be given back.
+                    const waiting = std.math.lossyCast(u32, if (unread % 2 == 0) 0 else (part - unread) / 2);
+                    c.beside = .{ .octets = part, .unread = unread, .waiting = waiting, .spare = waiting / 2 };
                     break;
                 };
             },

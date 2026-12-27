@@ -24,7 +24,7 @@ pub const Options = struct {
     /// Handler, context, limits, clocks and hooks, as `ServerConnection` takes them. Here is different:
     /// - `dispatcher` null: a pool of threads of the server's own (`handlers`).
     /// - `now` null: the clock of the server's `io`.
-    /// - `peer`, `wake`, `wake_ctx`, `draining`, `ceiling` and `own` are the server's: set, they are `InvalidOptions`.
+    /// - `peer`, `wake`, `wake_ctx`, `draining`, `ceiling`, `own` and `rejected` are the server's: set, they are `InvalidOptions`.
     /// Hooks run on the threads that drive connections, several at once with several `workers`, and must
     /// not block.
     http: server.Options,
@@ -114,10 +114,11 @@ pub const Options = struct {
         /// (that is some 5 MiB of answers alone for a client that asks for much and takes little, times `max`). Below 1 MiB it is `InvalidOptions`.
         ///
         /// Each may hold an eighth of what is free. Past it its requests begin one at a time and its answers get slower; from half of
-        /// the whole on nothing is kept ready that cannot go soon. With next to nothing free new clients are refused, so that a browser
-        /// takes HTTP/2. Above the whole connections are closed with H3_EXCESSIVE_LOAD for request octets that nobody has read, those
-        /// with the most first: so an upload with a slow handler may go, and nobody for what he was sent. It may be passed by what one
-        /// turn adds. `Stats.transport` counts it.
+        /// the whole on nothing is kept ready that cannot go soon. Requests that wait for a handler may have a quarter of that eighth,
+        /// and four small ones in any case; the newest past it are rejected with H3_REQUEST_REJECTED: the client may send them again.
+        /// With next to nothing free new clients are refused, so that a browser takes HTTP/2. Above the whole connections are closed
+        /// with H3_EXCESSIVE_LOAD for request octets that nobody has read, those with the most first: so an upload with a slow handler
+        /// may go, and nobody for what he was sent. `Stats.transport` counts it; SPEC says by what it may be passed.
         ///
         /// An idle connection takes its state, some 12 KiB, and 16 KiB that are laid aside for it. So about 2300 of them for each 64 MiB
         /// have a place, and whoever wants the 10 000 of `max` on a worker needs some 280 MiB for it.
@@ -327,7 +328,8 @@ pub const StopOptions = struct {
 pub const Stats = struct {
     connections: u64,
     connections_opened: u64,
-    /// Given to a handler, and rejected because there was no room for them.
+    /// Given to a handler, and rejected with H3_REQUEST_REJECTED because there was no room for them: all handlers and places to wait
+    /// taken, or, with `Connections.max_memory`, more of them waiting than their connection may hold.
     requests: u64,
     rejected: u64,
     /// Handlers that run, and requests that wait for a thread; 0 with the caller's dispatcher.
@@ -423,6 +425,7 @@ pub const Server = struct {
             .engine = undefined,
         };
         s.http.draining = &s.draining;
+        s.http.rejected = &s.rejected;
         if (s.http.now == null) s.http.now = .{ .ctx = &s.io, .epochSeconds = epochSeconds };
 
         if (options.early_data) |e| if (e.replay == null) {
@@ -471,7 +474,7 @@ pub const Server = struct {
         const h = &o.http;
         if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
         if (o.connections.max_memory != 0 and o.connections.max_memory < 1 << 20) return error.InvalidOptions;
-        if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.ceiling != null or h.own != null or
+        if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.ceiling != null or h.own != null or h.rejected != null or
             o.address_check.unproved_factor == 0 or o.address_check.unproved_factor > 3 or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {

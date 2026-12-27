@@ -111,6 +111,15 @@ test "ceiling: the allowance is an eighth of what is neither held nor laid aside
     }
     // The whole is not above it: nobody was closed.
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    // What its owner holds for it, and what waits there, is of what was laid aside.
+    e.slots[0].c.?.beside = .{ .octets = 9000, .unread = 1000, .unsent = 2000, .waiting = 5000 };
+    e.rearm(.{ .index = 0, .generation = e.slots[0].generation }, null);
+    try testing.expectEqual(@as(u64, Ceiling.aside - 8000), e.aside);
+    // But what waits leaves half of it for what comes meanwhile, however much it is.
+    e.slots[0].c.?.beside = .{ .octets = 40_000, .unread = 1000, .waiting = 39_000 };
+    e.rearm(.{ .index = 0, .generation = e.slots[0].generation }, null);
+    try testing.expectEqual(@as(u64, Ceiling.aside / 2 - 1000), e.aside);
+    e.slots[0].c.?.beside = .{};
 }
 
 test "ceiling: a small one refuses from a 64th on, and asks for a Retry when handshakes hold an eighth" {
@@ -351,6 +360,8 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
     e.rearm(.{ .index = 2, .generation = e.slots[2].generation }, null);
     e.slots[0].c.?.beside.octets += 3 * mib;
     e.slots[0].c.?.beside.unsent += 3 * mib;
+    // The one that is over has its turn first.
+    look(e, r.t.now + 3 * second);
     look(e, r.t.now + 3 * second);
     try testing.expectEqual(@as(u64, 3), e.stats().memory_closed);
     try testing.expect(!e.slots[0].c.?.isOver() and !e.slots[4].c.?.isOver());
@@ -361,6 +372,56 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
     try r.t.run(second);
     try testing.expectEqual(@as(u64, 0), e.going);
     try testing.expect(!e.crowded);
+    try town.audit(e);
+}
+
+test "ceiling: who can give something back has a turn for it before anybody is closed, and so has whoever has one anyway" {
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = 8 * mib, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    for (0..4) |_| _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    var now = r.t.now + second;
+    for ([_]bool{ true, false }) |enough| {
+        // An upload nobody reads, two with requests that wait, and one with something to do.
+        const parts = [3]quic.Connection.Beside{
+            .{ .octets = 5 * mib, .unread = 5 * mib },
+            .{ .octets = 2 * mib, .waiting = 2 * mib, .spare = 2 * mib - 1000 },
+            .{ .octets = 2 * mib, .waiting = 2 * mib, .spare = 2 * mib - 1000 },
+        };
+        for (e.slots[0..3], parts) |*s, x| s.c.?.beside = x;
+        e.wake(.{ .index = 3, .generation = e.slots[3].generation });
+        shared.octets.store(9 * mib, .monotonic);
+        for ([_]u32{ 3, 1, 2 }) |i| {
+            // However long that takes.
+            now += 50 * ms;
+            try testing.expectEqual(i, (e.next(now) orelse return error.NoTurn).index);
+            try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+            try testing.expect(shared.over.load(.monotonic));
+            // Its streams know what waits: the credit they give is less for it.
+            try testing.expectEqual(@min(e.slots[i].c.?.beside.waiting, 8192), e.slots[i].c.?.streams.waiting);
+            if (!enough or i == 3) continue;
+            e.slots[i].c.?.beside = .{ .octets = 1000, .waiting = 1000 };
+            _ = shared.octets.fetchSub(if (i == 1) 300_000 else 2 * mib, .monotonic);
+        }
+        if (enough) {
+            try testing.expectEqual(null, e.next(now));
+            try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+            try testing.expect(!shared.over.load(.monotonic));
+        } else {
+            // They gave nothing back.
+            _ = e.next(now);
+            try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
+            try testing.expect(e.slots[0].c.?.isOver());
+        }
+        now += second;
+    }
+    shared.octets.store(0, .monotonic);
+    for (e.slots[0..4]) |*s| if (s.c) |c| {
+        c.beside = .{};
+    };
+    try r.t.run(5 * second);
     try town.audit(e);
 }
 

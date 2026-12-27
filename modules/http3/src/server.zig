@@ -142,13 +142,16 @@ pub const Options = struct {
     max_unread_stream: u32 = 64 * 1024,
     max_unread: u32 = 1024 * 1024,
     /// What this connection may hold now, where all of an endpoint have a bound together. Requests begin while what it holds and what
-    /// their handlers may leave is within it. Past it one begins at a time, when the client has taken the answer before it, so every
-    /// request has its turn and none is rejected. What a handler may leave counts in its first second; one that begins to write later
+    /// their handlers may leave is within it. Past it one begins at a time, when the client has taken the answer before it. Those that wait
+    /// may hold a quarter of it, and four small ones or one long one in any case: the newest past that are rejected with
+    /// H3_REQUEST_REJECTED. What a handler may leave counts in its first second; one that begins to write later
     /// can pass the bound by that much. It is a quarter of the allowance then, `min_share` at least, and `pressed_stage` at most
     /// while `Ceiling.Shared.pressed`, instead of `max_staged_stream`.
     ceiling: ?*const Ceiling.Shared = null,
     /// With `ceiling`: octets allocated from the allocator of the connection, if somebody counts them.
     own: ?*const std.atomic.Value(usize) = null,
+    /// With `ceiling`: requests rejected for it are added here.
+    rejected: ?*std.atomic.Value(u64) = null,
     /// How long a running handler may take none of them while they hold up other streams: `max_unread`
     /// is full, or the transport has no `per_stream_backpressure`. Also how long a request may wait for
     /// a handler with octets behind it, over such a transport or while a running handler waits for
@@ -220,6 +223,18 @@ const waiting_datagrams = 4;
 pub const min_share = 4 * 1024;
 /// What a stream may stage while its endpoint uses more than half of its ceiling: that much is ready when the transport takes more.
 pub const pressed_stage = 16 * 1024;
+/// Requests of a connection that may wait for a handler whatever else is held, as long as they fit into half of what is laid aside for
+/// it. The other half is for what it sends meanwhile.
+const waiting_least = 4;
+pub const waiting_aside = 16 * 1024;
+/// What the reader of a body copies before it says that it took it (`http.mux`, `StreamBody.scratch`).
+const reader_piece = 4096;
+/// What a handler takes beside what it leaves, with a `response_buffer_size` of `buffer` (`http.mux`): its writer, that buffer, the
+/// one of the body with what its reader copies, that of the framer, and an arena takes half as much again. Not what it allocates.
+pub fn handlerOwn(buffer: usize) usize {
+    const all = @sizeOf(http.Server.ResponseWriter) +| buffer +| 2 * reader_piece +| 256;
+    return all +| all / 2;
+}
 /// How long what a handler may leave counts although it left nothing yet.
 const promise = second;
 /// Octets handed to the transport, or taken from it, before `drive` lets go.
@@ -458,7 +473,11 @@ pub fn ServerConnection(comptime T: type) type {
         silence: ?struct { since: u64, acked: u64 } = null,
         /// When to look at that again.
         silence_at: ?u64 = null,
+        /// What the client had acknowledged when the last handler began.
+        taken: u64 = 0,
         roused: bool = false,
+        /// The connection is over because we closed it.
+        ours: bool = false,
 
         /// In place: handlers keep pointers to it, so it must not move. `gpa` is used by handlers on
         /// their tasks. Nothing is allocated yet.
@@ -574,6 +593,7 @@ pub fn ServerConnection(comptime T: type) type {
             while (!c.left) {
                 var progress = c.takeEvents(q);
                 if (c.left) break;
+                c.trim(q);
                 progress = c.exchange(q) or progress;
                 // Half of it is kept for bodies while there are any: a response written faster than
                 // this comes round would leave them nothing, turn after turn.
@@ -928,6 +948,7 @@ pub fn ServerConnection(comptime T: type) type {
                     any = true;
                     c.noteDatagrams(q);
                     c.onEvent(q, e);
+                    if (e == .head) c.trim(q);
                 }
                 if (c.left) return any;
             }
@@ -994,7 +1015,10 @@ pub fn ServerConnection(comptime T: type) type {
                 // Every stream is gone, and their ids come again.
                 .early_data_rejected => for (c.outs.items) |o| c.lose(o),
                 .datagram => |x| c.takeDatagram(@backingInt(x.id), x.payload),
-                .closed => c.leave(),
+                .closed => |x| {
+                    c.ours = x.cause == .local;
+                    c.leave();
+                },
             }
         }
 
@@ -1093,6 +1117,7 @@ pub fn ServerConnection(comptime T: type) type {
             c.end(o);
             c.unhold(o, o.held);
             Core.dropJob(c, o.id);
+            c.giveBack(o.id);
             c.moved = true;
         }
 
@@ -1100,7 +1125,27 @@ pub fn ServerConnection(comptime T: type) type {
             c.gate.lock();
             defer c.gate.unlock();
             Core.dropJob(c, o.id);
+            c.giveBack(o.id);
             c.moved = true;
+        }
+
+        /// Under a ceiling a lost request does not keep what its handler has not read until that returns: the reads fail from now
+        /// on, as they would behind these octets. A body that came whole and that we did not cut off ourselves stays. With the gate held.
+        fn giveBack(c: *Self, id: u62) void {
+            if (c.opts.ceiling == null) return;
+            const job = c.jobs.getPtr(id) orelse return;
+            if (!job.streaming or (job.complete and !c.ours)) return;
+            job.cut = true;
+            // A reader may have copied the first of them, and says so when it has the gate again.
+            const keep = @min(job.unread().len, reader_piece);
+            @memmove(job.body.items[0..keep], job.body.items[job.read_pos..][0..keep]);
+            job.read_pos = 0;
+            wipe.zero(job.body.allocatedSlice()[keep..]);
+            job.body.shrinkAndFree(c.gpa, keep);
+            const gone = job.owed -| keep;
+            job.owed -= gone;
+            c.unread_total -= gone;
+            if (c.reads_wait and gone != 0) c.readOn();
         }
 
         fn giveUp(c: *Self, q: *T, o: *Out, why: u62) void {
@@ -1124,6 +1169,87 @@ pub fn ServerConnection(comptime T: type) type {
         fn unhold(c: *Self, o: *Out, n: usize) void {
             o.held -= n;
             c.staged_total -= n;
+        }
+
+        // ── requests that wait ──────────────────────────────────────────────
+
+        /// What requests hold that no handler has begun, half a head included, and what of it stays within `budget`: the oldest. In any
+        /// case `waiting_least` of them if they are small, the first with whatever body it has, and unless `budget` is null one
+        /// whatever it holds.
+        const Waiting = struct {
+            all: u64 = 0,
+            /// Without bodies.
+            heads: u64 = 0,
+            stays: u64 = 0,
+            /// Of the session's streams, the first that does not stay.
+            from: ?usize = null,
+        };
+
+        /// With the gate held.
+        fn waitingOver(c: *Self, budget: ?u64) Waiting {
+            var w: Waiting = .{};
+            var n: usize = 0;
+            for (0..c.session.live()) |i| {
+                const x = c.session.nth(i);
+                var body: usize = 0;
+                const head = x.head orelse blk: {
+                    const job = c.jobs.getPtr(@backingInt(x.id)) orelse continue;
+                    if (job.dispatched) continue;
+                    body = job.body.items.len;
+                    var octets: usize = @sizeOf(Out) + @sizeOf(mux.Job);
+                    for (job.headers.fields) |f| octets += @sizeOf(hpack.Field) + f.name.len + f.value.len;
+                    break :blk octets;
+                };
+                w.heads += Session.stream_size + head;
+                w.all += Session.stream_size + head + body;
+                if (w.from == null) {
+                    const first = n == 0 and (budget != null or w.heads <= waiting_aside / 2);
+                    if (first or (n < waiting_least and w.all <= waiting_aside / 2) or w.all <= budget orelse 0) w.stays = w.all else w.from = i;
+                }
+                n += 1;
+            }
+            return w;
+        }
+
+        /// Under a ceiling: turns away the newest of the requests that wait, once they hold more than a quarter of the allowance, and
+        /// drops datagrams nobody has read while the connection is past all of it. At each turn, since what is free falls also for
+        /// those that wait already.
+        fn trim(c: *Self, q: *T) void {
+            const all = c.opts.ceiling orelse return;
+            const allowance = all.allowance.load(.monotonic);
+            var turned: u64 = 0;
+            defer if (turned != 0) if (c.opts.rejected) |x| {
+                _ = x.fetchAdd(turned, .monotonic);
+            };
+            // Everything that waits is in it.
+            if (c.opts.datagrams == null) if (c.opts.own) |x| if (x.load(.monotonic) <= allowance / 4) return;
+            const w = blk: {
+                c.gate.lock();
+                defer c.gate.unlock();
+                while (c.dg_held != 0 and c.heldNow(q) > allowance) c.dropOldestDatagram();
+                const w = c.waitingOver(if (all.over.load(.monotonic)) null else allowance / 4);
+                var i = c.session.live();
+                while (i > w.from orelse return) {
+                    i -= 1;
+                    const id = @backingInt(c.session.nth(i).id);
+                    // Before the gate opens: a handler that returns starts the next one.
+                    if (c.jobs.getPtr(id)) |job| if (!job.dispatched) {
+                        c.refuse(id);
+                        turned += 1;
+                    };
+                }
+                // The table does not get smaller by itself.
+                c.jobs.shrinkAndFree(c.gpa, c.jobs.count());
+                break :blk w;
+            };
+            var i = c.session.live();
+            while (i > w.from.?) {
+                i -= 1;
+                const x = c.session.nth(i);
+                if (x.head == null) continue;
+                c.session.abort(q, x.id, code.request_rejected);
+                turned += 1;
+            }
         }
 
         // ── between the handlers and the owner ──────────────────────────────
@@ -1176,8 +1302,9 @@ pub fn ServerConnection(comptime T: type) type {
             c.requests_wait = false;
             const allowance = all.allowance.load(.monotonic);
             const each = c.stageCap();
+            const own = handlerOwn(c.opts.response_buffer_size);
             const held = c.heldNow(q);
-            if (held +| @min(@as(usize, c.most_handlers) *| each, c.opts.max_staged) <= allowance) {
+            if (held +| @min(@as(usize, c.most_handlers) *| each, c.opts.max_staged) +| c.most_handlers *| own <= allowance) {
                 most.* = c.most_handlers;
                 return Core.dispatchReady(c);
             }
@@ -1188,14 +1315,15 @@ pub fn ServerConnection(comptime T: type) type {
                 o.began = c.now;
             };
             while (c.gate.inflight < c.most_handlers) {
-                var promised: usize = each;
+                var promised: usize = each +| own;
                 var past = false;
                 for (c.outs.items) |o| {
                     past = past or c.stillPast(q, o);
                     if (c.inPromise(o)) promised += each -| o.held;
+                    if (o.began == c.now) promised +|= own;
                 }
                 const within = held +| promised <= allowance;
-                if (!within and past) break;
+                if (!within and (past or c.idles(q))) break;
                 most.* = c.gate.inflight + 1;
                 Core.dispatchReady(c);
                 const o = for (c.outs.items) |o| {
@@ -1207,6 +1335,7 @@ pub fn ServerConnection(comptime T: type) type {
                 };
                 o.began = c.now;
                 o.past = !within;
+                if (progressOf(q, o)) |p| c.taken = p.acked_all;
             }
             c.requests_wait = c.anyReady();
             // Also of one that ends before this turn does.
@@ -1233,23 +1362,48 @@ pub fn ServerConnection(comptime T: type) type {
             return p.acked < p.given;
         }
 
+        /// Answers lie here, and since the last handler began the client has not taken as much as one more costs. Past the allowance
+        /// that one waits, or each connection had two whose answers nobody takes.
+        fn idles(c: *const Self, q: *const T) bool {
+            if (comptime !T.caps.send_progress) return false;
+            for (c.outs.items) |o| {
+                if (o.began == null or o.over) continue;
+                const p = progressOf(q, o) orelse continue;
+                if (p.acked_all -| c.taken >= handlerOwn(c.opts.response_buffer_size)) return false;
+                if (o.held != 0 or p.acked < p.given) return true;
+            }
+            return false;
+        }
+
         /// What the connection holds, for `Options.ceiling`.
         fn heldNow(c: *const Self, q: *const T) u64 {
             const below: u64 = if (comptime @hasDecl(T, "held")) q.held() else 0;
             return below + if (c.opts.own) |x| x.load(.monotonic) else c.staged_total + c.unread_total;
         }
 
-        /// What is held for the peer's doing, for whoever counts it: request octets nobody has read, and response octets that wait
-        /// here for the transport. Any thread.
-        pub fn queued(c: *Self) struct { unread: u64, unsent: u64 } {
+        /// What is held for the peer's doing, for whoever counts it.
+        pub const Queued = struct {
+            /// Request octets nobody has read, and datagrams: what comes back when the connection is closed.
+            unread: u64,
+            /// Response octets that wait here for the transport.
+            unsent: u64,
+            /// Requests no handler has begun, without their bodies.
+            waiting: u64,
+            /// What a turn gives back above the ceiling (`Ceiling.Shared.over`): requests that wait, but for the oldest, and datagrams.
+            spare: u64,
+        };
+
+        /// For the owner.
+        pub fn queued(c: *Self) Queued {
             c.gate.lock();
             defer c.gate.unlock();
-            var unread: u64 = c.unread_total;
-            // Those that are collected are not in it.
-            for (c.jobs.values()) |*job| if (!job.streaming) {
+            var unread: u64 = c.unread_total + c.dg_held;
+            // A handler that runs has a collected body in its hands, so that does not come back.
+            for (c.jobs.values()) |*job| if (!job.streaming and !job.dispatched) {
                 unread += job.body.items.len;
             };
-            return .{ .unread = unread, .unsent = c.staged_total };
+            const w = c.waitingOver(null);
+            return .{ .unread = unread, .unsent = c.staged_total, .waiting = w.heads, .spare = w.all - w.stays + c.dg_held };
         }
 
         /// What was sent is off the books; handlers that wait hear of it.
@@ -1265,8 +1419,8 @@ pub fn ServerConnection(comptime T: type) type {
                     freed = true;
                 }
             }
-            // Under a ceiling there may be more room for another reason.
-            if (freed or c.opts.ceiling != null) for (c.outs.items) |o| {
+            // Who waits has octets staged, so whatever else makes room under a ceiling is found when some of them go.
+            if (freed) for (c.outs.items) |o| {
                 if (o.room_wanted and c.room(o) >= @min(min_share, @max(1, c.opts.max_staged_stream))) {
                     o.room_wanted = false;
                     c.moved = true;

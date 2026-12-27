@@ -277,7 +277,8 @@ begins with an equal share of seven eighths of the first, divided by `http.limit
 lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
 
 **What all of them together can** is bounded only if you say so: `connections.max_memory`, octets for each worker. Under it large answers
-get slower first, then new clients are refused, then connections are closed that hold much and take little.
+get slower first, then new clients are refused, and a client that has many requests wait gets the newest of them rejected with H3_REQUEST_REJECTED,
+which it may send again. Only when it is passed all the same are connections closed: those with most request octets that no handler has read.
 
 A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
 needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
