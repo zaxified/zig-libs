@@ -643,3 +643,24 @@ pub const Engine = struct {
         return c;
     }
 };
+
+test "what goes through a connection's allocator counts for it and for all, and comes off what was laid aside" {
+    var all: std.atomic.Value(usize) = .init(5);
+    var aside: std.atomic.Value(usize) = .init(1000);
+    var x: Peer.Held = .{ .child = std.testing.allocator, .all = &all, .soon = .{ .all = &aside } };
+    x.soon.running.store(1000, .monotonic);
+    const memory = try x.allocator().alloc(u8, 100);
+    try std.testing.expectEqual(@as(usize, 100), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 105), all.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 900), aside.load(.monotonic));
+    // Grown and shrunk in place: by the difference.
+    x.change(100, 300);
+    try std.testing.expectEqual(@as(usize, 300), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
+    x.change(300, 100);
+    try std.testing.expectEqual(@as(usize, 100), x.own.load(.monotonic));
+    x.allocator().free(memory);
+    try std.testing.expectEqual(@as(usize, 0), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 5), all.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
+}

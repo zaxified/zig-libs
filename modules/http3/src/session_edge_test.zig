@@ -565,3 +565,70 @@ test "datagrams that break the rules: the connection or the request ends" {
     try testing.expectEqualStrings("", h.seen(.server, id).datagrams.items);
     try testing.expectEqual(null, h.end(.server).closed);
 }
+
+test "no datagram goes out for a request that has none, is finished, was stopped or was refused" {
+    const refused = [_]Field{field(":status", "403")};
+    for ([_]enum { finished, stopped, no_connect, refused }{ .finished, .stopped, .no_connect, .refused }) |how| {
+        var h: Harness(StreamsTransport) = undefined;
+        try datagramServer(&h, takes_datagrams);
+        defer h.deinit();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try rawRequest(StreamsTransport, &h, try message(&bytes, if (how == .no_connect) &post else &chat_fields, null), false);
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        try s.sendHead(q, id, if (how == .refused) &refused else &ok, false, h.now);
+        switch (how) {
+            .finished => _ = try s.sendData(q, id, "", true, h.now),
+            .stopped => {
+                h.t(.client).stopSending(id, code.request_cancelled);
+                try h.run();
+            },
+            .no_connect, .refused => {},
+        }
+        const want: session.DatagramError = switch (how) {
+            .finished => error.Finished,
+            .stopped => error.Stopped,
+            .no_connect, .refused => error.InvalidMessage,
+        };
+        try testing.expectError(want, s.sendDatagram(q, id, "no"));
+        try testing.expectEqual(0, q.datagrams_sent);
+    }
+}
+
+test "a client sends no datagram for a CONNECT that was refused" {
+    for ([_][]const u8{ "200", "403" }) |status| {
+        var h: Harness(StreamsTransport) = undefined;
+        try h.init(gpa, .{ .client = datagram_limits, .server = datagram_limits, .config = .{} });
+        defer h.deinit();
+        h.t(.client).datagram_max = 60;
+        try h.run();
+        const s = h.ses(.client);
+        const id = try s.request(h.t(.client), &chat_fields, false, h.now);
+        try h.run();
+        try h.ses(.server).sendHead(h.t(.server), id, &.{field(":status", status)}, false, h.now);
+        try h.run();
+        if (status[0] == '2') try s.sendDatagram(h.t(.client), id, "yes") else try testing.expectError(error.InvalidMessage, s.sendDatagram(h.t(.client), id, "no"));
+    }
+}
+
+test "a datagram that is there before the head of its request is read is given to it, one after the request's end is not" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try h.open(.client, .bidi);
+    try h.write(.client, id, try message(&bytes, &chat_fields, null));
+    // The octets are at the server, and its session has not been asked yet.
+    for (0..20) |_| _ = h.pair.step();
+    h.t(.server).datagrams_in = &.{"\x00early"};
+    try h.run();
+    try testing.expectEqualStrings("early|", h.seen(.server, id).datagrams.items);
+    h.finish(.client, id);
+    try h.run();
+    try testing.expect(h.seen(.server, id).ended);
+    h.t(.server).datagrams_in = &.{"\x00late"};
+    try h.run();
+    try testing.expectEqualStrings("early|", h.seen(.server, id).datagrams.items);
+}

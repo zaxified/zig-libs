@@ -2542,3 +2542,31 @@ test "fields survive the staging form" {
         try std.testing.expectEqual(a.sensitive, b.sensitive);
     }
 }
+
+test "what is laid aside for handlers that hold nothing yet is given back, however each of them goes" {
+    var all: std.atomic.Value(usize) = .init(7);
+    var x: Soon = .{ .all = &all };
+    // Nobody takes the second.
+    x.handOver(100);
+    x.handOver(300);
+    x.takeBack(300);
+    try std.testing.expectEqual(@as(usize, 107), all.load(.monotonic));
+    x.handOver(300);
+    // One of two has a thread: what it takes comes off its own half, not off the one that waits.
+    x.runs();
+    x.take(1000);
+    try std.testing.expectEqual(@as(usize, 207), all.load(.monotonic));
+    x.runs();
+    x.ends();
+    x.ends();
+    try std.testing.expectEqual(@as(usize, 7), all.load(.monotonic));
+    // Two run, and the first that ends leaves the other what was laid aside for it.
+    x.handOver(100);
+    x.handOver(300);
+    x.runs();
+    x.runs();
+    x.ends();
+    try std.testing.expectEqual(@as(usize, 207), all.load(.monotonic));
+    x.ends();
+    try std.testing.expectEqual(@as(usize, 7), all.load(.monotonic));
+}

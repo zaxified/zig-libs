@@ -478,3 +478,283 @@ test "options: the largest datagram is within the queue's octets, and a queue of
         try d.send(long[0..100]);
     }
 }
+
+test "options: a connection that may hold no datagram and an unproved client allowed more than three times are refused" {
+    for ([_]bool{ false, true }) |factor| {
+        var s: serve.Server = undefined;
+        var served = h.plain(Hold.handler, null);
+        if (factor) served.address_check.unproved_factor = 4 else served.http.datagrams = .{ .connection_octets = 0 };
+        try testing.expectError(error.InvalidOptions, s.init(gpa, io, served));
+    }
+}
+
+// ── D: a handler's datagrams, over a transport that says what it took ───────
+
+/// An extended CONNECT whose handler does what the test names by the path, and says how far it got.
+const Chat = struct {
+    said: std.atomic.Value(u32) = .init(0),
+    go: std.atomic.Value(u32) = .init(0),
+    websocket_has: std.atomic.Value(bool) = .init(false),
+    /// What `maxSize` said, plus one; 0 for null.
+    most: std.atomic.Value(usize) = .init(0),
+    /// How the last `send` ended.
+    result: std.atomic.Value(u32) = .init(0),
+
+    fn step(c: *Chat) void {
+        _ = c.said.fetchAdd(1, .release);
+        while (c.go.load(.acquire) < c.said.load(.acquire)) std.Thread.yield() catch {};
+    }
+
+    fn outcome(c: *Chat, r: datagram.SendError!void) void {
+        c.result.store(if (r) |_| 0 else |err| @intFromError(err), .release);
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const c: *Chat = @ptrCast(@alignCast(req.context.?));
+        const C = Rig(StreamsTransport).Conn;
+        const ws = std.mem.eql(u8, req.connect_protocol.?, "websocket");
+        if (ws) {
+            c.websocket_has.store(C.datagramsOf(req) != null, .release);
+            try rw.upgrade("websocket");
+            return;
+        }
+        const d = C.datagramsOf(req).?;
+        if (std.mem.eql(u8, req.path, "/early")) {
+            try d.send("early");
+            c.step();
+        }
+        try rw.upgrade(req.connect_protocol.?);
+        const up = req.upgraded(rw).?;
+        if (std.mem.eql(u8, req.path, "/last") or std.mem.eql(u8, req.path, "/bare")) {
+            if (std.mem.eql(u8, req.path, "/last")) {
+                try up.writer.writeAll("go");
+                try up.writer.flush();
+            }
+            try d.send("last");
+            return;
+        }
+        try up.writer.writeAll("go");
+        try up.writer.flush();
+        c.step();
+        if (std.mem.eql(u8, req.path, "/two")) {
+            try d.send("one");
+            try d.send("two");
+            c.step();
+        } else if (std.mem.eql(u8, req.path, "/sizes")) {
+            const most = d.maxSize();
+            c.most.store(if (most) |m| m + 1 else 0, .release);
+            const long: [64]u8 = @splat('x');
+            if (most) |m| {
+                c.outcome(d.send(long[0 .. m + 1]));
+                c.step();
+                c.outcome(d.send(long[0..m]));
+            } else c.outcome(d.send("x"));
+            c.step();
+        } else if (std.mem.eql(u8, req.path, "/read")) {
+            var buf: [64]u8 = undefined;
+            _ = try d.receive(&buf);
+            c.step();
+        } else if (std.mem.eql(u8, req.path, "/wait")) {
+            var buf: [64]u8 = undefined;
+            const got = d.receive(&buf);
+            if (got) |_| {} else |err| c.result.store(@intFromError(err), .release);
+            c.outcome(d.send("x"));
+            _ = c.said.fetchAdd(1, .release);
+        }
+    }
+};
+
+fn chatTo(comptime path: []const u8) [5]Field {
+    var f = chat_fields;
+    f[4].value = path;
+    return f;
+}
+
+fn chatRig(r: *Rig(StreamsTransport), c: *Chat, how: struct { most: usize = 60, octets: u32 = 1 << 16, offered: bool = true, threads: bool = true }) !void {
+    try r.init(.{
+        .options = .{ .handler = Chat.handler, .context = c, .connect_protocols = &.{"chat"}, .websocket = true, .datagrams = .{ .octets = how.octets }, .stream_request = always },
+        .client = .{ .datagrams = how.offered },
+        .threads = how.threads,
+    });
+    r.h.t(.server).datagram_max = how.most;
+}
+
+test "datagrams sent before the head of the response wait for it" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    _ = try r.request(&chatTo("/early"), false);
+    try r.until(&c.said, 1);
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(0, r.h.t(.server).datagrams_sent);
+    c.go.store(1, .release);
+    try r.until(&c.said, 2);
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(1, r.h.t(.server).datagrams_sent);
+    try testing.expectEqualStrings("\x00early", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
+}
+
+test "datagrams the transport has no room for wait, in their order, and the owner is woken for one" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    r.h.t(.server).datagram_room = 0;
+    try r.run();
+    _ = try r.request(&chatTo("/two"), false);
+    try r.until(&c.said, 1);
+    for (0..4) |_| _ = try r.turn();
+    // The handler sends while nobody drives: the owner has to hear of it.
+    r.conn.want.store(false, .release);
+    r.conn.attended = false;
+    c.go.store(1, .release);
+    const w: rigs.Watchdog = .start();
+    while (c.said.load(.acquire) < 2) {
+        try r.within(&w);
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(r.conn.want.load(.acquire));
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(0, r.h.t(.server).datagrams_sent);
+    r.h.t(.server).datagram_room = 1;
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqualStrings("\x00one", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
+    r.h.t(.server).datagram_room = 1;
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqualStrings("\x00two", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
+    try testing.expectEqual(2, r.h.t(.server).datagrams_sent);
+}
+
+test "datagrams sent at the very end of a response go in front of it, with a body and without one" {
+    for ([_]bool{ false, true }) |body| {
+        var c: Chat = .{};
+        var r: Rig(StreamsTransport) = undefined;
+        try chatRig(&r, &c, .{ .threads = false });
+        defer r.deinit();
+        try r.run();
+        const id = try r.request(&if (body) chatTo("/last") else chatTo("/bare"), false);
+        try r.run();
+        try testing.expectEqual(1, r.h.t(.server).datagrams_sent);
+        try testing.expect(r.seen(id).ended);
+    }
+}
+
+test "the size of a datagram is what the transport and the options take, without the id in front" {
+    for ([_]struct { most: usize, octets: u32, size: usize }{
+        .{ .most = 60, .octets = 1 << 16, .size = 59 },
+        .{ .most = 60, .octets = 20, .size = 20 },
+    }) |case| {
+        var c: Chat = .{};
+        var r: Rig(StreamsTransport) = undefined;
+        try chatRig(&r, &c, .{ .most = case.most, .octets = case.octets });
+        defer r.deinit();
+        defer c.go.store(100, .release);
+        try r.run();
+        _ = try r.request(&chatTo("/sizes"), false);
+        try r.until(&c.said, 1);
+        c.go.store(1, .release);
+        try r.until(&c.said, 2);
+        try testing.expectEqual(case.size + 1, c.most.load(.acquire));
+        try testing.expectEqual(@intFromError(error.TooLarge), c.result.load(.acquire));
+        c.go.store(2, .release);
+        try r.until(&c.said, 3);
+        try testing.expectEqual(0, c.result.load(.acquire));
+        for (0..4) |_| _ = try r.turn();
+        try testing.expectEqual(case.size + 1, r.h.t(.server).datagram_out_len);
+    }
+}
+
+test "a client that takes no datagrams is offered none, and a WebSocket has none" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{ .offered = false });
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    _ = try r.request(&chatTo("/sizes"), false);
+    try r.until(&c.said, 1);
+    c.go.store(1, .release);
+    try r.until(&c.said, 2);
+    try testing.expectEqual(0, c.most.load(.acquire));
+    try testing.expectEqual(@intFromError(error.Unsupported), c.result.load(.acquire));
+    c.go.store(100, .release);
+    var ws = chat_fields;
+    ws[1].value = "websocket";
+    c.websocket_has.store(true, .release);
+    const id = try r.request(&ws, false);
+    try r.run();
+    try testing.expect(!c.websocket_has.load(.acquire));
+    try testing.expect(r.seen(id).heads != 0);
+}
+
+test "datagrams that were read, or whose request is over, are off what the connection holds" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    _ = try r.request(&chatTo("/read"), false);
+    try r.until(&c.said, 1);
+    r.h.t(.server).datagrams_in = &.{ "\x00four", "\x00sixsix" };
+    for (0..4) |_| _ = try r.turn();
+    c.go.store(1, .release);
+    try r.until(&c.said, 2);
+    try testing.expectEqual(@as(u64, 6), r.conn.queued().unread);
+    c.go.store(2, .release);
+    try r.run();
+    try testing.expectEqual(@as(u64, 0), r.conn.queued().unread);
+}
+
+test "a wait for a datagram ends when the client gives the request up, and nothing is sent for it after" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    const id = try r.request(&chatTo("/wait"), false);
+    try r.until(&c.said, 1);
+    c.go.store(1, .release);
+    for (0..4) |_| _ = try r.turn();
+    r.h.ses(.client).abort(r.h.t(.client), id, code.request_cancelled);
+    try r.until(&c.said, 2);
+    try testing.expectEqual(@intFromError(error.Closed), c.result.load(.acquire));
+}
+
+test "over the bound of a connection the oldest datagram goes, whichever request it is of" {
+    // Which of the two requests gets what, in the order of arrival.
+    for ([_][3]u8{ .{ 1, 0, 0 }, .{ 0, 1, 1 } }) |order| {
+        var r: Rig(StreamsTransport) = undefined;
+        try r.init(.{ .options = .{ .handler = idle, .connect_protocols = &.{"chat"}, .datagrams = .{ .connection_octets = 12 } }, .max_handlers = 1 });
+        defer r.deinit();
+        r.auto = false;
+        try r.run();
+        var ids: [2]StreamId = undefined;
+        for (&ids) |*id| id.* = try r.request(&chat_fields, false);
+        try r.run();
+        var wire: [3][7]u8 = undefined;
+        var list: [3][]const u8 = undefined;
+        for (order, &wire, &list, 0..) |to, *w, *l, i| {
+            w.* = @splat('a' + @as(u8, @intCast(i)));
+            w[0] = to;
+            l.* = w;
+        }
+        r.h.t(.server).datagrams_in = &list;
+        for (0..3) |_| _ = try r.turn();
+        var octets: [2]usize = @splat(0);
+        for (r.conn.outs.items) |o| if (o.dg) |d| {
+            octets[@intCast(o.id / 4)] = d.in.octets;
+        };
+        var want: [2]usize = @splat(0);
+        for (order[1..]) |to| want[to] += 6;
+        try testing.expectEqualSlices(usize, &want, &octets);
+        try testing.expectEqual(@as(u64, 12), r.conn.queued().unread);
+        r.auto = true;
+        try r.run();
+    }
+}

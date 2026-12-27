@@ -50,6 +50,8 @@ pub const StreamsTransport = struct {
     /// Datagrams are what a test says: nothing of them crosses the pair.
     datagram_max: ?usize = null,
     datagrams_in: []const []const u8 = &.{},
+    /// How many more it takes before it says that its queue is full.
+    datagram_room: u32 = std.math.maxInt(u32),
     /// The last one that was sent, and how many were.
     datagram_out: [64]u8 = undefined,
     datagram_out_len: usize = 0,
@@ -75,6 +77,8 @@ pub const StreamsTransport = struct {
     pub fn sendDatagram(t: *StreamsTransport, bytes: []const u8) transport.DatagramError!void {
         const most = t.datagram_max orelse return error.Unsupported;
         if (bytes.len > most or bytes.len > t.datagram_out.len) return error.TooLarge;
+        if (t.datagram_room == 0) return error.QueueFull;
+        t.datagram_room -= 1;
         @memcpy(t.datagram_out[0..bytes.len], bytes);
         t.datagram_out_len = bytes.len;
         t.datagrams_sent += 1;

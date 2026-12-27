@@ -1094,6 +1094,22 @@ test "what a handler may leave and will take counts for all until it has a threa
     }
 }
 
+test "a handler the dispatcher does not take leaves nothing laid aside for it" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        x.shared.allowance.store(8 * mib, .monotonic);
+        r.tasks.full = 1;
+        _ = try r.request(&to("/ok"), true);
+        try r.run();
+        try testing.expectEqual(@as(u32, 1), r.tasks.refused);
+        try testing.expectEqual(@as(usize, 0), x.shared.soon.load(.monotonic));
+        try r.empty();
+    }
+}
+
 const Late = struct {
     var go: std.atomic.Value(u32) = .init(0);
     var began: std.atomic.Value(u32) = .init(0);
