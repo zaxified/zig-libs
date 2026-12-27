@@ -521,3 +521,29 @@ test "sections waiting for the same count are unblocked in the order they came" 
         list.deinit(gpa);
     }
 }
+
+test "incremental: a second finish after a result is StreamCancelled" {
+    var d = try make(.{ .max_table_capacity = 220 }, &b2);
+    defer d.deinit();
+    const section = hex("03811011");
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    _ = try r.feed(&section);
+    var got = (try r.finish()).fields;
+    got.deinit(gpa);
+    try testing.expectError(error.StreamCancelled, r.finish());
+    try testing.expectEqual(@as(usize, 0), try r.feed(&section));
+    try testing.expectError(error.StreamCancelled, r.finish());
+
+    // The same after `blocked`: the decoder holds the section, not the reader.
+    var waits: Decoder = .init(gpa, .{ .max_table_capacity = 220 });
+    defer waits.deinit();
+    var b = try waits.sectionReader(4, section.len);
+    defer b.deinit();
+    _ = try b.feed(&section);
+    try testing.expectEqual(@as(u64, 2), (try b.finish()).blocked);
+    try testing.expectError(error.StreamCancelled, b.finish());
+    try testing.expectEqual(@as(usize, 0), try b.feed(&section));
+    try testing.expectEqual(@as(usize, 1), waits.blockedCount());
+    try testing.expectEqual(section.len - 2, waits.blocked_bytes);
+}

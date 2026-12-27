@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-23 · mutation 2026-12-27 (228/245, 17 eq) · src e5b1bae09014c516
 
-**Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract)
+**Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract) · 2026-12-27: panic sweep of the 12-25/26 additions with seeded values (`bind`, `adopt` over descriptors of every kind, `wrap`, `send`, `trySend`, `sendMany`, `trySendMany`, `tryReceive`, `receive`, `takeQueued`, `takeErrors`, `decodeQueued`, `Outgoing.dscp`; 6,000 seeds, 600 in every test run), no panic
 
 **Performance:** ref 1.09× quinn-udp 0.6.3 · fastest ref (measured 2026-12-23)
 
