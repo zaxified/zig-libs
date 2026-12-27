@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — Tests only: the simulation counted octets to an address as too many when the answer that proved it had come from another one. The endpoint was right (RFC 9000 §8.2.3).
 - **2026-12-27** — **The ceiling (not yet released) closes nobody for less than a 32nd of it (`Ceiling.closes_from`), nor while what is too much goes down by itself.** Before, uploads were closed for octets that were on their way back. The first closing comes 3 to 10 ms after the ceiling was passed; `nextTimeout` names that moment.
 - **2026-12-27** — **ADDED (the ceiling, not yet released): `Ceiling.Shared.soon`,** octets an owner will need and does not hold yet. They make the allowance smaller, ask nobody and close nobody. And nobody is closed any more when all that is unread together would not bring the endpoint below its ceiling.
 - **2026-12-27** — **ADDED: what an owner lets wait counts against the ceiling.** `Connection.Beside.waiting` (it takes at most half of the 16 KiB laid aside, and the peer gets less credit for it: `Streams.waits`) and `Beside.spare`, what the owner can give back: above the ceiling (`Ceiling.Shared.over`) it has a turn for that before anybody is closed.

@@ -237,6 +237,41 @@ test "endpoint: a client that proved another host gets a token for it, with anot
     try testing.expect(!r.clientOf(n).isOver());
 }
 
+test "endpoint: an answer that comes from a third address proves the one that was asked, and what goes there then is not too much" {
+    // With 2 the limit is one of octets on the wire, and a question that comes back to an address weighs 1200.
+    for ([_]u8{ 1, 2, 3 }) |factor| {
+        var r: Rig = try .init(.{ .book = true, .server_connection = patient, .client_connection = patient, .server = .{ .connection = undefined, .server = true, .unix_at_zero = 0, .unproved_factor = factor } });
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const c = only(r.server());
+        r.t.rebind(0, .host);
+        const second_home = r.t.hosts[1].outside;
+        speak(&r, n);
+        // Until what the client says to the question is in the air.
+        const heard_at = search: for (0..200) |_| {
+            try r.t.run(ms / 2);
+            const p = (try r.t.book.?.page(&second_home)).*;
+            if (!p.heard) continue;
+            for (r.t.air.items) |f| if (f.from.eql(&second_home) and f.seq > p.heard_at) break :search p.heard_at;
+        } else return error.NoAnswer;
+        // Its NAT takes another port for it, before it is through.
+        r.t.rebind(0, .port);
+        for (r.t.air.items) |*f| if (f.from.eql(&second_home) and f.seq > heard_at) {
+            f.from = r.t.hosts[1].outside;
+            f.proves = false;
+        };
+        try testing.expect(c.path.remote.eql(&second_home) and !c.path.validated);
+        try testing.expect(!(try r.t.book.?.page(&second_home)).proved);
+        const before = c.stats.paths_validated;
+        try r.t.run(2 * second);
+        try testing.expect((try r.t.book.?.page(&second_home)).proved);
+        try testing.expect(c.stats.paths_validated > before and c.path.remote.eql(&r.t.hosts[1].outside) and c.path.validated);
+        try testing.expect(!r.clientOf(n).isOver());
+        try auditAll(&r);
+    }
+}
+
 test "endpoint: a token names an address that was proved, never one from where the handshake only seemed to end" {
     var r: Rig = try .init(.{ .client_connection = patient });
     defer r.deinit();

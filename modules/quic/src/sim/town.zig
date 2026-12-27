@@ -489,6 +489,8 @@ const Flight = struct {
     ecn: quic.Ecn,
     /// From a client that had heard the server at this address.
     proves: bool = false,
+    /// The host it is of, wherever it seems to come from. With a book only.
+    by: ?u8 = null,
     bytes: []u8,
 
     fn order(_: void, a: Flight, b: Flight) std.math.Order {
@@ -695,8 +697,9 @@ pub const Town = struct {
         const own = try t.gpa.dupe(u8, bytes);
         errdefer t.gpa.free(own);
         t.seq += 1;
-        const proves = if (t.book) |*b| t.hostAt(from) != null and (try b.page(&from)).heard else false;
-        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .proves = proves, .bytes = own });
+        const h = if (t.book != null) t.hostAt(from) else null;
+        const proves = if (h != null) (try t.book.?.page(&from)).heard else false;
+        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .proves = proves, .by = if (h) |x| @intCast(x - t.hosts.ptr) else null, .bytes = own });
     }
 
     fn hostAt(t: *Town, a: Address) ?*Host {
@@ -760,7 +763,7 @@ pub const Town = struct {
                 }
                 continue;
             };
-            if (first.proves or h != &t.hosts[0]) try t.arrived(&first);
+            try t.arrived(&first);
             var buf: [16 * 1500]u8 = undefined;
             var len = first.bytes.len;
             @memcpy(buf[0..len], first.bytes);
@@ -770,7 +773,7 @@ pub const Town = struct {
                 if (g.at > t.now or !g.from.eql(&first.from) or !g.to.eql(&first.to) or g.bytes.len > first.bytes.len or g.ecn != first.ecn or g.bytes.len == 0) break;
                 const x = t.air.pop().?;
                 defer t.gpa.free(x.bytes);
-                if (x.proves) try t.arrived(&x);
+                try t.arrived(&x);
                 if (!std.mem.eql(u8, x.bytes[0..@min(9, x.bytes.len)], first.bytes[0..@min(9, x.bytes.len)])) t.mixed_batches += 1;
                 @memcpy(buf[len..][0..x.bytes.len], x.bytes);
                 len += x.bytes.len;
@@ -791,7 +794,16 @@ pub const Town = struct {
         const b = if (t.book) |*x| x else return;
         if (f.to.eql(&t.hosts[0].address)) {
             if (f.proves) (try b.page(&f.from)).proved = true;
-        } else if (f.from.eql(&t.hosts[0].address)) (try b.page(&f.to)).heard = true;
+            if (f.by) |k| t.answered(k, f.seq);
+        } else if (f.from.eql(&t.hosts[0].address)) (try b.page(&f.to)).hears(t.seq);
+    }
+
+    /// Number `seq`, which host `k` sent, is there: it may answer whatever came to it before, at any address it had.
+    pub fn answered(t: *Town, k: u8, seq: u64) void {
+        if (k == 0) return;
+        for (t.book.?.pages.items) |*p| if (p.heard and p.heard_at < seq and t.hostOnce(p.addr) == &t.hosts[k]) {
+            p.proved = true;
+        };
     }
 
     pub fn receive(t: *Town, w: *Worker, batch: *endpoint.Batch, handed: bool) anyerror!void {

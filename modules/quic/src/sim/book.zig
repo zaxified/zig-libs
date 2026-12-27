@@ -29,8 +29,16 @@ pub const Page = struct {
     out_count: u64 = 0,
     /// Something of the server's arrived there, at its client.
     heard: bool = false,
-    /// A datagram that left there after that has arrived. Before it nobody can know that anybody is there.
+    /// The number of the newest datagram in the air at that moment (`Town.seq`).
+    heard_at: u64 = 0,
+    /// A datagram that left there after that has arrived, or one that this client sent after that from elsewhere: an answer proves
+    /// the address its question went to, whatever way it comes (RFC 9000 §8.2.3). Before it nobody can know that anybody is there.
     proved: bool = false,
+
+    pub fn hears(p: *Page, at: u64) void {
+        if (!p.heard) p.heard_at = at;
+        p.heard = true;
+    }
 
     pub fn received(p: *Page, len: usize) void {
         p.in += len;

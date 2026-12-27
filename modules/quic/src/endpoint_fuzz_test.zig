@@ -97,7 +97,7 @@ fn Run(comptime S: type) type {
         handles_n: usize = 0,
         ids: [16]struct { w: *Worker, id: endpoint.WaitingId } = undefined,
         ids_n: usize = 0,
-        saved: [6]struct { from: Address, to: Address, proves: bool, len: usize, bytes: [1500]u8 } = undefined,
+        saved: [6]struct { from: Address, to: Address, proves: bool, by: ?u8, seq: u64, len: usize, bytes: [1500]u8 } = undefined,
         saved_n: usize = 0,
 
         fn worker(r: *Self) *Worker {
@@ -181,6 +181,8 @@ fn Run(comptime S: type) type {
                     x.from = f.from;
                     x.to = f.to;
                     x.proves = f.proves;
+                    x.by = f.by;
+                    x.seq = f.seq;
                     x.len = f.bytes.len;
                     @memcpy(x.bytes[0..x.len], f.bytes);
                     // Or it comes from elsewhere, and only from there.
@@ -212,8 +214,11 @@ fn Run(comptime S: type) type {
             if (r.t.book) |*b| {
                 if (h != &r.t.hosts[0]) {
                     // It may be the first that its client hears of the server.
-                    if (x.from.eql(&r.t.hosts[0].address)) (try b.page(&x.to)).heard = true;
-                } else if (x.proves and from.eql(&x.from)) (try b.page(&from)).proved = true;
+                    if (x.from.eql(&r.t.hosts[0].address)) (try b.page(&x.to)).hears(r.t.seq);
+                } else {
+                    if (x.proves and from.eql(&x.from)) (try b.page(&from)).proved = true;
+                    if (x.by) |k| r.t.answered(k, x.seq);
+                }
             }
             try r.arrive(w, from, bytes[0..len], 0);
         }
