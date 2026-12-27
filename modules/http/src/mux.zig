@@ -558,6 +558,9 @@ pub const Job = struct {
     /// it runs, null while it stands.
     arrived: u64 = 0,
     base: u64 = 0,
+    /// Of `arrived`, those of a frame of this stream that is not whole yet
+    /// (HTTP/2).
+    begun: usize = 0,
     waited: u64 = 0,
     runs: ?u64 = null,
     /// Its handler waits for octets of the body. Set only for a session with

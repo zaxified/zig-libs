@@ -1616,6 +1616,7 @@ const Timed = struct {
     fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         const t: *Timed = @ptrCast(@alignCast(req.context.?));
         if (std.mem.eql(u8, req.path, "/work")) clock_ns += hour;
+        if (std.mem.eql(u8, req.path, "/early")) return;
         if (std.mem.eql(u8, req.path, "/count") or std.mem.eql(u8, req.path, "/read") or std.mem.eql(u8, req.path, "/work"))
             return rw.writer().print("{d}", .{try req.reader().discardRemaining()});
         const some = std.mem.eql(u8, req.path, "/some");
@@ -1835,6 +1836,36 @@ test "mux: over HTTP/2 the time of a body is the time somebody waits for it and 
         };
         try testing.expectEqualStrings("3: ", try T.answers(arena, shut, held, &.{3}));
     }
+}
+
+test "mux: over HTTP/2 the end of a frame of a stream we reset is not counted against the next stream" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    const long = comptime T.data(1, 30, false);
+    // Its handler answers without reading, a part of the frame is here. Default limits.
+    const early: []const T.Step = &.{
+        .{ .send = T.hello ++ T.open(1, "POST", "/early", false) ++ long[0..19] },
+        .{ .send = long[19..] ++ T.open(3, "POST", "/count", false) ++ T.data(3, 1, true) },
+    };
+    try testing.expectEqualStrings("3: :status=200 content-length=1 | 1 | end", try T.answersOf(arena, .{}, early, &.{3}, false));
+}
+
+test "mux: over HTTP/2 the end of a frame of a body that was late is not counted against the next stream" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    const long = comptime T.data(1, 30, false);
+    const late: []const T.Step = &.{
+        .{ .send = T.hello ++ T.open(1, "POST", "/count", false) },
+        .{ .send = long[0..10] },
+        .{ .after = T.second, .send = long[10..11] },
+        .{ .send = long[11..] ++ T.open(3, "POST", "/count", false) ++ T.data(3, 1, true) },
+    };
+    const limits: h2_server.Limits = .{ .body_timeout = T.second, .body_rate = 10 };
+    try testing.expectEqualStrings("1: reset canceled, 3: :status=200 content-length=1 | 1 | end", try T.answersOf(arena, limits, late, &.{ 1, 3 }, false));
 }
 
 test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeout" {
