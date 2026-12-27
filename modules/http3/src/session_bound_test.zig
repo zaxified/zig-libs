@@ -170,6 +170,8 @@ pub const Counting = struct {
     inner: std.mem.Allocator,
     held: usize = 0,
     peak: usize = 0,
+    /// Blocks asked for.
+    calls: usize = 0,
 
     pub fn allocator(c: *Counting) std.mem.Allocator {
         return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -182,6 +184,7 @@ pub const Counting = struct {
         const c: *Counting = @ptrCast(@alignCast(p));
         const got = c.inner.rawAlloc(n, a, ra) orelse return null;
         c.moved(0, n);
+        c.calls += 1;
         return got;
     }
     fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
@@ -973,6 +976,43 @@ test "no memory, at every step" {
                 try testing.expect(index < 500);
             }
         }
+    }
+}
+
+test "the headers of many DATA frames share one block, and none stays" {
+    const data: [70_000]u8 = @splat('d');
+    inline for (both) |T| {
+        var counting: Counting = .{ .inner = gpa };
+        var h: Harness(T) = undefined;
+        var config: T.Config = .{};
+        config.stream_buffer = 48 * 1024;
+        config.connection_buffer = 128 * 1024;
+        if (@hasField(T.Config, "luck")) config.luck = false;
+        try h.init(gpa, .{ .client = null, .session_gpa = counting.allocator(), .config = config });
+        defer h.deinit();
+        _ = try h.control(.client);
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try rawRequest(T, &h, try head(&bytes, &get), true);
+        const s = h.ses(.server);
+        try s.sendHead(h.t(.server), id, &ok, false, h.now);
+        try h.run();
+        const before = counting;
+        var at: usize = 0;
+        var turns: usize = 0;
+        var most: usize = 0;
+        while (at < data.len) : (turns += 1) {
+            try testing.expect(turns < 100);
+            const calls = counting.calls;
+            const n = try s.sendData(h.t(.server), id, data[at..], false, h.now);
+            try testing.expect(counting.calls - calls <= 1);
+            most = @max(most, n);
+            at += n;
+            try h.run();
+        }
+        // Some call wrote more than one header.
+        try testing.expect(most > 16 * 1024);
+        try testing.expectEqual(before.held, counting.held);
     }
 }
 

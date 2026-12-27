@@ -1686,15 +1686,8 @@ pub fn Session(comptime T: type) type {
         fn flush(s: *Self, q: *T, st: *Stream) void {
             if (st.write_over or st.waiting or s.closed != null) return;
             if (st.out.items.len != 0) {
-                const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| switch (err) {
-                    error.OutOfMemory => return s.outOfMemory(q),
-                    error.Stopped, error.UnknownStream => return s.stoppedByWrite(q, st),
-                    else => return wait(st),
-                };
-                st.out_at += n;
-                if (st.out_at < st.out.items.len) return wait(st);
+                if (!s.writeOut(q, st)) return;
                 st.out.clearAndFree(s.gpa);
-                st.out_at = 0;
             }
             if (st.fin_wanted and !st.fin_sent and st.data_left == 0) {
                 q.finish(st.id) catch |err| switch (err) {
@@ -1703,6 +1696,26 @@ pub fn Session(comptime T: type) type {
                 };
                 st.fin_sent = true;
             }
+        }
+
+        /// Writes `st.out`. True: all of it; the block stays, for another frame header.
+        fn writeOut(s: *Self, q: *T, st: *Stream) bool {
+            const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| {
+                switch (err) {
+                    error.OutOfMemory => s.outOfMemory(q),
+                    error.Stopped, error.UnknownStream => s.stoppedByWrite(q, st),
+                    else => wait(st),
+                }
+                return false;
+            };
+            st.out_at += n;
+            if (st.out_at < st.out.items.len) {
+                wait(st);
+                return false;
+            }
+            st.out.clearRetainingCapacity();
+            st.out_at = 0;
+            return true;
         }
 
         /// The transport refused our octets: the peer stopped them, or the stream is gone already.
@@ -1821,6 +1834,8 @@ pub fn Session(comptime T: type) type {
             if (!st.head_sent) return error.InvalidMessage;
             if (end and bytes.len < st.data_left) return error.FrameOwed;
             s.flush(q, st);
+            // One block for all frame headers of the call.
+            defer if (st.out.items.len == 0) st.out.clearAndFree(s.gpa);
             var done: usize = 0;
             while (done < bytes.len and st.out.items.len == 0 and !st.write_over) {
                 if (st.data_left == 0) {
@@ -1832,7 +1847,7 @@ pub fn Session(comptime T: type) type {
                         break;
                     };
                     st.data_left = n;
-                    s.flush(q, st);
+                    if (!st.waiting and s.closed == null) _ = s.writeOut(q, st);
                     continue;
                 }
                 const want: usize = @intCast(@min(bytes.len - done, st.data_left));
