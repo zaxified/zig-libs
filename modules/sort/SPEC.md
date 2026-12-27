@@ -10,7 +10,7 @@ Purpose, API and use: [README.md](README.md).
 
 **Ahead:** feature — a stable sort without an allocator: `stableBuffer` sorts on caller scratch and `stable` returns `error.OutOfMemory`; Rust's `slice::sort` lives in `alloc`, aborts the process when the allocation fails and does not exist at all under `no_std` without an allocator (tests "stable matches std.sort.block exactly" `.min_buffer`, "stable reports OutOfMemory") (measured 2026-10-25)
 
-**Audit:** review 2026-10-30 · mutation 2026-10-30 (125/199, 74 eq) · src 859e421b72c1c0d5
+**Audit:** review 2026-10-30 · mutation 2026-12-27 (143/225, 82 eq) · src 6c55de900f4363d0
 
 **Hardening:** fuzz 2026-10-25 (8×200 000 seeds, reach 100 %) · ct n/a — sorts caller data by a caller comparator; no secret is held, and the comparison sequence depends on the data by design · panic 2026-10-30 (sweep + blind review: stableBuffer empty-items overlap false positive fixed; delta audit 1/1)
 
@@ -194,6 +194,12 @@ anchor.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Bench:** `zig build bench-sort` (`tools/bench.zig`, with the Rust and C++ sides under `tools/`; JCC-mitigated
   builds, see `tools/README.md`); the figures are the card's Performance line and the README table.
+- **Delta mutation (2026-12-27, the head-and-tail merge added since the last run):** 26 mutants on the path in
+  `sort` and on `mergeInPlace`, 18 killed, 8 equivalent, all cost-only: taking the path for a short head (quadratic
+  time, a recursion level per head), merging two parts that are already in order, `<` for `<=` against the buffer's
+  size, and the choice of which side to halve and where (any split point is a correct one). One new test calls
+  `mergeInPlace` directly with a value past the end that the comparator counts: it kills the two mutants that read
+  one element past `len`.
 
 ## What is deliberately not done
 
