@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — golang.org/x/time v0.15.0 `rate`, the reference, gives a reservation's tokens back AGAIN on every repeated `CancelAt`: burst 3 at 1/s, `AllowN(t0, 3)`, `ReserveN(t0, 3)`, then the same reservation cancelled ten times with an `AllowN(t0, 3)` after each admitted 30 events at one instant against a burst of 3 (`tools/lead_probe`); this module zeroes a cancelled reservation, so a second cancel is a no-op (test "TokenBucket: reserveNAt honours max_wait; a second cancel is a no-op (deliberate x/time/rate divergence)") (measured 2026-10-24)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-23 (269/288, 19 eq) · src fe0e7cdf5832829a
+**Audit:** review 2026-11-12 · mutation 2026-12-27 (289/309, 20 eq) · src c5c89991ee0965eb
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — token-bucket rate limit (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator sweep of every pub entry point: no data-reachable panic; `TokenBucket` config and a missing middleware/`on_connect` context are checked panics)
 
@@ -188,6 +188,12 @@ reports an all-green run with that suite missing. No interop step; the oracle is
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 1 mutants, 1 killed, 0 equivalent, 0 open. Source `ecba7375c78704ed` → `dbf2c7cf662ad95b`.
 
 **Source re-pin 2026-12-23 (no run, `dbf2c7cf662ad95b` → `fe0e7cdf5832829a`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.
+
+**Delta mutation 2026-12-27** (the store as an array hash map: the entry and lookup contexts, `deinit`,
+`setConfigAt`, `keyCount`, `removeEntry` and the guards that read the store's size), ReleaseSafe, schemata:
+21 mutants, 20 killed, 1 unobservable, 0 open. Unobservable: dropping the check of `setConfigAt` shows only as a
+missing panic, and a test cannot catch one. New test: two keys whose 32-bit stored hashes collide keep a bucket
+each.
 
 ## Performance
 

@@ -2768,3 +2768,29 @@ test "Limiter: keys that come and go leave no dead slot in the store" {
     // The newest key is tracked, and known: its bucket is spent.
     try testing.expect(!l.allowAt("k9999", 0).allowed);
 }
+
+test "Limiter: two keys whose stored hashes collide keep a bucket each" {
+    // The store keeps 32 bits of the hash, so some pair of 2^18 keys collides.
+    const hash_key: keyedhash.Key = .{ .bytes = @splat(0x3c) };
+    var seen: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer seen.deinit(testing.allocator);
+    var a_buf: [16]u8 = undefined;
+    var b_buf: [16]u8 = undefined;
+    var i: u32 = 0;
+    const first: u32 = while (i < 1 << 20) : (i += 1) {
+        const h: u32 = @truncate(hash_key.hash(try std.mem.print(&b_buf, "k{d}", .{i})));
+        const gop = try seen.getOrPut(testing.allocator, h);
+        if (gop.found_existing) break gop.value_ptr.*;
+        gop.value_ptr.* = i;
+    } else return error.TestUnexpectedResult;
+    const a = try std.mem.print(&a_buf, "k{d}", .{first});
+    const b = try std.mem.print(&b_buf, "k{d}", .{i});
+
+    var l: Limiter = .init(testing.allocator, .{ .rate_per_s = 1, .burst = 1, .hash_key = hash_key, .key = .forwarded_ip });
+    defer l.deinit();
+    try testing.expect(l.allowAt(a, 0).allowed);
+    try testing.expect(l.allowAt(b, 0).allowed);
+    try testing.expectEqual(@as(usize, 2), l.keyCount());
+    try testing.expect(!l.allowAt(a, 0).allowed);
+    try testing.expect(!l.allowAt(b, 0).allowed);
+}
