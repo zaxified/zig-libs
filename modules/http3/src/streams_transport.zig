@@ -59,6 +59,15 @@ pub const StreamsTransport = struct {
     /// What `info` says: a test writes it.
     figures: quic.connection.Info = .{ .rtt = null, .congestion_window = 0, .bytes_in_flight = 0, .slow_start_threshold = null, .max_datagram = 1200, .stats = .{} },
 
+    /// What `held` says: a test writes it.
+    octets_held: u64 = 0,
+    /// What `sendProgress` says of every stream, if a test writes it.
+    says: ?transport.SendProgress = null,
+
+    pub fn held(t: *const StreamsTransport) u64 {
+        return t.octets_held;
+    }
+
     pub fn info(t: *const StreamsTransport) quic.connection.Info {
         return t.figures;
     }
@@ -169,6 +178,7 @@ pub const StreamsTransport = struct {
 
     pub fn sendProgress(t: *const StreamsTransport, id: StreamId) ?transport.SendProgress {
         if (t.close_code != null) return null;
+        if (t.says) |p| return p;
         const p = t.streams.sendProgress(id) orelse return null;
         return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .out_all = p.out_all, .waits = p.waits, .turns = p.turns };
     }

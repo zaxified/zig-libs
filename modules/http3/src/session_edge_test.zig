@@ -541,6 +541,9 @@ test "datagrams that break the rules: the connection or the request ends" {
         .{ .datagram = "", .closes = code.datagram_error },
         // A quarter stream id of 100: more streams than the peer may open.
         .{ .datagram = "\x40\x64", .closes = code.id_error },
+        // The largest quarter stream id there is, and the first number above it.
+        .{ .datagram = "\xcf\xff\xff\xff\xff\xff\xff\xff", .closes = code.id_error },
+        .{ .datagram = "\xd0\x00\x00\x00\x00\x00\x00\x00", .closes = code.datagram_error },
         // The largest a varint holds is above the largest quarter stream id.
         .{ .datagram = "\xff\xff\xff\xff\xff\xff\xff\xff", .closes = code.datagram_error },
     }) |case| {
@@ -564,6 +567,33 @@ test "datagrams that break the rules: the connection or the request ends" {
     try testing.expectEqual(code.datagram_error, h.seen(.server, id).failed.?);
     try testing.expectEqualStrings("", h.seen(.server, id).datagrams.items);
     try testing.expectEqual(null, h.end(.server).closed);
+}
+
+test "a write that finds the peer's stop before its event tells it, also at the end of a stream" {
+    var h: Harness(StreamsTransport) = undefined;
+    try h.init(gpa, .{ .client = null, .server = .{}, .config = .{ .stream_buffer = 2048 } });
+    defer h.deinit();
+    _ = try h.uni(.client, takes_none);
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &get, null), true);
+    h.end(.client).deaf = true;
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    // More than there is credit for and the transport keeps: the rest waits in the session.
+    const long: [8000]u8 = @splat('x');
+    try s.sendHead(q, id, &(ok ++ .{field("x", &long)}), true, h.now);
+    try h.run();
+    h.t(.client).stopSending(id, code.request_cancelled);
+    for (0..20) |_| _ = h.pair.step();
+    // The stream is asked again, and what the transport says of the stop stays with it for now.
+    s.handle(q, .{ .writable = id }, h.now);
+    const event = s.next(q, h.now) orelse return error.NotTold;
+    try testing.expectEqual(id, event.stopped.id);
+    try testing.expectEqual(null, s.next(q, h.now));
+    // It comes to nothing then.
+    try h.run();
+    try testing.expectEqual(null, h.seen(.server, id).stopped);
 }
 
 test "no datagram goes out for a request that has none, is finished, was stopped or was refused" {

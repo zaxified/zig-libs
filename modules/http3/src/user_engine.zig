@@ -263,15 +263,16 @@ const App = struct {
         const turn = h3.drive(&conn.*.carrier, now);
         // What a handler still has after `.done` is no longer the connection's to give back.
         comptime std.debug.assert(server.waiting_aside == quic.endpoint.Ceiling.aside);
-        if (a.counts) c.beside = if (turn == .done) .{} else blk: {
-            const x = h3.queued();
-            break :blk .{ .octets = @sizeOf(Peer) + conn.*.held.own.load(.monotonic), .unread = x.unread, .unsent = x.unsent, .waiting = std.math.lossyCast(u32, x.waiting), .spare = std.math.lossyCast(u32, x.spare) };
-        };
+        if (a.counts) c.beside = if (turn == .done) .{} else beside(@sizeOf(Peer) + conn.*.held.own.load(.monotonic), h3.queued());
         return switch (turn) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },
             .done => .done,
         };
+    }
+
+    fn beside(octets: u64, x: server.ServerConnection(Carrier).Queued) Connection.Beside {
+        return .{ .octets = octets, .unread = x.unread, .unsent = x.unsent, .waiting = std.math.lossyCast(u32, x.waiting), .spare = std.math.lossyCast(u32, x.spare) };
     }
 
     /// Before `h3` takes a request of it.
@@ -663,4 +664,56 @@ test "what goes through a connection's allocator counts for it and for all, and 
     try std.testing.expectEqual(@as(usize, 0), x.own.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 5), all.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
+}
+
+test "the endpoint is told what a connection holds, and each part of it by its name" {
+    const b = App.beside(1000, .{ .unread = 100, .unsent = 20, .waiting = 3, .spare = 1 << 40 });
+    try std.testing.expectEqual(Connection.Beside{ .octets = 1000, .unread = 100, .unsent = 20, .waiting = 3, .spare = std.math.maxInt(u32) }, b);
+}
+
+test "a client there is no memory for is refused, and `Admission.gone` has its token back" {
+    const Door = struct {
+        given: u32 = 0,
+        back: ?*anyopaque = null,
+
+        fn admit(ctx: ?*anyopaque, _: usize, _: *const serve.Admission.Client) serve.Admission.Verdict {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            d.given += 1;
+            return .{ .accept = .{ .token = d } };
+        }
+
+        fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(worker == 7 and d.back == null);
+            d.back = token;
+        }
+    };
+    var door: Door = .{};
+    var a: App = undefined;
+    a.gpa = std.testing.failing_allocator;
+    a.index = 7;
+    a.counts = false;
+    a.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
+    var in: quic.endpoint.Incoming = undefined;
+    in.remote = .{ .ip4 = .loopback(443) };
+    in.validated = .no;
+    try std.testing.expect(a.incoming(&in) == .refuse);
+    try std.testing.expectEqual(1, door.given);
+    try std.testing.expectEqual(@as(?*anyopaque, &door), door.back);
+}
+
+test "a configuration of a connection has early data only with tickets of its own" {
+    var a: App = undefined;
+    const early: tlsserver.server.EarlyData = undefined;
+    const tickets: tlsserver.Tickets = undefined;
+    a.tls.early_data = &early;
+    a.tls.alpn_protocols = &.{"h3"};
+    a.tls.quic = null;
+    var own: tlsserver.Config = undefined;
+    own.tickets = null;
+    // Not read here: whoever gives it gives it for TCP too.
+    own.early_data = &early;
+    try std.testing.expectEqual(null, a.configure(&own).early_data);
+    own.tickets = &tickets;
+    try std.testing.expectEqual(@as(@TypeOf(own.early_data), &early), a.configure(&own).early_data);
 }

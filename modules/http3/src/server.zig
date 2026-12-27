@@ -764,7 +764,7 @@ pub fn ServerConnection(comptime T: type) type {
             defer c.gate.unlock();
             // Nobody is left who would read it.
             const job = c.jobs.getPtr(id) orelse return;
-            if (o.ended or o.detached) return;
+            if (o.ended) return;
             const d = c.dgrams(o) orelse return;
             var bounds = c.opts.datagrams.?;
             // Who knows when a handler comes for it: a few are kept until then.
@@ -1213,7 +1213,6 @@ pub fn ServerConnection(comptime T: type) type {
             const gone = job.owed -| keep;
             job.owed -= gone;
             c.unread_total -= gone;
-            if (c.reads_wait and gone != 0) c.readOn();
         }
 
         fn giveUp(c: *Self, q: *T, o: *Out, why: u62) void {
@@ -1372,11 +1371,13 @@ pub fn ServerConnection(comptime T: type) type {
             const each = c.stageCap();
             const own = handlerOwn(c.opts.response_buffer_size);
             const held = c.heldNow(q);
-            c.noteBegun();
-            if (held +| @min(@as(usize, c.most_handlers) *| each, c.opts.max_staged) +| c.most_handlers *| own <= allowance) {
+            c.noteBegun(q);
+            // Past `max_staged` each may still leave `min_share` (`roomUnder`).
+            const leaves = @min(@as(usize, c.most_handlers) *| each, c.opts.max_staged +| @as(usize, c.most_handlers) *| min_share);
+            if (held +| leaves +| c.most_handlers *| own <= allowance) {
                 most.* = c.most_handlers;
                 Core.dispatchReady(c);
-                return c.noteBegun();
+                return c.noteBegun(q);
             }
             // One by one from here, and none by a handler that returns: that one does not know what is held.
             defer most.* = 0;
@@ -1396,14 +1397,9 @@ pub fn ServerConnection(comptime T: type) type {
                 Core.dispatchReady(c);
                 const o = for (c.outs.items) |o| {
                     if (o.began == null) if (c.jobs.getPtr(o.id)) |job| if (job.dispatched) break o;
-                } else {
-                    // None was ready, or it could not begin and is refused.
-                    if (c.anyReady()) continue;
-                    return;
-                };
-                o.began = c.now;
+                } else return; // None was ready, or those that were could not begin and are refused.
+                c.note(q, o);
                 o.past = !within;
-                if (progressOf(q, o)) |p| c.taken = p.acked_all;
             }
             c.requests_wait = c.anyReady();
             // Also of one that ends before this turn does.
@@ -1415,14 +1411,19 @@ pub fn ServerConnection(comptime T: type) type {
             return false;
         }
 
-        /// It runs, and what it may leave has to be counted on.
         /// When handlers began. As long as some wait for a thread, all that have left nothing count as if they began now: which of
         /// them wait nobody says, and their first second has not begun.
-        fn noteBegun(c: *Self) void {
+        fn noteBegun(c: *Self, q: *const T) void {
             const wait = if (c.opts.soon) |x| x.queued_n != 0 else false;
             for (c.outs.items) |o| if (o.began == null or (wait and o.held == 0 and !o.fin)) if (c.jobs.getPtr(o.id)) |job| if (job.dispatched) {
-                o.began = c.now;
+                if (o.began == null) c.note(q, o) else o.began = c.now;
             };
+        }
+
+        /// The handler of `o` has begun.
+        fn note(c: *Self, q: *const T, o: *Out) void {
+            o.began = c.now;
+            if (progressOf(q, o)) |p| c.taken = p.acked_all;
         }
 
         /// `Dispatcher.spawn` under a ceiling, for each request that is handed over: also those a handler begins that returns.
@@ -1447,7 +1448,7 @@ pub fn ServerConnection(comptime T: type) type {
         fn handlersTake(c: *Self, q: *const T, each: usize, own: usize) u64 {
             var sum: u64 = 0;
             for (c.outs.items) |o| {
-                if (o.over) continue;
+                // Also of a request that was given up: what its handler has is there until it returns.
                 const job = c.jobs.getPtr(o.id);
                 if (job) |j| if (!j.dispatched) continue;
                 const lies = o.held + if (progressOf(q, o)) |p| p.given -| p.acked else 0;
@@ -1464,9 +1465,11 @@ pub fn ServerConnection(comptime T: type) type {
         }
 
         /// The next one past the allowance has to wait for it: until the client has its answer, or, when the handler takes its time,
-        /// has all there is of it.
-        fn stillPast(c: *const Self, q: *const T, o: *const Out) bool {
-            if (!o.past or o.over) return false;
+        /// has all there is of it. One that the client gave up is not over for that: its handler has the time of every other one to
+        /// return, or a client that asks and gives up at once would have as many as there may be.
+        fn stillPast(c: *Self, q: *const T, o: *const Out) bool {
+            if (!o.past) return false;
+            if (o.over) return c.jobs.contains(o.id) and c.now -| o.began.? < promise;
             if (c.inPromise(o) or o.held != 0) return true;
             const p = progressOf(q, o) orelse return false;
             return p.acked < p.given;
@@ -1873,7 +1876,8 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// The request of `o` while more of its body is to come that somebody will want. With the gate held.
         fn bodyDue(c: *Self, o: *const Out) ?*mux.Job {
-            if (c.body_timeout == 0 or o.read_over or o.over) return null;
+            // Also behind a response that is over: a handler may answer first and read on.
+            if (c.body_timeout == 0 or o.read_over) return null;
             const job = c.jobs.getPtr(o.id) orelse return null;
             if (job.over_cap or job.tunnel or (job.streaming and c.look_every == 0)) return null;
             return job;
@@ -1931,7 +1935,7 @@ pub fn ServerConnection(comptime T: type) type {
         /// so one octet now and then for each handler would else begin the clock of who waits anew. With the gate held.
         fn hungry(c: *Self) bool {
             for (c.outs.items) |o| {
-                if (o.over or o.read_over or o.more_body) continue;
+                if (o.read_over or o.more_body) continue;
                 const job = c.jobs.getPtr(o.id) orelse continue;
                 if (job.dispatched and job.streaming and (job.owed == 0 or o.last_in == c.now)) return true;
             }
@@ -2003,7 +2007,7 @@ pub fn ServerConnection(comptime T: type) type {
                 }
                 c.gate.unlock();
                 for ([_]?u64{ c.clockOf(o), body, if (late) c.now else null }) |k| if (k) |at| {
-                    if (c.now < at or o.over) continue;
+                    if (c.now < at or (o.over and o.read_over)) continue;
                     c.giveUp(q, o, code.request_cancelled);
                     any = true;
                 };
@@ -2374,7 +2378,7 @@ pub fn ServerConnection(comptime T: type) type {
             const o = c.find(id) orelse return;
             o.awaits = begins;
             const job = c.jobs.getPtr(id) orelse return;
-            if (!begins or o.look_at != null or job.tunnel or job.complete) return;
+            if (!begins or o.look_at != null or job.complete) return;
             // `rest` comes back at once while `roused`, and only `lookAtBodies` clears it, which runs with a rate.
             std.debug.assert(c.look_every != 0);
             c.roused = true;
@@ -2455,9 +2459,9 @@ fn unpack(bytes: []const u8, out: *[max_head_fields]qpack.Field) []const qpack.F
     return out[0..n];
 }
 
-/// `octets` in `time` nanoseconds are fewer than `rate` a second. None are, whatever the rate and the time.
+/// `octets` in `time` nanoseconds are fewer than `rate` a second.
 fn tooLittle(octets: u64, rate: u32, time: u64) bool {
-    return octets == 0 or @as(u128, octets) * second < @as(u128, rate) * time;
+    return @as(u128, octets) * second < @as(u128, rate) * time;
 }
 
 /// Octets of the first of the heads in `bytes`: up to the next `:status`.

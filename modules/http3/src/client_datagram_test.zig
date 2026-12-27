@@ -110,3 +110,31 @@ test "a side that does not ask for datagrams gets none, and capsules carry them 
     try run(true, false);
     try run(false, false);
 }
+
+test "a WebSocket has no datagrams, whatever the client and the server allow" {
+    var o: Origin = undefined;
+    var options = find.patient;
+    options.datagrams = .{};
+    try o.init(options, .{ .http2 = .alpn() }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    var echo: Echo = .{ .server = &s };
+    var served = h.plain(Echo.handler, &echo);
+    served.http.websocket = true;
+    served.http.connect_protocols = &.{"chat"};
+    served.http.datagrams = .{};
+    try h.begin(&s, gpa, served);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.address().getPort()});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+    for ([_][]const u8{ "WebSocket", "chat" }) |protocol| {
+        var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = protocol } });
+        defer res.deinit();
+        var up = res.upgraded().?;
+        _ = try up.reader().take(5);
+        try testing.expectEqual(std.mem.eql(u8, protocol, "chat"), o.h3.datagrams(&res) != null);
+        try testing.expect(up.finish(10_000));
+    }
+}

@@ -444,6 +444,71 @@ test "a push that there can never be room for is Overloaded, not WouldBlock" {
     try f.d.?.push(f.list[0].id, Feeds.octets[0 .. 16 * 1024]);
 }
 
+test "every open stream has room for 4 KiB whatever the others hold, or for its most if that is less" {
+    for ([_]u32{ 16 * 1024, 3000 }) |per| {
+        var f: Feeds = .{};
+        var r: Rig(StreamsTransport) = undefined;
+        // For the shorter ones there is less for all together than one of them may have.
+        try roomRig(&r, &f, per, if (per == 3000) 1000 else per);
+        defer r.deinit();
+        _ = try r.request(&harness.get, true);
+        try r.run();
+        const share = @min(per, server.min_share);
+        const d = f.d.?;
+        if (per != 3000) try d.push(f.list[0].id, Feeds.octets[0..per]);
+        try testing.expectEqual(share, d.writable(f.list[1].id));
+        try d.push(f.list[1].id, Feeds.octets[0..share]);
+        try testing.expectError(error.WouldBlock, d.push(f.list[1].id, "x"));
+    }
+}
+
+test "room is told once, for exactly what was refused, and to nobody who was not" {
+    var f: Feeds = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try roomRig(&r, &f, 5000, 1 << 20);
+    defer r.deinit();
+    const o = &f.list[0];
+    f.push(o, 4000);
+    try r.run();
+    try testing.expectEqual(@as(u32, 0), f.rooms);
+    f.push(o, 4000);
+    // As much as there will ever be room for.
+    f.push(o, 5000);
+    try testing.expectEqual(@as(u32, 1), f.refusals);
+    for (0..3) |_| try r.run();
+    try testing.expectEqual(null, f.bad);
+    try testing.expectEqual(@as(u32, 1), f.rooms);
+    f.push(o, 5000);
+    try testing.expectEqual(@as(u32, 1), f.refusals);
+    for (0..3) |_| try r.run();
+    try testing.expectEqual(null, f.bad);
+    try testing.expectEqual(@as(u32, 1), f.rooms);
+}
+
+test "a push that goes after all takes back what one refused before it had asked for" {
+    var shared: quic.endpoint.Ceiling.Shared = .{};
+    shared.allowance.store(40_000, .monotonic);
+    var f: Feeds = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try r.init(.{ .options = .{ .handler = Feeds.handler, .on_detached = Feeds.on, .on_detached_ctx = &f, .ceiling = &shared } });
+    defer r.deinit();
+    for (0..2) |_| _ = try r.request(&harness.get, true);
+    try r.run();
+    // A quarter of the allowance each. The other one asks for less than what goes in the end.
+    for (f.list[0..2], [_]u32{ 20_000, 30_000 }) |*o, n| {
+        f.push(o, 1);
+        f.push(o, n);
+    }
+    try testing.expectEqual(@as(u32, 2), f.refusals);
+    shared.allowance.store(1 << 30, .monotonic);
+    for (f.list[0..2]) |*o| try f.d.?.push(o.id, Feeds.octets[0..20_000]);
+    for (0..3) |_| try r.run();
+    // Only the one whose octets are still to come is told.
+    try testing.expectEqual(@as(u32, 1), f.rooms);
+    try testing.expectEqual(@as(u32, 0), f.list[1].wants);
+    try testing.expectEqual(@as(u32, 20_000), f.list[0].wants);
+}
+
 test "options: the largest datagram is within the queue's octets, and a queue of none is refused" {
     for ([_]bool{ true, false }) |good| {
         var o: find.Origin = undefined;
@@ -553,6 +618,9 @@ const Chat = struct {
         } else if (std.mem.eql(u8, req.path, "/read")) {
             var buf: [64]u8 = undefined;
             _ = try d.receive(&buf);
+            c.step();
+        } else if (std.mem.eql(u8, req.path, "/send")) {
+            c.outcome(d.send("x"));
             c.step();
         } else if (std.mem.eql(u8, req.path, "/wait")) {
             var buf: [64]u8 = undefined;
@@ -724,6 +792,43 @@ test "a wait for a datagram ends when the client gives the request up, and nothi
     r.h.ses(.client).abort(r.h.t(.client), id, code.request_cancelled);
     try r.until(&c.said, 2);
     try testing.expectEqual(@intFromError(error.Closed), c.result.load(.acquire));
+}
+
+test "nothing is sent behind the end of a response" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    const id = try r.request(&chatTo("/send"), false);
+    try r.until(&c.said, 1);
+    r.conn.gate.lock();
+    const ended = r.conn.sendEnd(@backingInt(id));
+    r.conn.gate.unlock();
+    try testing.expectEqual(.ok, ended);
+    c.go.store(1, .release);
+    try r.until(&c.said, 2);
+    try testing.expectEqual(@intFromError(error.Closed), c.result.load(.acquire));
+}
+
+test "a datagram for a request that was just given up is not kept" {
+    var r: Rig(StreamsTransport) = undefined;
+    try r.init(.{ .options = .{ .handler = idle, .connect_protocols = &.{"chat"}, .datagrams = .{} } });
+    defer r.deinit();
+    r.auto = false;
+    try r.run();
+    const id = try r.request(&chat_fields, false);
+    try r.run();
+    // Its handler has begun, and the owner has not heard of the end yet.
+    r.conn.gate.lock();
+    _ = r.conn.abort(@backingInt(id), .internal);
+    r.conn.gate.unlock();
+    const list = [_][]const u8{"\x00one"};
+    r.h.t(.server).datagrams_in = &list;
+    _ = r.drive();
+    try testing.expectEqual(@as(usize, 0), r.h.t(.server).datagrams_in.len);
+    try testing.expectEqual(@as(u64, 0), r.conn.queued().unread);
 }
 
 test "over the bound of a connection the oldest datagram goes, whichever request it is of" {

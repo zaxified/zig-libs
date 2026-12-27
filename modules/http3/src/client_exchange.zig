@@ -643,3 +643,34 @@ test "interim responses nobody took go with the exchange" {
     for (0..2) |_| try x.interims.append(gpa, .{ .fields = try gpa.alloc(Field, 1), .storage = try gpa.alloc(u8, 3) });
     x.unref();
 }
+
+test "datagrams go until the request has its end, and what came before the end of the response is still read" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var box: Mailbox = .{ .io = testing.io, .ctx = undefined, .nudge = struct {
+        fn nothing(_: *anyopaque) void {}
+    }.nothing };
+    const x = try gpa.create(Exchange);
+    x.* = .{ .gpa = gpa, .io = testing.io, .refs = .init(1), .box = &box, .datagrams = .{}, .datagram_max = 100 };
+    defer x.unref();
+    const d = x.datagramHandle().?;
+    try d.send("goes");
+    try testing.expectEqual(1, x.datagrams_out.len());
+    // The caller has left, has ended what he sends, or the server wants no more of it.
+    inline for (.{ "quit", "up_end", "up_closed" }) |over| {
+        @field(x, over) = true;
+        try testing.expectError(error.Closed, d.send("late"));
+        @field(x, over) = false;
+    }
+    try testing.expectEqual(1, x.datagrams_out.len());
+
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(null, try d.tryReceive(&buf));
+    x.datagrams_in.pushDropping(gpa, x.datagrams.?, "came", 0);
+    x.down_end = true;
+    try testing.expectEqualStrings("came", (try d.receive(&buf)).?);
+    // No more will come, so nobody waits for it.
+    try testing.expectEqual(null, try d.receive(&buf));
+    x.box = null;
+    try testing.expectError(error.Closed, d.send("late"));
+}

@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
+  its answer, and what a handler had of a request that was reset did not count. Now it holds up the next until its handler has returned or its first second is over, and what it has counts until it returns.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): where answers waited at `max_staged`, more handlers began at once than there was memory for.** Each may leave 4 KiB more past that, which the short way in `begin` did not count.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): what the client had acknowledged before a handler began by the short way was taken for room made since,** so one more began past the allowance.
+- **2026-12-28** — **Fix (server, `session.Limits.body_rate`, not yet released): a handler that answered first and read on had no clock for the body,** so a client that sent nothing more kept its thread for ever. Its read fails now and the client gets STOP_SENDING; the answer stays.
+- **2026-12-28** — **Fix (server): such a handler was also not seen as one that waits when requests without a handler had filled the shared window,** and with `unread_timeout` they did not give way to it.
 - **2026-12-27** — **ADDED (`Server`): `engine.user.share_ns`,** how long a turn is at each kind of its work while there is more (`quicio.Options.share_ns`): 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidOptions`.
 - **2026-12-27** — Under `connections.max_memory` (not yet released) an upload is closed no more for octets that are on their way back, nor for less than a 32nd of the ceiling (by `quic`).
 - **2026-12-27** — **Under `connections.max_memory` (not yet released) handlers that wait for a thread count for all connections:** 900 clients with 32 threads held 131.8 of 64 MiB, now at most 58.1 MB. And a download the client paused does not hold up its next request, as long as handlers and their answers are within half of the allowance.
