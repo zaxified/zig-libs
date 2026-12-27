@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-24 (2538/2629, 91 eq) · src bc96096dc026751b
+**Audit:** review 2026-12-23 · mutation 2026-12-28 (2854/3021, 96 eq) · src 4a96571494d384c7
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
 
@@ -1319,6 +1319,18 @@ of keys is judged in ReleaseFast, by the probes and by a search of the memory an
 
 **Mutation 2026-12-24, the lines changed after the review (51 mutants of `endpoint`, `connection_receive`, `connection_send` and `recovery`):** 51 killed, 0 open. A
 first pass left two, and each has a test now: the octets of `retry_from` as the reason for a Retry, and what the handshake of a client that waited holds already when its 0-RTT is weighed.
+
+**Mutation 2026-12-28, delta of the memory ceiling and the lines changed since (392 mutants of the changed code):** 316
+killed (one of them a hang), 5 equivalent, **71 not decided**: they survived the whole suite, or the tests written for
+this run, and nobody has worked through them. The new tests are about the ceiling (what counts as unread, what is
+nobody's, the order and the moment of closing, what is laid aside), the figure of unproved octets, and datagrams (their
+largest size in 0-RTT and after it, a refused 0-RTT, turns with stream data). Equivalent: a stale mark of who was asked
+last is cleared when that slot has its turn, and only puts the next round off (16); after a close the comparison with
+nothing runs into the 3 ms test, which answers the same (23); a turn given to a connection that is over only delays
+closing by that turn (31); without the pause after a fruitless look the look is made again, and finds the same (57); a
+closed connection's rank is never chosen, the lowest one chosen being 1 (61).
+No defect of the code was found. Not decided, mostly: connection paths, what a stream tells and when it wakes its
+writer, and single comparisons at a boundary.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
