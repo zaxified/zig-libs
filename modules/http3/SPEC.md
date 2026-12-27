@@ -8,9 +8,9 @@
 
 **Audit:** review 2026-12-25 · mutation 2026-12-23 (1295/1352, 56 eq) · src 4ab0139cf0157977
 
-**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
+**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
-**Performance:** ref 0.20–1.09× ngtcp2/nghttp3 1.20.0 · fastest ? (measured 2026-12-27)
+**Performance:** ref 0.20–1.07× ngtcp2/nghttp3 1.20.0 · fastest ? (measured 2026-12-27)
 
 
 **Model:** src/toy_test.zig:expected · src/socket_model.zig:SocketModel · src/session_fuzz_test.zig:fuzzSession
@@ -408,34 +408,34 @@ head 11 to 15 %).
 ### Performance
 
 `zig build bench-http3` (ReleaseFast): the server side against nghttp3 1.20.0, stream octets in, stream octets out, over a transport in memory. The header of
-`tools/bench.zig` says what each side does. Measured 2026-12-27 on an x86_64 workstation, on CPUs kept free of other work while two to four other jobs ran on
-the rest. Time of ours divided by nghttp3's: "before" is one run, "now" three. `_st`: static table only, the default; `_dyn`: a dynamic table both ways.
+`tools/bench.zig` says what each side does. Measured 2026-12-27 on an x86_64 workstation, on CPUs kept free of other work, the code of the
+same day with all repairs. Ours divided by nghttp3's, user-mode cycles: "before" is one run, "now" three for `Session` and one for `ServerConnection`. `_st`: static table only, the default; `_dyn`: a dynamic table both ways.
 
 | row | `Session` before | `Session` now | `ServerConnection` before | `ServerConnection` now |
 |---|---|---|---|---|
-| `get100_st` | 1.33 | 0.93 · 0.93 · 0.93 | 2.30 | 1.84 · 1.84 · 1.84 |
-| `get1k_st` | 1.34 | 0.93 · 0.93 · 0.93 | 2.35 | 1.87 · 1.86 · 1.87 |
-| `get64k_st` | 1.31 | 1.09 · 1.07 · 1.05 | 7.53 | 2.59 · 2.60 · 2.61 |
-| `post1k_st` | 1.39 | 0.97 · 0.97 · 0.97 | 2.60 | 2.10 · 2.10 · 2.10 |
-| `conc8_st` | 1.37 | 1.00 · 1.01 · 1.00 | 2.99 | 2.08 · 2.07 · 2.08 |
-| `start_st` | 0.20 | 0.20 · 0.20 · 0.20 | 0.30 | 0.30 · 0.30 · 0.30 |
-| `get100_dyn` | 1.32 | 0.79 · 0.79 · 0.79 | 2.56 | 1.95 · 1.95 · 1.95 |
-| `get1k_dyn` | 1.30 | 0.80 · 0.79 · 0.78 | 2.57 | 1.97 · 2.01 · 1.99 |
-| `get64k_dyn` | 1.34 | 1.00 · 1.00 · 0.98 | 8.47 | 2.76 · 2.79 · 2.75 |
-| `post1k_dyn` | 1.34 | 0.84 · 0.84 · 0.83 | 2.79 | 2.19 · 2.22 · 2.19 |
-| `conc8_dyn` | 1.43 | 0.93 · 0.94 · 0.93 | 3.62 | 2.39 · 2.37 · 2.37 |
-| `start_dyn` | 0.65 | 0.63 · 0.63 · 0.63 | 0.70 | 0.69 · 0.69 · 0.69 |
+| `get100_st` | 1.33 | 0.82 · 0.82 · 0.83 | 2.30 | 1.73 |
+| `get1k_st` | 1.34 | 0.83 · 0.82 · 0.83 | 2.35 | 1.78 |
+| `get64k_st` | 1.31 | 1.06 · 1.04 · 1.07 | 7.53 | 2.73 |
+| `post1k_st` | 1.39 | 0.87 · 0.87 · 0.88 | 2.60 | 2.03 |
+| `conc8_st` | 1.37 | 0.95 · 0.94 · 0.94 | 2.99 | 2.03 |
+| `start_st` | 0.20 | 0.20 · 0.20 · 0.20 | 0.30 | 0.31 |
+| `get100_dyn` | 1.32 | 0.80 · 0.80 · 0.81 | 2.56 | 1.97 |
+| `get1k_dyn` | 1.30 | 0.80 · 0.80 · 0.81 | 2.57 | 1.97 |
+| `get64k_dyn` | 1.34 | 1.05 · 1.03 · 1.05 | 8.47 | 2.93 |
+| `post1k_dyn` | 1.34 | 0.84 · 0.84 · 0.84 | 2.79 | 2.24 |
+| `conc8_dyn` | 1.43 | 0.97 · 0.96 · 0.97 | 3.62 | 2.46 |
+| `start_dyn` | 0.65 | 0.56 · 0.56 · 0.57 | 0.70 | 0.63 |
 
-- **`Session` is the like-for-like layer, and the card's figure:** its worst row is the answer of 64 KiB, 1.05 to 1.09. Of its 5.0 us the test transport's own copying is 2.2.
+- **`Session` is the like-for-like layer, and the card's figure:** its worst row is the answer of 64 KiB, 1.04 to 1.07. Of its 4.9 us the test transport's own copying is 2.2.
 - **`ServerConnection` does more than nghttp3 does:** it runs the handler with the request and response interface of `http` and copies the answer, which `Session`
-  sends from the caller's memory. A GET costs 5.1 us, half of it `Session`; an answer of 64 KiB 12 us (119 us before), of which 7 are beyond a GET's: two copies, and
+  sends from the caller's memory. A GET costs 4.9 us, half of it `Session`; an answer of 64 KiB 12.7 us (119 us before), of which 7 are beyond a GET's: two copies, and
   zeroing the first one. No single place stands out in the rest; the largest are `drive` itself (about a tenth) and the check of the request's fields in `http`'s `Handoff` (less).
 - **What made the difference:** `message.check` reads values 16 octets at a time and finds names by length; staged answers lie in blocks of at most 16 KiB, so none is
   mapped anew; the DATA frames of one `sendData` share a block for their headers.
 - **Tried and left out** (each compared with the binary without it, alternating): a block kept by the session for the next field section (13 allocations of a GET became 10, the time
   stayed the same or grew by 1 %, and an idle connection held 240 octets more); fewer sections of the server's gate in a turn (0 to 2 % less time, within the noise).
 - **Allocations** of a GET: 13 in `Session`, 19 in `ServerConnection`; with a dynamic table 7 and 13. None is 32 KiB or larger. Of the 13, four to six are the field list of `qpack`, which grows by doubling.
-- **Memory of an idle connection:** `Session` 752 octets, `ServerConnection` 1712, nothing more on the heap before the first request.
+- **Memory of an idle connection:** `Session` 752 octets, `ServerConnection` 2040, nothing more on the heap before the first request.
 - **Not measured:** the client, a transport with packets and cryptography, other processors.
 
 ### What a driver has to do
