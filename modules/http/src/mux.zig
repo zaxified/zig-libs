@@ -1200,6 +1200,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `countRequest` | a request gets its handler |
 /// | `publishIdle` | tell whoever drains the server whether anything is open |
 /// | `wantsWaits` | optional. True: `publishIdle` is called also when a handler begins to wait for its peer and when it stops, with `Gate.awaiting_body` and `awaiting_credit` counted; and `starves` first, when it is credit it waits for |
+/// | `awaitsBody` | optional, with `wantsWaits`: `awaitsBody(id, begins)`, the handler of this stream begins to wait for octets of its body, or stops. Before `publishIdle` |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
@@ -1247,10 +1248,10 @@ pub fn Mux(comptime Session: type) type {
         /// A handler has nothing to do until its peer moves: wait for that
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
-        fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall, what: Awaited) error{ Closed, Canceled, Stalled }!void {
+        fn waitForPeer(s: *Session, id: StreamId, seen: u32, stall: *Gate.Stall, what: Awaited) error{ Closed, Canceled, Stalled }!void {
             const told = if (comptime @hasDecl(Session, "wantsWaits")) what != .turn and s.wantsWaits() else false;
-            if (told) countWait(s, what, true);
-            defer if (told) countWait(s, what, false);
+            if (told) countWait(s, id, what, true);
+            defer if (told) countWait(s, id, what, false);
             if (Session.inline_handlers and !s.gate.threaded) return s.pump();
             return s.gate.wait(seen, stall);
         }
@@ -1258,12 +1259,13 @@ pub fn Mux(comptime Session: type) type {
         /// `turn`: for another stream's response, not for the peer.
         const Awaited = enum { body, credit, turn };
 
-        fn countWait(s: *Session, what: Awaited, begins: bool) void {
+        fn countWait(s: *Session, id: StreamId, what: Awaited, begins: bool) void {
             s.gate.lock();
             defer s.gate.release();
             const n = if (what == .body) &s.gate.awaiting_body else &s.gate.awaiting_credit;
             if (begins) n.* += 1 else n.* -= 1;
             if (begins and what == .credit) s.starves();
+            if (what == .body) if (comptime @hasDecl(Session, "awaitsBody")) s.awaitsBody(id, begins);
             s.publishIdle();
         }
 
@@ -2702,7 +2704,7 @@ pub fn Mux(comptime Session: type) type {
                             off += n;
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
-                        .none => waitForPeer(s, seen, &stall, if (later) .turn else .credit) catch |err| switch (err) {
+                        .none => waitForPeer(s, f.id, seen, &stall, if (later) .turn else .credit) catch |err| switch (err) {
                             // (`yielding` stays: nobody looks at it any more.)
                             error.Closed => return f.die(.close),
                             // The handler was canceled waiting for credit, or the
@@ -2901,7 +2903,7 @@ pub fn Mux(comptime Session: type) type {
                         // Canceled and Stalled too: `Reader.Error` cannot carry them.
                         // The job's body is then unread, and `finishJob` resets the
                         // stream.
-                        .wait => waitForPeer(b.s, seen, &stall, .body) catch |err| switch (err) {
+                        .wait => waitForPeer(b.s, b.id, seen, &stall, .body) catch |err| switch (err) {
                             error.Closed => closed = true,
                             error.Canceled, error.Stalled => return error.ReadFailed,
                         },
