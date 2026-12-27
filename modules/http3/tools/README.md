@@ -14,3 +14,8 @@ Nothing here is compiled into the module or its tests.
   `zig build interop-h3spec [-- --match <text>]`. Its head says how to get it.
 - `h3go/` — quic-go's HTTP/3 (MIT, version and hashes in `go.sum`), started once for each case: a client by `interop.zig`,
   a server (`server.go`) by `interop_client.zig`.
+
+## The bench
+
+`bench.zig` + `c_bench/` (`zig build bench-http3`): the server side of `Session` and `ServerConnection` against nghttp3,
+over a transport in memory. `peers.sh` fetches the reference. The header of `bench.zig` says what each side does.
