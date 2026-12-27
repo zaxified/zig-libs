@@ -8,6 +8,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-27** — **ADDED: figures of a connection.** `Server.connectionInfo(req)` gives a handler round trip, window and counters of its connection
   (`http3.ConnectionInfo`, which is `quic.connection.Info`), read by the worker during the call; `ServerConnection(T).infoOf(req)` and `awaitInfo`, `askInfo`, `takeInfo` for a caller that drives the connection itself. A transport offers it by a `pub fn info`.
   `Client.stats().transport` (`client.Traffic`): packets and octets both ways, losses, datagrams the kernel dropped.
+- **2026-12-27** — SPEC has a section "Performance": the server side measured against nghttp3 1.20.0, 0.20 to 1.09 times its time in `Session`.
+- **2026-12-27** — One block for the headers of all DATA frames a `sendData` writes, not one for each: an answer of 64 KiB in `Session` takes about 4 % less time.
+- **2026-12-27** — **Faster large answers (server):** what a handler wrote waits in blocks of at most 16 KiB instead of one that grows, so no memory is mapped and unmapped for each answer. An answer of 64 KiB takes a ninth of
+  the time it took; the octets sent are the same, and what was written is still zeroed before a block goes back. A stream with nothing to send keeps no block any more. **ADDED: `Session.sendPart`,** `sendData` for octets that lie in pieces.
+- **2026-12-27** — **Faster check of a field section** (`message.check`, what is read and what is sent), with the same verdict on every section: values are scanned 16 octets at a time, names looked at
+  by their length and a table. A request and its answer in `Session` take about a quarter less time.
 - **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was
   reset after `write_timeout` though the client read as fast as it could; now all answers of the connection are judged together while one waits. An answer the client gives no credit for is late as before.
 - **2026-12-27** — **ADDED: `transport.Caps.send_progress`** (false by default) and with it `sendProgress(StreamId) ?transport.SendProgress`: what the peer acknowledged of a stream, and whether the rest waits for its turn or for

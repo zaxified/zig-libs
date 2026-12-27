@@ -1396,7 +1396,8 @@ test "write_rate: who takes all it is sent is never late, however little; withou
         try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
         if (rate == 0) {
             r.h.end(.client).read = false;
-            const x: [20_000]u8 = @splat('x');
+            // More than the transport and the client's buffer hold, also after the five octets below.
+            const x: [40_000]u8 = @splat('x');
             try d.push(@backingInt(id), &x);
             try d.flush();
             try r.run();
@@ -2129,7 +2130,7 @@ test "a detached response: pushes, its bounds, its end" {
         try r.run();
         try testing.expectEqual(@as(usize, 10_005), r.seen(id).body.items.len);
         // A quiet stream keeps no block.
-        try testing.expectEqual(@as(usize, 0), r.conn.outs.items[0].staged.capacity + r.conn.outs.items[0].sending.capacity);
+        try testing.expect(r.conn.outs.items[0].staged.first == null and r.conn.outs.items[0].sending.first == null);
         try d.push(n, "last");
         d.close(n);
         try testing.expectError(error.StreamGone, d.push(n, "x"));

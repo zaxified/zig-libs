@@ -86,9 +86,11 @@ test {
     _ = @import("client_info_test.zig");
     _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
+    _ = @import("blocks.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");
     _ = @import("message.zig");
+    _ = @import("message_model_test.zig");
     _ = @import("streams_transport.zig");
     _ = @import("socket_model.zig");
     _ = @import("socket_model_test.zig");

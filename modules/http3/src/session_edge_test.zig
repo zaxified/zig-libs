@@ -220,6 +220,42 @@ test "an answer already finished is not taken back by the reset of the request b
     }
 }
 
+test "an answer handed over in pieces is the same on the wire as one in a piece" {
+    var body: [50_000]u8 = undefined;
+    for (&body, 0..) |*b, i| b.* = @truncate(i % 251);
+    const ends = [_]usize{ 1, 2012, 18_364, 34_716, 34_717, body.len };
+    inline for (both) |T| {
+        var config = quiet(T);
+        config.stream_buffer = 9000;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, .{}, config);
+        defer h.deinit();
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        var ids: [2]StreamId = undefined;
+        for (&ids, [_]bool{ false, true }) |*id, in_pieces| {
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            id.* = try rawRequest(T, &h, try message(&bytes, &get, null), true);
+            try s.sendHead(q, id.*, &ok, false, h.now);
+            var at: usize = 0;
+            var piece: usize = 0;
+            var calls: usize = 0;
+            while (at < body.len) : (calls += 1) {
+                if (calls == 1000) return error.PeerTakesNothing;
+                const to = if (in_pieces) ends[piece] else body.len;
+                at += try s.sendPart(q, id.*, body[at..to], body.len - to, to == body.len, h.now);
+                if (at == to) piece += 1 else try h.run();
+            }
+            try h.run();
+        }
+        const whole = h.raw(.client, ids[0]);
+        const pieces = h.raw(.client, ids[1]);
+        try testing.expect(whole.fin and pieces.fin and whole.octets.items.len > body.len);
+        try testing.expectEqualSlices(u8, whole.octets.items, pieces.octets.items);
+    }
+}
+
 test "one readBody takes the DATA frames that are there" {
     inline for (both) |T| {
         var config = quiet(T);

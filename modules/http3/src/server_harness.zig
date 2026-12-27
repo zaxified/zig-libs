@@ -315,7 +315,7 @@ pub fn Rig(comptime T: type) type {
             var staged: usize = 0;
             for (c.outs.items) |o| {
                 staged += o.held;
-                try std.testing.expectEqual(o.interim.items.len + o.send_interim.items.len + o.staged.items.len + o.tail.items.len + (o.sending.items.len - o.sent) + o.send_tail.items.len + o.taken, o.held);
+                try std.testing.expectEqual(o.interim.items.len + o.send_interim.items.len + o.staged.len + o.tail.items.len + o.sending.len + o.send_tail.items.len + o.taken, o.held);
             }
             try std.testing.expectEqual(staged, c.staged_total);
             var unread: usize = 0;
@@ -344,7 +344,7 @@ pub fn Rig(comptime T: type) type {
             const c = &r.conn;
             const p = std.debug.print;
             p("  server: phase {t}, left {}, want {}, look {}, attended {}, attentive {}, inflight {}, staged {}, unread {}, reads_wait {}, deadline {?d}, now {d}\n", .{ c.phase, c.left, c.wanted(), c.look, c.attended, c.attentive, c.gate.inflight, c.staged_total, c.unread_total, c.reads_wait, c.nextDeadline(), r.h.now });
-            for (c.outs.items) |o| p("  out {d}: over {}, read_over {}, ended {}, fin {}, fin_given {}, dirty {}, blocked {}, waits {}, held {d}, staged {d}, room_wanted {}, more_body {}, held_back {}, detached {}, reads {d}, job {}\n", .{ o.id, o.over, o.read_over, o.ended, o.fin, o.fin_given, o.dirty, o.blocked, o.sent < o.sending.items.len, o.held, o.staged.items.len, o.room_wanted, o.more_body, o.held_back, o.detached, o.reads, c.jobs.contains(o.id) });
+            for (c.outs.items) |o| p("  out {d}: over {}, read_over {}, ended {}, fin {}, fin_given {}, dirty {}, blocked {}, waits {}, held {d}, staged {d}, room_wanted {}, more_body {}, held_back {}, detached {}, reads {d}, job {}\n", .{ o.id, o.over, o.read_over, o.ended, o.fin, o.fin_given, o.dirty, o.blocked, o.sending.len != 0, o.held, o.staged.len, o.room_wanted, o.more_body, o.held_back, o.detached, o.reads, c.jobs.contains(o.id) });
             for (c.jobs.keys(), c.jobs.values()) |id, *j| p("  job {d}: complete {}, dispatched {}, streaming {}, rst {}, owed {d}, over_cap {}\n", .{ id, j.complete, j.dispatched, j.streaming, j.rst, j.owed, j.over_cap });
             if (T != @import("socket_model.zig").SocketModel) return;
             const pair = &r.h.pair;
