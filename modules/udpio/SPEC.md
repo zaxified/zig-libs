@@ -6,7 +6,7 @@
 
 **Scope:** parity — quinn-udp 0.6.3 (surveyed 2026-12-26); on Linux everything it does is here, and more (steering, error queue with send stamps)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-27 (218/235, 17 eq) · src 18e48f3b55b01d91
+**Audit:** review 2026-12-23 · mutation 2026-12-27 (228/245, 17 eq) · src e5b1bae09014c516
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract)
 
@@ -74,6 +74,9 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
   waits for it with `poll(2)` and `io.checkCancel` instead. The check is at `wrap`, not per call: per wait it cost up
   to a third of the receive side's CPU. Each slot has its own equal share of the caller's buffer;
   `std`'s `receiveManyTimeout` packs messages into one buffer and would truncate a GRO run.
+- Without `recv_errors` a connected socket meets an ICMP report as the errno of one call (ip(7), udp(7); Linux's
+  `icmp_err_convert` and `icmpv6_err_convert`): each has a name on send and on receive. Protocol unreachable
+  (`ENOPROTOOPT`) and parameter problem (`EPROTO`) share `ProtocolError`, as no other error fits either.
 - `tryReceive` is that `recvmmsg` alone, for a caller that waits on more than one socket with its own `poll(2)`. It goes
   through no `std.Io`, so it is no cancelation point.
 - `trySend` never waits and counts what left; `send` is `trySend` plus the wait. A multi-destination batch is not
@@ -154,6 +157,9 @@ without the error queue option; `trySendMany` over a refused GSO, a split messag
 of the refused kinds (ping and raw sockets) need the ping group range or a privilege and are left out where neither
 is there.
 
+**Mutation 2026-12-27** (delta: the error arms of a receive and of a send, and the partial return of `takeQueued` and
+`takeErrors`, Debug): 10 mutants, 10 killed, none open.
+
 Tests that need an interface MTU run in a forked child with its own user and network namespace and skip by name where
 that is not permitted.
 
@@ -162,6 +168,9 @@ that is not permitted.
 - **Hardware timestamps on real hardware** (`rx_hardware_timestamps`, `TxRequest.hardware`): written from the kernel's
   documentation and never run on a card that stamps; turning a card's stamping on (`SIOCSHWTSTAMP`) is not offered.
 - **Plain send is 1.09× quinn-udp** per datagram; not profiled.
+- **One marked message can yield several transmit stamps** (2026-12-27): one that goes as several GSO calls, or
+  segment by segment after a refusal, repeats an explicit `TxRequest.id`, and the kernel's count moves by more than
+  one. Say so at `TxRequest`, or ask for the stamp on one piece only. Size: S.
 
 ## Anchoring
 
