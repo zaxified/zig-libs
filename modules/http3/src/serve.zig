@@ -15,6 +15,7 @@ const server = @import("server.zig");
 const UserEngine = @import("user_engine.zig").Engine;
 
 const mux = http.mux;
+const quic = @import("quic");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const second = std.time.ns_per_s;
@@ -520,6 +521,18 @@ pub const Server = struct {
         const connection = server.connectionOf(req) orelse return null;
         switch (s.engine) {
             inline else => |*e| return e.peerOf(connection),
+        }
+    }
+
+    /// For a handler of this server, about its own request: round trip, window and counters of its connection,
+    /// read by the connection's worker during this call, for which the handler waits one turn of it. **They are
+    /// of the whole connection**: the other requests on it count too. Only numbers: no address, no identifier,
+    /// nothing of another client. Null for a request over another protocol, and once the connection is gone
+    /// (also while waiting; the last figures are not kept). What arrives over HTTP/3 has to come from this
+    /// server. A request that does not ask pays nothing.
+    pub fn connectionInfo(s: *const Server, req: *const http.Server.Request) error{Canceled}!?quic.connection.Info {
+        switch (s.engine) {
+            inline else => |*e| return e.infoOf(req),
         }
     }
 

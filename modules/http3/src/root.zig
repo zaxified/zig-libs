@@ -30,6 +30,8 @@ pub const error_code = @import("error_code.zig");
 /// HTTP datagrams (RFC 9297), and the capsules that carry the same over the stream of a request.
 pub const datagram = @import("datagram.zig");
 pub const Datagrams = datagram.Datagrams;
+/// What `Server.connectionInfo` answers: the figures of one QUIC connection.
+pub const ConnectionInfo = @import("quic").connection.Info;
 pub const capsule = @import("capsule.zig");
 
 pub const meta = .{
@@ -53,6 +55,7 @@ test {
     _ = server;
     _ = @import("server_test.zig");
     _ = @import("server_state_test.zig");
+    _ = @import("server_info_test.zig");
     _ = @import("server_scenarios_test.zig");
     _ = @import("server_clients_test.zig");
     _ = @import("server_bounds_test.zig");
@@ -80,6 +83,7 @@ test {
     _ = @import("client_pool_test.zig");
     _ = @import("client_trailer_test.zig");
     _ = @import("client_uni_test.zig");
+    _ = @import("client_info_test.zig");
     _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
     _ = @import("settings.zig");

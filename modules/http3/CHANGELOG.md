@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED: figures of a connection.** `Server.connectionInfo(req)` gives a handler round trip, window and counters of its connection
+  (`http3.ConnectionInfo`, which is `quic.connection.Info`), read by the worker during the call; `ServerConnection(T).infoOf(req)` and `awaitInfo`, `askInfo`, `takeInfo` for a caller that drives the connection itself. A transport offers it by a `pub fn info`.
+  `Client.stats().transport` (`client.Traffic`): packets and octets both ways, losses, datagrams the kernel dropped.
 - **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was
   reset after `write_timeout` though the client read as fast as it could; now all answers of the connection are judged together while one waits. An answer the client gives no credit for is late as before.
 - **2026-12-27** — **ADDED: `transport.Caps.send_progress`** (false by default) and with it `sendProgress(StreamId) ?transport.SendProgress`: what the peer acknowledged of a stream, and whether the rest waits for its turn or for

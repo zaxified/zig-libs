@@ -477,6 +477,11 @@ pub const Engine = struct {
         return server.ServerConnection(Carrier).datagramsOf(req);
     }
 
+    /// The figures of the connection of a request of this engine.
+    pub fn infoOf(_: *const Engine, req: *const http.Server.Request) error{Canceled}!?quic.connection.Info {
+        return server.ServerConnection(Carrier).infoOf(req);
+    }
+
     /// `connection` is what `server.connectionOf` gives for a request of this engine.
     pub fn peerOf(_: *const Engine, connection: *anyopaque) serve.Peer {
         const p: *const Peer = @fieldParentPtr("h3", @as(*server.ServerConnection(Carrier), @ptrCast(@alignCast(connection))));
