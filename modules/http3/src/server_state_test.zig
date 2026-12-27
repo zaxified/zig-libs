@@ -369,6 +369,11 @@ test "a reset request ends its handler; a finished answer still goes" {
     }
 }
 
+/// `at`, or the look for a client that acknowledges nothing at all, if that comes first.
+fn orLook(c: anytype, at: u64) u64 {
+    return @min(at, c.silence_at orelse at);
+}
+
 test "a client that takes nothing is given up after a minute, one that takes a little is not" {
     inline for (both) |T| {
         var p: Probe = .{};
@@ -407,8 +412,8 @@ test "a client that takes nothing is given up after a minute, one that takes a l
             try r.within(&patience);
             _ = try r.turn();
         }
-        try testing.expectEqual(r.h.now + 60 * second, c.nextDeadline().?);
-        r.h.now = c.nextDeadline().? - 1;
+        try testing.expectEqual(orLook(c, r.h.now + 60 * second), c.nextDeadline().?);
+        r.h.now += 60 * second - 1;
         for (0..50) |_| _ = try r.turn();
         try testing.expectEqual(@as(u32, 0), p.left.load(.acquire));
         // A refused write may still have taken a few in between, and the minute begins anew.
@@ -444,10 +449,119 @@ test "a whole answer the client never takes is given up after five minutes" {
     try testing.expectEqual(@as(usize, 0), r.conn.staged_total);
     const from = o.watch.?.at - o.watch.?.own.time;
     try testing.expect(r.h.now - from < second / 10);
-    try testing.expectEqual(from + 300 * second, r.conn.nextDeadline().?);
+    try testing.expectEqual(orLook(&r.conn, from + 300 * second), r.conn.nextDeadline().?);
     try r.wait(299 * second);
     try testing.expectEqual(@as(usize, 1), r.conn.outs.items.len);
     try r.wait(1 * second);
+    try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
+    try r.empty();
+}
+
+/// Only this transport tells what the client acknowledged.
+const Silent = Rig(StreamsTransport);
+
+fn closedFor(r: *Silent) ?u62 {
+    const x = r.h.pair.client.closed orelse return null;
+    return if (x == .application) x.application else null;
+}
+
+test "a client that acknowledges nothing of any answer is closed after one write_timeout, whatever is left to answer" {
+    // An answer that waits here, and one the transport has whole.
+    inline for (.{ "/60000", "/3000" }) |path| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Silent = undefined;
+        var o = p.options();
+        o.write_timeout = span;
+        try r.init(.{ .options = o, .config = .{ .stream_buffer = 16 << 10, .connection_buffer = 64 << 10 }, .client = patient, .max_handlers = 1 });
+        defer r.deinit();
+        r.h.tick = 0;
+        try r.run();
+        r.h.pair.withholds = true;
+        for (0..5) |_| _ = try r.request(&to(path), true);
+        try r.run();
+        const from = r.h.now;
+        while (closedFor(&r) == null) {
+            try testing.expect(r.h.now < from + 2 * span);
+            r.h.now = r.conn.nextDeadline().?;
+            try r.run();
+        }
+        try testing.expectEqual(@as(?u62, code.excessive_load), closedFor(&r));
+        try testing.expect(r.h.now >= from + span and r.h.now <= from + span + span / 8);
+        // The handler that waited for room has heard it, and none begins any more.
+        try r.run();
+        try testing.expectEqual(p.entered.load(.monotonic), p.left.load(.monotonic));
+        try testing.expect(r.conn.left);
+    }
+}
+
+test "not closed for silence: who has nothing out, and who acknowledges a little now and then" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Silent = undefined;
+    var o = p.options();
+    o.write_timeout = span;
+    try r.init(.{ .options = o, .config = .{ .stream_buffer = 16 << 10, .connection_buffer = 64 << 10 }, .client = patient });
+    defer r.deinit();
+    r.h.tick = 0;
+    // Idle, and then with an event stream that has no news.
+    try r.wait(10 * span);
+    const events = try r.request(&to("/events"), true);
+    try r.run();
+    r.h.pair.withholds = true;
+    for (0..40) |_| try r.wait(span);
+    try testing.expectEqual(@as(?u62, null), closedFor(&r));
+    try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+    // One packet just before each time is over.
+    _ = try r.request(&to("/60000"), true);
+    try r.run();
+    for (0..12) |_| {
+        const until = r.h.now + span - 1;
+        while (r.h.now < until) {
+            r.h.now = @min(until, r.conn.nextDeadline().?);
+            try r.run();
+        }
+        const before = r.h.t(.server).streams.send_acked;
+        while (r.h.t(.server).streams.send_acked == before) try r.h.pair.acknowledge();
+        try r.run();
+        try testing.expectEqual(@as(?u62, null), closedFor(&r));
+    }
+    // An event is an answer too.
+    r.h.pair.withholds = false;
+    while (r.h.pair.withheld_len != 0) try r.h.pair.acknowledge();
+    try r.run();
+    try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+    r.h.pair.withholds = true;
+    try p.streams.?.push(@backingInt(events), "news");
+    try p.streams.?.flush();
+    try r.run();
+    try r.wait(span - 1);
+    try testing.expectEqual(@as(?u62, null), closedFor(&r));
+    try r.wait(1);
+    try testing.expectEqual(@as(?u62, code.excessive_load), closedFor(&r));
+}
+
+test "a client that gives one answer no credit and acknowledges the others loses that one, not the connection" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Silent = undefined;
+    var o = p.options();
+    o.write_timeout = span;
+    try r.init(.{ .options = o, .config = tight(StreamsTransport), .client = patient });
+    defer r.deinit();
+    r.h.tick = 0;
+    r.h.end(.client).read = false;
+    const id = try r.request(&to("/60000"), true);
+    try r.run();
+    // The others are short enough for the credit they begin with.
+    for (0..40) |_| {
+        _ = try r.request(&get, true);
+        try r.wait(span / 16);
+    }
+    try testing.expectEqual(@as(?u62, null), closedFor(&r));
+    r.h.end(.client).read = true;
+    r.h.end(.client).slow = 1 << 20;
+    try r.run();
     try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
     try r.empty();
 }
@@ -1361,6 +1475,8 @@ test "write_rate: the next look comes soon enough for the other window too, and 
     const id = try r.request(&to("/60000"), true);
     try r.run();
     const out = r.conn.find(@backingInt(id)).?;
+    // Then it has no look for silence, which would come first.
+    r.conn.phase = .closing;
     const now = r.h.now;
     var w = out.watch.?;
     w.at = now;
@@ -1521,7 +1637,7 @@ test "write_rate: a response is late when the client took less than the rate and
         try d.flush();
         try r.run();
         try testing.expectEqual(need, out.watch.?.own.need);
-        try testing.expectEqual(start + second, r.conn.nextDeadline().?);
+        try testing.expectEqual(orLook(&r.conn, start + second), r.conn.nextDeadline().?);
         try takes(&r, id);
         const taken = out.watch.?.own.got;
         if (case == .slow) try testing.expect(taken > 10);

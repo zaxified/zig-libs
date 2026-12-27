@@ -227,6 +227,9 @@ pub const Options = struct {
     unproved_factor: u8 = paths.max_factor,
     /// Server: the reset token of `local_cid` (RFC 9000 §10.3).
     reset_token: ?*const [16]u8 = null,
+    /// Server: the client is told first windows for no more octets than that, all smaller by one factor if `Config.streams`
+    /// has more. Then no 0-RTT is taken: the client would send it by the windows it remembers.
+    unread_most: u64 = std.math.maxInt(u64),
 };
 
 /// One UDP payload. `bytes` is decrypted in place, and used during the call only.
@@ -535,9 +538,9 @@ pub const Connection = struct {
     /// Set by an owner that has no memory for 0-RTT now: `receive` drops such packets, and those that
     /// wait for their keys. Their client sends the data again.
     refuse_early: bool = false,
-    /// Octets that whoever runs over the connection holds for it now. The owner's to set; `Endpoint` counts them when it looks who
-    /// holds most (`endpoint.Config.ceiling`).
-    beside: u64 = 0,
+    /// Octets that whoever runs over the connection holds for it now. The owner's to set, at the end of each turn, if there is
+    /// an `endpoint.Config.ceiling`.
+    beside: Beside = .{},
 
     /// When the idle timer started: the last packet received, or the first one sent after it.
     idle_from: Instant,
@@ -590,6 +593,19 @@ pub const Connection = struct {
 
     pub const InitError = error{ OutOfMemory, InvalidConfig };
 
+    pub const Beside = struct {
+        /// All of it.
+        octets: u64 = 0,
+        /// In it: what the peer sent and nobody read, and what waits to be written.
+        unread: u64 = 0,
+        unsent: u64 = 0,
+    };
+
+    /// About what goes with the connection: itself, what streams hold, `beside`. Unread octets count with their gaps.
+    pub fn holds(c: *const Connection) u64 {
+        return @sizeOf(Connection) + c.beside.octets + c.streams.holds();
+    }
+
     /// Makes the connection in place: it holds keys and is never moved. A client's first `transmit`
     /// then gives its Initial; a server is given the client's by `receive`. After an error nothing is
     /// held.
@@ -618,6 +634,7 @@ pub const Connection = struct {
         c.first_crypto = first;
         c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
         c.tls.?.key_log = cfg.client_key_log;
+        if (side == .server and cfg.streams.within(o.unread_most) != null) try c.tls.?.refuseEarly();
         try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
         const sink: inbound.Sink = .{ .c = c };
         try c.tls.?.start(&sink);
@@ -646,7 +663,7 @@ pub const Connection = struct {
                 .max_ack_delay = max_ack_delay,
                 .patient = true,
             }),
-            .streams = .init(o.pool, side, cfg.streams),
+            .streams = .init(o.pool, side, if (side == .server) cfg.streams.within(o.unread_most) orelse cfg.streams else cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
             .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .factor = o.unproved_factor, .overhead = paths.overheadOf(o.unproved_factor, &o.remote), .began = true },
             .first_proof = if (side == .client or o.address_validated) o.remote else null,
@@ -669,6 +686,7 @@ pub const Connection = struct {
             .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
         };
         paths.makeKey(&c.challenge_key, o.seed);
+        c.streams.windowIs(c.recovery.path().congestion.window());
     }
 
     fn encodeParameters(c: *Connection, buf: []u8, o: *const Options) error{InvalidConfig}!usize {
@@ -856,6 +874,7 @@ pub const Connection = struct {
     pub fn receive(c: *Connection, now: Instant, dgram: Datagram) void {
         c.advance(now);
         inbound.receive(c, &dgram);
+        c.streams.windowIs(c.recovery.path().congestion.window());
     }
 
     /// The next datagrams for the peer, all of one size but the last, at most `max_datagrams`. Give
@@ -1173,6 +1192,7 @@ pub const Connection = struct {
     /// Copies what the send buffer takes and says how much; `writable` follows a short write.
     pub fn write(c: *Connection, id: StreamId, bytes: []const u8) WriteError!usize {
         if (c.isOver()) return error.UnknownStream;
+        c.streams.windowIs(c.recovery.path().congestion.window());
         return c.streams.write(id, bytes);
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! The ceiling on what all connections of an endpoint hold together (`endpoint.Ceiling`): each of its three steps, what
-//! honest clients notice of it, and a crowd of clients that ask for much and take little.
+//! The ceiling on what all connections of an endpoint hold together (`endpoint.Ceiling`): what keeps to the allowance, how it can not
+//! be turned against honest clients, and crowds of clients that ask for much and take little.
 
 const std = @import("std");
 const testing = std.testing;
@@ -10,6 +10,7 @@ const quic = @import("root.zig");
 const connection = @import("connection.zig");
 const endpoint = @import("endpoint.zig");
 const town = @import("sim/town.zig");
+const api = @import("sim/api.zig");
 const Rig = @import("endpoint_rules_test.zig").Rig;
 const Ceiling = endpoint.Ceiling;
 const ms = town.ms;
@@ -17,6 +18,7 @@ const second = 1000 * ms;
 const mib = 1 << 20;
 
 const base: endpoint.Config = .{ .connection = undefined, .server = true, .max_connections = 400, .unix_at_zero = 1_797_984_000 };
+const many: endpoint.Config = .{ .connection = undefined, .server = false, .max_connections = 3000, .unix_at_zero = 1_797_984_000 };
 
 fn under(ceiling: Ceiling) endpoint.Config {
     var c = base;
@@ -24,11 +26,52 @@ fn under(ceiling: Ceiling) endpoint.Config {
     return c;
 }
 
+/// For crowds.
+fn wide(octets: u64) endpoint.Config {
+    var c = under(.{ .octets = octets, .close_code = 7 });
+    c.max_connections = 3000;
+    c.answers_per_second = 1000;
+    return c;
+}
+
+/// Not the testing allocator, which notes where each of a million chunks came from.
+const quick = [2]?std.mem.Allocator{ std.heap.smp_allocator, std.heap.smp_allocator };
+
 /// Its credit for a whole answer is a drop, so what the server wrote stays with the server.
 const stingy: connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 }, .keep_alive_ms = 5000 };
+const lazy: connection.Config = .{ .keep_alive_ms = 5000 };
 
 fn slow(streams: u8, octets: u32) town.Job {
     return .{ .streams = streams, .octets = octets, .rate = 240, .config = &stingy, .stay = true };
+}
+
+/// How many of `who` were closed by the server.
+fn closed(r: *Rig, who: []const u32) usize {
+    var n: usize = 0;
+    for (who) |x| n += @intFromBool(r.t.ends.items[x] == .peer);
+    return n;
+}
+
+fn whole(r: *Rig, who: []const u32) usize {
+    var n: usize = 0;
+    for (who) |x| n += @intFromBool(r.t.ends.items[x] == .done);
+    return n;
+}
+
+fn say(comptime fmt: []const u8, args: anytype) void {
+    if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print(fmt ++ "\n", args);
+}
+
+/// The endpoint weighs what it has; whose turn it is keeps it.
+fn look(e: *endpoint.Endpoint, now: u64) void {
+    if (e.next(now)) |h| e.wake(h);
+}
+
+/// The server's connection of client `n`.
+fn at(r: *Rig, n: u32) ?*quic.Connection {
+    const w = r.t.server();
+    for (w.apps, w.e.slots) |*a, *s| if (a.used and a.number == n) return s.c;
+    return null;
 }
 
 test "ceiling: a value that has no room for one handshake is no configuration" {
@@ -39,7 +82,7 @@ test "ceiling: a value that has no room for one handshake is no configuration" {
     try testing.expectError(error.InvalidConfig, c.check());
 }
 
-test "ceiling: from three quarters on it is tight, from the whole on full, and what runs beside counts" {
+test "ceiling: the allowance is an eighth of what is neither held nor laid aside, and what runs beside counts" {
     var shared: Ceiling.Shared = .{};
     var r: Rig = try .init(.{ .server = under(.{ .octets = 8 * mib, .shared = &shared }) });
     defer r.deinit();
@@ -47,23 +90,51 @@ test "ceiling: from three quarters on it is tight, from the whole on full, and w
     try r.t.run(second);
     const e = r.server();
     const own = e.inUse();
-    for ([_]struct { usize, quic.Pressure }{
-        .{ 0, .easy },
-        .{ 6 * mib - own - 1, .easy },
-        .{ 6 * mib - own, .tight },
-        .{ 8 * mib - own - 1, .tight },
-        .{ 8 * mib - own, .full },
-        .{ 0, .easy },
+    // It holds nothing but itself, so all of its part is laid aside.
+    try testing.expectEqual(@as(u64, Ceiling.aside), e.aside);
+    const free = 8 * mib - own - Ceiling.aside;
+    for ([_]struct { usize, u64, bool }{
+        .{ 0, free / 8, false },
+        .{ free - 8 * (64 << 10) - 8, (64 << 10) + 1, false },
+        .{ free - 8 * (64 << 10), 64 << 10, true },
+        .{ free - 7, 0, true },
+        .{ 8 * mib - own, 0, true },
+        .{ 0, free / 8, false },
     }) |x| {
         shared.octets.store(x[0], .monotonic);
         try testing.expect(e.next(r.t.now) == null);
-        try testing.expectEqual(x[1], shared.level.load(.monotonic));
-        try testing.expectEqual(x[1] != .easy, e.pool.tight);
+        try testing.expectEqual(x[1], shared.allowance.load(.monotonic));
+        try testing.expectEqual(x[1], e.pool.allowance);
+        try testing.expectEqual(x[2], e.crowded);
         try testing.expectEqual(own + x[0], e.stats().memory_held);
         try town.audit(e);
     }
-    // Full is not above: nobody was closed.
+    // The whole is not above it: nobody was closed.
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+}
+
+test "ceiling: a small one refuses from a 64th on, and asks for a Retry when handshakes hold an eighth" {
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = mib, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    shared.octets.store(mib - mib / 8 - 8, .monotonic);
+    look(e, r.t.now);
+    try testing.expect(!e.crowded);
+    shared.octets.store(mib - mib / 8, .monotonic);
+    look(e, r.t.now);
+    try testing.expect(e.crowded);
+    shared.octets.store(0, .monotonic);
+    // Handshakes that go no further, from the address of one who does not answer: his datagrams are taken as they come.
+    var n: usize = 0;
+    while (e.stats().retries == 0) : (n += 1) {
+        try testing.expect(n < 20);
+        const first = try r.initial(.{});
+        if (r.hit(e, api.address(77, @intCast(1000 + n)), first)) |o| if (o == .incoming) {
+            _ = try e.accept(r.t.now, o.incoming, .{ .tls = &r.t.tls });
+        };
+    }
+    try testing.expect(e.stats().half_open.octets >= mib / 8 and e.stats().half_open.octets < mib / 8 + 100_000);
 }
 
 test "ceiling: a new client is told that it is refused, within the rate, and is taken when there is room again" {
@@ -93,144 +164,435 @@ test "ceiling: a new client is told that it is refused, within the rate, and is 
     try town.audit(e);
 }
 
-test "ceiling: while it is tight a writer gets its share, and every transfer comes to its end" {
+test "ceiling: a new client is told windows for no more than the allowance, and its 0-RTT is not taken by larger ones it remembers" {
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = 8 * mib, .shared = &shared }), .server_connection = .{ .streams = .{ .max_data = 700_000, .stream_data_bidi_remote = 70_000 } }, .early = true });
+    defer r.deinit();
+    _ = try r.t.connect(0, .{});
+    try r.t.run(2 * second);
+    const before = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    try testing.expectEqual(@as(u64, 700_000), at(&r, before).?.streams.config.max_data);
+    try testing.expect(r.clientOf(before).early == .accepted);
+    shared.octets.store(5 * mib, .monotonic);
+    const n = try r.t.connect(0, .{ .stay = true, .octets = 200_000 });
+    try r.t.run(5 * second);
+    const c = at(&r, n).?;
+    try testing.expect(c.streams.config.max_data < 400_000 and c.streams.config.max_data > 350_000);
+    try testing.expect(c.streams.config.stream_data_bidi_remote == c.streams.config.max_data * 70_000 / 700_000);
+    try testing.expectEqual(town.End.done, r.t.ends.items[n]);
+    try testing.expect(r.clientOf(n).early != .accepted);
+}
+
+test "ceiling: with little left a writer gets no more than its allowance, and every transfer comes to its end" {
     var shared: Ceiling.Shared = .{};
     var r: Rig = try .init(.{ .server = under(.{ .octets = 128 * mib, .shared = &shared }), .loss = 20, .seed = 7 });
     defer r.deinit();
     const e = r.server();
     const crowd = try r.t.connect(0, slow(20, mib));
     try r.t.run(second);
-    const c = for (e.slots) |*s| {
-        if (s.c) |c| break c;
-    } else unreachable;
     // As much as a connection may: the cap of all its streams.
-    try testing.expect(c.streams.held >= 4 * mib);
-    shared.octets.store(100 * mib, .monotonic);
+    try testing.expect(at(&r, crowd).?.streams.held >= 4 * mib);
+    shared.octets.store(118 * mib, .monotonic);
     const second_one = try r.t.connect(0, slow(20, mib));
     try r.t.run(second);
-    for (e.slots) |*s| if (s.c) |x| if (x != c) {
-        try testing.expect(x.streams.held >= 19 * 16 * 1024 and x.streams.held <= 20 * 16 * 1024);
-    };
+    const allowance = e.pool.allowance;
+    const held = at(&r, second_one).?.holds();
+    say("writer: allowance {d}, held {d}", .{ allowance, held });
+    // No credit, so next to nothing is ready for it.
+    try testing.expect(held <= quic.streams.ahead + 2048 + 3 * 4096 + @sizeOf(quic.Connection));
     var honest: [6]u32 = undefined;
     for (&honest) |*n| n.* = try r.t.connect(0, .{ .streams = 6, .octets = 400_000, .rounds = 2 });
     // It comes and goes meanwhile: nobody who waits is forgotten in between.
     for (0..400) |i| {
-        shared.octets.store(if (i % 3 == 0) 0 else 100 * mib, .monotonic);
+        shared.octets.store(([_]usize{ 0, 118 * mib, 123 * mib })[i % 3], .monotonic);
         try r.t.run(37 * ms);
+        try town.audit(e);
     }
-    shared.octets.store(100 * mib, .monotonic);
-    try r.t.run(20 * second);
-    for (honest) |n| try testing.expectEqual(town.End.done, r.t.ends.items[n]);
+    // In the end with nothing at all beyond what is laid aside.
+    shared.octets.store(127 * mib, .monotonic);
+    try r.t.run(60 * second);
+    try testing.expectEqual(@as(u64, 0), e.pool.allowance);
+    try testing.expectEqual(honest.len, whole(&r, &honest));
     for ([_]u32{ crowd, second_one }) |n| try testing.expectEqual(town.End.running, r.t.ends.items[n]);
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
 }
 
-test "ceiling: who takes least of what is held for it is closed first, and only as many as it takes" {
-    // The fast ones hold as much as the slow ones. The slow ones have taken more than they since they came.
-    var r: Rig = try .init(.{ .server = under(.{ .octets = 24 * mib, .close_code = 7 }), .clients = 2 });
+test "ceiling: from half of it on a client that gives no credit holds little, and whoever waits has a turn when less is used" {
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = 64 * mib, .shared = &shared }) });
     defer r.deinit();
     const e = r.server();
-    var fast: [3]u32 = undefined;
-    for (&fast) |*n| n.* = try r.t.connect(0, .{ .streams = 8, .octets = 20 * mib });
-    try r.t.run(200 * ms);
-    var n: u32 = 0;
-    while (e.stats().memory_closed == 0) : (n += 1) {
-        try testing.expect(n < 60);
-        _ = try r.t.connect(1, slow(100, mib));
-        try r.t.run(100 * ms);
-    }
-    // Seven eighths are left, less what one turn adds.
-    try testing.expect(e.inUse() <= 24 * mib and e.inUse() > 14 * mib);
-    try testing.expect(e.stats().memory_closed < 6);
-    for (0..100) |_| {
-        _ = try r.t.connect(1, slow(100, mib));
-        try r.t.run(100 * ms);
-        try town.audit(e);
-    }
-    for (fast) |x| try testing.expect(r.t.ends.items[x] != .peer);
-    try testing.expectEqual(@as(usize, e.stats().memory_closed), r.t.count(.peer));
-    try testing.expect(r.server().inUse() <= 24 * mib);
-}
-
-test "ceiling: idle connections are not taken for slow ones, and a crowd of nothing else is bounded too" {
-    var r: Rig = try .init(.{ .server = under(.{ .octets = 3 * mib }), .clients = 2 });
-    defer r.deinit();
-    const e = r.server();
-    var idle: [20]u32 = undefined;
-    for (&idle) |*n| n.* = try r.t.connect(0, .{ .stay = true });
-    try r.t.run(3 * second);
-    for (0..20) |_| {
-        _ = try r.t.connect(1, slow(8, 64 * 1024));
-        try r.t.run(200 * ms);
-    }
-    try testing.expect(e.stats().memory_closed != 0);
-    for (idle) |n| try testing.expectEqual(town.End.done, r.t.ends.items[n]);
-    for (r.t.hosts[1].workers[0].apps) |*a| if (a.used) try testing.expect(!r.clientOf(a.number).isOver());
-    for (0..300) |_| {
-        _ = r.t.connect(0, .{ .stay = true }) catch break;
-        try r.t.run(10 * ms);
-    }
-    try testing.expect(r.t.server().peak <= 3 * mib + 200_000);
+    shared.octets.store(33 * mib, .monotonic);
+    look(e, r.t.now);
+    try testing.expect(shared.pressed.load(.monotonic));
+    var n: [2]u32 = undefined;
+    for (&n) |*x| x.* = try r.t.connect(0, .{ .streams = 20, .octets = mib, .stops_after = 0, .config = &stingy, .stay = true });
+    try r.t.run(second);
+    // What is ahead with the rest of a chunk, and the few that may pass it.
+    for (n) |x| try testing.expect(at(&r, x).?.streams.held <= quic.streams.ahead + 2048 + 3 * 4096);
+    // Not yet: it goes off lower than on.
+    shared.octets.store(31 * mib, .monotonic);
+    look(e, r.t.now);
+    try testing.expect(shared.pressed.load(.monotonic));
+    // Nothing comes from the clients meanwhile.
+    shared.octets.store(20 * mib, .monotonic);
+    try r.t.settle();
+    try testing.expect(!shared.pressed.load(.monotonic));
+    for (n) |x| try testing.expect(at(&r, x).?.streams.held > mib);
     try town.audit(e);
 }
 
-/// The endpoint weighs what it has; whose turn it is keeps it.
-fn look(e: *endpoint.Endpoint, now: u64) void {
-    if (e.next(now)) |h| e.wake(h);
+/// Which clients send what nobody reads: on one stream, as much as they have credit for.
+fn flood(r: *Rig, n: u32, octets: usize) !void {
+    const c = r.clientOf(n);
+    const id = try c.openStream(.uni);
+    const zeros: [16384]u8 = @splat(0);
+    var left = octets;
+    while (left != 0) {
+        const k = try c.write(id, zeros[0..@min(left, zeros.len)]);
+        if (k == 0) break;
+        left -= k;
+    }
+    rouse(r, n);
 }
 
-test "ceiling: a pass that finds nobody to close is not made again for each datagram, and what comes back is not closed for twice" {
+/// A turn for client `n`.
+fn rouse(r: *Rig, n: u32) void {
+    for (r.t.hosts[1..]) |*h| for (h.workers[0].apps) |*a| if (a.used and a.number == n) h.workers[0].e.wake(a.handle);
+}
+
+test "ceiling: a crowd that sends what nobody reads is closed for it, not the downloads beside it, nor who is read" {
+    const top = (if (try long() != null) @as(usize, 64) else 32) * mib;
+    var r: Rig = try .init(.{ .server = wide(top), .client = many, .clients = 2, .allocators = quick, .client_connection = .{ .streams = .{ .send_stream_cap = 1 << 20 } } });
+    defer r.deinit();
+    const e = r.server();
+    var downloads: [10]u32 = undefined;
+    for (&downloads) |*n| n.* = try r.t.connect(1, .{ .streams = 1, .octets = 600_000, .rate = 100_000, .stay = true });
+    const upload = try r.t.connect(1, .{ .stay = true, .config = &lazy });
+    var all: [1000]u32 = undefined;
+    const crowd = all[0 .. top / mib * 1000 / 64];
+    for (crowd, 0..) |*n, i| {
+        n.* = try r.t.connect(0, .{ .stay = true, .octets = 1, .config = &lazy });
+        if (i % 50 == 49) try r.t.run(20 * ms);
+    }
+    try r.t.run(500 * ms);
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_refused);
+    var late: [10]u32 = undefined;
+    for (&late) |*n| n.* = try r.t.connect(1, .{ .streams = 1, .octets = 3 * mib });
+    const c = r.clientOf(upload);
+    const id = try c.openStream(.uni);
+    var sent: usize = 0;
+    var read: usize = 0;
+    var most: usize = 0;
+    try r.t.run(30 * ms);
+    for (crowd) |n| try flood(&r, n, 100_000);
+    const zeros: [32768]u8 = @splat(0);
+    for (0..1500) |_| {
+        if (!c.isOver() and sent < 5 * mib) {
+            sent += c.write(id, zeros[0..@min(zeros.len, 5 * mib - sent)]) catch 0;
+            rouse(&r, upload);
+        }
+        try r.t.run(2 * ms);
+        // Its handler reads as it comes.
+        if (at(&r, upload)) |x| if (!x.isOver()) {
+            while (try x.acceptStream(.uni)) |_| {}
+            most = @max(most, x.streams.unread());
+            const got = x.peek(id) catch continue;
+            read += got.bytes.len;
+            x.consume(id, got.bytes.len);
+            for (e.slots, 0..) |*s, i| if (s.c == x) e.wake(.{ .index = @intCast(i), .generation = s.generation });
+        };
+    }
+    try r.t.run(5 * second);
+    say("{d} that send 100,000 octets nobody reads: {d} closed, at most {d} held of {d}; downloads closed {d}, whole {d} of 10, upload read {d} of {d}, at most {d} unread, closed: {}", .{ crowd.len, closed(&r, crowd), r.t.server().peak, top, closed(&r, &downloads), whole(&r, &late), read, sent, most, c.isOver() });
+    try testing.expect(closed(&r, crowd) > 100);
+    try testing.expectEqual(@as(usize, 0), closed(&r, &downloads));
+    try testing.expectEqual(late.len, whole(&r, &late));
+    try testing.expect(e.inUse() <= top);
+    try town.audit(e);
+}
+
+test "ceiling: closing goes by unread octets, down to the whole, not for what others hold, and not twice for what is on its way back" {
     var shared: Ceiling.Shared = .{};
     var r: Rig = try .init(.{ .server = under(.{ .octets = 8 * mib, .shared = &shared }) });
     defer r.deinit();
     const e = r.server();
-    for (0..4) |_| _ = try r.t.connect(0, .{ .stay = true });
+    for (0..5) |_| _ = try r.t.connect(0, .{ .stay = true });
     try r.t.run(second);
-    // What lies beside is one connection's, and it was said whose.
-    for (e.slots[0..4], 0..) |*s, i| s.c.?.beside = if (i == 2) 8 * mib else 0;
-    shared.octets.store(8 * mib, .monotonic);
-    look(e, r.t.now);
+    // What handlers hold whose clients have gone: above the whole, and nobody goes for it, again and again.
+    shared.octets.store(9 * mib, .monotonic);
+    for (0..100) |i| look(e, r.t.now + i * ms);
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    try testing.expect(e.crowded);
+    // What was written closes nobody either; too little that is unread neither.
+    const parts = [5]quic.Connection.Beside{
+        .{ .octets = 5 * mib, .unsent = 5 * mib },
+        .{ .octets = 100_000, .unread = 100_000 },
+        .{ .octets = 3 * mib, .unread = 3 * mib - 10 },
+        .{ .octets = 2 * mib, .unread = 2 * mib },
+        .{ .octets = 4095, .unread = 4095 },
+    };
+    var sum: usize = 0;
+    for (e.slots[0..5], parts) |*s, x| {
+        s.c.?.beside = x;
+        sum += x.octets;
+    }
+    // Two MiB and what the connections are above it: the most unread is enough.
+    shared.octets.store(sum, .monotonic);
+    look(e, r.t.now + second);
     try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
     try testing.expect(e.slots[2].c.?.isOver());
     // Its owner has not come to give it back yet: that is known, and nobody else goes for it.
-    look(e, r.t.now);
+    look(e, r.t.now + 2 * second);
     try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
-    // It has no more to give, and there is as much as before: then others do.
-    e.slots[2].c.?.beside = 0;
+    // It has given it back, and others brought more meanwhile: all go that have what is worth it, and none else.
+    e.slots[2].c.?.beside = .{};
     e.rearm(.{ .index = 2, .generation = e.slots[2].generation }, null);
-    look(e, r.t.now);
-    try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
-    look(e, r.t.now + 10 * ms);
-    try testing.expectEqual(@as(u64, 4), e.stats().memory_closed);
-    try testing.expect(e.shed_from > r.t.now + 10 * ms);
+    e.slots[0].c.?.beside.octets += 3 * mib;
+    e.slots[0].c.?.beside.unsent += 3 * mib;
+    look(e, r.t.now + 3 * second);
+    try testing.expectEqual(@as(u64, 3), e.stats().memory_closed);
+    try testing.expect(!e.slots[0].c.?.isOver() and !e.slots[4].c.?.isOver());
     shared.octets.store(0, .monotonic);
+    for (e.slots[0..5]) |*s| if (s.c) |c| {
+        c.beside = .{};
+    };
     try r.t.run(second);
     try testing.expectEqual(@as(u64, 0), e.going);
-    try testing.expectEqual(quic.Pressure.easy, e.level);
+    try testing.expect(!e.crowded);
+    try town.audit(e);
+}
+
+test "ceiling: idle connections until new ones are refused, then each asks for a page and gets it whole" {
+    const top = 8 * mib;
+    var r: Rig = try .init(.{ .server = wide(top), .client = many, .allocators = quick, .delay = 20 * ms });
+    defer r.deinit();
+    const e = r.server();
+    var all: std.ArrayList(u32) = .empty;
+    defer all.deinit(testing.allocator);
+    while (e.stats().memory_refused == 0) {
+        for (0..5) |_| try all.append(testing.allocator, try r.t.connect(0, .{ .streams = 6, .octets = 20_000, .rounds = 2, .pause = 1000 * second }));
+        try r.t.run(100 * ms);
+    }
+    try r.t.run(3 * second);
+    const idle = e.stats().connections;
+    const each = e.inUse() / idle;
+    // Now, all at once.
+    const w = &r.t.hosts[1].workers[0];
+    for (w.apps) |*a| if (a.used) {
+        a.again_at = r.t.now;
+        w.e.wake(a.handle);
+    };
+    const start = r.t.now;
+    while (e.stats().connections != 0) {
+        try r.t.run(100 * ms);
+        try testing.expect(r.t.now - start < 60 * second);
+    }
+    say("idle: {d} of {d} octets each in {d}, then a page of 120,000 octets for each of them: whole {d}, {d} ms, at most {d} held, {d} closed", .{ idle, each, @as(usize, top), whole(&r, all.items), (r.t.now - start) / ms, r.t.server().peak, e.stats().memory_closed });
+    try testing.expectEqual(@as(usize, idle), whole(&r, all.items));
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    try testing.expect(idle > 250 and r.t.server().peak <= top);
+}
+
+/// RESET_STREAM of a stream of which nothing was sent, with a final size of 250,000: some thirty octets on the way.
+fn forge(c: *quic.Connection) void {
+    if (c.isOver()) return;
+    while (true) {
+        const id = c.openStream(.uni) catch return;
+        for (c.streams.kinds) |k| for (k.list.items) |st| {
+            if (st.id == @backingInt(id)) {
+                st.send.sent = @min(250_000, st.send_max, c.streams.send_max - c.streams.send_sent);
+                st.send.end = st.send.sent;
+                c.streams.send_sent += st.send.sent;
+                c.streams.out += st.send.sent;
+            }
+        };
+        c.reset(id, 0);
+    }
+}
+
+test "ceiling: a client cannot have others closed by looking as if it took much" {
+    for ([_]bool{ false, true }) |forging| {
+        var r: Rig = try .init(.{ .server = wide(24 * mib), .client = many, .clients = 2, .allocators = quick });
+        defer r.deinit();
+        // Phones: they take 100 KB a second.
+        var phones: [10]u32 = undefined;
+        for (&phones) |*n| n.* = try r.t.connect(1, .{ .streams = 1, .octets = 1_000_000, .rate = 100_000, .stay = true });
+        try r.t.run(3 * second);
+        var bad: [20]u32 = undefined;
+        var came: usize = 0;
+        for (0..60) |i| {
+            if (i >= 20 and i % 2 == 0 and came < bad.len) {
+                bad[came] = try r.t.connect(0, slow(97, mib));
+                came += 1;
+            }
+            try r.t.run(100 * ms);
+            for (r.server().slots) |*s| if (s.c) |c| while (try c.acceptStream(.uni)) |_| {};
+            if (forging) for (r.t.hosts[1].workers[0].apps) |*a| if (a.used and a.connected) {
+                forge(r.t.hosts[1].workers[0].e.get(a.handle).?);
+                r.t.hosts[1].workers[0].e.wake(a.handle);
+            };
+        }
+        say("ten phones and twenty slow ones, forging {}: {d} phones closed, {d} slow ones, at most {d} held", .{ forging, closed(&r, &phones), closed(&r, bad[0..came]), r.t.server().peak });
+        try testing.expectEqual(@as(usize, 0), closed(&r, &phones));
+        try testing.expect(r.t.server().peak <= 24 * mib);
+    }
+}
+
+test "ceiling: idle connections cannot have those closed that ask for a page" {
+    const top = 16 * mib;
+    var r: Rig = try .init(.{ .server = wide(top), .client = many, .clients = 2, .delay = 50 * ms, .allocators = quick });
+    defer r.deinit();
+    const e = r.server();
+    var pages: [40]u32 = undefined;
+    var came: usize = 0;
+    for (0..500) |tick| {
+        // They stop just before new ones are refused.
+        if (e.pool.allowance > 300_000) for (0..4) |_| {
+            _ = try r.t.connect(0, .{ .streams = 1, .octets = 10, .stay = true, .config = &lazy });
+        };
+        if (tick >= 300 and tick % 5 == 0 and came < pages.len) {
+            pages[came] = try r.t.connect(1, .{ .streams = 20, .octets = 60_000 });
+            came += 1;
+        }
+        try r.t.run(20 * ms);
+    }
+    try r.t.run(20 * second);
+    var refused: usize = 0;
+    for (pages[0..came]) |n| refused += @intFromBool(r.t.ends.items[n] == .refused);
+    say("pages beside {d} idle ones: {d} came, {d} whole, {d} refused, {d} closed", .{ e.stats().connections, came, whole(&r, pages[0..came]), refused, closed(&r, pages[0..came]) });
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    try testing.expectEqual(came, whole(&r, pages[0..came]) + refused);
+    try testing.expect(refused < came);
+}
+
+test "ceiling: with honest clients alone the new ones are refused, and none is closed" {
+    var r: Rig = try .init(.{ .server = wide(3 * mib), .client = many, .delay = 50 * ms, .allocators = quick });
+    defer r.deinit();
+    var all: [200]u32 = undefined;
+    for (&all) |*n| {
+        n.* = try r.t.connect(0, .{ .streams = 4, .octets = 250_000, .rate = 100_000, .stay = true });
+        try r.t.run(50 * ms);
+    }
+    try r.t.run(8 * second);
+    say("200 honest clients, 3 MiB: {d} refused, {d} closed, at most {d} held", .{ r.t.count(.refused), closed(&r, &all), r.t.server().peak });
+    try testing.expect(r.server().stats().memory_refused != 0);
+    try testing.expectEqual(@as(u64, 0), r.server().stats().memory_closed);
+    try testing.expect(r.t.server().peak <= 3 * mib);
+}
+
+/// How a client takes less than it asked for.
+const Slowness = enum {
+    /// It gives credit for next to nothing.
+    no_credit,
+    /// It gives credit for everything and acknowledges nothing.
+    no_acks,
+    /// It takes much as fast as it comes first, and then gives no more credit.
+    stops_credit,
+    /// The same, and then it acknowledges nothing any more.
+    stops_acks,
+
+    const generous: connection.Config = .{ .idle_timeout_ms = 600_000, .streams = .{ .max_data = 100 * mib, .max_data_window = 100 * mib, .stream_data_bidi_local = mib } };
+    const limited: connection.Config = .{ .idle_timeout_ms = 600_000, .keep_alive_ms = 5000, .streams = .{ .max_data = 2 * mib, .max_data_window = 2 * mib, .stream_data_bidi_local = mib, .max_stream_window = mib } };
+
+    fn job(s: Slowness, first: u32) town.Job {
+        return switch (s) {
+            .no_credit => slow(100, mib),
+            .no_acks => .{ .streams = 100, .octets = mib, .deaf_after = 0, .config = &generous, .stay = true },
+            .stops_credit => .{ .streams = 100, .octets = mib, .stops_after = first, .config = &limited, .stay = true },
+            .stops_acks => .{ .streams = 100, .octets = mib, .deaf_after = first, .config = &generous, .stay = true },
+        };
+    }
+};
+
+const Beside = struct { times: [6]u64 = @splat(0), refused_from: usize = 0 };
+
+/// Slow ones come one after another. How long a download of 10 MiB over 100 ms takes when there are so many of them, and from how
+/// many on a new client is refused.
+fn beside(top: usize, how: Slowness, first: u32, rows: []const usize) !Beside {
+    var r: Rig = try .init(.{ .server = wide(top), .client = many, .clients = 2, .delay = 50 * ms, .allocators = quick, .server_connection = .{ .idle_timeout_ms = 600_000 } });
+    defer r.deinit();
+    const t = r.t;
+    const e = r.server();
+    var out: Beside = .{};
+    var n: usize = 0;
+    for (rows, 0..) |goal, row| {
+        while (n < goal and e.stats().memory_refused == 0) {
+            const some = @min(goal - n, if (n < 40) @as(usize, 1) else 4);
+            for (0..some) |_| _ = try t.connect(0, how.job(first));
+            n += some;
+            try t.run(400 * ms);
+        }
+        try t.run(2 * second);
+        const slows = e.stats().connections;
+        const full = e.stats().memory_refused != 0;
+        const pool = &e.pool;
+        if (full) {
+            out.refused_from = slows;
+            say("{t}: refused from {d} on; in use {d}, laid aside {d}", .{ how, slows, e.inUse(), e.aside });
+            break;
+        }
+        const allowance = pool.allowance;
+        const used = e.inUse();
+        const start = t.now;
+        const x = try t.connect(1, .{ .octets = 10 * mib });
+        while (t.ends.items[x] == .running) {
+            try t.run(20 * ms);
+            if (t.now - start > 200 * second) return error.TooSlow;
+        }
+        out.times[row] = if (t.ends.items[x] == .done) (t.now - start) / ms else 0;
+        say("{t}: {d} slow ones: in use {d}, allowance {d}, pressed {}; 10 MiB over 100 ms: {t} in {d} ms", .{ how, slows, used, allowance, pool.pressed, t.ends.items[x], out.times[row] });
+    }
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    say("{t}: at most {d} held of {d}", .{ how, t.server().peak, top });
+    return out;
+}
+
+/// `QUIC_CEILING_FIRST=20971520`: all the numbers of SPEC, with so many octets taken first by those that take any. Without it as many
+/// as keep the test short, and half of the ceiling with half of the slow ones.
+fn long() !?u32 {
+    return try std.fmt.parseInt(u32, testkit.getEnv("QUIC_CEILING_FIRST") orelse return null, 10);
+}
+
+test "ceiling: slow ones that give no credit" {
+    const whole_run = try long() != null;
+    const x = if (whole_run) try beside(64 * mib, .no_credit, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(32 * mib, .no_credit, 0, &.{ 0, 50, 2500 });
+    try testing.expect(x.times[if (whole_run) 3 else 1] * 2 <= x.times[0] * 3);
+    try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 150));
+}
+
+test "ceiling: slow ones that acknowledge nothing" {
+    const whole_run = try long() != null;
+    const x = if (whole_run) try beside(64 * mib, .no_acks, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(32 * mib, .no_acks, 0, &.{ 0, 50, 2500 });
+    try testing.expect(x.times[if (whole_run) 3 else 1] * 2 <= x.times[0] * 3);
+    try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 150));
+}
+
+test "ceiling: slow ones that take much, and then give no credit any more" {
+    const x = if (try long()) |first| try beside(64 * mib, .stops_credit, first, &.{ 0, 9, 36, 100 }) else try beside(32 * mib, .stops_credit, 200_000, &.{ 0, 50 });
+    try testing.expect(x.times[if (try long() != null) 3 else 1] * 2 <= x.times[0] * 3);
+}
+
+test "ceiling: gone deaf after they took much, clients keep what was in flight" {
+    // Nothing takes that back: some forty of them fill the whole (SPEC, "The ceiling").
+    const x = try beside(64 * mib, .stops_acks, try long() orelse mib, if (try long() != null) &.{ 0, 9, 36, 100 } else &.{ 0, 9, 2500 });
+    try testing.expect(x.times[1] * 2 <= x.times[0] * 3);
 }
 
 test "ceiling: 1,000 slow clients ask for 100 MiB each, and honest ones beside them are served" {
     const top = 64 * mib;
-    var cfg = under(.{ .octets = top, .close_code = 7 });
-    cfg.max_connections = 3000;
-    cfg.answers_per_second = 1000;
-    var client = base;
-    client.server = false;
-    client.max_connections = 3000;
-    // Not the testing allocator, which notes where each of a million chunks came from: that nothing is left is asked below.
-    const quick = std.heap.smp_allocator;
-    var r: Rig = try .init(.{ .server = cfg, .client = client, .clients = 2, .allocators = .{ quick, quick } });
+    var r: Rig = try .init(.{ .server = wide(top), .client = many, .clients = 2, .allocators = quick });
     defer r.deinit();
     const t = r.t;
     const e = r.server();
     var honest: [20]u32 = undefined;
     for (&honest) |*n| n.* = try t.connect(1, .{ .streams = 3, .octets = 300_000, .rounds = 5, .pause = 500 * ms });
     try t.run(200 * ms);
-    // They come within two seconds, and then those that were turned away or closed come again.
-    var alive: usize = 0;
+    // They come within two seconds, and then those that were turned away come again.
     var came: usize = 0;
-    for (0..70) |i| {
-        alive = 0;
+    for (0..100) |i| {
+        var alive: usize = 0;
         for (t.hosts[1].workers[0].apps) |*a| alive += @intFromBool(a.used);
         for (0..@min(@as(usize, if (i < 20) 50 else 4), 1000 - alive)) |_| {
             _ = try t.connect(0, slow(100, mib));
@@ -238,21 +600,22 @@ test "ceiling: 1,000 slow clients ask for 100 MiB each, and honest ones beside t
         }
         try t.run(100 * ms);
         if (i % 5 == 0) try town.audit(e);
+        // Within a turn it may be above: each of the first octets of 100 requests has a chunk until they are read.
+        try testing.expect(e.inUse() <= top);
     }
     const peak = t.server().peak;
     const s = e.stats();
-    if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print("1,000 slow clients, {d} came: at most {d} octets in use of {d}; {d} refused, {d} closed, {d} connections at the end\n", .{ came, peak, @as(usize, top), s.memory_refused, s.memory_closed, s.connections });
-    // One turn may fill the shares of 100 streams, in chunks of which two are not full.
-    try testing.expect(peak > top / 2 and peak <= top + 5 * mib / 2);
-    try testing.expect(s.memory_closed != 0);
-    for (honest) |n| try testing.expectEqual(town.End.done, t.ends.items[n]);
+    say("1,000 slow clients, {d} came: at most {d} octets in use of {d}; {d} refused, {d} closed, {d} connections at the end, {d} of 20 honest ones whole", .{ came, peak, @as(usize, top), s.memory_refused, s.memory_closed, s.connections, whole(&r, &honest) });
+    try testing.expect(peak > top / 2 and peak <= top / 8 * 9);
+    try testing.expectEqual(@as(u64, 0), s.memory_closed);
+    try testing.expectEqual(honest.len, whole(&r, &honest));
     // They go, and everything is as before.
     for (t.hosts[1].workers[0].e.slots) |*x| if (x.c) |c| c.close(0, "");
     for (t.hosts[1].workers[0].e.slots, 0..) |*x, i| if (x.c != null) t.hosts[1].workers[0].e.wake(.{ .index = @intCast(i), .generation = x.generation });
     try t.run(5 * second);
     try testing.expectEqual(@as(u32, 0), e.stats().connections);
     try testing.expectEqual(@as(usize, 0), e.inUse());
-    try testing.expectEqual(quic.Pressure.easy, e.level);
+    try testing.expect(!e.crowded);
     const last = try t.connect(1, .{ .streams = 3, .octets = 300_000 });
     try t.run(5 * second);
     try testing.expectEqual(town.End.done, t.ends.items[last]);

@@ -229,7 +229,8 @@ const App = struct {
         o.wake_ctx = p;
         if (a.counts) {
             p.held = .{ .child = a.gpa, .all = &a.shared.octets };
-            o.pressure = &a.shared.level;
+            o.ceiling = &a.shared;
+            o.own = &p.held.own;
         }
         try p.h3.init(if (a.counts) p.held.allocator() else a.gpa, o);
         conn.* = p;
@@ -257,7 +258,10 @@ const App = struct {
         };
         const turn = h3.drive(&conn.*.carrier, now);
         // What a handler still has after `.done` is no longer the connection's to give back.
-        if (a.counts) c.beside = if (turn == .done) 0 else @sizeOf(Peer) + conn.*.held.own.load(.monotonic);
+        if (a.counts) c.beside = if (turn == .done) .{} else blk: {
+            const x = h3.queued();
+            break :blk .{ .octets = @sizeOf(Peer) + conn.*.held.own.load(.monotonic), .unread = x.unread, .unsent = x.unsent };
+        };
         return switch (turn) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },

@@ -54,7 +54,6 @@ pub const Address = types.Address;
 pub const Side = types.Side;
 pub const Dir = types.Dir;
 pub const Ecn = types.Ecn;
-pub const Pressure = types.Pressure;
 pub const StreamId = types.StreamId;
 pub const Cid = types.Cid;
 pub const max_cid_len = types.max_cid_len;

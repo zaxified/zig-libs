@@ -166,7 +166,7 @@ pub const StreamsTransport = struct {
     pub fn sendProgress(t: *const StreamsTransport, id: StreamId) ?transport.SendProgress {
         if (t.close_code != null) return null;
         const p = t.streams.sendProgress(id) orelse return null;
-        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .waits = p.waits, .turns = p.turns };
+        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .out_all = p.out_all, .waits = p.waits, .turns = p.turns };
     }
 
     pub fn setPriority(t: *StreamsTransport, id: StreamId, p: transport.Priority) void {
@@ -221,6 +221,10 @@ const PairOf = struct {
     room: u64 = std.math.maxInt(u64),
     /// One packet of the server in so many gets lost. 0: none.
     loss: u32 = 0,
+    /// The client has what it was sent, and acknowledges it when `acknowledge` says so.
+    withholds: bool = false,
+    withheld: [256]streams.Record = undefined,
+    withheld_len: usize = 0,
     params: quic.transport_params.Parameters = .{},
 
     pub fn init(p: *PairOf, gpa: std.mem.Allocator, seed: u64, options: Options) error{OutOfMemory}!void {
@@ -301,6 +305,13 @@ const PairOf = struct {
         return moved;
     }
 
+    /// The oldest packet the client has not acknowledged.
+    pub fn acknowledge(p: *PairOf) !void {
+        try p.server.streams.onAcked(p.withheld[0]);
+        p.withheld_len -= 1;
+        @memmove(p.withheld[0..p.withheld_len], p.withheld[1..][0..p.withheld_len]);
+    }
+
     fn transfer(p: *PairOf, from: *StreamsTransport, to: *StreamsTransport) !bool {
         var moved = false;
         while (true) {
@@ -326,7 +337,10 @@ const PairOf = struct {
             while (try frames.next()) |f| {
                 if (try to.streams.onFrame(f, frames.frameType())) |_| return error.Fault;
             }
-            try from.streams.onAcked(w.record);
+            if (from == &p.server and p.withholds) {
+                p.withheld[p.withheld_len] = w.record;
+                p.withheld_len += 1;
+            } else try from.streams.onAcked(w.record);
             // The rest is still on its way, a close may come before it.
             if (p.prng.random().uintLessThan(u8, 8) == 0) return true;
         }

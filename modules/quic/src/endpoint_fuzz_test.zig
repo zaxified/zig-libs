@@ -67,7 +67,10 @@ const Label = enum {
     early_waited,
     memory_refused,
     memory_closed,
-    tight,
+    cut_short,
+    pressed,
+    ahead,
+    past,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -283,7 +286,12 @@ fn Run(comptime S: type) type {
                     if (c.stats.paths_followed > c.stats.paths_validated + c.stats.paths_failed and c.side_paths == null and c.path.validated) mark(.returned);
                     if (c.max_datagram > 1200) mark(.larger);
                 };
-                if (w.e.level == .tight) mark(.tight);
+                if (w.cfg.ceiling != null and w.e.pool.allowance < 60_000) mark(.cut_short);
+                if (w.e.pool.pressed) mark(.pressed);
+                for (w.e.slots) |*x| if (x.c) |c| {
+                    if (c.streams.past != 0) mark(.past);
+                    if (w.e.pool.pressed and c.streams.beyond != 0) mark(.ahead);
+                };
             }
         }
     };
@@ -362,7 +370,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         switch (src.index(17)) {
             0...3 => _ = t.connect(src.index(t.o.clients), .{
                 .streams = 1 + @as(u8, @intCast(src.index(3))),
-                .octets = @intCast(src.index(3000)),
+                // Also more than its credit, so that octets wait for it.
+                .octets = @intCast(src.index(if (src.index(4) == 0) 100_000 else 3000)),
                 .rounds = 1 + @as(u8, @intCast(src.index(3))),
                 .pause = src.index(100 * ms),
                 .version = if (src.index(3) == 0) .v2 else .v1,
@@ -383,7 +392,21 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             11, 12 => try r.tamper(),
             13, 14 => try r.meddle(),
             // What the owner holds for its connections comes and goes, up to more than there is.
-            15 => if (server.ceiling) |x| r.beside.octets.store(if (src.index(2) == 0) 0 else src.index(@intCast(x.octets + x.octets / 8)), .monotonic),
+            15 => if (server.ceiling) |x| {
+                const all = if (src.index(2) == 0) 0 else src.index(@intCast(x.octets + x.octets / 8));
+                r.beside.octets.store(all, .monotonic);
+                // One has some of it, unread in part. The rest nobody has said is its own.
+                const slots = t.hosts[0].workers[src.index(t.o.workers)].e.slots;
+                for (slots) |*s| if (s.c) |c| {
+                    c.beside = .{};
+                };
+                const from = src.index(slots.len);
+                for (0..slots.len) |k| if (slots[(from + k) % slots.len].c) |c| {
+                    const part = if (src.index(2) == 0) all else src.index(all + 1);
+                    c.beside = .{ .octets = part, .unread = src.index(part + 1) };
+                    break;
+                };
+            },
             else => switch (src.index(8)) {
                 0 => {
                     const x = &t.hosts[0].workers[src.index(t.o.workers)];

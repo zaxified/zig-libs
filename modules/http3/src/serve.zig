@@ -24,7 +24,7 @@ pub const Options = struct {
     /// Handler, context, limits, clocks and hooks, as `ServerConnection` takes them. Here is different:
     /// - `dispatcher` null: a pool of threads of the server's own (`handlers`).
     /// - `now` null: the clock of the server's `io`.
-    /// - `peer`, `wake`, `wake_ctx`, `draining` and `pressure` are the server's: set, they are `InvalidOptions`.
+    /// - `peer`, `wake`, `wake_ctx`, `draining`, `ceiling` and `own` are the server's: set, they are `InvalidOptions`.
     /// Hooks run on the threads that drive connections, several at once with several `workers`, and must
     /// not block.
     http: server.Options,
@@ -83,7 +83,7 @@ pub const Options = struct {
 
     pub const Connections = struct {
         /// Of each worker. A new client then gets no answer (`stats().transport.no_room`); one that brings a
-        /// token is refused.
+        /// token is refused. With `max_memory` there may be room for fewer: see there.
         max: u32 = 10_000,
         /// Silence after which a connection is over. 0: none.
         idle_timeout_ms: u32 = 30_000,
@@ -113,11 +113,14 @@ pub const Options = struct {
         /// they were sent and did not acknowledge, bodies that are collected, what handlers wrote. 0: no more than each of them may
         /// (that is some 5 MiB of answers alone for a client that asks for much and takes little, times `max`). Below 1 MiB it is `InvalidOptions`.
         ///
-        /// From three quarters on every client gets only what it needs to go on, so large answers get slower. From the whole on new
-        /// clients are refused, so that a browser takes HTTP/2, and new requests rejected in the way that lets them be sent again. Above it
-        /// connections are closed with H3_EXCESSIVE_LOAD until seven eighths are left, those first that would need longest to take what is
-        /// held for them. So it may be passed by what one turn adds, up to 4 MiB below three quarters, or what handlers on other
-        /// threads write meanwhile. `Stats.transport` counts it.
+        /// Each may hold an eighth of what is free. Past it its requests begin one at a time and its answers get slower; from half of
+        /// the whole on nothing is kept ready that cannot go soon. With next to nothing free new clients are refused, so that a browser
+        /// takes HTTP/2. Above the whole connections are closed with H3_EXCESSIVE_LOAD for request octets that nobody has read, those
+        /// with the most first: so an upload with a slow handler may go, and nobody for what he was sent. It may be passed by what one
+        /// turn adds. `Stats.transport` counts it.
+        ///
+        /// An idle connection takes its state, some 12 KiB, and 16 KiB that are laid aside for it. So about 2300 of them for each 64 MiB
+        /// have a place, and whoever wants the 10 000 of `max` on a worker needs some 280 MiB for it.
         ///
         /// Not in it: the stacks of handlers and what they allocate themselves, the tables for `max` and the buffers of the sockets.
         max_memory: u64 = 0,
@@ -468,7 +471,7 @@ pub const Server = struct {
         const h = &o.http;
         if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
         if (o.connections.max_memory != 0 and o.connections.max_memory < 1 << 20) return error.InvalidOptions;
-        if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.pressure != null or
+        if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.ceiling != null or h.own != null or
             o.address_check.unproved_factor == 0 or o.address_check.unproved_factor > 3 or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {

@@ -36,6 +36,8 @@ pub const SendProgress = struct {
     acked: u64,
     /// The same, without FINs, of all streams of the connection together, those included that are gone.
     acked_all: u64,
+    /// Octets of all streams that were sent and are not acknowledged; without FINs, and without what was reset.
+    out_all: u64 = 0,
     /// Octets of the stream could go by the credit the peer gave this stream, and wait for their turn: behind streams
     /// of a higher priority, for the congestion window or for the connection's credit. Also where nothing is written
     /// because `Config.send_conn_cap` is reached.
@@ -48,9 +50,10 @@ pub const SendProgress = struct {
 /// Frames of one packet, at most. It bounds what one `Record` keeps alive: the state for packets in
 /// flight is at most this many 32-octet entries for each packet the caller has not reported yet.
 pub const max_frames_per_packet = 64;
-/// What a stream may hold while the pool is `tight`, if `Config.send_stream_share` is less: with nothing of its own on the
-/// way a writer that waits would hear of nothing.
-const least_share = 4 << 10;
+/// Credit of the connection that is there for whoever reads, also when as much as may be lies unread for others.
+const credit_kept = 16 << 10;
+/// Octets a connection holds ready beyond what can go soon, all streams together, when its pool is pressed.
+pub const ahead = 16 << 10;
 /// Frames that a table keeps room for when nothing is in flight.
 const idle_descs = 8;
 
@@ -73,13 +76,27 @@ pub const Config = struct {
     /// Copied octets one stream holds at most, and all streams together.
     send_stream_cap: u32 = 256 << 10,
     send_conn_cap: u64 = 4 << 20,
-    /// What each stream may hold even when the others have filled `send_conn_cap`, so that streams the
+    /// What each stream may hold even when the others have filled `send_conn_cap` (less, and not every one, past
+    /// `endpoint.Ceiling`'s allowance), so that streams the
     /// peer does not read cannot stop the rest: all together hold at most `send_conn_cap` and this for
     /// each open stream.
     send_stream_share: u32 = 16 << 10,
     /// Whether we say that a limit of the peer stops us (DATA_BLOCKED, STREAM_DATA_BLOCKED). RFC 9000 §4.1 only
     /// recommends it; off is for tests of a receiver, which must not depend on it.
     say_blocked: bool = true,
+
+    /// With first windows that together fit into `most` unread octets: all of them smaller by the same factor, as whoever chose
+    /// them may count on the streams' leaving room in the connection's. Null: they do already.
+    pub fn within(c: Config, most: u64) ?Config {
+        if (c.max_data <= most) return null;
+        var less = c;
+        less.max_data = most;
+        inline for (.{ "stream_data_bidi_local", "stream_data_bidi_remote", "stream_data_uni" }) |name| {
+            const x = @field(c, name);
+            @field(less, name) = @intCast(@min(x, @max(1024, @as(u128, x) * most / c.max_data)));
+        }
+        return less;
+    }
 };
 
 /// What closes the connection: a transport error and the type of the frame that caused it.
@@ -177,11 +194,13 @@ const Flags = packed struct(u32) {
     incremental: bool = false,
     /// In the list of writers waiting for the connection's send cap.
     in_wait: bool = false,
+    /// It holds octets past the connection's allowance: `Streams.past`.
+    past: bool = false,
     /// Our STOP_SENDING was acknowledged.
     stop_acked: bool = false,
     /// The peer said it is blocked at the current limit.
     peer_blocked: bool = false,
-    _pad: u4 = 0,
+    _pad: u3 = 0,
 
     fn hasEvent(f: Flags) bool {
         return f.ev_reset or f.ev_stop or f.ev_readable or f.ev_writable or f.ev_done;
@@ -276,6 +295,11 @@ const Kind = struct {
 };
 
 pub const Streams = struct {
+    /// What a stream may hold past the allowance of its connection (`Pool.allowance`), and how many streams at once. So the
+    /// connection goes on whatever others hold, and a peer that takes nothing gets no more than that by it.
+    const past_share = 4 << 10;
+    pub const past_most = 3;
+
     pool: *Pool,
     side: Side,
     config: Config,
@@ -298,10 +322,21 @@ pub const Streams = struct {
     send_sent: u64 = 0,
     /// `SendProgress.acked_all`.
     send_acked: u64 = 0,
+    /// `SendProgress.out_all`.
+    out: u64 = 0,
     data_blocked_sent: bool = false,
     data_blocked_owed: bool = false,
     /// Copied octets held by all streams.
     held: u64 = 0,
+    /// Octets written and not sent yet, and those of them for which their stream has no credit; borrowed ones too.
+    unsent: u64 = 0,
+    beyond: u64 = 0,
+    /// The congestion window, for `reach`. Whoever sends sets it with `windowIs`.
+    congestion_window: u64 = std.math.maxInt(u64),
+    /// What the connection holds beside its streams, for `Pool.allowance`; whoever sets that keeps it.
+    others: u64 = 0,
+    /// Streams with `Flags.past`, at most `past_most`.
+    past: u8 = 0,
 
     levels: [8]Level = @splat(.{}),
     /// Urgencies with new data, and with octets to send again. New data stays in its place while
@@ -481,6 +516,7 @@ pub const Streams = struct {
         s.unschedule(st);
         s.unwait(st);
         if (f.in_ctl) s.ctl.remove(st);
+        s.comeBack(st);
         st.recv.deinit(s.pool);
         st.send.deinit(s.pool);
         _ = k.list.orderedRemove(position(k.list.items, st.id));
@@ -699,12 +735,12 @@ pub const Streams = struct {
 
     /// After anything `Window.due` looks at has changed.
     fn checkWindow(s: *Streams) void {
-        if (s.window.due(s.consumed, s.recv_high, s.peer_blocked)) s.max_data_owed = true;
+        if (s.window.due(s.consumed, s.recv_high, s.peer_blocked, s.unreadMost())) s.max_data_owed = true;
     }
 
     /// `high` is the stream's `recv.high()`.
     fn checkStreamWindow(s: *Streams, st: *Stream, high: u64) void {
-        if (!st.window.due(st.recv.read_off, high, st.flags.peer_blocked)) return;
+        if (!st.window.due(st.recv.read_off, high, st.flags.peer_blocked, s.streamMost())) return;
         if (st.flags.recv_done or st.flags.peer_reset or st.flags.stopped or st.recv.finalSize() != null) return;
         st.flags.ctl_window = true;
         s.queueCtl(st);
@@ -739,21 +775,99 @@ pub const Streams = struct {
         return st;
     }
 
-    /// `Config.send_conn_cap`, which counts as used up while the pool is tight. So it moves, and a writer that waits must
-    /// not depend on it alone: it holds its share by then, and what of that is acknowledged wakes it.
+    /// Received octets that nobody read, gaps included.
+    pub fn unread(s: *const Streams) u64 {
+        return s.recv_high -| s.consumed;
+    }
+
+    /// Octets sent and not acknowledged, and received and not read.
+    pub fn holds(s: *const Streams) u64 {
+        return s.held + s.unread();
+    }
+
+    /// `Config.send_conn_cap`, or what is left of the allowance, which moves, or `reach`. A writer that waits need not be told
+    /// when the allowance rises: some stream of the connection holds octets then, and their acknowledgement tells it.
     fn connCap(s: *const Streams) u64 {
-        return if (s.pool.tight) 0 else s.config.send_conn_cap;
+        const cap = @min(s.config.send_conn_cap, s.pool.allowance -| s.others -| s.unread());
+        return if (s.pool.pressed) @min(cap, s.reach()) else cap;
+    }
+
+    /// What the connection holds at most when its pool is pressed: what is in flight, what the congestion window still takes
+    /// and one window more, as far as the peer gives credit, and `ahead`. So a peer that takes nothing gets little to hold, and
+    /// one that takes octets as they come has the next window ready.
+    fn reach(s: *const Streams) u64 {
+        const windows = 2 *| s.congestion_window;
+        const credit = s.held + (s.connCredit() -| s.unsent);
+        // Past the credit already: what is ahead of it counts.
+        return @min(windows, credit) +| ahead -| (s.unsent -| s.connCredit());
+    }
+
+    /// Without its share.
+    fn plainRoom(s: *const Streams, st: *const Stream) u64 {
+        const all = s.connCap() -| s.held;
+        if (!s.pool.pressed) return all;
+        return @min(all, (st.send_max -| st.send.end) + (ahead -| s.beyond));
+    }
+
+    fn isTight(s: *const Streams) bool {
+        return s.pool.pressed or s.connCap() < s.config.send_conn_cap;
     }
 
     fn room(s: *const Streams, st: *const Stream) u64 {
-        const shared = s.connCap() -| s.held;
-        const share: u64 = if (s.pool.tight) @max(least_share, s.config.send_stream_share) else s.config.send_stream_share;
-        return @min(s.config.send_stream_cap -| st.send.held, @max(shared, share -| st.send.held));
+        const share: u64 = if (!s.isTight())
+            s.config.send_stream_share
+        else if (if (st.flags.past)
+            // Others have their turn before it gets more.
+            s.waiters.items.len > @intFromBool(st.flags.in_wait)
+        else
+            s.past == past_most) 0 else
+            // Only for what its credit lets go, so a stream that nobody reads takes none of the few places.
+            @min(past_share, st.send.held + (st.send_max -| st.send.end));
+        return @min(s.config.send_stream_cap -| st.send.held, @max(s.plainRoom(st), share -| st.send.held));
     }
 
-    /// How far a window may grow. 0, which leaves it as it is, while the pool is tight.
+    /// The congestion window, whenever it may have changed.
+    pub fn windowIs(s: *Streams, octets: u64) void {
+        const grew = octets > s.congestion_window;
+        s.congestion_window = octets;
+        if (grew and s.pool.pressed) s.wakeConnWriters();
+    }
+
+    /// The pool is not pressed any more.
+    pub fn relieved(s: *Streams) void {
+        s.wakeConnWriters();
+    }
+
+    /// Somebody waits for room that all streams share.
+    pub fn hasWaiters(s: *const Streams) bool {
+        return s.waiters.items.len != 0;
+    }
+
+    fn wrote(s: *Streams, st: *Stream, n: u64) void {
+        s.unsent += n;
+        s.beyond += @min(n, st.send.end -| st.send_max);
+    }
+
+    /// It holds nothing past the allowance any more: another one may.
+    fn comeBack(s: *Streams, st: *Stream) void {
+        s.past -= @intFromBool(st.flags.past);
+        st.flags.past = false;
+    }
+
+    /// How far a window may grow.
     fn growth(s: *const Streams, most: u64) u64 {
-        return if (s.pool.tight) 0 else most;
+        return @min(most, s.pool.allowance);
+    }
+
+    /// Unread octets of the connection for which credit is given. Streams whose octets nobody reads yet may hold more than
+    /// the allowance, since they were given their windows before; those that are read go on all the same.
+    fn unreadMost(s: *const Streams) u64 {
+        return @max(s.pool.allowance, s.unread() + credit_kept);
+    }
+
+    /// The same of one stream. Whoever reads it reads all of it, so a little is enough to go on.
+    fn streamMost(s: *const Streams) u64 {
+        return @max(s.pool.allowance, 2 * past_share);
     }
 
     /// Copies what fits under the send caps and returns how much, possibly 0; after a short write
@@ -761,14 +875,23 @@ pub const Streams = struct {
     pub fn write(s: *Streams, id: StreamId, bytes: []const u8) WriteError!usize {
         const st = try s.writeTarget(id);
         const fits = s.room(st);
+        const plain = s.plainRoom(st);
+        const tight = s.isTight();
+        const end = st.send.end;
+        // Out of memory part of the way: what was copied before stays.
+        defer s.wrote(st, st.send.end - end);
         const n = try st.send.write(s.pool, bytes, @intCast(@min(fits, bytes.len)));
         s.held += n;
         // It had its turn.
         if (n != 0) s.unwait(st);
+        if (!st.flags.past and tight and n > plain) {
+            st.flags.past = true;
+            s.past += 1;
+        }
         // Short: at a cap, or out of memory part of the way. Either way `writable` follows.
         if (n < bytes.len) {
             st.flags.want_write = true;
-            if (s.connCap() <= s.held) s.wait(st);
+            if (s.connCap() <= s.held or (tight and n == fits and st.send.held < s.config.send_stream_cap)) s.wait(st);
         }
         s.updateSched(st);
         return n;
@@ -781,6 +904,7 @@ pub const Streams = struct {
         const n: usize = @intCast(@min(bytes.len, std.math.maxInt(u62) - st.send.end));
         if (n == 0) return 0;
         try st.send.writeBorrowed(s.pool, bytes[0..n], release);
+        s.wrote(st, n);
         s.updateSched(st);
         return n;
     }
@@ -802,7 +926,11 @@ pub const Streams = struct {
         st.flags.ctl_blocked = false;
         st.reset_code = code;
         s.unschedule(st);
+        s.unsent -= st.send.end - st.send.sent;
+        s.beyond -= st.send.end -| st.send_max;
+        s.out -= st.send.sent - st.send.base;
         s.held -= st.send.abort(s.pool);
+        s.comeBack(st);
         st.flags.ctl_reset = true;
         s.queueCtl(st);
         s.wakeConnWriters();
@@ -850,6 +978,7 @@ pub const Streams = struct {
             .given = b.end + @intFromBool(b.fin),
             .acked = b.base + @intFromBool(b.fin_acked),
             .acked_all = s.send_acked,
+            .out_all = s.out,
             .waits = st.flags.where != .none or (st.flags.in_wait and b.sent < st.send_max),
             .turns = st.turns,
         };
@@ -1011,10 +1140,15 @@ pub const Streams = struct {
     /// The peer's limit for one stream; a lower or equal one is ignored.
     fn raiseStreamLimit(s: *Streams, st: *Stream, max: u64) void {
         if (max <= st.send_max) return;
+        const beyond = st.send.end -| st.send_max;
         st.send_max = max;
+        s.beyond -= beyond - (st.send.end -| max);
         st.flags.blocked_sent = false;
         st.flags.ctl_blocked = false;
         s.updateSched(st);
+        if (!s.pool.pressed) return;
+        s.wake(st);
+        s.wakeConnWriters();
     }
 
     fn raiseMaxData(s: *Streams, max: u64) void {
@@ -1022,6 +1156,7 @@ pub const Streams = struct {
         s.send_max = max;
         s.data_blocked_sent = false;
         s.data_blocked_owed = false;
+        if (s.pool.pressed) s.wakeConnWriters();
     }
 
     fn raiseMaxStreams(s: *Streams, dir: Dir, max: u64) void {
@@ -1118,8 +1253,8 @@ pub const Streams = struct {
 
     fn writeConnection(s: *Streams, p: *Packet, now: u64, rtt: u64) void {
         if (s.max_data_owed) {
-            if (s.window.due(s.consumed, s.recv_high, s.peer_blocked)) {
-                _ = s.window.advance(s.consumed, now, rtt, s.growth(s.config.max_data_window));
+            if (s.window.due(s.consumed, s.recv_high, s.peer_blocked, s.unreadMost())) {
+                _ = s.window.advance(s.consumed, now, rtt, s.growth(s.config.max_data_window), s.unreadMost());
                 s.peer_blocked = false;
             }
             if (s.control(p, .{ .max_data = @intCast(s.window.limit) }, .max_data, 0, s.window.limit))
@@ -1164,9 +1299,9 @@ pub const Streams = struct {
         }
         if (st.flags.ctl_window) {
             if (st.recv.finalSize() == null) {
-                if (st.window.due(st.recv.read_off, st.recv.high(), st.flags.peer_blocked)) {
+                if (st.window.due(st.recv.read_off, st.recv.high(), st.flags.peer_blocked, s.streamMost())) {
                     st.flags.peer_blocked = false;
-                    _ = st.window.advance(st.recv.read_off, now, rtt, s.growth(s.config.max_stream_window));
+                    _ = st.window.advance(st.recv.read_off, now, rtt, s.growth(s.config.max_stream_window), s.streamMost());
                     // The connection window keeps half as much again as the largest stream window.
                     const least = @min(st.window.size + st.window.size / 2, s.growth(s.config.max_data_window));
                     if (least > s.window.size) {
@@ -1206,7 +1341,11 @@ pub const Streams = struct {
             st.send.copyOut(next.offset, p.buf[p.pos + head ..][0..@intCast(next.len)]);
             p.pos += head + @as(usize, @intCast(next.len));
             st.send.markSent(s.pool.gpa, next);
-            if (fresh) s.send_sent += next.len else st.turns +%= 1;
+            if (fresh) {
+                s.send_sent += next.len;
+                s.out += next.len;
+                s.unsent -= next.len;
+            } else st.turns +%= 1;
             s.commit(p, i, .stream, st.id, next.offset, @intCast(next.len), next.fin);
             s.served(st);
         }
@@ -1262,8 +1401,7 @@ pub const Streams = struct {
     /// Tells the writers waiting for the connection's cap, in the order they began to wait. They
     /// keep their places until they write something: then the one that took the room is last.
     fn wakeConnWriters(s: *Streams) void {
-        // Without a share a writer may wait that holds nothing, so while the pool is tight nothing of its own wakes it.
-        if (s.held >= s.connCap() and !(s.pool.tight and s.config.send_stream_share == 0)) return;
+        if (s.held >= s.connCap() and (!s.isTight() or s.past == past_most)) return;
         for (s.waiters.items) |id| {
             const st = s.find(id).?;
             if (st.flags.want_write and s.room(st) != 0) {
@@ -1276,9 +1414,9 @@ pub const Streams = struct {
     fn wake(s: *Streams, st: *Stream) void {
         if (!st.flags.want_write) return;
         // A waiter has its turn in `wakeConnWriters`, except for its own share.
-        if (st.flags.in_wait and s.held < s.connCap()) return;
+        if (st.flags.in_wait and (s.held < s.connCap() or s.isTight())) return;
         if (s.room(st) == 0) {
-            if (s.held >= s.connCap()) s.wait(st);
+            if (s.held >= s.connCap() or s.isTight()) s.wait(st);
             return;
         }
         st.flags.want_write = false;
@@ -1291,9 +1429,13 @@ pub const Streams = struct {
                 const st = s.find(d.id) orelse return;
                 if (st.flags.send_reset or st.flags.send_done) return;
                 const before = st.send.base;
-                defer s.send_acked += st.send.base - before;
+                defer {
+                    s.send_acked += st.send.base - before;
+                    s.out -= st.send.base - before;
+                }
                 const freed = try st.send.onAcked(s.pool, d.value, d.len, d.fin);
                 s.held -= freed;
+                if (st.send.held == 0) s.comeBack(st);
                 if (st.send.allAcked()) {
                     st.flags.send_done = true;
                     st.flags.want_write = false;

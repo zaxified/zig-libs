@@ -1233,8 +1233,14 @@ test "options that contradict themselves, and an address somebody has" {
         }.f,
         struct {
             fn f(o: *serve.Options) void {
-                const none: std.atomic.Value(quic.Pressure) = .init(.easy);
-                o.http.pressure = &none;
+                const none: quic.endpoint.Ceiling.Shared = .{};
+                o.http.ceiling = &none;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                const none: std.atomic.Value(usize) = .init(0);
+                o.http.own = &none;
             }
         }.f,
         struct {

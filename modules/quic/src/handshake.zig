@@ -75,7 +75,17 @@ pub const CreateError = error{ OutOfMemory, InvalidConfig };
 const fragment_room = 1024;
 
 const ClientEngine = struct { tls: QuicClient, options: tlsclient.quic.Options, in: []u8, out: []u8 };
-const ServerEngine = struct { tls: Server, joiner: []u8, out: []u8, peer: []u8, ech: []u8 };
+const ServerEngine = struct {
+    tls: Server,
+    joiner: []u8,
+    out: []u8,
+    peer: []u8,
+    ech: []u8,
+    /// `refuseEarly`: the caller's configuration, but for that.
+    own: ?*Own = null,
+
+    const Own = struct { config: tlsserver.Config, quic: tlsserver.server.Quic };
+};
 
 pub const Handshake = struct {
     gpa: Allocator,
@@ -152,6 +162,21 @@ pub const Handshake = struct {
         return h;
     }
 
+    /// Server, before anything was fed: no 0-RTT is taken, whatever the client's ticket allows.
+    pub fn refuseEarly(h: *Handshake) error{OutOfMemory}!void {
+        const e = h.engine.server;
+        const own = try h.gpa.create(ServerEngine.Own);
+        own.* = .{ .config = e.tls.config.*, .quic = e.tls.config.quic.?.* };
+        own.quic.accept_early = .{ .ctx = null, .accept = never };
+        own.config.quic = &own.quic;
+        e.tls.config = &own.config;
+        e.own = own;
+    }
+
+    fn never(_: ?*anyopaque, _: []const u8) bool {
+        return false;
+    }
+
     /// Wipes every secret and frees.
     pub fn destroy(h: *Handshake) void {
         const gpa = h.gpa;
@@ -168,6 +193,7 @@ pub const Handshake = struct {
                 gpa.free(e.out);
                 gpa.free(e.peer);
                 gpa.free(e.ech);
+                if (e.own) |own| gpa.destroy(own);
                 gpa.destroy(e);
             },
         }

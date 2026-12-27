@@ -11,8 +11,9 @@
 //!   every window: who gives credit in pieces reads faster by one piece a window.
 //! - **What it owes and leaves untouched is ended**, whatever else it does, `bound` after the last moment at which
 //!   the thing moved or waited for its turn: two windows for an answer whose credit is withheld (what moved just
-//!   before pays for one), four when the client acknowledges nothing at all (two in which the answer waits for its
-//!   turn, two in which it does not), and for a body two windows with an `unread_timeout` each.
+//!   before pays for one), four when nothing goes to the client any more (two in which the answer waits for its
+//!   turn, two in which it does not), and for a body two windows with an `unread_timeout` each. Of a client that
+//!   acknowledges nothing while octets are out the connection is closed, and of no other.
 //!
 //! Those handlers never wait for their bodies. A second set of clients has handlers on threads of their own that
 //! read: some bodies go at the rate, the others get one octet each, all in one turn, and a request may wait for a
@@ -85,6 +86,9 @@ const World = struct {
     frozen: u64 = 0,
     most: usize,
     now: u64 = 0,
+    closed: bool = false,
+    /// The client of `Lazy.all` has what it is sent and does not say so. Else nothing goes to it any more.
+    withholds: bool = false,
 
     fn chance(w: *World, one_in: u32) bool {
         return w.r.uintLessThan(u32, one_in) == 0;
@@ -134,6 +138,7 @@ const World = struct {
             // Headers and what is lost come on top.
             .speed = if (r.boolean()) 1 << 20 else r.intRangeAtMost(u64, 2 * rate, 20 * rate),
             .most = r.intRangeAtMost(usize, 1, 8),
+            .withholds = seed & 1 != 0,
         };
         try w.rig.init(.{
             .options = .{
@@ -248,7 +253,8 @@ const World = struct {
         h.now += second;
         const trickle = w.lazy == .body and w.stopped != null;
         const silent = w.lazy == .all and w.stopped != null;
-        h.pair.room = if (silent) 0 else @min(h.pair.room +| w.speed, @max(w.speed, 2400));
+        h.pair.withholds = silent and w.withholds;
+        h.pair.room = if (silent and !w.withholds) 0 else @min(h.pair.room +| w.speed, @max(w.speed, 2400));
         if (w.lazy == .all and w.stopped == null and w.now >= w.from) {
             w.stopped = w.now;
             w.excused = w.now;
@@ -281,6 +287,13 @@ const World = struct {
         }
         try w.rig.run();
         try w.rig.sound();
+        if (w.rig.h.pair.client.closed != null) {
+            if (w.lazy != .all or w.stopped == null) return error.HonestAndClosed;
+            // One window from what it acknowledged last, and the looks.
+            if (w.now < w.stopped.? + answer_window - w.every) return error.ClosedTooSoon;
+            w.closed = true;
+            return;
+        }
         try w.judge();
     }
 
@@ -322,6 +335,9 @@ const World = struct {
     }
 };
 
+/// Connections that ended for silence.
+var closed: u32 = 0;
+
 fn play(seed: u64) !Lazy {
     var prng: std.Random.DefaultPrng = .init(seed);
     const w = try testing.allocator.create(World);
@@ -329,7 +345,13 @@ fn play(seed: u64) !Lazy {
     try w.init(seed, &prng);
     defer w.deinit();
     errdefer std.debug.print("seed {d}, {t} from {d} ({?d}), second {d}: window {d} of {d}, every {d}, portion {d}, speed {d}, loss {d}\n", .{ seed, w.lazy, w.from, w.stopped, w.now, w.window, w.all_windows, w.every, w.portion, w.speed, w.rig.h.pair.loss });
-    for (0..400) |_| try w.step();
+    for (0..400) |_| {
+        try w.step();
+        if (w.closed) {
+            closed += 1;
+            break;
+        }
+    }
     return if (w.stopped != null) w.lazy else .nothing;
 }
 
@@ -355,6 +377,7 @@ test "clients at random: who keeps to the rate is never cut, and what is left un
     try testing.expectEqual(@as(u32, 0), failed);
     if (last - first < 100) return;
     for (std.enums.values(Lazy)) |lazy| try testing.expect(played.get(lazy) >= 5);
+    try testing.expect(closed >= 3);
 }
 
 // ── handlers that read ──────────────────────────────────────────────────────

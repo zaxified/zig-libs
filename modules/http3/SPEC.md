@@ -288,6 +288,7 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 | … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
 | datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun | the oldest dropped |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
+| a client that acknowledges no octet of any answer while some are out, whatever PINGs or other packets it sends or acknowledges | `write_timeout` 60 s, looked at 16 times in it (only with `caps.send_progress`) | connection closed, H3_EXCESSIVE_LOAD |
 | a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took, of the time in which the answer waited for the client | reset |
 | a client that takes an octet of them now and then, or none of an answer the transport has whole | `write_rate` (off) over `write_timeout`, unless it took all there was when the window began | reset |
 | a client that never acknowledges a whole answer, without a `write_rate` | `delivery_timeout` 300 s from the end, counted likewise | reset |
@@ -322,6 +323,8 @@ rate"), `write_rate` its counterpart for answers.
   the others.
 - *Without a rate* the same two clocks run, any octet starts them anew, and they run only while the transport takes no more; then `delivery_timeout` for
   the whole of what the client's own time was.
+- *Silence is judged for the connection*, with a rate or without: octets of answers are out (`SendProgress.out_all`) and `acked_all` stands still for a `write_timeout`. Whoever acknowledges an octet of any stream begins anew, and what a client gives no credit for is not out, so withholding credit costs the
+  answer and not the connection. No event tells when octets go out or are acknowledged, so the owner looks 16 times in the window while something written is not acknowledged; a time may be a sixteenth too long, not too short. A connection with nothing written has no such look.
 - *Not seen*: over a transport without `caps.send_progress` an answer behind another one of the same client is late by itself, and what lies in the
   transport's buffer is `delivery_timeout`'s also with a rate.
 - `server_clients_test.zig` plays clients at random against all of this.
@@ -524,18 +527,27 @@ clients or event streams wants more threads, a `dispatcher` with fibers, or answ
 hold a record of the connection and no thread.
 
 **The memory of all connections** (`connections.max_memory`, 2026-12-27). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
-its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. What it does:
+its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. **A connection may hold an eighth of what is free, its
+allowance;** 16 KiB are laid aside for each until it holds as much. What keeps to it here, beside what `quic` does:
 
-- *From ¾:* what `quic` does: no window grows, and each stream has 16 KiB on the way and not more. What handlers may write ahead of it (`max_staged`) stays as it is. Were it less, a handler would wait for its client where it does not now, and slow
-  clients would hold all handlers while the memory is not even full (a test showed it: eight threads, all waiting).
-- *From all of it:* a new client is refused with CONNECTION_REFUSED, so that a browser goes to HTTP/2, and a new request is reset with H3_REQUEST_REJECTED, which lets the client send it again (`Stats.rejected`). Requests that run go on.
-- *Above it:* H3_EXCESSIVE_LOAD for the connections that hold most for what they take, until ⅞ are held. Their handlers see the client gone.
+- *Requests begin* while what the connection holds and what its handlers may leave is within the allowance. Past it one at a time: the next one when the client has taken the answer before it, or, when that handler takes longer than a second, has all there is of it. So each request has its turn and
+  none is rejected. What a handler may leave counts for its first second only, or handlers that wait for something else would keep all others out.
+- *What a handler may leave* for the transport is a quarter of the allowance, 4 KiB at least and `max_staged_stream` at most; from half of `max_memory` on no more than 16 KiB (`pressed_stage`). A push to an answer left open goes in one piece, so one of up to `max_staged_stream` has place where nothing waits.
+- *With next to nothing free* (an allowance of 64 KiB) a new client is refused with CONNECTION_REFUSED, so that a browser goes to HTTP/2.
+- *Above the whole* H3_EXCESSIVE_LOAD for the connections with most request octets nobody has read, bodies that are collected among them, down to the whole. Their handlers see the client gone. What handlers hold whose client has gone closes nobody.
 
-**Not counted:** stacks of handlers and what they allocate themselves, the worker's record of a connection (`quicio`), the tables for `max`, socket buffers. Handlers on other threads may write between two looks of the worker, each at most `max_staged_stream` (64 KiB), and
-a connection's together `max_staged` (1 MiB) and `min_share` for each request beyond. What a handler still holds after its connection ended is counted, and nobody can be closed for it. **It is no help against slow clients that hold handlers:** those the pool or the dispatcher bounds.
+**What is not promised.** Handlers that begin to write after their first second pass the allowance by what each may leave: with `per_connection` 8 that is 8 times 16 KiB with an allowance of 64 KiB or more under pressure, 128 KiB for one connection, and 32 KiB with nothing left (a test holds it to
+both). An upload whose handler is slow is closed if it is the largest when the whole is passed. **Clients that earned a large window
+and then acknowledge nothing hold it for one `write_timeout`**, 60 s: some 41 to 59 of them for each 64 MiB (`quic` SPEC, measured), and meanwhile new clients are refused and others are slower (a download beside 36 took 11.1 s instead of 4.6 s). Then each is closed as a whole. Before 2026-12-27 one answer
+after the other was reset, and each reset let the next begin: 14 such clients with 20 answers of 4 MB each held 3 of 4 MiB for 25 s with a `write_timeout` of 3 s; now all they hold, 3.7 MB, is free after 3.0 s, also when the transport has their answers whole (a test). One that acknowledges a little now and
+then can hold on longer: against that is `write_rate`, answer by answer. What helps besides: a larger `max_memory`, a shorter `write_timeout`, and a limit of connections for each address in front of the server.
+Idle connections: 12,125 octets each and the 16 KiB laid aside, so about 2,300 for each 64 MiB before new ones are refused (203 in 6 MiB, measured); for the 10,000 of `connections.max` on a worker that is some 280 MiB. **An answer longer than what may be ready holds its handler until
+its client takes it:** from half of `max_memory` on that begins some 32 KiB past what the client gives credit for, below half some 320 KiB past it, so slow clients have all threads of a small pool sooner. Give it threads for them, or fibers.
 
-Tests (`serve_memory_test.zig`): 24 clients with 20 answers of 60 000 octets each that take 2000 of them all, against 12 MiB and eight handler threads: at most 12,314,207 octets seen, 16 of them closed, clients beside them have every answer whole, and at the end each octet counted is given back;
-bodies that are collected are held against who sent them; a new request with nothing left is rejected and is served later, while an answer left open goes on. The simulation of memory that ends at each allocation runs with it on.
+**Not counted:** stacks of handlers and what they allocate themselves, the worker's record of a connection (`quicio`), the tables for `max`, socket buffers. **It is no help against slow clients that hold handlers:** those the pool or the dispatcher bounds.
+
+Tests (`serve_memory_test.zig`): 24 clients with 20 answers of 60,000 octets each that take 2000 of them all, against 8 MiB: at most 7,626,668 octets seen, none refused and none closed, clients beside them have every answer whole, and at the end each octet counted is given back; bodies that are collected are held against who sent them; what handlers hold for clients that have gone closes none of those that are there; requests past the allowance begin one by one and are all answered, while an answer left open goes on; the
+second after which a handler counts no more; eight handlers that write after it; a long push under pressure; idle connections until new ones are refused, each of which then gets a page of 60,000 octets. The simulation of memory that ends at each allocation runs with it on.
 
 **Eight streams, not three.** RFC 9114 section 6.2 wants at least three and warns against being tight: a client may
 spend some on reserved types (section 6.2.3) or extensions (quinn and quic-go allow 100 by default). Three was the

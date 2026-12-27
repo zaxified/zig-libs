@@ -41,7 +41,7 @@ const Blocks = @import("blocks.zig").Blocks;
 
 const mux = http.mux;
 const ConnectionInfo = @import("quic").connection.Info;
-const Pressure = @import("quic").Pressure;
+const Ceiling = @import("quic").endpoint.Ceiling;
 const hpack = http.hpack;
 const Allocator = std.mem.Allocator;
 const Priority = transport.Priority;
@@ -141,10 +141,14 @@ pub const Options = struct {
     /// the same share. Behind them the peer is held back.
     max_unread_stream: u32 = 64 * 1024,
     max_unread: u32 = 1024 * 1024,
-    /// How much is left for all connections together, read for each request; null: enough. With `.full` a new one is rejected with
-    /// H3_REQUEST_REJECTED, which lets the client send it again. `.tight` changes nothing here: were a handler given less to
-    /// write, it would wait for its client, and slow ones would have all handlers.
-    pressure: ?*const std.atomic.Value(Pressure) = null,
+    /// What this connection may hold now, where all of an endpoint have a bound together. Requests begin while what it holds and what
+    /// their handlers may leave is within it. Past it one begins at a time, when the client has taken the answer before it, so every
+    /// request has its turn and none is rejected. What a handler may leave counts in its first second; one that begins to write later
+    /// can pass the bound by that much. It is a quarter of the allowance then, `min_share` at least, and `pressed_stage` at most
+    /// while `Ceiling.Shared.pressed`, instead of `max_staged_stream`.
+    ceiling: ?*const Ceiling.Shared = null,
+    /// With `ceiling`: octets allocated from the allocator of the connection, if somebody counts them.
+    own: ?*const std.atomic.Value(usize) = null,
     /// How long a running handler may take none of them while they hold up other streams: `max_unread`
     /// is full, or the transport has no `per_stream_backpressure`. Also how long a request may wait for
     /// a handler with octets behind it, over such a transport or while a running handler waits for
@@ -161,6 +165,10 @@ pub const Options = struct {
     /// connection are judged as if they were one. So a response behind a larger one is not late, and a client that
     /// takes nothing at all is, but one that reads a stream cannot hold another open beside it. This needs
     /// `Caps.send_progress`; without it taken is what the transport took, and every response is judged by itself.
+    ///
+    /// A client that acknowledges no octet of any response for so long, while some are out, has the connection closed with
+    /// H3_EXCESSIVE_LOAD, also when the transport has the responses whole: with one of them reset the next would fill the memory
+    /// again. This too needs `Caps.send_progress`.
     write_timeout: u64 = 60 * second,
     /// The least a client has to take of a response, in octets a second over a `write_timeout`: one octet now and then
     /// is not enough any more. 0: it is.
@@ -169,8 +177,8 @@ pub const Options = struct {
     /// acknowledged all there is, also when the transport has the whole response: it is late if the client took less
     /// than `write_rate` times the window and less than what there was when the window began. Else the next one begins.
     /// So a client that takes what it is sent is never late, however little that is (events, small messages), and one
-    /// that takes nothing is after two windows if it is the credit it withholds, after four at the latest if it
-    /// acknowledges nothing at all. Credit that a client gives in large pieces comes late: a window has to be long
+    /// that takes nothing is after two windows if it is the credit it withholds; if it acknowledges nothing at all, the
+    /// connection is closed after one. Credit that a client gives in large pieces comes late: a window has to be long
     /// enough for one of them at this rate.
     write_rate: u32 = 0,
     /// How long the client may take to have a whole response, once the transport has all of it. Not with a
@@ -210,6 +218,10 @@ const waiting_datagrams = 4;
 
 /// What every stream may stage or hold unread, however much the others do.
 pub const min_share = 4 * 1024;
+/// What a stream may stage while its endpoint uses more than half of its ceiling: that much is ready when the transport takes more.
+pub const pressed_stage = 16 * 1024;
+/// How long what a handler may leave counts although it left nothing yet.
+const promise = second;
 /// Octets handed to the transport, or taken from it, before `drive` lets go.
 pub const turn_octets = 256 * 1024;
 /// A piece of an incremental response before the next one has its turn (RFC 9218 section 10).
@@ -265,6 +277,9 @@ pub fn ServerConnection(comptime T: type) type {
             awaits: bool = false,
             look_at: ?u64 = null,
             detached: bool = false,
+            /// With `Options.ceiling`: when its handler began, and that it began past the allowance.
+            began: ?u64 = null,
+            past: bool = false,
             /// Made at the first datagram, either way.
             dg: ?*Dgrams = null,
             /// The peer ended its side of the request.
@@ -389,6 +404,8 @@ pub fn ServerConnection(comptime T: type) type {
         attended: bool = false,
         /// The owner waits for handlers to end.
         attentive: bool = false,
+        /// With `Options.ceiling`: requests are ready and may not begin yet.
+        requests_wait: bool = false,
         /// The most a datagram takes, its stream's prefix included; null when none can be sent.
         dg_max: ?usize = null,
         /// Octets received in datagrams and not yet read, of all streams; and the number of the last one. Guarded by
@@ -407,6 +424,8 @@ pub fn ServerConnection(comptime T: type) type {
         served: std.atomic.Value(u64) = .init(0),
 
         // ── the owner's ─────────────────────────────────────────────────────
+        /// `Dispatcher.max_concurrent_handlers` as it was given: with `Options.ceiling` that field is what may begin now.
+        most_handlers: u32,
         session: Session,
         now: u64 = 0,
         /// When a body octet last came in, on any stream. With `body_rate`: until when those that came are enough.
@@ -435,6 +454,10 @@ pub fn ServerConnection(comptime T: type) type {
         /// wait whose body had no clock, guarded by the gate.
         look_every: u64 = 0,
         looks_due: ?u64 = null,
+        /// Since when octets of responses are out and none was acknowledged, and `acked_all` then.
+        silence: ?struct { since: u64, acked: u64 } = null,
+        /// When to look at that again.
+        silence_at: ?u64 = null,
         roused: bool = false,
 
         /// In place: handlers keep pointers to it, so it must not move. `gpa` is used by handlers on
@@ -452,6 +475,7 @@ pub fn ServerConnection(comptime T: type) type {
                 .gpa = gpa,
                 .gate = .init(options.dispatcher),
                 .opts = options,
+                .most_handlers = d.max_concurrent_handlers,
                 .session = .init(gpa, .server, limits),
                 .body_timeout = options.limits.body_timeout,
             };
@@ -531,6 +555,8 @@ pub fn ServerConnection(comptime T: type) type {
         /// `now` is nanoseconds of any monotonic clock.
         pub fn drive(c: *Self, q: *T, now: u64) Turn {
             c.now = now;
+            // What the client took since may let one of them begin.
+            if (c.requests_wait) c.look = true;
             if (!c.begun) {
                 c.begun = true;
                 if (c.opts.peer == null) c.opts.peer = q.peer();
@@ -841,7 +867,7 @@ pub fn ServerConnection(comptime T: type) type {
             defer c.gate.unlock();
             const retiring = c.sweep();
             c.is_idle.store(c.outs.items.len == 0 and c.gate.inflight == 0, .release);
-            c.attentive = c.left or retiring or c.phase != .serving;
+            c.attentive = c.left or retiring or c.requests_wait or c.phase != .serving;
             if (c.opts.request_idle_timeout != 0) {
                 if (c.outs.items.len != 0 or c.session.live() != 0) c.idle_since = null else if (c.idle_since == null) c.idle_since = c.now;
             }
@@ -986,7 +1012,6 @@ pub fn ServerConnection(comptime T: type) type {
                 return c.answerHead(q, id, 425);
             }
             const taken = blk: {
-                if (c.opts.pressure) |x| if (x.load(.monotonic) == .full) break :blk false;
                 _ = c.add(id) orelse break :blk false;
                 c.gate.lock();
                 defer c.gate.unlock();
@@ -1021,7 +1046,7 @@ pub fn ServerConnection(comptime T: type) type {
         /// A record for a new stream, or null: too many, no memory, or the id is in use (a transport
         /// that counts from 0 again after refused early data, while a handler still runs).
         fn add(c: *Self, id: u62) ?*Out {
-            if (c.outs.items.len >= @as(usize, c.opts.limits.max_streams_bidi) + c.opts.dispatcher.?.max_concurrent_handlers) return null;
+            if (c.outs.items.len >= @as(usize, c.opts.limits.max_streams_bidi) + c.most_handlers) return null;
             const at = c.place(id);
             if (at < c.outs.items.len and c.outs.items[at].id == id) return null;
             const o = c.gpa.create(Out) catch return null;
@@ -1108,7 +1133,7 @@ pub fn ServerConnection(comptime T: type) type {
             if (!c.dispatch_due and !c.look and !c.want.load(.acquire)) return false;
             c.gate.lock();
             defer c.gate.unlock();
-            if (c.dispatch_due) Core.dispatchReady(c);
+            if (c.dispatch_due or c.requests_wait) c.begin(q);
             c.dispatch_due = false;
             c.look = false;
             c.want.store(false, .release);
@@ -1144,6 +1169,89 @@ pub fn ServerConnection(comptime T: type) type {
             return any;
         }
 
+        /// Hands requests to handlers, as many as may run now. With the gate held.
+        fn begin(c: *Self, q: *const T) void {
+            const all = c.opts.ceiling orelse return Core.dispatchReady(c);
+            const most = &c.opts.dispatcher.?.max_concurrent_handlers;
+            c.requests_wait = false;
+            const allowance = all.allowance.load(.monotonic);
+            const each = c.stageCap();
+            const held = c.heldNow(q);
+            if (held +| @min(@as(usize, c.most_handlers) *| each, c.opts.max_staged) <= allowance) {
+                most.* = c.most_handlers;
+                return Core.dispatchReady(c);
+            }
+            // One by one from here, and none by a handler that returns: that one does not know what is held.
+            defer most.* = 0;
+            // Those a handler began meanwhile, at a moment nobody noted.
+            for (c.outs.items) |o| if (o.began == null) if (c.jobs.getPtr(o.id)) |job| if (job.dispatched) {
+                o.began = c.now;
+            };
+            while (c.gate.inflight < c.most_handlers) {
+                var promised: usize = each;
+                var past = false;
+                for (c.outs.items) |o| {
+                    past = past or c.stillPast(q, o);
+                    if (c.inPromise(o)) promised += each -| o.held;
+                }
+                const within = held +| promised <= allowance;
+                if (!within and past) break;
+                most.* = c.gate.inflight + 1;
+                Core.dispatchReady(c);
+                const o = for (c.outs.items) |o| {
+                    if (o.began == null) if (c.jobs.getPtr(o.id)) |job| if (job.dispatched) break o;
+                } else {
+                    // None was ready, or it could not begin and is refused.
+                    if (c.anyReady()) continue;
+                    return;
+                };
+                o.began = c.now;
+                o.past = !within;
+            }
+            c.requests_wait = c.anyReady();
+            // Also of one that ends before this turn does.
+            if (c.requests_wait) c.attentive = true;
+        }
+
+        fn anyReady(c: *Self) bool {
+            for (c.jobs.values()) |*job| if (!job.dispatched and (job.streaming or job.complete or job.over_cap)) return true;
+            return false;
+        }
+
+        /// It runs, and what it may leave has to be counted on.
+        fn inPromise(c: *const Self, o: *const Out) bool {
+            const began = o.began orelse return false;
+            return !o.over and !o.fin and c.now -| began < promise;
+        }
+
+        /// The next one past the allowance has to wait for it: until the client has its answer, or, when the handler takes its time,
+        /// has all there is of it.
+        fn stillPast(c: *const Self, q: *const T, o: *const Out) bool {
+            if (!o.past or o.over) return false;
+            if (c.inPromise(o) or o.held != 0) return true;
+            const p = progressOf(q, o) orelse return false;
+            return p.acked < p.given;
+        }
+
+        /// What the connection holds, for `Options.ceiling`.
+        fn heldNow(c: *const Self, q: *const T) u64 {
+            const below: u64 = if (comptime @hasDecl(T, "held")) q.held() else 0;
+            return below + if (c.opts.own) |x| x.load(.monotonic) else c.staged_total + c.unread_total;
+        }
+
+        /// What is held for the peer's doing, for whoever counts it: request octets nobody has read, and response octets that wait
+        /// here for the transport. Any thread.
+        pub fn queued(c: *Self) struct { unread: u64, unsent: u64 } {
+            c.gate.lock();
+            defer c.gate.unlock();
+            var unread: u64 = c.unread_total;
+            // Those that are collected are not in it.
+            for (c.jobs.values()) |*job| if (!job.streaming) {
+                unread += job.body.items.len;
+            };
+            return .{ .unread = unread, .unsent = c.staged_total };
+        }
+
         /// What was sent is off the books; handlers that wait hear of it.
         fn settle(c: *Self) void {
             c.gate.lock();
@@ -1157,7 +1265,8 @@ pub fn ServerConnection(comptime T: type) type {
                     freed = true;
                 }
             }
-            if (freed) for (c.outs.items) |o| {
+            // Under a ceiling there may be more room for another reason.
+            if (freed or c.opts.ceiling != null) for (c.outs.items) |o| {
                 if (o.room_wanted and c.room(o) >= @min(min_share, @max(1, c.opts.max_staged_stream))) {
                     o.room_wanted = false;
                     c.moved = true;
@@ -1169,7 +1278,23 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// Body octets `o` may still stage. With the gate held.
         fn room(c: *const Self, o: *const Out) usize {
+            return c.roomUnder(o, c.stageCap());
+        }
+
+        /// The same for a push, which goes in one piece or not at all: one has place where nothing waits.
+        fn pushRoom(c: *const Self, o: *const Out) usize {
+            return c.roomUnder(o, if (o.held == 0) @max(1, c.opts.max_staged_stream) else c.stageCap());
+        }
+
+        /// `max_staged_stream`, or less by `Options.ceiling`.
+        fn stageCap(c: *const Self) usize {
             const cap: usize = @max(1, c.opts.max_staged_stream);
+            const all = c.opts.ceiling orelse return cap;
+            const part: usize = @intCast(@min(cap, @max(min_share, all.allowance.load(.monotonic) / 4)));
+            return if (all.pressed.load(.monotonic)) @min(part, pressed_stage) else part;
+        }
+
+        fn roomUnder(c: *const Self, o: *const Out, cap: usize) usize {
             const all = @as(usize, c.opts.max_staged) -| c.staged_total;
             return @min(cap -| o.held, @max(all, @min(cap, min_share) -| o.held));
         }
@@ -1448,6 +1573,29 @@ pub fn ServerConnection(comptime T: type) type {
             return false;
         }
 
+        /// The client acknowledged nothing of any response for a `write_timeout`, and all that time octets were out.
+        fn silent(c: *Self, q: *const T) bool {
+            c.silence_at = null;
+            if (comptime !T.caps.send_progress) return false;
+            const length = c.opts.write_timeout;
+            if (length == 0 or c.phase == .closing) return false;
+            const p = for (c.outs.items) |o| {
+                const p = progressOf(q, o) orelse continue;
+                if (p.given != p.acked) break p;
+            } else {
+                c.silence = null;
+                return false;
+            };
+            // What the client gives no credit for is not out: that is for the clock of the response.
+            if (p.out_all == 0) {
+                c.silence = null;
+            } else if (c.silence == null or c.silence.?.acked != p.acked_all) c.silence = .{ .since = c.now, .acked = p.acked_all };
+            const due = if (c.silence) |x| x.since +| length else std.math.maxInt(u64);
+            // Nobody tells when octets go out or are acknowledged.
+            c.silence_at = @min(due, c.now +| @max(1, length / looks_a_window));
+            return c.now >= due;
+        }
+
         /// When to look at `o` again.
         fn nextLook(c: *const Self, o: *const Out) ?u64 {
             if (o.over) return null;
@@ -1559,6 +1707,11 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// What time brings about. True: something was done.
         fn clocks(c: *Self, q: *T) bool {
+            if (c.silent(q)) {
+                c.session.close(q, code.excessive_load);
+                c.enter(.closing);
+                return true;
+            }
             var any = false;
             c.gate.lock();
             // Not by `reads_wait`: a handler that takes an octet clears that at any moment, and a clock would begin anew.
@@ -1598,8 +1751,13 @@ pub fn ServerConnection(comptime T: type) type {
         fn nextClock(c: *Self) ?u64 {
             if (c.left) return null;
             var best: ?u64 = c.session.nextDeadline(c.now);
+            if (c.silence_at) |at| best = @min(best orelse at, at);
             c.looks_due = null;
             for (c.outs.items) |o| {
+                // From then on it may no longer keep others from beginning.
+                if (c.requests_wait) if (o.began) |t| if (c.now -| t < promise) {
+                    best = @min(best orelse t +| promise, t +| promise);
+                };
                 const body = c.bodyClock(o);
                 if (body) |at| c.looks_due = @min(c.looks_due orelse at, at);
                 for ([_]?u64{ c.clockOf(o), c.nextLook(o), body }) |k| if (k) |at| {
@@ -1692,7 +1850,7 @@ pub fn ServerConnection(comptime T: type) type {
                 c.gate.lock();
                 const open = o.detached;
                 const alive = !o.ended and !o.fin;
-                const fits = open and alive and o.wanted != 0 and o.wanted <= c.room(o);
+                const fits = open and alive and o.wanted != 0 and o.wanted <= c.pushRoom(o);
                 if (fits) o.wanted = 0;
                 c.gate.unlock();
                 if (!open) continue;
@@ -1748,7 +1906,7 @@ pub fn ServerConnection(comptime T: type) type {
             const c = of(ptr);
             c.gate.lock();
             defer c.gate.unlock();
-            return c.room(c.openDetached(id) orelse return 0);
+            return c.pushRoom(c.openDetached(id) orelse return 0);
         }
 
         fn detachedPush(ptr: *anyopaque, id: u62, bytes: []const u8) mux.Detached.PushError!void {
@@ -1759,7 +1917,7 @@ pub fn ServerConnection(comptime T: type) type {
             // What there can never be room for: waiting would not help.
             const cap: usize = @max(1, c.opts.max_staged_stream);
             if (bytes.len > c.opts.max_staged_stream or bytes.len > @min(cap, @max(@as(usize, c.opts.max_staged), @min(cap, min_share)))) return error.Overloaded;
-            if (bytes.len > c.room(o)) {
+            if (bytes.len > c.pushRoom(o)) {
                 o.wanted = std.math.lossyCast(u32, bytes.len);
                 return error.WouldBlock;
             }

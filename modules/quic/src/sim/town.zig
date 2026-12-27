@@ -115,6 +115,11 @@ pub const Job = struct {
     wide: bool = false,
     /// Not 0: it takes so many octets a second of all it asked for, and no more, in one round.
     rate: u32 = 0,
+    /// Once it has taken so many octets of its answers it takes no more, and so gives no more credit.
+    stops_after: ?u32 = null,
+    /// Once it has taken so many octets of its answers the network brings it nothing any more, and what it says still arrives: it
+    /// acknowledges nothing, and stays.
+    deaf_after: ?u32 = null,
     /// Not that of the town.
     config: ?*const connection.Config = null,
 };
@@ -126,6 +131,8 @@ pub const Story = struct {
     original: quic.Cid,
     /// Its key share is a post-quantum one.
     wide: bool,
+    /// By `Job.deaf_after`.
+    deaf: bool = false,
     /// Handshake datagrams the network lost, on the way from the client and to it.
     lost: [2]u16 = .{ 0, 0 },
     /// So many times, at moments of their own, all that the server said in 1-RTT went to an address the client had before.
@@ -138,7 +145,7 @@ pub const Story = struct {
     accepted: ?Address = null,
 };
 
-const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false, stuck: ?[2]u64 = null };
+const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false, stuck: bool = false };
 
 /// The application at one end of a connection.
 pub const App = struct {
@@ -152,6 +159,8 @@ pub const App = struct {
     again_at: ?u64 = null,
     streams: [100]Stream = @splat(.{}),
     count: u8 = 0,
+    /// By `Job.stops_after`.
+    stopped: bool = false,
     /// With `Job.rate`.
     sip_at: u64 = 0,
     held: ?*Held = null,
@@ -268,6 +277,9 @@ pub const Worker = struct {
                 s.* = .{};
             },
             .closed => |y| try w.ended(a, y),
+            .writable => |id| for (&a.streams) |*s| {
+                if (s.open and s.id == id) s.stuck = false;
+            },
             else => {},
         };
         if (!c.isOver()) if (a.server) try serve(a, c) else try w.ask(a, c);
@@ -363,17 +375,15 @@ pub const Worker = struct {
                 if (s.asked == 4) c.consume(s.id, 0);
             }
             if (s.asked < 4) continue;
-            // Room comes back with what is acknowledged, or as the pool finds more of it: until then there is no use in trying.
-            const seen: [2]u64 = .{ c.streams.send_acked, @intFromBool(c.streams.pool.tight) };
-            if (s.stuck) |x| if (std.mem.eql(u64, &x, &seen)) continue;
-            s.stuck = null;
+            // It waits to be told: a wake-up that is lost ends the transfer.
+            if (s.stuck) continue;
             var buf: [1500]u8 = undefined;
             while (s.moved < s.want) {
                 const n = @min(buf.len, s.want - s.moved);
                 octets(buf[0..n], s.id, s.moved);
                 const k = c.write(s.id, buf[0..n]) catch break;
                 if (k == 0) {
-                    s.stuck = seen;
+                    s.stuck = true;
                     break;
                 }
                 s.moved += @intCast(k);
@@ -395,7 +405,9 @@ pub const Worker = struct {
             rotate(c);
         }
         var over: u8 = 0;
+        var moved: u64 = 0;
         for (a.streams[0..a.job.streams]) |*s| {
+            defer moved += s.moved;
             if (!s.open) {
                 s.* = .{ .id = c.openStream(.bidi) catch continue, .open = true, .want = a.job.octets };
                 var want: [4]u8 = undefined;
@@ -407,7 +419,7 @@ pub const Worker = struct {
                 if (n != 4) return error.ShortWrite;
                 try c.finish(s.id);
             }
-            while (!s.over and a.job.rate == 0) {
+            while (!s.over and a.job.rate == 0 and !a.stopped) {
                 const r = c.peek(s.id) catch break;
                 for (r.bytes, s.moved..) |b, i| if (b != octet(s.id, i)) return error.WrongOctet;
                 const n = r.bytes.len;
@@ -422,6 +434,11 @@ pub const Worker = struct {
             }
             over += @intFromBool(s.over);
         }
+        if (a.job.stops_after) |n| a.stopped = a.stopped or moved >= n;
+        if (a.job.deaf_after) |n| if (a.connected and moved >= n) {
+            t.stories.items[a.number].deaf = true;
+            t.some_deaf = true;
+        };
         if (a.job.rate != 0 and t.now >= a.sip_at) {
             a.sip_at = t.now + 1000 * ms;
             var left: usize = a.job.rate;
@@ -527,6 +544,8 @@ pub const Town = struct {
     into_nothing: usize = 0,
     /// With `Options.book`.
     book: ?Book = null,
+    /// Some client is `Story.deaf`.
+    some_deaf: bool = false,
     /// Called for each datagram that leaves.
     tap: ?*const fn (t: *Town, from: Address, to: Address, bytes: []const u8) void = null,
 
@@ -613,6 +632,7 @@ pub const Town = struct {
                 return e;
             };
             if (part.len > t.o.mtu) continue;
+            if (t.some_deaf and from.eql(&t.hosts[0].address)) if (t.whoseShort(x.remote, part)) |k| if (t.stories.items[k].deaf) continue;
             const lost = t.chance(t.o.loss);
             if (t.o.loss != 0 or t.o.rebind != 0 or t.follow != null) if (t.clientOf(from, x.remote, part)) |k| {
                 const back = from.eql(&t.hosts[0].address);
@@ -949,7 +969,25 @@ pub fn audit(e: *Endpoint) !void {
         if (x.going != 0 and (x.c == null or !x.c.?.isOver())) return error.GoingAndNotClosed;
     }
     if (going != e.going) return error.WrongGoing;
-    if (e.pool.tight != (e.level != .easy) or (e.cfg.ceiling == null and e.level != .easy)) return error.WrongLevel;
+    var aside: u64 = 0;
+    for (e.slots) |*x| {
+        aside += x.aside;
+        if (x.aside > endpoint.Ceiling.aside or (x.c == null and x.aside != 0)) return error.WrongAside;
+        var past: usize = 0;
+        var unsent: u64 = 0;
+        var beyond: u64 = 0;
+        var out: u64 = 0;
+        if (x.c) |c| for (c.streams.kinds) |k| for (k.list.items) |st| {
+            past += @intFromBool(st.flags.past);
+            unsent += st.send.end - st.send.sent;
+            out += st.send.sent - st.send.base;
+            beyond += st.send.end -| @max(st.send_max, st.send.sent);
+        };
+        if (x.c) |c| if (unsent != c.streams.unsent or beyond != c.streams.beyond or out != c.streams.out) return error.WrongUnsent;
+        if (x.c) |c| if (past != c.streams.past or past > quic.connection.Streams.past_most) return error.WrongPast;
+    }
+    if (aside != e.aside) return error.WrongAside;
+    if (e.cfg.ceiling == null and (e.crowded or aside != 0 or e.pool.pressed or e.pool.allowance != std.math.maxInt(u64))) return error.CeilingOfNobody;
     if (used != e.used or used != s.connections) return error.WrongUsed;
     var waiting: u32 = 0;
     for (e.waiting) |*w| waiting += @intFromBool(w.used);

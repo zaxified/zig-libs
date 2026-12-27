@@ -5,9 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-27** — **ADDED (`Server`): `connections.max_memory`,** the most all connections of a worker may hold together, 0 (none) by default. From three quarters on each client gets only what it needs to go on, at the bound new clients are
-  refused and new requests rejected with H3_REQUEST_REJECTED, above it connections are closed with H3_EXCESSIVE_LOAD, those first that take least of what is held for them. `Stats.transport.memory_held`, `memory_refused`, `memory_closed`.
-  `server.Options.pressure`: for a caller that drives `ServerConnection` itself, to have new requests rejected.
+- **2026-12-27** — **ADDED (`Server`): `connections.max_memory`,** the most all connections of a worker may hold together, 0 (none) by default. A connection may hold an eighth of what is free; past that its requests begin one at a time, and none is rejected. From half
+  of it on nothing is kept ready that cannot go soon, with next to nothing free new clients are refused, above it connections are closed with H3_EXCESSIVE_LOAD for request octets nobody has read, those with the most first. `Stats.transport.memory_held`, `memory_refused`, `memory_closed`.
+  `server.Options.ceiling` and `own`, and `ServerConnection.queued`: for a caller that drives `ServerConnection` itself. An idle connection needs its state and 16 KiB: see `max_memory` for how many have a place.
 
 - **2026-12-27** — **ADDED: figures of a connection.** `Server.connectionInfo(req)` gives a handler round trip, window and counters of its connection
   (`http3.ConnectionInfo`, which is `quic.connection.Info`), read by the worker during the call; `ServerConnection(T).infoOf(req)` and `awaitInfo`, `askInfo`, `takeInfo` for a caller that drives the connection itself. A transport offers it by a `pub fn info`.
@@ -18,6 +18,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   the time it took; the octets sent are the same, and what was written is still zeroed before a block goes back. A stream with nothing to send keeps no block any more. **ADDED: `Session.sendPart`,** `sendData` for octets that lie in pieces.
 - **2026-12-27** — **Faster check of a field section** (`message.check`, what is read and what is sent), with the same verdict on every section: values are scanned 16 octets at a time, names looked at
   by their length and a table. A request and its answer in `Session` take about a quarter less time.
+- **2026-12-27** — **BEHAVIOURAL (server): a client that acknowledges no octet of any answer for a `write_timeout`, while some are out, has its connection closed** with H3_EXCESSIVE_LOAD. Before, one answer was reset after `write_timeout`, or after `delivery_timeout` if the transport had it whole, and the next one
+  began and was held as long. With and without `max_memory`; `write_timeout = 0` turns it off. A client that withholds only credit loses the answer, as before. `transport.SendProgress.out_all` (0 by default) says what is out: a transport of your own that leaves it 0 keeps the old behaviour.
 - **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was
   reset after `write_timeout` though the client read as fast as it could; now all answers of the connection are judged together while one waits. An answer the client gives no credit for is late as before.
 - **2026-12-27** — **ADDED: `transport.Caps.send_progress`** (false by default) and with it `sendProgress(StreamId) ?transport.SendProgress`: what the peer acknowledged of a stream, and whether the rest waits for its turn or for

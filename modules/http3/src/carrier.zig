@@ -62,6 +62,11 @@ pub const Carrier = struct {
         return t.c.writeBorrowed(id, bytes, .{ .ctx = r.ctx, .func = r.func });
     }
 
+    /// What the connection holds, without what runs over it.
+    pub fn held(t: *const Carrier) u64 {
+        return t.c.holds() - t.c.beside.octets;
+    }
+
     pub fn finish(t: *Carrier, id: StreamId) transport.FinishError!void {
         return t.c.finish(id);
     }
@@ -76,7 +81,7 @@ pub const Carrier = struct {
 
     pub fn sendProgress(t: *const Carrier, id: StreamId) ?transport.SendProgress {
         const p = t.c.sendProgress(id) orelse return null;
-        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .waits = p.waits, .turns = p.turns };
+        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .out_all = p.out_all, .waits = p.waits, .turns = p.turns };
     }
 
     pub fn setPriority(t: *Carrier, id: StreamId, p: transport.Priority) void {

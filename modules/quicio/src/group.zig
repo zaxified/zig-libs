@@ -94,8 +94,8 @@ pub const StopOptions = struct {
 ///   switch `grease` off that long before the hook is added.
 /// - `fn stayed(*App, *Conn, *quic.Connection, StayError) void`, if there is one: `Worker.move` could not move it.
 /// - `fn ceiling(*App) *quic.endpoint.Ceiling.Shared`, if there is one, asked by `init` when `Options.endpoint.ceiling` is set: where
-///   the App counts what it holds for its connections beside the endpoint, and reads how much is left. One for each
-///   App, where it stays until `deinit`. An `Options.endpoint.ceiling` that names one is `InvalidConfig`.
+///   the App counts what it holds for its connections beside the endpoint, and reads what one connection may hold and whether half of
+///   it all is used. One for each App, where it stays until `deinit`. An `Options.endpoint.ceiling` that names one is `InvalidConfig`.
 /// - `fn idle(*App) bool`, if there is one: may the worker leave? Asked when the group has stopped and the
 ///   last `gone` was called, and after each turn from then on: until it says true tasks are run, and nothing else.
 ///   Whoever makes it true posts a task.

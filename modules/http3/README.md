@@ -309,8 +309,8 @@ headers too), so the second is never more than the factor times the first, `retr
 
 **A client that is slow on purpose.** By default one octet a minute keeps a body or an answer going. `http.limits.body_rate` and `http.write_rate` (octets a second, 0: off) make a
 window out of `http.limits.body_timeout` and `http.write_timeout`: a body that brought less than that while somebody waited for it, or an answer of which the client acknowledged less than that and not
-even what there was at first, loses its stream; the connection goes on. A client that takes all it is sent is never late. One that gives no credit for an answer is after two windows, one that
-acknowledges nothing at all after four at the latest, also with an answer of a few octets. An answer that only waits for its turn behind others of the same client is not late while the client takes the rate on all of them together; one the client gives no credit for is, whatever
+even what there was at first, loses its stream; the connection goes on. A client that takes all it is sent is never late. One that gives no credit for an answer is after two windows. One that
+acknowledges nothing of any answer while octets are out, also only a few, has its connection closed after one `http.write_timeout`, with a rate or without. An answer that only waits for its turn behind others of the same client is not late while the client takes the rate on all of them together; one the client gives no credit for is, whatever
 else it reads. Two things a client has to know: credit in pieces larger than the rate brings in a window comes too late, and bodies it sends one behind the other are each judged by themselves. Leave `body_rate` off, or `body_timeout` at 0, for a server with exchanges in both
 directions whose client may be quiet (gRPC streams); tunnels have no such limit.
 

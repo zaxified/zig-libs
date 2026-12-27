@@ -5,10 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-27** — **ADDED: a ceiling on the memory of all connections together,** `quic.endpoint.Config.ceiling` (`quic.endpoint.Ceiling`; null, the default, is none). From three quarters on windows stop growing and each stream keeps
-  only its share of unacknowledged octets, at the ceiling new clients get CONNECTION_REFUSED, above it connections are closed, those first that take least of what is held for them. `Stats.memory_held`, `memory_refused`, `memory_closed`;
-  `quic.Connection.beside`, `Ceiling.shared` and `quic.Pressure` for an owner that holds memory for connections itself. The tables of an endpoint take 24 octets more for each of `max_connections`.
-- **2026-12-27** — **ADDED:** `quic.Connection.sendProgress(id)` (`quic.connection.SendProgress`; the same of `quic.streams.Streams`): octets of a stream written and acknowledged, those acknowledged on all streams, and whether the rest
+- **2026-12-27** — **ADDED: a ceiling on the memory of all connections together,** `quic.endpoint.Config.ceiling` (`quic.endpoint.Ceiling`; null, the default, is none). A connection may hold an eighth of what is free; from half of the
+  ceiling on it holds no more octets to send than two congestion windows, or what the peer gives credit for, and 16 KiB. With an allowance of 64 KiB new clients get CONNECTION_REFUSED; above the ceiling connections are closed for received octets nobody read,
+  those with the most first. `Stats.memory_held`, `memory_refused`, `memory_closed`; `quic.Connection.beside` (`Connection.Beside`), `Connection.holds` and `Ceiling.shared` (`octets`, `allowance`, `pressed`) for an owner that holds memory for connections itself.
+  `quic.streams.Config.within`. The tables of an endpoint take 8 octets more for each of `max_connections`.
+- **2026-12-27** — **ADDED:** `quic.Connection.sendProgress(id)` (`quic.connection.SendProgress`; the same of `quic.streams.Streams`): octets of a stream written and acknowledged, those acknowledged and those out on all streams, and whether the rest
   waits for its turn (priority, congestion window, the connection's credit) or for the peer.
 - **2026-12-27** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake ended without a proof of any address, because its address changed on the way, has `handshake_timeout_ms` for the first
   proof, then the connection is over (`path_lost`). Before, one that went back and forth between two addresses and answered no question was kept for as long as it liked.

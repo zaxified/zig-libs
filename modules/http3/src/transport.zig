@@ -182,6 +182,9 @@ pub const SendProgress = struct {
     acked: u64,
     /// Octets the peer acknowledged on all streams of the connection.
     acked_all: u64,
+    /// Octets sent on all streams of the connection that are not acknowledged, without those of streams that were reset. A
+    /// transport that leaves it 0 has no client closed for its silence (`server.Options.write_timeout`), only its answers reset.
+    out_all: u64 = 0,
     /// Octets of the stream could go by the credit the peer gave this stream, and wait for their turn.
     waits: bool,
     /// Counts, and wraps: how often none was left that could go, and how often lost ones went again. The same number

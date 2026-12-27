@@ -19,10 +19,6 @@ pub fn headerOctets(a: *const Address) u8 {
     };
 }
 
-/// How much is left of what all connections together may hold (`endpoint.Ceiling`): `tight` from three quarters on, `full`
-/// from the whole on.
-pub const Pressure = enum(u8) { easy, tight, full };
-
 pub const Side = enum(u1) {
     client = 0,
     server = 1,
