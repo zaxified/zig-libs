@@ -419,3 +419,105 @@ test "incremental: every end of a reader gives its blocked place back" {
         try testing.expectEqual(@as(usize, 0), d.blocked_bytes);
     }
 }
+
+test "incremental: a reader that failed keeps its error and gives its place back" {
+    const bad = hex("0000ff24"); // static index 99
+    var d = try make(.{ .max_table_capacity = 220 }, &b2);
+    defer d.deinit();
+    var r = try d.sectionReader(4, bad.len);
+    defer r.deinit();
+    try testing.expectError(error.DecompressionFailed, r.feed(&bad));
+    try testing.expectError(error.DecompressionFailed, r.feed(&bad));
+    var other = try d.sectionReader(4, bad.len);
+    other.deinit();
+}
+
+test "incremental: a finished reader takes no more octets" {
+    var d = try make(.{ .max_table_capacity = 220 }, &b2);
+    defer d.deinit();
+    const section = hex("03811011");
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    _ = try r.feed(&section);
+    var got = (try r.finish()).fields;
+    got.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), try r.feed(&section));
+}
+
+test "incremental: a cancelled reader does not take the place of a later one on its stream" {
+    var d = try make(.{ .max_table_capacity = 220 }, &b2);
+    defer d.deinit();
+    const section = hex("03811011");
+    var old = try d.sectionReader(4, section.len);
+    try d.cancelStream(4);
+    var new = try d.sectionReader(4, section.len);
+    defer new.deinit();
+    try testing.expectError(error.StreamCancelled, old.feed(&section));
+    old.deinit();
+    _ = try new.feed(&section);
+    var got = (try new.finish()).fields;
+    got.deinit(gpa);
+}
+
+test "incremental: what a cut or consumed line left behind is wiped" {
+    var d = try make(.{}, "");
+    defer d.deinit();
+    const section = hex("0000" ++ "23717171" ++ "03646566"); // "qqq": "def"
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    // The name is decoded, the value is not all there: the line is undone.
+    _ = try r.feed(section[0 .. section.len - 1]);
+    try testing.expectEqual(@as(usize, 0), r.s.storage.items.len);
+    for (r.s.storage.allocatedSlice()) |byte| try testing.expect(byte != 'q');
+    _ = try r.feed(section[section.len - 1 ..]);
+    // The octets held while the line was cut are gone once it is read.
+    try testing.expectEqual(@as(usize, 0), r.partial.items.len);
+    for (r.partial.allocatedSlice()) |byte| try testing.expect(byte != 'q');
+    var got = (try r.finish()).fields;
+    got.deinit(gpa);
+}
+
+test "incremental: a reader whose stream blocked through decodeSection is refused" {
+    var d = try make(.{ .max_table_capacity = 220 }, &b2);
+    defer d.deinit();
+    const section = hex("03811011");
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    _ = try r.feed(&section);
+    _ = (try d.decodeSection(4, &hex("050080c181"))).blocked;
+    try testing.expectError(error.StreamBlocked, r.finish());
+}
+
+test "incremental: a full decoder stream keeps a section that was held" {
+    const rest = hex("4a637573746f6d2d6b65790c637573746f6d2d76616c756502");
+    var d = try make(.{ .max_table_capacity = 220, .max_decoder_stream_bytes = 10 }, &b2);
+    defer d.deinit();
+    var first = (try d.decodeSection(0, &hex("03811011"))).fields; // queues an acknowledgment
+    first.deinit(gpa);
+    const section = hex("050080c181");
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    _ = try r.feed(&section);
+    try d.feedEncoderStream(&rest);
+    try testing.expectError(error.DecoderStreamBacklog, r.finish());
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try d.writeDecoderStream(&out);
+    var got = (try r.finish()).fields;
+    got.deinit(gpa);
+}
+
+test "sections waiting for the same count are unblocked in the order they came" {
+    const rest = hex("4a637573746f6d2d6b65790c637573746f6d2d76616c756502");
+    var d = try make(.{ .max_table_capacity = 220, .max_blocked_streams = 3 }, &b2);
+    defer d.deinit();
+    const section = hex("050080c181");
+    for ([_]u62{ 8, 4, 12 }) |id| _ = (try d.decodeSection(id, &section)).blocked;
+    try d.feedEncoderStream(&rest);
+    for ([_]u62{ 8, 4, 12 }) |id| {
+        const u = (try d.nextUnblocked()).?;
+        try testing.expectEqual(id, u.stream_id);
+        var list = try u.result;
+        list.deinit(gpa);
+    }
+}

@@ -1351,3 +1351,115 @@ test "a long churn leaves the encoder's maps short to probe" {
     try testing.expect(maxMissProbes(u64, &e.name_index) < 64);
     if (e.streams.capacity() != 0) try testing.expect(maxMissProbes(u62, &e.streams) <= e.streams.capacity() / 2);
 }
+
+test "a field that fills the section limit exactly is accepted" {
+    const section = [_]u8{ 0x00, 0x00, 0xd1 }; // static ":method: GET", 7 + 3 + 32
+    var d: Decoder = .init(gpa, .{ .max_field_section_size = 42 });
+    defer d.deinit();
+    var l = (try d.decodeSection(1, &section)).fields;
+    l.deinit(gpa);
+    var less: Decoder = .init(gpa, .{ .max_field_section_size = 41 });
+    defer less.deinit();
+    try testing.expectError(error.FieldSectionTooLarge, less.decodeSection(1, &section));
+}
+
+test "a Huffman value of the longest codes is read to its end" {
+    // 100 line feeds are 30 bits each: 375 coded octets, over three times the
+    // decoded length.
+    var coded: [375]u8 = undefined;
+    const value: [100]u8 = @splat('\n');
+    try testing.expectEqual(@as(?usize, coded.len), @import("huffman.zig").encode(&coded, &value));
+    const section = [_]u8{ 0x00, 0x00, 0x21, 'a', 0xff, 0xf8, 0x01 } ++ coded;
+    var d: Decoder = .init(gpa, .{ .max_field_section_size = 1 + 100 + 32 });
+    defer d.deinit();
+    var l = (try d.decodeSection(1, &section)).fields;
+    defer l.deinit(gpa);
+    try testing.expectEqualStrings(&value, l.fields[0].value);
+}
+
+test "a working buffer of the retained size is kept for the next section" {
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    try d.field_storage.ensureTotalCapacityPrecise(gpa, 4096);
+    var l = (try d.decodeSection(1, &.{ 0x00, 0x00, 0xd1 })).fields;
+    l.deinit(gpa);
+    try testing.expectEqual(@as(usize, 4096), d.field_storage.capacity);
+}
+
+test "a field of three quarters of the table is inserted, a larger one is not" {
+    const value: [62]u8 = @splat('v');
+    for ([_]usize{ 61, 62 }) |len| {
+        var e: Encoder = .init(gpa, .{ .max_table_capacity = 128 });
+        defer e.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(gpa);
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try e.setPeerSettings(.{ .max_table_capacity = 128, .max_blocked_streams = 4 }, &ins);
+        try e.encodeSection(0, &.{.{ .name = "x-a", .value = value[0..len] }}, &section, &ins);
+        // 3 + 61 + 32 = 96 = 3/4 of 128.
+        try testing.expectEqual(@as(u64, @intFromBool(len == 61)), e.table.insertCount());
+    }
+}
+
+test "a section past the 254th insert carries a longer prefix that decodes" {
+    var e: Encoder = .init(gpa, .{ .max_table_capacity = 16384 });
+    defer e.deinit();
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 16384 });
+    defer d.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 16384, .max_blocked_streams = 4 }, &ins);
+    var value: [8]u8 = undefined;
+    for (0..300) |i| {
+        const v = try std.fmt.bufPrint(&value, "{d}", .{i});
+        try testing.expect(try e.insert(.{ .name = "x-n", .value = v }, &ins));
+    }
+    try e.encodeSection(0, &.{.{ .name = "x-n", .value = "299" }}, &section, &ins);
+    try d.feedEncoderStream(ins.items);
+    var l = (try d.decodeSection(0, section.items)).fields;
+    defer l.deinit(gpa);
+    try testing.expectEqualStrings("299", l.fields[0].value);
+}
+
+test "churn of names and of streams in flight rehashes the encoder's maps" {
+    // Streams all acknowledged, then all cancelled: both ends of a stream.
+    for ([_]bool{ false, true }) |cancelled| try churnInFlight(cancelled);
+}
+
+fn churnInFlight(cancelled: bool) !void {
+    var e: Encoder = .init(gpa, .{ .max_table_capacity = 4096 });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+    var name: [16]u8 = undefined;
+    const in_flight = 40;
+    for (0..20_000) |i| {
+        const n = try std.fmt.bufPrint(&name, "x-{d}", .{i});
+        ins.clearRetainingCapacity();
+        try testing.expect(try e.insert(.{ .name = n, .value = "v" }, &ins));
+        try e.feedDecoderStream(&.{0x01});
+        section.clearRetainingCapacity();
+        try e.encodeSection(@intCast(i * 4), &.{.{ .name = n, .value = "v" }}, &section, &ins);
+        if (i >= in_flight) {
+            var ack: [wire.max_int_len]u8 = undefined;
+            const old: u62 = @intCast((i - in_flight) * 4);
+            const n_ack = if (cancelled)
+                wire.encodeInt(&ack, 0x40, 6, old)
+            else
+                wire.encodeInt(&ack, 0x80, 7, old);
+            try e.feedDecoderStream(ack[0..n_ack]);
+        }
+    }
+    // What was removed since the last rehash stays within an eighth of a map.
+    try testing.expect(e.removed.name <= e.name_index.capacity() / 8);
+    try testing.expect(e.removed.pair <= e.pair_index.capacity() / 8);
+    try testing.expect(e.removed.streams <= e.streams.capacity() / 8);
+    try testing.expect(maxMissProbes(u64, &e.name_index) < e.name_index.capacity() * 3 / 4);
+    try testing.expect(maxMissProbes(u62, &e.streams) < e.streams.capacity() * 3 / 4);
+}
