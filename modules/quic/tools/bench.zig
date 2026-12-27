@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! Benchmark of the codecs per packet: header plus frames read, and header plus frames written. It
-//! compares nothing foreign; the numbers say what the codecs add to a packet, beside an AEAD that
-//! costs several hundred nanoseconds at 1200 octets.
+//! Benchmark of the codecs per packet: header plus frames read, and header plus frames written; these
+//! rows compare nothing foreign, the numbers say what the codecs add to a packet, beside an AEAD that
+//! costs several hundred nanoseconds at 1200 octets. The `cmp_*` rows compare whole connections with
+//! quinn-proto (`bench_compare.zig`, `tools/peers.sh`); `BENCH_STAT=1` adds datagrams and memory.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-quic` runs it (always ReleaseFast); `zig build
-//! check-interop` compiles it. It needs nothing outside this repository. Arguments filter workloads
+//! check-interop` compiles it. Only the `cmp_*` rows need something outside this repository. Arguments filter workloads
 //! by substring, `BENCH_ROUNDS` sets the rounds.
 //!
 //! Workloads: `data` is a 1-RTT packet with one STREAM frame of 1150 octets, `ack` a 1-RTT packet
@@ -37,6 +38,7 @@
 
 const std = @import("std");
 const bench = @import("benchkit");
+const compare = @import("bench_compare.zig");
 const quic = @import("quic");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
@@ -765,6 +767,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (bench.selected("gap_flood", filters))
         try w.print("gap_flood        {d} ns per packet of 200 frames\n", .{try gapFlood(io, std.heap.smp_allocator)});
+    try w.flush();
+    try compare.run(io, arena, std.heap.smp_allocator, filters, rounds, init.environ_map.get("BENCH_STAT") != null, w);
     inline for (.{ "ep_route", "ep_receive", "ep_stray", "ep_trial", "ep_timer", "ep_next_timeout" }) |name| {
         if (bench.selected(name, filters)) break;
     } else {
