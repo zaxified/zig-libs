@@ -1077,6 +1077,8 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
+  count of what was taken before it (`server.zig`, `session.zig`). Size: S.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are

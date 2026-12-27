@@ -74,6 +74,9 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
   waits for it with `poll(2)` and `io.checkCancel` instead. The check is at `wrap`, not per call: per wait it cost up
   to a third of the receive side's CPU. Each slot has its own equal share of the caller's buffer;
   `std`'s `receiveManyTimeout` packs messages into one buffer and would truncate a GRO run.
+- Without `recv_errors` a connected socket meets an ICMP report as the errno of one call (ip(7), udp(7); Linux's
+  `icmp_err_convert` and `icmpv6_err_convert`): each has a name on send and on receive. Protocol unreachable
+  (`ENOPROTOOPT`) and parameter problem (`EPROTO`) share `ProtocolError`, as no other error fits either.
 - `tryReceive` is that `recvmmsg` alone, for a caller that waits on more than one socket with its own `poll(2)`. It goes
   through no `std.Io`, so it is no cancelation point.
 - `trySend` never waits and counts what left; `send` is `trySend` plus the wait. A multi-destination batch is not
@@ -162,6 +165,9 @@ that is not permitted.
 - **Hardware timestamps on real hardware** (`rx_hardware_timestamps`, `TxRequest.hardware`): written from the kernel's
   documentation and never run on a card that stamps; turning a card's stamping on (`SIOCSHWTSTAMP`) is not offered.
 - **Plain send is 1.09× quinn-udp** per datagram; not profiled.
+- **One marked message can yield several transmit stamps** (2026-12-27): one that goes as several GSO calls, or
+  segment by segment after a refusal, repeats an explicit `TxRequest.id`, and the kernel's count moves by more than
+  one. Say so at `TxRequest`, or ask for the stamp on one piece only. Size: S.
 
 ## Anchoring
 

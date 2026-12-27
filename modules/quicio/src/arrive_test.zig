@@ -426,6 +426,20 @@ test "receives that fail: tried again every 10 ms, a good one makes up for them,
     try testing.expectError(error.SocketFailed, p.server.wait());
 }
 
+test "receives that carry an ICMP report are not held against the socket" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    // More than a socket may fail before it is given up.
+    const Fault = @typeInfo(@typeInfo(@FieldType(udpio.Socket, "receive_fault")).optional.child).pointer.child;
+    var fault: Fault = .{ .errno = .HOSTUNREACH, .count = 200 };
+    p.server.workers[0].socket.receive_fault = &fault;
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1000 }};
+    try p.run(&jobs);
+    try p.wait(Count{ .g = &p.server, .what = .receive_errors, .n = 200 }, Count.reached);
+}
+
 test "datagrams the kernel had no room for are counted" {
     var p: Pair = .{};
     try p.init(.{});
