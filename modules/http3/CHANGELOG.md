@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED (`Server`): `engine.user.share_ns`,** how long a turn is at each kind of its work while there is more (`quicio.Options.share_ns`): 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidOptions`.
 - **2026-12-27** — Under `connections.max_memory` (not yet released) an upload is closed no more for octets that are on their way back, nor for less than a 32nd of the ceiling (by `quic`).
 - **2026-12-27** — **Under `connections.max_memory` (not yet released) handlers that wait for a thread count for all connections:** 900 clients with 32 threads held 131.8 of 64 MiB, now at most 58.1 MB. And a download the client paused does not hold up its next request, as long as handlers and their answers are within half of the allowance.
   **ADDED:** `server.Soon` and `server.Options.soon`, for a caller that drives `ServerConnection` itself with a `ceiling`.

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED:** `Options.share_ns`, how long a turn is at each kind of its work while there is more: 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidConfig`. Less is for a loop that
+  drives workers beside other work.
 - **2026-12-27** — **ADDED:** `Options.endpoint.ceiling`, for each worker: the most its connections may hold together (`quic.endpoint.Ceiling`). An App with a `pub fn ceiling(*App) *quic.endpoint.Ceiling.Shared` adds what it
   holds for them itself; a `shared` in the options is `InvalidConfig`. `Stats.memory_held` (of now), `memory_refused`, `memory_closed`.
 

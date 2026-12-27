@@ -26,7 +26,6 @@ const secureZero = std.crypto.secureZero;
 pub const batch_size = 1 << 16;
 /// Datagrams, handed ones, and connections that have a turn before the others are looked at again.
 const share = 64;
-const share_ns = std.time.ns_per_ms;
 /// Failed receives in a row with an error nobody knows, some 10 ms apart, before the socket counts as
 /// broken.
 const max_strange = 100;
@@ -240,6 +239,7 @@ pub const Shared = struct {
     close_ns: u64,
     close_code: u62,
     close_reason: []const u8,
+    share_ns: u64,
     /// When draining ends; `never` while nobody wants to stop.
     stop_at: std.atomic.Value(u64) = .init(never),
     /// Workers that run or ran, and those of them that wait for the others to leave.
@@ -700,7 +700,7 @@ pub fn Worker(comptime App: type) type {
                 // Also after the rest of an earlier turn: who posted since may have rung before this one.
                 if (w.todo == null) w.todo = w.tasks.takeAll();
                 const t = w.todo orelse return false;
-                if (n == 0) began = w.shared.now() else if (n >= share or w.shared.now() -| began >= share_ns) return true;
+                if (n == 0) began = w.shared.now() else if (n >= share or w.shared.now() -| began >= w.shared.share_ns) return true;
                 w.todo = t.next;
                 t.func(t, w);
             }
@@ -744,7 +744,7 @@ pub fn Worker(comptime App: type) type {
                 w.got = w.got[1..];
                 n += if (d.meta.segment_size == 0) 1 else std.math.divCeil(usize, @max(1, d.data.len), d.meta.segment_size) catch 1;
                 w.message(d);
-                if (n >= share or w.shared.now() -| w.now >= share_ns) return more_handed or w.got.len != 0 or w.look;
+                if (n >= share or w.shared.now() -| w.now >= w.shared.share_ns) return more_handed or w.got.len != 0 or w.look;
             }
         }
 
@@ -991,7 +991,7 @@ pub fn Worker(comptime App: type) type {
             var n: usize = 0;
             while (n < share) : (n += 1) {
                 w.turn(w.e.next(w.now) orelse return false);
-                if (w.shared.now() -| w.now >= share_ns) break;
+                if (w.shared.now() -| w.now >= w.shared.share_ns) break;
             }
             return true;
         }

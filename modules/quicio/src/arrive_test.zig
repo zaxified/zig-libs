@@ -272,6 +272,125 @@ test "a worker that is rung in every turn still looks at its socket" {
     try testing.expectEqual(@as(u64, 1000), jobs[0].back);
 }
 
+/// The turn of the worker in which each of `n` tasks ran, or each of `n` connections had its own.
+const Marked = struct {
+    const n = 12;
+    const Mark = struct {
+        task: Group.Task = .{ .func = f },
+        turn: u64 = 0,
+
+        fn f(t: *Group.Task, w: *Group.Worker) void {
+            const m: *Mark = @fieldParentPtr("task", t);
+            m.turn = w.counts.turns;
+            _ = Marked.ran.fetchAdd(1, .release);
+        }
+    };
+    /// All of them at once, on the worker's thread: they are there before the first runs.
+    const Post = struct {
+        task: Group.Task = .{ .func = f },
+        g: *Group,
+        marks: *[n]Mark,
+
+        fn f(t: *Group.Task, w: *Group.Worker) void {
+            const x: *Post = @fieldParentPtr("task", t);
+            for (x.marks) |*m| std.debug.assert(x.g.post(w.index, &m.task));
+        }
+    };
+    var ran: std.atomic.Value(u32) = .init(0);
+    var driven: std.atomic.Value(u32) = .init(0);
+    var turns: [n]u64 = undefined;
+    var worker: *Group.Worker = undefined;
+
+    /// All of the connections have something to do, and the first `n` that are driven are noted.
+    fn wake(_: *Group.Task, w: *Group.Worker) void {
+        worker = w;
+        w.app.drive_trap = trap;
+        for (w.entries) |slot| if (slot) |entry| w.e.wake(entry.h);
+    }
+
+    fn trap(p: *Peer) void {
+        const i = driven.load(.monotonic);
+        turns[i] = worker.counts.turns;
+        if (i + 1 == n) p.drive_trap = null;
+        driven.store(i + 1, .release);
+    }
+
+    fn all(x: *std.atomic.Value(u32)) bool {
+        return x.load(.acquire) == n;
+    }
+};
+
+test "a share of each turn is as long as `share_ns` says, for what arrives, for tasks and for connections" {
+    // Its clock goes on by a microsecond a look, and the worker looks once for each: so time is a number here.
+    for ([_]?u64{ null, 5 * std.time.ns_per_us }) |ns| {
+        errdefer std.debug.print("share_ns: {?d}\n", .{ns});
+        Marked.ran.store(0, .monotonic);
+        Marked.driven.store(0, .monotonic);
+        var peer: Peer = undefined;
+        try peer.init();
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        // One slot: datagrams are counted when they are fetched.
+        var o: @import("root.zig").Options = .{ .address = app.any4, .endpoint = app.endpoint(true), .receive_slots = 1, .close_ns = 0 };
+        if (ns) |x| o.share_ns = x;
+        var g: Group = undefined;
+        try g.init(testing.allocator, Slowed.make(), (&peer)[0..1], o);
+        defer g.deinit();
+        const both = [_]*Group{ &g, &p.client };
+
+        // All before the first turn.
+        var tx = try sender();
+        defer tx.close(io);
+        const to = g.address();
+        for (0..100) |_| try tx.send(io, .{ .to = &to, .data = "x" });
+        var l: Ledger = .{ .g = &g };
+        try testing.expect(g.post(0, &l.task));
+        try g.start();
+        try p.client.start();
+        try app.until(&both, Count{ .g = &g, .what = .messages, .n = 100 }, Count.reached);
+        // It has to run in each turn, so nothing else is to be done meanwhile.
+        try l.end();
+
+        var marks: [Marked.n]Marked.Mark = @splat(.{});
+        var post: Marked.Post = .{ .g = &g, .marks = &marks };
+        try testing.expect(g.post(0, &post.task));
+        try app.until(&both, &Marked.ran, Marked.all);
+
+        var jobs: [Marked.n]Job = undefined;
+        for (&jobs) |*j| j.* = .{ .remote = to, .octets = 10, .stay = true };
+        try p.begin(&jobs);
+        try app.until(&both, @as([]Job, &jobs), settled);
+        var wake: Group.Task = .{ .func = Marked.wake };
+        try testing.expect(g.post(0, &wake));
+        try app.until(&both, &Marked.driven, Marked.all);
+
+        const last = Marked.n - 1;
+        if (ns == null) {
+            // By number: nothing takes a millisecond here.
+            try testing.expectEqual(@as(u64, 64), l.most[1]);
+            try testing.expectEqual(marks[0].turn, marks[last].turn);
+            try testing.expectEqual(Marked.turns[0], Marked.turns[last]);
+        } else {
+            try testing.expect(l.most[1] >= 1 and l.most[1] <= 5);
+            for (marks[5..], marks[0 .. marks.len - 5]) |later, before| try testing.expect(later.turn > before.turn);
+            for (Marked.turns[5..], Marked.turns[0 .. Marked.n - 5]) |later, before| try testing.expect(later > before);
+        }
+    }
+}
+
+test "share_ns: none and more than 100 ms are refused" {
+    var peer: Peer = undefined;
+    try peer.init();
+    var g: Group = undefined;
+    for ([_]u64{ 0, 100 * std.time.ns_per_ms + 1, std.math.maxInt(u64) }) |ns|
+        try testing.expectError(error.InvalidConfig, g.init(testing.allocator, io, (&peer)[0..1], .{ .address = app.any4, .endpoint = app.endpoint(true), .share_ns = ns }));
+    for ([_]u64{ 1, 100 * std.time.ns_per_ms }) |ns| {
+        try g.init(testing.allocator, io, (&peer)[0..1], .{ .address = app.any4, .endpoint = app.endpoint(true), .share_ns = ns });
+        g.deinit();
+    }
+}
+
 test "receives that fail: tried again every 10 ms, a good one makes up for them, and after a hundred it is over" {
     var p: Pair = .{};
     try p.init(.{});

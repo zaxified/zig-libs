@@ -476,6 +476,7 @@ pub const Engine = struct {
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,
             .gso = o.engine.user.gso,
+            .share_ns = o.engine.user.share_ns,
             .ip6_only = o.ip6_only,
             .close_code = code.no_error,
         }) catch |err| return switch (err) {

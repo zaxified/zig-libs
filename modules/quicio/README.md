@@ -88,7 +88,8 @@ thread of `start`.
 
 If your threads have a loop already (a ring, an epoll instance, fibers), it can
 drive the workers instead of `start`. `turn` never blocks, does a bounded share
-of what there is, and says what to wait for:
+of what there is (`Options.share_ns`: 1 ms of each kind of work, less if the
+loop's other work cannot wait so long), and says what to wait for:
 
 ```zig
 while (true) switch (try g.turn(worker)) {

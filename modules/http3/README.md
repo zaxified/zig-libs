@@ -343,7 +343,7 @@ while (true) switch (quick.turn(i)) {
 };
 ```
 
-`turn` never blocks and does a few milliseconds of work at the most. It need not be told what ended the wait, and calling it too
+`turn` never blocks and does a few milliseconds of work at the most, or less with `engine.user.share_ns`. It need not be told what ended the wait, and calling it too
 early does no harm. `w.until` is the same as a point in time, on the clock of `quick.now()`, which begins at `init`: a ring that is given it as
 CLOCK_MONOTONIC would never rest. A descriptor of -1 is nothing to wait for. One thread may drive several workers. From `attach` on call it until
 `.left`, also after `stop`: the workers leave together. `wait`, on another thread, returns when the server has stopped and every

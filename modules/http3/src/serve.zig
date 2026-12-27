@@ -150,6 +150,10 @@ pub const Options = struct {
             /// Many datagrams of a connection in one system call (GSO), where the kernel has it. False: one call for
             /// each, which costs much of the speed, for drivers that do it badly.
             gso: bool = true,
+            /// How long at most a turn of a worker is at each of its three kinds of work (what came, wakes and other tasks, the
+            /// connections) while there is more of it, 1 ns to 100 ms: `quicio.Options.share_ns`. With `Driver.loops` it is
+            /// what everything else on the loop waits for while clients download; shorter turns are more turns.
+            share_ns: u64 = std.time.ns_per_ms,
         },
     };
 };

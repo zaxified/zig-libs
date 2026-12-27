@@ -44,6 +44,11 @@ pub const Options = struct {
     receive_slots: u16 = 8,
     /// Datagrams from other workers that wait for one; the next ones are dropped.
     handed: u16 = 256,
+    /// How long a turn takes from the socket, how long it runs tasks, and how long it gives connections their turns, before
+    /// it looks at the others again; each ends too after 64, and none before it has had one. 1 ns to 100 ms. Less is for a loop that has more
+    /// to do than this (`turn`): the turns are shorter, and there are more of them. A large answer is sent in batches of up to
+    /// 64 KiB, so below what one of them takes nothing gets shorter.
+    share_ns: u64 = std.time.ns_per_ms,
     /// How long peers have after `stop` and its grace to hear that it is over, at most. It is not waited for those
     /// that have said so themselves, nor for one whose handshake is not done: it is told once.
     close_ns: u64 = std.time.ns_per_s,
@@ -158,6 +163,7 @@ pub fn Group(comptime App: type) type {
         fn setUp(g: *Self, gpa: Allocator, io: Io, apps: []App, sockets: ?[]const std.posix.fd_t, o: Options) InitSocketsError!void {
             const n = apps.len;
             if (n == 0 or n > 256 or o.receive_slots == 0 or o.receive_slots > udpio.batch_max or
+                o.share_ns == 0 or o.share_ns > 100 * std.time.ns_per_ms or
                 (sockets == null and n > 1 and !o.shared_port and o.address.?.getPort() != 0) or
                 (n > 1 and o.shared_port and o.handed == 0)) return error.InvalidConfig;
             if (o.endpoint.address_check != null) return error.InvalidConfig;
@@ -171,6 +177,7 @@ pub fn Group(comptime App: type) type {
                     .close_ns = o.close_ns,
                     .close_code = o.close_code,
                     .close_reason = o.close_reason,
+                    .share_ns = o.share_ns,
                 },
                 .workers = &.{},
                 .threads = &.{},

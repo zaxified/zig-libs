@@ -1296,6 +1296,16 @@ test "options that contradict themselves, and an address somebody has" {
                 o.address_check.unproved_factor = 4;
             }
         }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.engine.user.share_ns = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.engine.user.share_ns = 100 * std.time.ns_per_ms + 1;
+            }
+        }.f,
         // Without tickets nobody comes back.
         struct {
             fn f(o: *serve.Options) void {
@@ -1337,12 +1347,14 @@ test "server: what of the transport is switched, and that all of it is on when n
         if (!on) {
             o.connections.migration = false;
             o.engine.user.gso = false;
+            o.engine.user.share_ns = 1;
         }
         var s: serve.Server = undefined;
         try h.begin(&s, testing.allocator, o);
         defer s.deinit();
         const e = &s.engine.user;
         try testing.expectEqual(on, e.config.migration);
+        try testing.expectEqual(@as(u64, if (on) std.time.ns_per_ms else 1), e.group.shared.share_ns);
         const w = &e.group.workers[0];
         // On: if the kernel has it, as it has for receiving since Linux 5.0.
         if (w.socket.gro or !on) try testing.expectEqual(on, w.socket.gso);

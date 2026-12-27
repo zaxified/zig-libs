@@ -53,16 +53,17 @@ that a thread which slept in a `pop` cannot take a slab that went and came back 
 
 1. The signal is cleared, then the time is read; `App` and `quic` see this time in the whole turn.
 2. The one batch the socket did not take is sent. When all of it has left, `Endpoint.writable`.
-3. Handed datagrams, at most 64. Then the socket: at most 64 datagrams or 1 ms. An answer without a connection is sent or
+3. Handed datagrams, at most 64. Then the socket: at most 64 datagrams or `share_ns` (1 ms). An answer without a connection is sent or
    lost; a new client is decided about at once; a datagram for another worker is copied into its ring.
-4. Marked connections are woken. Then tasks run, at most 64 or 1 ms, and one at least; the rest keeps its order for the next
+4. Marked connections are woken. Then tasks run, at most 64 or `share_ns`, and one at least; the rest keeps its order for the next
    turn. Then the phase of a stop is looked at.
-5. Connections whose turn it is, at most 64 or 1 ms: notices, `App.drive`, then one `transmit` of at most 64 KiB, sent
+5. Connections whose turn it is, at most 64 or `share_ns`, and one at least: notices, `App.drive`, then one `transmit` of at most 64 KiB, sent
    with one system call. While the socket is full nothing is transmitted: the connection is held.
 6. Nothing left to do: sleep.
 
-So no connection, no flood and no heap of tasks keeps the others waiting for more than about 3 ms, 1 ms for each of 3 to 5,
-and the longest call of an App or of a task.
+So no connection, no flood and no heap of tasks keeps the others waiting for more than about three times `share_ns` (3 ms), once for each of 3 to 5,
+and the longest call of an App or of a task. `Options.share_ns` is for a loop with other work, which waits for a whole turn; 0 is refused as a mistake,
+and more than 100 ms because the peers' timers would run out during a turn.
 
 ## What sleeps on what
 
