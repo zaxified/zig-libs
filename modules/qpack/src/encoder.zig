@@ -19,11 +19,13 @@ const entry_overhead = table_mod.entry_overhead;
 /// Upper bound of `Options.max_unacked_sections`.
 pub const max_unacked_sections_limit: u32 = 4096;
 
-/// Name -> the static indexes carrying it, ascending (Appendix A lists the
-/// entries of one name in up to two runs).
+/// A name of the static table and the indexes carrying it, ascending (Appendix
+/// A lists the entries of one name in up to two runs).
+const StaticName = struct { name: []const u8, run: []const u8 };
+
 const static_names = blk: {
     @setEvalBranchQuota(400_000);
-    var kvs: [static_table.len]struct { []const u8, []const u8 } = undefined;
+    var names: [static_table.len]StaticName = undefined;
     var n: usize = 0;
     for (static_table, 0..) |e, i| {
         for (static_table[0..i]) |prev| {
@@ -33,12 +35,43 @@ const static_names = blk: {
             for (static_table, 0..) |other, j| {
                 if (std.mem.eql(u8, other.name, e.name)) run = run ++ &[_]u8{@intCast(j)};
             }
-            kvs[n] = .{ e.name, run };
+            names[n] = .{ .name = e.name, .run = run };
             n += 1;
         }
     }
-    break :blk std.StaticStringMap([]const u8).initComptime(kvs[0..n]);
+    break :blk names[0..n].*;
 };
+
+const name_slot_bits = 7;
+
+/// The slot of a name of at least two octets. The multiplier was searched for:
+/// it gives every static name a slot of its own (checked at compile time).
+fn nameSlot(name: []const u8) usize {
+    const key = @as(u32, @truncate(name.len)) | @as(u32, name[name.len - 1]) << 8 | @as(u32, name[name.len - 2]) << 16;
+    return (key *% 0x4d6b941) >> (32 - name_slot_bits);
+}
+
+const no_name = static_names.len;
+
+/// Slot -> index into `static_names`, or `no_name`.
+const name_slots = blk: {
+    @setEvalBranchQuota(10_000);
+    var slots: [1 << name_slot_bits]u8 = @splat(no_name);
+    for (static_names, 0..) |s, i| {
+        const slot = &slots[nameSlot(s.name)];
+        if (slot.* != no_name) @compileError("two static names share a slot");
+        slot.* = i;
+    }
+    break :blk slots;
+};
+
+/// The static indexes carrying `name`, or null.
+fn staticName(name: []const u8) ?[]const u8 {
+    if (name.len < 2) return null;
+    const i = name_slots[nameSlot(name)];
+    if (i == no_name or !std.mem.eql(u8, static_names[i].name, name)) return null;
+    return static_names[i].run;
+}
 
 /// The static entry holding exactly (name of `run`, `value`), else null.
 fn staticExact(run: []const u8, value: []const u8) ?u8 {
@@ -424,7 +457,7 @@ pub const Encoder = struct {
         try e.reserveIndex();
         // A name reference: static, else the newest entry of the name. A
         // decoder resolves it before it evicts, so the entry need not survive.
-        const run = static_names.get(f.name);
+        const run = staticName(f.name);
         const named: ?u64 = if (run == null) e.findName(f.name) else null;
         const name: table_mod.Source = if (run) |r|
             .{ .share = .{ .bytes = static_table[r[0]].name } }
@@ -582,31 +615,27 @@ pub const Encoder = struct {
         }
         const start = section.items.len;
         errdefer section.shrinkRetainingCapacity(start);
+        // The prefix goes in front of the representations (4.5.1). Two octets
+        // hold it whenever nothing dynamic is referred to.
+        try section.appendSlice(e.gpa, &.{ 0, 0 });
         for (fields, 0..) |f, i| {
             const keep_out = i < options.no_index.len and options.no_index[i];
             try e.encodeField(&ctx, f, keep_out, section, instructions);
         }
 
-        // The prefix goes in front of the representations (4.5.1).
-        var prefix: [2 * wire.max_int_len]u8 = undefined;
-        var n: usize = 0;
-        if (ctx.required == 0) {
-            prefix[0] = 0;
-            prefix[1] = 0;
-            n = 2;
-        } else {
-            n = wire.encodeInt(prefix[0..wire.max_int_len], 0, 8, ctx.required % (2 * e.max_entries) + 1);
+        if (ctx.required != 0) {
+            var prefix: [2 * wire.max_int_len]u8 = undefined;
+            var n = wire.encodeInt(prefix[0..wire.max_int_len], 0, 8, ctx.required % (2 * e.max_entries) + 1);
             const rest = prefix[n..][0..wire.max_int_len];
             n += if (ctx.base >= ctx.required)
                 wire.encodeInt(rest, 0x00, 7, ctx.base - ctx.required)
             else
                 wire.encodeInt(rest, 0x80, 7, ctx.required - ctx.base - 1);
-        }
-        if (ctx.required > e.known_received)
-            try e.risk.ensureTotalCapacity(e.gpa, @intCast(ctx.required - e.known_received));
-        try section.insertSlice(e.gpa, start, prefix[0..n]);
+            if (ctx.required > e.known_received)
+                try e.risk.ensureTotalCapacity(e.gpa, @intCast(ctx.required - e.known_received));
+            try section.insertSlice(e.gpa, start + 2, prefix[2..n]);
+            section.items[start..][0..2].* = prefix[0..2].*;
 
-        if (ctx.required != 0) {
             e.sections.appendAssumeCapacity(.{ .stream_id = stream_id, .required = ctx.required, .min_ref = ctx.own_min });
             if (!e.min_ref_stale) e.min_ref_cache = @min(e.min_ref_cache, ctx.own_min);
             const gop = e.streams.getOrPutAssumeCapacity(stream_id);
@@ -629,7 +658,7 @@ pub const Encoder = struct {
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
     ) Allocator.Error!void {
-        const run = static_names.get(f.name);
+        const run = staticName(f.name);
         const name_static: ?u8 = if (run) |r| r[0] else null;
         const sensitive = f.sensitive or (e.options.default_sensitive and common.isDefaultSensitive(f));
         if (sensitive) return e.literal(ctx, f, true, name_static, section);
@@ -710,7 +739,24 @@ pub const Encoder = struct {
 
     /// An entry whose name can be referenced, if any.
     fn usableName(e: *const Encoder, ctx: *const Ctx, name: []const u8) ?u64 {
+        if (!ctx.tracking) return null;
         const abs = e.findName(name) orelse return null;
         return if (ctx.usable(e, abs)) abs else null;
     }
 };
+
+test "static names are found, and nothing that resembles one" {
+    const testing = std.testing;
+    for (static_table, 0..) |e, i| {
+        const run = staticName(e.name).?;
+        try testing.expect(std.mem.findScalar(u8, run, @intCast(i)) != null);
+        for (run) |j| try testing.expectEqualStrings(e.name, static_table[j].name);
+        var buf: [64]u8 = undefined;
+        const name = buf[0..e.name.len];
+        @memcpy(name, e.name);
+        name[0] ^= 0x20; // same length and last octets, so the same slot
+        try testing.expectEqual(null, staticName(name));
+        try testing.expectEqual(null, staticName(e.name[0 .. e.name.len - 1]));
+    }
+    for ([_][]const u8{ "", "a", "ab", "xx-unknown" }) |name| try testing.expectEqual(null, staticName(name));
+}

@@ -30,8 +30,7 @@ test "Huffman and prefix integers agree with the foreign vectors" {
             'H' => {
                 const plain = try unhex(&x, a);
                 const coded = try unhex(&y, b.?);
-                try testing.expectEqual(coded.len, huffman.encodedLen(plain));
-                huffman.encode(out[0..coded.len], plain);
+                try testing.expectEqual(coded.len, huffman.encode(out[0..coded.len], plain));
                 try testing.expectEqualSlices(u8, coded, out[0..coded.len]);
                 const n = try huffman.decode(&out, coded);
                 try testing.expectEqualSlices(u8, plain, out[0..n]);

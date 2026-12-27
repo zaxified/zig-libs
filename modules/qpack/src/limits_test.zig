@@ -834,8 +834,7 @@ test "encoder stream strings up to what an entry can hold, however they are code
     try wire.appendString(gpa, &ins, 0x40, 5, "", .never);
     try wire.appendInt(gpa, &ins, 0x80, 7, 120);
     try ins.ensureUnusedCapacity(gpa, 120);
-    huffman.encode(ins.unusedCapacitySlice()[0..120], &lf);
-    ins.items.len += 120;
+    ins.items.len += huffman.encode(ins.unusedCapacitySlice()[0..120], &lf).?;
     try d.feedEncoderStream(ins.items);
     try testing.expectEqual(@as(u64, 1), d.insertCount());
 

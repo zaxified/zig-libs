@@ -52,15 +52,15 @@ A whole exchange, built by `zig build check-examples`:
 Against [ls-qpack](https://github.com/litespeedtech/ls-qpack) 2.7.1 (C) over
 the request and response sets of the
 [QPACK interop corpus](https://github.com/qpackers/qifs), `zig build
-bench-qpack`, user-mode cycles, ours / ls-qpack, three runs (2026-12-23,
-i7-7920HQ, before the changes of 2026-12-26):
+bench-qpack`, user-mode cycles, ours / ls-qpack, three runs (2026-12-27,
+i7-7920HQ):
 
 | | requests | responses |
 |---|--:|--:|
-| encode, static table only | 1.17× | 1.31× |
-| encode, 4 KiB table | 0.69× | 0.69× |
-| decode, static table only | 1.34× | 1.19× |
-| decode, 4 KiB table | 1.34× | 1.08× |
+| encode, static table only | 0.76× | 0.83× |
+| encode, 4 KiB table | 0.46× | 0.41× |
+| decode, static table only | 0.91× | 0.89× |
+| decode, 4 KiB table | 0.91× | 0.87× |
 
 Octets sent over names plus values, ours / ls-qpack: static 0.647 / 0.646 and
 0.616 / 0.616; with a 4 KiB table 0.231 / 0.232 and 0.162 / 0.152.

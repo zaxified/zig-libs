@@ -54,21 +54,22 @@ const tree: [513]Node = blk: {
     break :blk nodes;
 };
 
-/// Bits the decoder looks up at once. The shortest code is 5 bits, so one
-/// lookup completes at most two symbols.
-const lookup_bits = 11;
+/// Bits the decoder looks up at once: two symbols of 6 bits, which most of a
+/// header is made of. The shortest code is 5 bits, so one lookup completes at
+/// most two symbols.
+const lookup_bits = 12;
 const max_code_bits = 30;
 
-/// What the next `lookup_bits` bits complete: `count` symbols, the first after
-/// `first_len` bits, all of them after `len` bits. `count == 0`: the code that
-/// starts here is longer than `lookup_bits`.
-const Entry = struct { syms: [2]u8, first_len: u8, len: u8, count: u8 };
+/// What the next `lookup_bits` bits complete: `count` symbols, which take `len`
+/// bits together. `count == 0`: the code that starts here is longer than
+/// `lookup_bits`.
+const Entry = struct { syms: [2]u8, len: u8, count: u8 };
 
 const lookup: [1 << lookup_bits]Entry = blk: {
-    @setEvalBranchQuota(400_000);
+    @setEvalBranchQuota(800_000);
     var table: [1 << lookup_bits]Entry = undefined;
     for (&table, 0..) |*e, v| {
-        e.* = .{ .syms = .{ 0, 0 }, .first_len = 0, .len = 0, .count = 0 };
+        e.* = .{ .syms = .{ 0, 0 }, .len = 0, .count = 0 };
         var node: u16 = 0;
         var used: u8 = 0;
         while (used < lookup_bits and e.count < 2) {
@@ -80,7 +81,6 @@ const lookup: [1 << lookup_bits]Entry = blk: {
             e.syms[e.count] = @intCast(sym);
             e.count += 1;
             e.len = used;
-            if (e.count == 1) e.first_len = used;
             node = 0;
         }
     }
@@ -112,35 +112,68 @@ const canonical: Canonical = blk: {
     break :blk c;
 };
 
-/// Encoded length of `s` in octets, padding included; `maxInt(usize)` when it
-/// does not fit one (a string near the address space of a 32-bit target).
-pub fn encodedLen(s: []const u8) usize {
-    // Counted in 64 bits: 30 bits a symbol overflow a 32-bit count at 143 MiB.
-    var bits: u64 = 0;
-    for (s) |b| bits += codes[b].len;
-    return std.math.cast(usize, (bits + 7) / 8) orelse std.math.maxInt(usize);
-}
-
-/// Encode `s` into `out[0..encodedLen(s)]`, padding the last octet with the
-/// leading bits of EOS.
-pub fn encode(out: []u8, s: []const u8) void {
+/// Encode `s` into the front of `out`, padding the last octet with the leading
+/// bits of EOS; returns the octets that took, or null when `out` is too short.
+/// The rest of `out` may be written over. Eight octets of `out` to spare make
+/// it faster.
+pub fn encode(out: []u8, s: []const u8) ?usize {
+    // The low `nbits` bits of `acc` are not written yet, under 8 of them
+    // between symbols; what is above them is old.
     var acc: u64 = 0;
-    var nbits: u6 = 0;
+    var nbits: usize = 0;
     var i: usize = 0;
-    for (s) |b| {
-        const hc = codes[b];
-        acc = (acc << hc.len) | hc.code;
-        nbits += hc.len;
-        while (nbits >= 8) {
-            nbits -= 8;
-            out[i] = @truncate(acc >> nbits);
-            i += 1;
+    var k: usize = 0;
+    while (k < s.len) {
+        if (out.len - i < 8) {
+            const hc = codes[s[k]];
+            k += 1;
+            acc = (acc << hc.len) | hc.code;
+            nbits += hc.len;
+            while (nbits >= 8) {
+                if (i == out.len) return null;
+                nbits -= 8;
+                out[i] = @truncate(acc >> @intCast(nbits));
+                i += 1;
+            }
+            continue;
         }
+        const four = if (s.len - k >= 4) fourSymbols(s[k..][0..4]) else null;
+        if (four) |f| {
+            k += 4;
+            acc = (acc << @intCast(f.len)) | f.bits;
+            nbits += f.len;
+        } else {
+            const hc = codes[s[k]];
+            k += 1;
+            acc = (acc << hc.len) | hc.code;
+            nbits += hc.len;
+        }
+        // 5 to 63 bits: all of them go out, the last octet incomplete.
+        std.mem.writeInt(u64, out[i..][0..8], acc << @intCast(64 - nbits), .big);
+        i += nbits / 8;
+        nbits %= 8;
     }
     if (nbits > 0) {
-        const pad: u3 = @intCast(8 - @as(u4, @intCast(nbits)));
-        out[i] = @truncate((acc << pad) | (@as(u64, 0xff) >> @intCast(nbits)));
+        if (i == out.len) return null;
+        out[i] = @truncate((acc << @intCast(8 - nbits)) | (@as(u64, 0xff) >> @intCast(nbits)));
+        i += 1;
     }
+    return i;
+}
+
+/// The codes of four symbols in a row, unless they are over 56 bits together
+/// (rare: no letter, digit or common sign has more than 14).
+inline fn fourSymbols(s: *const [4]u8) ?struct { bits: u64, len: usize } {
+    const a = codes[s[0]];
+    const b = codes[s[1]];
+    const c = codes[s[2]];
+    const d = codes[s[3]];
+    const cd_len = @as(usize, c.len) + d.len;
+    const len = @as(usize, a.len) + b.len + cd_len;
+    if (len > 56) return null;
+    const ab = (@as(u64, a.code) << b.len) | b.code;
+    const cd = (@as(u64, c.code) << d.len) | d.code;
+    return .{ .bits = (ab << @intCast(cd_len)) | cd, .len = len };
 }
 
 /// Upper bound of the decoded length of `n` coded octets (shortest code: 5 bits).
@@ -148,13 +181,46 @@ pub fn maxDecodedLen(n: usize) usize {
     return (n *| 8) / 5;
 }
 
-/// Decode `input` into `out`; returns the number of octets written.
+/// Decode `input` into `out`; returns the number of octets written. What is
+/// behind them in `out` may be written over.
 pub fn decode(out: []u8, input: []const u8) Error!usize {
-    // The next `have` bits of input, at the top of `acc`; the rest is zero.
+    // The next `have` bits of input, at the top of `acc`.
     var acc: u64 = 0;
-    var have: u8 = 0;
+    var have: usize = 0;
     var i: usize = 0;
     var n: usize = 0;
+
+    // While there is input and room for whole words: `lookups` table reads
+    // for each read of the input, and no test of what is left.
+    const lookups = 56 / lookup_bits;
+    while (input.len - i >= 8 and out.len - n >= 2 * lookups) {
+        // Bits of `acc` past `have` are those of `input[i..]`, so reading them
+        // again changes nothing.
+        acc |= std.mem.readInt(u64, input[i..][0..8], .big) >> @intCast(have);
+        i += (63 - have) / 8;
+        have |= 56;
+        inline for (0..lookups) |_| {
+            const e = lookup[@intCast(acc >> (64 - lookup_bits))];
+            if (e.count == 0) {
+                // The first lookup of a round always has the bits.
+                if (have < max_code_bits) break;
+                const long = longSymbol(acc, have) orelse unreachable; // the code is complete
+                if (long.sym == eos) return error.InvalidHuffman;
+                out[n] = @intCast(long.sym);
+                n += 1;
+                acc <<= @intCast(long.len);
+                have -= long.len;
+                break;
+            }
+            out[n..][0..2].* = e.syms;
+            n += e.count;
+            acc <<= @intCast(e.len);
+            have -= e.len;
+        }
+    }
+    // From here on the bits past `have` are zero.
+    acc &= ~(@as(u64, std.math.maxInt(u64)) >> @intCast(have));
+
     while (true) {
         if (have < 32) {
             if (input.len - i >= 4) {
@@ -168,18 +234,19 @@ pub fn decode(out: []u8, input: []const u8) Error!usize {
         }
         // From here either 32 bits are at hand, or the input is all in `acc`.
         const e = lookup[@intCast(acc >> (64 - lookup_bits))];
-        var used: u8 = undefined;
+        var used: usize = undefined;
         if (e.count != 0) {
-            if (e.first_len > have) break;
-            if (n == out.len) return error.NoSpaceLeft;
-            out[n] = e.syms[0];
-            n += 1;
-            used = e.first_len;
-            if (e.count == 2 and e.len <= have) {
-                if (n == out.len) return error.NoSpaceLeft;
-                out[n] = e.syms[1];
-                n += 1;
+            if (e.len <= have and out.len - n >= 2) {
+                out[n..][0..2].* = e.syms;
+                n += e.count;
                 used = e.len;
+            } else {
+                // The second symbol, if any, may be cut or have no room.
+                used = codes[e.syms[0]].len;
+                if (used > have) break;
+                if (n == out.len) return error.NoSpaceLeft;
+                out[n] = e.syms[0];
+                n += 1;
             }
         } else {
             const long = longSymbol(acc, have) orelse break;
@@ -194,14 +261,14 @@ pub fn decode(out: []u8, input: []const u8) Error!usize {
     }
     // What is left completes no code: the padding, the top bits of EOS.
     if (have > 7) return error.InvalidHuffman;
-    if (have != 0 and acc >> @intCast(64 - @as(u7, @intCast(have))) != (@as(u64, 1) << @intCast(have)) - 1)
+    if (have != 0 and acc >> @intCast(64 - have) != (@as(u64, 1) << @intCast(have)) - 1)
         return error.InvalidHuffman;
     return n;
 }
 
 /// The symbol of more than `lookup_bits` bits at the top of `acc`, if all of its
 /// bits are among the `have` present.
-fn longSymbol(acc: u64, have: u8) ?struct { sym: u16, len: u8 } {
+fn longSymbol(acc: u64, have: usize) ?struct { sym: u16, len: u8 } {
     var bits: u8 = lookup_bits + 1;
     while (bits <= @min(have, max_code_bits)) : (bits += 1) {
         const l = canonical.lengths[bits];
@@ -217,8 +284,7 @@ test "every octet round-trips" {
     var all: [256]u8 = undefined;
     for (&all, 0..) |*b, i| b.* = @intCast(i);
     var enc: [1024]u8 = undefined;
-    const n = encodedLen(&all);
-    encode(enc[0..n], &all);
+    const n = encode(&enc, &all).?;
     var out: [256]u8 = undefined;
     try testing.expectEqual(@as(usize, 256), try decode(&out, enc[0..n]));
     try testing.expectEqualSlices(u8, &all, &out);
@@ -245,8 +311,7 @@ test "RFC 7541 Appendix C coded strings" {
         const n = try decode(&out, bytes);
         try testing.expectEqualStrings(v[0], out[0..n]);
         var enc: [64]u8 = undefined;
-        try testing.expectEqual(bytes.len, encodedLen(v[0]));
-        encode(enc[0..bytes.len], v[0]);
+        try testing.expectEqual(bytes.len, encode(enc[0..bytes.len], v[0]));
         try testing.expectEqualSlices(u8, bytes, enc[0..bytes.len]);
     }
 }
@@ -297,9 +362,11 @@ fn decodeBitwise(out: []u8, input: []const u8) Error!usize {
 
 /// Both decoders on `input`: the same octets or the same error.
 pub fn expectDecodersAgree(input: []const u8, out_len: usize) !void {
-    var a: [512]u8 = undefined;
+    var a: [512]u8 = @splat(0xaa);
     var b: [512]u8 = undefined;
     const fast = decode(a[0..out_len], input);
+    // It may write over all of `out`, and nothing behind it.
+    for (a[out_len..]) |c| try testing.expectEqual(@as(u8, 0xaa), c);
     const slow = decodeBitwise(b[0..out_len], input);
     if (slow) |n| {
         try testing.expectEqual(n, try fast);
@@ -317,10 +384,8 @@ test "table decoder matches the bit walk on random and coded inputs of every len
         if (round % 2 == 0) {
             r.bytes(buf[0..len]);
         } else {
-            r.bytes(text[0..len]);
-            const n = encodedLen(text[0..len]);
-            encode(buf[0..n], text[0..len]);
-            len = n;
+            fill(r, text[0..len]);
+            len = encode(&buf, text[0..len]).?;
             // Cut, lengthen or flip, so that the ends are exercised.
             if (len != 0 and r.boolean()) len -= 1;
             if (r.boolean()) {
@@ -338,5 +403,40 @@ test "table decoder matches the bit walk on every two-octet input" {
     for (0..65536) |v| {
         std.mem.writeInt(u16, &in, @intCast(v), .big);
         try expectDecodersAgree(&in, 8);
+    }
+}
+
+/// Octets of any value (mostly long codes), letters (short codes), or both.
+fn fill(r: std.Random, text: []u8) void {
+    const kind = r.uintLessThan(u8, 3);
+    for (text) |*c| c.* = if (kind == 0 or (kind == 1 and r.uintLessThan(u8, 6) == 0)) r.int(u8) else r.intRangeAtMost(u8, 'a', 'z');
+}
+
+test "the encoder writes the code table's bits, whatever room it has" {
+    var prng = std.Random.DefaultPrng.init(0x9204);
+    const r = prng.random();
+    var text: [40]u8 = undefined;
+    var want: [160]u8 = undefined;
+    var got: [180]u8 = undefined;
+    for (0..5_000) |round| {
+        const s = text[0 .. round % 41];
+        fill(r, s);
+        // Bit by bit, and ones to the end of the last octet.
+        @memset(&want, 0xff);
+        var bits: usize = 0;
+        for (s) |c| for (0..codes[c].len) |k| {
+            const bit = (codes[c].code >> @intCast(codes[c].len - 1 - k)) & 1;
+            if (bit == 0) want[bits / 8] &= ~(@as(u8, 0x80) >> @intCast(bits % 8));
+            bits += 1;
+        };
+        const len = (bits + 7) / 8;
+        for ([_]usize{ 0, 1, 7, 8, 9, 20 }) |spare| {
+            @memset(&got, 0xaa);
+            try testing.expectEqual(len, encode(got[0 .. len + spare], s));
+            try testing.expectEqualSlices(u8, want[0..len], got[0..len]);
+            for (got[len + spare ..]) |c| try testing.expectEqual(@as(u8, 0xaa), c);
+        }
+        if (len != 0) try testing.expectEqual(null, encode(got[0 .. len - 1], s));
+        if (len != 0) try testing.expectEqual(null, encode(got[0 .. len / 2], s));
     }
 }

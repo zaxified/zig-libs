@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — Performance: encoding takes 0.41–0.83× the cycles of ls-qpack
+  2.7.1 (was 0.50–1.22×) and decoding 0.86–0.91× (was 1.03–1.32×). The Huffman
+  coder reads and writes whole words, a string is coded in one pass, and static
+  names are found without a search. The octets sent are the same. A list that
+  `encodeSection` appends to may grow by the raw length of a string and a few
+  octets more than it ends up holding.
 - **2026-12-26** — Fix: a reader that started blocked stops counting against
   `max_blocked_bytes` once its entries are there; a waiting reader counts
   against `max_blocked_streams`; `cancelStream` cancels an open reader
