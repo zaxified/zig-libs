@@ -351,6 +351,10 @@ pub const Gate = struct {
     yielding: u32 = 0,
     /// Turns of incremental responses, counted.
     turns: u64 = 0,
+    /// Handlers that wait for the peer: for octets of their request's body, and
+    /// for credit. Counted only for a session that asks (`wantsWaits`).
+    awaiting_body: u32 = 0,
+    awaiting_credit: u32 = 0,
 
     pub fn init(dispatcher: ?Dispatcher) Gate {
         const d = dispatcher orelse return .{};
@@ -1195,6 +1199,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `wakeOwner` | a handler ended the connection: the owner may sit in a read |
 /// | `countRequest` | a request gets its handler |
 /// | `publishIdle` | tell whoever drains the server whether anything is open |
+/// | `wantsWaits` | optional. True: `publishIdle` is called also when a handler begins to wait for its peer and when it stops, with `Gate.awaiting_body` and `awaiting_credit` counted; and `starves` first, when it is credit it waits for |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
@@ -1242,9 +1247,24 @@ pub fn Mux(comptime Session: type) type {
         /// A handler has nothing to do until its peer moves: wait for that
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
-        fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall) error{ Closed, Canceled, Stalled }!void {
+        fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall, what: Awaited) error{ Closed, Canceled, Stalled }!void {
+            const told = if (comptime @hasDecl(Session, "wantsWaits")) what != .turn and s.wantsWaits() else false;
+            if (told) countWait(s, what, true);
+            defer if (told) countWait(s, what, false);
             if (Session.inline_handlers and !s.gate.threaded) return s.pump();
             return s.gate.wait(seen, stall);
+        }
+
+        /// `turn`: for another stream's response, not for the peer.
+        const Awaited = enum { body, credit, turn };
+
+        fn countWait(s: *Session, what: Awaited, begins: bool) void {
+            s.gate.lock();
+            defer s.gate.release();
+            const n = if (what == .body) &s.gate.awaiting_body else &s.gate.awaiting_credit;
+            if (begins) n.* += 1 else n.* -= 1;
+            if (begins and what == .credit) s.starves();
+            s.publishIdle();
         }
 
         /// The connection task leaves: no handler may still hold a `*Job` or the
@@ -2682,7 +2702,7 @@ pub fn Mux(comptime Session: type) type {
                             off += n;
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
-                        .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
+                        .none => waitForPeer(s, seen, &stall, if (later) .turn else .credit) catch |err| switch (err) {
                             // (`yielding` stays: nobody looks at it any more.)
                             error.Closed => return f.die(.close),
                             // The handler was canceled waiting for credit, or the
@@ -2881,7 +2901,7 @@ pub fn Mux(comptime Session: type) type {
                         // Canceled and Stalled too: `Reader.Error` cannot carry them.
                         // The job's body is then unread, and `finishJob` resets the
                         // stream.
-                        .wait => waitForPeer(b.s, seen, &stall) catch |err| switch (err) {
+                        .wait => waitForPeer(b.s, seen, &stall, .body) catch |err| switch (err) {
                             error.Closed => closed = true,
                             error.Canceled, error.Stalled => return error.ReadFailed,
                         },
