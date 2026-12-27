@@ -6562,6 +6562,117 @@ test "recvSome comes back after every packet, also one that is not for the layer
     try t.expectError(error.EndOfStream, tr.recvSome(&buf));
 }
 
+test "recvSome counts what it reads and runs a due re-exchange before the next read" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var wire: [256]u8 = undefined;
+    // A server that refuses our KEXINIT (the first packet we write), then data.
+    const framed = try framePlain(&wire, &.{
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_EOF), 0, 0, 0, 0 },
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 0 },
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), 0, 0, 0, 0 },
+    });
+    var r: std.Io.Reader = .fixed(framed);
+    var sink_buf: [4096]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    var tr = Transport.init(&r, &sink);
+    tr.gpa = gpa;
+    defer tr.deinit();
+    tr.kex_count = 1;
+    tr.rekey_limit_packets = 1;
+    var buf: [64]u8 = undefined;
+    const eof = (try tr.recvSome(&buf)).?;
+    try t.expectEqual(@as(u8, @backingInt(messages.MessageType.SSH_MSG_CHANNEL_EOF)), eof.payload[0]);
+    try t.expectEqual(@as(u32, 1), tr.packets_since_kex);
+    try t.expectEqual(@as(u64, 5), tr.bytes_since_kex);
+    try t.expectEqual(@as(usize, 0), sink.end);
+    // The limit is reached: this call is the exchange, and nothing after it.
+    try t.expectEqual(null, try tr.recvSome(&buf));
+    try t.expect(sink.end != 0);
+    try t.expectEqual(@as(u32, 0), tr.packets_since_kex);
+    try t.expectEqual(@as(u64, 0), tr.bytes_since_kex);
+    const close = (try tr.recvSome(&buf)).?;
+    try t.expectEqual(@as(u8, @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE)), close.payload[0]);
+}
+
+test "recvSome: a re-exchange the peer started and broke ends the transport" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var other = Transport.init(undefined, undefined);
+    const kexinit = try other.buildKexInit(gpa, .rekey);
+    defer gpa.free(kexinit);
+    var wire: [4096]u8 = undefined;
+    // A KEXDH_INIT where the server's reply belongs.
+    const framed = try framePlain(&wire, &.{ kexinit, &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_KEXDH_INIT), 0 } });
+    var r: std.Io.Reader = .fixed(framed);
+    var sink_buf: [8192]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    var tr = Transport.init(&r, &sink);
+    tr.gpa = gpa;
+    defer tr.deinit();
+    var buf: [4096]u8 = undefined;
+    try t.expectError(error.KexFailed, tr.recvSome(&buf));
+    try t.expect(tr.dead);
+    try t.expectError(error.KexFailed, tr.recvSome(&buf));
+}
+
+test "only a client takes SSH_MSG_USERAUTH_SUCCESS, and only that message, as the end of authentication" {
+    const t = std.testing;
+    var wire: [128]u8 = undefined;
+    const success = [_]u8{@backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS)};
+    const eof = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_EOF), 0, 0, 0, 0 };
+    const framed = try framePlain(&wire, &.{ &eof, &success });
+    for ([_]Role{ .client, .server }) |role| {
+        var r: std.Io.Reader = .fixed(framed);
+        var sink_buf: [64]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        var tr = Transport.init(&r, &sink);
+        defer tr.deinit();
+        tr.role = role;
+        var buf: [64]u8 = undefined;
+        _ = try tr.recvPacket(&buf);
+        try t.expect(!tr.userauth_done);
+        _ = try tr.recvPacket(&buf);
+        try t.expectEqual(role == .client, tr.userauth_done);
+        // Our own UNIMPLEMENTED is traffic under the current keys too.
+        const sent = tr.packets_since_kex;
+        try tr.sendUnimplemented(7);
+        try t.expectEqual(sent + 1, tr.packets_since_kex);
+    }
+}
+
+test "RFC 10042 shared secret and exchange hash: K = HASH(K_PQ || K_CL), H over the eight fields in order" {
+    const t = std.testing;
+    inline for (.{ MlkemNist.p256, MlkemNist.p384 }) |m| {
+        const H = switch (m) {
+            .p256 => Sha256,
+            .p384 => std.crypto.hash.sha2.Sha384,
+        };
+        const kem: [32]u8 = @splat(0x11);
+        const ec: [m.curve().len()]u8 = @splat(0x22);
+        var res: KexResult = .{};
+        const k_raw = mlkemNistSharedK(m, &res, &kem, &ec);
+        var want_k: [H.digest_length]u8 = undefined;
+        H.hash(&(kem ++ ec), &want_k, .{});
+        try t.expectEqualSlices(u8, &want_k, &k_raw);
+        try t.expectEqual(4 + want_k.len, res.k_enc_len);
+        try t.expectEqual(@as(u32, H.digest_length), std.mem.readInt(u32, res.k_enc[0..4], .big));
+        try t.expectEqualSlices(u8, &want_k, res.k_enc[4..res.k_enc_len]);
+
+        mlkemNistExchangeHash(m, &res, "V_C", "V_S", "I_C", "I_S", "K_S", "C_INIT", "S_REPLY", &k_raw);
+        var sh = H.init(.{});
+        for ([_][]const u8{ "V_C", "V_S", "I_C", "I_S", "K_S", "C_INIT", "S_REPLY", &want_k }) |field| {
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(field.len), .big);
+            sh.update(&len);
+            sh.update(field);
+        }
+        var want_h: [H.digest_length]u8 = undefined;
+        sh.final(&want_h);
+        try t.expectEqualSlices(u8, &want_h, res.hash());
+    }
+}
+
 test "recvPacket refuses key-exchange messages outside an exchange" {
     const t = std.testing;
     // NEWKEYS / KEXDH_REPLY with no exchange running, and a KEXINIT on a
