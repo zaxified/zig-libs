@@ -5,9 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was
+  reset after `write_timeout` though the client read as fast as it could; now all answers of the connection are judged together while one waits. An answer the client gives no credit for is late as before.
+- **2026-12-27** — **ADDED: `transport.Caps.send_progress`** (false by default) and with it `sendProgress(StreamId) ?transport.SendProgress`: what the peer acknowledged of a stream, and whether the rest waits for its turn or for
+  the peer. A transport without it works as before, and there every answer is judged by itself.
 - **2026-12-27** — **ADDED (server): `session.Limits.body_rate` and `server.Options.write_rate`,** octets a second, 0 (off) by default. With them `body_timeout` and `write_timeout` are windows, and one octet
-  now and then does not renew them: a body has to bring the rate while somebody waits for it, also one that a handler reads as it comes, which had no limit here; an answer is late when the client took less than the rate
-  and less than what waited when the window began. The stream is reset, the connection goes on. `body_rate` is the rule of `http.h2_server.Limits.body_rate`; a `Session` used without the server does not look at it.
+  now and then does not renew them: a body has to bring the rate while somebody waits for it, also one that a handler reads as it comes, which had no limit here; an answer is late when the client acknowledged less than
+  the rate and less than what there was when the window began, also when the transport has all of it (`delivery_timeout` is not used then). The stream is reset, the connection goes on. `body_rate` is the rule of `http.h2_server.Limits.body_rate`; a `Session` used without the server does not look at it.
 - **2026-12-27** — **`Admission.proved` (not yet released):** it names the first address the client proved. A client whose address changed during the handshake and that proves none is ended after another `handshake_timeout_ms`.
   Documented: a client that came back from any Retry, also one the server sent by itself, has `Client.proved` in `admit` and is counted there; the gate of the README counts in both places.
 - **2026-12-27** — `AddressCheck.retry_from`, not yet released: from 2000 handshakes under way on every new client is asked, whatever it says. `stats().transport.unproved_octets_*` count headers where the limit does.

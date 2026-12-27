@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED:** `quic.Connection.sendProgress(id)` (`quic.connection.SendProgress`; the same of `quic.streams.Streams`): octets of a stream written and acknowledged, those acknowledged on all streams, and whether the rest
+  waits for its turn (priority, congestion window, the connection's credit) or for the peer.
 - **2026-12-27** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake ended without a proof of any address, because its address changed on the way, has `handshake_timeout_ms` for the first
   proof, then the connection is over (`path_lost`). Before, one that went back and forth between two addresses and answered no question was kept for as long as it liked.
 - **2026-12-27** — **BEHAVIOURAL**, `quic.Endpoint`: clients that proved nothing are sent a Retry at the latest from half of `drop_from.handshakes` on. A `retry_from` above `drop_from` asked nobody.

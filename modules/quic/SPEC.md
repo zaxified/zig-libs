@@ -1387,6 +1387,9 @@ not change.
 
 ## Backlog / deferred
 
+- **A stateless reset for a datagram without the fixed bit.** A server offers `grease_quic_bit` (RFC 9287), so a client may send its 1-RTT packets with the bit cleared. After a restart
+  such a datagram belongs to no connection, `Endpoint` takes it for another protocol on the port and does not answer: the client learns by its idle timer that its connection is gone,
+  or by a later packet that has the bit. To build it, the answer has to be allowed where `grease` is on, under the same limits (43 octets, `answers_per_second`, never longer than what came).
 - **Undo of a spurious reduction** (RFC 9438 §4.9) — the controller would keep its last state, and the table lost
   packets for a round trip, to notice their late ACK; `Outcome` would say so. No call changes.
 - **BBR** — see *What BBR would need*.

@@ -138,7 +138,8 @@ while (c.event()) |e| ...         // streams, then `closed`, the last one
 
 - Nothing a peer does is an error of a call. It closes the connection, and `event` says why.
 - `openStream`, `write`, `writeBorrowed` (not copied), `finish`, `peek` and `consume` (not copied), `reset`,
-  `stopSending`, `setPriority`, `close`. Take every stream of a `stream_opened` with `acceptStream` until null.
+  `stopSending`, `setPriority`, `close`. `sendProgress` says how much the peer has of what was written, and whether
+  the rest waits for its turn or for the peer. Take every stream of a `stream_opened` with `acceptStream` until null.
 - **0-RTT is off** unless the TLS configuration of both sides asks for it. A server sets
   `Quic.accept_early = config.acceptEarly()`. What `earlyData()` says to be early may be a replay; after
   `early_data_rejected` every stream is gone and the request has to be sent again.

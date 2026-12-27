@@ -52,6 +52,7 @@ pub const Streams = streams_mod.Streams;
 pub const Readable = streams_mod.Readable;
 pub const Release = streams_mod.Release;
 pub const Priority = streams_mod.Priority;
+pub const SendProgress = streams_mod.SendProgress;
 pub const Level = keys_mod.Level;
 pub const Path = paths.Path;
 pub const Recovery = recovery_mod.Recovery(streams_mod.Record);
@@ -1191,6 +1192,12 @@ pub const Connection = struct {
 
     pub fn stopSending(c: *Connection, id: StreamId, code: u62) void {
         c.streams.stopSending(id, code);
+    }
+
+    /// How much of what was written the peer has, and whether the rest waits for its turn or for the peer. Null for a
+    /// stream that is gone or was reset.
+    pub fn sendProgress(c: *const Connection, id: StreamId) ?SendProgress {
+        return c.streams.sendProgress(id);
     }
 
     pub fn setPriority(c: *Connection, id: StreamId, p: Priority) void {

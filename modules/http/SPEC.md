@@ -1249,7 +1249,8 @@ protocol that has them:
 - The clock of a request's body runs while somebody waits for its octets and the peer can send them: the server collects the
   body, or (only with a rate) its handler is in a read and nothing is here; the connection is being read; there is room in the
   stream's window and in the connection's. Otherwise it stands still, and goes on from there.
-- Counted are octets of the body as they arrive, those of a frame that is not whole included, padding not.
+- Counted are octets of the body as they arrive, those of a frame that is not whole included, padding not. How many of that
+  frame are counted already belongs to its stream (`Job.begun`): the end of a frame of a stream we reset makes no event.
 - With `body_rate` 0 every octet begins the window again, so a body is late when the clock has run for `body_timeout` without
   one. With a rate the window is judged when the clock has run for `body_timeout`: fewer octets than `body_rate` times
   `body_timeout` are too few, else the next window begins at nothing.

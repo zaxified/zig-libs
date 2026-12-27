@@ -14,7 +14,7 @@ const Dir = transport.Dir;
 pub const Carrier = struct {
     c: *Connection,
 
-    pub const caps: transport.Caps = .{ .borrowed_write = true, .priorities = true, .per_stream_backpressure = true, .wide_error_codes = true, .datagrams = true };
+    pub const caps: transport.Caps = .{ .borrowed_write = true, .priorities = true, .per_stream_backpressure = true, .wide_error_codes = true, .datagrams = true, .send_progress = true };
     comptime {
         transport.assertTransport(Carrier);
     }
@@ -72,6 +72,11 @@ pub const Carrier = struct {
 
     pub fn stopSending(t: *Carrier, id: StreamId, c: u62) void {
         t.c.stopSending(id, c);
+    }
+
+    pub fn sendProgress(t: *const Carrier, id: StreamId) ?transport.SendProgress {
+        const p = t.c.sendProgress(id) orelse return null;
+        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .waits = p.waits, .turns = p.turns };
     }
 
     pub fn setPriority(t: *Carrier, id: StreamId, p: transport.Priority) void {
