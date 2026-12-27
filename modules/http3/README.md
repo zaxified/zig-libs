@@ -294,8 +294,9 @@ workers and growing for as long as the server lives: packets and octets both way
 | `.{}` | is asked for a proof (Retry) from 1000 handshakes under way at its worker on | at most 3 times what came from it (RFC 9000) |
 | `.{ .retry_from = 0, .unproved_factor = 1 }` | is always asked: one round trip more | never more than came from it, also after a change of address |
 
-`server.setAddressCheck(…)` changes it while the server runs, from any thread. `stats().transport` shows `unproved_octets_received`, `unproved_octets_sent`, `retries` (asked)
-and `retry_handshakes` (came back).
+`server.setAddressCheck(…)` changes it while the server runs, from any thread. A high `retry_from` does not turn the question off: from 2000 on everybody is asked,
+and from 4000 on nobody new is answered. `stats().transport` shows `unproved_octets_received` and `unproved_octets_sent`, counted as the limit counts (with a factor below 3
+headers too), so the second is never more than the factor times the first, `retries` (asked) and `retry_handshakes` (came back).
 
 **Other switches of the transport:** `connections.migration = false` where something in front spreads datagrams by address (a client that goes to another network connects anew),
 `engine.user.gso = false` for a network driver that is bad at batches.
@@ -354,15 +355,19 @@ fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void { … } // onc
 // Options: .admission = .{ .ctx = &gate, .admit = admit, .gone = gone }
 ```
 
-That costs every client a round trip. Without it, accept everybody and count when the address is proved, as a rule at the end of the handshake:
+That costs every client a round trip. Without it, accept everybody and count when the address is proved: at the end of the handshake (`proved`), or in `admit`
+when the client has come back from a Retry. **Count in both**: the server sends a Retry without being told to when many handshakes are under way, or to everybody
+(`address_check`), and `proved` is not called for who has been through one.
 
 ```zig
 fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
     const gate: *Gate = @ptrCast(@alignCast(ctx.?));
     if (gate.banned(client.address)) return .ignore; // proved or not: no answer goes there
-    return .{ .accept = .{} };
+    if (!client.proved) return .{ .accept = .{} }; // counted in `proved`
+    const ticket = gate.enter(client.address) orelse return .refuse;
+    return .{ .accept = .{ .token = ticket } };
 }
-// Before a request of it is taken (but one of early data). False: H3_EXCESSIVE_LOAD, and `gone` comes.
+// Once for each client that `admit` saw unproved. False: H3_EXCESSIVE_LOAD, and `gone` comes.
 fn proved(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client, token: *?*anyopaque) bool {
     const gate: *Gate = @ptrCast(@alignCast(ctx.?));
     token.* = gate.enter(client.address) orelse return false; // `gone` has null for who was never counted
@@ -370,7 +375,8 @@ fn proved(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client
 }
 ```
 
-A client that came back from a `.prove` is proved when `admit` is asked, and `proved` is not called for it: count it there.
+`proved` comes before a request is taken, but for early data, and but for a client whose address changed during its handshake: that one may ask
+until it has proved an address, which it has to within another `connections.handshake_timeout_ms`.
 
 A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
 client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.

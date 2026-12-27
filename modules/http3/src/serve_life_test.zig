@@ -1521,7 +1521,8 @@ test "server: with the same host key a restarted server resets an old client at 
         const address = first.address();
 
         // The keep-alive alone is too small to be answered by a reset, so the client asks something.
-        var calls = [_]Call{ .{ .fields = h.request("GET", "/hello") }, .{ .fields = h.request("GET", "/hello"), .go = false } };
+        var calls: [4]Call = @splat(.{ .fields = h.request("GET", "/hello"), .go = false });
+        calls[0].go = true;
         // The idle timeout is how a client learns it without a reset: longer than the test waits where the
         // reset has to come, short where it cannot, to end the run.
         const asks: quic.connection.Config = .{ .keep_alive_ms = 50, .idle_timeout_ms = if (same) 60_000 else 10_000 };
@@ -1553,11 +1554,12 @@ test "server: with the same host key a restarted server resets an old client at 
         try h.begin(&second, testing.allocator, options);
         defer second.deinit();
         c.frozen.store(false, .release);
-        c.change(&v, {}, struct {
-            fn f(_: void, x: *Visit) void {
-                x.calls[1].go = true;
+        const Next = struct {
+            fn ask(n: usize, x: *Visit) void {
+                x.calls[n].go = true;
             }
-        }.f);
+        };
+        c.change(&v, @as(usize, 1), Next.ask);
         if (same) {
             try c.join(&v);
             try testing.expectEqual(.lost, std.meta.activeTag(v.closed.?));
@@ -1568,12 +1570,17 @@ test "server: with the same host key a restarted server resets an old client at 
                 }
             }.f);
         } else {
-            // It is answered, and does not believe it.
-            try h.wait(&second, struct {
-                fn f(x: *serve.Server) bool {
-                    return x.stats().transport.resets >= 3;
-                }
-            }.f);
+            // It is answered, and does not believe it. Each time it asks something new: what it says again by itself comes
+            // later and later.
+            const Said = struct { s: *serve.Server, n: u64 };
+            for (1..calls.len) |n| {
+                if (n != 1) c.change(&v, n, Next.ask);
+                try h.wait(Said{ .s = &second, .n = n }, struct {
+                    fn f(x: Said) bool {
+                        return x.s.stats().transport.resets >= x.n;
+                    }
+                }.f);
+            }
             try testing.expectEqual(.open, v.state.load(.acquire));
             try c.join(&v);
         }

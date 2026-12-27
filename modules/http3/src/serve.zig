@@ -86,6 +86,8 @@ pub const Options = struct {
         max: u32 = 10_000,
         /// Silence after which a connection is over. 0: none.
         idle_timeout_ms: u32 = 30_000,
+        /// For a handshake, and once more for the first proof of an address by a client that changed its own on the way, so that
+        /// the handshake proved none. 0: none for either, and such a client may stay unproved for as long as it goes on moving.
         handshake_timeout_ms: u32 = 10_000,
         /// A sign of life after so much silence. 0: none.
         keep_alive_ms: u32 = 0,
@@ -143,7 +145,8 @@ pub const Options = struct {
 /// first, and nobody can make the server send more to an address than was sent in its name.
 pub const AddressCheck = struct {
     /// From so many handshakes under way at a worker on a new client is sent a Retry; earlier when they have half of the
-    /// places of `Connections.max` that are left. 0: every new client, but one that brings a token of an earlier
+    /// places of `Connections.max` that are left, and from 2000 on whatever is said here: from 4000 on new clients are not
+    /// answered at all. 0: every new client, but one that brings a token of an earlier
     /// visit (good for a day, from the same address): that spares it the round trip, and proves nothing.
     retry_from: u32 = 1000,
     /// How many times what came from an address goes there before it is proved, 1 to 3. Three is the most that RFC 9000
@@ -167,10 +170,20 @@ pub const Admission = struct {
     /// before `turn` returns. In `deinit` it is called on the thread of that, for workers that had not left.
     gone: ?*const fn (ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void = null,
     /// For limits by address that do not cost everybody the round trip of a `.prove`: a client that was accepted with
-    /// `Client.proved` false has now proved the address in `client`, as a rule by the end of its handshake. From here on it can
-    /// be held against that address. At most once for each `.accept`, before `gone`, and before a request of it is taken that
-    /// was not early data; a client that goes elsewhere later is not told of again. `token` is that of `Accept`
-    /// and may be replaced: `gone` and `Peer.token` have the new one. False: its connection is closed with
+    /// `Client.proved` false has now proved the address in `client`. From here on it can be held against that address.
+    ///
+    /// **It is one of two places to count in.** A client that came back from a Retry has `Client.proved` true in `admit`: count
+    /// it there, this is not called for it. That happens without any `.prove` of yours: the server sends a Retry itself when many
+    /// handshakes are under way, or to everybody (`AddressCheck.retry_from`). So each accepted client is counted once, in
+    /// `admit` when `proved` is true there, and here when it was not.
+    ///
+    /// At most once for each `.accept`, before `gone`. As a rule it comes at the end of the handshake, before a request is taken
+    /// that was not early data. A client whose address changed during the handshake may have proved none by then: its requests are
+    /// served, within the limit for such addresses, until it does, or its connection is over after another
+    /// `Connections.handshake_timeout_ms`. One that goes elsewhere later is not told of again.
+    ///
+    /// `token` is that of `Accept` and may be replaced: `gone` and `Peer.token` have the new one. A handler of early data may
+    /// have taken the old one from `peerOf` and still use it, so keep that until `gone`. False: its connection is closed with
     /// H3_EXCESSIVE_LOAD, and `gone` comes as ever.
     proved: ?*const fn (ctx: ?*anyopaque, worker: usize, client: *const Client, token: *?*anyopaque) bool = null,
 
@@ -178,8 +191,9 @@ pub const Admission = struct {
         /// At a socket for both families (`[::]`) a client of IPv4 is `::ffff:a.b.c.d`, an `.ip6`. A list of addresses has
         /// to be asked for what `Io.net.Ip4Address.fromAny` makes of it, or such a client gets past.
         address: Io.net.IpAddress,
-        /// It has just come back from a `.prove`, so it receives at `address`. False: anybody may have written that
-        /// address on the packet, so nothing should be held against it. False also for a client that brings a
+        /// It has just come back from a Retry, that of a `.prove` or one the server sent by itself (`AddressCheck.retry_from`), so
+        /// it receives at `address`; `Admission.proved` is not called for it. False: anybody may have written that
+        /// address on the packet, so nothing should be held against it yet. False also for a client that brings a
         /// token of an earlier visit: whoever saw it can use it for a day, from elsewhere.
         proved: bool,
     };
@@ -333,8 +347,9 @@ pub const Traffic = struct {
     /// Handshakes of clients that came back from a Retry with their address proved. A client is asked (`retries`)
     /// once for each datagram of its first flight, and a forged address never comes back.
     retry_handshakes: u64 = 0,
-    /// Octets of UDP payload that came from addresses not proved yet, and that were sent to such, answers without a
-    /// connection among them. What a server is worth to somebody who forges addresses is their ratio.
+    /// What came from addresses not proved yet and what was sent to such, answers without a connection among them, in the octets
+    /// that the limit counts: UDP payload, and with an `AddressCheck.unproved_factor` below 3 the headers of IP and UDP too. The
+    /// second is never more than that many times the first: what a server is worth to somebody who forges addresses.
     unproved_octets_received: u64 = 0,
     unproved_octets_sent: u64 = 0,
     /// Lost before they were read, because a socket's buffer was full.

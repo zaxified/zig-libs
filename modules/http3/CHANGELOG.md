@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **`Admission.proved` (not yet released):** it names the first address the client proved. A client whose address changed during the handshake and that proves none is ended after another `handshake_timeout_ms`.
+  Documented: a client that came back from any Retry, also one the server sent by itself, has `Client.proved` in `admit` and is counted there; the gate of the README counts in both places.
+- **2026-12-27** — `AddressCheck.retry_from`, not yet released: from 2000 handshakes under way on every new client is asked, whatever it says. `stats().transport.unproved_octets_*` count headers where the limit does.
 - **2026-12-26** — **ADDED (`Server`): `Options.address_check`** (`http3.AddressCheck`: `retry_from`, `unproved_factor`) and `Server.setAddressCheck`, which changes it while the server runs: from how many handshakes
   under way new clients prove their address first, or always, and whether an address gets 3, 2 or 1 times what came from it before. The defaults are as before.
 - **2026-12-26** — **ADDED (`Server`): `Admission.proved`,** told once when a client that was accepted with an unproved address has proved it; false ends the connection. Limits by address no longer need the round trip of `.prove`.

@@ -500,7 +500,7 @@ a turn for each round in place of the calls, and that nobody can check.
 that packet, which is gone with the verdict. Whoever counts by address (bans, connections for one address) has to count only
 proved ones, or anybody can use up the share of somebody else by writing that address on packets.
 
-**`proved` means now**: the client has just come back from a Retry (`Incoming.validated` is `.retry`), with the address and the port it
+**`proved` means now**: the client has just come back from a Retry, a gate's or the server's own (`Incoming.validated` is `.retry`), with the address and the port it
 was sent to. A token of an earlier visit is no proof. Whoever saw it can send it for a day, as often as they like and with a forged
 sender, and for IPv6 it is good for the whole /64; `quic` lets such a client off a Retry under load and keeps the limit against
 amplification for it. So a gate that wants a proof gets a round trip from every client, also from one that was there before.
@@ -512,7 +512,9 @@ client takes the first. Accepted clients are asked about once: the second datagr
 
 **To count without the round trip** there is `Admission.proved`: told once, on the worker, when a client that was accepted with an unproved address has proved it and its handshake is over. It comes before the
 turn in which the connection takes its first request, so a refusal (H3_EXCESSIVE_LOAD) costs the server the handshake and no handler; only requests of early data may be served before. A client whose address changes in the
-middle of the handshake is told of when the new one is proved, at the latest when it is given up and the connection is back at the first (3 s, 6 s with a factor below 3), and may ask meanwhile. A later change is not told. The
+middle of the handshake may have proved none when that is over. It is told of when it proves one, may ask meanwhile (within the limit for unproved addresses), and is ended by the transport when it has proved none after another
+`handshake_timeout_ms`, however often it moves. The address told is the first one proved (`quic.Connection.provedAddress`), also when the client is elsewhere by the time the connection has its turn; a later change is not told.
+**A client that came back from any Retry is not told of**: `admit` had it as proved, and the Retry may have been the server's own (`address_check`), so a gate counts in both places. The
 connection tests one flag a turn for it, set only where there is a `proved` to call.
 
 An accepted client may bring a `tlsserver.Config` (a certificate that was changed while the server runs) and a token. A ticket is
