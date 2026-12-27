@@ -67,6 +67,36 @@ fn look(e: *endpoint.Endpoint, now: u64) void {
     if (e.next(now)) |h| e.wake(h);
 }
 
+/// `n` clients that are connected and ask for nothing.
+fn connected(r: *Rig, n: usize) !void {
+    for (0..n) |_| _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+}
+
+/// The endpoint is `excess` above `top`: the owners of its first connections hold `parts`, the one behind them has written the
+/// rest, and `nobodys` is held by handlers whose connections have gone.
+fn fill(e: *endpoint.Endpoint, shared: *Ceiling.Shared, top: usize, parts: []const quic.Connection.Beside, nobodys: usize, excess: usize) void {
+    var said: usize = 0;
+    for (e.slots[0..parts.len], parts) |*s, x| {
+        s.c.?.beside = x;
+        said += x.octets;
+    }
+    const rest = top + excess - said - @as(usize, @intCast(e.inUse()));
+    e.slots[parts.len].c.?.beside = .{ .octets = rest, .unsent = rest };
+    shared.octets.store(said + rest + nobodys, .monotonic);
+}
+
+/// Looks twice, 10 ms apart, which is when what stays above the ceiling is closed for. How many were.
+fn twice(e: *endpoint.Endpoint, now: u64) u64 {
+    look(e, now);
+    look(e, now + 10 * ms);
+    return e.stats().memory_closed;
+}
+
+fn unread(octets: usize) quic.Connection.Beside {
+    return .{ .octets = octets, .unread = octets };
+}
+
 /// The server's connection of client `n`.
 fn at(r: *Rig, n: u32) ?*quic.Connection {
     const w = r.t.server();
@@ -126,7 +156,29 @@ test "ceiling: the allowance is an eighth of what is neither held nor laid aside
     e.slots[0].c.?.beside = .{ .octets = 40_000, .unread = 1000, .waiting = 39_000 };
     e.rearm(.{ .index = 0, .generation = e.slots[0].generation }, null);
     try testing.expectEqual(@as(u64, Ceiling.aside / 2 - 1000), e.aside);
+    // So it is when the socket takes no more of it, and its streams know what runs beside them when it has a turn.
+    const h: endpoint.Handle = .{ .index = 0, .generation = e.slots[0].generation };
+    e.slots[0].c.?.beside = .{ .octets = 3000, .unsent = 3000 };
+    e.hold(h);
+    try testing.expectEqual(@as(u64, Ceiling.aside - 3000), e.aside);
+    e.writable();
+    e.wake(h);
+    try testing.expectEqual(@as(?endpoint.Handle, h), e.next(r.t.now));
+    try testing.expectEqual(@as(usize, @sizeOf(quic.Connection) + 3000), e.slots[0].c.?.streams.others);
     e.slots[0].c.?.beside = .{};
+    e.rearm(h, null);
+    // Short of memory is less than half free, not half.
+    const half = 8 * mib - e.inUse() - Ceiling.aside - 4 * mib;
+    for ([_]usize{ 0, 1 }) |more| {
+        shared.octets.store(half + more, .monotonic);
+        look(e, r.t.now);
+        try testing.expectEqual(more == 1, e.pool.pressed);
+    }
+    shared.octets.store(0, .monotonic);
+    // A new connection has its part laid aside from the start.
+    const id = r.hit(e, api.address(77, 1), try r.initial(.{})).?.incoming;
+    _ = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 2 * Ceiling.aside), e.aside);
 }
 
 test "ceiling: a small one refuses from a 64th on, and asks for a Retry when handshakes hold an eighth" {
@@ -770,4 +822,103 @@ test "ceiling: no memory at any moment while it is reached" {
         try testing.expectEqual(town.End.done, r.t.ends.items[n]);
         try testing.expect(r.t.server().peak <= 5 * mib);
     }
+}
+
+test "ceiling: unread counts in lots of 4 KiB and more, and a 32nd of the ceiling is enough to close for" {
+    const top = 2 * mib;
+    for ([_]bool{ true, false }) |worth| {
+        var shared: Ceiling.Shared = .{};
+        var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+        defer r.deinit();
+        const e = r.server();
+        try connected(&r, 18);
+        var parts: [17]quic.Connection.Beside = @splat(unread(4095));
+        if (worth) {
+            // Sixteen of 4 KiB are a 32nd, and the whole is that much above.
+            @memset(parts[0..16], unread(4096));
+            fill(e, &shared, top, parts[0..16], 0, top / Ceiling.closes_from);
+        } else {
+            // Sixteen that are too little each, and one that is not, but is too little for all of it.
+            parts[16] = unread(8192);
+            fill(e, &shared, top, &parts, 0, 70 << 10);
+        }
+        try testing.expectEqual(worth, twice(e, r.t.now) > 0);
+    }
+}
+
+test "ceiling: what handlers hold is nobody's to give back, and no more are closed than it takes" {
+    const top = 8 * mib;
+    const parts: [6]quic.Connection.Beside = @splat(unread(200 << 10));
+    for ([_]usize{ 750 << 10, 100 << 10 }) |excess| {
+        var shared: Ceiling.Shared = .{};
+        var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+        defer r.deinit();
+        const e = r.server();
+        try connected(&r, 7);
+        fill(e, &shared, top, &parts, 500 << 10, excess);
+        const n = twice(e, r.t.now);
+        // Less than a 32nd of it is nobody closed for, however much is nobody's.
+        if (excess < top / Ceiling.closes_from) {
+            try testing.expectEqual(@as(u64, 0), n);
+        } else try testing.expect(n == 3 or n == 4);
+    }
+}
+
+test "ceiling: who has most unread is closed first, and then the next in the order of their places" {
+    const top = 8 * mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    try connected(&r, 4);
+    fill(e, &shared, top, &.{ unread(200 << 10), unread(200 << 10), unread(1000 << 10) }, 0, 1100 << 10);
+    try testing.expectEqual(@as(u64, 2), twice(e, r.t.now));
+    try testing.expect(e.slots[0].c.?.isOver() and e.slots[2].c.?.isOver());
+    try testing.expect(!e.slots[1].c.?.isOver());
+}
+
+test "ceiling: what stays above it is closed for in 10 ms, and in 3 ms if it grows" {
+    const top = 8 * mib;
+    const parts: [2]quic.Connection.Beside = @splat(unread(300 << 10));
+    for ([_]bool{ false, true }) |grows| {
+        var shared: Ceiling.Shared = .{};
+        var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+        defer r.deinit();
+        const e = r.server();
+        try connected(&r, 3);
+        const now = r.t.now;
+        fill(e, &shared, top, &parts, 0, 400 << 10);
+        look(e, now);
+        if (grows) fill(e, &shared, top, &parts, 0, 600 << 10);
+        const due: u64 = if (grows) 3 * ms else 10 * ms;
+        look(e, now + due / 2);
+        try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+        look(e, now + due);
+        try testing.expect(e.stats().memory_closed > 0);
+    }
+}
+
+test "ceiling: after closing, what comes is closed for at once, and nobody twice" {
+    const top = 8 * mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    try connected(&r, 6);
+    const now = r.t.now;
+    const parts: [5]quic.Connection.Beside = @splat(unread(300 << 10));
+    fill(e, &shared, top, &parts, 0, 600 << 10);
+    try testing.expectEqual(@as(u64, 2), twice(e, now));
+    // Nothing is laid aside for who is over.
+    for (e.slots[0..5]) |*s| if (s.c.?.isOver()) try testing.expectEqual(@as(u32, 0), s.aside);
+    // Their owners have given nothing back yet, and more comes: less than what was too much before, and nothing is waited for.
+    const more = top + e.going + (400 << 10) - e.inUse() - shared.octets.load(.monotonic);
+    e.slots[5].c.?.beside.octets += @intCast(more);
+    e.slots[5].c.?.beside.unsent += @intCast(more);
+    _ = shared.octets.fetchAdd(@intCast(more), .monotonic);
+    look(e, now + 11 * ms);
+    var over: u64 = 0;
+    for (e.slots[0..6]) |*s| over += @intFromBool(s.c.?.isOver());
+    try testing.expect(over > 2);
+    try testing.expectEqual(over, e.stats().memory_closed);
 }
