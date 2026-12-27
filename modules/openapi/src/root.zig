@@ -2621,6 +2621,24 @@ test "generate: 3.2 is opt-in, adds the query operation and passes validateOpenA
     try testing.expectError(error.DuplicateOperationId, validateOpenApi32(testing.allocator, dup.value));
 }
 
+test "validate: the query operation is checked in 3.2 paths and webhooks, and is no operation in 3.1" {
+    const gpa = testing.allocator;
+    // A `query` operation without `responses`, under `paths` and `webhooks`.
+    const bodies = [_][]const u8{
+        "'paths':{'/a':{'query':{}}}",
+        "'paths':{},'webhooks':{'w':{'query':{}}}",
+    };
+    inline for (bodies) |body| {
+        var v32 = try std.json.parseFromSlice(std.json.Value, gpa, qj("{'openapi':'3.2.0','info':{'title':'T','version':'1'}," ++ body ++ "}"), .{});
+        defer v32.deinit();
+        try testing.expectError(error.MissingResponses, validateOpenApi32(gpa, v32.value));
+        var v31 = try std.json.parseFromSlice(std.json.Value, gpa, qj("{'openapi':'3.1.0','info':{'title':'T','version':'1'}," ++ body ++ "}"), .{});
+        defer v31.deinit();
+        try validateOpenApi31(gpa, v31.value);
+        try testing.expectError(error.UnsupportedOpenApiVersion, validateOpenApi32(gpa, v31.value));
+    }
+}
+
 // External anchor, frozen 2026-09-28: the document this test expects,
 // verbatim, is `OK` to `openapi-spec-validator --schema 3.1`; the same
 // document with a parameter repeated is refused ("Duplicate parameter `x`"),

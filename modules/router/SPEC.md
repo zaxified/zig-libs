@@ -8,7 +8,7 @@
 
 **Ahead:** speed — faster than every measured router: lookup 0.68–0.82× ibraheemdev/matchit 0.9.2 (Rust, the router under axum, the fastest measured; two runs) and 0.30–0.32× httprouter v1.3.0, echo v4.16.2 and bunrouter v1.0.23 on the plain subset all of them can express; 0.29× go-chi/chi v5.3.2 on the full table (`zig build bench-router`, `tools/rust_fast_bench`, `tools/go_fast_bench`) (measured 2026-10-25)
 
-**Audit:** review 2026-10-28 · mutation 2026-11-25 (366/401, 35 eq) · src 65f46515811a173a
+**Audit:** review 2026-10-28 · mutation 2026-12-27 (368/403, 35 eq) · src 0b9b354647bde6c1
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean (ROUTER_FUZZ)) · ct n/a — HTTP routing (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator pass + independent sweep of every pub entry point: no peer-reachable panic; absolute-form targets routed by their path, `req.path` restored after `dispatch`, a missing server context a checked panic)
 
@@ -173,6 +173,9 @@ registration time, not per request — `dispatch` remains allocation-free and lo
 - **Delta mutation 2026-11-25** (typed slots, the wildcard-prefix refusal): 12 mutants, 11 killed, 1 equivalent (taking
   the last instead of the first free typed slot: slots are addressed by tag only), 0 open. New test: clearing an absent
   typed slot is a no-op with all slots taken; a wildcard prefix covers nothing.
+- **Delta mutation 2026-12-27** (`Router.query` / `Group.query`), Debug, schemata: 2 mutants, 2 killed, 0 open. The
+  other change since the last run is the comptime bound `Allow.max_len`, which has no mutant (it is a compile error
+  when too small). Source → `0b9b354647bde6c1`.
 
 ## Performance
 

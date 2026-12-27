@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — Go 1.26.8 `net/http` `ServeContent`, the reference, answers `Range: bytes=-0` (a zero suffix length, unsatisfiable per RFC 9110 §14.1.1) with a 206 carrying the invalid `Content-Range: bytes 100-99/100`; this module answers 416 (`src/go_oracle_vectors.zig` range shape `bytes=-0`, re-taken by `tools/interop.zig --check`) (measured 2026-10-24) · correctness — Go's `http.FileServer(http.Dir(root))` serves a file OUTSIDE the root through a symlink inside it, directly or through a symlinked directory; this module refuses it (403) by default and verifies containment when following (oracle cases p59, p60) (measured 2026-10-24) · feature — `Snapshot`/`Live` serve with zero syscalls per request from held descriptors and a strong SHA-256 content `ETag` (resumable `If-Range`), republished lock-free with bounded retirement; Go and nginx open, stat and read per request and tag by size+mtime (measured 2026-10-24) · speed — faster than every measured implementation: 0.11–0.55× Go `net/http` `FileServer`, the fastest measured (tower-http 0.7.1 `ServeDir` is slower than Go on every row) (`tools/bench.zig`, `tools/rust_fast_bench`) (measured 2026-10-24)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-13 (107/124, 17 eq) · src ec22c707e72c81b0
+**Audit:** review 2026-11-12 · mutation 2026-12-27 (124/142, 18 eq) · src 78520d559c426090
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, STATICFILES_FUZZ) · ct n/a — static file serving (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: unbounded fingerprint hashing, uncounted directories and unbounded listings capped, Live assert/wrap/intCast made checked)
 
@@ -424,6 +424,11 @@ the producer is `tools/go_oracle/` (`go run . -out ../../src/go_oracle_vectors.z
 - **Delta mutation 2026-12-13:** 38 mutants over the multi-range work (`sendFileTagged`'s range switch and its `applyBounded` and `If-Range` operands, `.multiple` with `max_ranges` and the staged `Content-Encoding`, `sendMultipart`, `streamRange`, `streamRangeCounted`): 35 killed (one by a hang: a truncated file read forever), 3 equivalent, 0 open. The first pass left five; one new test pins the 256-byte limit of the part `Content-Type` (a 257-byte type is a 500, not a response without a type). The equivalents: a HEAD response drops its body in the response writer, so skipping the stream in the single-range and multipart paths saves only reads; and a half-size read chunk is the same bytes in more steps.
   nested directories).
 - **Bench:** `zig build bench-staticfiles` (`tools/bench.zig`, with `tools/go_bench` and `tools/rust_fast_bench` as the Go and Rust sides).
+- **Delta mutation 2026-12-27** (a cancel kept pending: `keepCancel` at every site, the `Canceled` arm of
+  `openServable`, the check after a snapshot walk), Debug, schemata: 18 mutants, 17 killed, 1 equivalent (the check
+  after the walk: every walk ends in a directory read that reports the pending request), 0 open. New tests: the
+  cancel arriving at each stat and containment check, inside a directory listing, and at the kind lookup of a file
+  system that reports no kinds. Source → `78520d559c426090`.
 
 ## Performance
 

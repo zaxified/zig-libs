@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — two reachable routes that share one path template and method are an error, never a silently shortened document: FastAPI 0.142.2 (the reference) with `GET /f/{p}` and `GET /f/{p:path}` answers `/f/a` from the first and `/f/a/b` from the second, yet its document lists ONE `GET /f/{p}` (the second's) and warns about nothing — `get_openapi` merges path items with `dict.update` (`tools/fastapi_lead/probe.py`); here `Generator.build` refuses the same table with `error.PathCollision` (test "generate: /f/:p and /f/*p collide too (F5)") (measured 2026-10-23)
 
-**Audit:** review 2026-11-07 · mutation 2026-11-25 (450/455, 5 eq) · src 157b4ba9ae3194b2
+**Audit:** review 2026-11-07 · mutation 2026-12-27 (467/472, 5 eq) · src 3b4c919fa899eaf2
 
 
 **Hardening:** fuzz 2026-10-23 (200,000-run budget per harness clean, OPENAPI_FUZZ, re-run over the A1 fixes; `build` = generator paths agree + output re-checked, `spec` = checker on raw and damaged documents) · ct n/a — schema generation (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: `validateRefs` iterative; caller JSON text at most 128 deep; `$ref` and checker parameter/template lookups hashed)
@@ -159,6 +159,10 @@ Run: `scripts/modtest openapi` (offline). Interop instruments: `zig build intero
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25** (the docs page's script-string writer): 4 mutants, 4 killed, 0 open. New test: every
   control is written as `\u00XX` (no short escapes) and invalid UTF-8 stays verbatim.
+- **Delta mutation 2026-12-27** (OpenAPI 3.2 opt-in: the version string, the `query` operation in the generator and
+  in `validateOpenApi32`), Debug, schemata: 17 mutants, 17 killed, 0 open. New test: the `query` operation is checked
+  in 3.2 `paths` and `webhooks` and ignored in 3.1, and a 3.1 document fails the 3.2 checker. Source →
+  `3b4c919fa899eaf2`.
 
 ## What is deliberately not done
 

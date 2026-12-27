@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const kv = @import("kv");
 const root = @import("root.zig");
 const shared = @import("shared.zig");
+const format = @import("format.zig");
 
 const Db = root.Db;
 const Storage = kv.Storage;
@@ -98,6 +99,8 @@ const Hooked = struct {
     sidecar_read_only: bool = false,
     /// Every write fails for want of space.
     no_space: bool = false,
+    /// Every `size` fails with this.
+    fail_size: ?Storage.Error = null,
 
     fn before(self: *Hooked) void {
         self.ops += 1;
@@ -124,7 +127,9 @@ const Hooked = struct {
         return self.inner.open(p, mode);
     }
     fn vSize(c: *anyopaque, h: Storage.Handle) Storage.Error!u64 {
-        return of(c).inner.size(h);
+        const self = of(c);
+        if (self.fail_size) |e| return e;
+        return self.inner.size(h);
     }
     fn vPread(c: *anyopaque, h: Storage.Handle, buf: []u8, off: u64) Storage.Error!usize {
         const self: *Hooked = @ptrCast(@alignCast(c));
@@ -819,6 +824,184 @@ test "shared: an opener that joins leaves the table of the others as it is" {
     try testing.expectEqual(0, again.shared.?.slot.?);
     try testing.expectEqual(1, try again.shared.?.oldestPin(1000));
     try testing.expectEqual(1, try third.shared.?.oldestPin(1000));
+}
+
+/// Both meta slots of the simulator's store, rewritten as version `txn` of an
+/// empty tree.
+fn forgeMetas(sim: *kv.SimStorage, txn: u64) !void {
+    var page: [root.page_size]u8 = undefined;
+    const m: format.Meta = .{ .txn_id = txn, .root = format.first_data_page, .free_root = 0, .free_count = 0, .high_water = format.first_data_page + 1 };
+    m.encode(&page);
+    const st = sim.storage();
+    const h = try st.open(name, .open_or_create);
+    defer st.close(h);
+    try st.writeAll(h, &page, 0);
+    try st.writeAll(h, &page, root.page_size);
+}
+
+fn truncateStore(sim: *kv.SimStorage, pages: usize) !void {
+    const st = sim.storage();
+    const h = try st.open(name, .open_or_create);
+    defer st.close(h);
+    try st.truncate(h, pages * root.page_size);
+}
+
+test "shared: a version past the last lock byte is corrupt, and the last one is not committed past" {
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer w.close();
+    try forgeMetas(&sim, shared.max_txn + 1);
+    try testing.expectError(error.Corrupt, Db.open(testing.allocator, sim.storage(), name, rw));
+    try testing.expectError(error.Corrupt, w.begin());
+    try forgeMetas(&sim, shared.max_txn);
+    var last = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer last.close();
+    try testing.expectEqual(null, try last.get(testing.allocator, "a"));
+    try testing.expectError(error.CommitFailed, last.put("a", "1"));
+}
+
+test "shared: a begin that cannot go on lets go of the writer lock" {
+    var sim = newSim();
+    defer sim.deinit();
+    var wrap: Hooked = .{ .inner = sim.storage() };
+    var a = try Db.open(testing.allocator, wrap.storage(), name, rw);
+    defer a.close();
+    try commitStamp(&a, 1);
+    const st = sim.storage();
+    const other = try st.open(name ++ ".lock", .open_or_create);
+    defer st.close(other);
+
+    wrap.fail_size = error.OutOfMemory;
+    try testing.expectError(error.OutOfMemory, a.begin());
+    try testing.expect(try st.lockByte(other, shared.writer, .exclusive, .no_wait));
+    try st.unlockByte(other, shared.writer);
+    wrap.fail_size = null;
+
+    try truncateStore(&sim, 2); // shorter than the version it holds
+    try testing.expectError(error.Corrupt, a.begin());
+    try testing.expect(try st.lockByte(other, shared.writer, .exclusive, .no_wait));
+}
+
+test "shared: open of a store shorter than its newest version is corrupt" {
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        var sim = newSim();
+        defer sim.deinit();
+        var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+        try commitStamp(&w, 1);
+        w.close();
+        try truncateStore(&sim, 2);
+        for ([_]root.Options{ rw, ro }) |opts|
+            try testing.expectError(error.Corrupt, Db.open(testing.allocator, sim.storage(), name, opts));
+    }
+}
+
+test "shared: creating takes the writer lock, exclusive for a writer and shared for a reader" {
+    var sim = newSim();
+    defer sim.deinit();
+    const st = sim.storage();
+    st.close(try st.open(name, .open_or_create)); // an empty file: no meta yet
+    const other = try st.open(name ++ ".lock", .open_or_create);
+    defer st.close(other);
+    try testing.expect(try st.lockByte(other, shared.writer, .shared, .no_wait));
+    try testing.expectError(error.Locked, Db.open(testing.allocator, st, name, rw));
+    // Another reader of the lock does not stop a reader, which creates nothing.
+    try testing.expectError(error.NotAKvtreeFile, Db.open(testing.allocator, st, name, ro));
+}
+
+test "shared: without the table, a pin of the newest version asked about counts" {
+    defer table_on = true;
+    table_on = false;
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer w.close();
+    try commitStamp(&w, 1);
+    var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+    defer r.close();
+    var snap = try r.snapshot();
+    defer snap.release();
+    try testing.expectEqual(1, try w.shared.?.oldestPin(1));
+    try testing.expectEqual(null, try w.shared.?.oldestPin(0));
+}
+
+test "shared: after a commit that failed at its last fsync, others read what the file says" {
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        var sim = newSim();
+        defer sim.deinit();
+        var wrap: Hooked = .{ .inner = sim.storage() };
+        var w = try Db.open(testing.allocator, wrap.storage(), name, rw);
+        defer w.close();
+        try commitStamp(&w, 1);
+        var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+        defer r.close();
+        wrap.lose_sync = wrap.syncs + 2;
+        try testing.expectError(error.CommitFailed, commitStamp(&w, 2));
+        try testing.expectEqual(@as(u64, 2), try scanStamp(try r.cursor()));
+    }
+}
+
+test "shared: real locks -- tryBegin does not wait, and open waits for the table's setup" {
+    if (builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fs_a = kv.FsStorage.init(testing.io, tmp.dir);
+    var fs_b = kv.FsStorage.init(testing.io, tmp.dir);
+    var a = try Db.open(testing.allocator, fs_a.storage(), name, rw);
+    defer a.close();
+    {
+        var b = try Db.open(testing.allocator, fs_b.storage(), name, rw);
+        defer b.close();
+        var ta = try a.begin();
+        defer ta.rollback();
+        try testing.expectError(error.Locked, b.tryBegin());
+    }
+    if (!shared.Table.supported) return;
+    const st = fs_a.storage();
+    const holder = try st.open(name ++ ".lock", .open_or_create);
+    defer st.close(holder);
+    const table_setup = shared.plain_reader + 1;
+    try testing.expect(try st.lockByte(holder, table_setup, .exclusive, .no_wait));
+    var got: std.atomic.Value(u32) = .init(0);
+    const Open = struct {
+        fn run(s: Storage, out: *std.atomic.Value(u32)) void {
+            if (Db.open(testing.allocator, s, name, rw)) |opened| {
+                var db = opened;
+                db.close();
+                out.store(1, .release);
+            } else |_| out.store(2, .release);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Open.run, .{ fs_b.storage(), &got });
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    const early = got.load(.acquire);
+    try st.unlockByte(holder, table_setup);
+    t.join();
+    try testing.expectEqual(@as(u32, 0), early);
+    try testing.expectEqual(@as(u32, 1), got.load(.acquire));
+}
+
+test "shared: a borrow from a transaction keeps its version pinned after the transaction" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fs_a = kv.FsStorage.initMmap(testing.io, tmp.dir);
+    var fs_b = kv.FsStorage.init(testing.io, tmp.dir);
+    var a = try Db.open(testing.allocator, fs_a.storage(), name, rw);
+    defer a.close();
+    var b = try Db.open(testing.allocator, fs_b.storage(), name, rw);
+    defer b.close();
+    try a.put("k", "v");
+    var txn = try a.begin();
+    var ref = (try txn.getRef("k")).?;
+    txn.rollback();
+    try testing.expectEqual(1, try b.shared.?.oldestPin(1000));
+    ref.release();
+    try testing.expectEqual(null, try b.shared.?.oldestPin(1000));
 }
 
 /// What another fiber does on the same `Db` while a read of it is parked in
