@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — ill-formed UTF-8 becomes one U+FFFD per maximal subpart (Unicode §3.9, WHATWG; Python's `decode('utf-8', 'replace')` as the oracle), while Go encoding/json, log/slog, zerolog v1.35.1, zap v1.28.0 and phuslu/log v1.0.138 all write one per byte of a truncated sequence (`E1 80` → 2, `F0 9F 98` → 3) (test `lead: one U+FFFD per maximal subpart where five Go JSON loggers write one per byte`; `tools/go_utf8_probe`) (measured 2026-10-25) · speed — JSON Lines faster than every measured writer: 0.89× phuslu/log v1.0.138 (the fastest), 0.60× zerolog v1.35.1, 0.72× serde_json 1.0.150, 0.21× zap v1.28.0; logfmt 0.28× go-logfmt v0.6.1 (`zig build bench-accesslog`, `tools/go_fast_bench`, `tools/rust_fast_bench`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-23 (1407/1483, 76 eq) · src 246a64e2eaa86745
+**Audit:** review 2026-11-12 · mutation 2026-12-27 (1409/1485, 76 eq) · src bcf42ee9c7a93632
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, ACCESSLOG_FUZZ) · ct n/a — log formatting, no keys (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; latency total for any injected clock)
 
@@ -350,6 +350,8 @@ Nothing is allocated and nothing is copied when the input is clean.
   change since the last run is comments only. New test: the limits of `u64` / `i64`, a negative float in decimal and
   exponent form, and both sides of the decimal/exponent boundary (`1e-6`, `9.99999e-7`, `1e20`), expected texts from
   Go's `encoding/json` rule and the decimal digits by hand. The size of `Field.max_text_len` is a comptime constant and was not mutated.
+- **Delta mutation 2026-12-27** (`RotatingFile.write` / `drain` under a pending cancel), Debug, schemata: 2 mutants,
+  2 killed, 0 open. The `sink.zig` change since the last run is a doc comment. Source → `bcf42ee9c7a93632`.
 
 ## Typed extra values
 
