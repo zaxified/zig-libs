@@ -8,7 +8,7 @@
 
 **Ahead:** feature — the per-IP cap holds a socket from accept, so connections parked mid-header (slowloris) fill it: nginx 1.28.3 `limit_conn perip 1` counts a connection only once its whole header is read — with 20 sockets parked on an unfinished header a full request on a 21st still gets 200, while a second request during one being served gets 503 (`tools/nginx_probe/run.sh`); here the parked socket alone takes the slot and the next connection is refused at accept (test "integration: a socket with an unfinished request header holds its per-IP slot") (measured 2026-10-23)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (452/467, 15 eq) · src 264dd11d9fd0fc6a
+**Audit:** review 2026-11-12 · mutation 2026-12-27 (513/530, 17 eq) · src a590f93d8c75a506
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — abuse counters only (keyword review, 2026-10-07) · panic 2026-10-28 (sweep of every pub entry point: no data-reachable panic; `admit` refuses at `maxInt(u32)` live connections of one key, the server hooks check their context)
 
@@ -185,6 +185,10 @@ deterministic (injected clock) except the loopback integrations and the thread r
   run and the delta runs after it.
 - **Delta mutation 2026-11-25** (the connection hooks' peer key): 3 mutants, 3 killed, 0 open. New test: an IPv6 peer is
   keyed by its own address (two different /64s count separately).
+- **Delta mutation 2026-12-27** (the store as an array hash map under a key of its own: `init`, `deinit`, the connection
+  hooks, `unban`, the queries, `getOrCreate`, `removeEntry`), ReleaseSafe, schemata: 63 mutants, 61 killed, 2 equivalent,
+  0 open. Equivalent: `unban` with a live connection has nothing to move between lists; a new entry's drain mark is read
+  only while it has no strike, and the first strike restarts it.
 
 ## What is deliberately not done
 
