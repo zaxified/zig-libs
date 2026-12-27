@@ -1721,13 +1721,13 @@ tlsserver	ReleaseFast	load	1	13	11c0efd42c102289	357920a5a2e4d550
 # AEAD tag-verify outcome in open. The harness marks the unmasked header
 # defined before open; without that the AEAD's length handling on it adds ~50
 # artefacts.
-quic-crypto	ReleaseFast	aes	1	4	134288f8cd26c9cc	4d96b4e7d3af1ed7
-quic-crypto	ReleaseFast	chacha	1	4	134288f8cd26c9cc	d1cf9a5cadb2a284
+quic-crypto	ReleaseFast	aes	1	4	074b0d110c35b7d5	4d96b4e7d3af1ed7
+quic-crypto	ReleaseFast	chacha	1	4	074b0d110c35b7d5	d1cf9a5cadb2a284
 # suite (2026-12-23): the run-time `Suite` API (`Keys.initInto`, `PacketKey.seal` / `open` / `initNext`,
 # `HeaderKey.mask`) for all three suites, each with a genuine and a forged packet. In-file 14, none a branch on a
 # key: 3 per suite in headerprot.remove (the unmasked packet-number length, as in the rows above) = 9, and the AEAD
 # verdict in open: AES-128-GCM 2, AES-256-GCM 2, ChaCha20-Poly1305 1.
-quic-crypto	ReleaseFast	suite	1	14	e30382e7d2c4e460	04006e4878eac596
+quic-crypto	ReleaseFast	suite	1	14	74cf564f07c8bb97	04006e4878eac596
 # quic (2026-12-23) — keys: `KeyRing` with both 1-RTT traffic secrets tainted, for all three suites: install, seal,
 # open of a genuine packet, a forged one and one across a key update. In-file 11, none a branch on a key: 2 per suite in
 # headerprot.remove (the packet-number length it has just unmasked, as in the rows above) = 6, and the AEAD verdict in
@@ -2554,8 +2554,8 @@ dtls	ReleaseFast	hs12	1	48	866d5a91d5300cec	d87712f4d6e60179	cpu=x86_64
 # quic-crypto aes portable trap 45 -> 37 (2026-11-26): Protection now keeps one expanded AEAD context per
 # direction instead of expanding the key per packet, so std's soft AES runs its key schedule fewer times and
 # its undefined-lane padding reports fewer untainted contexts. Tainted in-file (84) and control (3) unchanged.
-quic-crypto	ReleaseFast	aes	1	4	134288f8cd26c9cc	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
-quic-crypto	ReleaseFast	suite	1	14	e30382e7d2c4e460	04006e4878eac596	cpu=x86_64 control=6 trap=104
+quic-crypto	ReleaseFast	aes	1	4	074b0d110c35b7d5	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
+quic-crypto	ReleaseFast	suite	1	14	74cf564f07c8bb97	04006e4878eac596	cpu=x86_64 control=6 trap=104
 # quic (2026-12-23), portable: A2 in both. path: +1 against native, the AEAD verdict of ChaCha20-Poly1305, which this
 # CPU offers first, at two sites. Its trap run is at memcheck's limit of 1000 contexts: the Initial packets are always
 # AES, so A2's undefined lanes reach every octet of the handshake when the build has no client requests.

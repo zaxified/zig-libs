@@ -8,8 +8,8 @@
 
 **Audit:** review 2026-07-18 · mutation 2026-12-25 (197/208, 11 eq) · src 483bd72660764394
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
-**Performance:** ref 0.68–1.03× rustls 0.23.49 quic (aws-lc-rs 1.20.0, its default provider) · fastest 1.26× rustls 0.23.49 quic with ring 0.17.14 (worst rows: `vs_open_chacha20_1400` against aws-lc-rs, `vs_initial` against ring; key update 0.83–0.91×) (measured 2026-12-27)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-12-27 (ctgrind, again over the key derivation with `sha2`, native and `CTGRIND_CPU=x86_64`, the same places: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
+**Performance:** ref 0.66–1.03× rustls 0.23.49 quic (aws-lc-rs 1.20.0, its default provider) · fastest 1.23× rustls 0.23.49 quic with ring 0.17.14 (worst rows: `vs_open_chacha20_1400` against aws-lc-rs, `vs_initial` against ring; key update 0.83–0.91×) (measured 2026-12-27)
 
 **Known defects:** none recorded
 
@@ -47,7 +47,7 @@ the project's public reputation, not read or measured.
 
 **Where we are ahead:** of everything in Zig, byte-exact to the Appendix A vectors of RFC 9001 and 9369,
 allocation-free, and the order of header protection is part of the API (`remove` returns the length of the packet number).
-**Where we are behind:** against rustls with ring the key derivations take 1.08-1.26x its time (§ Performance).
+**Where we are behind:** against rustls with ring the key derivations take 1.10-1.23x its time (§ Performance).
 
 ## What this module is (and is deliberately not)
 
@@ -317,10 +317,9 @@ never `zig build --fuzz`); constant time: `scripts/checks/ctgrind.sh quic-crypto
 
 ## Performance
 
-### Against rustls (2026-12-27)
+### Against rustls (2026-12-27, code at `30b40c367`)
 
-Packet, Retry and wipe rows: bench at `7b919ab5a`. `vs_initial` and `vs_keyupdate_*`: at `30b40c367`, the key
-derivation over `sha2`. `tools/bench.zig`, the `vs_*` rows, against `rustls` 0.23.49 `quic` (`tools/rust_bench`, built by `tools/peers.sh`):
+`tools/bench.zig`, the `vs_*` rows, against `rustls` 0.23.49 `quic` (`tools/rust_bench`, built by `tools/peers.sh`):
 with aws-lc-rs 1.20.0 (aws-lc-sys 0.48.0), the provider rustls uses by default and the one that counts, and with
 ring 0.17.14. ReleaseFast, bench shield, i7-7920HQ (AES-NI, AVX2, no SHA-NI, no AVX-512), 3 rounds a run, user-mode
 cycles, other builds running on the machine. Times are the median of three runs, the ratio is by cycles. What each
@@ -330,31 +329,31 @@ and the same Retry tag from both. `open` includes a copy of the datagram on both
 
 | row | ours ns | aws-lc-rs ns | ring ns | ours / aws-lc-rs (three runs) | ours / faster one |
 |---|--:|--:|--:|---|--:|
-| `vs_seal_aes128gcm_64` | 109 | 157 | 114 | 0.68 (0.70 / 0.68 / 0.64) | 0.94 |
-| `vs_seal_aes128gcm_1200` | 326 | 373 | 323 | 0.88 (0.88 / 0.88 / 0.86) | 1.02 |
-| `vs_seal_aes128gcm_1400` | 385 | 436 | 387 | 0.87 (0.87 / 0.86 / 0.87) | 0.99 |
-| `vs_seal_aes256gcm_64` | 115 | 165 | 123 | 0.70 (0.70 / 0.72 / 0.68) | 0.95 |
-| `vs_seal_aes256gcm_1200` | 395 | 457 | 404 | 0.87 (0.87 / 0.87 / 0.87) | 0.98 |
-| `vs_seal_aes256gcm_1400` | 465 | 533 | 488 | 0.87 (0.88 / 0.87 / 0.87) | 0.96 |
-| `vs_seal_chacha20_64` | 293 | 331 | 291 | 0.88 (0.87 / 0.88 / 0.91) | 1.00 |
-| `vs_seal_chacha20_1200` | 875 | 884 | 858 | 0.98 (0.98 / 0.97 / 1.02) | 1.02 |
-| `vs_seal_chacha20_1400` | 1012 | 1024 | 991 | 0.99 (0.98 / 0.99 / 1.01) | 1.03 |
-| `vs_open_aes128gcm_64` | 117 | 169 | 136 | 0.69 (0.69 / 0.69 / 0.69) | 0.86 |
-| `vs_open_aes128gcm_1200` | 334 | 390 | 356 | 0.87 (0.87 / 0.87 / 0.86) | 0.95 |
-| `vs_open_aes128gcm_1400` | 405 | 454 | 415 | 0.90 (0.88 / 0.91 / 0.90) | 0.99 |
-| `vs_open_aes256gcm_64` | 125 | 179 | 145 | 0.69 (0.69 / 0.69 / 0.71) | 0.87 |
-| `vs_open_aes256gcm_1200` | 420 | 462 | 436 | 0.91 (0.91 / 0.94 / 0.91) | 0.96 |
-| `vs_open_aes256gcm_1400` | 490 | 547 | 503 | 0.90 (0.92 / 0.90 / 0.90) | 0.98 |
-| `vs_open_chacha20_64` | 316 | 319 | 306 | 1.00 (0.98 / 1.00 / 1.00) | 1.04 |
-| `vs_open_chacha20_1200` | 883 | 859 | 862 | 1.02 (1.02 / 1.02 / 1.02) | 1.02 |
-| `vs_open_chacha20_1400` | 1009 | 971 | 959 | 1.03 (1.03 / 1.04 / 1.03) | 1.06 |
-| `vs_initial` | 7400 | 9365 | 6145 | 0.77 (0.77 / 0.77 / 0.79) | 1.24 |
-| `vs_keyupdate_aes128gcm` | 4946 | 5786 | 4585 | 0.83 (0.83 / 0.84 / 0.83) | 1.08 |
-| `vs_keyupdate_aes256gcm` | 7004 | 7696 | 6022 | 0.91 (0.91 / 0.91 / 0.91) | 1.17 |
-| `vs_keyupdate_chacha20` | 4726 | 5782 | 4180 | 0.82 (0.82 / 0.82 / 0.82) | 1.09 |
-| `vs_retry` (info) | 165 | 257 | 264 | 0.64 (0.63 / 0.64 / 0.64) | 0.64 |
-| `vs_wipe_seal_1200` (info) | 41 | 376 | 321 | 0.11 (0.11 / 0.11 / 0.11) | 0.13 |
-| `vs_wipe_initial` (info) | 422 | 9287 | 5866 | 0.04 (0.04 / 0.04 / 0.04) | 0.07 |
+| `vs_seal_aes128gcm_64` | 104 | 158 | 115 | 0.66 (0.66 / 0.65 / 0.68) | 0.92 |
+| `vs_seal_aes128gcm_1200` | 326 | 379 | 323 | 0.87 (0.88 / 0.86 / 0.87) | 1.02 |
+| `vs_seal_aes128gcm_1400` | 379 | 445 | 387 | 0.86 (0.86 / 0.87 / 0.86) | 0.99 |
+| `vs_seal_aes256gcm_64` | 122 | 165 | 124 | 0.73 (0.75 / 0.68 / 0.73) | 0.99 |
+| `vs_seal_aes256gcm_1200` | 400 | 456 | 407 | 0.87 (0.87 / 0.87 / 0.87) | 0.98 |
+| `vs_seal_aes256gcm_1400` | 465 | 530 | 488 | 0.87 (0.87 / 0.87 / 0.87) | 0.96 |
+| `vs_seal_chacha20_64` | 294 | 331 | 292 | 0.88 (0.88 / 0.89 / 0.87) | 1.00 |
+| `vs_seal_chacha20_1200` | 894 | 891 | 865 | 0.97 (0.97 / 0.98 / 0.97) | 1.02 |
+| `vs_seal_chacha20_1400` | 1026 | 1027 | 999 | 0.98 (0.99 / 0.98 / 0.98) | 1.03 |
+| `vs_open_aes128gcm_64` | 116 | 168 | 135 | 0.69 (0.69 / 0.69 / 0.69) | 0.86 |
+| `vs_open_aes128gcm_1200` | 334 | 391 | 357 | 0.86 (0.85 / 0.87 / 0.86) | 0.94 |
+| `vs_open_aes128gcm_1400` | 413 | 451 | 415 | 0.91 (0.90 / 0.91 / 0.92) | 1.00 |
+| `vs_open_aes256gcm_64` | 125 | 178 | 144 | 0.70 (0.71 / 0.69 / 0.70) | 0.88 |
+| `vs_open_aes256gcm_1200` | 420 | 464 | 438 | 0.91 (0.91 / 0.91 / 0.92) | 0.96 |
+| `vs_open_aes256gcm_1400` | 489 | 540 | 503 | 0.90 (0.90 / 0.90 / 0.91) | 0.98 |
+| `vs_open_chacha20_64` | 314 | 318 | 306 | 0.99 (1.00 / 0.99 / 0.98) | 1.04 |
+| `vs_open_chacha20_1200` | 889 | 862 | 864 | 1.02 (1.02 / 1.02 / 1.03) | 1.02 |
+| `vs_open_chacha20_1400` | 1000 | 972 | 961 | 1.03 (1.03 / 1.03 / 1.03) | 1.05 |
+| `vs_initial` | 7109 | 9265 | 5825 | 0.77 (0.77 / 0.77 / 0.77) | 1.23 |
+| `vs_keyupdate_aes128gcm` | 4887 | 5690 | 4492 | 0.86 (0.84 / 0.86 / 0.86) | 1.10 |
+| `vs_keyupdate_aes256gcm` | 6639 | 7314 | 5620 | 0.91 (0.91 / 0.91 / 0.91) | 1.17 |
+| `vs_keyupdate_chacha20` | 4555 | 5485 | 4144 | 0.83 (0.82 / 0.84 / 0.83) | 1.10 |
+| `vs_retry` (info) | 166 | 262 | 266 | 0.64 (0.64 / 0.64 / 0.64) | 0.64 |
+| `vs_wipe_seal_1200` (info) | 40 | 378 | 323 | 0.11 (0.11 / 0.11 / 0.11) | 0.13 |
+| `vs_wipe_initial` (info) | 419 | 9407 | 5905 | 0.04 (0.04 / 0.04 / 0.04) | 0.07 |
 
 **Every counted row is within 1.1x of the reference** (worst 1.03x). With std's SHA-2 (bench at `7b919ab5a`) the key
 update was 6439 / 8126 / 6205 ns (1.13 / 1.11 / 1.12x) and the Initial keys 9797 ns (1.04x): a profile had 79 % in std's
@@ -441,7 +440,7 @@ killed by the dead-stack probe, 0 open. The AVX-512 size is computed from the fr
 
 ## Backlog / deferred
 
-- **Against ring the derivations are 1.08-1.26x (2026-12-27).** Keeping the HMAC key state across the two or three
+- **Against ring the derivations are 1.10-1.23x (2026-12-27).** Keeping the HMAC key state across the two or three
   expansions of one secret would save compressions; not done, the reference is met. It would need the state wiped as
   the secret is.
 - **What the clearing behind each packet costs (measured 2026-12-23, so that nobody does it a third time):** no clearing at
