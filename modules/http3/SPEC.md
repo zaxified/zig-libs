@@ -104,6 +104,7 @@ runs over both.
 | a socket for each connection, no timers, handshake messages through user space | nowhere: no name of the contract speaks of it (tested) |
 | a receive gives octets of whichever stream is next | `caps.per_stream_backpressure`; order between streams |
 | no priorities | `caps.priorities` |
+| what the peer acknowledged, and what an answer waits for, is not told | `caps.send_progress`: taken by the transport counts as taken by the peer |
 | a send copies, may be short or refused | `caps.borrowed_write`; `write` |
 | codes of 32 bits, stream limits of 16 bits | `caps.wide_error_codes`, `fitCode`; `StreamLimit` earlier than asked for |
 | a close without a cause | `Closed.unknown` |
@@ -242,7 +243,7 @@ has to survive coming first (an event descriptor does).
 | running | `spawn` | the handler returns: the end is staged, or `detach` |
 | detached | `ResponseWriter.detach`; `on_detached(.open)` | `Detached.close`, the peer, a clock, the connection: `on_detached(.gone)` once; before that `.room` after each push that said `WouldBlock`, when it fits |
 | sending | the end is staged | the transport has the end |
-| delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout` |
+| delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout`, with a `write_rate` that |
 | gone | both directions over **and** the handler returned **and** `.gone` told | the record is freed |
 
 What cuts it short: the client's reset (an answer the transport has whole still goes; one that is staged, whole or
@@ -283,9 +284,10 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 | … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
 | datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun | the oldest dropped |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
-| a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took | reset |
-| a client that takes an octet of them now and then | `write_rate` (off) over `write_timeout`, unless it took all that waited when the window began | reset |
-| a client that never acknowledges a whole answer | `delivery_timeout` 300 s from the end | reset |
+| a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took, of the time in which the answer waited for the client | reset |
+| a client that takes an octet of them now and then, or none of an answer the transport has whole | `write_rate` (off) over `write_timeout`, unless it took all there was when the window began | reset |
+| a client that never acknowledges a whole answer, without a `write_rate` | `delivery_timeout` 300 s from the end, counted likewise | reset |
+| an answer that waits for its turn behind others | the same limits, for what the client takes of all answers | reset |
 | cancels while handlers run (CVE-2023-44487) | records ≤ `limits.max_streams_bidi` + `max_concurrent_handlers`; `limits.resets` | rejected; connection closed |
 | requests of one connection | `max_requests` 10 000, as over HTTP/2 | drained |
 | one connection beside others | a turn: 8 rounds, 256 KiB | `.again` |
@@ -297,14 +299,27 @@ rate"), `write_rate` its counterpart for answers.
 - *Who waits for a body* only the handler knows (`awaitsBody`), and it has no clock; to wake the owner at each wait would cost a turn for each
   packet of an upload. So the owner looks 16 times in a window whether somebody waits, before it hands out what came with the same turn. A look that
   finds nobody stops the clock, and the next wait wakes the owner once to start it again. A look that finds octets of any request held back does not
-  count: they can shut the window all streams share, and the contract does not show that. A window is so 16 looks that found somebody waiting; the
+  count: they can shut the window all streams share, and the contract does not show that. For as long as `unread_timeout` at most without an octet of
+  the body itself: a request that waits is turned away by then, and only a client that sends another one has more. A window is so 16 looks that found somebody waiting; the
   error is a sixteenth for each time a handler goes back to work.
 - *A tunnel* has no such clock. Its answers have the one of `write_rate`, like any other.
-- *An answer* has a clock only while octets of it wait and the transport takes no more. What waits when a window begins is the mark: a client that
+- *What came for one is good for a time*, `octets / body_rate`: a waiting request is turned away once nothing comes in for `unread_timeout`, and an
+  octet now and then on another stream does not put that off.
+- *An answer* has a clock for as long as the client has not acknowledged all there is of it. What there is when a window begins is the mark: a client that
   has taken so much by its end took what it was sent, and how fast more came in the meantime is the handler's affair. Under the mark and under the rate it
-  is late. What lies in the transport's buffer counts as taken; the end of that is `delivery_timeout`.
-- Neither reads a clock or takes a step for a packet beside adding octets where they were counted already; a wait of a handler takes the gate twice more
-  with `body_rate`.
+  is late. Two windows run beside each other, and each stretch of time between two turns of the owner counts for one of them. *Its own*: it waited for the
+  client, which has not acknowledged what was sent or gives this stream no credit; it is judged by its own octets. *The connection's*: octets of it could
+  have gone and had no turn (`SendProgress.waits` before and after, `turns` the same), so the octets of all answers count. A stream that had a turn and used
+  up its credit waited for the client, so credit an octet at a time buys nothing. An answer nobody takes ends after two windows (what came just before
+  pays for one), after four at the very most if it changes between the two; one that never has its turn may wait for as long as the client takes the rate on
+  the others.
+- *Without a rate* the same two clocks run, any octet starts them anew, and they run only while the transport takes no more; then `delivery_timeout` for
+  the whole of what the client's own time was.
+- *Not seen*: over a transport without `caps.send_progress` an answer behind another one of the same client is late by itself, and what lies in the
+  transport's buffer is `delivery_timeout`'s also with a rate.
+- `server_clients_test.zig` plays clients at random against all of this.
+- For a body no packet costs a step beside adding octets where they were counted already; a wait of a handler takes the gate twice more with `body_rate`.
+  For an answer each turn of the owner asks the transport once for every answer the client has not all of (a search by stream id). Neither reads a clock.
 
 The row of waiting requests is there against a deadlock. Handlers are few and may wait for their bodies; the octets
 of the requests behind them stay in the transport and can use up the window all streams share, so that nothing more
@@ -828,6 +843,8 @@ over TCP, as if it had not been early ("Sent or not").
   the build runner stops reading a test's error output, and the driver's progress fills the pipe.
 - `server_test`, `server_state_test`, `server_bounds_test`: `ServerConnection` over both transports, state by state,
   each clock and each bound, allocation failure at every step.
+- `server_clients_test`: clients at random against `body_rate` and `write_rate`, each from a seed (`HTTP3_CLIENTS=<seed>` or `<first>-<last>` plays those):
+  who keeps to the rate is never cut, what is left untouched is ended within a bound the file states.
 - `server_scenarios_test`: the scenarios of `http.mux_scenarios`, each beside a real HTTP/2 run of the same request; what
   the handler saw and what the client got are compared, not written down.
 - `server_fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-server`): a seed draws the bounds, the requests, what their

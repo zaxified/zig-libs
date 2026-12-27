@@ -119,6 +119,15 @@ test "writeBorrowed is asked for only with its cap" {
     try testing.expectEqual(@as(?[]const u8, null), comptime contractError(With(no_caps, "writeBorrowed", NotAFunction)));
 }
 
+test "sendProgress is asked for with its cap" {
+    const caps = comptime blk: {
+        var c = all_caps;
+        c.send_progress = true;
+        break :blk c;
+    };
+    try expectError(With(caps, "", NotAFunction), ".sendProgress");
+}
+
 test "missing declarations, and types that are no transport" {
     try expectError(u32, "u32 is not a struct");
     try expectError(struct {}, " has no `pub const caps: Caps`");
