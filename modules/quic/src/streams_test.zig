@@ -245,7 +245,10 @@ test "receive: readable, peek, consume, and the end of the stream" {
     // Once, until handled.
     try expectEvents(s, &.{.{ .readable = sid(2) }});
     try testing.expectEqualStrings("abcdefg", (try s.peek(sid(2))).bytes);
+    // Received and not read is of what is held.
+    try testing.expectEqual(7, s.holds());
     s.consume(sid(2), 7);
+    try testing.expectEqual(0, s.holds());
     try testing.expectEqual(null, s.event());
     // A FIN after everything was read is news.
     try ok(s, data(2, 7, "", true));
@@ -738,6 +741,22 @@ test "sendProgress: what the peer has, and whether the rest waits for its turn o
     // Theirs alone, and never there.
     try testing.expectEqual(null, s.sendProgress(sid(3)));
     try testing.expectEqual(null, s.sendProgress(sid(400)));
+}
+
+test "sendProgress: what a reset gives up is under way no longer" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const a = try s.openStream(.bidi);
+    _ = try s.write(a, "thirty octets that are on a way");
+    const b = try s.openStream(.bidi);
+    _ = try s.write(b, "and five more");
+    var p: Sent = .{};
+    try p.write(s, 200);
+    try testing.expectEqual(31 + 13, s.sendProgress(b).?.out_all);
+    s.reset(a, 1);
+    try testing.expectEqual(13, s.sendProgress(b).?.out_all);
 }
 
 // Who writes "waited for its turn" must see that a stream got one, also when all it got was octets sent before and more
