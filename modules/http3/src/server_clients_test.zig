@@ -13,6 +13,11 @@
 //!   the thing moved or waited for its turn: two windows for an answer whose credit is withheld (what moved just
 //!   before pays for one), four when the client acknowledges nothing at all (two in which the answer waits for its
 //!   turn, two in which it does not), and for a body two windows with an `unread_timeout` each.
+//!
+//! Those handlers never wait for their bodies. A second set of clients has handlers on threads of their own that
+//! read: some bodies go at the rate, the others get one octet each, all in one turn, and a request may wait for a
+//! handler behind them. The same two properties, and when no body goes at the rate the waiting request is turned
+//! away.
 
 const std = @import("std");
 const http = @import("http");
@@ -328,15 +333,16 @@ fn play(seed: u64) !Lazy {
     return if (w.stopped != null) w.lazy else .nothing;
 }
 
-// `HTTP3_CLIENTS=<seed>` plays that one, `HTTP3_CLIENTS=<first>-<last>` those.
+/// `HTTP3_CLIENTS=<seed>` plays that one, `HTTP3_CLIENTS=<first>-<last>` those.
+fn seeds() !struct { u64, u64 } {
+    const text = testing.environ.getPosix("HTTP3_CLIENTS") orelse return .{ 1, 120 };
+    const at = std.mem.findScalar(u8, text, '-');
+    const first = try std.fmt.parseInt(u64, text[0 .. at orelse text.len], 10);
+    return .{ first, if (at) |i| try std.fmt.parseInt(u64, text[i + 1 ..], 10) else first };
+}
+
 test "clients at random: who keeps to the rate is never cut, and what is left untouched is ended" {
-    var first: u64 = 1;
-    var last: u64 = 120;
-    if (testing.environ.getPosix("HTTP3_CLIENTS")) |text| {
-        const at = std.mem.findScalar(u8, text, '-');
-        first = try std.fmt.parseInt(u64, text[0 .. at orelse text.len], 10);
-        last = if (at) |i| try std.fmt.parseInt(u64, text[i + 1 ..], 10) else first;
-    }
+    const first, const last = try seeds();
     var played: std.EnumArray(Lazy, u32) = .initFill(0);
     var failed: u32 = 0;
     for (first..last + 1) |seed| {
@@ -349,4 +355,134 @@ test "clients at random: who keeps to the rate is never cut, and what is left un
     try testing.expectEqual(@as(u32, 0), failed);
     if (last - first < 100) return;
     for (std.enums.values(Lazy)) |lazy| try testing.expect(played.get(lazy) >= 5);
+}
+
+// ── handlers that read ──────────────────────────────────────────────────────
+
+fn always(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+    return true;
+}
+
+fn reads(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    _ = try req.reader().streamRemaining(rw.writer());
+}
+
+/// Turns until every handler that runs has read all there is and waits for more, and every handler whose request
+/// was ended has returned: the next one begins then. So what a seed plays does not hang on when a thread gets to run.
+fn settle(rig: *Rig) !void {
+    const dog: harness.Watchdog = .start();
+    while (true) {
+        try rig.within(&dog);
+        for (0..3) |_| _ = try rig.turn();
+        const busy = busy: {
+            rig.conn.gate.lock();
+            defer rig.conn.gate.unlock();
+            for (rig.conn.outs.items) |o| {
+                const job = rig.conn.jobs.getPtr(o.id) orelse continue;
+                if (!job.dispatched) continue;
+                if (o.over) break :busy true;
+                if (o.read_over) continue;
+                if (!o.awaits or job.owed != 0 or o.more_body) break :busy true;
+            }
+            break :busy false;
+        };
+        if (!busy) return;
+        std.Thread.yield() catch {};
+    }
+}
+
+fn cut(rig: *Rig, id: Id) ?u62 {
+    const seen = rig.seen(id);
+    return seen.reset orelse seen.failed;
+}
+
+const Readers = struct { good: u32, waiting: bool };
+
+fn playReaders(seed: u64) !Readers {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const handlers = r.intRangeAtMost(u32, 1, 3);
+    const good = r.uintLessThan(u32, handlers);
+    const waiting = r.boolean();
+    // Between two pieces of a body at the rate, and twice what it has to bring in that time.
+    const every = @as(u64, 1) << r.uintAtMost(u2, 3);
+    const portion = 2 * rate * every;
+    // The second of eight in which the others get their octet.
+    const phase = r.uintLessThan(u64, 8);
+    var rig: Rig = undefined;
+    try rig.init(.{
+        .options = .{
+            .handler = reads,
+            .stream_request = always,
+            .limits = .{ .max_field_section_size = 16 * 1024, .body_rate = rate, .body_timeout = body_window * second },
+            .unread_timeout = unread * second,
+            .max_unread_stream = 500,
+        },
+        .client = .{ .stuck_reader = 0, .body_timeout = 0 },
+        .seed = seed,
+        .threads = true,
+        .max_handlers = handlers,
+    });
+    defer rig.deinit();
+    var post = harness.post;
+    post[3].value = "/up";
+    const some: [6400]u8 = @splat('b');
+    var bodies: [3]Id = undefined;
+    for (bodies[0..handlers]) |*id| {
+        id.* = try rig.request(&post, false);
+        try settle(&rig);
+    }
+    // No handler is left for this one, and it has more than there is a place for.
+    const waits: ?Id = if (waiting) try rig.request(&post, false) else null;
+    if (waits) |id| try rig.send(id, some[0..2000], false);
+    try settle(&rig);
+    var now: u64 = 0;
+    errdefer std.debug.print("seed {d}, second {d}: {d} handlers, {d} at the rate, every {d}, phase {d}, waiting {}\n", .{ seed, now, handlers, good, every, phase, waiting });
+    // A window of the body and one `unread_timeout` in which it is not judged.
+    const bound = body_window + unread + body_window / 8 + 2;
+    while (now < 2 * bound + 8) {
+        now += 1;
+        rig.h.now += second;
+        try settle(&rig);
+        // All in one turn: nothing turns between them.
+        if (now % every == 0) for (bodies[0..good]) |id| {
+            if (cut(&rig, id) == null) try rig.send(id, some[0..portion], false);
+        };
+        if (now % 8 == phase) for (bodies[good..handlers]) |id| {
+            if (cut(&rig, id) == null) try rig.send(id, some[0..1], false);
+        };
+        try settle(&rig);
+        try rig.sound();
+        for (bodies[0..good]) |id| if (cut(&rig, id) != null) return error.HonestAndCut;
+        if (now == bound) for (bodies[good..handlers]) |id| {
+            if (cut(&rig, id) == null) return error.LazyAndAlive;
+        };
+        // Nothing comes in that is good for a time, so whoever waits is turned away.
+        if (good == 0 and now == unread + 10) if (waits) |id| {
+            if (cut(&rig, id) != codes.request_rejected) return error.WaitsForEver;
+        };
+    }
+    // It was turned away, or got a handler that one of the others left, and brought nothing more.
+    if (waits) |id| if (cut(&rig, id) == null) return error.LazyAndAlive;
+    return .{ .good = good, .waiting = waiting };
+}
+
+test "bodies at random that handlers read: who keeps to the rate is never cut, and an octet now and then keeps nothing" {
+    const first, const last = try seeds();
+    var beside: u32 = 0;
+    var alone: u32 = 0;
+    var failed: u32 = 0;
+    for (first..last + 1) |seed| {
+        if (playReaders(seed)) |played| {
+            if (played.waiting and played.good != 0) beside += 1;
+            if (played.waiting and played.good == 0) alone += 1;
+        } else |err| {
+            std.debug.print("  {t}\n", .{err});
+            failed += 1;
+            if (failed == 5) break;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+    if (last - first < 100) return;
+    try testing.expect(beside >= 5 and alone >= 5);
 }

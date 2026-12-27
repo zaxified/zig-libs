@@ -162,8 +162,9 @@ pub const Options = struct {
     /// acknowledged all there is, also when the transport has the whole response: it is late if the client took less
     /// than `write_rate` times the window and less than what there was when the window began. Else the next one begins.
     /// So a client that takes what it is sent is never late, however little that is (events, small messages), and one
-    /// that takes nothing is after two windows at the latest. Credit that a client gives in large pieces comes late:
-    /// a window has to be long enough for one of them at this rate.
+    /// that takes nothing is after two windows if it is the credit it withholds, after four at the latest if it
+    /// acknowledges nothing at all. Credit that a client gives in large pieces comes late: a window has to be long
+    /// enough for one of them at this rate.
     write_rate: u32 = 0,
     /// How long the client may take to have a whole response, once the transport has all of it. Not with a
     /// `write_rate`, which goes on until then, unless the transport has no `Caps.send_progress`. 0: for ever.
@@ -417,6 +418,8 @@ pub fn ServerConnection(comptime T: type) type {
         look: bool = false,
         deadline: ?u64 = null,
         body_timeout: u64,
+        /// What `write_rate` asks for in a whole `write_timeout`.
+        window_least: u64 = 0,
         /// With `body_rate`: between two looks at a body, else 0; the next one of any; and that a handler began to
         /// wait whose body had no clock, guarded by the gate.
         look_every: u64 = 0,
@@ -441,6 +444,8 @@ pub fn ServerConnection(comptime T: type) type {
                 .session = .init(gpa, .server, limits),
                 .body_timeout = options.limits.body_timeout,
             };
+            const least = std.math.divCeil(u128, @as(u128, options.write_rate) * options.write_timeout, second) catch unreachable;
+            c.window_least = std.math.cast(u64, least) orelse std.math.maxInt(u64);
             if (options.limits.body_rate != 0 and c.body_timeout != 0) c.look_every = std.math.divCeil(u64, c.body_timeout, looks_a_window) catch unreachable;
             // The core looks at them when it takes the first request. A 431 may go out before that.
             c.opts.server_name = mux.usableValue(options.server_name);
@@ -770,7 +775,9 @@ pub fn ServerConnection(comptime T: type) type {
             if (c.opts.request_idle_timeout != 0) {
                 if (c.outs.items.len != 0 or c.session.live() != 0) c.idle_since = null else if (c.idle_since == null) c.idle_since = c.now;
             }
-            const more = !c.left and (c.look or c.want.load(.monotonic));
+            // `roused` too: a handler that began to wait after this turn's look may have had its `want` taken by the
+            // turn, and its body would have no clock until something else woke the owner.
+            const more = !c.left and (c.look or c.roused or c.want.load(.monotonic));
             // Woken already, in a sense: the caller comes back by itself.
             c.attended = more;
             if (more) {
@@ -1275,7 +1282,6 @@ pub fn ServerConnection(comptime T: type) type {
                     budget.* -|= n;
                     o.last_in = c.now;
                     o.came +|= n;
-                    o.excused = 0;
                     c.feed(n);
                     c.gate.lock();
                     defer c.gate.unlock();
@@ -1338,8 +1344,7 @@ pub fn ServerConnection(comptime T: type) type {
         fn needOf(c: *const Self, o: *const Out, p: transport.SendProgress) u64 {
             // The trailers are held in a form that is longer than the one they are sent in.
             const here = if (o.blocked) o.held -| (o.tail.items.len + o.send_tail.items.len) else 0;
-            const least = std.math.divCeil(u128, @as(u128, c.opts.write_rate) * c.opts.write_timeout, second) catch unreachable;
-            return @intCast(@max(1, @min(p.given - p.acked + here, least)));
+            return @max(1, @min(p.given - p.acked + here, c.window_least));
         }
 
         /// Looks how the client takes `o`. True: too slowly. With the gate held.
@@ -1422,8 +1427,9 @@ pub fn ServerConnection(comptime T: type) type {
                         o.look_at = null;
                         continue;
                     }
-                    // What is held back may be all the connection has room for. That is over after `unread_timeout`, and
-                    // who sends none of this body then either, but more requests that have to wait, is not excused.
+                    // What is held back may be all the connection has room for. That is over after `unread_timeout`, so no
+                    // window is excused for longer, whatever of the body came meanwhile: else one octet would buy the
+                    // same again, and more requests that have to wait would keep a slow body for ever.
                     const excuse = holds and (c.opts.unread_timeout == 0 or o.excused *| c.look_every < c.opts.unread_timeout);
                     if (excuse) o.excused += 1 else o.looks += 1;
                 } else if (!waits) continue;
@@ -1439,13 +1445,14 @@ pub fn ServerConnection(comptime T: type) type {
             return false;
         }
 
-        /// A running handler has no octets of its request left to read, and the transport has none. With the gate
-        /// held.
+        /// A running handler has no octets of its request left to read, and the transport has none. Octets that came
+        /// in this very turn count as read: `feed` has paid for them, and the handler has had no time to take them,
+        /// so one octet now and then for each handler would else begin the clock of who waits anew. With the gate held.
         fn hungry(c: *Self) bool {
             for (c.outs.items) |o| {
                 if (o.over or o.read_over or o.more_body) continue;
                 const job = c.jobs.getPtr(o.id) orelse continue;
-                if (job.dispatched and job.streaming and job.owed == 0) return true;
+                if (job.dispatched and job.streaming and (job.owed == 0 or o.last_in == c.now)) return true;
             }
             return false;
         }
@@ -1486,6 +1493,7 @@ pub fn ServerConnection(comptime T: type) type {
             var any = false;
             c.gate.lock();
             // Not by `reads_wait`: a handler that takes an octet clears that at any moment, and a clock would begin anew.
+            // That is a race with the handler's thread, so no test holds it.
             const starving = T.caps.per_stream_backpressure and c.holdsBack() and c.hungry();
             c.gate.unlock();
             var i: usize = 0;
@@ -1875,6 +1883,8 @@ pub fn ServerConnection(comptime T: type) type {
             o.awaits = begins;
             const job = c.jobs.getPtr(id) orelse return;
             if (!begins or o.look_at != null or job.tunnel or job.complete) return;
+            // `rest` comes back at once while `roused`, and only `lookAtBodies` clears it, which runs with a rate.
+            std.debug.assert(c.look_every != 0);
             c.roused = true;
             c.mark();
         }

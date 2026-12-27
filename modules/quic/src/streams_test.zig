@@ -739,6 +739,27 @@ test "sendProgress: what the peer has, and whether the rest waits for its turn o
     try testing.expectEqual(null, s.sendProgress(sid(400)));
 }
 
+// Who writes "waited for its turn" must see that a stream got one, also when all it got was octets sent before and more
+// of those are left: then nothing else about it changes.
+test "sendProgress: a resend is a turn" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    s.peer_bidi_remote = 1000;
+    const a = try s.openStream(.bidi);
+    const x: [150]u8 = @splat('x');
+    _ = try s.write(a, &x);
+    var one: Sent = .{};
+    try one.write(s, 200);
+    try testing.expectEqual(1, s.sendProgress(a).?.turns);
+    try s.onLost(one.record);
+    var two: Sent = .{};
+    try two.write(s, 100);
+    try testing.expect(s.sendProgress(a).?.waits);
+    try testing.expectEqual(2, s.sendProgress(a).?.turns);
+}
+
 test "priorities: a change moves a waiting stream, a sequential stream that gets data goes by id" {
     var o: One = undefined;
     o.init(testing.allocator, .client, .{});

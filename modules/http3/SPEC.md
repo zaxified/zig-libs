@@ -299,12 +299,15 @@ rate"), `write_rate` its counterpart for answers.
 - *Who waits for a body* only the handler knows (`awaitsBody`), and it has no clock; to wake the owner at each wait would cost a turn for each
   packet of an upload. So the owner looks 16 times in a window whether somebody waits, before it hands out what came with the same turn. A look that
   finds nobody stops the clock, and the next wait wakes the owner once to start it again. A look that finds octets of any request held back does not
-  count: they can shut the window all streams share, and the contract does not show that. For as long as `unread_timeout` at most without an octet of
-  the body itself: a request that waits is turned away by then, and only a client that sends another one has more. A window is so 16 looks that found somebody waiting; the
+  count: they can shut the window all streams share, and the contract does not show that. For as long as `unread_timeout` at most in a window, whether
+  or not the body itself brings something meanwhile: a request that waits is turned away by then, only a client that sends another one has more, and
+  one octet would buy the same time again and again. The price: a body that brings something, but less than the rate, because the shared window is
+  full of other requests' octets, is ended after `unread_timeout` and one window. A window is so 16 looks that found somebody waiting; the
   error is a sixteenth for each time a handler goes back to work.
 - *A tunnel* has no such clock. Its answers have the one of `write_rate`, like any other.
 - *What came for one is good for a time*, `octets / body_rate`: a waiting request is turned away once nothing comes in for `unread_timeout`, and an
-  octet now and then on another stream does not put that off.
+  octet now and then on another stream does not put that off. Nor do octets that no handler has had the time to take yet: a running handler whose
+  octets came in the very turn counts as one that waits.
 - *An answer* has a clock for as long as the client has not acknowledged all there is of it. What there is when a window begins is the mark: a client that
   has taken so much by its end took what it was sent, and how fast more came in the meantime is the handler's affair. Under the mark and under the rate it
   is late. Two windows run beside each other, and each stretch of time between two turns of the owner counts for one of them. *Its own*: it waited for the
