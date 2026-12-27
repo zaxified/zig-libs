@@ -515,12 +515,27 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 | slow handlers | `handlers.per_connection` 8 of 32 threads: four connections can have all of them | its others wait in the connection |
 | … from many connections | `handlers.queued` 1024 | H3_REQUEST_REJECTED: may be sent again |
 | octets nobody reads yet | `connections.max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | the client waits |
+| all of it at once, from many connections | `connections.max_memory` for each worker, none by default; see below | slower, then refused, then closed |
 | answers it does not take | "Bounds of the server": 60 s without an octet, then the request ends and with it the handler's wait | reset |
 | 0-RTT sent again | the ticket is good once (`remembered`, 16 384 tickets) | not taken as early data, served after the handshake |
 
 The pool is the narrow place. A handler holds its thread while its client takes the answer, so whoever serves slow
 clients or event streams wants more threads, a `dispatcher` with fibers, or answers left open (`ResponseWriter.detach`), which
 hold a record of the connection and no thread.
+
+**The memory of all connections** (`connections.max_memory`, 2026-12-27). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
+its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. What it does:
+
+- *From ¾:* what `quic` does: no window grows, and each stream has 16 KiB on the way and not more. What handlers may write ahead of it (`max_staged`) stays as it is. Were it less, a handler would wait for its client where it does not now, and slow
+  clients would hold all handlers while the memory is not even full (a test showed it: eight threads, all waiting).
+- *From all of it:* a new client is refused with CONNECTION_REFUSED, so that a browser goes to HTTP/2, and a new request is reset with H3_REQUEST_REJECTED, which lets the client send it again (`Stats.rejected`). Requests that run go on.
+- *Above it:* H3_EXCESSIVE_LOAD for the connections that hold most for what they take, until ⅞ are held. Their handlers see the client gone.
+
+**Not counted:** stacks of handlers and what they allocate themselves, the worker's record of a connection (`quicio`), the tables for `max`, socket buffers. Handlers on other threads may write between two looks of the worker, each at most `max_staged_stream` (64 KiB), and
+a connection's together `max_staged` (1 MiB) and `min_share` for each request beyond. What a handler still holds after its connection ended is counted, and nobody can be closed for it. **It is no help against slow clients that hold handlers:** those the pool or the dispatcher bounds.
+
+Tests (`serve_memory_test.zig`): 24 clients with 20 answers of 60 000 octets each that take 2000 of them all, against 12 MiB and eight handler threads: at most 12,314,207 octets seen, 16 of them closed, clients beside them have every answer whole, and at the end each octet counted is given back;
+bodies that are collected are held against who sent them; a new request with nothing left is rejected and is served later, while an answer left open goes on. The simulation of memory that ends at each allocation runs with it on.
 
 **Eight streams, not three.** RFC 9114 section 6.2 wants at least three and warns against being tight: a client may
 spend some on reserved types (section 6.2.3) or extensions (quinn and quic-go allow 100 by default). Three was the

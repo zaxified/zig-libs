@@ -1110,6 +1110,8 @@ test "memory that ends anywhere in a visit: gone once for each accepted client, 
     var short: Short = .{};
     var x: Blind = .{};
     var o = h.plain(Blind.handler, &x);
+    // Counts what is allocated, so that this gives out in between as well.
+    o.connections.max_memory = 1 << 30;
     gate.f(&o);
     try h.begin(&x.s, short.allocator(), o);
     var there = true;

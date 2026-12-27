@@ -24,7 +24,7 @@ pub const Options = struct {
     /// Handler, context, limits, clocks and hooks, as `ServerConnection` takes them. Here is different:
     /// - `dispatcher` null: a pool of threads of the server's own (`handlers`).
     /// - `now` null: the clock of the server's `io`.
-    /// - `peer`, `wake`, `wake_ctx` and `draining` are the server's: set, they are `InvalidOptions`.
+    /// - `peer`, `wake`, `wake_ctx`, `draining` and `pressure` are the server's: set, they are `InvalidOptions`.
     /// Hooks run on the threads that drive connections, several at once with several `workers`, and must
     /// not block.
     http: server.Options,
@@ -109,6 +109,18 @@ pub const Options = struct {
         /// not to, and from another address they are not heard, so they connect anew. For a server behind something
         /// that spreads datagrams by address. Another port of the same address, a NAT that forgot, is followed anyway.
         migration: bool = true,
+        /// What all connections of a worker may hold together, in octets: their state, what clients sent and nobody read, what
+        /// they were sent and did not acknowledge, bodies that are collected, what handlers wrote. 0: no more than each of them may
+        /// (that is some 5 MiB of answers alone for a client that asks for much and takes little, times `max`). Below 1 MiB it is `InvalidOptions`.
+        ///
+        /// From three quarters on every client gets only what it needs to go on, so large answers get slower. From the whole on new
+        /// clients are refused, so that a browser takes HTTP/2, and new requests rejected in the way that lets them be sent again. Above it
+        /// connections are closed with H3_EXCESSIVE_LOAD until seven eighths are left, those first that would need longest to take what is
+        /// held for them. So it may be passed by what one turn adds, up to 4 MiB below three quarters, or what handlers on other
+        /// threads write meanwhile. `Stats.transport` counts it.
+        ///
+        /// Not in it: the stacks of handlers and what they allocate themselves, the tables for `max` and the buffers of the sockets.
+        max_memory: u64 = 0,
     };
 
     /// Requests in the first flight of a client that comes back (0-RTT). Whoever records them can send them again:
@@ -359,6 +371,11 @@ pub const Traffic = struct {
     /// those not yet decided about, the bound on handshakes under way, or a stop. It counts what
     /// arrived, not clients: one that keeps trying is counted each time.
     no_room: u64 = 0,
+    /// With `Connections.max_memory`: octets held now (not a sum over time, the only one here that goes down too), first datagrams of
+    /// new clients turned away for it, and connections closed for it.
+    memory_held: u64 = 0,
+    memory_refused: u64 = 0,
+    memory_closed: u64 = 0,
 };
 
 /// What an engine is given. Everything in it outlives the engine.
@@ -450,7 +467,8 @@ pub const Server = struct {
     fn check(o: *const Options) error{InvalidOptions}!void {
         const h = &o.http;
         if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
-        if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or
+        if (o.connections.max_memory != 0 and o.connections.max_memory < 1 << 20) return error.InvalidOptions;
+        if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.pressure != null or
             o.address_check.unproved_factor == 0 or o.address_check.unproved_factor > 3 or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {

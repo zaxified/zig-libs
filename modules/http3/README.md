@@ -276,6 +276,9 @@ begins with an equal share of seven eighths of the first, divided by `http.limit
 256 KiB), so uploads that wait for a handler never keep out those that have one. For less memory for each connection
 lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
 
+**What all of them together can** is bounded only if you say so: `connections.max_memory`, octets for each worker. Under it large answers
+get slower first, then new clients are refused, then connections are closed that hold much and take little.
+
 A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
 needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
 
@@ -285,7 +288,7 @@ threads, who frees what, and what one client can take from the others.
 `stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
-(lost to a socket buffer that was too small). `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
+(lost to a socket buffer that was too small), and with `max_memory` `memory_held` (now), `memory_refused`, `memory_closed`. `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
 
 **Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:
 

@@ -1228,6 +1228,17 @@ test "options that contradict themselves, and an address somebody has" {
         }.f,
         struct {
             fn f(o: *serve.Options) void {
+                o.connections.max_memory = (1 << 20) - 1;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                const none: std.atomic.Value(quic.Pressure) = .init(.easy);
+                o.http.pressure = &none;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
                 o.handlers.threads = 0;
             }
         }.f,

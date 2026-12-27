@@ -51,6 +51,60 @@ const Peer = struct {
     /// with early data may look while the worker brings it.
     facts: std.atomic.Value(?*const Facts) = .init(null),
     h3: server.ServerConnection(Carrier) = undefined,
+    /// With `Connections.max_memory`: what is allocated for `h3`, on any thread.
+    held: Held = undefined,
+
+    /// Adds what goes through it to a number of its own and to one of the worker.
+    const Held = struct {
+        child: Allocator,
+        all: *std.atomic.Value(usize),
+        own: std.atomic.Value(usize) = .init(0),
+
+        fn allocator(x: *Held) Allocator {
+            return .{ .ptr = x, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+
+        fn add(x: *Held, n: usize) void {
+            _ = x.own.fetchAdd(n, .monotonic);
+            _ = x.all.fetchAdd(n, .monotonic);
+        }
+
+        fn sub(x: *Held, n: usize) void {
+            _ = x.own.fetchSub(n, .monotonic);
+            _ = x.all.fetchSub(n, .monotonic);
+        }
+
+        fn change(x: *Held, from: usize, to: usize) void {
+            if (to > from) x.add(to - from) else if (to < from) x.sub(from - to);
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            const p = x.child.rawAlloc(len, a, ra) orelse return null;
+            x.add(len);
+            return p;
+        }
+
+        fn resize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            if (!x.child.rawResize(mem, a, len, ra)) return false;
+            x.change(mem.len, len);
+            return true;
+        }
+
+        fn remap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            const p = x.child.rawRemap(mem, a, len, ra) orelse return null;
+            x.change(mem.len, len);
+            return p;
+        }
+
+        fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            x.child.rawFree(mem, a, ra);
+            x.sub(mem.len);
+        }
+    };
 
     /// A copy: the connection goes before the last handler. The octets lie behind it in the same block.
     const Facts = struct {
@@ -110,8 +164,16 @@ const App = struct {
     closed: std.atomic.Value(u64) = .init(0),
     /// With `Driver.loops`: its loop has it, and has not been told that it has left.
     attached: bool = false,
+    /// `Connections.max_memory` is set: `shared` is kept, and connections look at it.
+    counts: bool = false,
+    /// Handlers write to it on their threads, so it has a cache line of its own.
+    shared: quic.endpoint.Ceiling.Shared align(std.atomic.cache_line) = .{},
 
     pub const Conn = *Peer;
+
+    pub fn ceiling(a: *App) *quic.endpoint.Ceiling.Shared {
+        return &a.shared;
+    }
 
     pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
         var how: serve.Admission.Accept = .{};
@@ -134,6 +196,7 @@ const App = struct {
             a.giveBack(how.token);
             return .refuse;
         };
+        if (a.counts) _ = a.shared.octets.fetchAdd(@sizeOf(Peer), .monotonic);
         p.* = .{ .app = a, .token = .init(how.token), .unproved = tell };
         if (how.tls) |own| p.tls = a.configure(own);
         return .{ .accept = .{ .tls = if (how.tls != null) &p.tls else &a.tls, .arg = p } };
@@ -164,7 +227,11 @@ const App = struct {
         o.dispatcher = a.dispatcher;
         o.wake = Peer.wake;
         o.wake_ctx = p;
-        try p.h3.init(a.gpa, o);
+        if (a.counts) {
+            p.held = .{ .child = a.gpa, .all = &a.shared.octets };
+            o.pressure = &a.shared.level;
+        }
+        try p.h3.init(if (a.counts) p.held.allocator() else a.gpa, o);
         conn.* = p;
         _ = a.opened.fetchAdd(1, .release);
     }
@@ -173,6 +240,7 @@ const App = struct {
         if (n != .connected) return;
         // Not without them: a handler could not tell a client without a certificate from one it was not told of.
         const facts = Peer.Facts.take(a.gpa, c) catch return c.fail(.internal_error, null);
+        if (a.counts) _ = a.shared.octets.fetchAdd(facts.bytes().len, .monotonic);
         conn.*.facts.store(facts, .release);
     }
 
@@ -187,7 +255,10 @@ const App = struct {
             conn.*.unproved = false;
             if (!a.tellProved(conn.*, address)) h3.close(&conn.*.carrier, code.excessive_load);
         };
-        return switch (h3.drive(&conn.*.carrier, now)) {
+        const turn = h3.drive(&conn.*.carrier, now);
+        // What a handler still has after `.done` is no longer the connection's to give back.
+        if (a.counts) c.beside = if (turn == .done) 0 else @sizeOf(Peer) + conn.*.held.own.load(.monotonic);
+        return switch (turn) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },
             .done => .done,
@@ -231,9 +302,14 @@ const App = struct {
 
     /// `p` without its `h3`.
     fn discard(a: *App, p: *Peer) void {
-        if (p.facts.load(.monotonic)) |f| a.gpa.free(f.bytes());
+        var size: usize = @sizeOf(Peer);
+        if (p.facts.load(.monotonic)) |f| {
+            size += f.bytes().len;
+            a.gpa.free(f.bytes());
+        }
         const token = p.token.raw;
         a.gpa.destroy(p);
+        if (a.counts) _ = a.shared.octets.fetchSub(size, .monotonic);
         a.giveBack(token);
     }
 
@@ -248,7 +324,7 @@ const App = struct {
     }
 
     fn reap(task: *Group.Task, _: *Group.Worker) void {
-        const a: *App = @fieldParentPtr("reaper", task);
+        const a: *App = @alignCast(@fieldParentPtr("reaper", task));
         // Before the list is looked at: who ends behind this look asks for another one. And who found the
         // flag set has the gate until it is done, so this look waits for it there.
         _ = a.asked.swap(false, .acq_rel);
@@ -362,6 +438,7 @@ pub const Engine = struct {
                 .http = setup.http,
                 .dispatcher = setup.http.dispatcher,
                 .admission = o.admission,
+                .counts = n.max_memory != 0,
                 .random = .init(seed),
                 .tls = tls,
             };
@@ -383,6 +460,7 @@ pub const Engine = struct {
                     break :retry_from load;
                 },
                 .unproved_factor = o.address_check.unproved_factor,
+                .ceiling = if (n.max_memory == 0) null else .{ .octets = n.max_memory, .close_code = code.excessive_load },
                 // What is null the group draws.
                 .keys = if (o.host_key == null) .{} else .{ .token = &e.keys.token, .reset = &e.keys.reset },
             },
@@ -541,6 +619,9 @@ pub const Engine = struct {
             t.unproved_octets_sent += w.unproved_octets_sent;
             t.kernel_drops += w.kernel_drops;
             t.no_room += w.dropped_full;
+            t.memory_held += w.memory_held;
+            t.memory_refused += w.memory_refused;
+            t.memory_closed += w.memory_closed;
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);

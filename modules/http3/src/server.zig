@@ -41,6 +41,7 @@ const Blocks = @import("blocks.zig").Blocks;
 
 const mux = http.mux;
 const ConnectionInfo = @import("quic").connection.Info;
+const Pressure = @import("quic").Pressure;
 const hpack = http.hpack;
 const Allocator = std.mem.Allocator;
 const Priority = transport.Priority;
@@ -140,6 +141,10 @@ pub const Options = struct {
     /// the same share. Behind them the peer is held back.
     max_unread_stream: u32 = 64 * 1024,
     max_unread: u32 = 1024 * 1024,
+    /// How much is left for all connections together, read for each request; null: enough. With `.full` a new one is rejected with
+    /// H3_REQUEST_REJECTED, which lets the client send it again. `.tight` changes nothing here: were a handler given less to
+    /// write, it would wait for its client, and slow ones would have all handlers.
+    pressure: ?*const std.atomic.Value(Pressure) = null,
     /// How long a running handler may take none of them while they hold up other streams: `max_unread`
     /// is full, or the transport has no `per_stream_backpressure`. Also how long a request may wait for
     /// a handler with octets behind it, over such a transport or while a running handler waits for
@@ -981,6 +986,7 @@ pub fn ServerConnection(comptime T: type) type {
                 return c.answerHead(q, id, 425);
             }
             const taken = blk: {
+                if (c.opts.pressure) |x| if (x.load(.monotonic) == .full) break :blk false;
                 _ = c.add(id) orelse break :blk false;
                 c.gate.lock();
                 defer c.gate.unlock();

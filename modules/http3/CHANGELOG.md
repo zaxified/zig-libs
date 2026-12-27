@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED (`Server`): `connections.max_memory`,** the most all connections of a worker may hold together, 0 (none) by default. From three quarters on each client gets only what it needs to go on, at the bound new clients are
+  refused and new requests rejected with H3_REQUEST_REJECTED, above it connections are closed with H3_EXCESSIVE_LOAD, those first that take least of what is held for them. `Stats.transport.memory_held`, `memory_refused`, `memory_closed`.
+  `server.Options.pressure`: for a caller that drives `ServerConnection` itself, to have new requests rejected.
+
 - **2026-12-27** — **ADDED: figures of a connection.** `Server.connectionInfo(req)` gives a handler round trip, window and counters of its connection
   (`http3.ConnectionInfo`, which is `quic.connection.Info`), read by the worker during the call; `ServerConnection(T).infoOf(req)` and `awaitInfo`, `askInfo`, `takeInfo` for a caller that drives the connection itself. A transport offers it by a `pub fn info`.
   `Client.stats().transport` (`client.Traffic`): packets and octets both ways, losses, datagrams the kernel dropped.

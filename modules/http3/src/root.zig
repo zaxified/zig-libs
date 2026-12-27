@@ -65,6 +65,7 @@ test {
     _ = serve;
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
+    _ = @import("serve_memory_test.zig");
     _ = @import("serve_uni_test.zig");
     _ = @import("serve_loop_test.zig");
     _ = client;
