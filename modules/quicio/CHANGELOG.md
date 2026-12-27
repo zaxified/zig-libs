@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **Fix** (in `Worker.move`, not yet released): an IPv6 worker asked to move to an IPv4 address was bound to
+  another one, or to all; a connection that a client had opened at the socket of a move was left without one when that
+  socket went, and is now closed and told; at a worker that takes clients a listener that had broken was not noticed
+  while the other socket went on hearing; `NonQuic.local` was a wildcard at a client on two sockets, and a client that
+  had moved to a wildcard answered from the kernel's choice of address, as did a worker on `::ffff:0.0.0.0`;
+  `sendNonQuic` refused an address that only the socket before can reach; `Stats.kernel_drops` could go back; `ip6_only`
+  was forgotten by a move from one address to all. A socket on the port of a wildcard one, or a wildcard on the port of
+  one that is there, is `InvalidSocket`: the two could not be told apart.
 - **2026-12-27** — **ADDED:** `Options.share_ns`, how long a turn is at each kind of its work while there is more: 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidConfig`. Less is for a loop that
   drives workers beside other work.
 - **2026-12-27** — **ADDED:** `Options.endpoint.ceiling`, for each worker: the most its connections may hold together (`quic.endpoint.Ceiling`). An App with a `pub fn ceiling(*App) *quic.endpoint.Ceiling.Shared` adds what it

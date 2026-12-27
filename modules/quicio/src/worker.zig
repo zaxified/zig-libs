@@ -72,7 +72,7 @@ pub const MoveError = udpio.BindError || udpio.AdoptError || error{
     Closing,
     /// The worker shares its port with others: what comes to a new address would find only this one.
     SharedPort,
-    /// The socket has an address that a socket of the worker has.
+    /// The socket has an address that a socket of the worker has, or its port while one of them is on every address.
     InvalidSocket,
 };
 
@@ -307,6 +307,8 @@ pub fn Worker(comptime App: type) type {
         /// After a failed receive the socket is not listened to before.
         deaf_until: Instant = 0,
         strange: u32 = 0,
+        /// What the kernel has counted at `socket` of what it dropped there.
+        drops: u32 = 0,
 
         out: []u8,
         /// The one batch the socket did not take, or not all of it.
@@ -344,7 +346,7 @@ pub fn Worker(comptime App: type) type {
             next: ?*Task = null,
         };
 
-        const Prior = struct { socket: udpio.Socket, owned: bool, wildcard: bool };
+        const Prior = struct { socket: udpio.Socket, owned: bool, wildcard: bool, reach: Reach, drops: u32 };
 
         const Entry = struct {
             h: quic.endpoint.Handle,
@@ -776,9 +778,10 @@ pub fn Worker(comptime App: type) type {
                     }
                     return w.receiveFailed(err);
                 };
+                // Of the one the worker cannot do without: it is well.
+                if (w.read_prior == w.cfg.server) w.strange = 0;
                 if (w.got.len == 0) continue;
                 w.got_prior = w.read_prior;
-                if (!w.got_prior) w.strange = 0;
                 // There may be more, here or there.
                 w.look = true;
                 return;
@@ -802,12 +805,15 @@ pub fn Worker(comptime App: type) type {
         }
 
         fn message(w: *Self, d: *const udpio.Datagram) void {
-            if (d.meta.drops) |x| store(&w.counts.kernel_drops, x);
+            if (d.meta.drops) |x| {
+                // Each socket counts from its own beginning.
+                const seen = if (w.got_prior) &w.prior.?.drops else &w.drops;
+                w.count("kernel_drops", x -% seen.*);
+                seen.* = x;
+            }
             const socket = if (w.got_prior) &w.prior.?.socket else &w.socket;
             var local = d.meta.local orelse socket.address();
             local.setPort(socket.address().getPort());
-            // While there are two, a client connection knows a path by the address of its socket.
-            if (w.prior != null and w.ofClient(d.data)) local = socket.address();
             var batch: Batch = .{
                 .local = local,
                 .remote = d.from,
@@ -849,6 +855,8 @@ pub fn Worker(comptime App: type) type {
         }
 
         fn feed(w: *Self, batch: *Batch) void {
+            // While there are two, a client connection knows a path by the address of its socket.
+            if (w.prior != null and w.ofClient(batch.bytes)) batch.local = (if (w.byPrior(batch.local)) &w.prior.?.socket else &w.socket).address();
             var reply: [quic.endpoint.max_reply]u8 = undefined;
             while (w.e.receive(w.now, batch, &reply)) |outcome| switch (outcome) {
                 .reply => |t| w.answer(&t, &reply),
@@ -1076,8 +1084,9 @@ pub fn Worker(comptime App: type) type {
             };
             errdefer if (owned) socket.close(w.shared.io);
             const label = socket.address();
-            if (label.eql(&w.socket.address())) return error.InvalidSocket;
-            if (w.prior) |*p| if (label.eql(&p.socket.address())) return error.InvalidSocket;
+            const wildcard = isWildcard(&label);
+            if (alike(&socket, wildcard, &w.socket, w.wildcard)) return error.InvalidSocket;
+            if (w.prior) |*p| if (alike(&socket, wildcard, &p.socket, p.wildcard)) return error.InvalidSocket;
             if (w.both == -1) {
                 const rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
                 w.both = switch (linux.errno(rc)) {
@@ -1090,9 +1099,9 @@ pub fn Worker(comptime App: type) type {
             }
             // From here on nothing fails. First what has been proved since a connection's last turn.
             for (w.entries) |slot| if (slot) |entry| w.proved(entry, w.e.get(entry.h).?);
-            const current: Prior = .{ .socket = w.socket, .owned = w.owned, .wildcard = w.wildcard };
+            const current = w.asPrior();
             const new_current = w.prior != null and (w.cfg.server or !w.anyProved());
-            const gone: ?Address = if (w.prior) |*old| (if (new_current) current.socket.address() else old.socket.address()) else null;
+            const gone: ?Prior = if (w.prior) |old| (if (new_current) current else old) else null;
             const reach: Reach = .of(&socket);
             w.now = w.shared.now();
             if (gone != null) w.dropKept(!new_current);
@@ -1104,7 +1113,7 @@ pub fn Worker(comptime App: type) type {
                 const c = w.e.get(entry.h).?;
                 const why: ?StayError = blk: {
                     if (!entry.client) break :blk error.NotClient;
-                    if (gone) |d| if (new_current and c.path.local.eql(&d) and !entry.home.eql(&d)) {
+                    if (gone) |*g| if (new_current and c.path.local.eql(&g.socket.address()) and !entry.home.eql(&g.socket.address())) {
                         _ = c.abandonMigration(w.now);
                     };
                     const remote = c.path.remote;
@@ -1116,7 +1125,7 @@ pub fn Worker(comptime App: type) type {
                     out.stayed += 1;
                     entry.why = y;
                     // It may not be sent from another address without moving.
-                    if (gone) |d| if (entry.client and c.path.local.eql(&d)) w.sayClosed(c);
+                    if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local)) w.sayClosed(c);
                 } else out.moved += 1;
                 w.e.wake(entry.h);
             };
@@ -1129,8 +1138,9 @@ pub fn Worker(comptime App: type) type {
             } else w.prior = current;
             w.socket = socket;
             w.owned = owned;
-            w.wildcard = isWildcard(&label);
+            w.wildcard = wildcard;
             w.reach = reach;
+            w.drops = 0;
             // What was received and not looked at is lost, as on a network.
             w.got = &.{};
             w.got_prior = false;
@@ -1147,6 +1157,10 @@ pub fn Worker(comptime App: type) type {
                 if (!entry.opening and @hasDecl(App, "stayed")) w.app.stayed(&entry.conn, w.e.get(entry.h).?, y);
             };
             return out;
+        }
+
+        fn asPrior(w: *const Self) Prior {
+            return .{ .socket = w.socket, .owned = w.owned, .wildcard = w.wildcard, .reach = w.reach, .drops = w.drops };
         }
 
         /// Closes a connection whose socket is about to go, and says so from that socket, once.
@@ -1193,12 +1207,13 @@ pub fn Worker(comptime App: type) type {
             c.close(0, "");
         }
 
-        /// A socket is given up without a move: its connections go to `to`, or are closed.
+        /// A socket is given up without a move: its connections go to `to`, or are closed; those of clients always are,
+        /// for these know no other address.
         fn evacuate(w: *Self, from: *const udpio.Socket, wildcard: bool, to: *const udpio.Socket) void {
             const label = to.address();
             const reach: Reach = .of(to);
             for (w.entries) |slot| if (slot) |entry| {
-                if (entry.done or !entry.client) continue;
+                if (entry.done) continue;
                 const c = w.e.get(entry.h).?;
                 if (!isAt(from, wildcard, &c.path.local)) continue;
                 const remote = c.path.remote;
@@ -1214,11 +1229,12 @@ pub fn Worker(comptime App: type) type {
             const p = w.prior.?;
             w.dropKept(false);
             w.evacuate(&w.socket, w.wildcard, &p.socket);
-            const broken: Prior = .{ .socket = w.socket, .owned = w.owned, .wildcard = w.wildcard };
+            const broken = w.asPrior();
             w.socket = p.socket;
             w.owned = p.owned;
             w.wildcard = p.wildcard;
-            w.reach = .of(&w.socket);
+            w.reach = p.reach;
+            w.drops = p.drops;
             w.prior = null;
             w.got = &.{};
             w.got_prior = false;
@@ -1232,12 +1248,14 @@ pub fn Worker(comptime App: type) type {
             var options = w.options;
             options.reuse_port = false;
             if (six) {
-                if (address_ == .ip4) address_ = .{ .ip6 = .fromAny(address_) };
+                // In two steps: in one, the tag of `address_` would be written before it is read.
+                const mapped: Io.net.Ip6Address = .fromAny(address_);
+                address_ = .{ .ip6 = mapped };
                 var only: u32 = 0;
                 var len: linux.socklen_t = @sizeOf(u32);
                 _ = linux.getsockopt(w.socket.net.handle, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&only), &len);
                 // What the kernel says of a socket on one address is not what was asked: only of a wildcard.
-                options.ip6_only = w.wildcard and only != 0 and Io.net.Ip4Address.fromIp6(address_.ip6) == null;
+                options.ip6_only = (if (w.wildcard) only != 0 else w.options.ip6_only orelse false) and Io.net.Ip4Address.fromIp6(address_.ip6) == null;
             } else options.ip6_only = null;
             return udpio.Socket.bind(w.shared.io, address_, options);
         }
@@ -1365,8 +1383,7 @@ pub fn Worker(comptime App: type) type {
                 .to = &t.remote,
                 .data = bytes,
                 .segment_size = t.segment_size,
-                // A client that has moved names its sockets, not addresses.
-                .source = if (wildcard and !isWildcard(&t.local) and (w.cfg.server or w.both == -1)) t.local else null,
+                .source = if (wildcard and !isWildcard(&t.local)) t.local else null,
                 .ecn = @fromBackingInt(@backingInt(t.ecn)),
             });
             w.count("sends", 1);
@@ -1379,12 +1396,13 @@ pub fn Worker(comptime App: type) type {
         /// address sends from that whatever is said. Never send more to an address than it has sent unless
         /// something has shown that it receives there.
         pub fn sendNonQuic(w: *Self, to: Address, from: ?Address, data: []const u8) SendError!void {
-            const remote = w.reach.to(to) orelse return error.AddressFamilyUnsupported;
             const prior = w.byPrior(from);
+            const reach = if (prior) w.prior.?.reach else w.reach;
+            const remote = reach.to(to) orelse return error.AddressFamilyUnsupported;
             const socket = if (prior) &w.prior.?.socket else &w.socket;
             var source: ?Address = null;
-            if (from) |a| if ((if (prior) w.prior.?.wildcard else w.wildcard) and !isWildcard(&a) and (w.cfg.server or w.both == -1)) {
-                source = w.reach.to(a) orelse return error.AddressFamilyUnsupported;
+            if (from) |a| if ((if (prior) w.prior.?.wildcard else w.wildcard) and !isWildcard(&a)) {
+                source = reach.to(a) orelse return error.AddressFamilyUnsupported;
             };
             _ = try socket.trySend(.{ .to = &remote, .data = data, .source = source });
             w.count("sends", 1);
@@ -1492,8 +1510,13 @@ fn isAt(socket: *const udpio.Socket, wildcard: bool, a: *const Address) bool {
     return if (wildcard) a.getPort() == own.getPort() else a.eql(&own);
 }
 
+/// Whether what belongs to one of two sockets could be taken for the other's.
+fn alike(a: *const udpio.Socket, a_wildcard: bool, b: *const udpio.Socket, b_wildcard: bool) bool {
+    return isAt(a, a_wildcard, &b.address()) or isAt(b, b_wildcard, &a.address());
+}
+
+/// Every address of the machine; ::ffff:0.0.0.0 are the IPv4 ones, at an IPv6 socket.
 fn isWildcard(a: *const Address) bool {
-    return switch (a.*) {
-        inline else => |x| std.mem.allEqual(u8, &x.bytes, 0),
-    };
+    const old = Io.net.Ip4Address.fromAny(a.*) orelse return std.mem.allEqual(u8, &a.ip6.bytes, 0);
+    return std.mem.allEqual(u8, &old.bytes, 0);
 }

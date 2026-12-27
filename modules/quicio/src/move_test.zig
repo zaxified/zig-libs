@@ -151,7 +151,7 @@ test "a move to the kernel's choice, twice, with nothing to carry" {
 }
 
 /// A socket on `address` that hears nothing: a filter drops every datagram.
-fn deaf(address: quic.Address) !udpio.Socket {
+pub fn deaf(address: quic.Address) !udpio.Socket {
     var s = udpio.Socket.bind(io, address, .{}) catch return testkit.loopbackSkip("no such loopback here", .{});
     const Instruction = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
     const drop = [_]Instruction{.{ .code = 0x06, .jt = 0, .jf = 0, .k = 0 }};

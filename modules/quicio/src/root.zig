@@ -51,5 +51,6 @@ test {
     _ = @import("loop_test.zig");
     _ = @import("socket_test.zig");
     _ = @import("move_test.zig");
+    _ = @import("two_sockets_test.zig");
     _ = @import("netns_test.zig");
 }

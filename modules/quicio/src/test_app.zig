@@ -96,6 +96,8 @@ pub const Peer = struct {
     /// Called before the decision, and in each turn.
     trap: ?*const fn (*Peer) void = null,
     drive_trap: ?*const fn (*Peer) void = null,
+    /// At the end of `open`.
+    open_trap: ?*const fn (*Peer) void = null,
     /// Has finished with each connection as soon as the handshake is done.
     quits: bool = false,
     fail_open: bool = false,
@@ -194,6 +196,7 @@ pub const Peer = struct {
         p.shown = c.path.remote;
         p.shown_local = c.path.local;
         _ = p.opened.fetchAdd(1, .release);
+        if (p.open_trap) |f| f(p);
     }
 
     pub fn drive(p: *Peer, s: *Conn, c: *Connection, now: quic.Instant) root.Turn {

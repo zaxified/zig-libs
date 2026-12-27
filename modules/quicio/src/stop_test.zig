@@ -14,6 +14,8 @@ const Group = app.Group;
 const Peer = app.Peer;
 const Pair = app.Pair;
 const Job = app.Job;
+const world = @import("test_world.zig");
+const World = world.World;
 const second = std.time.ns_per_s;
 
 /// Whether every worker of `g` has left. Only then may its thread be joined without a watchdog.
@@ -656,4 +658,124 @@ test "the end: the keys the group drew are gone" {
     for (drawn, 0..) |k, i| still += @intFromBool(at[i] == k);
     // A few are the same by chance.
     try testing.expect(still < drawn.len / 4);
+}
+
+// ── the phases of the end, turn by turn ─────────────────────────────────────
+
+test "a worker whose App still waits for something rests meanwhile, and does not move any more" {
+    var x: World = .{};
+    try x.init(.{});
+    defer x.deinit();
+    x.apps[1].busy.store(true, .release);
+    x.middle.stop(.{});
+    const w = x.worker();
+    for (0..1000) |_| {
+        _ = try x.middle.turn(0);
+        if (w.phase == .emptying) break;
+    }
+    try testing.expectEqual(.emptying, w.phase);
+    try testing.expect(try x.middle.turn(0) == .wait);
+    // As after an end that nobody had asked for: nothing but the phase speaks.
+    x.middle.shared.stop_at.store(std.math.maxInt(u64), .release);
+    try testing.expectError(error.Closing, w.move(.{ .address = world.ip4(2) }));
+    x.middle.stop(.{});
+    x.apps[1].busy.store(false, .release);
+    try testing.expect(try x.middle.turn(0) == .left);
+}
+
+test "while it drains a worker sleeps no longer than its grace" {
+    var x: World = .{};
+    try x.init(.{});
+    defer x.deinit();
+    x.middle.stop(.{ .grace_ns = second });
+    const wait = for (0..100) |_| {
+        const next = try x.middle.turn(0);
+        if (next == .wait) break next.wait;
+    } else return error.Restless;
+    try testing.expect(wait.until.? <= x.middle.shared.stop_at.load(.acquire));
+}
+
+test "a full socket holds up the end for a connection that has not been told, and not for one that is over" {
+    // One is over and its App does not let go of it, the other was closed by its peer while it waited for room.
+    {
+        var x: World = .{};
+        try x.init(.{ .out = 2 });
+        defer x.deinit();
+        const w = x.worker();
+        for ([_]*Group{ &x.middle, &x.far }) |g| g.shared.close_ns = 3600 * second;
+        x.apps[1].clings = true;
+        const first = world.connection(w, &x.out[0]);
+        const other = world.connection(w, &x.out[1]);
+        x.out[0].leave.store(true, .release);
+        x.out[0].link.wake();
+        while (!first.isOver()) try x.round();
+        for (0..5) |_| _ = try x.middle.turn(0);
+        try x.fill(&x.out[1], &w.socket, 200);
+        try testing.expect(!first.finished());
+        x.far.stop(.{});
+        for (0..10_000) |_| {
+            w.socket.again_faults = 200;
+            _ = try x.middle.turn(0);
+            _ = try x.far.turn(0);
+            if (first.finished() and other.state == .draining) break;
+            try app.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.Stuck;
+        try testing.expect(w.live == 2 and w.e.blocked);
+        x.middle.stop(.{});
+        for (0..20) |_| {
+            w.socket.again_faults = 200;
+            if (try x.middle.turn(0) == .left) break;
+        } else return error.Held;
+    }
+    // One in the middle of its handshake, whose first packets did not fit.
+    {
+        var x: World = .{};
+        try x.init(.{ .out = 0 });
+        defer x.deinit();
+        const w = x.worker();
+        x.middle.shared.close_ns = 3600 * second;
+        var silent = try world.bound(world.ip4(1), .{});
+        defer silent.close(app.io);
+        w.socket.again_faults = 200;
+        try x.post(&x.middle, &x.out[0], silent.address());
+        for (0..5) |_| _ = try x.middle.turn(0);
+        try testing.expect(w.kept != null);
+        x.middle.stop(.{});
+        for (0..20) |_| try testing.expect(try x.middle.turn(0) != .left);
+        const sends = x.middle.stats(0).sends;
+        w.socket.again_faults = 0;
+        for (0..20) |_| {
+            if (try x.middle.turn(0) == .left) break;
+        } else return error.Held;
+        // What was kept, and the close.
+        try testing.expect(x.middle.stats(0).sends >= sends + 2);
+    }
+}
+
+test "what a worker did in the turn in which it failed is in its figures" {
+    var x: World = .{};
+    try x.init(.{ .takes = true, .out = 0 });
+    defer x.deinit();
+    const w = x.worker();
+    var data: [100]u8 = @splat(0x55);
+    world.arrives(w, world.at(world.ip4(1), 9), &data, null);
+    try world.breakIt(&w.socket);
+    w.strange = 99;
+    _ = try x.middle.turn(0);
+    try testing.expectEqual(@as(?root.RunError, error.SocketFailed), w.failed);
+    x.middle.end();
+    // A stateless reset, for a connection it does not know.
+    try testing.expectEqual(@as(u64, 1), x.middle.stats(0).resets);
+}
+
+test "octets of nobody's are counted once, however many turns follow" {
+    var x: World = .{};
+    try x.init(.{ .takes = true, .out = 0 });
+    defer x.deinit();
+    var data: [100]u8 = @splat(0x55);
+    for (1..4) |n| {
+        world.arrives(x.worker(), world.at(world.ip4(1), 9), &data, null);
+        for (0..3) |_| _ = try x.middle.turn(0);
+        try testing.expectEqual(n * data.len, x.middle.stats(0).unproved_octets_received);
+    }
 }
