@@ -415,8 +415,11 @@ python3 -m venv .zig-cache/mqtt-interop/venv >/dev/null 2>&1 || true
 # toolchain is Zig 0.16.0 (pinned by the index.json shasum), the clone is
 # pinned to the commit mqttz.patch was written against.
 # Built from: the pinned commit, our patch and driver sources, the toolchain.
+# ⚠ `-Dcpu=baseline`: the binary is cached and runs on other runners. Built for
+# the CPU it was made on (EPYC 9V74, AVX-512) it died without a word on an EPYC
+# 7763 (full CI 52021278486).
 MQTTZ_DRIVER=.zig-cache/mqtt-interop/driver
-MQTTZ_ID="mqttz cf8acd2 zig-0.16.0 $(cat modules/mqtt/tools/mqttz_driver/{mqttz.patch,main.zig,build.zig,build.zig.zon} 2>/dev/null | sha256sum | cut -c1-16)"
+MQTTZ_ID="mqttz cf8acd2 zig-0.16.0 baseline $(cat modules/mqtt/tools/mqttz_driver/{mqttz.patch,main.zig,build.zig,build.zig.zon} 2>/dev/null | sha256sum | cut -c1-16)"
 if built_from "$MQTTZ_DRIVER" "$MQTTZ_ID"; then
     echo "mqttz driver: cf8acd2 + mqttz.patch, zig 0.16.0 (cached)"
 else
@@ -433,7 +436,7 @@ if [[ "$(git -C "$MQTTZ" rev-parse HEAD 2>/dev/null)" != cf8acd2c1acae7f5c1c67b7
         && git -C "$MQTTZ" checkout -q cf8acd2c1acae7f5c1c67b7df53228e7dd8c8c74 \
         && git -C "$MQTTZ" apply ../../../modules/mqtt/tools/mqttz_driver/mqttz.patch || true
 fi
-(cd modules/mqtt/tools/mqttz_driver && "$Z16/zig" build --prefix ../../../../.zig-cache/mqtt-interop/driver >/dev/null 2>&1) \
+(cd modules/mqtt/tools/mqttz_driver && "$Z16/zig" build -Dcpu=baseline --prefix ../../../../.zig-cache/mqtt-interop/driver >/dev/null 2>&1) \
     && mark_built "$MQTTZ_DRIVER" "$MQTTZ_ID" \
     && echo "mqttz driver: cf8acd2 + mqttz.patch, zig 0.16.0" || echo "mqttz driver: fetch or build failed"
 fi
