@@ -40,9 +40,11 @@
 //!   `"quic hp"`/`"quic ku"`/`"client in"`/`"server in"`). Getting this
 //!   backwards (forking the prefix like dtls) would silently produce keys no
 //!   QUIC peer accepts.
-//! - `std.crypto.kdf.hkdf.HkdfSha256` — `.extract(salt, ikm)` for the §5.2
-//!   Initial `HKDF-Extract`; `.prk_length` = 32 (the digest length feeding
-//!   `"quic ku"` and the initial secrets).
+//! - `std.crypto.kdf.hkdf.Hkdf` over `sha2` (zig-libs; byte-exact to std, faster
+//!   block functions) — `.extract(salt, ikm)` for the §5.2 Initial
+//!   `HKDF-Extract`; `.prk_length` = 32 (the digest length feeding `"quic ku"`
+//!   and the initial secrets). `std.crypto.kdf.hkdf.HkdfSha256` gives the same
+//!   octets and is the tests' independent side.
 //! - `aesgcm.Aes128Gcm` / `Aes256Gcm` (zig-libs; Initial packets and the Retry
 //!   integrity tag use `Aes128Gcm`) and
 //!   `std.crypto.aead.chacha_poly.ChaCha20Poly1305` — the three QUIC v1
@@ -139,7 +141,9 @@ pub const meta = .{
     // aesgcm: the §5.3 AES-128/256-GCM AEADs (Initial + TLS_AES_*_GCM suites;
     // std's are 2.6x slower on Zig 0.17, #36256) — the tests/examples bind it.
     // aesct: the header-protection AES key schedule (table-free on std's software AES backend).
-    .deps = .{ "chachapoly", "aesgcm", "aesct" },
+    // sha2: SHA-256 / SHA-384 under std's HMAC and HKDF (byte-exact to std,
+    // AVX2 / SHA-NI block functions).
+    .deps = .{ "chachapoly", "aesgcm", "aesct", "sha2" },
 };
 
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────
@@ -160,11 +164,12 @@ test {
     _ = @import("stackprobe_test.zig");
 }
 
-test "meta.deps is exactly {chachapoly, aesgcm, aesct} — quic-crypto still does not import dtls" {
-    try std.testing.expectEqual(@as(usize, 3), meta.deps.len);
+test "meta.deps is exactly {chachapoly, aesgcm, aesct, sha2} — quic-crypto still does not import dtls" {
+    try std.testing.expectEqual(@as(usize, 4), meta.deps.len);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[0]);
     try std.testing.expectEqualStrings("aesgcm", meta.deps[1]);
     try std.testing.expectEqualStrings("aesct", meta.deps[2]);
+    try std.testing.expectEqualStrings("sha2", meta.deps[3]);
 }
 
 test "the AEAD swap is inert: chachapoly matches std on every RFC 9001 §5.3 width" {
