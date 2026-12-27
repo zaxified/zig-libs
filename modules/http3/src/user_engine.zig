@@ -59,6 +59,8 @@ const Peer = struct {
         child: Allocator,
         all: *std.atomic.Value(usize),
         own: std.atomic.Value(usize) = .init(0),
+        /// Its `running` is written on any thread, the rest with the gate held.
+        soon: server.Soon,
 
         fn allocator(x: *Held) Allocator {
             return .{ .ptr = x, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -67,6 +69,7 @@ const Peer = struct {
         fn add(x: *Held, n: usize) void {
             _ = x.own.fetchAdd(n, .monotonic);
             _ = x.all.fetchAdd(n, .monotonic);
+            x.soon.take(n);
         }
 
         fn sub(x: *Held, n: usize) void {
@@ -228,9 +231,10 @@ const App = struct {
         o.wake = Peer.wake;
         o.wake_ctx = p;
         if (a.counts) {
-            p.held = .{ .child = a.gpa, .all = &a.shared.octets };
+            p.held = .{ .child = a.gpa, .all = &a.shared.octets, .soon = .{ .all = &a.shared.soon } };
             o.ceiling = &a.shared;
             o.own = &p.held.own;
+            o.soon = &p.held.soon;
         }
         try p.h3.init(if (a.counts) p.held.allocator() else a.gpa, o);
         conn.* = p;
@@ -486,6 +490,8 @@ pub const Engine = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(&e.keys));
         for (e.apps) |*a| {
             std.debug.assert(a.leaving == null);
+            // Every handler that was handed over has taken what was laid aside for it, or it was given back.
+            std.debug.assert(a.shared.soon.load(.monotonic) == 0);
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
         }
         e.gpa.free(e.apps);

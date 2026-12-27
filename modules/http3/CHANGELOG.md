@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **Under `connections.max_memory` (not yet released) handlers that wait for a thread count for all connections:** 900 clients with 32 threads held 131.8 of 64 MiB, now at most 58.1 MB. And a download the client paused does not hold up its next request, as long as handlers and their answers are within half of the allowance.
+  **ADDED:** `server.Soon` and `server.Options.soon`, for a caller that drives `ServerConnection` itself with a `ceiling`.
 - **2026-12-27** — **ADDED (`Server`): `connections.max_memory`,** the most all connections of a worker may hold together, 0 (none) by default. A connection may hold an eighth of what is free; past that its requests begin one at a time. Those that wait for a handler may hold a quarter of it, and four small ones in any case; the newest past that get H3_REQUEST_REJECTED, and their client may send them again. Datagrams nobody has read go first, and a lost request gives back at once what its handler has not read. From half
   of it on nothing is kept ready that cannot go soon, with next to nothing free new clients are refused, above it connections are closed with H3_EXCESSIVE_LOAD for request octets nobody has read, those with the most first. `Stats.transport.memory_held`, `memory_refused`, `memory_closed`.
   `server.Options.ceiling` and `own`, `rejected` (requests rejected for memory; `Stats.rejected` of `Server` has them too), `ServerConnection.queued` (`Queued`), `server.waiting_aside`, `server.handlerOwn`, `Session.stream_size` and `Session.nth`: for a caller that drives `ServerConnection` itself. An idle connection needs its state and 16 KiB: see `max_memory` for how many have a place.

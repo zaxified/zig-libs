@@ -279,6 +279,7 @@ lower `max_connection_window` or the number of streams; small shares cost large 
 **What all of them together can** is bounded only if you say so: `connections.max_memory`, octets for each worker. Under it large answers
 get slower first, then new clients are refused, and a client that has many requests wait gets the newest of them rejected with H3_REQUEST_REJECTED,
 which it may send again. Only when it is passed all the same are connections closed: those with most request octets that no handler has read.
+Give it tens of MiB: with 1 to 4 MiB also one honest client gets requests rejected. Many clients that send at once can pass it for a moment (SPEC, "What is not promised").
 
 A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
 needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.

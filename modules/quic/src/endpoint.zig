@@ -113,6 +113,9 @@ pub const Ceiling = struct {
         /// Octets held for connections beside the endpoint. Whoever takes and gives them back adds and subtracts, on any thread. Tell
         /// each connection its part by `Connection.beside`. What no connection has said is its own counts as nobody's.
         octets: std.atomic.Value(usize) = .init(0),
+        /// Not held yet: what somebody will hold in a moment, and says so before others look at the same free octets. It lowers the
+        /// allowance, and has nobody asked or closed. Who allocates it or does not need it takes it out again.
+        soon: std.atomic.Value(usize) = .init(0),
         /// What one connection may hold now, for others to keep to as well (`Connection.holds`). The endpoint alone writes it.
         allowance: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
         /// Hold nothing ready that the connection does not take soon. The connections that wait get a turn when it ends.
@@ -1571,7 +1574,7 @@ pub const Endpoint = struct {
         const top = if (e.cfg.ceiling) |*x| x else return;
         const held = e.holdsAll(top);
         e.counters.memory_held = held;
-        const free = top.octets -| (held + e.aside);
+        const free = top.octets -| (held + e.aside + if (top.shared) |x| x.soon.load(.monotonic) else 0);
         const allowance = free / 8;
         e.pool.allowance = allowance;
         // Off somewhat lower than on, so that it does not go to and fro with each datagram.
@@ -1660,11 +1663,10 @@ pub const Endpoint = struct {
         const nobodys = if (top.shared) |x| x.octets.load(.monotonic) -| said else 0;
         const goal = top.octets + e.going + nobodys;
         const excess = e.holdsAll(top) -| goal;
-        const anybody = for (sums[1..]) |x| {
-            if (x != 0) break true;
-        } else false;
-        // Nobody to close: not again for each datagram.
-        if (excess == 0 or !anybody) {
+        var all: u64 = 0;
+        for (sums[1..]) |x| all += x;
+        // Nobody to close, or all of them together would not be enough: then it is not they who are above it. Not again for each datagram.
+        if (excess == 0 or all < excess) {
             e.shed_from = now +| 10 * std.time.ns_per_ms;
             return;
         }

@@ -229,7 +229,8 @@ const Relay = struct {
 /// Clients come until one is refused, and each acknowledges nothing any more after `deaf_after` octets. All they hold is free after
 /// about one `write_timeout`, however many requests they have left.
 fn fallSilent(comptime path: []const u8, deaf_after: usize) !void {
-    const patience = 3;
+    // Longer than it takes until one is refused, or the first of them go before the last ones come: up to 3 s in Debug.
+    const patience = 7;
     var o = options(4 * mib);
     o.http.write_timeout = patience * second;
     var s: serve.Server = undefined;
@@ -458,7 +459,7 @@ test "max_memory: datagrams nobody reads keep to the ceiling, and nobody is clos
     try testing.expect(most > top / 2 and most <= top + top / 16);
 }
 
-test "max_memory: beside an open event stream and an open WebSocket small requests are served, also when nothing is left" {
+test "max_memory: beside an open event stream and an open WebSocket small requests are served, also when little is left" {
     const top = 2 * mib;
     go_on.store(false, .release);
     defer go_on.store(true, .release);
@@ -506,8 +507,8 @@ test "max_memory: beside an open event stream and an open WebSocket small reques
     for (&bad) |*v| try c.send(v);
     try h.io.sleep(.fromMilliseconds(1200), .awake);
     const full = s.stats().transport;
-    // An eighth of what is free is less than two handlers have for themselves.
-    try testing.expect((top -| full.memory_held) / 8 < 2 * server.handlerOwn(4096));
+    // So little was free that requests were rejected for it.
+    try testing.expect(s.stats().rejected != 0 and full.memory_held > top / 2);
     var took: i64 = 0;
     // One after another, and then four at once.
     for ([_]struct { usize, usize }{ .{ 2, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 6 }, .{ 6, 10 } }) |part| for (&open) |*v| {
@@ -619,12 +620,26 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
     var first: usize = 0;
     var left: usize = 100;
     var visits: usize = 0;
+    var turned_away: usize = 0;
     while (left != 0) : (visits += 1) {
-        try testing.expect(visits < 40);
+        // How often it is refused is up to the others.
+        try testing.expect(visits - turned_away < 40 and began.durationTo(std.Io.Clock.awake.now(h.io)).toSeconds() < 15);
         var page: [100]Call = @splat(.{ .fields = h.request("GET", "/ok") });
         var v: Visit = .{ .client = &browser, .remote = s.address(), .calls = page[0..left] };
         defer v.deinit();
-        try browser.run(&v);
+        browser.run(&v) catch |err| {
+            // Who waits for what.
+            std.debug.print("visit {d}, {d} asked for: {t}, closed {any}, {t}, {any}\n", .{ visits, left, err, v.closed, v.state.load(.monotonic), s.stats() });
+            for (page[0..left]) |*x| std.debug.print("{t} sent {} head {d} body {d}, ", .{ x.end, x.sent_end, x.text.items.len, x.body.items.len });
+            return err;
+        };
+        if (v.closed) |why| if (std.meta.eql(why, .{ .transport = 0x02 })) {
+            // CONNECTION_REFUSED, since next to nothing is free: a browser takes HTTP/2 then. This one comes again.
+            try testing.expect(s.stats().transport.memory_refused > before.memory_refused);
+            turned_away += 1;
+            try h.io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        };
         var rejected: usize = 0;
         for (page[0..left]) |*x| switch (x.end) {
             .whole => try testing.expectEqualStrings("ok", x.body.items),
@@ -633,12 +648,12 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
                 rejected += 1;
             },
         };
-        if (visits == 0) first = rejected;
+        if (visits == turned_away) first = rejected;
         left = rejected;
     }
     const took = began.durationTo(std.Io.Clock.awake.now(h.io)).toMilliseconds();
     const t = s.stats().transport;
-    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a page of 100 beside {d} slow ones with {d} requests each: ceiling {d}, held {d} before; {d} rejected at first, whole after {d} visits and {d} ms; closed {d}, refused {d}\n", .{ crowd, each, top, before.memory_held, first, visits, took, t.memory_closed, t.memory_refused });
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a page of 100 beside {d} slow ones with {d} requests each: ceiling {d}, held {d} before; {d} rejected at first, whole after {d} visits, {d} of them refused, and {d} ms; closed {d}, refused {d}\n", .{ crowd, each, top, before.memory_held, first, visits, turned_away, took, t.memory_closed, t.memory_refused });
     try testing.expectEqual(@as(u64, 0), t.memory_closed);
     return first;
 }
@@ -805,6 +820,7 @@ fn handlersHold(gone: bool) !void {
 const Streams = struct {
     shared: quic.endpoint.Ceiling.Shared = .{},
     own: std.atomic.Value(usize) = .init(0),
+    soon: server.Soon = undefined,
     detached: ?http.mux.Detached = null,
     read: ?u64 = null,
     failed: bool = false,
@@ -815,13 +831,18 @@ const Streams = struct {
         return rw.detach();
     }
 
+    fn laid(s: *Streams) *server.Soon {
+        s.soon = .{ .all = &s.shared.soon };
+        return &s.soon;
+    }
+
     fn told(ctx: ?*anyopaque, d: http.mux.Detached, _: server.DetachedEvent) void {
         const s: *Streams = @ptrCast(@alignCast(ctx));
         s.detached = d;
     }
 
     fn options(s: *Streams) server.Options {
-        return .{ .handler = handle, .on_detached = told, .on_detached_ctx = s, .ceiling = &s.shared, .own = &s.own };
+        return .{ .handler = handle, .on_detached = told, .on_detached_ctx = s, .ceiling = &s.shared, .own = &s.own, .soon = s.laid() };
     }
 };
 
@@ -920,6 +941,28 @@ test "requests that wait have a quarter of the allowance: the newest go, also of
     }
 }
 
+test "within half of the allowance a connection has handlers beside what else it holds, however much that is" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        r.auto = false;
+        // An upload, say, that is more than the allowance.
+        x.own.store(3 * mib, .monotonic);
+        x.shared.allowance.store(2 * mib, .monotonic);
+        var ids: [6]harness.StreamId = undefined;
+        for (&ids) |*id| id.* = try r.request(&to("/ok"), true);
+        try r.run();
+        try testing.expectEqual(ids.len, r.tasks.queue.items.len);
+        r.auto = true;
+        try r.run();
+        for (ids) |id| try testing.expectEqualStrings("ok", r.seen(id).body.items);
+        try r.empty();
+        try testing.expectEqual(@as(usize, 0), x.shared.soon.load(.monotonic));
+    }
+}
+
 test "with next to nothing free one request with a long head waits all the same, above the ceiling it is rejected, and an upload waits even then" {
     inline for (harness.both) |T| for ([_]bool{ false, true }) |upload| {
         var x: Streams = .{};
@@ -1005,7 +1048,7 @@ test "a lost request gives back at once what its handler has not read, and a bod
     };
 }
 
-test "what a handler may leave counts for a second, and one that takes its time does not keep the others from beginning" {
+test "what a handler may leave and will take counts for all until it has a thread, and is given back" {
     inline for (harness.both) |T| {
         var x: Streams = .{};
         var r: harness.Rig(T) = undefined;
@@ -1020,22 +1063,24 @@ test "what a handler may leave counts for a second, and one that takes its time 
         try r.run();
         try testing.expectEqual(@as(usize, 4), r.tasks.queue.items.len);
         try testing.expect(r.conn.nextDeadline().? <= r.h.now + second);
-        // They did not all begin in the same turn.
-        r.h.now = r.conn.nextDeadline().? + 10 * std.time.ns_per_ms;
+        try testing.expect(x.shared.soon.load(.monotonic) >= 4 * server.handlerOwn(4096));
+        // They wait for a thread, so their second has not begun, however long that takes.
+        r.h.now += 5 * second;
         try r.run();
-        // As many as there may be in any case.
-        try testing.expectEqual(@as(usize, 8), r.tasks.queue.items.len);
+        try testing.expectEqual(@as(usize, 4), r.tasks.queue.items.len);
         r.auto = true;
         try r.run();
         for (ids) |id| try testing.expectEqualStrings("ok", r.seen(id).body.items);
-        // With nothing at all to have one begins each second. Nothing is said to be held, or five of them would be rejected.
+        try testing.expectEqual(@as(usize, 0), x.shared.soon.load(.monotonic));
+        // With nothing at all to have one begins, and the next one not before it has a thread. Nothing is said to be held, or five of
+        // them would be rejected.
         x.shared.allowance.store(0, .monotonic);
         x.own.store(0, .monotonic);
         r.auto = false;
         for (&ids) |*id| id.* = try r.request(&to("/ok"), true);
-        for (1..5) |n| {
+        for (0..3) |_| {
             try r.run();
-            try testing.expectEqual(n, r.tasks.queue.items.len);
+            try testing.expectEqual(@as(usize, 1), r.tasks.queue.items.len);
             r.h.now += second;
         }
         // There is more again: nothing tells the connection but its own next turn.

@@ -1152,7 +1152,7 @@ Retry (its host was proved within the day), and has the limit of 1 all the same.
 
 **The ceiling** (`Config.ceiling`, 2026-12-27; null, the default: none). Each bound above is one connection's, and `max_connections` times the most that one may hold is more than a machine has: `max_waiting`,
 `retry_from` and `drop_from` count handshakes only. A ceiling is a number of octets for everything the endpoint's connections hold. **A connection may hold an eighth of what is free, its allowance**, and nobody is judged by what it does. Free is
-what is neither held nor laid aside: 16 KiB (`Ceiling.aside`) are laid aside for each connection until it holds as much, so all of them can go on. It is weighed once in each `receive` and each `next`. What keeps to it:
+what is neither held nor laid aside: 16 KiB (`Ceiling.aside`) are laid aside for each connection until it holds as much, so all of them can go on, and besides what an owner says it will need soon (`Ceiling.Shared.soon`: work that is handed over and holds nothing yet; it lowers the allowance and does nothing else). It is weighed once in each `receive` and each `next`. What keeps to it:
 
 | What | How |
 |---|---|
@@ -1162,7 +1162,7 @@ what is neither held nor laid aside: 16 KiB (`Ceiling.aside`) are laid aside for
 | new clients | with an allowance of 64 KiB or less (or a 64th of the ceiling, if that is less) an Initial that would open a connection gets CONNECTION_REFUSED within `answers_per_second`, before anything is kept or computed for it (`Stats.memory_refused`) |
 | handshakes | a Retry is asked for when they hold an eighth of the ceiling, or `retry_from.octets` if that is less |
 | what the owner can give back | above the ceiling each connection whose owner says it has some (`Beside.spare`) is given one turn, behind all that have one anyway: what just came for those is unread only until then. `Ceiling.Shared.over` says at each turn whether that is still so. Nobody is closed before the last of them had it |
-| closing, the last resort | still above the ceiling, and only down to it, connections are closed with `close_code` for received octets that nobody has read (`Stats.memory_closed`), those with the most first and none with less than 4 KiB. What was written closes nobody |
+| closing, the last resort | still above the ceiling, and only down to it, connections are closed with `close_code` for received octets that nobody has read (`Stats.memory_closed`), those with the most first and none with less than 4 KiB. Nobody, when all that is unread together is less than what is too much: it would not help. What was written closes nobody |
 
 *Why an eighth is not enough.* It would share fairly among clients that give back when the allowance falls. A slow client gives nothing back, so each one more leaves seven eighths of what was free, and some 36 of them would have new clients refused. Hence the
 rule from half on. Held is then only what is not acknowledged, at most the congestion window, which a silent client loses; or what waits for the window; or 16 KiB. Who wants more has to take octets as fast as they come, and then they are not held. An honest

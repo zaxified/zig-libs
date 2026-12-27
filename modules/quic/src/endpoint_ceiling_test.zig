@@ -109,6 +109,13 @@ test "ceiling: the allowance is an eighth of what is neither held nor laid aside
         try testing.expectEqual(own + x[0], e.stats().memory_held);
         try town.audit(e);
     }
+    // What somebody will hold in a moment lowers the allowance, and is no octet in use.
+    shared.soon.store(8 * mib, .monotonic);
+    look(e, r.t.now);
+    try testing.expectEqual(@as(u64, 0), shared.allowance.load(.monotonic));
+    try testing.expect(!shared.over.load(.monotonic));
+    try testing.expectEqual(own, e.stats().memory_held);
+    shared.soon.store(0, .monotonic);
     // The whole is not above it: nobody was closed.
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
     // What its owner holds for it, and what waits there, is of what was laid aside.
@@ -360,9 +367,13 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
     e.rearm(.{ .index = 2, .generation = e.slots[2].generation }, null);
     e.slots[0].c.?.beside.octets += 3 * mib;
     e.slots[0].c.?.beside.unsent += 3 * mib;
-    // The one that is over has its turn first.
-    look(e, r.t.now + 3 * second);
-    look(e, r.t.now + 3 * second);
+    // All that is unread together is not enough: then it is not they who are above the whole, and nobody goes.
+    for (0..3) |i| look(e, r.t.now + 3 * second + i * 20 * ms);
+    try testing.expect(shared.over.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
+    // Now it is.
+    _ = shared.octets.fetchSub(80_000, .monotonic);
+    look(e, r.t.now + 4 * second);
     try testing.expectEqual(@as(u64, 3), e.stats().memory_closed);
     try testing.expect(!e.slots[0].c.?.isOver() and !e.slots[4].c.?.isOver());
     shared.octets.store(0, .monotonic);

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED (the ceiling, not yet released): `Ceiling.Shared.soon`,** octets an owner will need and does not hold yet. They make the allowance smaller, ask nobody and close nobody. And nobody is closed any more when all that is unread together would not bring the endpoint below its ceiling.
 - **2026-12-27** — **ADDED: what an owner lets wait counts against the ceiling.** `Connection.Beside.waiting` (it takes at most half of the 16 KiB laid aside, and the peer gets less credit for it: `Streams.waits`) and `Beside.spare`, what the owner can give back: above the ceiling (`Ceiling.Shared.over`) it has a turn for that before anybody is closed.
   A writer past its allowance is woken by credit of its stream also without pressure; before it could sleep for good.
 - **2026-12-27** — **ADDED: a ceiling on the memory of all connections together,** `quic.endpoint.Config.ceiling` (`quic.endpoint.Ceiling`; null, the default, is none). A connection may hold an eighth of what is free; from half of the

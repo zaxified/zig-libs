@@ -150,6 +150,8 @@ pub const Options = struct {
     ceiling: ?*const Ceiling.Shared = null,
     /// With `ceiling`: octets allocated from the allocator of the connection, if somebody counts them.
     own: ?*const std.atomic.Value(usize) = null,
+    /// With `ceiling`: what handlers will take. Whoever counts for `own` says what is allocated (`Soon.take`).
+    soon: ?*Soon = null,
     /// With `ceiling`: requests rejected for it are added here.
     rejected: ?*std.atomic.Value(u64) = null,
     /// How long a running handler may take none of them while they hold up other streams: `max_unread`
@@ -229,6 +231,61 @@ const waiting_least = 4;
 pub const waiting_aside = 16 * 1024;
 /// What the reader of a body copies before it says that it took it (`http.mux`, `StreamBody.scratch`).
 const reader_piece = 4096;
+/// What handlers will take that were handed over and hold nothing yet: laid aside in `Ceiling.Shared.soon`, for all connections to see.
+/// They wait for a thread, so a thousand connections could begin theirs against the same free octets. It is no octet in use, and lowers
+/// what others may take, nothing else.
+pub const Soon = struct {
+    all: *std.atomic.Value(usize),
+    /// Handed over, and no thread has them yet. With the gate held.
+    queued: usize = 0,
+    queued_n: u32 = 0,
+    /// Of those that run: what they have not taken yet. Handlers' threads take from it (`take`).
+    running: std.atomic.Value(usize) = .init(0),
+    running_n: u32 = 0,
+
+    fn handOver(x: *Soon, n: usize) void {
+        x.queued += n;
+        x.queued_n += 1;
+        _ = x.all.fetchAdd(n, .monotonic);
+    }
+
+    /// Nobody took it.
+    fn takeBack(x: *Soon, n: usize) void {
+        x.queued -= n;
+        x.queued_n -= 1;
+        _ = x.all.fetchSub(n, .monotonic);
+    }
+
+    /// One of them has a thread.
+    fn runs(x: *Soon) void {
+        if (x.queued_n == 0) return;
+        const part = x.queued / x.queued_n;
+        x.queued -= part;
+        x.queued_n -= 1;
+        x.running_n += 1;
+        _ = x.running.fetchAdd(part, .monotonic);
+    }
+
+    /// One of them is over, whatever it took.
+    fn ends(x: *Soon) void {
+        if (x.running_n == 0) return;
+        const is = x.running.load(.monotonic);
+        x.take(if (x.running_n == 1) is else is / x.running_n);
+        x.running_n -= 1;
+    }
+
+    /// So much is held now. Any thread, without the gate.
+    pub fn take(x: *Soon, n: usize) void {
+        var is = x.running.load(.monotonic);
+        while (is != 0) {
+            const part = @min(is, n);
+            is = x.running.cmpxchgWeak(is, is - part, .monotonic, .monotonic) orelse {
+                _ = x.all.fetchSub(part, .monotonic);
+                return;
+            };
+        }
+    }
+};
 /// What a handler takes beside what it leaves, with a `response_buffer_size` of `buffer` (`http.mux`): its writer, that buffer, the
 /// one of the body with what its reader copies, that of the framer, and an arena takes half as much again. Not what it allocates.
 pub fn handlerOwn(buffer: usize) usize {
@@ -403,6 +460,8 @@ pub fn ServerConnection(comptime T: type) type {
         jobs: mux.Jobs(StreamId) = .empty,
         req_index: u32 = 0,
         opts: Options,
+        /// `Options.dispatcher` as it was given. With `Options.soon` the one in `opts` counts what goes there.
+        beneath: mux.Dispatcher,
 
         // ── guarded by the gate ─────────────────────────────────────────────
         /// By id. The owner, who alone changes it, reads it without the gate.
@@ -494,10 +553,18 @@ pub fn ServerConnection(comptime T: type) type {
                 .gpa = gpa,
                 .gate = .init(options.dispatcher),
                 .opts = options,
+                .beneath = d,
                 .most_handlers = d.max_concurrent_handlers,
                 .session = .init(gpa, .server, limits),
                 .body_timeout = options.limits.body_timeout,
             };
+            if (options.ceiling == null) c.opts.soon = null;
+            if (c.opts.soon != null) {
+                const o = &c.opts.dispatcher.?;
+                o.ctx = c;
+                o.spawn = handOver;
+                o.finished = handlerOver;
+            }
             const least = std.math.divCeil(u128, @as(u128, options.write_rate) * options.write_timeout, second) catch unreachable;
             c.window_least = std.math.cast(u64, least) orelse std.math.maxInt(u64);
             if (options.limits.body_rate != 0 and c.body_timeout != 0) c.look_every = std.math.divCeil(u64, c.body_timeout, looks_a_window) catch unreachable;
@@ -514,6 +581,7 @@ pub fn ServerConnection(comptime T: type) type {
             c.leave();
             Core.drain(c);
             std.debug.assert(c.jobs.count() == 0);
+            if (c.opts.soon) |x| std.debug.assert(x.queued_n == 0 and x.running_n == 0 and x.queued == 0 and x.running.load(.monotonic) == 0);
             // `leave` gave their blocks back, and nobody stages for a stream that ended.
             for (c.outs.items) |o| {
                 o.deinit(c.gpa);
@@ -1304,16 +1372,14 @@ pub fn ServerConnection(comptime T: type) type {
             const each = c.stageCap();
             const own = handlerOwn(c.opts.response_buffer_size);
             const held = c.heldNow(q);
+            c.noteBegun();
             if (held +| @min(@as(usize, c.most_handlers) *| each, c.opts.max_staged) +| c.most_handlers *| own <= allowance) {
                 most.* = c.most_handlers;
-                return Core.dispatchReady(c);
+                Core.dispatchReady(c);
+                return c.noteBegun();
             }
             // One by one from here, and none by a handler that returns: that one does not know what is held.
             defer most.* = 0;
-            // Those a handler began meanwhile, at a moment nobody noted.
-            for (c.outs.items) |o| if (o.began == null) if (c.jobs.getPtr(o.id)) |job| if (job.dispatched) {
-                o.began = c.now;
-            };
             while (c.gate.inflight < c.most_handlers) {
                 var promised: usize = each +| own;
                 var past = false;
@@ -1322,7 +1388,9 @@ pub fn ServerConnection(comptime T: type) type {
                     if (c.inPromise(o)) promised += each -| o.held;
                     if (o.began == c.now) promised +|= own;
                 }
-                const within = held +| promised <= allowance;
+                // Within half of the allowance for handlers and their answers nobody asks what the client took: a download it
+                // paused does not hold up its next page.
+                const within = held +| promised <= allowance or c.handlersTake(q, each, own) +| each +| own +| out_record <= allowance / 2;
                 if (!within and (past or c.idles(q))) break;
                 most.* = c.gate.inflight + 1;
                 Core.dispatchReady(c);
@@ -1348,6 +1416,48 @@ pub fn ServerConnection(comptime T: type) type {
         }
 
         /// It runs, and what it may leave has to be counted on.
+        /// When handlers began. As long as some wait for a thread, all that have left nothing count as if they began now: which of
+        /// them wait nobody says, and their first second has not begun.
+        fn noteBegun(c: *Self) void {
+            const wait = if (c.opts.soon) |x| x.queued_n != 0 else false;
+            for (c.outs.items) |o| if (o.began == null or (wait and o.held == 0 and !o.fin)) if (c.jobs.getPtr(o.id)) |job| if (job.dispatched) {
+                o.began = c.now;
+            };
+        }
+
+        /// `Dispatcher.spawn` under a ceiling, for each request that is handed over: also those a handler begins that returns.
+        fn handOver(ctx: ?*anyopaque, task: mux.Task) bool {
+            const c: *Self = @ptrCast(@alignCast(ctx));
+            const x = c.opts.soon.?;
+            const n = c.stageCap() +| handlerOwn(c.opts.response_buffer_size);
+            x.handOver(n);
+            if (c.beneath.spawn(c.beneath.ctx, task)) return true;
+            x.takeBack(n);
+            return false;
+        }
+
+        /// `Dispatcher.finished`, with the gate held.
+        fn handlerOver(ctx: ?*anyopaque) void {
+            const c: *Self = @ptrCast(@alignCast(ctx));
+            c.opts.soon.?.ends();
+            if (c.beneath.finished) |f| f(c.beneath.ctx);
+        }
+
+        /// What the handlers have or may take now, and their answers that the client has not taken.
+        fn handlersTake(c: *Self, q: *const T, each: usize, own: usize) u64 {
+            var sum: u64 = 0;
+            for (c.outs.items) |o| {
+                if (o.over) continue;
+                const job = c.jobs.getPtr(o.id);
+                if (job) |j| if (!j.dispatched) continue;
+                const lies = o.held + if (progressOf(q, o)) |p| p.given -| p.acked else 0;
+                sum +|= out_record +| (if (job != null) own else 0) +| @max(lies, if (c.inPromise(o)) each else 0);
+            }
+            return sum;
+        }
+
+        const out_record = Session.stream_size + @sizeOf(Out) + @sizeOf(mux.Job);
+
         fn inPromise(c: *const Self, o: *const Out) bool {
             const began = o.began orelse return false;
             return !o.over and !o.fin and c.now -| began < promise;
@@ -2290,6 +2400,8 @@ pub fn ServerConnection(comptime T: type) type {
 
         pub fn countRequest(c: *Self) void {
             _ = c.served.fetchAdd(1, .monotonic);
+            // On the handler's thread, with the gate held, before it allocates.
+            if (c.opts.soon) |x| x.runs();
         }
 
         pub fn publishIdle(c: *Self) void {

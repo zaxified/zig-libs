@@ -397,6 +397,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             15 => if (server.ceiling) |x| {
                 const all = if (src.index(2) == 0) 0 else src.index(@intCast(x.octets + x.octets / 8));
                 r.beside.octets.store(all, .monotonic);
+                // And what it will need in a moment.
+                r.beside.soon.store(all *% 31 % (x.octets / 2), .monotonic);
                 // One has some of it, unread in part. The rest nobody has said is its own.
                 const slots = t.hosts[0].workers[src.index(t.o.workers)].e.slots;
                 for (slots) |*s| if (s.c) |c| {
@@ -457,6 +459,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
 
     // Nothing more happens to them, and all of them come to an end. Those that stay go by their timer.
     r.beside.octets.store(0, .monotonic);
+    r.beside.soon.store(0, .monotonic);
     t.o.loss = 0;
     t.o.full = 0;
     if (t.rebinds != 0) mark(.rebound);
