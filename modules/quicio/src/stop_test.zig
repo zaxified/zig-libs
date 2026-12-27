@@ -768,6 +768,17 @@ test "what a worker did in the turn in which it failed is in its figures" {
     try testing.expectEqual(@as(u64, 1), x.middle.stats(0).resets);
 }
 
+test "the figures of a worker are those of its connections, however many turns follow" {
+    var x: World = .{};
+    try x.init(.{});
+    defer x.deinit();
+    const c = world.connection(x.worker(), &x.out[0]);
+    try testing.expect(try x.carries(&x.middle, &x.out[0]));
+    try x.quiet();
+    const s = x.middle.stats(0);
+    inline for (.{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" }) |name| try testing.expectEqual(@field(c.stats, name), @field(s, name));
+}
+
 test "octets of nobody's are counted once, however many turns follow" {
     var x: World = .{};
     try x.init(.{ .takes = true, .out = 0 });

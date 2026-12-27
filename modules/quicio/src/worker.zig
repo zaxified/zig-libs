@@ -1109,8 +1109,12 @@ pub fn Worker(comptime App: type) type {
             // While both of the old sockets are there: what has to be said on the one given up still can be.
             var out: Moved = .{};
             for (w.entries) |slot| if (slot) |entry| {
-                if (entry.done) continue;
                 const c = w.e.get(entry.h).?;
+                if (entry.done) {
+                    // Its close may not have left yet: the socket was full, or this is a call of `App.gone`.
+                    if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local)) w.sayClosed(c);
+                    continue;
+                }
                 const why: ?StayError = blk: {
                     if (!entry.client) break :blk error.NotClient;
                     if (gone) |*g| if (new_current and c.path.local.eql(&g.socket.address()) and !entry.home.eql(&g.socket.address())) {
@@ -1213,7 +1217,6 @@ pub fn Worker(comptime App: type) type {
             const label = to.address();
             const reach: Reach = .of(to);
             for (w.entries) |slot| if (slot) |entry| {
-                if (entry.done) continue;
                 const c = w.e.get(entry.h).?;
                 if (!isAt(from, wildcard, &c.path.local)) continue;
                 const remote = c.path.remote;
@@ -1256,7 +1259,7 @@ pub fn Worker(comptime App: type) type {
                 _ = linux.getsockopt(w.socket.net.handle, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&only), &len);
                 // What the kernel says of a socket on one address is not what was asked: only of a wildcard.
                 options.ip6_only = (if (w.wildcard) only != 0 else w.options.ip6_only orelse false) and Io.net.Ip4Address.fromIp6(address_.ip6) == null;
-            } else options.ip6_only = null;
+            }
             return udpio.Socket.bind(w.shared.io, address_, options);
         }
 

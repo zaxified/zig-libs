@@ -96,8 +96,9 @@ pub const Peer = struct {
     /// Called before the decision, and in each turn.
     trap: ?*const fn (*Peer) void = null,
     drive_trap: ?*const fn (*Peer) void = null,
-    /// At the end of `open`.
+    /// At the end of `open`; in `gone`.
     open_trap: ?*const fn (*Peer) void = null,
+    gone_trap: ?*const fn (*Peer) void = null,
     /// Has finished with each connection as soon as the handshake is done.
     quits: bool = false,
     fail_open: bool = false,
@@ -235,6 +236,7 @@ pub const Peer = struct {
 
     pub fn gone(p: *Peer, s: *Conn) void {
         _ = p.gone_count.fetchAdd(1, .monotonic);
+        if (p.gone_trap) |f| f(p);
         if (s.job) |j| if (j.state.load(.monotonic) != .wrong) j.state.store(.over, .release);
     }
 

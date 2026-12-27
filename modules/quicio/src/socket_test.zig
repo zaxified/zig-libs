@@ -725,6 +725,26 @@ test "sendNonQuic that names no address leaves from where the worker is reached"
         try testing.expectEqualStrings("hello", got[0].data);
         try testing.expectEqual(w.address().getPort(), got[0].from.getPort());
     }
+    // Nor does one that names all of them, whatever the family of the peer.
+    for ([_]quic.Address{ .{ .ip4 = .unspecified(0) }, .{ .ip6 = .unspecified(0) } }) |every| {
+        errdefer std.debug.print("at {any}\n", .{every});
+        var other: Other = .{ .peer = undefined };
+        try other.peer.init();
+        var o = Other.options();
+        o.address = every;
+        if (every == .ip6) o.ip6_only = false;
+        var g: Other.Server = undefined;
+        g.init(testing.allocator, io, (&other)[0..1], o) catch |err| return switch (err) {
+            error.AddressUnavailable, error.AddressFamilyUnsupported => testkit.loopbackSkip("no IPv6 here", .{}),
+            else => err,
+        };
+        defer g.deinit();
+        var sock = try udp();
+        defer sock.close(io);
+        var buffer: [2048]u8 = undefined;
+        try g.workers[0].sendNonQuic(sock.address(), g.workers[0].address(), "hello");
+        try testing.expectEqualStrings("hello", try next(&sock, &buffer));
+    }
 }
 
 /// Runs of `size` octets each, as the kernel would have given them.

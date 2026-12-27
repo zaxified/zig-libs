@@ -196,6 +196,8 @@ test "the socket of a move is for IPv6 only if that was asked for, or the wildca
         // The kernel says "only IPv6" of every socket on one address.
         .{ .at = .{ .ip6 = .loopback(0) }, .only = null, .want = false },
         .{ .at = .{ .ip6 = .loopback(0) }, .only = true, .want = true },
+        // From IPv4 it has said nothing yet.
+        .{ .at = ip4(1), .only = true, .want = true },
     }) |c| {
         errdefer std.debug.print("at {any}, only {?}\n", .{ c.at, c.only });
         var peer: Peer = undefined;
@@ -204,7 +206,7 @@ test "the socket of a move is for IPv6 only if that was asked for, or the wildca
         try app.make(&g, testing.allocator, (&peer)[0..1], .{ .address = c.at, .ip6_only = c.only, .endpoint = app.endpoint(false), .close_ns = 0 });
         defer g.deinit();
         const w = &g.workers[0];
-        _ = try w.move(.{ .address = null });
+        _ = try w.move(.{ .address = if (c.at == .ip4) every6 else null });
         try testing.expectEqual(c.want, onlySix(&w.socket));
         // An IPv4 address all the same.
         _ = try w.move(.{ .address = ip4(1) });
@@ -327,6 +329,12 @@ const Opening = struct {
         p.open_trap = null;
         said = w.move(.{ .address = ip4(2) });
     }
+
+    fn movesAtTheEnd(p: *Peer) void {
+        p.gone_trap = null;
+        p.quits = false;
+        said = w.move(.{ .address = ip4(3) });
+    }
 };
 
 test "a move out of App.open: a connection that is not open yet hears nothing of it, then or later" {
@@ -343,6 +351,33 @@ test "a move out of App.open: a connection that is not open yet hears nothing of
     try x.quiet();
     try testing.expectEqual(root.Moved{ .moved = 2 }, try w.move(.{ .address = ip4(3) }));
     for (x.out[0..2]) |*j| try testing.expectEqual(@as(?root.StayError, null), j.stayed);
+}
+
+test "a move out of App.gone: the connection the App has done with is no reason to keep a socket, and its peer is told" {
+    for ([_]bool{ true, false }) |takes| {
+        errdefer std.debug.print("takes clients: {}\n", .{takes});
+        var x: World = .{};
+        try x.init(.{ .takes = takes, .out = 2 });
+        defer x.deinit();
+        const w = x.worker();
+        const a = w.socket.address();
+        connection(w, &x.out[0]).peer_no_migration = true;
+        _ = try w.move(.{ .address = ip4(2) });
+        try x.until(&x.out[1], proved);
+        try x.quiet();
+        Opening.w = w;
+        x.apps[1].gone_trap = Opening.movesAtTheEnd;
+        x.apps[1].quits = true;
+        x.out[1].link.wake();
+        try x.until(&x.out[1], over);
+        try testing.expectEqual(root.Moved{ .stayed = 1 }, try Opening.said);
+        try testing.expect(w.prior.?.socket.address().eql(&a));
+        try x.until(&x.apps[0], struct {
+            fn f(p: *Peer) bool {
+                return p.gone_count.load(.acquire) == 1;
+            }
+        }.f);
+    }
 }
 
 test "the kept batch: it waits for its own socket while that is there, and gets one more try when it goes" {
@@ -527,6 +562,11 @@ test "on a wildcard a client is answered from the address it asks, wherever else
         var more: [2]app.Job = undefined;
         try x.begin(&x.near, &more[0], at(ip4(2), port));
         try x.begin(&x.near, &more[1], at(if (to.eql(&every4)) ip4(2) else to, w.socket.address().getPort()));
+        // And one that goes elsewhere itself.
+        _ = try x.near.workers[0].move(.{ .address = null });
+        try x.until(&x.in, proved);
+        try testing.expect(try x.carries(&x.near, &x.in));
+        try testing.expectEqual(@as(u64, 0), connection(&x.near.workers[0], &x.in).stats.dropped_address);
     }
 }
 

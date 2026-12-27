@@ -11,7 +11,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   while the other socket went on hearing; `NonQuic.local` was a wildcard at a client on two sockets, and a client that
   had moved to a wildcard answered from the kernel's choice of address, as did a worker on `::ffff:0.0.0.0`;
   `sendNonQuic` refused an address that only the socket before can reach; `Stats.kernel_drops` could go back; `ip6_only`
-  was forgotten by a move from one address to all. A socket on the port of a wildcard one, or a wildcard on the port of
+  was forgotten by a move from one address to all, or from IPv4; the close of a connection that the App had done with
+  was lost if its socket went before it left. A socket on the port of a wildcard one, or a wildcard on the port of
   one that is there, is `InvalidSocket`: the two could not be told apart.
 - **2026-12-27** — **ADDED:** `Options.share_ns`, how long a turn is at each kind of its work while there is more: 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidConfig`. Less is for a loop that
   drives workers beside other work.
