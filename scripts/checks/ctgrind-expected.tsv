@@ -2268,9 +2268,9 @@ minisign	ReleaseFast	open	1	6	2274fa34a60b66b4	1876f3ea9f53cddd
 #    signature publishes (see the slhdsa rows). No minisign branch.
 #  slh_seal 2, slh_open 3 — as `seal` and `open` above: scrypt's ROMix, and for
 #    open the WrongPassword verdict.
-minisign	ReleaseFast	slh_sign	1	6	ed299efa189c4e02	c97199782a08e344
-minisign	ReleaseFast	slh_seal	1	2	ed299efa189c4e02	09659b9c349247dd
-minisign	ReleaseFast	slh_open	1	3	ed299efa189c4e02	113ca73f7d94b1b9
+minisign	ReleaseFast	slh_sign	1	6	344fb7963bed0ac8	c97199782a08e344
+minisign	ReleaseFast	slh_seal	1	2	344fb7963bed0ac8	09659b9c349247dd
+minisign	ReleaseFast	slh_open	1	3	344fb7963bed0ac8	113ca73f7d94b1b9
 # aaa-gate (2026-10-17) — the secrets are the gate's stored SHA-256 fingerprints
 # (tokens, API keys, Basic user:password), tainted in place; the presented value
 # is the client's own and the verdict is public. Each target verifies a good and
