@@ -278,7 +278,7 @@ pub fn Session(comptime T: type) type {
             fail_code: ?u62 = null,
             delivered: bool = false,
 
-            fn held(st: *const Stream) usize {
+            fn heldLen(st: *const Stream) usize {
                 return st.taken.items.len - st.taken_at;
             }
         };
@@ -425,7 +425,7 @@ pub fn Session(comptime T: type) type {
         fn destroy(s: *Self, st: *Stream) void {
             // A priority kept for a head that was never read.
             _ = s.takeUpdate(st.id);
-            s.held -= st.held();
+            s.held -= st.heldLen();
             st.payload.deinit(s.gpa);
             st.taken.deinit(s.gpa);
             st.out.deinit(s.gpa);
@@ -837,7 +837,7 @@ pub fn Session(comptime T: type) type {
         /// What is to be read next: the octets taken aside, else the transport's.
         fn source(s: *Self, q: *T, st: *Stream) Source {
             _ = s;
-            if (st.held() != 0) return .{ .bytes = st.taken.items[st.taken_at..], .fin = st.fin_seen };
+            if (st.heldLen() != 0) return .{ .bytes = st.taken.items[st.taken_at..], .fin = st.fin_seen };
             if (st.fin_seen) return .{ .bytes = "", .fin = true };
             const nothing: Source = .{ .bytes = "", .fin = false };
             if (!st.readable) return nothing;
@@ -859,10 +859,10 @@ pub fn Session(comptime T: type) type {
 
         /// Gives back `n` octets of what `source` returned, with no call of the transport in between.
         fn used(s: *Self, q: *T, st: *Stream, from: Source, n: usize) void {
-            if (st.held() != 0) {
+            if (st.heldLen() != 0) {
                 st.taken_at += n;
                 s.held -= n;
-                if (st.held() == 0) {
+                if (st.heldLen() == 0) {
                     st.taken.clearAndFree(s.gpa);
                     st.taken_at = 0;
                 }
@@ -888,7 +888,7 @@ pub fn Session(comptime T: type) type {
                     st.readable = false;
                     return;
                 }
-                const room = @min(@as(usize, s.limits.max_held_stream) -| st.held(), @as(usize, s.limits.max_held) -| s.held);
+                const room = @min(@as(usize, s.limits.max_held_stream) -| st.heldLen(), @as(usize, s.limits.max_held) -| s.held);
                 if (got.bytes.len > room and !T.caps.per_stream_backpressure)
                     return s.abandonReading(q, st, code.excessive_load);
                 const n = @min(got.bytes.len, room);
@@ -1158,7 +1158,7 @@ pub fn Session(comptime T: type) type {
         fn endReading(s: *Self, q: *T, st: *Stream, clean: bool) void {
             st.read_over = true;
             st.payload.clearAndFree(s.gpa);
-            s.held -= st.held();
+            s.held -= st.heldLen();
             st.taken.clearAndFree(s.gpa);
             st.taken_at = 0;
             if (!clean and s.closed == null and s.limits.qpack_max_table_capacity != 0) {

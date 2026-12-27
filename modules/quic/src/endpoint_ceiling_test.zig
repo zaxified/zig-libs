@@ -35,7 +35,7 @@ fn wide(octets: u64) endpoint.Config {
 }
 
 /// Not the testing allocator, which notes where each of a million chunks came from.
-const quick = [2]?std.mem.Allocator{ std.heap.smp_allocator, std.heap.smp_allocator };
+const quick = [2]?std.mem.Allocator{ std.heap.smp_allocator, std.heap.smp_allocator }; // global-alloc-ok: test only, crowds of 3000 clients
 
 /// Its credit for a whole answer is a drop, so what the server wrote stays with the server.
 const stingy: connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 }, .keep_alive_ms = 5000 };
