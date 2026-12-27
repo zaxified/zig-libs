@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **Faster large answers (server):** what a handler wrote waits in blocks of at most 16 KiB instead of one that grows, so no memory is mapped and unmapped for each answer. An answer of 64 KiB takes a ninth of
+  the time it took; the octets sent are the same, and what was written is still zeroed before a block goes back. A stream with nothing to send keeps no block any more. **ADDED: `Session.sendPart`,** `sendData` for octets that lie in pieces.
 - **2026-12-27** — **Faster check of a field section** (`message.check`, what is read and what is sent), with the same verdict on every section: values are scanned 16 octets at a time, names looked at
   by their length and a table. A request and its answer in `Session` take about a quarter less time.
 - **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was

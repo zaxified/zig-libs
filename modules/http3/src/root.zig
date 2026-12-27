@@ -82,6 +82,7 @@ test {
     _ = @import("client_uni_test.zig");
     _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
+    _ = @import("blocks.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");
     _ = @import("message.zig");

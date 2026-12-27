@@ -1810,6 +1810,12 @@ pub fn Session(comptime T: type) type {
         /// (memory, a stopped stream) is not an error: the call returns how many, and the rest is
         /// for later. `.writable` follows a lack of memory; a stopped stream is told by `.stopped`.
         pub fn sendData(s: *Self, q: *T, id: StreamId, bytes: []const u8, end: bool, now: u64) SendError!usize {
+            return s.sendPart(q, id, bytes, 0, end, now);
+        }
+
+        /// `sendData` for a caller whose octets lie in pieces: `follow` more are behind `bytes`, and come with the next
+        /// call whatever happens. DATA frames are cut as if it were one piece.
+        pub fn sendPart(s: *Self, q: *T, id: StreamId, bytes: []const u8, follow: usize, end: bool, now: u64) SendError!usize {
             s.now = now;
             const st = try s.writing(id);
             if (!st.head_sent) return error.InvalidMessage;
@@ -1818,7 +1824,7 @@ pub fn Session(comptime T: type) type {
             var done: usize = 0;
             while (done < bytes.len and st.out.items.len == 0 and !st.write_over) {
                 if (st.data_left == 0) {
-                    const n = @min(bytes.len - done, data_frame);
+                    const n = @min(bytes.len - done + follow, data_frame);
                     var header: [frame.max_header_len]u8 = undefined;
                     st.out.appendSlice(s.gpa, frame.writeHeader(&header, frame.data, n)) catch |err| {
                         if (done == 0) return err;

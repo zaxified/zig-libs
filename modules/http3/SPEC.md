@@ -219,7 +219,10 @@ handlers and take what the running ones left; send; read bodies; tell waiting ha
 
 **Who touches what.** The owner alone touches the transport and the session. A handler, on its own task, touches its
 request (`http.mux`'s `Job`) and the record of its stream (`Out`): response octets are copied into `Out.staged`, which
-the owner swaps with `Out.sending` and sends without a lock.
+the owner swaps with `Out.sending` and sends without a lock. Both are queues of blocks (`blocks.zig`) that are never moved or
+grown: the first of 2 KiB, each next one twice as large, 16 KiB with its header at most (only a head has to lie in one piece, and may need a larger one).
+A block goes back as soon as the transport has its octets, so a stream with nothing to send holds none, and an idle connection neither.
+What the client gets does not show the blocks: DATA frames are cut as if the octets lay in one piece (`Session.sendPart`).
 
 | Lock | Taken by | Never held while |
 |---|---|---|
@@ -393,7 +396,7 @@ five rounds. Measured 2026-12-23 **on a busy machine**; what one event costs is 
 copies into the transport's send buffer and pays for the stream state and frames of `quic.streams`, which over TCP are the
 kernel's work and are not in the HTTP/2 number. An earlier run on the same machine, in
 which three of the HTTP/2 rows were slower too, gave 7.6, 9.8, 185 and 1.06 us: read no more than the order of size from
-one row. What the profile of that run says: the 64 KiB row is mostly page faults (backlog); of a push 60 % was `drive`
+one row. What the profile of that run says: the 64 KiB row was mostly page faults (over since 2026-12-27: blocks of 32 KiB and more were mapped anew for each response); of a push 60 % was `drive`
 itself; GET and POST have no single place that stands out (decoding and checking the head about a fifth, sending the
 head 11 to 15 %).
 
@@ -1000,11 +1003,6 @@ over a kernel's QUIC sockets has to answer these.
 
 - Figures of one connection for the handler of a request (round trip, window): a worker would have to hand them over (S, server); the client's `stats` has no transport figures (S).
 
-- **Large responses cost mostly page faults** (2026-12-23): of the time of a 64 KiB response 66 % went to the kernel
-  (28 % under the growing of the staging block, 17 % under `sendData`, 14 % under `drive`), because a stream's staging
-  block above 32 KiB is mapped and given back for each response: `std.heap.smp_allocator` passes such sizes on. Blocks
-  the connection keeps while it is busy, or a chain of small ones, would end that. Keeping blocks needs a decision
-  first: how much memory a connection may hold when it has nothing to send.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are

@@ -37,6 +37,7 @@ const session = @import("session.zig");
 const varint = @import("quic").varint;
 const code = @import("error_code.zig");
 const wipe = @import("wipe.zig");
+const Blocks = @import("blocks.zig").Blocks;
 
 const mux = http.mux;
 const hpack = http.hpack;
@@ -208,7 +209,7 @@ pub const turn_octets = 256 * 1024;
 const piece = 16 * 1024;
 /// How often in a window of `Limits.body_rate` it is looked whether somebody waits for the body.
 const looks_a_window = 16;
-/// The first block of a response: a head and a short body.
+/// The first block of a response, at least: a head and a short body.
 const first_block = 2 * 1024;
 /// Fields of a response head: 32 of a handler and the server's own, or those of its own answers.
 const max_head_fields = 48;
@@ -232,7 +233,7 @@ pub fn ServerConnection(comptime T: type) type {
             /// Interim heads in the form of `pack`, one behind the other.
             interim: std.ArrayList(u8) = .empty,
             /// The head in the form of `pack`, `head_len` octets of it, then body octets.
-            staged: std.ArrayList(u8) = .empty,
+            staged: Blocks = .{},
             head_len: usize = 0,
             has_head: bool = false,
             /// The trailers, in the same form.
@@ -263,10 +264,9 @@ pub fn ServerConnection(comptime T: type) type {
             request_over: bool = false,
 
             // ── the owner's ─────────────────────────────────────────────────
-            /// What was staged and goes out now; `sent` octets of it have.
-            sending: std.ArrayList(u8) = .empty,
+            /// What was staged and goes out now: what the transport took is dropped.
+            sending: Blocks = .{},
             send_interim: std.ArrayList(u8) = .empty,
-            sent: usize = 0,
             send_head: usize = 0,
             send_tail: std.ArrayList(u8) = .empty,
             send_fin: bool = false,
@@ -317,11 +317,12 @@ pub fn ServerConnection(comptime T: type) type {
                     d.out.deinit(gpa);
                     gpa.destroy(d);
                 }
-                for ([_]*std.ArrayList(u8){ &o.interim, &o.staged, &o.tail, &o.send_interim, &o.sending, &o.send_tail }) |b| wipe.release(gpa, b);
+                for ([_]*std.ArrayList(u8){ &o.interim, &o.tail, &o.send_interim, &o.send_tail }) |b| wipe.release(gpa, b);
+                for ([_]*Blocks{ &o.staged, &o.sending }) |b| b.release(gpa);
             }
 
             fn waits(o: *const Out) bool {
-                return o.sent < o.sending.items.len;
+                return o.sending.len != 0;
             }
 
             /// Something is left to give to the session.
@@ -983,9 +984,8 @@ pub fn ServerConnection(comptime T: type) type {
             o.unread_since = null;
             o.watch = null;
             wipe.release(c.gpa, &o.send_interim);
-            wipe.release(c.gpa, &o.sending);
+            o.sending.release(c.gpa);
             wipe.release(c.gpa, &o.send_tail);
-            o.sent = 0;
             c.gate.lock();
             defer c.gate.unlock();
             c.end(o);
@@ -1011,9 +1011,9 @@ pub fn ServerConnection(comptime T: type) type {
             o.ended = true;
             o.dirty = false;
             if (o.dg) |d| d.out.clear(c.gpa);
-            const staged = o.interim.items.len + o.staged.items.len + o.tail.items.len;
+            const staged = o.interim.items.len + o.staged.len + o.tail.items.len;
             wipe.release(c.gpa, &o.interim);
-            wipe.release(c.gpa, &o.staged);
+            o.staged.release(c.gpa);
             wipe.release(c.gpa, &o.tail);
             c.unhold(o, staged);
         }
@@ -1052,7 +1052,7 @@ pub fn ServerConnection(comptime T: type) type {
                 any = true;
                 o.dirty = false;
                 std.mem.swap(std.ArrayList(u8), &o.interim, &o.send_interim);
-                std.mem.swap(std.ArrayList(u8), &o.staged, &o.sending);
+                std.mem.swap(Blocks, &o.staged, &o.sending);
                 std.mem.swap(std.ArrayList(u8), &o.tail, &o.send_tail);
                 o.send_head = o.head_len;
                 o.head_len = 0;
@@ -1072,11 +1072,6 @@ pub fn ServerConnection(comptime T: type) type {
                     c.unhold(o, o.taken);
                     o.taken = 0;
                     freed = true;
-                }
-                // Blocks are kept for a handler that goes on, not for a stream that is done or quiet.
-                if (o.staged.items.len == 0 and !o.waits() and (o.fin or o.detached)) {
-                    wipe.release(c.gpa, &o.staged);
-                    wipe.release(c.gpa, &o.sending);
                 }
             }
             if (freed) for (c.outs.items) |o| {
@@ -1164,40 +1159,40 @@ pub fn ServerConnection(comptime T: type) type {
                 wipe.release(c.gpa, &o.send_interim);
             }
             if (o.send_head != 0) {
-                const alone = o.sending.items.len == o.send_head;
+                const alone = o.sending.len == o.send_head;
                 // Datagrams go behind the head and before the end, so the end waits for them.
                 const last = alone and o.send_fin and o.send_tail.items.len == 0 and !c.hasDatagrams(o);
                 var fields: [max_head_fields]qpack.Field = undefined;
-                const list = unpack(o.sending.items[0..o.send_head], &fields);
+                const list = unpack(o.sending.front()[0..o.send_head], &fields);
                 c.session.sendHead(q, sid, list, last, c.now) catch |err| return c.refused(q, o, err);
                 o.head_given = true;
-                o.sent = o.send_head;
                 o.taken += o.send_head;
+                budget.* -|= o.send_head;
+                o.sending.drop(c.gpa, o.send_head);
                 o.send_head = 0;
-                budget.* -|= o.sent;
                 if (last) return finished(o);
             }
             if (o.send_fin and o.head_given) c.drainBeforeEnd(q, o);
-            const rest_of = o.sending.items[o.sent..];
             const incremental = if (c.session.priorityOf(sid)) |p| p.incremental else false;
-            const offer = @min(rest_of.len, @max(1, budget.*), if (incremental) piece else rest_of.len);
-            const last = offer == rest_of.len and o.send_fin and o.send_tail.items.len == 0;
-            if (offer != 0 or last) {
-                const n = c.session.sendData(q, sid, rest_of[0..offer], last, c.now) catch |err| return c.refused(q, o, err);
-                o.sent += n;
+            const offer = @min(o.sending.len, @max(1, budget.*), if (incremental) piece else o.sending.len);
+            const last = offer == o.sending.len and o.send_fin and o.send_tail.items.len == 0;
+            var left = offer;
+            while (left != 0 or last) {
+                const front = o.sending.front();
+                const part = front[0..@min(front.len, left)];
+                left -= part.len;
+                const n = c.session.sendPart(q, sid, part, left, last and left == 0, c.now) catch |err| return c.refused(q, o, err);
                 o.taken += n;
                 budget.* -|= n;
-                if (n < offer) {
+                o.sending.drop(c.gpa, n);
+                if (n < part.len) {
                     o.blocked = true;
                     return;
                 }
-                if (last) return finished(o);
+                if (left == 0) break;
             }
+            if (last) return finished(o);
             if (o.waits()) return;
-            // All of it went: the block is clean for the next handover.
-            wipe.zero(o.sending.items);
-            o.sending.clearRetainingCapacity();
-            o.sent = 0;
             // More may have been staged behind it.
             c.look = true;
             if (o.send_tail.items.len == 0) return;
@@ -1211,9 +1206,7 @@ pub fn ServerConnection(comptime T: type) type {
 
         fn finished(o: *Out) void {
             o.fin_given = true;
-            wipe.zero(o.sending.items);
-            o.sending.clearRetainingCapacity();
-            o.sent = 0;
+            std.debug.assert(!o.waits());
         }
 
         /// The session does not take a part of a response.
@@ -1712,15 +1705,15 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// Behind what is staged already. Marks the record, not the owner.
         fn stage(c: *Self, o: *Out, bytes: []const u8) error{OutOfMemory}!void {
-            // A response left open gives its block back when it is quiet, zeroed whole: a small one.
-            try wipe.ensureUnused(c.gpa, &o.staged, bytes.len, if (o.detached) 256 else first_block);
-            o.staged.appendSliceAssumeCapacity(bytes);
+            // What is pushed to a response left open is mostly small.
+            try o.staged.append(c.gpa, bytes, if (o.detached) 256 else first_block);
             o.held += bytes.len;
             c.staged_total += bytes.len;
             o.dirty = true;
         }
 
-        fn stageFields(c: *Self, o: *Out, list: *std.ArrayList(u8), fields: []const hpack.Field, least: usize) error{OutOfMemory}!void {
+        /// Null: the head, in one piece behind what is staged.
+        fn stageFields(c: *Self, o: *Out, list: ?*std.ArrayList(u8), fields: []const hpack.Field) error{OutOfMemory}!void {
             var size: usize = 0;
             var count: usize = 0;
             for (fields) |f| {
@@ -1729,8 +1722,9 @@ pub fn ServerConnection(comptime T: type) type {
                 count += 1;
             }
             if (count > max_head_fields) return error.OutOfMemory;
-            try wipe.ensureUnused(c.gpa, list, size, least);
-            for (fields) |f| if (!unwelcome(f)) pack(list, f.name, f.value, f.sensitive);
+            var head: std.ArrayList(u8) = .empty;
+            if (list) |l| try wipe.ensureUnused(c.gpa, l, size) else head = .initBuffer(try o.staged.addOne(c.gpa, size, first_block));
+            for (fields) |f| if (!unwelcome(f)) pack(list orelse &head, f.name, f.value, f.sensitive);
             o.held += size;
             c.staged_total += size;
             o.dirty = true;
@@ -1741,13 +1735,13 @@ pub fn ServerConnection(comptime T: type) type {
             const o = c.find(id) orelse return .gone;
             if (o.ended or o.fin) return .gone;
             const head = !o.has_head;
-            c.stageFields(o, if (head) &o.staged else &o.tail, fields, if (head) first_block else 0) catch {
+            c.stageFields(o, if (head) null else &o.tail, fields) catch {
                 c.fail(o, code.internal_error);
                 return .gone;
             };
             if (head) {
                 o.has_head = true;
-                o.head_len = o.staged.items.len;
+                o.head_len = o.staged.len;
             }
             o.fin = last;
             c.mark();
@@ -1758,7 +1752,7 @@ pub fn ServerConnection(comptime T: type) type {
             if (c.gate.gone.load(.acquire)) return .closed;
             const o = c.find(id) orelse return .gone;
             if (o.ended) return .gone;
-            c.stageFields(o, &o.interim, fields, 0) catch {
+            c.stageFields(o, &o.interim, fields) catch {
                 c.fail(o, code.internal_error);
                 return .gone;
             };
