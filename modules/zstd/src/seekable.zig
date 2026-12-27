@@ -625,3 +625,14 @@ test "a byte source reads exactly up to its end and refuses beyond" {
     try std.testing.expectError(error.ReadFailed, src.readAt(buf[0..0], 11));
     try std.testing.expectEqual(@as(u64, 10), try src.length());
 }
+
+test "a table of one frame too many is corrupt, of the most there may be only too long" {
+    for ([_]u32{ max_frames, max_frames + 1 }) |num| {
+        var foot: [footer_size]u8 = undefined;
+        std.mem.writeInt(u32, foot[0..4], num, .little);
+        foot[4] = 0;
+        std.mem.writeInt(u32, foot[5..9], magic_number, .little);
+        const want: ReadError = if (num > max_frames) error.CorruptionDetected else error.SeekableIO;
+        try std.testing.expectError(want, SeekTable.load(std.testing.allocator, .{ .bytes = &foot }));
+    }
+}
