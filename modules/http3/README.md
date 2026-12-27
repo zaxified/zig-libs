@@ -285,7 +285,7 @@ threads, who frees what, and what one client can take from the others.
 `stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
-(lost to a socket buffer that was too small).
+(lost to a socket buffer that was too small). `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
 
 **Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:
 
@@ -388,6 +388,19 @@ until it has proved an address, which it has to within another `connections.hand
 A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
 client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.
 In a handler `server.peerOf(req)` has that token, the name the client asked for (SNI), its certificate and the cipher suite.
+
+And `server.connectionInfo(req)` has the figures of the request's connection, read by its worker during the call:
+
+```zig
+// In a handler, `server` from its context. Null: another protocol, or the connection is gone.
+if (try server.connectionInfo(req)) |info| if (info.rtt) |rtt| {
+    // Nanoseconds. A slow path gets the small picture.
+    if (rtt.smoothed > 200 * std.time.ns_per_ms) return sendSmall(rw);
+};
+```
+
+The handler waits one turn of the worker for it, and a handler that does not ask pays nothing. They are figures of
+the whole connection (the other requests on it count too) and hold numbers only.
 
 ## A server over your own transport
 

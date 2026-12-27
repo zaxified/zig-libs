@@ -39,6 +39,7 @@ const code = @import("error_code.zig");
 const wipe = @import("wipe.zig");
 
 const mux = http.mux;
+const ConnectionInfo = @import("quic").connection.Info;
 const hpack = http.hpack;
 const Allocator = std.mem.Allocator;
 const Priority = transport.Priority;
@@ -389,6 +390,10 @@ pub fn ServerConnection(comptime T: type) type {
         dg_seq: u64 = 0,
         /// Some record has datagrams to send.
         dg_waiting: bool = false,
+        /// A handler has asked for the figures of the connection; the rounds answered; the last answer.
+        info_asked: bool = false,
+        info_round: u32 = 0,
+        info: ConnectionInfo = undefined,
 
         want: std.atomic.Value(bool) = .init(false),
         is_idle: std.atomic.Value(bool) = .init(true),
@@ -532,7 +537,7 @@ pub fn ServerConnection(comptime T: type) type {
             while (!c.left) {
                 var progress = c.takeEvents(q);
                 if (c.left) break;
-                progress = c.exchange() or progress;
+                progress = c.exchange(q) or progress;
                 // Half of it is kept for bodies while there are any: a response written faster than
                 // this comes round would leave them nothing, turn after turn.
                 const kept = if (c.bringsBody()) budget / 2 else 0;
@@ -668,6 +673,65 @@ pub fn ServerConnection(comptime T: type) type {
             d.* = .{};
             o.dg = d;
             return d;
+        }
+
+        /// For a handler of the request `req`, which this connection serves, on its own task: round trip,
+        /// window and counters of the connection, as the owner read them during this call. They are of the
+        /// whole connection, so the other requests on it are in them. Waits for a turn of the owner.
+        ///
+        /// Null: not a request over HTTP/3, a transport without figures, the connection is gone, or
+        /// `Dispatcher.stall_timeout_ms` went by without a turn. So a handler that runs on the thread that
+        /// drives waits for itself, as a read of the body would, and gets null after that time (with
+        /// `Dispatcher.io` or without the timeout: never).
+        pub fn infoOf(req: *const http.Server.Request) error{Canceled}!?ConnectionInfo {
+            if (comptime !@hasDecl(T, "info")) return null;
+            if (req.protocol != .h3) return null;
+            const live = req.h2_live orelse return null;
+            const c: *Self = @ptrCast(@alignCast(live.ctx));
+            return c.awaitInfo();
+        }
+
+        /// `infoOf` for a task that has no request: both halves, and the wait between them.
+        pub fn awaitInfo(c: *Self) error{Canceled}!?ConnectionInfo {
+            if (comptime !@hasDecl(T, "info")) return null;
+            const asked = c.askInfo() orelse return null;
+            var stall: mux.Gate.Stall = .{};
+            while (true) switch (c.takeInfo(asked)) {
+                .info => |info| return info,
+                .gone => return null,
+                .wait => |seen| c.gate.wait(seen, &stall) catch |err| return switch (err) {
+                    error.Closed, error.Stalled => null,
+                    error.Canceled => error.Canceled,
+                },
+            };
+        }
+
+        /// The first half of `awaitInfo`: notes the question and wakes the owner. What to hand to `takeInfo`;
+        /// null when the connection is gone. Any task.
+        pub fn askInfo(c: *Self) ?u32 {
+            c.gate.lock();
+            defer c.gate.unlock();
+            if (c.gate.gone.load(.acquire)) return null;
+            c.info_asked = true;
+            c.mark();
+            return c.info_round;
+        }
+
+        pub const InfoNow = union(enum) {
+            /// Read by the owner after the question.
+            info: ConnectionInfo,
+            gone,
+            /// Not yet: a ticket for `Gate.wait`.
+            wait: u32,
+        };
+
+        /// The second half: the answer to the question `asked`, if it is there.
+        pub fn takeInfo(c: *Self, asked: u32) InfoNow {
+            c.gate.lock();
+            defer c.gate.unlock();
+            if (c.gate.gone.load(.acquire)) return .gone;
+            if (c.info_round != asked) return .{ .info = c.info };
+            return .{ .wait = c.gate.ticket() };
         }
 
         /// The datagrams of the request `req`, which this connection serves: an extended CONNECT other than a
@@ -1027,7 +1091,7 @@ pub fn ServerConnection(comptime T: type) type {
         // ── between the handlers and the owner ──────────────────────────────
 
         /// Starts handlers, and takes what the running ones left.
-        fn exchange(c: *Self) bool {
+        fn exchange(c: *Self, q: *const T) bool {
             if (!c.dispatch_due and !c.look and !c.want.load(.acquire)) return false;
             c.gate.lock();
             defer c.gate.unlock();
@@ -1035,6 +1099,12 @@ pub fn ServerConnection(comptime T: type) type {
             c.dispatch_due = false;
             c.look = false;
             c.want.store(false, .release);
+            if (comptime @hasDecl(T, "info")) if (c.info_asked) {
+                c.info_asked = false;
+                c.info = q.info();
+                c.info_round +%= 1;
+                c.gate.announce();
+            };
             // A request that could not be served, for want of memory, leaves without a word.
             if (c.retired) for (c.outs.items) |o| {
                 if (o.fin or o.ended or o.detached or o.over or c.jobs.contains(o.id)) continue;

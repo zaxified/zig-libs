@@ -180,6 +180,20 @@ pub const InitError = error{
     Unexpected,
 };
 
+/// Figures of the transport, summed over the workers and all their connections, closed ones too; they only
+/// grow. A worker writes them at its turns, so a sum read meanwhile may be a turn behind in some of them.
+/// No round trip time: it is one connection's (RFC 9002), and a sum or a mean of them says nothing.
+pub const Traffic = struct {
+    /// Packets, and their octets of UDP payload. `lost` is by loss recovery's verdict.
+    sent: u64 = 0,
+    received: u64 = 0,
+    lost: u64 = 0,
+    octets_sent: u64 = 0,
+    octets_received: u64 = 0,
+    /// Datagrams lost before they were read, because a socket's buffer was full.
+    kernel_drops: u64 = 0,
+};
+
 /// Counts since the start; `connections` and `waiting` are how it stands now.
 pub const Stats = struct {
     connections: u64 = 0,
@@ -194,6 +208,7 @@ pub const Stats = struct {
     fallbacks: u64 = 0,
     /// Sent once more: the server had not begun with it, or wanted it after the handshake (425).
     repeated: u64 = 0,
+    transport: Traffic = .{},
 };
 
 /// What an engine is given. Everything in it outlives the engine.

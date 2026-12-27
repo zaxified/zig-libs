@@ -91,6 +91,10 @@ pub const Carrier = struct {
         return t.c.alpn();
     }
 
+    pub fn info(t: *const Carrier) quic.connection.Info {
+        return t.c.info();
+    }
+
     pub fn peer(t: *const Carrier) ?transport.Address {
         return t.c.peer();
     }

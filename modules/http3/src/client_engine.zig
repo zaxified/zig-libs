@@ -286,6 +286,16 @@ pub const Engine = struct {
             s.resumed += c.resumed.load(.monotonic);
             s.early += c.early.load(.monotonic);
         }
+        for (0..e.apps.len) |i| {
+            const w = e.group.stats(i);
+            const t = &s.transport;
+            t.sent += w.packets_sent;
+            t.received += w.packets_received;
+            t.lost += w.packets_lost;
+            t.octets_sent += w.octets_sent;
+            t.octets_received += w.octets_received;
+            t.kernel_drops += w.kernel_drops;
+        }
         return s;
     }
 };

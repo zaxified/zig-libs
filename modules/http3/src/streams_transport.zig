@@ -54,6 +54,12 @@ pub const StreamsTransport = struct {
     datagram_out: [64]u8 = undefined,
     datagram_out_len: usize = 0,
     datagrams_sent: u32 = 0,
+    /// What `info` says: a test writes it.
+    figures: quic.connection.Info = .{ .rtt = null, .congestion_window = 0, .bytes_in_flight = 0, .slow_start_threshold = null, .max_datagram = 1200, .stats = .{} },
+
+    pub fn info(t: *const StreamsTransport) quic.connection.Info {
+        return t.figures;
+    }
 
     pub const Pair = PairOf;
     pub const Config = Options;
