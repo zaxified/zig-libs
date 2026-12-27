@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — SPEC has a section "Performance": the server side measured against nghttp3 1.20.0, 0.20 to 1.09 times its time in `Session`.
 - **2026-12-27** — One block for the headers of all DATA frames a `sendData` writes, not one for each: an answer of 64 KiB in `Session` takes about 4 % less time.
 - **2026-12-27** — **Faster large answers (server):** what a handler wrote waits in blocks of at most 16 KiB instead of one that grows, so no memory is mapped and unmapped for each answer. An answer of 64 KiB takes a ninth of
   the time it took; the octets sent are the same, and what was written is still zeroed before a block goes back. A stream with nothing to send keeps no block any more. **ADDED: `Session.sendPart`,** `sendData` for octets that lie in pieces.
