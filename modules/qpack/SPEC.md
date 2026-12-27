@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-23 · mutation 2026-12-23 (261/277, 16 eq) · src c1f01ad7509da066
 
-**Hardening:** fuzz 2026-12-23 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors)
+**Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors)
 
 **Performance:** ref 0.41–0.91× litespeedtech/ls-qpack 2.7.1 · fastest ? (measured 2026-12-27)
 
