@@ -1039,6 +1039,21 @@ fn awaited(r: anytype, id: transport.StreamId) !void {
     }
 }
 
+/// Lets time pass, `ns` at most, until the request `id` is over whose handler waits for octets. What moves for one handler
+/// wakes the others as well, and one that has not got to run since does not wait: its clock stands, and time must not
+/// jump past it.
+fn starved(r: anytype, id: transport.StreamId, ns: u64) !void {
+    const end = r.h.now + ns;
+    while (r.h.now < end) {
+        const o = r.conn.find(@backingInt(id)) orelse break;
+        if (o.over) break;
+        try awaited(r, id);
+        try ticks(r, id, second);
+    }
+    // The client hears of it.
+    for (0..5) |_| _ = try r.turn();
+}
+
 const span = 16 * second;
 
 /// Ten octets a second over sixteen seconds: 160 in a window.
@@ -1146,7 +1161,12 @@ test "body_rate: no clock while the handler does something else, nor while octet
         if (other) |x| {
             try r.until(&p.entered, 2);
             try r.send(x, &body, false);
-            // Now this one waits, and the other's octets are in the way.
+            // Now this one waits, and the other's octets are in the way, once enough of them are here.
+            const w: harness.Watchdog = .start();
+            while (!r.conn.find(@backingInt(x)).?.held_back) {
+                try r.within(&w);
+                _ = try r.turn();
+            }
             p.go.store(true, .release);
             try awaited(&r, id);
         }
@@ -1159,16 +1179,15 @@ test "body_rate: no clock while the handler does something else, nor while octet
             p.free.store(true, .release);
             // It wants more than it will get, so it is late as well.
             try awaited(&r, x);
-        } else {
-            p.go.store(true, .release);
-            try awaited(&r, id);
-        }
+        } else p.go.store(true, .release);
+        try awaited(&r, id);
         const from = r.h.now;
-        while (lost(r.seen(id)) == null and r.h.now < from + 3 * span) try ticks(&r, id, second);
+        try starved(&r, id, 3 * span);
         try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
-        // With the other in its way it had a look in every sixteenth, none of which counted.
-        try testing.expect(r.h.now - from >= span and r.h.now - from <= span + 2 * second);
-        if (other) |x| try ticks(&r, x, 2 * span);
+        // With the other in its way it had a look in every sixteenth, none of which counted. Each time the handler is slow
+        // to wait again costs one more.
+        try testing.expect(r.h.now - from >= span and r.h.now - from <= span + span / 2);
+        if (other) |x| try starved(&r, x, 3 * span);
         try r.run();
         try r.empty();
     };
@@ -1222,8 +1241,9 @@ test "body_rate: a request that waits for a handler does not stop the clock of t
             try r.send(drips, "x", false);
             try awaited(&r, drips);
             try ticks(&r, drips, span / 2);
-            if (lost(r.seen(silent)) != null) break;
+            if (lost(r.seen(silent)) != null or lost(r.seen(drips)) != null) break;
         }
+        try starved(&r, silent, 2 * span);
         // First the one that waits is turned away, for those octets are not enough for all that hold it up.
         try testing.expectEqual(@as(?u62, code.request_rejected), lost(r.seen(waits)));
         try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(silent)));
