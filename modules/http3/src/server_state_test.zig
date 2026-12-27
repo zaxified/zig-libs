@@ -1039,6 +1039,21 @@ fn awaited(r: anytype, id: transport.StreamId) !void {
     }
 }
 
+/// Lets time pass, `ns` at most, until the request `id` is over whose handler waits for octets. What moves for one handler
+/// wakes the others as well, and one that has not got to run since does not wait: its clock stands, and time must not
+/// jump past it.
+fn starved(r: anytype, id: transport.StreamId, ns: u64) !void {
+    const end = r.h.now + ns;
+    while (r.h.now < end) {
+        const o = r.conn.find(@backingInt(id)) orelse break;
+        if (o.over) break;
+        try awaited(r, id);
+        try ticks(r, id, second);
+    }
+    // The client hears of it.
+    for (0..5) |_| _ = try r.turn();
+}
+
 const span = 16 * second;
 
 /// Ten octets a second over sixteen seconds: 160 in a window.
@@ -1062,9 +1077,15 @@ test "body_rate: a body has to bring that much in every window, collected or rea
         const id = try r.request(&postTo("/up"), false);
         for (0..5) |_| _ = try r.turn();
         if (streamed) try awaited(&r, id);
-        // Twice enough, the first time as one piece and the second in two; then as many as the case says.
+        // Twice enough, the first time as one piece and the second in two; then as many as the case says. The edge is
+        // tried with a collected body only. Where a handler on its own thread reads, a look may find it not yet waiting
+        // and the window ends a sixteenth later, with other pieces in it: there each piece is a whole window's worth, or
+        // a quarter of one.
+        const piece: usize = if (octets == 160) 160 else 40;
         for ([_][2]usize{ .{ 160, 0 }, .{ 1, 159 }, .{ 1, octets - 1 } }) |parts| {
-            for (parts) |n| {
+            for (parts) |exact| {
+                const n = if (streamed) piece else exact;
+                if (streamed and lost(r.seen(id)) != null) break;
                 try r.send(id, body[0..n], false);
                 if (streamed) try awaited(&r, id);
                 try ticks(&r, id, span / 2);
@@ -1074,10 +1095,20 @@ test "body_rate: a body has to bring that much in every window, collected or rea
         if (octets == 160) {
             try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
             // One that brings nothing from here is late a window later, not before.
-            try ticks(&r, id, span - second);
-            try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
-            try ticks(&r, id, second);
+            if (!streamed) {
+                try ticks(&r, id, span - second);
+                try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+                try ticks(&r, id, second);
+            }
         }
+        // A window that the handler's thread made longer ends later, and time that jumps past a handler that is not
+        // waiting yet ends none: a second at a time from here, the handler waiting at the start of each.
+        if (streamed) for (0..4 * span / second) |_| {
+            const out = r.conn.find(@backingInt(id)) orelse break;
+            if (out.over) break;
+            try awaited(&r, id);
+            try ticks(&r, id, second);
+        };
         try r.run();
         try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
         try testing.expectEqual(@as(u32, @intFromBool(streamed)), p.failed.load(.acquire));
@@ -1130,7 +1161,12 @@ test "body_rate: no clock while the handler does something else, nor while octet
         if (other) |x| {
             try r.until(&p.entered, 2);
             try r.send(x, &body, false);
-            // Now this one waits, and the other's octets are in the way.
+            // Now this one waits, and the other's octets are in the way, once enough of them are here.
+            const w: harness.Watchdog = .start();
+            while (!r.conn.find(@backingInt(x)).?.held_back) {
+                try r.within(&w);
+                _ = try r.turn();
+            }
             p.go.store(true, .release);
             try awaited(&r, id);
         }
@@ -1143,16 +1179,15 @@ test "body_rate: no clock while the handler does something else, nor while octet
             p.free.store(true, .release);
             // It wants more than it will get, so it is late as well.
             try awaited(&r, x);
-        } else {
-            p.go.store(true, .release);
-            try awaited(&r, id);
-        }
+        } else p.go.store(true, .release);
+        try awaited(&r, id);
         const from = r.h.now;
-        while (lost(r.seen(id)) == null and r.h.now < from + 3 * span) try ticks(&r, id, second);
+        try starved(&r, id, 3 * span);
         try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
-        // With the other in its way it had a look in every sixteenth, none of which counted.
-        try testing.expect(r.h.now - from >= span and r.h.now - from <= span + 2 * second);
-        if (other) |x| try ticks(&r, x, 2 * span);
+        // With the other in its way it had a look in every sixteenth, none of which counted. Each time the handler is slow
+        // to wait again costs one more.
+        try testing.expect(r.h.now - from >= span and r.h.now - from <= span + span / 2);
+        if (other) |x| try starved(&r, x, 3 * span);
         try r.run();
         try r.empty();
     };
@@ -1206,11 +1241,197 @@ test "body_rate: a request that waits for a handler does not stop the clock of t
             try r.send(drips, "x", false);
             try awaited(&r, drips);
             try ticks(&r, drips, span / 2);
-            if (lost(r.seen(silent)) != null) break;
+            if (lost(r.seen(silent)) != null or lost(r.seen(drips)) != null) break;
         }
+        try starved(&r, silent, 2 * span);
         // First the one that waits is turned away, for those octets are not enough for all that hold it up.
         try testing.expectEqual(@as(?u62, code.request_rejected), lost(r.seen(waits)));
         try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(silent)));
+    }
+}
+
+// The look comes right after the octets were handed out, before a handler took them: no handler seems to wait then, and
+// the clock of the request that does wait must not begin anew for it.
+test "body_rate: an octet now and then for every handler that waits keeps none of them" {
+    const T = StreamsTransport;
+    for ([_]u32{ 2, 1 }) |handlers| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        o.stream_request = always;
+        o.max_unread_stream = 1000;
+        try r.init(.{ .options = o, .threads = true, .client = patient, .max_handlers = handlers });
+        defer r.deinit();
+        var drips: [2]transport.StreamId = undefined;
+        for (drips[0..handlers]) |*id| {
+            id.* = try r.request(&postTo("/up"), false);
+            try awaited(&r, id.*);
+        }
+        // No handler is left for this one, and it has more than there is a place for.
+        const waits = try r.request(&postTo("/up"), false);
+        const body: [2000]u8 = @splat('b');
+        try r.send(waits, &body, false);
+        // Ten minutes, an octet for each every eight seconds, all in one turn.
+        for (0..75) |_| {
+            for (drips[0..handlers]) |id| try r.send(id, "x", false);
+            for (drips[0..handlers]) |id| try awaited(&r, id);
+            try ticks(&r, drips[0], span / 2);
+            if (lost(r.seen(drips[0])) != null) break;
+        }
+        try testing.expectEqual(@as(?u62, code.request_rejected), lost(r.seen(waits)));
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(drips[0])));
+    }
+}
+
+// An excuse that each octet renews would let the slow body live for as long as the good one keeps the waiting request
+// fed, and with it hold its handler.
+test "body_rate: one body at the rate does not keep another that dribbles beside a request that waits" {
+    const T = StreamsTransport;
+    for ([_]bool{ false, true }) |with_waiting| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        o.stream_request = always;
+        o.max_unread_stream = 1000;
+        try r.init(.{ .options = o, .threads = true, .client = patient, .max_handlers = 2 });
+        defer r.deinit();
+        const good = try r.request(&postTo("/up"), false);
+        const drips = try r.request(&postTo("/up"), false);
+        try awaited(&r, good);
+        try awaited(&r, drips);
+        const body: [2000]u8 = @splat('b');
+        if (with_waiting) try r.send(try r.request(&postTo("/up"), false), &body, false);
+        for (0..75) |_| {
+            try r.send(good, body[0..100], false);
+            try r.send(drips, "x", false);
+            try awaited(&r, good);
+            try awaited(&r, drips);
+            try ticks(&r, drips, span / 2);
+            if (lost(r.seen(drips)) != null) break;
+        }
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(good)));
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(drips)));
+    }
+}
+
+fn onlyHeld(_: ?*anyopaque, preview: http.mux.RequestPreview) bool {
+    return std.mem.eql(u8, preview.path(), "/hold");
+}
+
+// A collected body has no handler and so no deadline of one: only this clock ends it.
+test "body_rate: a collected body that dribbles ends beside a handler that is busy with a full one" {
+    const T = StreamsTransport;
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Rig(T) = undefined;
+    var o = rated(&p);
+    o.stream_request = onlyHeld;
+    o.max_unread_stream = 1000;
+    try r.init(.{ .options = o, .threads = true, .client = patient, .max_handlers = 2 });
+    defer r.deinit();
+    defer p.free.store(true, .release);
+    const busy = try r.request(&postTo("/hold"), false);
+    try r.until(&p.entered, 1);
+    const body: [2000]u8 = @splat('b');
+    try r.send(busy, &body, false);
+    const drips = try r.request(&postTo("/up"), false);
+    for (0..75) |_| {
+        try r.send(drips, "x", false);
+        try ticks(&r, drips, span / 2);
+        if (lost(r.seen(drips)) != null) break;
+    }
+    try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(drips)));
+}
+
+// The window that does not count now may be the one that is nearly over, and whether the answer had its turn since only
+// a look says.
+test "write_rate: the next look comes soon enough for the other window too, and not over and over" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Rig(StreamsTransport) = undefined;
+    var o = p.options();
+    o.write_rate = 10;
+    o.write_timeout = span;
+    try r.init(.{ .options = o, .client = patient, .config = tight(StreamsTransport) });
+    defer r.deinit();
+    r.h.tick = 0;
+    r.h.end(.client).read = false;
+    const id = try r.request(&to("/60000"), true);
+    try r.run();
+    const out = r.conn.find(@backingInt(id)).?;
+    const now = r.h.now;
+    var w = out.watch.?;
+    w.at = now;
+    w.seen.waits = false;
+    w.own.time = 0;
+    // The other has three seconds left.
+    w.all.time = span - 3 * second;
+    out.watch = w;
+    for (0..3) |_| _ = try r.turn();
+    try testing.expect(!out.watch.?.seen.waits);
+    try testing.expectEqual(@as(?u64, now + 3 * second), r.conn.nextDeadline());
+    // Next to nothing left of it: a sixteenth.
+    out.watch.?.all.time = span - 1;
+    for (0..3) |_| _ = try r.turn();
+    try testing.expectEqual(@as(?u64, now + span / 16), r.conn.nextDeadline());
+}
+
+/// Has the handler of `id` begin to wait while the owner is at work: `on_error` is called in the middle of a turn.
+fn Rouse(comptime T: type) type {
+    return struct {
+        conn: *server.ServerConnection(T),
+        id: transport.StreamId,
+        told: bool = false,
+
+        fn onError(ctx: ?*anyopaque, _: http.Server.ErrorKind, _: ?anyerror, _: u16, _: ?std.Io.net.IpAddress) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.conn.gate.lock();
+            defer s.conn.gate.unlock();
+            s.conn.awaitsBody(@backingInt(s.id), true);
+            s.told = true;
+        }
+    };
+}
+
+// The turn then takes what `awaitsBody` marked, after it had looked at the bodies: the owner must not sleep on that, or
+// the body has no clock.
+test "body_rate: a handler that begins to wait in the middle of a turn has its clock" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var rouse: Rouse(T) = .{ .conn = &r.conn, .id = undefined };
+        var o = rated(&p);
+        o.stream_request = always;
+        o.on_error = Rouse(T).onError;
+        o.on_error_ctx = &rouse;
+        try r.init(.{ .options = o, .client = patient });
+        defer r.deinit();
+        // The handler is begun by hand below, never run.
+        r.auto = false;
+        r.h.tick = 0;
+        rouse.id = try r.request(&postTo("/up"), false);
+        try r.run();
+        const out = r.conn.find(@backingInt(rouse.id)).?;
+        // A look finds nobody waiting: the clock stops.
+        r.h.now += span / 16;
+        try r.run();
+        try testing.expectEqual(@as(?u64, null), out.look_at);
+        // Refused with 431, which `on_error` is told. The client would not send it, knowing the limit.
+        r.h.ses(.client).peer.?.max_field_section_size = std.math.maxInt(u62);
+        const long: [20_000]u8 = @splat('a');
+        _ = try r.request(&(get ++ .{field("x", &long)}), true);
+        const w: harness.Watchdog = .start();
+        while (!rouse.told) {
+            try r.within(&w);
+            _ = try r.h.turn();
+            _ = r.drive();
+        }
+        try r.sound();
+        for (0..3) |_| _ = try r.turn();
+        try testing.expect(out.look_at != null);
     }
 }
 
