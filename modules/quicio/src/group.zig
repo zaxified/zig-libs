@@ -18,7 +18,9 @@ pub const Options = struct {
     /// tells. A port somebody has is `AddressInUse`, also if it is another group's.
     address: ?Address = null,
     /// What each worker's endpoint gets; `max_connections` and the loads are for each of them. `worker`,
-    /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn.
+    /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn. `address_check` has
+    /// to be null: the group has one value for all of its workers, which begins with `retry_from.handshakes` and
+    /// `unproved_factor`, and `Group.setAddressCheck` changes it.
     /// Borrowed is what it points to, until `Group.deinit`.
     endpoint: quic.endpoint.Config,
     /// False: each worker has a port of its own, which the kernel chooses, so `address` has to name
@@ -34,7 +36,8 @@ pub const Options = struct {
     send_buffer: ?u31 = null,
     /// `IPV6_V6ONLY`; null keeps the system's default. Null with `initSockets`: it cannot be changed after `bind`.
     ip6_only: ?bool = null,
-    /// Batches of datagrams for one system call.
+    /// Batches of datagrams for one system call. `gso` off: one call for each datagram that is sent, which costs a server
+    /// under load much of its speed, for drivers that split batches badly.
     gro: bool = true,
     gso: bool = true,
     /// 64 KiB each, for each worker; 1 to 64.
@@ -103,6 +106,8 @@ pub fn Group(comptime App: type) type {
         /// The kernel took the filter.
         steers: bool = false,
         keys: Keys,
+        /// The endpoints read it.
+        address_check: quic.endpoint.AddressCheck.Shared,
         /// Test seam: which thread cannot be made, from 1.
         fail_thread: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
@@ -152,6 +157,7 @@ pub fn Group(comptime App: type) type {
             if (n == 0 or n > 256 or o.receive_slots == 0 or o.receive_slots > udpio.batch_max or
                 (sockets == null and n > 1 and !o.shared_port and o.address.?.getPort() != 0) or
                 (n > 1 and o.shared_port and o.handed == 0)) return error.InvalidConfig;
+            if (o.endpoint.address_check != null) return error.InvalidConfig;
             if (@hasDecl(App, "nonQuic") and o.endpoint.connection.grease) return error.InvalidConfig;
             g.* = .{
                 .gpa = gpa,
@@ -165,6 +171,7 @@ pub fn Group(comptime App: type) type {
                 .workers = &.{},
                 .threads = &.{},
                 .keys = undefined,
+                .address_check = .init(.{ .retry_from = o.endpoint.retry_from.handshakes, .unproved_factor = o.endpoint.unproved_factor }),
             };
             errdefer std.crypto.secureZero(u8, std.mem.asBytes(&g.keys));
             io.randomSecure(std.mem.asBytes(&g.keys)) catch return error.EntropyUnavailable;
@@ -193,6 +200,7 @@ pub fn Group(comptime App: type) type {
             if (e.keys.reset == null) e.keys.reset = &g.keys.reset;
             e.workers = if (together) @intCast(n) else 1;
             e.cid_mask = mask[0];
+            e.address_check = &g.address_check;
 
             var made: usize = 0;
             errdefer for (g.workers[0..made]) |*w| w.deinit();
@@ -367,6 +375,18 @@ pub fn Group(comptime App: type) type {
         /// Any thread: the group stops, and connections do well to begin nothing new.
         pub fn draining(g: *const Self) bool {
             return g.shared.stop_at.load(.acquire) != Shared.never;
+        }
+
+        /// Any thread, at any time: how clients that come from now on have to prove their address, and how much goes there
+        /// before (`quic.endpoint.AddressCheck`). Of those whose first packet is here nothing changes. A worker sees it with the
+        /// next new client. A factor out of its range counts as the nearest that is not.
+        pub fn setAddressCheck(g: *Self, check: quic.endpoint.AddressCheck) void {
+            g.address_check.store(check, .monotonic);
+        }
+
+        /// Any thread: what holds now.
+        pub fn addressCheck(g: *const Self) quic.endpoint.AddressCheck {
+            return g.address_check.load(.monotonic);
         }
 
         /// What the first worker is bound to; with `shared_port` all of them.

@@ -915,6 +915,9 @@ pub const Connection = struct {
     /// PINGs of ours without an answer.
     pings_out: u32 = 0,
     assembling: ?Assembly = null,
+    /// Header blocks (of requests, responses and trailers) that arrived to
+    /// their end. Wraps.
+    blocks: u32 = 0,
     /// last_stream_id from a received / sent GOAWAY.
     goaway_recv: ?u31 = null,
     goaway_sent: ?u31 = null,
@@ -1563,6 +1566,36 @@ pub const Connection = struct {
         }
     }
 
+    /// The peer has begun a header block and not ended it: a part of its first
+    /// frame is here, or CONTINUATION is to follow. Nothing else can come on the
+    /// connection until it ends (§4.3). A part too short to say what frame it
+    /// is does not count, a part of the client's preface does.
+    pub fn blockBegun(c: *const Connection) bool {
+        if (c.assembling != null) return true;
+        const rest = c.recv_buf.items[c.recv_pos..];
+        if (c.preface_pending) return rest.len != 0;
+        if (rest.len < 4) return false;
+        const t = rest[3];
+        return t == @backingInt(FrameType.headers) or t == @backingInt(FrameType.continuation);
+    }
+
+    /// The DATA frame that has begun and is not whole: its stream, and how many
+    /// octets of its data are here, padding not counted. Null: what is not whole
+    /// is another frame, or nothing.
+    pub fn dataBegun(c: *const Connection) ?struct { stream_id: u31, octets: usize } {
+        const rest = c.recv_buf.items[c.recv_pos..];
+        if (c.preface_pending or rest.len < frame_header_len) return null;
+        const h = FrameHeader.decode(rest[0..frame_header_len]);
+        if (h.frame_type != .data) return null;
+        var here = rest.len - frame_header_len;
+        var whole: usize = h.length;
+        if (h.flags & Flags.padded != 0) {
+            whole -|= 1 + @as(usize, if (here == 0) 0 else rest[frame_header_len]);
+            here -|= 1;
+        }
+        return .{ .stream_id = h.stream_id, .octets = @min(here, whole) };
+    }
+
     fn handleFrame(
         c: *Connection,
         h: FrameHeader,
@@ -1576,6 +1609,7 @@ pub const Connection = struct {
             if (h.frame_type != .continuation or h.stream_id != a.stream_id)
                 return c.fail(.connection, h.stream_id, error.ProtocolError);
         }
+        if ((h.frame_type == .headers or h.frame_type == .continuation) and h.flags & Flags.end_headers != 0) c.blocks +%= 1;
         // §3.4: the peer's first frame must be its SETTINGS.
         var handshake_settings = false;
         if (c.first_settings_pending) {
@@ -4451,6 +4485,28 @@ test "mutation run: a frame of the maximum 24-bit length encodes and decodes" {
     const h: FrameHeader = .{ .length = max_allowed_frame_size, .frame_type = .data, .flags = 0, .stream_id = 1 };
     const back = FrameHeader.decode(&(try h.encode()));
     try testing.expect(back.length == max_allowed_frame_size);
+}
+
+test "dataBegun: the octets of a DATA frame that are here, padding not counted, and nothing of any other frame" {
+    const gpa = testing.allocator;
+    for ([_]struct { bytes: []const u8, here: []const ?usize }{
+        .{ .bytes = "\x00\x00\x04\x00\x00\x00\x00\x00\x01abcd", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 1, 2, 3 } },
+        // Its pad length, two octets, two of padding.
+        .{ .bytes = "\x00\x00\x05\x00\x08\x00\x00\x00\x01\x02ab\x00\x00", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 0, 1, 2, 2 } },
+        // More padding than frame.
+        .{ .bytes = "\x00\x00\x03\x00\x08\x00\x00\x00\x01\xffab", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 0, 0 } },
+        .{ .bytes = "\x00\x00\x04\x01\x04\x00\x00\x00\x01abcd", .here = &@as([13]?usize, @splat(null)) },
+    }) |x| {
+        for (x.here, 0..) |here, n| {
+            var c: Connection = .init(gpa, .server, .{});
+            defer c.deinit();
+            c.preface_pending = false;
+            try c.recv_buf.appendSlice(gpa, x.bytes[0..n]);
+            const d = c.dataBegun();
+            try testing.expectEqual(here, if (d) |got| got.octets else null);
+            if (d) |got| try testing.expectEqual(1, got.stream_id);
+        }
+    }
 }
 
 test "mutation run: a padded DATA frame that is only its pad length byte is an empty DATA frame" {

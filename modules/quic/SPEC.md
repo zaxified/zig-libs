@@ -702,8 +702,9 @@ its own (`Side`), so an idle connection does not pay for it. All of it is in `co
 **Who moves.** The client is moved by a NAT or by its own network; the server follows, with the first packet that is
 authentic, has the highest number so far and holds more than probing frames (§9.3). That is before the address is proved,
 so nothing waits for a round trip. An address from which only probes come is answered there and moves nobody. A client
-moves by its own will only when asked (→ *Moving by our own will*). Only a client sends `disable_active_migration`: its
-server has one address, and is not followed to another.
+moves by its own will only when asked (→ *Moving by our own will*). A client always sends `disable_active_migration`: its
+server has one address, and is not followed to another. A server sends it with `Config.migration` off. What comes from another IP address all the
+same is then dropped before anything of it is read (§9 allows that, and no reset); another port of the same address is a NAT, and followed as ever.
 
 | | |
 |---|---|
@@ -728,6 +729,11 @@ what it had said since: found lost in the usual way, it would wait for an answer
 acknowledges once more what it has received: an ACK that went elsewhere is never repeated by itself, and a client without one
 sends the same again after twice the time, and twice that. If there is no
 address that was proved, or where it began, to go back to, it is over (`Closed.path_lost`).
+
+**The first proof has an end of its own.** A client whose address changes during the handshake may be at its end without having proved any. Each
+address then has its time (3 s, or 6 s), and going back and forth between two begins it anew: such a client was kept for as long as it liked, with
+the question never answered. So the first proof is due `Config.handshake_timeout_ms` after the handshake, over all addresses it uses; then the connection is over (`Closed.path_lost`).
+0 is no limit for the handshake, and none for this. After one proof only the rules of each address hold. `Connection.provedAddress` is that first address, for whoever counts clients by address.
 
 **Not asked again.** An address that was asked beside the one in use, and is taken again after it answered, is not asked for a full datagram even if three times what
 came from it paid for a smaller question only. It can only be the address where the connection began, and that has carried Initial packets of 1200 octets.
@@ -768,18 +774,32 @@ nothing. The path stays with the copy until one of three things: the next packet
 the old address at once, because that answer acknowledges; or the end of the proof, 3 s, or 6 s if he goes on. A peer that receives is back after one round trip, one that is
 silent after that time, and what went elsewhere is said again. A copy that arrives after its packet does nothing at all. The same for a port as for a host.
 
+**A smaller limit.** `Options.unproved_factor` (at an endpoint `Config.unproved_factor`) is how many times what came from an address goes there before it has
+proved itself: 3, what §8.1 allows, or 2 or 1. It holds for the address of the handshake and for each later one. What follows from less than 3:
+
+- *Headers count* (28 octets for IPv4, 48 for IPv6, each way), or many small datagrams would be more than one large one. At 3 payloads count, as in the RFC.
+- *The question is as small as it can be:* first octet, connection ID, number, PATH_CHALLENGE and tag, 35 octets for a connection ID of 8, so that the smallest packets of a
+  client pay for it, if not the first then the second. §8.2.1 and §8.2.2 want 1200, "unless the limit does not permit": then an address is asked again for a full datagram once it is
+  proved, as at 3. An answer to a question of the peer goes before our own when only one is paid for.
+- *What is kept for the questions still to come* is counted with a packet number of four octets. With the length of the moment, one that had grown by an octet since left the server
+  with one question of three.
+- *A proof has 6 probe timeouts* and not 3, for the peer has to speak more often.
+- *A handshake still ends.* An Initial of 1200 octets pays for one datagram of 1200 with the ServerHello in it. A flight that needs more waits for the client's first Handshake packet, an ACK as a rule,
+  which proves the address: one round trip. If what it needs for that is lost, the client's timer (RFC 9002 §6.2.2.1) has it send 1200 octets again and again. After a Retry nothing waits: it has proved the address before.
+- *Slower is a peer that only listens.* If its NAT gives it another port and its one packet does not pay for a question, it is asked with its next.
+
+`amplification_test.zig` has seven kinds of handshake at 1 and 2, with and without loss and with a change of port or host at every 10 ms of it, all to their end, and the boundary of each rule to an octet.
+
 **During the handshake** nobody can answer a challenge, and RFC 9000 §9 lets no client move by its own will. A NAT asks
 nobody, so the server follows here too, on Initial packets until it drops their keys, and on Handshake packets.
 
-- *A Handshake packet proves the host that the Initial packets went to*, and no other: only who read them can make it
-  (§8.1). One that comes from another host may be a copy, and proves nothing. If Initial packets went to two hosts, it proves
-  neither. If they went to two ports of one, it proves the host and neither port: they may have been read at the other one, and many clients share a host. Then the
-  first port is asked after the handshake like any other. That costs a client whose port changed and changed back one round trip in which it gets at most three times what it sent.
-- *During the handshake the limit is one of hosts, not of ports.* The limit protects others from being flooded. A host that
-  has proved itself is free of it at each of its ports; what somebody could aim at is another port of his own address, with
-  the rest of one handshake. §8.1.3 lets tokens do the same. Many clients behind one address share it, and in IPv6 the whole
-  address counts, not a prefix. When the handshake is over a new port is asked like a new address, and the limit holds.
-- *To another host* three times what came from there is all there is until the handshake is over.
+- *A Handshake packet proves the address that the Initial packets went to*, and no other: only who read them can make it
+  (§8.1). One that comes from elsewhere may be a copy, and proves nothing. If Initial packets went to two addresses, it proves
+  neither, also when the two are ports of one host: they may have been read at the other one, and many clients share a host. Then the
+  first one is asked after the handshake like any other. That costs a client whose port changed and changed back one round trip in which it gets at most three times what it sent.
+- *To any other address*, another port of a proved host too, three times what came from there is all there is until the
+  handshake is over. (Until 2026-12-26 a proved host was free of the limit at each of its ports. That was more than the RFC
+  allows, and behind one address there are many who are not the client.)
 - The first address, or one that a Retry token has proved, stays the one to go back to.
 - *When a Handshake packet proves nothing* the rest of the handshake is short of octets at each loss. With 7 KB of certificates, over 200 seeds for each of seven ways to get there,
   every handshake ends well with up to 5 % loss, 1 of 1400 does not with 10 %, and 8 of 1400 with 20 %; when nobody copies and nothing moves, none of 200 fails at either (→ *Backlog*).
@@ -795,18 +815,18 @@ What is left are clients that stop that timer as early as the RFC lets them. For
 (`Setup.impatient`), which still has our probe in 1-RTT; it is no foreign one. The address changes at 0.5 to 49.5 ms, a round
 trip of 20 ms, 200 runs each; what failed ended by the handshake timeout of 10 s:
 
-| Change | Client's timer | Certificates | Loss 0 | 1 % | 5 % |
-|---|---|---|--:|--:|--:|
-| port | either | short | 0 | 0 | 0 |
-| port | ours | 4.5 KB more | 0 | 0 | 0 |
-| port | RFC 9002 | 4.5 KB more | 0 | 1 | 2 |
-| host | either | short | 0 | 0 | 0 |
-| host | ours | 4.5 KB more | 0 | 0 | 0 |
-| host | RFC 9002 | 4.5 KB more | 84 | 83 | 84 |
+| Change | Client's timer | Certificates | Factor | Loss 0 | 1 % | 5 % |
+|---|---|---|---|--:|--:|--:|
+| port or host | either | short | 3 or 1 | 0 | 0 | 0 |
+| port or host | ours | 4.5 KB more | 3 or 1 | 0 | 0 | 0 |
+| port | RFC 9002 | 4.5 KB more | 3 | 86 | 85 | 83 |
+| host | RFC 9002 | 4.5 KB more | 3 | 86 | 85 | 85 |
+| port or host | RFC 9002 | 4.5 KB more | 1 | 174 | 175 | 177 |
 
-The last line is the limit of this design: a server with more to say than three times what comes, and a client that has said
-all it had. The one and the two were traced: a datagram of the server is lost just before the port changes. The client has
-nothing to repeat and no timer, so it says nothing from its new port; the server repeats what is missing to the old one.
+Measured on 2026-12-27, the first address not proved by a Retry. The last three lines are the limit of this design: a server
+with more to say than the factor times what comes, and a client that has said all it had. The line of the port was 0, 1 and 2
+while a proved host was free of the limit at each of its ports: that is the price of the limit there. It is paid by a client
+whose NAT changes its port within the handshake, and only when the certificates are long.
 
 **The challenge** is SipHash-2-4 of a counter, under a key of the connection drawn from its seed. A keyed hash of 64 bits,
 used as the pseudorandom function it was made to be: whoever has seen any number of challenges guesses the next with a
@@ -926,13 +946,15 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   more whose request was in the datagram with its Finished, 63 with quic-go). RFC 9002 §6.2.1 gives such a client no timer for 1-RTT packets, so it repeats Handshake packets. The server has no keys
   for those any more (RFC 9001 §4.9.2), and may not follow what it cannot read. It repeats HANDSHAKE_DONE, 15 to 17 times until its idle timeout, to the only address it
   knows, and the NAT has forgotten that. Our client sends a 1-RTT packet with each probe of the handshake, so it gets through.
-- **Addresses that change** (`connection_paths_test.zig`: 43 tests by hand; `connection_test.zig`: the network): a NAT that takes
+- **Addresses that change** (`connection_paths_test.zig`: tests by hand; `connection_test.zig`: the network): a NAT that takes
   another port, another host, or first one and then the other, at every 5 ms from the first Initial until after the end of a transfer, over a clean path,
   with 8 % loss, and with loss and reordering; one that changes every 7 to 900 ms; on paths that take ECN away or mark each packet;
   somebody who copies the client's datagrams and is faster, with every second to fifth of them, with and without a Retry, and with each one once the handshake is over. Everything arrives, and no address
   that proved nothing gets more than three times what came from it.
 - **Sizes** (`connection_mtu_test.zig`): paths of every width from 1200, with loss, and one that narrows in the middle, alone or with
   another port or host.
+- **The book of the fuzz harness** begins at zero with the first datagram, and not with the server's own figures after the handshake. Its addresses, and those of the forged flood in `amplification_test.zig`, are of
+  IPv4, of IPv6, and of IPv4 as a socket for both families writes it.
 - **Fuzz** `quic-connection` (`connection_fuzz_test.zig`): network, time, applications, a peer that sends any frame at any
   level under the right keys, and an allocator that fails, with the state compared after each step. Three runs of 75 s
   (ReleaseSafe, 130 000 seeds) are clean and reach every label of the harness. It found
@@ -1043,7 +1065,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 
 | | Looked for, in this order | If none |
 |---|---|---|
-| short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 22 octets or more with the fixed bit |
+| short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 43 octets or more with the fixed bit |
 | long header | 1. a connection ID of ours · 2. version: unknown and 1200 octets or more | Version Negotiation |
 | — Initial, 0-RTT | 3. (first Destination Connection ID, the client's address) | an Initial: 4. a worker the first octet names, if the packet does not open with keys from the connection ID it carries; else a new client. 0-RTT: dropped |
 | — Handshake | 3. a worker the first octet names | dropped |
@@ -1116,11 +1138,23 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 2 | Handshake and 1-RTT packets that wait for their keys | no way past the limits (a test): the server has the keys of the Handshake level as soon as the ClientHello is whole, and nobody can have made a packet with them before; 1-RTT is read with the client's Finished, and from then on the connection is no handshake but one like any other, within its flow control, also when one of these packets ends it at once | — |
 | 2 | real addresses | `max_connections` | CONNECTION_REFUSED for who has proved its address, within the rate; silence for others |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
-| 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than its cause, so at most 21 in a row; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
+| 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than anything that causes one, so one in a row at most; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
 | — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
-| — | amplification | every answer without a connection is under a third of the 1200 octets it needs, a reset shorter than its cause | — |
+| — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
+
+**What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`) that endpoints of all threads share and
+its owner may store anew at any time. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
+`retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
+Retry (its host was proved within the day), and has the limit of 1 all the same.
+
+**No number of handshakes turns the question off.** Half of the places that are left, and half of the handshakes of `drop_from` (2,000 of 4,000), are the most that clients who proved nothing may have. Were the
+bound `drop_from` itself, nobody would be asked before all are turned away, and a flood of forged addresses could have every place.
+
+**What the operator sees:** `Stats.unproved_octets_received` and `unproved_octets_sent`, of the endpoint for what is of no connection and of each connection for its own; `retries` (asked) and `retry_clients` (came back).
+The two figures count as the limit does: payloads at a factor of 3, and headers too below it. So their ratio is never above the factor (the highest there was, if it changed), whatever sizes come and go: each datagram is
+taken back from the endpoint's figure as it was counted there. A first datagram that was junk stays in them.
 
 The rates allow a tenth of a second's worth at once. Retry has its own, 10,000 a second: with the 100 of the others the defence would lock out the clients
 it is there for. Trials have theirs, so that a flood cannot take the Retries away with them, or the other way round.
@@ -1132,7 +1166,8 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   its port and the connection ID the Retry gave out. XChaCha and not AES-GCM, because hosts share the key and draw nonces on their own: 192 bits
   are enough for that for ever, 96 end at 2^32 tokens.
 - **Retry: 10 s; NEW_TOKEN: 24 h.** One NEW_TOKEN token goes to each client after its handshake, and one more each time it has proved another host: the one
-  before names the host it left. A new port needs none.
+  before names the host it left. A new port needs none. Each names an address that was proved: where the handshake ended at one that was
+  not, because the last packet was a copy or came from another port, or because Initial packets had gone to two addresses, the endpoint owes it (`Connection.token_owed`) until an address is proved.
 - **The address in a NEW_TOKEN token** is a whole IPv4 address, also when a socket for both families writes it as `::ffff:a.b.c.d`, or the first 64 bits of an IPv6
   address, because clients change the rest (RFC 8981). In a Retry token it is the whole address and the port.
 - **NEW_TOKEN tokens can be used again** within their day, from the same address. No memory is kept to forbid it, so a copy is good for
@@ -1146,10 +1181,9 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   a client may come back from the Retry of one to another.
 - **The reset token** of a connection ID is HMAC-SHA256 of it under `reset`, cut to 16 octets. A process that starts again with the same key can then reset
   what its predecessor had. Hosts may share that key only if every datagram of a living connection reaches its own host (RFC 9000 §21.11).
-- **A reset** has 39 to 42 octets, or one less than its cause if that has fewer than 43: a client that asks for little sends packets of about 35 octets, and
-  would hear nothing otherwise. RFC 9000 §10.3 asks for
-  exactly that length and names the price: such a reset is shorter than any real packet, so somebody who watches the path recognises it. Resets have a rate of their own, and two endpoints
-  that answer each other's end after 21 at most.
+- **A reset** has 39 to 42 octets, and a datagram of fewer than 43 has none (as in quic-go and nginx): so it is always shorter than its cause, looks like a real
+  packet to who watches the path, and never causes another one. The price: a client that sends only packets of about 35 octets, a PING or an ACK, does not hear from the reset that
+  its connection is gone. It hears with its next larger packet, or by its idle timer. Resets have a rate of their own.
 
 ### Choices
 
@@ -1205,6 +1239,9 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
   In a town whose NATs forget their clients a connection may also end by its idle timeout, but only if at four
   moments at least an answer in 1-RTT went to an address it no longer had: a NAT that forgets every 100 ms can do that, because the client asks ever more rarely.
   In the 10,000 with NATs 1,299 handshakes ended in silence, 1,181 for a limit and 118 for what was lost, and 13 connections by the idle timeout.
+- **A book of the towns' own** (`sim/book.zig`): for each address the octets and datagrams that came and went on the wire. It asks the server for nothing: an address is proved when a datagram
+  arrives that its client sent after it had heard the server there. Every town, 200 seeds of the fuzz harness in the default run and a flood of everything a forger can send are held to it, at factors of 1, 2 and 3; the simulation rig keeps the same book for one connection.
+  Both have a run with the limit taken away, which has to be found out (`amplification_test.zig`).
 - **Rules** one by one with datagrams moved by hand (`endpoint_rules_test.zig`, `endpoint_load_test.zig`), parts against a model or a second implementation (`endpoint_parts_test.zig`), and an allocator that fails at each step of `init`, admission and
   `connect`.
 - **Attacks** (`endpoint_attack_test.zig`): rows 2, 12, 13, 18 and 31, and names chosen to collide, each with somebody honest who notices nothing.
@@ -1255,8 +1292,8 @@ switch) and by an adversary (`adversary.zig`) that runs one script per transport
    long_thin, short_fast, bufferbloat, blackout, rebind, marked, everything), or a `net.Profile` of your own.
 3. A workload that needs a capability a subject does not declare must be skipped by the test with a counted
    message (`Rig.supports`); `run` asserts it.
-4. Invariants after every event: in flight equals the sum over sent packets (with `inspect`); at most three
-   times the received octets to an unvalidated client address; every octet read is the octet written; allocations
+4. Invariants after every event: in flight equals the sum over sent packets (with `inspect`); at most `unproved_factor`
+   times the received octets to an unvalidated client address (`book.zig`); every octet read is the octet written; allocations
    under `alloc_bound` (the peak, not what is held now); `event` and `transmit` end within `calls_max`;
    `nextTimeout` is in the future or is handled; no stall longer than `stall_us` while data is expected. At the end:
    all data arrived or a close was reported, both ends say `closed` within `close_within_us` of the close, no
@@ -1283,8 +1320,7 @@ fingerprint switched off): 149 killed, 2 equivalent (both cost-only, extra timer
 
 - Amplification is judged from the wire, loosely: a datagram of the client that left after it had heard the
   server from that address validates the address when it arrives. A subject that validates an address too early
-  inside that grey zone of RFC 9000 §8.1 passes; `connection_paths_test.zig` has the unit tests for that. A host that has
-  proved itself is free of the limit at every port until the server's handshake is over.
+  inside that grey zone of RFC 9000 §8.1 passes; `connection_paths_test.zig` has the unit tests for that.
 - After a change of the client's port or address a server cannot reach a client that has nothing to send. The toy
   client keeps sending pings for this, a real one has `keep_alive_ms` in these runs.
 - Only 1-RTT packets are decoded in the failure output.
@@ -1351,6 +1387,9 @@ not change.
 
 ## Backlog / deferred
 
+- **A stateless reset for a datagram without the fixed bit.** A server offers `grease_quic_bit` (RFC 9287), so a client may send its 1-RTT packets with the bit cleared. After a restart
+  such a datagram belongs to no connection, `Endpoint` takes it for another protocol on the port and does not answer: the client learns by its idle timer that its connection is gone,
+  or by a later packet that has the bit. To build it, the answer has to be allowed where `grease` is on, under the same limits (43 octets, `answers_per_second`, never longer than what came).
 - **Undo of a spurious reduction** (RFC 9438 §4.9) — the controller would keep its last state, and the table lost
   packets for a round trip, to notice their late ACK; `Outcome` would say so. No call changes.
 - **BBR** — see *What BBR would need*.

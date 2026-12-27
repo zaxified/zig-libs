@@ -693,6 +693,52 @@ test "priorities: urgency first, sequential by id, incremental in turns" {
     try testing.expectEqual(@as(usize, 0), p.n);
 }
 
+test "sendProgress: what the peer has, and whether the rest waits for its turn or for the peer" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    s.peer_bidi_remote = 100;
+    const a = try s.openStream(.bidi);
+    const b = try s.openStream(.bidi);
+    const x: [150]u8 = @splat('x');
+    const Progress = streams_mod.SendProgress;
+    try testing.expectEqual(Progress{ .given = 0, .acked = 0, .acked_all = 0, .waits = false, .turns = 0 }, s.sendProgress(a).?);
+    _ = try s.write(a, x[0..30]);
+    try s.finish(a);
+    _ = try s.write(b, &x);
+    try testing.expectEqual(Progress{ .given = 31, .acked = 0, .acked_all = 0, .waits = true, .turns = 0 }, s.sendProgress(a).?);
+    // The first goes whole, the second had its turn and has more that could go.
+    var one: Sent = .{};
+    try one.write(s, 100);
+    try testing.expectEqual(Progress{ .given = 31, .acked = 0, .acked_all = 0, .waits = false, .turns = 1 }, s.sendProgress(a).?);
+    try testing.expect(s.sendProgress(b).?.waits and s.sendProgress(b).?.turns == 0);
+    // Now the second is at the end of what the peer lets it send: that is for the peer.
+    var two: Sent = .{};
+    try two.write(s, 200);
+    try testing.expectEqual(Progress{ .given = 150, .acked = 0, .acked_all = 0, .waits = false, .turns = 1 }, s.sendProgress(b).?);
+    // A gap in front counts for nothing yet.
+    try s.onAcked(two.record);
+    try testing.expectEqual(0, s.sendProgress(b).?.acked);
+    try s.onLost(one.record);
+    try testing.expect(s.sendProgress(a).?.waits and s.sendProgress(b).?.waits);
+    var three: Sent = .{};
+    try three.write(s, 200);
+    try testing.expect(!s.sendProgress(a).?.waits and s.sendProgress(a).?.turns > 1 and s.sendProgress(b).?.turns > 1);
+    try s.onAcked(three.record);
+    try testing.expectEqual(100, s.sendProgress(b).?.acked);
+    // All streams together, without the FIN, and those that are gone.
+    try testing.expectEqual(130, s.sendProgress(b).?.acked_all);
+    try testing.expectEqual(31, s.sendProgress(a).?.acked);
+    try ok(s, .{ .max_stream_data = .{ .id = b, .max = 120 } });
+    try testing.expect(s.sendProgress(b).?.waits);
+    s.reset(b, 1);
+    try testing.expectEqual(null, s.sendProgress(b));
+    // Theirs alone, and never there.
+    try testing.expectEqual(null, s.sendProgress(sid(3)));
+    try testing.expectEqual(null, s.sendProgress(sid(400)));
+}
+
 test "priorities: a change moves a waiting stream, a sequential stream that gets data goes by id" {
     var o: One = undefined;
     o.init(testing.allocator, .client, .{});

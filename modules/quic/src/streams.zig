@@ -27,6 +27,24 @@ pub const Readable = recv_buffer.Readable;
 pub const Release = send_buffer.Release;
 pub const Priority = struct { urgency: u3 = 3, incremental: bool = false };
 
+/// What became of the octets written to a stream (`Streams.sendProgress`). Who looks twice learns from the difference
+/// how much the peer took in between, and whom the stream waited for.
+pub const SendProgress = struct {
+    /// Octets written, and how many of them the peer has acknowledged, from the first one on without a gap. The FIN
+    /// counts as one.
+    given: u64,
+    acked: u64,
+    /// The same, without FINs, of all streams of the connection together, those included that are gone.
+    acked_all: u64,
+    /// Octets of the stream could go by the credit the peer gave this stream, and wait for their turn: behind streams
+    /// of a higher priority, for the congestion window or for the connection's credit. Also where nothing is written
+    /// because `Config.send_conn_cap` is reached.
+    waits: bool,
+    /// Counts how often that ended, and how often lost octets went again. `waits` before and after with the same
+    /// number: the stream had no turn at all, or not one that was enough for what the peer lets it send.
+    turns: u32,
+};
+
 /// Frames of one packet, at most. It bounds what one `Record` keeps alive: the state for packets in
 /// flight is at most this many 32-octet entries for each packet the caller has not reported yet.
 pub const max_frames_per_packet = 64;
@@ -176,6 +194,8 @@ const Link = struct { prev: ?*Stream = null, next: ?*Stream = null };
 pub const Stream = struct {
     id: u64,
     flags: Flags = .{},
+    /// `SendProgress.turns`.
+    turns: u32 = 0,
     recv: RecvBuffer = .empty,
     window: flow.Window,
     send: SendBuffer = .empty,
@@ -273,6 +293,8 @@ pub const Streams = struct {
 
     send_max: u64 = 0,
     send_sent: u64 = 0,
+    /// `SendProgress.acked_all`.
+    send_acked: u64 = 0,
     data_blocked_sent: bool = false,
     data_blocked_owed: bool = false,
     /// Copied octets held by all streams.
@@ -576,6 +598,7 @@ pub const Streams = struct {
             break :blk .ready;
         };
         if (where != st.flags.where) {
+            if (where == .none) st.turns +%= 1;
             s.unschedule(st);
             st.flags.where = where;
             const l = &s.levels[st.flags.urgency];
@@ -801,6 +824,20 @@ pub const Streams = struct {
         }
         st.flags.ctl_stop = true;
         s.queueCtl(st);
+    }
+
+    /// Null for a stream that is gone, was reset, or has no sending side.
+    pub fn sendProgress(s: *const Streams, id: StreamId) ?SendProgress {
+        const st = s.find(@backingInt(id)) orelse return null;
+        if (!s.hasSend(st.id) or st.flags.send_reset) return null;
+        const b = &st.send;
+        return .{
+            .given = b.end + @intFromBool(b.fin),
+            .acked = b.base + @intFromBool(b.fin_acked),
+            .acked_all = s.send_acked,
+            .waits = st.flags.where != .none or (st.flags.in_wait and b.sent < st.send_max),
+            .turns = st.turns,
+        };
     }
 
     pub fn setPriority(s: *Streams, id: StreamId, p: Priority) void {
@@ -1154,7 +1191,7 @@ pub const Streams = struct {
             st.send.copyOut(next.offset, p.buf[p.pos + head ..][0..@intCast(next.len)]);
             p.pos += head + @as(usize, @intCast(next.len));
             st.send.markSent(s.pool.gpa, next);
-            if (fresh) s.send_sent += next.len;
+            if (fresh) s.send_sent += next.len else st.turns +%= 1;
             s.commit(p, i, .stream, st.id, next.offset, @intCast(next.len), next.fin);
             s.served(st);
         }
@@ -1237,6 +1274,8 @@ pub const Streams = struct {
             .stream => {
                 const st = s.find(d.id) orelse return;
                 if (st.flags.send_reset or st.flags.send_done) return;
+                const before = st.send.base;
+                defer s.send_acked += st.send.base - before;
                 const freed = try st.send.onAcked(s.pool, d.value, d.len, d.fin);
                 s.held -= freed;
                 if (st.send.allAcked()) {

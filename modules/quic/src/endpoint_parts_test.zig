@@ -408,7 +408,7 @@ test "answers: a reset looks like a short packet and is shorter than what it ans
         var noise: [answers.reset_most]u8 = @splat(0xff);
         noise[answers.reset_most - 1] = @intCast(0xf8 + i);
         if (i > 3) noise[0] = 0;
-        const bytes = answers.reset(&buf, 43 + 100 * i, &t, &noise);
+        const bytes = answers.reset(&buf, &t, &noise);
         try testing.expect(bytes.len >= 39 and bytes.len <= answers.reset_most);
         seen[bytes.len - 39] = true;
         try testing.expectEqual(@as(u8, 0x40), bytes[0] & 0xc0);
@@ -416,13 +416,7 @@ test "answers: a reset looks like a short packet and is shorter than what it ans
         try testing.expect(std.mem.allEqual(u8, bytes[1 .. bytes.len - 16], 0xff));
     }
     try testing.expectEqual(@as([4]bool, @splat(true)), seen);
-    const noise: [answers.reset_most]u8 = @splat(0xff);
-    for (answers.reset_cause..43) |cause| {
-        const bytes = answers.reset(&buf, cause, &t, &noise);
-        try testing.expectEqual(cause - 1, bytes.len);
-        try testing.expectEqual(@as(u8, 0x40), bytes[0] & 0xc0);
-        try testing.expectEqualSlices(u8, &t, bytes[bytes.len - 16 ..]);
-    }
+    try testing.expectEqual(answers.reset_most + 1, answers.reset_cause);
 }
 
 // ── whose Initial it is ─────────────────────────────────────────────────────

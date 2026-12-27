@@ -77,6 +77,7 @@ For any thread:
 | `Link.wake()` | the connection gets a turn. No lock, no allocation; a system call only if the worker sleeps. Copy the `Link` in `open`; it may be used until `Group.deinit`, also when its connection is no more |
 | `quicio.Link.wakeOpaque` | the same as a callback with a context |
 | `Group.post(worker, task)` | runs a function on a worker's thread; false: not taken, and yours to free |
+| `Group.setAddressCheck(check)`, `addressCheck()` | for clients that come from now on: from how many handshakes under way a Retry is sent, and how much goes to an address before it is proved (`quic.endpoint.AddressCheck`) |
 | `Group.stop`, `draining`, `now`, `stats`, `address` | |
 
 A worker number that is not below `apps.len` is a mistake of the program and
@@ -238,6 +239,10 @@ that thread call `stop`: then there is only that thread to wait for.
 - **`recv_buffer`** asks for 4 MiB, and the kernel gives what
   `net.core.rmem_max` allows, on many systems 208 KiB: about a hundred
   datagrams. Look at `Stats.kernel_drops`.
+- **Clients that forge addresses.** `Stats.unproved_octets_sent` to
+  `unproved_octets_received` is what the server is worth to them: at most 3 to 1
+  as it is, at most 1 to 1 with `unproved_factor = 1`. Below 3 both figures
+  have the headers of IP and UDP in them, as the limit has.
 - **`stop` takes as long as `grace_ns + close_ns`** at the most (less when no
   peer is there any more, SPEC "Start and stop"), and what `gone` takes: an
   App that waits in `gone` holds the thread, and nothing here can end it.

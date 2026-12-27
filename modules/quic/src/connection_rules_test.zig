@@ -150,6 +150,7 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
         var x = plain;
         x.version = version;
         x.config.grease = grease;
+        x.config.migration = grease;
         var b: Bench = try .init(x, null);
         defer b.deinit();
         for (&b.d.ends, [_]quic.Side{ .client, .server }) |*e, side| {
@@ -157,8 +158,8 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
             const bytes = h.params[0..h.params_len];
             try testing.expectEqual(grease, try hasReserved(bytes));
             const p = try transport_params.parse(bytes, side);
-            // The client may move, and its server follows. A client follows nobody.
-            try testing.expectEqual(side == .client, p.disable_active_migration);
+            // The client may move if its server follows. A client follows nobody.
+            try testing.expectEqual(side == .client or !x.config.migration, p.disable_active_migration);
             try testing.expectEqual(@as(u62, 2048), p.max_udp_payload_size);
             const v = p.version_information.?;
             try testing.expectEqual(version.wire(), v.chosen);
@@ -682,8 +683,10 @@ test "conn: both ends count the same datagrams, octets and packets" {
         try testing.expectEqual(ours.datagrams_sent, theirs.datagrams_received);
         try testing.expectEqual(ours.octets_sent, theirs.octets_received);
         try testing.expectEqual(ours.packets_sent, theirs.packets_received);
-        try testing.expectEqual(ours.octets_sent, d.ends[i].c.path.sent);
     }
+    // For the limit only what went before the proof is counted, and at a client nothing is.
+    try testing.expect(d.server().path.sent != 0 and d.server().path.sent < d.server().stats.octets_sent);
+    try testing.expectEqual(@as(u64, 0), d.client().path.sent);
 }
 
 test "conn: a single datagram is a segment of its own length" {
@@ -1270,11 +1273,11 @@ test "conn: a close goes out under every key there is, in one datagram" {
     defer x.deinit();
     const c = x.d.client();
     c.close(1, "");
-    const sent = c.path.sent;
+    const sent = c.stats.octets_sent;
     const packets = c.stats.packets_sent;
     const t = c.transmit(x.d.now, &x.d.out, 1).?;
     try testing.expectEqual(@as(usize, 1200), t.len);
-    try testing.expectEqual(sent + 1200, c.path.sent);
+    try testing.expectEqual(sent + 1200, c.stats.octets_sent);
     // Initial, Handshake and 1-RTT.
     try testing.expectEqual(packets + 3, c.stats.packets_sent);
     const got = x.d.server().stats.packets_received;

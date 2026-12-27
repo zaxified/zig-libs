@@ -426,8 +426,50 @@ test "what the group fills in for each worker, and the keys it is given" {
             try testing.expect(before <= c.unix_at_zero and c.unix_at_zero <= after);
             try testing.expectEqual(if (given) &token else &g.keys.token, c.keys.token.?);
             try testing.expectEqual(if (given) &reset else &g.keys.reset, c.keys.reset.?);
+            try testing.expectEqual(&g.address_check, c.address_check.?);
         }
     };
+}
+
+test "address check: changed while the group runs, and it holds for the clients that come then" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 2, .clients = 8 });
+    defer p.deinit();
+    const AddressCheck = quic.endpoint.AddressCheck;
+    try testing.expectEqual(AddressCheck{ .retry_from = 1000, .unproved_factor = 3 }, p.server.addressCheck());
+    try p.start();
+    var jobs: [8]Job = undefined;
+    var asked: u64 = 0;
+    for ([_]bool{ false, true, false }) |always| {
+        const check: AddressCheck = if (always) .{ .retry_from = 0, .unproved_factor = 1 } else .{};
+        p.server.setAddressCheck(check);
+        try testing.expectEqual(check, p.server.addressCheck());
+        const in = p.sum("unproved_octets_received");
+        const out = p.sum("unproved_octets_sent");
+        make(&jobs, &p, 20_000);
+        try p.run(&jobs);
+        if (always) asked += jobs.len;
+        try testing.expectEqual(asked, p.sum("retry_clients"));
+        try testing.expect(p.sum("retries") >= asked and (asked != 0 or p.sum("retries") == 0));
+        // A first datagram of each has 1200 octets.
+        try testing.expect(p.sum("unproved_octets_received") - in >= 1200 * jobs.len);
+        const said = p.sum("unproved_octets_sent") - out;
+        // A Retry is all that goes to an address without a proof, or else the first flight with the certificate.
+        try testing.expect(if (always) said > 0 and said < 200 * 2 * jobs.len else said > 500 * jobs.len);
+    }
+}
+
+test "address check: a value of the caller's own is refused, as the group has one, and a factor nobody may have" {
+    var apps: [1]Peer = undefined;
+    try apps[0].init();
+    var g: Group = undefined;
+    const own: quic.endpoint.AddressCheck.Shared = .init(.{});
+    var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true) };
+    o.endpoint.address_check = &own;
+    try testing.expectError(error.InvalidConfig, g.init(testing.allocator, app.io, &apps, o));
+    o.endpoint.address_check = null;
+    o.endpoint.unproved_factor = 4;
+    try testing.expectError(error.InvalidConfig, g.init(testing.allocator, app.io, &apps, o));
 }
 
 test "ports of their own: each worker has one, nothing is steered, and a fixed port is refused" {

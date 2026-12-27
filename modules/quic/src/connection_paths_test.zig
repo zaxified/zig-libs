@@ -970,6 +970,127 @@ test "paths: an old packet moves nobody" {
     try testing.expectEqual(null, s.side_paths);
 }
 
+test "paths: without migration another host is not followed and hears nothing, another port is" {
+    for ([_]bool{ false, true }) |migration| {
+        var with = plain;
+        with.config.migration = migration;
+        var b: Bench = try .connected(plain, with);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        try testing.expectEqual(!migration, d.client().peer_no_migration);
+        const got = s.stats.datagrams_received;
+        d.arrive(host(0), try d.forge(0, &.{.ping}, .{ .pad_to = 1200 }));
+        try testing.expectEqual(migration, at(s, host(0)));
+        if (migration) continue;
+        try testing.expect(at(s, home) and s.path.validated and s.side_paths == null and s.stats.dropped_address == 1);
+        try testing.expectEqual(got, s.stats.datagrams_received);
+        try testing.expectEqual(@as(usize, 0), try d.send(1));
+        // Nor is a question answered there.
+        d.arrive(host(0), try d.forge(0, &.{.{ .path_challenge = @splat(7) }}, .{ .pad_to = 1200 }));
+        try testing.expect(s.side_paths == null and try d.send(1) == 0 and s.stats.dropped_address == 2);
+        // A NAT that forgot.
+        d.outside = port(1);
+        d.client().ping_owed = true;
+        try d.wait(1000 * ms);
+        try testing.expect(at(s, port(1)) and s.path.validated and s.stats.paths_validated == 1);
+        // And its host is the one that counts from there on.
+        d.arrive(host(0), try d.forge(0, &.{.ping}, .{ .pad_to = 1200 }));
+        try testing.expect(at(s, port(1)) and !s.isOver());
+    }
+}
+
+test "paths: the address a client is counted against is the first it proved, from the end of the handshake on" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try testing.expect(s.provedAddress() == null);
+    try d.connect();
+    try testing.expectEqual(home, s.provedAddress().?);
+    d.outside = port(1);
+    try say(d, port(1), &.{.ping}, 1200);
+    try testing.expectEqual(home, s.provedAddress().?);
+    try d.wait(3000 * ms);
+    try testing.expect(at(s, port(1)) and s.path.validated);
+    try testing.expectEqual(home, s.provedAddress().?);
+}
+
+/// A server whose client ended the handshake from another port than it began at, and has proved neither.
+fn unprovedAnywhere(timeout_ms: u32) !Bench {
+    var server = plain;
+    server.config.handshake_timeout_ms = timeout_ms;
+    var b = try heard(server);
+    errdefer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    d.outside = port(1);
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expect(s.state == .confirmed and at(s, port(1)) and !s.path.validated and s.provedAddress() == null);
+    return b;
+}
+
+/// A second in which nothing that the server sends arrives.
+fn deafSecond(d: *Duo) !void {
+    const s = d.server();
+    const end = d.now + 1000 * ms;
+    while (!s.isOver()) {
+        _ = try d.send(1);
+        d.lose(0);
+        const t = s.nextTimeout() orelse end;
+        if (t > end) break;
+        d.now = @max(d.now, t);
+        s.handleTimeout(d.now);
+    }
+    if (!s.isOver()) d.now = end;
+}
+
+test "paths: a client that proves none of its addresses has as long as for the handshake, wherever it goes" {
+    for ([_]u32{ 10_000, 25_000, 0 }) |timeout_ms| {
+        errdefer std.debug.print("timeout {d}\n", .{timeout_ms});
+        var b = try unprovedAnywhere(timeout_ms);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const start = d.now;
+        // It speaks from its two ports in turn, so each begins its time anew, and answers no question.
+        for (0..60) |i| {
+            try deafSecond(d);
+            if (s.isOver()) break;
+            try say(d, if (i % 2 == 0) home else port(1), &.{.ping}, 0);
+        }
+        try testing.expect(s.provedAddress() == null);
+        if (timeout_ms == 0) {
+            try testing.expect(!s.isOver() and d.now - start == 60_000 * ms);
+            continue;
+        }
+        try testing.expect(s.isOver() and s.closed == .path_lost);
+        try testing.expectEqual(@as(u64, timeout_ms) * ms, d.now - start);
+    }
+}
+
+test "paths: one answer of such a client is enough, and what it does later has its own rules" {
+    var b = try unprovedAnywhere(10_000);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    for (0..4) |i| {
+        try deafSecond(d);
+        try say(d, if (i % 2 == 0) home else port(1), &.{.ping}, 0);
+    }
+    try testing.expect(at(s, port(1)) and s.provedAddress() == null);
+    // Now it hears the question.
+    try d.settle();
+    try testing.expectEqual(port(1), s.provedAddress().?);
+    for (0..40) |i| {
+        try deafSecond(d);
+        try say(d, if (i % 2 == 0) home else port(1), &.{.ping}, 0);
+    }
+    try testing.expect(!s.isOver());
+    try testing.expectEqual(port(1), s.provedAddress().?);
+}
+
 test "paths: noise from anywhere costs a counter" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
@@ -1081,14 +1202,14 @@ test "paths: a Handshake packet proves the host the Initial packets went to, and
     const s = d.server();
     // Copied by somebody, and faster than the packet itself.
     try early(d, host(0), .handshake);
-    try testing.expect(at(s, host(0)) and !s.path.validated and !s.path.trusted);
+    try testing.expect(at(s, host(0)) and !s.path.validated);
     try testing.expect(s.path.budget() < 200 and !s.side_paths.?.slots[s.side_paths.?.fallback.?].?.validated);
     // The next one of the client is not copied.
     try early(d, home, .handshake);
     try testing.expect(at(s, home) and s.path.validated);
     // Proved is proved: the address is the one to return to, and free of the limit then.
     try early(d, host(1), .handshake);
-    try testing.expect(at(s, host(1)) and !s.path.validated and !s.path.trusted);
+    try testing.expect(at(s, host(1)) and !s.path.validated);
     try silenceHandshake(d);
     try early(d, home, .handshake);
     try testing.expect(at(s, home) and s.path.validated and s.path.budget() == std.math.maxInt(u64));
@@ -1110,7 +1231,7 @@ fn silenceHandshake(d: *Duo) !void {
     try testing.expect(s.path.sent <= 3 * s.path.received);
 }
 
-test "paths: another port of a host that has proved itself is free of the limit until the handshake is over" {
+test "paths: another port of a host that has proved itself has the limit of any address, in the handshake too" {
     for ([_]bool{ false, true }) |first| {
         var b = try heard(null);
         defer b.deinit();
@@ -1119,19 +1240,20 @@ test "paths: another port of a host that has proved itself is free of the limit 
         // From the port the Initial packets went to, or the first already from another one.
         if (first) try early(d, home, .handshake);
         try early(d, port(1), .handshake);
-        try testing.expect(at(s, port(1)) and !s.path.validated and s.path.trusted);
-        try testing.expectEqual(std.math.maxInt(u64), s.path.budget());
+        try testing.expect(at(s, port(1)) and !s.path.validated);
+        try testing.expect(s.path.budget() <= 3 * s.path.received);
+        try silenceHandshake(d);
         try testing.expectEqual(first, s.side_paths.?.slots[s.side_paths.?.fallback.?].?.validated);
         // By way of another host, which is not.
         try early(d, host(0), .handshake);
-        try testing.expect(at(s, host(0)) and !s.path.trusted);
+        try testing.expect(at(s, host(0)));
         try early(d, port(2), .handshake);
-        try testing.expect(at(s, port(2)) and s.path.trusted);
+        try testing.expect(at(s, port(2)) and s.path.budget() <= 3 * s.path.received);
         d.outside = port(2);
         _ = try d.send(0);
         try d.deliver(1);
         // Over: now it is asked like anybody.
-        try testing.expect(s.state == .confirmed and !s.path.trusted and !s.path.validated);
+        try testing.expect(s.state == .confirmed and !s.path.validated);
         try testing.expect(s.path.budget() < 10_000 and s.validation.ends_at != null);
         try d.connect();
         try testing.expect(at(s, port(2)) and s.path.validated);
@@ -1165,7 +1287,7 @@ test "paths: a Handshake packet does not prove the first port when Initial packe
     _ = try d.send(0);
     for (d.queue[1].items) |*x| x.outside = home;
     try d.deliver(1);
-    try testing.expect(s.state == .confirmed and at(s, home) and !s.path.validated and !s.path.trusted);
+    try testing.expect(s.state == .confirmed and at(s, home) and !s.path.validated);
     const id = try s.openStream(.uni);
     const chunk: [8000]u8 = @splat('a');
     for (0..4) |_| _ = try s.write(id, &chunk);
@@ -1212,13 +1334,13 @@ test "paths: when Initial packets went to two hosts, a Handshake packet proves n
         s.handleTimeout(d.now);
         _ = try d.send(1);
         d.lose(0);
-        if (s.hello_spread) break;
+        if (s.hello_moved) break;
     }
-    try testing.expect(s.hello_spread);
+    try testing.expect(s.hello_moved);
     try early(d, home, .handshake);
-    try testing.expect(at(s, home) and !s.path.validated and !s.path.trusted);
+    try testing.expect(at(s, home) and !s.path.validated);
     try early(d, port(1), .handshake);
-    try testing.expect(at(s, port(1)) and !s.path.trusted);
+    try testing.expect(at(s, port(1)) and !s.path.validated);
     d.outside = port(1);
     try d.connect();
     try testing.expect(s.path.validated);
@@ -1229,7 +1351,7 @@ fn begunUnproved(d: *Duo) !void {
     const s = d.server();
     try early(d, host(0), .initial);
     for (0..6) |_| {
-        if (s.hello_spread) break;
+        if (s.hello_moved) break;
         d.now = @max(d.now, s.nextTimeout().?);
         s.handleTimeout(d.now);
         _ = try d.send(1);
@@ -1237,7 +1359,7 @@ fn begunUnproved(d: *Duo) !void {
     }
     _ = try d.send(0);
     try d.deliver(1);
-    try testing.expect(s.hello_spread and s.state == .confirmed and at(s, home) and !s.path.validated);
+    try testing.expect(s.hello_moved and s.state == .confirmed and at(s, home) and !s.path.validated);
 }
 
 test "paths: the address where the connection began is no other one, though it is proved only after the handshake" {

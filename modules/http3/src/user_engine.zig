@@ -42,8 +42,11 @@ const Peer = struct {
     orphan: std.atomic.Value(bool) = .init(false),
     next: ?*Peer = null,
     /// Of `Admission.Accept`: the token, and the configuration if the client has one of its own.
-    token: ?*anyopaque = null,
+    /// `Admission.proved` changes it on the worker while a handler of early data may look.
+    token: std.atomic.Value(?*anyopaque) = .init(null),
     tls: tlsserver.Config = undefined,
+    /// `Admission.proved` waits for the proof of its address. The worker's.
+    unproved: bool = false,
     /// For handlers. Not there before the end of the handshake, and from then on it stays: one that began
     /// with early data may look while the worker brings it.
     facts: std.atomic.Value(?*const Facts) = .init(null),
@@ -112,11 +115,15 @@ const App = struct {
 
     pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
         var how: serve.Admission.Accept = .{};
+        var tell = false;
         if (a.admission) |x| {
             // Not `.new_token`: whoever saw that token can send it for a day, with the address on the packet that it is for.
             const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated == .retry };
             switch (x.admit(x.ctx, a.index, &client)) {
-                .accept => |y| how = y,
+                .accept => |y| {
+                    how = y;
+                    tell = x.proved != null and !client.proved;
+                },
                 .refuse => return .refuse,
                 .prove => return .retry,
                 .ignore => return .ignore,
@@ -127,7 +134,7 @@ const App = struct {
             a.giveBack(how.token);
             return .refuse;
         };
-        p.* = .{ .app = a, .token = how.token };
+        p.* = .{ .app = a, .token = .init(how.token), .unproved = tell };
         if (how.tls) |own| p.tls = a.configure(own);
         return .{ .accept = .{ .tls = if (how.tls != null) &p.tls else &a.tls, .arg = p } };
     }
@@ -174,13 +181,27 @@ const App = struct {
         return a.leaving == null;
     }
 
-    pub fn drive(_: *App, conn: *Conn, _: *Connection, now: quic.Instant) quicio.Turn {
+    pub fn drive(a: *App, conn: *Conn, c: *Connection, now: quic.Instant) quicio.Turn {
         const h3 = &conn.*.h3;
+        if (conn.*.unproved and !c.isOver()) if (c.provedAddress()) |address| {
+            conn.*.unproved = false;
+            if (!a.tellProved(conn.*, address)) h3.close(&conn.*.carrier, code.excessive_load);
+        };
         return switch (h3.drive(&conn.*.carrier, now)) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },
             .done => .done,
         };
+    }
+
+    /// Before `h3` takes a request of it.
+    fn tellProved(a: *App, p: *Peer, address: Io.net.IpAddress) bool {
+        const x = a.admission.?;
+        const client: serve.Admission.Client = .{ .address = address, .proved = true };
+        var token = p.token.raw;
+        const stays = x.proved.?(x.ctx, a.index, &client, &token);
+        p.token.store(token, .release);
+        return stays;
     }
 
     pub fn gone(a: *App, conn: *Conn) void {
@@ -211,7 +232,7 @@ const App = struct {
     /// `p` without its `h3`.
     fn discard(a: *App, p: *Peer) void {
         if (p.facts.load(.monotonic)) |f| a.gpa.free(f.bytes());
-        const token = p.token;
+        const token = p.token.raw;
         a.gpa.destroy(p);
         a.giveBack(token);
     }
@@ -292,6 +313,7 @@ pub const Engine = struct {
                 .idle_timeout_ms = n.idle_timeout_ms,
                 .handshake_timeout_ms = n.handshake_timeout_ms,
                 .keep_alive_ms = n.keep_alive_ms,
+                .migration = n.migration,
             },
             .quic_tls = .{ .transport_parameters = "" },
             .early = undefined,
@@ -355,11 +377,18 @@ pub const Engine = struct {
                 .server = true,
                 .max_connections = n.max,
                 .unix_at_zero = 0,
+                .retry_from = retry_from: {
+                    var load = (quic.endpoint.Config{ .connection = &e.config, .server = true, .unix_at_zero = 0 }).retry_from;
+                    load.handshakes = o.address_check.retry_from;
+                    break :retry_from load;
+                },
+                .unproved_factor = o.address_check.unproved_factor,
                 // What is null the group draws.
                 .keys = if (o.host_key == null) .{} else .{ .token = &e.keys.token, .reset = &e.keys.reset },
             },
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,
+            .gso = o.engine.user.gso,
             .ip6_only = o.ip6_only,
             .close_code = code.no_error,
         }) catch |err| return switch (err) {
@@ -435,6 +464,10 @@ pub const Engine = struct {
         for (e.apps) |*a| e.release(a);
     }
 
+    pub fn setAddressCheck(e: *Engine, check: serve.AddressCheck) void {
+        e.group.setAddressCheck(.{ .retry_from = check.retry_from, .unproved_factor = check.unproved_factor });
+    }
+
     pub fn now(e: *const Engine) u64 {
         return e.group.now();
     }
@@ -448,8 +481,8 @@ pub const Engine = struct {
     pub fn peerOf(_: *const Engine, connection: *anyopaque) serve.Peer {
         const p: *const Peer = @fieldParentPtr("h3", @as(*server.ServerConnection(Carrier), @ptrCast(@alignCast(connection))));
         const f = p.facts.load(.acquire) orelse
-            return .{ .token = p.token, .server_name = null, .certificate = null, .cipher_suite = null, .handshake = false };
-        return .{ .token = p.token, .server_name = f.serverName(), .certificate = f.certificate(), .cipher_suite = f.suite, .handshake = true };
+            return .{ .token = p.token.load(.acquire), .server_name = null, .certificate = null, .cipher_suite = null, .handshake = false };
+        return .{ .token = p.token.load(.acquire), .server_name = f.serverName(), .certificate = f.certificate(), .cipher_suite = f.suite, .handshake = true };
     }
 
     pub fn address(e: *const Engine) Io.net.IpAddress {
@@ -498,6 +531,9 @@ pub const Engine = struct {
             t.resets += w.resets;
             t.bad_tokens += w.bad_tokens;
             t.token_handshakes += w.token_clients;
+            t.retry_handshakes += w.retry_clients;
+            t.unproved_octets_received += w.unproved_octets_received;
+            t.unproved_octets_sent += w.unproved_octets_sent;
             t.kernel_drops += w.kernel_drops;
             t.no_room += w.dropped_full;
             // In this order: a connection is closed after it was opened.

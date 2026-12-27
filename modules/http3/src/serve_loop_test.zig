@@ -8,8 +8,10 @@ const testkit = @import("testkit");
 const http = @import("http");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const quic = @import("quic");
 const workerpool = @import("workerpool");
 const serve = @import("serve.zig");
+const code = @import("error_code.zig");
 const h = @import("serve_harness.zig");
 const Baton = @import("baton.zig").Baton;
 const mux = http.mux;
@@ -829,6 +831,130 @@ test "admission: a token of an earlier visit proves nothing, whoever saw it can 
     try p.client.join(&v);
 }
 
+/// Counts clients by address without a Retry: who is accepted is counted when `proved` says so.
+const Counter = struct {
+    /// What `gone` and a handler see in place of the token of `admit`.
+    var before: u8 = 0;
+    var after: u8 = 0;
+
+    ask: std.atomic.Value(bool) = .init(false),
+    stay: std.atomic.Value(bool) = .init(true),
+    told: std.atomic.Value(u32) = .init(0),
+    gone_before: std.atomic.Value(u32) = .init(0),
+    gone_after: std.atomic.Value(u32) = .init(0),
+    seen_after: std.atomic.Value(u32) = .init(0),
+    wrong: std.atomic.Value(u32) = .init(0),
+    server: ?*serve.Server = null,
+
+    fn f(x: *Counter, o: *serve.Options) void {
+        o.admission = .{ .ctx = x, .admit = admit, .proved = proved, .gone = gone };
+        o.http.handler = handler;
+        o.http.context = x;
+    }
+
+    fn admit(ctx: ?*anyopaque, _: usize, c: *const serve.Admission.Client) serve.Admission.Verdict {
+        const x: *Counter = @ptrCast(@alignCast(ctx.?));
+        if (x.ask.load(.acquire) and !c.proved) return .prove;
+        return .{ .accept = .{ .token = &before } };
+    }
+
+    fn proved(ctx: ?*anyopaque, worker: usize, c: *const serve.Admission.Client, token: *?*anyopaque) bool {
+        const x: *Counter = @ptrCast(@alignCast(ctx.?));
+        const right = worker < 2 and c.proved and c.address == .ip4 and c.address.ip4.bytes[0] == 127 and token.* == @as(?*anyopaque, &before);
+        if (!right) _ = x.wrong.fetchAdd(1, .release);
+        token.* = &after;
+        _ = x.told.fetchAdd(1, .release);
+        return x.stay.load(.acquire);
+    }
+
+    fn gone(ctx: ?*anyopaque, _: usize, token: ?*anyopaque) void {
+        const x: *Counter = @ptrCast(@alignCast(ctx.?));
+        _ = (if (token == @as(?*anyopaque, &after)) &x.gone_after else &x.gone_before).fetchAdd(1, .release);
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const x: *Counter = @ptrCast(@alignCast(req.context.?));
+        if (x.server.?.peerOf(req).?.token == @as(?*anyopaque, &after)) _ = x.seen_after.fetchAdd(1, .release);
+        try rw.writeAll("hello");
+    }
+
+    fn all(x: *Counter) [4]u32 {
+        return .{ x.told.load(.acquire), x.seen_after.load(.acquire), x.gone_after.load(.acquire), x.gone_before.load(.acquire) };
+    }
+};
+
+test "admission: told once that an address is proved, before the first request, and a client can be ended then" {
+    var x: Counter = .{};
+    var p: Plain = undefined;
+    try p.init(&x);
+    defer p.deinit();
+    x.server = &p.s;
+    // Accepted unproved, the same with several requests; asked for a proof first; and one too many.
+    const Case = struct { ask: bool, stay: bool, all: [4]u32 };
+    for ([_]Case{
+        .{ .ask = false, .stay = true, .all = .{ 1, 2, 1, 0 } },
+        .{ .ask = true, .stay = false, .all = .{ 1, 2, 1, 1 } },
+        .{ .ask = false, .stay = false, .all = .{ 2, 2, 2, 1 } },
+    }, 1..) |case, n| {
+        errdefer std.debug.print("case {d}: {any}\n", .{ n, x.all() });
+        x.ask.store(case.ask, .release);
+        x.stay.store(case.stay, .release);
+        var calls = [_]Call{ .{ .fields = h.request("GET", "/hello") }, .{ .fields = h.request("GET", "/hello") } };
+        var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls };
+        defer v.deinit();
+        try p.client.run(&v);
+        const Ended = struct { x: *Counter, n: usize };
+        try h.wait(Ended{ .x = &x, .n = n }, struct {
+            fn f(e: Ended) bool {
+                return e.x.gone_after.load(.acquire) + e.x.gone_before.load(.acquire) == e.n;
+            }
+        }.f);
+        try testing.expectEqual(case.all, x.all());
+        if (case.ask or case.stay) {
+            for (&calls) |*c| try c.status("200");
+        } else {
+            for (&calls) |*c| try testing.expect(c.end != .whole);
+            try testing.expectEqual(code.excessive_load, v.closed.?.application);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), x.wrong.load(.acquire));
+}
+
+test "address check: options and setAddressCheck reach every worker, and the figures say who was asked and came back" {
+    const Set = struct {
+        check: serve.AddressCheck,
+        fn f(x: *const @This(), o: *serve.Options) void {
+            o.address_check = x.check;
+        }
+    };
+    const always: serve.AddressCheck = .{ .retry_from = 0, .unproved_factor = 1 };
+    for ([_]serve.AddressCheck{ .{}, always }) |first| {
+        var p: Plain = undefined;
+        try p.init(&Set{ .check = first });
+        defer p.deinit();
+        const e = &p.s.engine.user;
+        for (e.group.workers) |*w| try testing.expectEqual(first.unproved_factor, w.cfg.address_check.?.load(.monotonic).unproved_factor);
+        var came: u64 = 0;
+        for ([_]bool{ first.retry_from == 0, first.retry_from != 0 }) |asks| {
+            p.s.setAddressCheck(if (asks) always else .{});
+            const was = p.s.stats().transport;
+            var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+            var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls };
+            defer v.deinit();
+            try p.client.run(&v);
+            try calls[0].status("200");
+            came += @intFromBool(asks);
+            const now = p.s.stats().transport;
+            try testing.expectEqual(came, now.retry_handshakes);
+            try testing.expectEqual(asks, now.retries != was.retries);
+            const in = now.unproved_octets_received - was.unproved_octets_received;
+            const out = now.unproved_octets_sent - was.unproved_octets_sent;
+            try testing.expect(in >= 1200 and out > 0);
+            if (asks) try testing.expect(out < in) else try testing.expect(out <= 3 * in);
+        }
+    }
+}
+
 test "admission: the address of a client of IPv4 at a socket for both families" {
     const Seen = struct {
         address: ?std.Io.net.IpAddress = null,
@@ -1017,4 +1143,130 @@ test "memory that ends anywhere in a visit: gone once for each accepted client, 
     try testing.expect(places > 10 and whole != 0);
     try testing.expectEqual(gate.accepted.load(.acquire), gate.gone.load(.acquire));
     try testing.expectEqual(@as(u32, 0), x.blind.load(.acquire));
+}
+
+/// The second gate of the README, "Who gets a connection": room for one client, who is counted where it says.
+const Limit = struct {
+    check: serve.AddressCheck,
+    /// Accepted before they had proved anything.
+    admitted: std.atomic.Value(u32) = .init(0),
+    turned_away: std.atomic.Value(u32) = .init(0),
+    /// Let in by `admit` and by `proved`, and gone after that. One that is refused is asked about once for each
+    /// datagram of its first flight, so questions are no measure.
+    at_admit: std.atomic.Value(u32) = .init(0),
+    at_proof: std.atomic.Value(u32) = .init(0),
+    left: std.atomic.Value(u32) = .init(0),
+    inside: std.atomic.Value(u32) = .init(0),
+
+    fn f(x: *Limit, o: *serve.Options) void {
+        o.workers = 1;
+        o.address_check = x.check;
+        // The one that never ends its handshake stays.
+        o.connections.handshake_timeout_ms = 60_000;
+        o.admission = .{ .ctx = x, .admit = admit, .proved = proved, .gone = gone };
+    }
+
+    fn enter(x: *Limit) ?*anyopaque {
+        if (x.inside.load(.acquire) == 1) {
+            _ = x.turned_away.fetchAdd(1, .release);
+            return null;
+        }
+        x.inside.store(1, .release);
+        return x;
+    }
+
+    fn admit(ctx: ?*anyopaque, _: usize, client: *const serve.Admission.Client) serve.Admission.Verdict {
+        const x: *Limit = @ptrCast(@alignCast(ctx.?));
+        if (!client.proved) {
+            _ = x.admitted.fetchAdd(1, .release);
+            return .{ .accept = .{} };
+        }
+        const ticket = x.enter() orelse return .refuse;
+        _ = x.at_admit.fetchAdd(1, .release);
+        return .{ .accept = .{ .token = ticket } };
+    }
+
+    fn proved(ctx: ?*anyopaque, _: usize, _: *const serve.Admission.Client, token: *?*anyopaque) bool {
+        const x: *Limit = @ptrCast(@alignCast(ctx.?));
+        token.* = x.enter() orelse return false;
+        _ = x.at_proof.fetchAdd(1, .release);
+        return true;
+    }
+
+    fn gone(ctx: ?*anyopaque, _: usize, token: ?*anyopaque) void {
+        const x: *Limit = @ptrCast(@alignCast(ctx.?));
+        if (token == null) return;
+        x.inside.store(0, .release);
+        _ = x.left.fetchAdd(1, .release);
+    }
+};
+
+/// The first datagram of a good client reaches `to` from an address that never answers: one handshake that stays under way.
+fn unfinished(client: *Client, to: std.Io.net.IpAddress) !void {
+    const socket = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+    defer socket.close(io);
+    const soon: quic.connection.Config = .{ .handshake_timeout_ms = 500 };
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = client, .remote = socket.address, .calls = &calls, .config = &soon };
+    defer v.deinit();
+    try client.send(&v);
+    var buf: [2048]u8 = undefined;
+    const got = try socket.receive(io, &buf);
+    try socket.send(io, &to, got.data);
+    try client.join(&v);
+}
+
+test "admission: a gate that counts in admit and in proved counts each client once, whoever asked it for a proof" {
+    const Case = struct { check: serve.AddressCheck, asks: bool };
+    for ([_]Case{
+        .{ .check = .{}, .asks = false },
+        .{ .check = .{ .retry_from = 0, .unproved_factor = 1 }, .asks = true },
+        // By the load: one handshake under way is enough.
+        .{ .check = .{ .retry_from = 1 }, .asks = true },
+    }) |case| {
+        var x: Limit = .{ .check = case.check };
+        errdefer std.debug.print("{any}: {any}\n", .{ case, x });
+        var p: Plain = undefined;
+        try p.init(&x);
+        defer p.deinit();
+        const load: u32 = @intFromBool(case.check.retry_from == 1);
+        if (load == 1) {
+            try unfinished(&p.client, p.s.address());
+            try reached(&x.admitted, 1);
+            try testing.expectEqual(@as(u64, 0), p.s.stats().transport.retries);
+        }
+        const by = if (case.asks) &x.at_admit else &x.at_proof;
+        const other = if (case.asks) &x.at_proof else &x.at_admit;
+        // Let in, one too many, and let in again when the first has gone.
+        var inside = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &inside, .stay = true };
+        defer v.deinit();
+        try p.client.send(&v);
+        try p.client.until(&v, {}, struct {
+            fn f(_: void, y: *Visit) bool {
+                return y.calls[0].end == .whole;
+            }
+        }.f);
+        try testing.expectEqual(@as(u32, 1), by.load(.acquire));
+        var second = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var w: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &second };
+        defer w.deinit();
+        try p.client.run(&w);
+        try testing.expect(second[0].end != .whole and x.turned_away.load(.acquire) != 0);
+        try testing.expectEqual(@as(u32, 1), by.load(.acquire));
+        p.client.leave(&v);
+        try p.client.join(&v);
+        try reached(&x.left, 1);
+        var third = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var y: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &third };
+        defer y.deinit();
+        try p.client.run(&y);
+        try third[0].status("200");
+        try reached(&x.left, 2);
+        try testing.expectEqual([2]u32{ 2, 0 }, .{ by.load(.acquire), other.load(.acquire) });
+        try testing.expectEqual(if (case.asks) load else 3, x.admitted.load(.acquire));
+        // The one that was refused was not accepted.
+        const t = p.s.stats().transport;
+        try testing.expectEqual(@as(u64, if (case.asks) 2 else 0), t.retry_handshakes);
+    }
 }

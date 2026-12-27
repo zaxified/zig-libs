@@ -52,6 +52,7 @@ pub const Streams = streams_mod.Streams;
 pub const Readable = streams_mod.Readable;
 pub const Release = streams_mod.Release;
 pub const Priority = streams_mod.Priority;
+pub const SendProgress = streams_mod.SendProgress;
 pub const Level = keys_mod.Level;
 pub const Path = paths.Path;
 pub const Recovery = recovery_mod.Recovery(streams_mod.Record);
@@ -86,7 +87,8 @@ pub const Config = struct {
     streams: streams_mod.Config = .{},
     /// Milliseconds, 0 is none. The smaller of the two ends' counts (RFC 9000 §10.1).
     idle_timeout_ms: u32 = 30_000,
-    /// From `init` until the peer is authenticated; 0 is no limit.
+    /// From `init` until the peer is authenticated; 0 is no limit. A client whose handshake is over before any address of it is
+    /// proved, because it changed on the way, has as long again for the first proof.
     handshake_timeout_ms: u32 = 10_000,
     /// A PING after so much silence of the peer, for a connection that has to stay; 0: none.
     keep_alive_ms: u32 = 0,
@@ -105,6 +107,12 @@ pub const Config = struct {
     /// A reserved transport parameter, the fixed bit at random where the peer allows it
     /// (RFC 9000 §18.1, RFC 9287), so that nothing on the way learns to rely on their absence.
     grease: bool = true,
+    /// Server: a client may go on from another IP address (RFC 9000 §9), as a phone does that leaves the Wi-Fi. False:
+    /// clients are told not to (`disable_active_migration`), and what comes from another host all the same is dropped
+    /// without a word, so that such a connection ends by its idle timeout. For a server behind something that spreads
+    /// datagrams by address. Another port of the same host is followed either way, and asked for a proof as ever: that
+    /// is a NAT that forgot, and nothing the client did (§9). A client always tells its server not to move.
+    migration: bool = true,
     handshake: handshake.Limits = .{},
     /// Unreliable datagrams (RFC 9221).
     datagrams: Datagrams = .{},
@@ -211,6 +219,12 @@ pub const Options = struct {
     token: []const u8 = "",
     /// Server: a token has proved the client's address (RFC 9000 §8.1).
     address_validated: bool = false,
+    /// Server: how many times what came from an address may go there before the peer has proved that it is there, 1 to
+    /// 3, at the start and after each change of its address. 3 is the limit of RFC 9000 §8.1. With 1, or 2, the headers
+    /// of IP and UDP count too, so with 1 nobody gets more octets than were sent in his name. The price: a handshake
+    /// with more than a datagram of certificates takes one more round trip (none after a Retry), and a client that
+    /// moves waits longer for its data.
+    unproved_factor: u8 = paths.max_factor,
     /// Server: the reset token of `local_cid` (RFC 9000 §10.3).
     reset_token: ?*const [16]u8 = null,
 };
@@ -235,7 +249,8 @@ pub const Closed = union(enum) {
     idle_timeout,
     handshake_timeout,
     /// The peer's address changed, nobody answered at the new one, and there was none to go back to
-    /// (RFC 9000 §9.3.2).
+    /// (RFC 9000 §9.3.2). Or, at a server, the peer has proved none of its addresses in `Config.handshake_timeout_ms`
+    /// after its handshake.
     path_lost,
     /// The peer does not know this connection any more.
     stateless_reset,
@@ -288,6 +303,11 @@ pub const Stats = struct {
     datagrams_sent: u64 = 0,
     octets_received: u64 = 0,
     octets_sent: u64 = 0,
+    /// Among them, at a server: from and to addresses that were not proved at that moment, counted as the limit of
+    /// `Options.unproved_factor` counts them: with a factor below 3 the headers of IP and UDP too. So the second is never
+    /// more than so many times the first.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     packets_received: u64 = 0,
     packets_sent: u64 = 0,
     /// Packets that were lost, by the verdict of recovery.
@@ -458,13 +478,16 @@ pub const Connection = struct {
     /// New addresses followed since `moves_from`.
     moves: u8 = 0,
     moves_from: Instant,
-    /// Server: Initial packets went to another host than the first, so whoever makes a Handshake packet
-    /// may have read them there.
-    hello_spread: bool = false,
-    /// Server: they went to another address than the first, if only to another port of its host.
+    /// Server: Initial packets went to another address than the first, if only to another port of its host, so
+    /// whoever makes a Handshake packet may have read them there.
     hello_moved: bool = false,
-    /// The peer has proved that it is at another host now. The endpoint takes it back.
-    host_changed: bool = false,
+    /// The peer has proved that it is at another host now, or its handshake was over before it had proved where it is: the
+    /// endpoint owes it a token for the address it proves. Only the endpoint takes it back.
+    token_owed: bool = false,
+    /// The first address the peer has shown to receive at.
+    first_proof: ?Address,
+    /// Server: then the connection is over, unless there is a `first_proof`.
+    prove_by: ?Instant = null,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,
     /// Client: the server said `disable_active_migration`.
@@ -571,7 +594,8 @@ pub const Connection = struct {
         const side: Side = o.tls;
         const cfg = o.config;
         if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
-        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions) return error.InvalidConfig;
+        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions or
+            o.unproved_factor == 0 or o.unproved_factor > paths.max_factor) return error.InvalidConfig;
         try cfg.check();
         burn.run(burn.init_burn, void, begin, .{ c, &o });
         errdefer c.release();
@@ -621,7 +645,8 @@ pub const Connection = struct {
             }),
             .streams = .init(o.pool, side, cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
-            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .began = true },
+            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .factor = o.unproved_factor, .overhead = paths.overheadOf(o.unproved_factor, &o.remote), .began = true },
+            .first_proof = if (side == .client or o.address_validated) o.remote else null,
             .challenge_key = undefined,
             .moves_from = o.now,
             .largest = cfg.max_datagram,
@@ -654,7 +679,7 @@ pub const Connection = struct {
             // What fits into a chunk: a packet that comes before its keys has to be kept.
             .max_udp_payload_size = std.math.clamp(c.pool.chunk_size, mtu.least, 65527),
             // A server follows its client. A client has nobody to follow: its server has one address.
-            .disable_active_migration = c.side == .client,
+            .disable_active_migration = c.side == .client or !cfg.migration,
         };
         c.streams.transportParameters(&p);
         // A client that could not follow a change of version offers no other (RFC 9368 §2.3).
@@ -852,6 +877,10 @@ pub const Connection = struct {
             .handshaking, .connected, .confirmed => {},
         }
         if (c.handshakeDeadline()) |t| if (t <= c.now) return c.over(.handshake_timeout);
+        if (c.prove_by) |t| if (t <= c.now) {
+            c.stats.paths_failed += 1;
+            return c.over(.path_lost);
+        };
         if (c.idleDeadline()) |t| if (t <= c.now) return c.over(.idle_timeout);
         c.keys.tick(c.now);
         if (c.early_until) |t| if (t <= c.now) {
@@ -887,7 +916,7 @@ pub const Connection = struct {
         }
         if (c.datagram_room_unseen) return c.now;
         var t = c.recovery.nextTimeout();
-        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, paths.deadline(c) }) |x| {
+        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, c.prove_by, paths.deadline(c) }) |x| {
             if (x) |at| t = @min(at, t orelse at);
         }
         return t;
@@ -1165,6 +1194,12 @@ pub const Connection = struct {
         c.streams.stopSending(id, code);
     }
 
+    /// How much of what was written the peer has, and whether the rest waits for its turn or for the peer. Null for a
+    /// stream that is gone or was reset.
+    pub fn sendProgress(c: *const Connection, id: StreamId) ?SendProgress {
+        return c.streams.sendProgress(id);
+    }
+
     pub fn setPriority(c: *Connection, id: StreamId, p: Priority) void {
         c.streams.setPriority(id, p);
     }
@@ -1279,6 +1314,13 @@ pub const Connection = struct {
     /// a replay (RFC 8470).
     pub fn earlyData(c: *const Connection) bool {
         return c.state == .handshaking and (c.early == .accepted or c.early == .offered);
+    }
+
+    /// The first address the peer has shown to receive at, from the end of the handshake on: a server may count it as a client
+    /// of that address. It stays the same when the peer goes elsewhere (`peer`). Null: it has shown that nowhere yet, because
+    /// its address changed during the handshake; that ends with a proof or the connection (`Config.handshake_timeout_ms`).
+    pub fn provedAddress(c: *const Connection) ?Address {
+        return if (c.state == .handshaking) null else c.first_proof;
     }
 
     /// Server: the name the client asked for, from the end of the handshake on.

@@ -104,6 +104,7 @@ runs over both.
 | a socket for each connection, no timers, handshake messages through user space | nowhere: no name of the contract speaks of it (tested) |
 | a receive gives octets of whichever stream is next | `caps.per_stream_backpressure`; order between streams |
 | no priorities | `caps.priorities` |
+| what the peer acknowledged, and what an answer waits for, is not told | `caps.send_progress`: taken by the transport counts as taken by the peer |
 | a send copies, may be short or refused | `caps.borrowed_write`; `write` |
 | codes of 32 bits, stream limits of 16 bits | `caps.wide_error_codes`, `fitCode`; `StreamLimit` earlier than asked for |
 | a close without a cause | `Closed.unknown` |
@@ -242,7 +243,7 @@ has to survive coming first (an event descriptor does).
 | running | `spawn` | the handler returns: the end is staged, or `detach` |
 | detached | `ResponseWriter.detach`; `on_detached(.open)` | `Detached.close`, the peer, a clock, the connection: `on_detached(.gone)` once; before that `.room` after each push that said `WouldBlock`, when it fits |
 | sending | the end is staged | the transport has the end |
-| delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout` |
+| delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout`, with a `write_rate` that |
 | gone | both directions over **and** the handler returned **and** `.gone` told | the record is freed |
 
 What cuts it short: the client's reset (an answer the transport has whole still goes; one that is staged, whole or
@@ -275,19 +276,50 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 |---|---|---|
 | a head | `limits.max_field_section_size` 16 KiB, as over HTTP/2; the session's SETTINGS say it | 431, with a body also when the method is not known: it may be in what was not read, so an answer to HEAD can have one here |
 | a head that stays half | `limits.head_timeout` 10 s. While octets of another request are left in the transport this clock stands still, for `unread_timeout` 60 s at most: so 70 s after the stream appeared at the latest | reset, H3_REQUEST_REJECTED |
-| a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets | 413; reset |
+| a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets, or with `limits.body_rate` (off) that many octets a second in every window of it | 413; reset |
+| a body the handler reads, that stops or trickles while the handler waits for it | `limits.body_rate` (off) over `limits.body_timeout`; without it only the dispatcher's `stall_timeout_ms` | reset, the read fails |
 | a body the handler reads, not taken | `max_unread_stream` 64 KiB, `max_unread` 1 MiB; 4 KiB for every stream whatever the others have | the rest stays in the transport, the peer is slowed down |
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
 | … by a running handler that takes nothing and holds back less than `max_unread`, over a transport with `per_stream_backpressure` | **not covered** | if that shuts the window all streams share, bodies of the others wait until the handler reads or returns: see below |
 | … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
 | datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun | the oldest dropped |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
-| a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took | reset |
-| a client that never acknowledges a whole answer | `delivery_timeout` 300 s from the end | reset |
+| a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took, of the time in which the answer waited for the client | reset |
+| a client that takes an octet of them now and then, or none of an answer the transport has whole | `write_rate` (off) over `write_timeout`, unless it took all there was when the window began | reset |
+| a client that never acknowledges a whole answer, without a `write_rate` | `delivery_timeout` 300 s from the end, counted likewise | reset |
+| an answer that waits for its turn behind others | the same limits, for what the client takes of all answers | reset |
 | cancels while handlers run (CVE-2023-44487) | records ≤ `limits.max_streams_bidi` + `max_concurrent_handlers`; `limits.resets` | rejected; connection closed |
 | requests of one connection | `max_requests` 10 000, as over HTTP/2 | drained |
 | one connection beside others | a turn: 8 rounds, 256 KiB | `.again` |
 | responses beside uploads | half of what is left of a turn's octets is kept for bodies while a request still brings one; what they do not use goes to the responses in the next round | the response goes on in the next turn |
+
+**The rates** (2026-12-27), both off by default. `limits.body_rate` is the rule of `h2_server.Limits.body_rate` (`http` SPEC, "A body's
+rate"), `write_rate` its counterpart for answers.
+
+- *Who waits for a body* only the handler knows (`awaitsBody`), and it has no clock; to wake the owner at each wait would cost a turn for each
+  packet of an upload. So the owner looks 16 times in a window whether somebody waits, before it hands out what came with the same turn. A look that
+  finds nobody stops the clock, and the next wait wakes the owner once to start it again. A look that finds octets of any request held back does not
+  count: they can shut the window all streams share, and the contract does not show that. For as long as `unread_timeout` at most without an octet of
+  the body itself: a request that waits is turned away by then, and only a client that sends another one has more. A window is so 16 looks that found somebody waiting; the
+  error is a sixteenth for each time a handler goes back to work.
+- *A tunnel* has no such clock. Its answers have the one of `write_rate`, like any other.
+- *What came for one is good for a time*, `octets / body_rate`: a waiting request is turned away once nothing comes in for `unread_timeout`, and an
+  octet now and then on another stream does not put that off.
+- *An answer* has a clock for as long as the client has not acknowledged all there is of it. What there is when a window begins is the mark: a client that
+  has taken so much by its end took what it was sent, and how fast more came in the meantime is the handler's affair. Under the mark and under the rate it
+  is late. Two windows run beside each other, and each stretch of time between two turns of the owner counts for one of them. *Its own*: it waited for the
+  client, which has not acknowledged what was sent or gives this stream no credit; it is judged by its own octets. *The connection's*: octets of it could
+  have gone and had no turn (`SendProgress.waits` before and after, `turns` the same), so the octets of all answers count. A stream that had a turn and used
+  up its credit waited for the client, so credit an octet at a time buys nothing. An answer nobody takes ends after two windows (what came just before
+  pays for one), after four at the very most if it changes between the two; one that never has its turn may wait for as long as the client takes the rate on
+  the others.
+- *Without a rate* the same two clocks run, any octet starts them anew, and they run only while the transport takes no more; then `delivery_timeout` for
+  the whole of what the client's own time was.
+- *Not seen*: over a transport without `caps.send_progress` an answer behind another one of the same client is late by itself, and what lies in the
+  transport's buffer is `delivery_timeout`'s also with a rate.
+- `server_clients_test.zig` plays clients at random against all of this.
+- For a body no packet costs a step beside adding octets where they were counted already; a wait of a handler takes the gate twice more with `body_rate`.
+  For an answer each turn of the owner asks the transport once for every answer the client has not all of (a search by stream id). Neither reads a clock.
 
 The row of waiting requests is there against a deadlock. Handlers are few and may wait for their bodies; the octets
 of the requests behind them stay in the transport and can use up the window all streams share, so that nothing more
@@ -332,7 +364,8 @@ deadlines are its own. A client that takes one octet every 59 s keeps its respon
 
 **Draining.** `drain()`, `Options.draining`, a handler's `connection: close` or `max_requests`: a GOAWAY that rejects
 nothing; after `goaway_grace` (1 s) the final one; when every response is over, `goaway_grace` again and the close.
-The contract shows no round trip time, hence the constant.
+The contract shows no round trip time, hence the constant. `request_idle_timeout` (off by default) begins the same: when no request stream has been open for so long, from the first turn on.
+A request that comes in the turn in which the time is over calls it off; one that comes later is served, and the connection ends all the same.
 
 **The peer's address** is asked for once, when the connection is first driven, and every request shows the same one. A
 handler may take it for where the connection was begun: with early data, or before the path was validated, the address
@@ -416,7 +449,7 @@ A turn of a connection is 8 rounds or 256 KiB, then the worker goes to the next 
 
 **The seam.** Only `user_engine.zig` (the client's: `client_engine.zig`) imports `quicio`, and beside it only `carrier.zig` names a connection of `quic` (a test reads the sources). An engine
 gets a `Setup` (options, the finished `server.Options`, the guard against replays) and has `init`, `deinit`, `start`,
-`stop`, `wait`, `address` and `counts`, for loops `attach`, `turn`, `now` and `dismiss`, and `peerOf`; which one runs is a field, `Options.engine`, with one value today. An engine over
+`stop`, `wait`, `address`, `setAddressCheck` and `counts`, for loops `attach`, `turn`, `now` and `dismiss`, and `peerOf`; which one runs is a field, `Options.engine`, with one value today. An engine over
 sockets of the kernel, one for each connection, would bring another transport and another loop and find everything
 else as it is. That is not proven until there is one; the module's transport tests with a kernel's manners cover
 the part below.
@@ -434,7 +467,8 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 | What it does | Bound (default) | At the bound |
 |---|---|---|
 | many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
-| an address it does not have | QUIC: three octets for one until the address is validated | |
+| an address it does not have | `address_check`: at most three octets for one until the address is proved, or one for one, headers counted; from 1000 handshakes under way at a worker on, or always, a Retry first (`quic` SPEC, "Paths" and "Bounds") | nothing more is sent |
+| a connection it keeps with PINGs and does not use | `http.request_idle_timeout`, off | drained |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
 | slow handlers | `handlers.per_connection` 8 of 32 threads: four connections can have all of them | its others wait in the connection |
@@ -498,7 +532,7 @@ a turn for each round in place of the calls, and that nobody can check.
 that packet, which is gone with the verdict. Whoever counts by address (bans, connections for one address) has to count only
 proved ones, or anybody can use up the share of somebody else by writing that address on packets.
 
-**`proved` means now**: the client has just come back from a Retry (`Incoming.validated` is `.retry`), with the address and the port it
+**`proved` means now**: the client has just come back from a Retry, a gate's or the server's own (`Incoming.validated` is `.retry`), with the address and the port it
 was sent to. A token of an earlier visit is no proof. Whoever saw it can send it for a day, as often as they like and with a forged
 sender, and for IPv6 it is good for the whole /64; `quic` lets such a client off a Retry under load and keeps the limit against
 amplification for it. So a gate that wants a proof gets a round trip from every client, also from one that was there before.
@@ -507,6 +541,13 @@ amplification for it. So a gate that wants a proof gets a round trip from every 
 sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
 of X25519MLKEM768 does not fit into one, so `.prove` and `.refuse` come to two questions and two answers, of which the
 client takes the first. Accepted clients are asked about once: the second datagram finds the connection.
+
+**To count without the round trip** there is `Admission.proved`: told once, on the worker, when a client that was accepted with an unproved address has proved it and its handshake is over. It comes before the
+turn in which the connection takes its first request, so a refusal (H3_EXCESSIVE_LOAD) costs the server the handshake and no handler; only requests of early data may be served before. A client whose address changes in the
+middle of the handshake may have proved none when that is over. It is told of when it proves one, may ask meanwhile (within the limit for unproved addresses), and is ended by the transport when it has proved none after another
+`handshake_timeout_ms`, however often it moves. The address told is the first one proved (`quic.Connection.provedAddress`), also when the client is elsewhere by the time the connection has its turn; a later change is not told.
+**A client that came back from any Retry is not told of**: `admit` had it as proved, and the Retry may have been the server's own (`address_check`), so a gate counts in both places. The
+connection tests one flag a turn for it, set only where there is a `proved` to call.
 
 An accepted client may bring a `tlsserver.Config` (a certificate that was changed while the server runs) and a token. A ticket is
 taken by its keys, name and suite and not by who checked its client's certificate, so configurations with different `client_auth` need
@@ -802,6 +843,8 @@ over TCP, as if it had not been early ("Sent or not").
   the build runner stops reading a test's error output, and the driver's progress fills the pipe.
 - `server_test`, `server_state_test`, `server_bounds_test`: `ServerConnection` over both transports, state by state,
   each clock and each bound, allocation failure at every step.
+- `server_clients_test`: clients at random against `body_rate` and `write_rate`, each from a seed (`HTTP3_CLIENTS=<seed>` or `<first>-<last>` plays those):
+  who keeps to the rate is never cut, what is left untouched is ended within a bound the file states.
 - `server_scenarios_test`: the scenarios of `http.mux_scenarios`, each beside a real HTTP/2 run of the same request; what
   the handler saw and what the client got are compared, not written down.
 - `server_fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-server`): a seed draws the bounds, the requests, what their
@@ -988,7 +1031,7 @@ over a kernel's QUIC sockets has to answer these.
   other connections wait meanwhile (some 400 ms in a Debug build; a whole request with a new connection took 37 to 117 ms
   to three public servers with ReleaseSafe, 2026-12-25).
 - **Client over QUIC sockets of the kernel**, a second `Options.Engine`.
-- **A bound for one client address** of the server's own. `admission` lets the caller keep one (2026-12-26).
+- **A bound for one client address** of the server's own. `admission` lets the caller keep one, with `proved` also without a round trip (2026-12-26).
 - **`admission` decides at once** (2026-12-26). One that has to ask somebody else first would need a client that waits, which `quic.Endpoint`
   has and `quicio` does not hand on. Size: S to M, when somebody needs it.
 - **A least rate for answers.** A client that takes one octet every 59 s keeps a thread of the pool.

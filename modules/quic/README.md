@@ -73,6 +73,14 @@ while (e.next(now)) |h| {
 
 - **Many clients at once.** Up to 1,000 handshakes come in at once, or half of the places in `max_connections` that finished ones leave; then a
   client proves its address with a Retry first; from 4,000 on nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
+- **Forged addresses.** Before a client has shown that it receives at its address, at most three times what came from there goes there (RFC 9000). For less set
+  `unproved_factor` to 2 or 1, and `retry_from.handshakes` to 0 to have every new client prove its address first, for a round trip. Both can be changed while endpoints run:
+
+  ```zig
+  var check: quic.endpoint.AddressCheck.Shared = .init(.{}); // Config: .address_check = &check
+  check.store(.{ .retry_from = 0, .unproved_factor = 1 }, .monotonic); // any thread; for clients that come from now on
+  ```
+- **Clients that move** to another IP address are followed; `connection.Config.migration = false` tells them not to, and does not hear them there.
 - **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
   host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a
   connection reaches its own host.
@@ -130,7 +138,8 @@ while (c.event()) |e| ...         // streams, then `closed`, the last one
 
 - Nothing a peer does is an error of a call. It closes the connection, and `event` says why.
 - `openStream`, `write`, `writeBorrowed` (not copied), `finish`, `peek` and `consume` (not copied), `reset`,
-  `stopSending`, `setPriority`, `close`. Take every stream of a `stream_opened` with `acceptStream` until null.
+  `stopSending`, `setPriority`, `close`. `sendProgress` says how much the peer has of what was written, and whether
+  the rest waits for its turn or for the peer. Take every stream of a `stream_opened` with `acceptStream` until null.
 - **0-RTT is off** unless the TLS configuration of both sides asks for it. A server sets
   `Quic.accept_early = config.acceptEarly()`. What `earlyData()` says to be early may be a replay; after
   `early_data_rejected` every stream is gone and the request has to be sent again.

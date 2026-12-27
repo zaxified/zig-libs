@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Test only: a transport over our own stream layer without a connection. Two `quic.streams.Streams`
-//! hand each other their frames; there are no packets, keys, losses or timers. It has every
-//! capability, and its answers are those of the engine.
+//! hand each other their frames; there are no packets, keys or timers, and losses and a limit for what
+//! the server sends only where a test asks for them. It has every capability, and its answers are those of the engine.
 //!
 //! `Pair` is the same as `socket_model.Pair`: `init`, `client`, `server`, `step` until it says
 //! false, `deinit`.
@@ -63,6 +63,7 @@ pub const StreamsTransport = struct {
         .per_stream_backpressure = true,
         .wide_error_codes = true,
         .datagrams = true,
+        .send_progress = true,
     };
 
     pub fn sendDatagram(t: *StreamsTransport, bytes: []const u8) transport.DatagramError!void {
@@ -156,6 +157,12 @@ pub const StreamsTransport = struct {
         if (t.close_code == null) t.streams.stopSending(id, transport.fitCode(caps, code));
     }
 
+    pub fn sendProgress(t: *const StreamsTransport, id: StreamId) ?transport.SendProgress {
+        if (t.close_code != null) return null;
+        const p = t.streams.sendProgress(id) orelse return null;
+        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .waits = p.waits, .turns = p.turns };
+    }
+
     pub fn setPriority(t: *StreamsTransport, id: StreamId, p: transport.Priority) void {
         if (t.closed == null) t.streams.setPriority(id, .{ .urgency = p.urgency, .incremental = p.incremental });
     }
@@ -204,6 +211,10 @@ const PairOf = struct {
     now: u64 = 0,
     early: EarlyData,
     limits_at_handshake: bool,
+    /// What a congestion window would do to the server: octets of packets it may still send.
+    room: u64 = std.math.maxInt(u64),
+    /// One packet of the server in so many gets lost. 0: none.
+    loss: u32 = 0,
     params: quic.transport_params.Parameters = .{},
 
     pub fn init(p: *PairOf, gpa: std.mem.Allocator, seed: u64, options: Options) error{OutOfMemory}!void {
@@ -288,11 +299,23 @@ const PairOf = struct {
         var moved = false;
         while (true) {
             var buf: [1200]u8 = undefined;
-            const size = p.prng.random().intRangeAtMost(usize, 64, buf.len);
+            var size = p.prng.random().intRangeAtMost(usize, 64, buf.len);
+            if (from == &p.server and p.room != std.math.maxInt(u64)) {
+                size = @min(size, p.room);
+                // Below that there may be no room for a frame.
+                if (size < 64) return moved;
+            }
             p.now += 1;
             const w = try from.streams.writeFrames(buf[0..size], p.now, 0);
             if (w.len == 0) return moved;
             moved = true;
+            if (from == &p.server) {
+                if (p.room != std.math.maxInt(u64)) p.room -= w.len;
+                if (p.loss != 0 and p.prng.random().uintLessThan(u32, p.loss) == 0) {
+                    try from.streams.onLost(w.record);
+                    continue;
+                }
+            }
             var frames = quic.frame.Iterator.init(buf[0..w.len]);
             while (try frames.next()) |f| {
                 if (try to.streams.onFrame(f, frames.frameType())) |_| return error.Fault;

@@ -671,13 +671,22 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   is: h1 when a response head is written (a streamed one included), h2 at the top of the session loop (GOAWAY
   once, then the same `drained` test) and when a read ends. The module cannot end a blocked read on a transport it
   does not own, so `idle` tells the caller when it may: `jobs` and `detached` both empty, stored under the session
-  lock at the three places that change it while a read is or will be pending (the loop before it waits, the end of
-  `processEvents` so that a handler on the connection's own task is never reported idle, a worker retiring its
+  lock at the three places that change it while a read is or will be pending (the loop before it waits, after the
+  events and `clocks` of a batch so that a handler on the connection's own task is never reported idle, a worker retiring its
   stream). The caller polls: a worker may publish right after the caller looked. A caller that acts on a stale `true`
   loses no request already received (a receive-side shutdown leaves those readable on Linux), only an upload whose
   first frame arrived in that instant: it is reset with REFUSED_STREAM, so the client may repeat it. A connection
   error during the stop keeps its own GOAWAY as the last one. One GOAWAY, not the two-step form of §6.8 (2^31-1
   first), as with `ConnControl`.
+- *Whom an HTTP/2 connection waits for (`h2_server.Options.waits`):* `clocks` runs only with a batch of the peer's, so a
+  client that sends nothing meets no limit of the codec's; the caller has the timer and the transport, and needs to
+  know what is owed. Flags and not one state, because streams wait for different things at once. `head` holds up the
+  connection whatever else is open (§4.3), so it is asked of the frame layer. A collected body (`Session.collecting`,
+  counted in `clocks`) and a handler's read are both `body`; a body its handler does not read is not. `credit` is a
+  moment: a client that grants one octet at a time may be seen without it at every look, hence the counter `starved`. The
+  octets are of DATA payload, because one octet a frame is forty on the wire. Handlers' waits are counted under the
+  gate in `Mux.waitForPeer`, only when asked for (`wantsWaits`). A detached response has a flag of its own: what is to
+  be sent, only its owner knows. No limit is applied here: which of several streams is worth the connection is policy.
 - *Head hook:* `ResponseWriter.on_head` (`Server.HeadHook`) fires once, right after the response head is written
   (h1 text or h2 fields), with the final status readable; Go's `WriteHeader` moment (`metrics` builds its
   time-to-write-header histogram on it).
@@ -1233,6 +1242,25 @@ Who ends a client that fills every stream, ends none and says no more is `Server
 in a read, so it looks at the clocks after each batch the peer sent: while nothing arrives, only the transport's read
 timeout runs, and it is the shorter one in `Server`. The clock is read only while a request is under one, so a request
 that comes whole costs no clock read.
+
+**A body's rate** (2026-12-26). `Limits.body_timeout` and `Limits.body_rate` are one clock with one rule, the same in every
+protocol that has them:
+
+- The clock of a request's body runs while somebody waits for its octets and the peer can send them: the server collects the
+  body, or (only with a rate) its handler is in a read and nothing is here; the connection is being read; there is room in the
+  stream's window and in the connection's. Otherwise it stands still, and goes on from there.
+- Counted are octets of the body as they arrive, those of a frame that is not whole included, padding not. How many of that
+  frame are counted already belongs to its stream (`Job.begun`): the end of a frame of a stream we reset makes no event.
+- With `body_rate` 0 every octet begins the window again, so a body is late when the clock has run for `body_timeout` without
+  one. With a rate the window is judged when the clock has run for `body_timeout`: fewer octets than `body_rate` times
+  `body_timeout` are too few, else the next window begins at nothing.
+- A body that is late: its stream is reset with CANCEL, a handler's read fails, the connection goes on. The end of the body
+  ends the clock. A tunnel has none.
+
+`h2_server` keeps it in `Job.arrived`, `base`, `waited`, `runs` and `reads`; `startClocks` and `stopClocks` stand around the
+read of the connection, `awaitsBody` around a handler's wait, `bodyIsLate` judges after each batch. It cannot judge while
+nothing comes at all (`Waits.heard` stands still): that is for the owner of the transport, as before. The clock is read only
+while a body is due. Responses have no rule of this kind here: how much of one is with the client only the transport knows.
 
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 

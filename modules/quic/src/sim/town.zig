@@ -18,6 +18,7 @@ const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 const Row = @import("../endpoint_routes.zig").Row;
 const paths = @import("../connection_paths.zig");
+const Book = @import("book.zig").Book;
 const Endpoint = endpoint.Endpoint;
 const Connection = connection.Connection;
 const Address = quic.Address;
@@ -67,6 +68,11 @@ pub const Options = struct {
     keeps_batch: bool = false,
     /// It follows the timers of connections that are not held; or it sleeps until the socket is ready.
     minds_timers: bool = false,
+    /// The town keeps a book of what goes to addresses that proved nothing, by the factor of the server. Only where
+    /// every datagram for the server goes through `receive`.
+    book: bool = false,
+    /// The server's limit for such addresses is taken away: the book has to find it out.
+    unlimited: bool = false,
     allocators: [2]?std.mem.Allocator = .{ null, null },
 };
 
@@ -182,6 +188,7 @@ pub const Worker = struct {
             else => return err,
         };
         w.apps[h.index] = .{ .used = true, .server = true, .handle = h, .number = number };
+        if (w.town.o.unlimited) w.e.slots[h.index].c.?.path.trusted = true;
         if (story) |s| s.accepted = from;
     }
 
@@ -410,6 +417,8 @@ const Flight = struct {
     from: Address,
     to: Address,
     ecn: quic.Ecn,
+    /// From a client that had heard the server at this address.
+    proves: bool = false,
     bytes: []u8,
 
     fn order(_: void, a: Flight, b: Flight) std.math.Order {
@@ -463,6 +472,8 @@ pub const Town = struct {
     lost: usize = 0,
     /// Octets that went to an address nobody has.
     into_nothing: usize = 0,
+    /// With `Options.book`.
+    book: ?Book = null,
     /// Called for each datagram that leaves.
     tap: ?*const fn (t: *Town, from: Address, to: Address, bytes: []const u8) void = null,
 
@@ -474,6 +485,8 @@ pub const Town = struct {
         errdefer gpa.free(workers);
         t.* = .{ .gpa = gpa, .o = o, .world = world, .prng = .init(o.seed *% 0x9e3779b97f4a7c15), .random = undefined, .hosts = hosts, .workers = workers };
         t.random = t.prng.random();
+        if (o.book) t.book = .{ .gpa = gpa, .factor = if (o.server.address_check) |x| x.load(.monotonic).unproved_factor else o.server.unproved_factor };
+        errdefer if (t.book) |*b| b.deinit();
         if (o.rebind != 0) t.rebind_at = t.now + t.random.uintLessThan(u64, 2 * o.rebind);
         hosts[0] = .{ .address = api.address(1, 443), .outside = api.address(1, 443), .workers = workers[0..o.workers] };
         for (hosts[1..], 0..) |*h, i| {
@@ -515,6 +528,7 @@ pub const Town = struct {
         t.air.deinit(t.gpa);
         t.ends.deinit(t.gpa);
         t.stories.deinit(t.gpa);
+        if (t.book) |*b| b.deinit();
         t.gpa.free(t.workers);
         t.gpa.free(t.hosts);
     }
@@ -541,6 +555,10 @@ pub const Town = struct {
         while (at < bytes.len) : (at += x.segment_size) {
             const part = bytes[at..@min(bytes.len, at + x.segment_size)];
             if (t.tap) |f| f(t, from, x.remote, part);
+            if (t.book) |*b| if (from.eql(&t.hosts[0].address)) b.sent(&x.remote, part.len) catch |e| {
+                if (!t.o.unlimited) (try b.page(&x.remote)).print();
+                return e;
+            };
             if (part.len > t.o.mtu) continue;
             const lost = t.chance(t.o.loss);
             if (t.o.loss != 0 or t.o.rebind != 0 or t.follow != null) if (t.clientOf(from, x.remote, part)) |k| {
@@ -604,7 +622,8 @@ pub const Town = struct {
         const own = try t.gpa.dupe(u8, bytes);
         errdefer t.gpa.free(own);
         t.seq += 1;
-        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .bytes = own });
+        const proves = if (t.book) |*b| t.hostAt(from) != null and (try b.page(&from)).heard else false;
+        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .proves = proves, .bytes = own });
     }
 
     fn hostAt(t: *Town, a: Address) ?*Host {
@@ -639,7 +658,11 @@ pub const Town = struct {
             const w = bytes[1] ^ h.workers[0].cfg.cid_mask;
             if (w < n) return &h.workers[w];
         }
-        return &h.workers[(from.ip4.bytes[3] +% from.ip4.port +% t.shift) % n];
+        const last = switch (from) {
+            .ip4 => |x| x.bytes[3],
+            .ip6 => |x| x.bytes[15],
+        };
+        return &h.workers[(last +% from.getPort() +% t.shift) % n];
     }
 
     /// What has arrived by now, in batches, then every worker's turns.
@@ -664,6 +687,7 @@ pub const Town = struct {
                 }
                 continue;
             };
+            if (first.proves or h != &t.hosts[0]) try t.arrived(&first);
             var buf: [16 * 1500]u8 = undefined;
             var len = first.bytes.len;
             @memcpy(buf[0..len], first.bytes);
@@ -673,6 +697,7 @@ pub const Town = struct {
                 if (g.at > t.now or !g.from.eql(&first.from) or !g.to.eql(&first.to) or g.bytes.len > first.bytes.len or g.ecn != first.ecn or g.bytes.len == 0) break;
                 const x = t.air.pop().?;
                 defer t.gpa.free(x.bytes);
+                if (x.proves) try t.arrived(&x);
                 if (!std.mem.eql(u8, x.bytes[0..@min(9, x.bytes.len)], first.bytes[0..@min(9, x.bytes.len)])) t.mixed_batches += 1;
                 @memcpy(buf[len..][0..x.bytes.len], x.bytes);
                 len += x.bytes.len;
@@ -688,8 +713,22 @@ pub const Town = struct {
         for (t.workers) |*w| try w.turns();
     }
 
+    /// For the book, who is known to be where by it.
+    fn arrived(t: *Town, f: *const Flight) !void {
+        const b = if (t.book) |*x| x else return;
+        if (f.to.eql(&t.hosts[0].address)) {
+            if (f.proves) (try b.page(&f.from)).proved = true;
+        } else if (f.from.eql(&t.hosts[0].address)) (try b.page(&f.to)).heard = true;
+    }
+
     pub fn receive(t: *Town, w: *Worker, batch: *endpoint.Batch, handed: bool) anyerror!void {
         const whole = batch.*;
+        if (t.book) |*b| if (!handed and w.host == &t.hosts[0]) {
+            const p = try b.page(&whole.remote);
+            var at: usize = 0;
+            const each = if (whole.segment_size == 0) whole.bytes.len else whole.segment_size;
+            while (at < whole.bytes.len) : (at += each) p.received(@min(each, whole.bytes.len - at));
+        };
         const before = silent(w);
         defer if (silent(w) != before) {
             var at: usize = 0;

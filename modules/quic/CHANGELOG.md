@@ -5,6 +5,29 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED:** `quic.Connection.sendProgress(id)` (`quic.connection.SendProgress`; the same of `quic.streams.Streams`): octets of a stream written and acknowledged, those acknowledged on all streams, and whether the rest
+  waits for its turn (priority, congestion window, the connection's credit) or for the peer.
+- **2026-12-27** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake ended without a proof of any address, because its address changed on the way, has `handshake_timeout_ms` for the first
+  proof, then the connection is over (`path_lost`). Before, one that went back and forth between two addresses and answered no question was kept for as long as it liked.
+- **2026-12-27** — **BEHAVIOURAL**, `quic.Endpoint`: clients that proved nothing are sent a Retry at the latest from half of `drop_from.handshakes` on. A `retry_from` above `drop_from` asked nobody.
+- **2026-12-27** — **Fix**, `quic.Endpoint`: a client whose address was proved only after the handshake got no NEW_TOKEN token when just its port had changed, or when it was back at its first one.
+- **2026-12-27** — **Fix**, `quic.Connection`: with an `unproved_factor` below 3 the octets kept for later questions fell short when the packet number needed one more.
+- **2026-12-27** — The figures `unproved_octets_received` and `unproved_octets_sent` (not yet released) count headers where the limit does, and have what an `accept` that ended in `Junk` had taken off them.
+- **2026-12-26** — **ADDED:** `quic.connection.Config.migration`; false: a server tells clients not to move (`disable_active_migration`) and drops what comes from another IP address.
+- **2026-12-26** — **ADDED:** how much goes to an address before it is proved: `quic.endpoint.Config.unproved_factor` and `quic.connection.Options.unproved_factor`, 1 to
+  3 times what came from there (3, the default, is RFC 9000 §8.1 as before; below it the IP and UDP headers count). `quic.endpoint.AddressCheck` and `Config.address_check`: this and
+  the number of handshakes from which a Retry is sent, as one value that may change while endpoints run. `retry_from.handshakes` 0 asks every new client.
+- **2026-12-26** — **ADDED:** `quic.Connection.provedAddress`: from the end of the handshake on, the first address the peer has shown to receive at.
+- **2026-12-26** — **ADDED:** `Stats.unproved_octets_received` and `unproved_octets_sent` of a connection and of an endpoint, `quic.endpoint.Stats.retry_clients`.
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the simulated networks and the fuzz harness keep a book of their own of what went to addresses that proved nothing.
+- **2026-12-26** — **Fix**, `quic.Connection`: during the handshake another port of a host that had proved itself had no limit. It has
+  the one of any address that is not proved (three times what came from it, RFC 9000 §8.1) and is asked after the handshake.
+  The price: with long certificates a client that stops its timer as early as RFC 9002 lets it, and whose NAT changes its port during
+  the handshake, may not finish it (85 of 200 such runs, as after a change of host; SPEC, "Paths").
+- **2026-12-26** — **Fix**, `quic.Endpoint`: a NEW_TOKEN token names an address only when it is proved. A copy of the client's last handshake
+  packet, sent from elsewhere, got one for that address before; now the token waits for the proof.
+- **2026-12-26** — **BEHAVIOURAL**, `quic.Endpoint`: a datagram of fewer than 43 octets gets no stateless reset. Before, one of 22 or more
+  got one that was an octet shorter. A client that sends only such small packets learns by its idle timer that its connection is gone.
 - **2026-12-26** — **ADDED:** `Connection.abandonMigration` gives up a `migrate` that is not proved yet: the path before is
   in use again, and the connection IDs of the attempt are retired.
 - **2026-12-26** — **Changed:** the spin bit, which does not spin, is now another random value for each connection ID of the peer

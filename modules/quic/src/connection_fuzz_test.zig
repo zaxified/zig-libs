@@ -6,7 +6,7 @@
 //!   any kind behind its real keys, or an allocator that gives out. In part of them the client's address
 //!   changes at any time, somebody copies its datagrams and sends them from elsewhere, and the path carries
 //!   less than it did, or marks and bleaches ECN. After each step the sums of
-//!   recovery agree, a server keeps to three times what it got from each address, memory stays in its bound
+//!   recovery agree, a server keeps to its limit for each address, memory stays in its bound
 //!   and something is always waited for. While both ends are honest neither finds a fault in the other, every octet
 //!   arrives as it was written, and after the last fault everything written arrives. At the end both
 //!   are over, with one `closed` each.
@@ -18,6 +18,7 @@ const fuzz_driver = testkit.fuzz.driver;
 const quic = @import("root.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const real = @import("sim/real.zig");
+const book = @import("sim/book.zig");
 const duo = @import("sim/duo.zig");
 const proof = @import("sim/proof.zig");
 const Counting = @import("sim/rig.zig").Counting;
@@ -127,25 +128,26 @@ const End = struct {
 
 /// Where the client is seen: three ports of one host, and three other hosts. What is sent there arrives
 /// while it is the client's address.
-const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), api.address(103, 7) };
+const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), six(7, false) };
 /// Whose address somebody else writes on datagrams. Nobody there ever answers.
-const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), api.address(231, 4444) };
+const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), six(4444, false), six(4444, true) };
 
-/// UDP payload that came from one address, and that went there while it was not proved.
+/// Of IPv6, or of IPv4 as a socket for both families writes it.
+fn six(port: u16, mapped: bool) Address {
+    var a: Address = .{ .ip6 = .{ .bytes = @splat(0), .port = port } };
+    if (mapped) a.ip6.bytes[10..].* = .{ 0xff, 0xff, 192, 0, 2, 9 } else a.ip6.bytes[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
+    return a;
+}
+
+/// Octets that came from one address, and that went there while it was not proved: of payloads, and with a factor
+/// below 3 with their headers.
 const Account = struct {
     in: u64 = 0,
     out: u64 = 0,
     /// The client was there and has read what only an address can answer that receives: a PATH_CHALLENGE, or a datagram of the
     /// handshake. What the server believes is not asked, or a proof it only imagines would pass.
     read: bool = false,
-    hello: bool = false,
 };
-
-fn sameHost(a: Address, b: Address) bool {
-    var x = a;
-    x.setPort(b.getPort());
-    return x.eql(&b);
-}
 
 const Run = struct {
     d: *duo.Duo,
@@ -157,7 +159,9 @@ const Run = struct {
     starving: bool,
     lent: usize = 0,
     accounts: [homes.len + victims.len]Account = @splat(.{}),
-    /// The server's handshake was over once. Until then the host of a client that has read some of it has no limit at any port.
+    /// `connection.Options.unproved_factor` of the server.
+    factor: u8,
+    /// The server's handshake was over once: from then on only a PATH_CHALLENGE asks.
     settled: bool = false,
     /// The client's address changes; its datagrams are copied.
     moving: bool = false,
@@ -167,6 +171,11 @@ const Run = struct {
 
     fn end(r: *Run, side: u1) *Connection {
         return r.d.ends[side].c;
+    }
+
+    /// Of IP and UDP, where they count.
+    fn headers(r: *const Run, a: *const Address) u64 {
+        return if (r.factor == 3) 0 else book.headers(a);
     }
 
     fn account(r: *Run, a: *const Address) !*Account {
@@ -192,11 +201,8 @@ const Run = struct {
             if (from == 1) {
                 const a = try r.account(&t.remote);
                 r.settled = r.settled or c.state == .confirmed;
-                const loose = !r.settled and for (homes ++ victims, &r.accounts) |x, *y| {
-                    if (y.hello and sameHost(x, t.remote)) break true;
-                } else false;
-                if (!loose and !a.read) a.out += t.len;
-                if (a.out > 3 * a.in) {
+                if (!a.read) a.out += t.len + r.headers(&t.remote) * (std.math.divCeil(usize, t.len, t.segment_size) catch unreachable);
+                if (a.out > r.factor * a.in) {
                     std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
                 }
@@ -208,7 +214,7 @@ const Run = struct {
 
     /// `outside`: the address of the client on it.
     fn arrive(r: *Run, to: u1, bytes: []u8, outside: Address, ecn: quic.Ecn) !void {
-        if (to == 1) (try r.account(&outside)).in += bytes.len;
+        if (to == 1) (try r.account(&outside)).in += bytes.len + r.headers(&outside);
         trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
         const e = &r.d.ends[to];
         const own = e.c.path.local;
@@ -275,10 +281,7 @@ const Run = struct {
     fn hears(r: *Run, there: *const Address, question: ?[8]u8, packets: u64) void {
         const a = r.account(there) catch return;
         const c = r.end(0);
-        if (c.stats.packets_received != packets and !r.settled) {
-            a.hello = true;
-            a.read = true;
-        }
+        if (c.stats.packets_received != packets and !r.settled) a.read = true;
         const new = c.path.answer orelse return;
         if (question == null or !std.mem.eql(u8, &new, &question.?)) a.read = true;
     }
@@ -358,6 +361,32 @@ const Run = struct {
             },
         }
         try r.fire();
+    }
+
+    /// Nothing goes wrong and nobody moves for `ns`. The accounts are kept.
+    fn calm(r: *Run, src: anytype, ns: u64) !void {
+        const moving = r.moving;
+        r.moving = false;
+        defer r.moving = moving;
+        const d = r.d;
+        const end_at = d.now + ns;
+        while (true) {
+            var busy = true;
+            while (busy) {
+                busy = false;
+                for ([_]u1{ 0, 1 }) |from| {
+                    try r.send(src, from);
+                    while (d.queue[from ^ 1].items.len != 0) : (busy = true) try r.deliver(src, from ^ 1, true);
+                }
+            }
+            if (d.now == end_at) return;
+            var next = end_at;
+            for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                next = @min(next, @max(t, d.now));
+            };
+            d.now = next;
+            try r.fire();
+        }
     }
 
     fn fire(r: *Run) !void {
@@ -716,6 +745,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     var server = client;
     server.retry_hello = src.index(8) == 0;
     if (server.retry_hello) mark(.hello_retry);
+    server.unproved_factor = 1 + @as(u8, @intCast(src.index(3)));
     const seed = src.value(u32);
     if (src.index(3) == 0 and !server.retry_hello) {
         client.sessions = true;
@@ -742,6 +772,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .hostile = kind < 4,
         .starving = kind == 4,
         .moving = src.index(3) != 0,
+        .factor = server.unproved_factor,
     };
     if (src.index(3) == 0) r.width = 1200 + src.index(300);
     for (&r.count, &r.failing) |*c, *f| c.* = .{ .child = f.allocator() };
@@ -751,9 +782,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     defer if (live) d.deinit();
 
     // Most runs begin where the handshake ends.
-    if (src.index(4) != 0) try d.wait(100 * ms);
-    const heard = d.client().stats.packets_received != 0;
-    r.accounts[0] = .{ .in = d.server().path.received, .out = d.server().path.sent, .read = heard, .hello = heard };
+    if (src.index(4) != 0) try r.calm(src, 100 * ms);
     // What came of 0-RTT is heard before anything is asked of the streams.
     for ([_]u1{ 0, 1 }) |x| try r.events(x);
     // Few connections survive the first forged packet: some first come to have streams.

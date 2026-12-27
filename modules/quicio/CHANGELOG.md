@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — `Stats.unproved_octets_received` and `unproved_octets_sent` (not yet released) count the headers of IP and UDP with an `unproved_factor` below 3, as the limit does.
+- **2026-12-26** — **ADDED:** `Group.setAddressCheck` and `Group.addressCheck`, from any thread while the group runs: when new clients have to prove their address, and how much goes there before. It begins
+  with `Options.endpoint.retry_from.handshakes` and `unproved_factor`; an `address_check` of the caller's in `Options.endpoint` is `InvalidConfig`.
+- **2026-12-26** — **ADDED:** `Stats.unproved_octets_received`, `unproved_octets_sent` and `retry_clients`.
 - **2026-12-26** — **Fix** (in `Worker.move`, not yet released): several moves in a row closed a connection that had a good
   path; a failed move could leave one on a socket already closed, or send from another address than the App was told; a
   worker that takes clients and had moved to a wildcard answered from the listener; a kept batch and the close of a

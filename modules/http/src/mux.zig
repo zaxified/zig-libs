@@ -351,6 +351,10 @@ pub const Gate = struct {
     yielding: u32 = 0,
     /// Turns of incremental responses, counted.
     turns: u64 = 0,
+    /// Handlers that wait for the peer: for octets of their request's body, and
+    /// for credit. Counted only for a session that asks (`wantsWaits`).
+    awaiting_body: u32 = 0,
+    awaiting_credit: u32 = 0,
 
     pub fn init(dispatcher: ?Dispatcher) Gate {
         const d = dispatcher orelse return .{};
@@ -548,8 +552,20 @@ pub const Job = struct {
     /// alone.
     since: ?u64 = null,
     mark: u32 = 0,
-    /// Pieces of the body that arrived.
-    pieces: u32 = 0,
+    /// The clock of a body its session waits for (`h2_server.Limits.body_rate`),
+    /// the session's as well: octets that arrived, and how many of them had when
+    /// the window began; how long the clock has run in the window, and since when
+    /// it runs, null while it stands.
+    arrived: u64 = 0,
+    base: u64 = 0,
+    /// Of `arrived`, those of a frame of this stream that is not whole yet
+    /// (HTTP/2).
+    begun: usize = 0,
+    waited: u64 = 0,
+    runs: ?u64 = null,
+    /// Its handler waits for octets of the body. Set only for a session with
+    /// `awaitsBody`.
+    reads: bool = false,
     /// Octets a declared `content-length` still has to bring (§8.1.1), counted
     /// as they arrive. Null: none was declared, or the body is collected, whose
     /// total `checkHead` compares.
@@ -1195,6 +1211,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `wakeOwner` | a handler ended the connection: the owner may sit in a read |
 /// | `countRequest` | a request gets its handler |
 /// | `publishIdle` | tell whoever drains the server whether anything is open |
+/// | `wantsWaits` | optional. True: `publishIdle` is called also when a handler begins to wait for its peer and when it stops, with `Gate.awaiting_body` and `awaiting_credit` counted; and `starves` first, when it is credit it waits for |
+/// | `awaitsBody` | optional, with `wantsWaits`: `awaitsBody(id, begins)`, the handler of this stream begins to wait for octets of its body, or stops. Before `publishIdle` |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
@@ -1242,9 +1260,25 @@ pub fn Mux(comptime Session: type) type {
         /// A handler has nothing to do until its peer moves: wait for that
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
-        fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall) error{ Closed, Canceled, Stalled }!void {
+        fn waitForPeer(s: *Session, id: StreamId, seen: u32, stall: *Gate.Stall, what: Awaited) error{ Closed, Canceled, Stalled }!void {
+            const told = if (comptime @hasDecl(Session, "wantsWaits")) what != .turn and s.wantsWaits() else false;
+            if (told) countWait(s, id, what, true);
+            defer if (told) countWait(s, id, what, false);
             if (Session.inline_handlers and !s.gate.threaded) return s.pump();
             return s.gate.wait(seen, stall);
+        }
+
+        /// `turn`: for another stream's response, not for the peer.
+        const Awaited = enum { body, credit, turn };
+
+        fn countWait(s: *Session, id: StreamId, what: Awaited, begins: bool) void {
+            s.gate.lock();
+            defer s.gate.release();
+            const n = if (what == .body) &s.gate.awaiting_body else &s.gate.awaiting_credit;
+            if (begins) n.* += 1 else n.* -= 1;
+            if (begins and what == .credit) s.starves();
+            if (what == .body) if (comptime @hasDecl(Session, "awaitsBody")) s.awaitsBody(id, begins);
+            s.publishIdle();
         }
 
         /// The connection task leaves: no handler may still hold a `*Job` or the
@@ -2682,7 +2716,7 @@ pub fn Mux(comptime Session: type) type {
                             off += n;
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
-                        .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
+                        .none => waitForPeer(s, f.id, seen, &stall, if (later) .turn else .credit) catch |err| switch (err) {
                             // (`yielding` stays: nobody looks at it any more.)
                             error.Closed => return f.die(.close),
                             // The handler was canceled waiting for credit, or the
@@ -2881,7 +2915,7 @@ pub fn Mux(comptime Session: type) type {
                         // Canceled and Stalled too: `Reader.Error` cannot carry them.
                         // The job's body is then unread, and `finishJob` resets the
                         // stream.
-                        .wait => waitForPeer(b.s, seen, &stall) catch |err| switch (err) {
+                        .wait => waitForPeer(b.s, b.id, seen, &stall, .body) catch |err| switch (err) {
                             error.Closed => closed = true,
                             error.Canceled, error.Stalled => return error.ReadFailed,
                         },

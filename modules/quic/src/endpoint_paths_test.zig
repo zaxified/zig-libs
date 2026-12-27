@@ -237,6 +237,35 @@ test "endpoint: a client that proved another host gets a token for it, with anot
     try testing.expect(!r.clientOf(n).isOver());
 }
 
+test "endpoint: a token names an address that was proved, never one from where the handshake only seemed to end" {
+    var r: Rig = try .init(.{ .client_connection = patient });
+    defer r.deinit();
+    const e = r.server();
+    const h = &r.t.hosts[1];
+    const home = h.outside;
+    var other = home;
+    other.ip4.bytes[2] = 77;
+    const n = try r.t.connect(0, .{ .stay = true });
+    // The client has read what the server says, and its Finished is on the way. Somebody writes another address on it.
+    while (!r.clientOf(n).keys.has(.write, .application)) try r.t.run(ms);
+    for (r.t.air.items) |*f| if (f.from.eql(&home)) {
+        f.from = other;
+    };
+    const c = only(e);
+    while (c.state == .handshaking) try r.t.run(ms);
+    try testing.expect(c.path.remote.eql(&other) and !c.path.validated);
+    try testing.expect(!c.new_token_owed and c.token.len == 0);
+    // Its next word comes from where it is. That is proved, and then there is a token.
+    try r.t.run(2 * second);
+    try testing.expect(c.path.remote.eql(&home) and c.path.validated and h.token_len != 0);
+    // It is good there, and the other address has none.
+    r.t.server().cfg.retry_from.handshakes = 0;
+    const m = try r.t.connect(0, .{ .token = true });
+    try r.t.run(2 * second);
+    try testing.expectEqual(End.done, r.t.ends.items[m]);
+    try testing.expectEqual(@as(u64, 0), e.stats().retries);
+}
+
 test "endpoint: a client whose address changes between the two datagrams of its ClientHello gets through, and what it left behind ends by its timer" {
     for ([_]u8{ 1, 3 }) |workers| {
         var r: Rig = try .init(.{ .workers = workers });
@@ -479,5 +508,68 @@ test "migrate: through an endpoint, after 5 and after 20 seconds of silence" {
         try testing.expect(c.path.validated);
         try testing.expectEqual(@as(u64, 1), c.stats.paths_validated);
         try testing.expectEqual(@as(u64, 0), c.stats.paths_failed);
+    }
+}
+
+/// The NAT of client 0 gives it another port than that of `home`, for what is on its way too.
+fn comesFrom(r: *Rig, home: quic.Address) void {
+    r.t.rebind(0, .port);
+    for (r.t.air.items) |*f| if (f.from.eql(&home)) {
+        f.from = r.t.hosts[1].outside;
+    };
+}
+
+/// Client 0 has just come to the end of its handshake, at an address it has not proved. `moves`: its last packets came from
+/// another port. Else its port changed and changed back while the server's Initial packets went out, so that both had them.
+fn unprovedAtTheEnd(r: *Rig, moves: bool) !*Connection {
+    const h = &r.t.hosts[1];
+    const home = h.outside;
+    // A post-quantum key share, so the ServerHello takes two datagrams.
+    const n = try r.t.connect(0, .{ .stay = true, .wide = !moves });
+    if (moves) {
+        while (!r.clientOf(n).keys.has(.write, .application)) try r.t.run(ms);
+        // A NAT that forgot: what is on its way comes from the new port too.
+        comesFrom(r, home);
+    } else {
+        while (r.server().used == 0) try r.t.run(ms);
+        // Only the first of them arrives, so the client knows the server's connection ID and has no keys for more.
+        var first: u64 = std.math.maxInt(u64);
+        for (r.t.air.items) |*f| if (f.to.eql(&home)) {
+            first = @min(first, f.seq);
+        };
+        for (r.t.air.items) |*f| if (f.to.eql(&home) and f.seq != first) {
+            f.to.setPort(1);
+        };
+        while (r.clientOf(n).stats.packets_received == 0) try r.t.run(ms);
+        comesFrom(r, home);
+        // The server sends the rest to the new port, and the client is at the old one again.
+        while (!only(r.server()).hello_moved) try r.t.run(ms);
+        h.outside = home;
+        try testing.expect(!r.clientOf(n).keys.has(.write, .handshake));
+    }
+    const c = only(r.server());
+    while (c.state == .handshaking) try r.t.run(ms);
+    try testing.expect(c.path.remote.eql(&h.outside) and c.path.remote.eql(&home) == !moves);
+    return c;
+}
+
+test "endpoint: a client whose address is proved only after the handshake gets its token then, and one" {
+    for ([_]bool{ true, false }) |moves| {
+        errdefer std.debug.print("moves {}\n", .{moves});
+        var r: Rig = try .init(.{ .client_connection = patient });
+        defer r.deinit();
+        const h = &r.t.hosts[1];
+        const c = try unprovedAtTheEnd(&r, moves);
+        try testing.expect(!c.path.validated and h.token_len == 0);
+        try r.t.run(5 * second);
+        try testing.expect(c.path.validated and c.stats.paths_validated == 1 and c.state == .confirmed and !c.token_owed);
+        try testing.expect(h.token_len != 0);
+        // It is good for the next visit.
+        r.t.server().cfg.retry_from.handshakes = 0;
+        const again = try r.t.connect(0, .{ .token = true });
+        try r.t.run(5 * second);
+        try testing.expectEqual(End.done, r.t.ends.items[again]);
+        try testing.expectEqual([2]u64{ 0, 1 }, .{ r.server().stats().retries, r.server().stats().token_clients });
+        try auditAll(&r);
     }
 }

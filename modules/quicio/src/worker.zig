@@ -205,10 +205,16 @@ pub const Stats = struct {
     packets_lost: u64 = 0,
     octets_sent: u64 = 0,
     octets_received: u64 = 0,
+    /// From addresses that had not proved themselves when it came, and to such: that of the connections and of the endpoint
+    /// together, so these answers are among them. In the octets the limit counts: UDP payload, and with an `unproved_factor` below
+    /// 3 the headers of IP and UDP too, so the second is never more than that many times the first.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     /// Of the endpoint, as `quic.endpoint.Stats` has them; here any thread may read them.
     accepted: u64 = 0,
     established: u64 = 0,
     token_clients: u64 = 0,
+    retry_clients: u64 = 0,
     refusals: u64 = 0,
     retries: u64 = 0,
     resets: u64 = 0,
@@ -216,9 +222,11 @@ pub const Stats = struct {
     dropped_full: u64 = 0,
 };
 
-/// The members of `Stats` that are summed from connections, and those copied from the endpoint.
-const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" };
-const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "refusals", "retries", "resets", "bad_tokens", "dropped_full" };
+/// The members of `Stats` that are summed from connections, those copied from the endpoint, and those of the first to which
+/// the endpoint adds its own.
+const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" } ++ of_both;
+const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "retry_clients", "refusals", "retries", "resets", "bad_tokens", "dropped_full" };
+const of_both = [_][]const u8{ "unproved_octets_received", "unproved_octets_sent" };
 
 /// What the workers of a group have in common.
 pub const Shared = struct {
@@ -306,6 +314,8 @@ pub fn Worker(comptime App: type) type {
         /// What ended it.
         failed: ?RunError = null,
         counts: Stats = .{},
+        /// What of the endpoint's is in `counts`, in the order of `of_both`.
+        added: [of_both.len]u64 = @splat(0),
         /// The endpoint's counts at the end; the endpoint is gone then.
         final: quic.endpoint.Stats = undefined,
         /// What each socket of this worker is made with.
@@ -1387,6 +1397,12 @@ pub fn Worker(comptime App: type) type {
         /// The endpoint's counters to where other threads read them.
         fn publish(w: *Self) void {
             inline for (of_endpoint) |name| store(&@field(w.counts, name), @field(w.e.counters, name));
+            inline for (of_both, &w.added) |name, *seen| {
+                const now = @field(w.e.counters, name);
+                // The endpoint takes back what it hands to a connection, which has counted it by then.
+                if (now != seen.*) store(&@field(w.counts, name), @field(w.counts, name) +% (now -% seen.*));
+                seen.* = now;
+            }
         }
 
         fn count(w: *Self, comptime name: []const u8, n: u64) void {

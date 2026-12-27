@@ -287,8 +287,32 @@ workers and growing for as long as the server lives: packets and octets both way
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
 (lost to a socket buffer that was too small).
 
+**Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:
+
+| `address_check` | A new client | An address that is not proved gets |
+|---|---|---|
+| `.{}` | is asked for a proof (Retry) from 1000 handshakes under way at its worker on | at most 3 times what came from it (RFC 9000) |
+| `.{ .retry_from = 0, .unproved_factor = 1 }` | is always asked: one round trip more | never more than came from it, also after a change of address |
+
+`server.setAddressCheck(…)` changes it while the server runs, from any thread. A high `retry_from` does not turn the question off: from 2000 on everybody is asked,
+and from 4000 on nobody new is answered. `stats().transport` shows `unproved_octets_received` and `unproved_octets_sent`, counted as the limit counts (with a factor below 3
+headers too), so the second is never more than the factor times the first, `retries` (asked) and `retry_handshakes` (came back).
+
+**Other switches of the transport:** `connections.migration = false` where something in front spreads datagrams by address (a client that goes to another network connects anew),
+`engine.user.gso = false` for a network driver that is bad at batches.
+
+**A connection without a request.** `connections.idle_timeout_ms` is silence of the transport, and a client that sends PINGs is not silent. `http.request_idle_timeout`
+(nanoseconds, 0: off) ends a connection that has had no request for so long whatever else comes, with the two GOAWAYs of a stop. An open event stream or WebSocket is a request.
+
+**A client that is slow on purpose.** By default one octet a minute keeps a body or an answer going. `http.limits.body_rate` and `http.write_rate` (octets a second, 0: off) make a
+window out of `http.limits.body_timeout` and `http.write_timeout`: a body that brought less than that while somebody waited for it, or an answer of which the client acknowledged less than that and not
+even what there was at first, loses its stream; the connection goes on. A client that takes all it is sent is never late, one that takes nothing is after two windows, also with an answer of a few
+octets. An answer that only waits for its turn behind others of the same client is not late while the client takes the rate on all of them together; one the client gives no credit for is, whatever
+else it reads. Two things a client has to know: credit in pieces larger than the rate brings in a window comes too late, and bodies it sends one behind the other are each judged by themselves. Leave `body_rate` off, or `body_timeout` at 0, for a server with exchanges in both
+directions whose client may be quiet (gRPC streams); tunnels have no such limit.
+
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
-restart, an old client learns at once that its connection is gone, and its token is taken; without it both keys are drawn at
+restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
 the start. Whoever has it can end every connection.
 
 ## In a loop of your own
@@ -337,6 +361,29 @@ fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client)
 fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void { … } // once for each accepted one, after its last handler
 // Options: .admission = .{ .ctx = &gate, .admit = admit, .gone = gone }
 ```
+
+That costs every client a round trip. Without it, accept everybody and count when the address is proved: at the end of the handshake (`proved`), or in `admit`
+when the client has come back from a Retry. **Count in both**: the server sends a Retry without being told to when many handshakes are under way, or to everybody
+(`address_check`), and `proved` is not called for who has been through one.
+
+```zig
+fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    if (gate.banned(client.address)) return .ignore; // proved or not: no answer goes there
+    if (!client.proved) return .{ .accept = .{} }; // counted in `proved`
+    const ticket = gate.enter(client.address) orelse return .refuse;
+    return .{ .accept = .{ .token = ticket } };
+}
+// Once for each client that `admit` saw unproved. False: H3_EXCESSIVE_LOAD, and `gone` comes.
+fn proved(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client, token: *?*anyopaque) bool {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    token.* = gate.enter(client.address) orelse return false; // `gone` has null for who was never counted
+    return true;
+}
+```
+
+`proved` comes before a request is taken, but for early data, and but for a client whose address changed during its handshake: that one may ask
+until it has proved an address, which it has to within another `connections.handshake_timeout_ms`.
 
 A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
 client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.

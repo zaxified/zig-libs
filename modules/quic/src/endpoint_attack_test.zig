@@ -12,7 +12,6 @@ const packet = @import("packet.zig");
 const connection = @import("connection.zig");
 const endpoint = @import("endpoint.zig");
 const routes = @import("endpoint_routes.zig");
-const answers = @import("endpoint_answers.zig");
 const token = @import("token.zig");
 const duo = @import("sim/duo.zig");
 const town = @import("sim/town.zig");
@@ -145,11 +144,13 @@ test "attack: clients with an address of their own stop at the second limit" {
     }
     try testing.expectEqual([3]u64{ 15, 10, 15 }, [3]u64{ e.stats().half_open.handshakes, retried, e.stats().dropped_full });
     // Clients that wait count as well.
-    c.drop_from.handshakes = 3;
     var q: Rig = try .init(.{ .server = c });
     defer q.deinit();
+    q.t.server().cfg.drop_from.handshakes = 6;
     const sent = try q.initial(.{});
-    for (0..5) |i| try testing.expectEqual(i < 3, q.hit(q.server(), at(@intCast(i)), q.copy(sent)) != null);
+    for (0..5) |i| if (i == 3) {
+        q.t.server().cfg.drop_from.handshakes = 3;
+    } else try testing.expectEqual(i < 3, q.hit(q.server(), at(@intCast(i)), q.copy(sent)) != null);
 }
 
 /// Two endpoints whose answers go to each other: how many until both are silent.
@@ -192,9 +193,8 @@ test "attack: two endpoints made to answer each other fall silent" {
         most[i % 2] = @max(most[i % 2], n);
     }
     if (stats()) std.debug.print("bounced: {d} times after a long header, {d} after a short one\n", .{ most[0], most[1] });
-    // A Version Negotiation is never answered; each reset is shorter than the one before.
-    try testing.expectEqual(@as(usize, 1), most[0]);
-    try testing.expect(most[1] >= 18 and most[1] <= answers.reset_most - answers.reset_cause + 2);
+    // Neither a Version Negotiation nor a reset is ever answered.
+    try testing.expectEqual([2]usize{ 1, 1 }, most);
 }
 
 test "attack: guessed connection IDs, reset tokens and Retry tokens" {

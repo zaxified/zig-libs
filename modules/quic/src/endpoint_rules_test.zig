@@ -696,7 +696,8 @@ test "endpoint: a server that lost its connections says so, and its clients beli
         c.keys.reset = &key;
         var r: Rig = try .init(.{ .server = c, .client_connection = .{ .idle_timeout_ms = 5000 } });
         defer r.deinit();
-        const n = try r.t.connect(0, .{ .rounds = 2, .pause = second });
+        // Of several streams: a packet no larger than a reset is not answered.
+        const n = try r.t.connect(0, .{ .streams = 4, .rounds = 2, .pause = second });
         try r.t.run(500 * ms);
         const w = r.t.server();
         w.close();
@@ -725,13 +726,11 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     // Too short to hold a connection ID, and too short to be answered.
     try testing.expect(r.hit(e, from(1), stray(&buf, "somebody")[0..8]) == null);
     try testing.expectEqual(@as(u64, 1), e.stats().dropped_malformed);
-    for ([_]usize{ 9, 21 }, 1..) |len, n| {
+    for ([_]usize{ 9, 21, 22, 42 }, 1..) |len, n| {
         try testing.expect(r.hit(e, from(1), stray(buf[0..len], "somebody")) == null);
         try testing.expectEqual(@as(u64, n), e.stats().dropped_unknown);
     }
-    var o = r.hit(e, from(1), stray(buf[0..22], "somebody")).?.reply;
-    try testing.expectEqual(@as(usize, 21), o.len);
-    o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
+    var o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
     try testing.expect(o.len < 43 and o.len >= 39);
     // What is in front of the token looks like nothing, and never twice the same.
     const noise = r.reply[1..23].*;
@@ -745,20 +744,16 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     const other = stray(buf[0..1200], "somebody");
     other[0] = 0x01;
     try testing.expect(r.hit(e, from(1), other) == null);
-    try testing.expectEqual(@as(u64, 3), e.stats().dropped_unknown);
-    // Our own answer, sent back to us and so on: it comes to an end.
+    try testing.expectEqual(@as(u64, 5), e.stats().dropped_unknown);
+    // Our own answer, sent back to us, is none.
+    r.t.now += second;
+    for (0..8) |_| {
+        o = r.hit(e, from(1), stray(buf[0..1200], "somebody")).?.reply;
+        var back: [endpoint.max_reply]u8 = r.reply;
+        try testing.expect(r.hit(e, from(1), back[0..o.len]) == null);
+    }
     r.t.now += second;
     var said: usize = 0;
-    while (true) : (said += 1) {
-        var back: [endpoint.max_reply]u8 = r.reply;
-        const x = r.hit(e, from(1), back[0..o.len]) orelse break;
-        try testing.expect(x.reply.len < o.len);
-        o = x.reply;
-        r.t.now += 10 * ms;
-    }
-    try testing.expect(said >= 18 and said <= 21);
-    r.t.now += second;
-    said = 0;
     for (0..100) |_| said += @intFromBool(r.hit(e, from(1), stray(buf[0..1200], "somebody")) != null);
     try testing.expectEqual(@as(usize, 10), said);
 }
@@ -1228,4 +1223,56 @@ test "endpoint: connect as long as there is room, and until the end" {
     try testing.expectEqual(@as(u32, 1), e.stats().connections);
     e.close(r.t.now, second, 0, "");
     try testing.expectError(error.Closing, r.t.connect(0, .{}));
+}
+
+test "endpoint: the octets of a first datagram that was junk stay in the figures" {
+    for ([_]u8{ 3, 1 }, [_]u64{ 1200, 1228 }) |factor, counted| {
+        var c = base;
+        c.unproved_factor = factor;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const e = r.server();
+        const bad = r.copy(try r.initial(.{}));
+        bad[600] ^= 1;
+        const id = r.hit(e, from(1), bad).?.incoming;
+        try testing.expectEqual(counted, e.stats().unproved_octets_received);
+        try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+        try testing.expectEqual(counted, e.stats().unproved_octets_received);
+        try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_sent);
+    }
+}
+
+test "endpoint: a factor that changes while a client waits leaves the figures right" {
+    var live: endpoint.AddressCheck.Shared = .init(.{ .unproved_factor = 1 });
+    var c = base;
+    c.address_check = &live;
+    var r: Rig = try .init(.{ .server = c });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const id = r.hit(e, from(1), r.copy(sent)).?.incoming;
+    live.store(.{}, .monotonic);
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    try testing.expectEqual(@as(u64, 1228 + 1200), e.stats().unproved_octets_received);
+    // The connection has the factor its client came in with.
+    const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_received);
+    try testing.expectEqual(@as(u64, 2 * 1228), e.get(h).?.stats.unproved_octets_received);
+}
+
+test "endpoint: no number of handshakes means that nobody is ever asked for a proof" {
+    // Half of those at which clients are not answered any more.
+    for ([_]u32{ 11, 10, 1 }, [_]usize{ 5, 5, 1 }) |drop, most| {
+        var c = base;
+        c.retry_from.handshakes = std.math.maxInt(u32);
+        c.drop_from.handshakes = drop;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const e = r.server();
+        const sent = try r.initial(.{});
+        for (0..most) |i| try testing.expect(r.hit(e, from(@intCast(i)), r.copy(sent)).? == .incoming);
+        const o = r.hit(e, from(100), r.copy(sent));
+        if (drop == 1) try testing.expect(o == null) else try testing.expect(o.? == .reply);
+        try testing.expectEqual(@as(u64, @intFromBool(drop != 1)), e.stats().retries);
+    }
 }

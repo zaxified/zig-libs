@@ -26,6 +26,7 @@
 //! maxDatagramPayload(*const T) ?usize                                 // only with caps.datagrams
 //! peekDatagram(*const T) ?[]const u8                                  // only with caps.datagrams
 //! consumeDatagram(*T) void                                            // only with caps.datagrams
+//! sendProgress(*const T, StreamId) ?SendProgress                      // only with caps.send_progress
 //! ```
 //!
 //! **Who calls.** One owner; no second thread, and not from inside a `Release`. Nothing blocks. After
@@ -105,6 +106,12 @@
 //! - `peekDatagram`: the oldest not consumed, valid until the next call; null when there is none. What came before a
 //!   close is given after it. `consumeDatagram` takes it.
 //!
+//! **Who holds an answer up**, with `caps.send_progress`. `sendProgress` says how much of what was written to a stream the
+//! peer has, and which of two things the rest waits for. `waits`: for its turn (streams of a higher priority, the
+//! congestion window, the credit of the connection). Then the stream says nothing about the peer, `acked_all` does.
+//! Otherwise for the peer: it has not acknowledged what it was sent, or gives this stream no credit for more, and the
+//! stream is judged by itself. Null for a stream that is gone or was reset. Nothing changes by asking.
+//!
 //! **A stream id is dead** once reading ended (FIN consumed, `stream_reset` taken, `stopSending`) and
 //! writing ended (`stream_done` or `stop_sending` taken, `reset`). Calls on it are harmless.
 //!
@@ -146,6 +153,9 @@ pub const Caps = struct {
     /// The four functions for datagrams exist. False, the default: a session neither offers nor sends HTTP
     /// datagrams over it.
     datagrams: bool = false,
+    /// `sendProgress` exists. False, the default: what the transport took counts as taken by the peer, and no answer
+    /// that is held up by another one of the same peer can be told from one the peer does not take.
+    send_progress: bool = false,
 };
 
 /// RFC 9218. A hint.
@@ -162,6 +172,21 @@ pub const Readable = struct {
 pub const Release = struct {
     ctx: ?*anyopaque = null,
     func: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
+};
+
+/// See "Who holds an answer up". Every number but `turns` only grows while the stream lives.
+pub const SendProgress = struct {
+    /// Octets written, the FIN counting as one, and how many of them the peer acknowledged, from the first one on
+    /// without a gap.
+    given: u64,
+    acked: u64,
+    /// Octets the peer acknowledged on all streams of the connection.
+    acked_all: u64,
+    /// Octets of the stream could go by the credit the peer gave this stream, and wait for their turn.
+    waits: bool,
+    /// Counts, and wraps: how often none was left that could go, and how often lost ones went again. The same number
+    /// at two looks that both say `waits`: in between it was not for the peer to act on this stream.
+    turns: u32,
 };
 
 pub const StreamCode = struct { id: StreamId, code: u62 };
@@ -231,6 +256,7 @@ const required = [_]Need{
     .{ .name = "keepAlive", .args = &.{bool}, .result = void },
 };
 const borrowed: Need = .{ .name = "writeBorrowed", .args = &.{ StreamId, []const u8, Release }, .result = WriteError!usize };
+const send_progress: Need = .{ .name = "sendProgress", .args = &.{StreamId}, .result = ?SendProgress };
 const datagram_functions = [_]Need{
     .{ .name = "sendDatagram", .args = &.{[]const u8}, .result = DatagramError!void },
     .{ .name = "maxDatagramPayload", .result = ?usize },
@@ -252,6 +278,7 @@ pub fn contractError(comptime T: type) ?[]const u8 {
         if (@TypeOf(T.caps) != Caps) return name ++ ".caps is not a `Caps`";
         for (required) |need| if (functionError(T, need)) |message| return message;
         if (T.caps.borrowed_write) if (functionError(T, borrowed)) |message| return message;
+        if (T.caps.send_progress) if (functionError(T, send_progress)) |message| return message;
         if (T.caps.datagrams) for (datagram_functions) |need| if (functionError(T, need)) |message| return message;
         return null;
     }
