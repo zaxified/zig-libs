@@ -280,12 +280,12 @@ const Lab = struct {
             if (!std.mem.startsWith(u8, line, "port ")) return error.PeerFailed;
             port = try std.fmt.parseInt(u16, line["port ".len..], 10);
         }
-        // It listens when its port cannot be had any more; an Initial sent before that comes again after a second.
+        // Asked of the kernel, never by binding the port: a try of ours at the moment the server binds makes it end
+        // ("Could not bind"), and the client then talks to nobody until its handshake times out.
         if (c.peer == .ngtcp2) for (0..patience_s * 100) |_| {
-            const s = udpio.Socket.bind(l.io, loopback(c.ip6, port), .{}) catch break;
-            s.close(l.io);
+            if (try isBound(l.io, c.ip6, port)) break;
             try l.io.sleep(.fromMilliseconds(10), .awake);
-        };
+        } else return error.PeerNeverListened;
         var to = loopback(c.ip6, port);
         var relay: Relay = undefined;
         const relayed = c.lossy or c.late or c.moves;
@@ -369,6 +369,22 @@ fn loopback(ip6: bool, port: u16) quic.Address {
     return if (ip6) .{ .ip6 = .loopback(port) } else .{ .ip4 = .loopback(port) };
 }
 
+/// Has a UDP socket of this machine the port? (The containers share its network.)
+fn isBound(io: Io, ip6: bool, port: u16) !bool {
+    const file = try Io.Dir.cwd().openFile(io, if (ip6) "/proc/net/udp6" else "/proc/net/udp", .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var from = file.readerStreaming(io, &buf);
+    var end_buf: [5]u8 = undefined;
+    const end = std.fmt.bufPrint(&end_buf, ":{X:0>4}", .{port}) catch unreachable;
+    while (try from.interface.takeDelimiter('\n')) |line| {
+        var columns = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = columns.next(); // the slot
+        if (std.mem.endsWith(u8, columns.next() orelse continue, end)) return true;
+    }
+    return false;
+}
+
 fn runCase(io: Io, gpa: Allocator, c: *const Case) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -427,7 +443,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (runCase(io, init.gpa, c)) |_| {
             std.debug.print("ok   {s} ({d} ms)\n", .{ name, began.durationTo(Io.Clock.awake.now(io)).toMilliseconds() });
         } else |e| {
-            std.debug.print("FAIL {s}: {t}\n", .{ name, e });
+            std.debug.print("FAIL {s}: {t} ({d} ms)\n", .{ name, e, began.durationTo(Io.Clock.awake.now(io)).toMilliseconds() });
             failed += 1;
         }
     }
