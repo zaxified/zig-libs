@@ -113,3 +113,23 @@ test "slotCount: a power of two that n fills to two thirds at most" {
     try std.testing.expectError(error.OutOfMemory, slotCount(std.math.maxInt(usize)));
     try std.testing.expectError(error.OutOfMemory, slotCount(std.math.maxInt(usize) / 2));
 }
+
+test "find: an equal hash is not enough, the group and the name decide" {
+    // The key is secret, so a colliding pair cannot be written into a file:
+    // `find` is asked directly, with a hash another name or group was stored under.
+    var slots: [4]Sections.Slot = @splat(.{ .hash = 0, .section = free });
+    const sections = [_]root.Section{.{ .name = "a", .line = 1, .entries = &.{} }};
+    slots[1] = .{ .hash = 1, .section = 0 };
+    const s: Sections = .{ .slots = &slots, .fold = false };
+    try std.testing.expectEqual(0, s.find(&sections, "a", 1).section);
+    try std.testing.expectEqual(free, s.find(&sections, "b", 1).section);
+
+    const entry: root.Entry = .{ .key = "k", .value = "v", .line = 1 };
+    var key_slots: [4]Keys.Slot = undefined;
+    for (&key_slots) |*slot| slot.group = free;
+    key_slots[1] = .{ .hash = 1, .group = 0, .text = entry.key.ptr, .entry = &entry, .first = &entry };
+    const k: Keys = .{ .slots = &key_slots, .fold = false };
+    try std.testing.expectEqual(0, k.find(0, "k", 1).group);
+    try std.testing.expectEqual(free, k.find(0, "x", 1).group);
+    try std.testing.expectEqual(free, k.find(7, "k", 1).group);
+}
