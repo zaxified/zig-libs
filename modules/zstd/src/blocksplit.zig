@@ -356,3 +356,27 @@ test "a repcode whose offset the decoder no longer has becomes a full offset" {
     try std.testing.expectEqual(@as(u32, 77 + sequences.rep_num), seqs[0].off_base);
     try std.testing.expectEqual(d_rep, c_rep);
 }
+
+test "a long length at a chunk's end belongs to the next chunk" {
+    var seqs = [_]sequences.SeqDef{
+        .{ .off_base = 5, .lit_length = 2, .ml_base = 1 },
+        .{ .off_base = 1, .lit_length = 3, .ml_base = 0 },
+    };
+    var lits: [8]u8 = undefined;
+    var codes: [6]u8 = undefined;
+    const ss: SeqStore = .{
+        .seqs = &seqs,
+        .n_seq = 2,
+        .lits = &lits,
+        .n_lit = 5,
+        .ll_code = codes[0..2],
+        .ml_code = codes[2..4],
+        .of_code = codes[4..6],
+        .long_length_type = .match_length,
+        .long_length_pos = 1,
+    };
+    try std.testing.expectEqual(sequences.LongLengthType.none, deriveChunk(&ss, 0, 1).long_length_type);
+    const second = deriveChunk(&ss, 1, 2);
+    try std.testing.expectEqual(sequences.LongLengthType.match_length, second.long_length_type);
+    try std.testing.expectEqual(@as(u32, 0), second.long_length_pos);
+}

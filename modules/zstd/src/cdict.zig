@@ -849,3 +849,40 @@ test "a dictionary at a level whose strategy this build leaves out is LevelUnsup
     var cd = try CDict.init(gpa, "abcdefgabcdefg", 3);
     cd.deinit();
 }
+
+test "a table that stops short of the last code still has a cost for every code" {
+    var buf: [2048]u8 = undefined;
+    var counts: [256]u32 = undefined;
+    for (&counts, 0..) |*c, i| c.* = 1 + @as(u32, @intCast(i % 7));
+    std.mem.writeInt(u32, buf[0..4], magic_dictionary, .little);
+    std.mem.writeInt(u32, buf[4..8], 7, .little);
+    var p: usize = 8;
+    var huff: huf.CTable = .{};
+    const log = try huf.buildCTable(&huff, &counts, 255, 11);
+    p += try huf.writeCTable(buf[p..], &huff, 255, log);
+    // offsets to the last code, match and literal lengths well short of theirs
+    var of: [sequences.max_off + 1]i16 = @splat(1);
+    of[0] += (1 << 5) - (sequences.max_off + 1);
+    p += try fse.writeNCount(buf[p..], &of, sequences.max_off, 5);
+    var ml: [sequences.max_ml + 1]i16 = @splat(0);
+    @memset(ml[0..41], 1);
+    ml[0] += 64 - 41;
+    p += try fse.writeNCount(buf[p..], &ml, 40, 6);
+    var ll: [sequences.max_ll + 1]i16 = @splat(0);
+    @memset(ll[0..21], 1);
+    ll[0] += 64 - 21;
+    p += try fse.writeNCount(buf[p..], &ll, 20, 6);
+    for ([_]u32{ 1, 4, 8 }) |r| {
+        std.mem.writeInt(u32, buf[p..][0..4], r, .little);
+        p += 4;
+    }
+    @memset(buf[p..][0..16], 'c');
+    var bs: frame.BlockState = .{};
+    _ = try loadCEntropy(&bs, buf[0 .. p + 16]);
+    var want = zeroedCTable();
+    try want.build(&ml, sequences.max_ml, 6);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.symbol_tt[0 .. sequences.max_ml + 1]), std.mem.sliceAsBytes(bs.fse.ml.symbol_tt[0 .. sequences.max_ml + 1]));
+    want = zeroedCTable();
+    try want.build(&ll, sequences.max_ll, 6);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.symbol_tt[0 .. sequences.max_ll + 1]), std.mem.sliceAsBytes(bs.fse.ll.symbol_tt[0 .. sequences.max_ll + 1]));
+}
