@@ -517,6 +517,17 @@ test "endpoint: 0-RTT is found in a datagram as its connection reads it" {
     }
 }
 
+test "endpoint: a handshake is counted as established when it has come to its end, and only then" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    for (0..2) |_| _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    try testing.expectEqual(@as(u64, 2), e.stats().established);
+    _ = try e.accept(r.t.now, r.hit(e, from(1), try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 2), e.stats().established);
+}
+
 test "endpoint: a client is given a token that is like no other" {
     var r: Rig = try .init(.{});
     defer r.deinit();
@@ -979,8 +990,11 @@ test "endpoint: a new client is a new client, whatever worker its connection ID 
     try testing.expectEqual(@as(u64, 1), w.e.stats().trials);
     // One octet spoiled, and it is a packet of somebody the other worker may know.
     x[1100] ^= 1;
+    const counted = w.e.stats().unproved_octets_received;
     const o = r.hit(w.e, from(2), r.copy(&x)).?.other_worker;
     try testing.expectEqual(@as(u8, 1), o.worker);
+    // The other worker counts it, not this one too.
+    try testing.expectEqual(counted, w.e.stats().unproved_octets_received);
     try testing.expect(o.batch.handed and o.batch.bytes.len == 1200 and o.batch.at == 0);
     // As it came: the trial was made on a copy.
     try testing.expectEqualSlices(u8, &x, o.batch.bytes);

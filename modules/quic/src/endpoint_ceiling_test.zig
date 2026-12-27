@@ -8,6 +8,7 @@ const testing = std.testing;
 const testkit = @import("testkit");
 const quic = @import("root.zig");
 const connection = @import("connection.zig");
+const packet = @import("packet.zig");
 const endpoint = @import("endpoint.zig");
 const town = @import("sim/town.zig");
 const api = @import("sim/api.zig");
@@ -921,4 +922,87 @@ test "ceiling: after closing, what comes is closed for at once, and nobody twice
     for (e.slots[0..6]) |*s| over += @intFromBool(s.c.?.isOver());
     try testing.expect(over > 2);
     try testing.expectEqual(over, e.stats().memory_closed);
+}
+
+test "ceiling: of two that hold nearly as much, the one that holds more goes first" {
+    const top = mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    try connected(&r, 3);
+    // Both between 32 and 64 KiB, and one of them is enough.
+    fill(e, &shared, top, &.{ unread(40_000), unread(56_000) }, 0, 40_000);
+    try testing.expectEqual(@as(u64, 1), twice(e, r.t.now));
+    try testing.expect(e.slots[1].c.?.isOver() and !e.slots[0].c.?.isOver());
+}
+
+test "ceiling: when those with the most are just enough, nobody with less goes before them" {
+    const top = mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    try connected(&r, 3);
+    // What the second has unread is exactly what is too much, and closing it gives more than that back.
+    fill(e, &shared, top, &.{ unread(20_000), .{ .octets = 100_000, .unread = 70_000 } }, 0, 70_000);
+    try testing.expectEqual(@as(u64, 1), twice(e, r.t.now));
+    try testing.expect(e.slots[1].c.?.isOver() and !e.slots[0].c.?.isOver());
+}
+
+test "ceiling: one that its peer has closed is not closed once more, and what arrived can still be read" {
+    const top = 2 * mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    const n = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    r.clientOf(n).close(3, "enough");
+    _ = r.hit(e, r.t.hosts[1].address, (try r.transmit(n)).?);
+    const c = e.slots[0].c.?;
+    try testing.expect(c.isOver() and !c.finished());
+    c.beside = unread(3 * mib);
+    shared.octets.store(3 * mib, .monotonic);
+    try testing.expectEqual(@as(u64, 0), twice(e, r.t.now));
+}
+
+test "ceiling: a handshake that is closed for it is no longer counted with what it gave back" {
+    const top = 2 * mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    const h = try e.accept(r.t.now, r.hit(e, api.address(77, 1), try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+    // Packets of 1-RTT before the Finished wait for it.
+    const cid = e.get(h).?.local_cid;
+    var early: [1200]u8 = @splat(0);
+    early[0] = 0x40;
+    @memcpy(early[1..][0..cid.len], cid.slice());
+    for (0..4) |_| _ = r.hit(e, api.address(77, 1), &early);
+    const before = e.stats().half_open.octets;
+    try testing.expect(e.get(h).?.kept_count == 4);
+    e.slots[h.index].c.?.beside = unread(3 * mib);
+    shared.octets.store(3 * mib, .monotonic);
+    // First those with a turn have it, then it is seen whether what is too much goes down by itself.
+    _ = twice(e, r.t.now);
+    try testing.expectEqual(@as(u64, 1), twice(e, r.t.now + 10 * ms));
+    try testing.expect(e.stats().half_open.octets + 4 * e.pool.chunk_size <= before);
+}
+
+test "ceiling: 0-RTT of a handshake is taken only while all of them stay under an eighth of it" {
+    var r: Rig = try .init(.{ .early = true, .server = under(.{ .octets = 4 * mib }) });
+    defer r.deinit();
+    const e = r.server();
+    const h = try e.accept(r.t.now, r.hit(e, api.address(77, 1), try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+    const c = e.get(h).?;
+    // What 1000 octets of STREAM frames may make it allocate is more than an eighth, and far less than `retry_from`.
+    try testing.expect(e.earlyRoom(1000) > 4 * mib / 8 and e.earlyRoom(1100) < e.cfg.retry_from.octets);
+    var made: [2048]u8 = undefined;
+    const head = try packet.writeLong(&made, .{ .version = .v1, .type = .zero_rtt, .dcid = c.local_cid.slice(), .scid = c.remote_ids.cid().slice(), .pn = 1, .pn_len = 4 });
+    const len = head.len + 1000;
+    @memset(made[head.len..len], 0);
+    try packet.setLength(&made, head, 1000);
+    try testing.expect(r.hit(e, api.address(77, 1), made[0..len]) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_early);
 }
