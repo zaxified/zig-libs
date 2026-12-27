@@ -1171,6 +1171,8 @@ test "unchecked: an on-demand name keeps it across handshakes when storage refus
 const UnreadableStore = struct {
     mem: *storage.MemStorage,
     down: bool = true,
+    /// Another node holds every lock.
+    lock_busy: bool = false,
     fn storageOf(b: *UnreadableStore) storage.Storage {
         return .{ .ptr = b, .vtable = &vt };
     }
@@ -1187,6 +1189,7 @@ const UnreadableStore = struct {
     }
     fn del(_: *anyopaque, _: []const u8) storage.Error!void {}
     fn tryLock(p: *anyopaque, name: []const u8, owner: []const u8, t: i64, lease: u32) storage.Error!bool {
+        if (of(p).lock_busy) return false;
         return of(p).mem.storage().vtable.tryLock(of(p).mem, name, owner, t, lease);
     }
     fn unlock(p: *anyopaque, name: []const u8, owner: []const u8) void {
@@ -1205,9 +1208,10 @@ test "unreadable storage: no certificate held, the order waits a bounded number 
     defer m.deinit();
     try m.addIssuer(fake.issuer(false));
     try m.manage(a_names);
-    for (0..Manager.max_unreadable_loads) |_| {
+    for (0..Manager.max_unreadable_loads) |i| {
         _ = m.maintain();
         try testing.expectEqual(@as(usize, 0), fake.calls);
+        try testing.expectEqual(i + 1, f.rec.failed);
         f.clock.t += 3600;
     }
     _ = m.maintain();
@@ -1253,6 +1257,14 @@ test "unreadable storage: an on-demand name counts across handshakes" {
     }
     try expectServes(&m, "od.example", chainOf(fx.od1_crt));
     try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "an RSA key of a size that is not offered is InvalidBits" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const kp = try testing.allocator.create(rsa.KeyPair);
+    defer testing.allocator.destroy(kp);
+    try testing.expectError(error.InvalidBits, jws.generateRsaKeyPairOwnStack(kp, 2047, threaded.io()));
 }
 
 test "an RSA certificate key is generated and signs a CSR from a 512 KiB thread" {
@@ -3741,4 +3753,491 @@ test "mutation 2026-11-25: max_cached forgets the one idle name with a certifica
     const kept = entryNamed(&m, "od.example") orelse return error.BusyNameForgotten;
     try testing.expect(!kept.removed);
     try testing.expect(entryNamed(&m, "y.example") != null);
+}
+
+// ── delta mutation 2026-12-27 ───────────────────────────────────────────────
+
+/// Rounds of `maintain`, an hour apart, during which nothing is ordered: the
+/// whole allowance of an unreadable storage is still there.
+fn expectFullWait(f: *Fixture, m: *Manager, fake: *const FakeIssuer) !void {
+    const calls = fake.calls;
+    for (0..Manager.max_unreadable_loads) |_| {
+        f.clock.t += 3600;
+        _ = m.maintain();
+        try testing.expectEqual(calls, fake.calls);
+    }
+}
+
+test "unreadable storage: an order, an empty store and a readable one each restore the whole allowance" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const chain = try p.chain(day0);
+    defer testing.allocator.free(chain);
+    const pair = try p.pair(chain);
+    defer testing.allocator.free(pair);
+    defer ownstack.test_refuse_threads = false;
+
+    for (0..3) |case| {
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        var store: UnreadableStore = .{ .mem = &f.mem };
+        var fake: FakeIssuer = .{ .script = &.{} };
+        var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+        m.options.storage = store.storageOf();
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(one_name);
+        _ = m.maintain();
+        f.clock.t += 3600;
+        _ = m.maintain();
+        try testing.expectEqual(@as(usize, 0), fake.calls);
+        f.clock.t += 3600;
+        switch (case) {
+            // Two more rounds: the third attempt of the wait, then the order
+            // (which the issuer refuses).
+            0 => {
+                _ = m.maintain();
+                f.clock.t += 3600;
+                _ = m.maintain();
+                try testing.expectEqual(@as(usize, 1), fake.calls);
+            },
+            // Readable and empty, while another node is issuing.
+            1 => {
+                store.down = false;
+                store.lock_busy = true;
+                _ = m.maintain();
+                store.down = true;
+                store.lock_busy = false;
+            },
+            // Readable with a pair that cannot be checked for want of a thread.
+            else => {
+                try f.mem.storage().store(one_key, pair);
+                store.down = false;
+                ownstack.test_refuse_threads = true;
+                _ = m.maintain();
+                ownstack.test_refuse_threads = false;
+                store.down = true;
+            },
+        }
+        try expectFullWait(&f, &m, &fake);
+    }
+}
+
+test "unreadable storage: the on-demand entry that is waiting counts against max_cached" {
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var store: UnreadableStore = .{ .mem = &f.mem };
+    var policy: Policy = .{};
+    var fake: FakeIssuer = .{ .script = &.{} };
+    var m = f.manager(.{ .storage = undefined, .on_demand = .{
+        .ctx = &policy,
+        .allow = Policy.allow,
+        .rate = .{ .max = 10, .window_s = 60 },
+        .max_cached = 1,
+    } });
+    m.options.storage = store.storageOf();
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try testing.expectEqual(@as(?Manager.Material, null), try m.certificate(testing.allocator, "od.example"));
+    try testing.expectEqual(@as(?Manager.Material, null), try m.certificate(testing.allocator, "od2.example"));
+    try testing.expectEqual(@as(usize, 1), m.entries.items.len);
+}
+
+test "renewAt: it wakes the run loop, keeps a back-off for a later time and bounds the name" {
+    var f: Fixture = undefined;
+    f.init(day0 + 58 * day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{
+        .{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } },
+        .{ .fail = .{ .problem = "down" } },
+    } };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(a_names);
+    _ = m.maintain();
+    m.wake.store(false, .release);
+    try testing.expect(m.renewAt("a.example", null));
+    try testing.expect(m.wake.load(.acquire));
+    const failed_at = f.clock.t;
+    try testing.expectEqual(failed_at + 60, m.maintain());
+    // Asked for later: the retry already owed keeps its time.
+    try testing.expect(m.renewAt("a.example", failed_at + 3600));
+    try testing.expectEqual(failed_at + 60, m.maintain());
+    try testing.expect(!m.renewAt(&@as([256]u8, @splat('a')), null));
+}
+
+test "renewAt: a request for a later time outlives the issuances before it" {
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{
+        .{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } },
+        .{ .ok = .{ .chain = chainOf(fx.a2_crt), .key = fx.a2_key } },
+    } };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(a_names);
+    const at = f.clock.t + 3600;
+    try testing.expect(m.renewAt("a.example", at));
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+    f.clock.t = at;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+/// Asks for a renewal while its first issuance is still running.
+const RenewingIssuer = struct {
+    m: *Manager,
+    calls: usize = 0,
+    fn issue(ctx: *anyopaque, gpa: Allocator, req: *const Manager.IssueRequest, diag: *Manager.Diagnostics) Manager.IssueError!Manager.Issued {
+        const s: *RenewingIssuer = @ptrCast(@alignCast(ctx));
+        _ = req;
+        _ = diag;
+        s.calls += 1;
+        if (s.calls == 1) _ = s.m.renewAt("a.example", null);
+        const chain = try gpa.dupe(u8, chainOf(fx.a1_crt));
+        errdefer gpa.free(chain);
+        return .{ .chain_pem = chain, .key_pem = try gpa.dupe(u8, fx.a1_key), .not_after = 0 };
+    }
+};
+
+test "renewAt: a request made while the certificate was being obtained is not cleared by it" {
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var m = f.manager(opts());
+    defer m.deinit();
+    var iss: RenewingIssuer = .{ .m = &m };
+    try m.addIssuer(.{ .ctx = &iss, .name = "renewing", .issue = RenewingIssuer.issue });
+    try m.manage(a_names);
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 1), iss.calls);
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 2), iss.calls);
+    f.clock.t += 60;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 2), iss.calls);
+}
+
+test "renewAt: a newer certificate another node stored satisfies the request" {
+    var f: Fixture = undefined;
+    f.init(day0 + 58 * day);
+    defer f.deinit();
+    try f.mem.storage().store(one_key, fx.a1_key ++ "\n" ++ comptime chainOf(fx.a1_crt));
+    var fake: FakeIssuer = .{ .script = &.{} };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(a_names);
+    _ = m.maintain();
+    try f.mem.storage().store(one_key, fx.a2_key ++ "\n" ++ comptime chainOf(fx.a2_crt));
+    try testing.expect(m.renewAt("a.example", null));
+    _ = m.maintain();
+    try expectServes(&m, "a.example", chainOf(fx.a2_crt));
+    f.clock.t += 60;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+/// An allocator that refuses exactly one allocation, the `k`-th from `arm`.
+const FailOnce = struct {
+    child: Allocator,
+    left: ?usize = null,
+    fired: bool = false,
+
+    fn allocator(a: *FailOnce) Allocator {
+        return .{ .ptr = a, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const a: *FailOnce = @ptrCast(@alignCast(ctx));
+        if (a.left) |n| {
+            if (n == 0) {
+                a.left = null;
+                a.fired = true;
+                return null;
+            }
+            a.left = n - 1;
+        }
+        return a.child.rawAlloc(len, al, ra);
+    }
+    fn resize(ctx: *anyopaque, b: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const a: *FailOnce = @ptrCast(@alignCast(ctx));
+        return a.child.rawResize(b, al, n, ra);
+    }
+    fn remap(ctx: *anyopaque, b: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const a: *FailOnce = @ptrCast(@alignCast(ctx));
+        return a.child.rawRemap(b, al, n, ra);
+    }
+    fn free(ctx: *anyopaque, b: []u8, al: std.mem.Alignment, ra: usize) void {
+        const a: *FailOnce = @ptrCast(@alignCast(ctx));
+        a.child.rawFree(b, al, ra);
+    }
+};
+
+test "unchecked: a newer stored certificate survives whichever allocation of the later check fails" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const ours = try p.chain(day0);
+    defer testing.allocator.free(ours);
+    const newer = try p.chain(day0 + day);
+    defer testing.allocator.free(newer);
+    const newer_pair = try p.pair(newer);
+    defer testing.allocator.free(newer_pair);
+    defer ownstack.test_refuse_threads = false;
+
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        errdefer std.debug.print("allocation {d}\n", .{k});
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        var once: FailOnce = .{ .child = testing.allocator };
+        var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = ours, .key = p.key } }} };
+        var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+        m.gpa = once.allocator();
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(one_name);
+        ownstack.test_refuse_threads = true;
+        _ = m.maintain();
+        try f.mem.storage().store(one_key, newer_pair);
+        ownstack.test_refuse_threads = false;
+        f.clock.t += 700;
+        once.left = k;
+        _ = m.maintain();
+        const fired = once.fired;
+        once.left = null;
+        try expectStored(&f, newer_pair);
+        try testing.expectEqual(@as(usize, 1), fake.calls);
+        if (!fired) break;
+    }
+    try testing.expect(k > 2);
+}
+
+test "unchecked: a stored certificate starting at the same moment does not win over the kept one" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const ours = try p.chain(day0);
+    defer testing.allocator.free(ours);
+    const twin = try p.chain(day0);
+    defer testing.allocator.free(twin);
+    try testing.expect(!std.mem.eql(u8, ours, twin));
+    const twin_pair = try p.pair(twin);
+    defer testing.allocator.free(twin_pair);
+    defer ownstack.test_refuse_threads = false;
+
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = ours, .key = p.key } }} };
+    var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(one_name);
+    ownstack.test_refuse_threads = true;
+    _ = m.maintain();
+    try f.mem.storage().store(one_key, twin_pair);
+    ownstack.test_refuse_threads = false;
+    f.clock.t += 700;
+    _ = m.maintain();
+    try expectServes(&m, "a.example", ours);
+}
+
+test "adoptStored: a certificate that starts when the held one does is not newer" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const held = try p.chain(day0);
+    defer testing.allocator.free(held);
+    const twin = try p.chain(day0);
+    defer testing.allocator.free(twin);
+    const held_pair = try p.pair(held);
+    defer testing.allocator.free(held_pair);
+    const twin_pair = try p.pair(twin);
+    defer testing.allocator.free(twin_pair);
+
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    try f.mem.storage().store(one_key, held_pair);
+    var fake: FakeIssuer = .{ .script = &.{} };
+    var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(one_name);
+    _ = m.maintain();
+    try f.mem.storage().store(one_key, twin_pair);
+    f.clock.t = day0 + 61 * day;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+    try expectServes(&m, "a.example", held);
+}
+
+test "unchecked: kept through further refusals where storage takes nothing, and freed with the manager" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const chain = try p.chain(day0);
+    defer testing.allocator.free(chain);
+    defer ownstack.test_refuse_threads = false;
+
+    for ([_]bool{ true, false }) |thread_returns| {
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        var broken: BrokenStore = .{ .mem = &f.mem };
+        var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = chain, .key = p.key } }} };
+        var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+        m.options.storage = broken.storageOf();
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(one_name);
+        ownstack.test_refuse_threads = true;
+        _ = m.maintain();
+        f.clock.t += 3600;
+        _ = m.maintain();
+        if (thread_returns) {
+            ownstack.test_refuse_threads = false;
+            f.clock.t += 3600;
+            _ = m.maintain();
+            try expectServes(&m, "a.example", chain);
+        }
+        try testing.expectEqual(@as(usize, 1), fake.calls);
+    }
+}
+
+test "unchecked: one that fails the later check is dropped once and ordered again" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const chain = try p.chain(day0);
+    defer testing.allocator.free(chain);
+    defer ownstack.test_refuse_threads = false;
+
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = chain, .key = p.key } }} };
+    var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(one_name);
+    ownstack.test_refuse_threads = true;
+    _ = m.maintain();
+    ownstack.test_refuse_threads = false;
+    // Expired by the time it can be checked.
+    f.clock.t = day0 + 95 * day;
+    _ = m.maintain();
+    try testing.expect(f.rec.problemIs("issued certificate is not valid now"));
+    f.clock.t += 3600;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "unchecked: an emptied store is not refilled while a certificate is held, nor an unreadable one written over" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const old = try p.chain(day0);
+    defer testing.allocator.free(old);
+    const new = try p.chain(day0 + 60 * day);
+    defer testing.allocator.free(new);
+    const old_pair = try p.pair(old);
+    defer testing.allocator.free(old_pair);
+    defer ownstack.test_refuse_threads = false;
+
+    { // held: the unchecked renewal is not written into an emptied store
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        try f.mem.storage().store(one_key, old_pair);
+        var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = new, .key = p.key } }} };
+        var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(one_name);
+        _ = m.maintain();
+        try f.mem.storage().delete(one_key);
+        f.clock.t = day0 + 61 * day;
+        ownstack.test_refuse_threads = true;
+        _ = m.maintain();
+        ownstack.test_refuse_threads = false;
+        try testing.expectEqual(@as(usize, 1), fake.calls);
+        try testing.expectEqual(@as(usize, 0), f.mem.count());
+    }
+    { // unreadable at the later check: served, the store left alone
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        var store: UnreadableStore = .{ .mem = &f.mem, .down = false };
+        var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = old, .key = p.key } }} };
+        var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+        m.options.storage = store.storageOf();
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(one_name);
+        ownstack.test_refuse_threads = true;
+        _ = m.maintain();
+        ownstack.test_refuse_threads = false;
+        try f.mem.storage().store(one_key, "somebody else's");
+        store.down = true;
+        f.clock.t += 700;
+        _ = m.maintain();
+        try expectServes(&m, "a.example", old);
+        try expectStored(&f, "somebody else's");
+    }
+}
+
+/// Unmanages the name while issuing a pair that needs a thread to be checked.
+const UnmanagingMlIssuer = struct {
+    m: *Manager,
+    chain: []const u8,
+    key: []const u8,
+    fn issue(ctx: *anyopaque, gpa: Allocator, req: *const Manager.IssueRequest, diag: *Manager.Diagnostics) Manager.IssueError!Manager.Issued {
+        const s: *UnmanagingMlIssuer = @ptrCast(@alignCast(ctx));
+        _ = req;
+        _ = diag;
+        _ = s.m.unmanage("a.example");
+        const chain = try gpa.dupe(u8, s.chain);
+        errdefer gpa.free(chain);
+        return .{ .chain_pem = chain, .key_pem = try gpa.dupe(u8, s.key), .not_after = 0 };
+    }
+};
+
+test "unmanage during an issuance that cannot be checked: nothing is stored or reported" {
+    var p = try MlPairs.init();
+    defer p.deinit();
+    const chain = try p.chain(day0);
+    defer testing.allocator.free(chain);
+    defer ownstack.test_refuse_threads = false;
+
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var m = f.manager(.{ .storage = undefined, .trust_anchors = &.{p.ca.ca_der} });
+    defer m.deinit();
+    var iss: UnmanagingMlIssuer = .{ .m = &m, .chain = chain, .key = p.key };
+    try m.addIssuer(.{ .ctx = &iss, .name = "unmanaging", .issue = UnmanagingMlIssuer.issue });
+    try m.manage(one_name);
+    ownstack.test_refuse_threads = true;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 0), f.mem.count());
+    try testing.expectEqual(@as(usize, 0), f.rec.failed);
+}
+
+test "loadOrCreateAccountKey: no thread for an ML-DSA key is ThreadUnavailable, new or stored" {
+    var f: Fixture = undefined;
+    f.init(day0);
+    defer f.deinit();
+    const io = f.threaded.io();
+    var key: jws.AnyKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    defer ownstack.test_refuse_threads = false;
+    ownstack.test_refuse_threads = true;
+    try testing.expectError(error.ThreadUnavailable, Manager.loadOrCreateAccountKey(&key, io, testing.allocator, f.mem.storage(), "ca", .ml_dsa_44));
+    ownstack.test_refuse_threads = false;
+    try Manager.loadOrCreateAccountKey(&key, io, testing.allocator, f.mem.storage(), "ca", .ml_dsa_44);
+    ownstack.test_refuse_threads = true;
+    try testing.expectError(error.ThreadUnavailable, Manager.loadOrCreateAccountKey(&key, io, testing.allocator, f.mem.storage(), "ca", .ml_dsa_44));
 }
