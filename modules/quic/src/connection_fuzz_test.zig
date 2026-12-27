@@ -18,6 +18,7 @@ const fuzz_driver = testkit.fuzz.driver;
 const quic = @import("root.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const real = @import("sim/real.zig");
+const book = @import("sim/book.zig");
 const duo = @import("sim/duo.zig");
 const proof = @import("sim/proof.zig");
 const Counting = @import("sim/rig.zig").Counting;
@@ -127,9 +128,16 @@ const End = struct {
 
 /// Where the client is seen: three ports of one host, and three other hosts. What is sent there arrives
 /// while it is the client's address.
-const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), api.address(103, 7) };
+const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), six(7, false) };
 /// Whose address somebody else writes on datagrams. Nobody there ever answers.
-const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), api.address(231, 4444) };
+const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), six(4444, false), six(4444, true) };
+
+/// Of IPv6, or of IPv4 as a socket for both families writes it.
+fn six(port: u16, mapped: bool) Address {
+    var a: Address = .{ .ip6 = .{ .bytes = @splat(0), .port = port } };
+    if (mapped) a.ip6.bytes[10..].* = .{ 0xff, 0xff, 192, 0, 2, 9 } else a.ip6.bytes[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
+    return a;
+}
 
 /// Octets that came from one address, and that went there while it was not proved: of payloads, and with a factor
 /// below 3 with their headers.
@@ -165,9 +173,9 @@ const Run = struct {
         return r.d.ends[side].c;
     }
 
-    /// Of IPv4 and UDP, where they count.
-    fn headers(r: *const Run) usize {
-        return if (r.factor == 3) 0 else 28;
+    /// Of IP and UDP, where they count.
+    fn headers(r: *const Run, a: *const Address) u64 {
+        return if (r.factor == 3) 0 else book.headers(a);
     }
 
     fn account(r: *Run, a: *const Address) !*Account {
@@ -193,7 +201,7 @@ const Run = struct {
             if (from == 1) {
                 const a = try r.account(&t.remote);
                 r.settled = r.settled or c.state == .confirmed;
-                if (!a.read) a.out += t.len + r.headers() * (std.math.divCeil(usize, t.len, t.segment_size) catch unreachable);
+                if (!a.read) a.out += t.len + r.headers(&t.remote) * (std.math.divCeil(usize, t.len, t.segment_size) catch unreachable);
                 if (a.out > r.factor * a.in) {
                     std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
@@ -206,7 +214,7 @@ const Run = struct {
 
     /// `outside`: the address of the client on it.
     fn arrive(r: *Run, to: u1, bytes: []u8, outside: Address, ecn: quic.Ecn) !void {
-        if (to == 1) (try r.account(&outside)).in += bytes.len + r.headers();
+        if (to == 1) (try r.account(&outside)).in += bytes.len + r.headers(&outside);
         trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
         const e = &r.d.ends[to];
         const own = e.c.path.local;
@@ -353,6 +361,32 @@ const Run = struct {
             },
         }
         try r.fire();
+    }
+
+    /// Nothing goes wrong and nobody moves for `ns`. The accounts are kept.
+    fn calm(r: *Run, src: anytype, ns: u64) !void {
+        const moving = r.moving;
+        r.moving = false;
+        defer r.moving = moving;
+        const d = r.d;
+        const end_at = d.now + ns;
+        while (true) {
+            var busy = true;
+            while (busy) {
+                busy = false;
+                for ([_]u1{ 0, 1 }) |from| {
+                    try r.send(src, from);
+                    while (d.queue[from ^ 1].items.len != 0) : (busy = true) try r.deliver(src, from ^ 1, true);
+                }
+            }
+            if (d.now == end_at) return;
+            var next = end_at;
+            for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                next = @min(next, @max(t, d.now));
+            };
+            d.now = next;
+            try r.fire();
+        }
     }
 
     fn fire(r: *Run) !void {
@@ -748,9 +782,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     defer if (live) d.deinit();
 
     // Most runs begin where the handshake ends.
-    if (src.index(4) != 0) try d.wait(100 * ms);
-    const heard = d.client().stats.packets_received != 0;
-    r.accounts[0] = .{ .in = d.server().path.received, .out = d.server().path.sent, .read = heard };
+    if (src.index(4) != 0) try r.calm(src, 100 * ms);
     // What came of 0-RTT is heard before anything is asked of the streams.
     for ([_]u1{ 0, 1 }) |x| try r.events(x);
     // Few connections survive the first forged packet: some first come to have streams.

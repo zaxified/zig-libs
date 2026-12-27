@@ -44,6 +44,7 @@ pub const max_factor = 3;
 /// for the question with its second or third packet only, which come by its own probe timeout.
 const patience = 3;
 const patience_low = 6;
+const max_pn_len = 4;
 
 pub const Path = struct {
     /// Where its first datagram came to.
@@ -87,14 +88,14 @@ pub const Path = struct {
     pub fn heard(p: *Path, c: *Connection, n: usize) void {
         if (p.validated or p.trusted) return;
         p.received +|= n + p.overhead;
-        c.stats.unproved_octets_received += n;
+        c.stats.unproved_octets_received += n + p.overhead;
     }
 
     /// One left.
     pub fn count(p: *Path, c: *Connection, n: usize) void {
         if (p.validated or p.trusted) return;
         p.sent +|= n + p.overhead;
-        c.stats.unproved_octets_sent += n;
+        c.stats.unproved_octets_sent += n + p.overhead;
     }
 
     /// Where the peer is said to be since `d`.
@@ -114,13 +115,24 @@ pub fn askSize(c: *Connection, p: *const Path, dcid_len: usize) usize {
     if (p.factor == max_factor) return challenge_size;
     const space: @import("recovery.zig").Space = .application;
     const pn = c.recovery.nextPacketNumber(space) catch return challenge_size;
-    const pn_len: usize = packet_number.encodedLen(pn, c.recovery.largestAcked(space)) catch 4;
-    return 1 + dcid_len + pn_len + 9 + 16;
+    const pn_len: usize = packet_number.encodedLen(pn, c.recovery.largestAcked(space)) catch max_pn_len;
+    return askLen(dcid_len, pn_len);
 }
 
 /// The same for the path in use.
 pub fn askSizeHere(c: *Connection) usize {
     return askSize(c, &c.path, c.remote_ids.slots[c.remote_ids.current].cid.len);
+}
+
+fn askLen(dcid_len: usize, pn_len: usize) usize {
+    return 1 + dcid_len + pn_len + 9 + 16;
+}
+
+/// What is kept for a later question on the path in use, headers included. Its packet number may need more octets by then than
+/// that of `askSize` now.
+pub fn askReserve(c: *const Connection) u64 {
+    const size = if (c.path.factor == max_factor or c.path.validated) challenge_size else askLen(c.remote_ids.slots[c.remote_ids.current].cid.len, max_pn_len);
+    return size + c.path.overhead;
 }
 
 /// What a connection has beside the path in use, while there is anything.
@@ -169,7 +181,7 @@ pub fn admit(c: *Connection, d: *const connection.Datagram) bool {
     if (c.side == .client or c.state == .closing) return false;
     // A server that wants no migration may drop what comes that way (§9). Another port is a NAT.
     if (!c.config.migration and !sameHost(&c.path.remote, &d.remote)) return false;
-    if (known(c, &d.remote)) |p| p.heard(c, d.bytes.len) else c.stats.unproved_octets_received += d.bytes.len;
+    if (known(c, &d.remote)) |p| p.heard(c, d.bytes.len) else c.stats.unproved_octets_received += d.bytes.len + overheadOf(c.path.factor, &d.remote);
     return true;
 }
 
@@ -210,7 +222,14 @@ pub fn onHandshakePacket(c: *Connection, from: ?*const connection.Datagram) void
     if (c.hello_moved) return;
     const first = origin(c) orelse return;
     const remote = if (from) |d| d.remote else c.path.remote;
-    if (first.remote.eql(&remote)) first.validated = true;
+    if (first.remote.eql(&remote)) proved(c, first);
+}
+
+/// The peer receives at `p`.
+fn proved(c: *Connection, p: *Path) void {
+    p.validated = true;
+    if (c.first_proof == null) c.first_proof = p.remote;
+    c.prove_by = null;
 }
 
 /// The path the connection began on. During the handshake it is the one in use, or the one to go back to.
@@ -221,8 +240,10 @@ pub fn origin(c: *Connection) ?*Path {
     return if (p.began) p else null;
 }
 
-/// The handshake is over, and a peer can answer.
+/// The handshake is over, and a peer can answer. One that has proved no address at all has as long for the first proof as it had
+/// for the handshake, wherever it goes meanwhile: each change of address begins the time for that address anew.
 pub fn handshakeOver(c: *Connection) void {
+    if (c.first_proof == null and c.config.handshake_timeout_ms != 0) c.prove_by = c.now +| @as(u64, c.config.handshake_timeout_ms) * std.time.ns_per_ms;
     if (!c.path.validated) begin(c);
 }
 
@@ -246,7 +267,7 @@ pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
     if (asked(c, &c.path, data)) |i| {
         // It was asked beside another one, and the connection came back to it. A late answer proves nothing that is not known.
         if (c.validation.ends_at == null) return true;
-        c.path.validated = true;
+        proved(c, &c.path);
         if (c.validation.full >> @intCast(i) & 1 != 0) succeeded(c) else {
             // §8.2.1: the address is proved, but not that full datagrams arrive.
             begin(c);
@@ -256,7 +277,7 @@ pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
     const s = c.side_paths orelse return false;
     for (&s.slots) |*slot| if (slot.*) |*p| {
         if (asked(c, p, data) == null) continue;
-        p.validated = true;
+        proved(c, p);
         p.asked = 0;
         return true;
     };
@@ -703,11 +724,11 @@ fn succeeded(c: *Connection) void {
         c.notices.path_changed = true;
     }
     if (c.side_paths) |s| {
-        if (s.fallback) |i| c.host_changed = !sameHost(&s.slots[i].?.remote, &c.path.remote);
+        if (s.fallback) |i| c.token_owed = c.token_owed or !sameHost(&s.slots[i].?.remote, &c.path.remote);
         for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));
         freeIfEmpty(c);
-        c.paths_changed +%= 1;
     }
+    c.paths_changed +%= 1;
     renew(c);
 }
 

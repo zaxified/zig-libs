@@ -217,10 +217,67 @@ test "amplification: a side address that pays for one frame gets the answer firs
     try testing.expect(!p.ask and p.asked == 1 and p.sent == p.received);
 }
 
+test "amplification: with a factor of 1 the figures of a connection never show more sent than received" {
+    var b: Bench = try .connected(.{ .world = undefined, .unproved_factor = 1 }, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const was = s.stats;
+    _ = try s.write(try s.openStream(.uni), &@as([8000]u8, @splat('a')));
+    // The headers of many small datagrams pay for the payload of a few large ones.
+    for (0..20) |_| d.arrive(port(1), try d.forge(0, &.{.ping}, .{ .pad_to = 40 }));
+    for (0..10) |_| _ = try d.send(1);
+    const in = s.stats.unproved_octets_received - was.unproved_octets_received;
+    const out = s.stats.unproved_octets_sent - was.unproved_octets_sent;
+    try testing.expectEqual(@as(u64, 20 * (40 + 28)), in);
+    try testing.expect(!s.path.validated and out > 20 * 40 and out <= in);
+    try testing.expectEqual([2]u64{ s.path.received, s.path.sent }, .{ in, out });
+}
+
+test "amplification: what is kept for later questions pays for them when their packet number has become longer" {
+    var b: Bench = try .connected(.{ .world = undefined, .unproved_factor = 1 }, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const space = &s.recovery.spaces[@backingInt(@import("recovery.zig").Space.application)];
+    // The next number is the last that one octet is enough for.
+    space.next = s.recovery.largestAcked(.application).? + 128;
+    _ = try s.write(try s.openStream(.uni), &@as([8000]u8, @splat('a')));
+    d.arrive(port(1), try d.forge(0, &.{.ping}, .{ .pad_to = 400 }));
+    const short = paths.askSizeHere(s);
+    // Nobody there answers.
+    for (0..100) |_| {
+        _ = try d.send(1);
+        d.lose(0);
+        if (s.validation.ends_at == null or s.path.asked == paths.max_challenges) break;
+        d.now = @max(d.now, s.nextTimeout().?);
+        s.handleTimeout(d.now);
+    }
+    try testing.expectEqual(short + 1, paths.askSizeHere(s));
+    try testing.expectEqual(paths.max_challenges, s.path.asked);
+}
+
+test "amplification: a client that stops its timer as early as it may comes in with every factor, with loss too" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    for ([_]u8{ 3, 2, 1 }) |factor| for (kinds, 0..) |kind, k| for ([_]u16{ 0, 20, 60 }) |loss| {
+        var link = profiles.all[0].up;
+        link.loss_pm = loss;
+        var c = kind;
+        c.impatient = true;
+        for (0..3) |i| try over(w, 1000 * k + i, factor, c, link, &.{});
+    };
+}
+
 // ── an endpoint, and addresses that are forged ──────────────────────────────
 
+/// In threes of IPv4, of IPv6, and of IPv4 as a socket for both families writes it.
 fn victim(k: usize) Address {
-    return .{ .ip4 = .{ .bytes = .{ 203, 0, 113, @intCast(k) }, .port = 53 } };
+    if (k / 3 % 3 == 0) return .{ .ip4 = .{ .bytes = .{ 203, 0, 113, @intCast(k) }, .port = 53 } };
+    var a: Address = .{ .ip6 = .{ .bytes = @splat(0), .port = 53 } };
+    if (k / 3 % 3 == 1) a.ip6.bytes[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 } else a.ip6.bytes[10..12].* = .{ 0xff, 0xff };
+    a.ip6.bytes[15] = @intCast(k);
+    return a;
 }
 
 /// Everything an attacker can send in the name of others: first datagrams of good clients, the same again, every
@@ -296,13 +353,15 @@ test "amplification: whatever comes from forged addresses, none gets more than t
         for (t.book.?.pages.items) |*p| {
             if (p.addr.getPort() != 53) continue;
             try testing.expect(!p.proved);
-            in += p.in;
-            out += p.out;
+            const here = p.sums(factor);
+            in += here[0];
+            out += here[1];
         }
         try testing.expect(t.book.?.watched > 100 and out > 0);
         try testing.expectEqual(in, s.unproved_octets_received + s.ended.unproved_octets_received - was.unproved_octets_received - was.ended.unproved_octets_received);
         try testing.expectEqual(out, s.unproved_octets_sent + s.ended.unproved_octets_sent - was.unproved_octets_sent - was.ended.unproved_octets_sent);
         try testing.expectEqual(was.retry_clients, s.retry_clients);
+        try testing.expect(out <= factor * in);
         // Somebody who is there comes in as ever.
         const n = try t.connect(0, .{ .octets = 50_000 });
         try t.run(20 * second);

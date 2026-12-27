@@ -1000,19 +1000,95 @@ test "paths: without migration another host is not followed and hears nothing, a
     }
 }
 
-test "paths: an address is proved for the caller when the handshake is over, and again after a change" {
+test "paths: the address a client is counted against is the first it proved, from the end of the handshake on" {
     var b: Bench = try .init(plain, null);
     defer b.deinit();
     const d = b.d;
     const s = d.server();
-    try testing.expect(!s.addressProved());
+    try testing.expect(s.provedAddress() == null);
     try d.connect();
-    try testing.expect(s.addressProved());
-    d.arrive(port(1), try d.forge(0, &.{.ping}, .{ .pad_to = 1200 }));
-    try testing.expect(!s.addressProved());
+    try testing.expectEqual(home, s.provedAddress().?);
     d.outside = port(1);
+    try say(d, port(1), &.{.ping}, 1200);
+    try testing.expectEqual(home, s.provedAddress().?);
     try d.wait(3000 * ms);
-    try testing.expect(s.addressProved());
+    try testing.expect(at(s, port(1)) and s.path.validated);
+    try testing.expectEqual(home, s.provedAddress().?);
+}
+
+/// A server whose client ended the handshake from another port than it began at, and has proved neither.
+fn unprovedAnywhere(timeout_ms: u32) !Bench {
+    var server = plain;
+    server.config.handshake_timeout_ms = timeout_ms;
+    var b = try heard(server);
+    errdefer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    d.outside = port(1);
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expect(s.state == .confirmed and at(s, port(1)) and !s.path.validated and s.provedAddress() == null);
+    return b;
+}
+
+/// A second in which nothing that the server sends arrives.
+fn deafSecond(d: *Duo) !void {
+    const s = d.server();
+    const end = d.now + 1000 * ms;
+    while (!s.isOver()) {
+        _ = try d.send(1);
+        d.lose(0);
+        const t = s.nextTimeout() orelse end;
+        if (t > end) break;
+        d.now = @max(d.now, t);
+        s.handleTimeout(d.now);
+    }
+    if (!s.isOver()) d.now = end;
+}
+
+test "paths: a client that proves none of its addresses has as long as for the handshake, wherever it goes" {
+    for ([_]u32{ 10_000, 25_000, 0 }) |timeout_ms| {
+        errdefer std.debug.print("timeout {d}\n", .{timeout_ms});
+        var b = try unprovedAnywhere(timeout_ms);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const start = d.now;
+        // It speaks from its two ports in turn, so each begins its time anew, and answers no question.
+        for (0..60) |i| {
+            try deafSecond(d);
+            if (s.isOver()) break;
+            try say(d, if (i % 2 == 0) home else port(1), &.{.ping}, 0);
+        }
+        try testing.expect(s.provedAddress() == null);
+        if (timeout_ms == 0) {
+            try testing.expect(!s.isOver() and d.now - start == 60_000 * ms);
+            continue;
+        }
+        try testing.expect(s.isOver() and s.closed == .path_lost);
+        try testing.expectEqual(@as(u64, timeout_ms) * ms, d.now - start);
+    }
+}
+
+test "paths: one answer of such a client is enough, and what it does later has its own rules" {
+    var b = try unprovedAnywhere(10_000);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    for (0..4) |i| {
+        try deafSecond(d);
+        try say(d, if (i % 2 == 0) home else port(1), &.{.ping}, 0);
+    }
+    try testing.expect(at(s, port(1)) and s.provedAddress() == null);
+    // Now it hears the question.
+    try d.settle();
+    try testing.expectEqual(port(1), s.provedAddress().?);
+    for (0..40) |i| {
+        try deafSecond(d);
+        try say(d, if (i % 2 == 0) home else port(1), &.{.ping}, 0);
+    }
+    try testing.expect(!s.isOver());
+    try testing.expectEqual(port(1), s.provedAddress().?);
 }
 
 test "paths: noise from anywhere costs a counter" {

@@ -11,11 +11,11 @@ pub const Error = error{
     Amplification,
 };
 
-/// The IP and UDP headers around each datagram.
-fn headers(a: *const api.Address) u64 {
+/// The IP and UDP headers around each datagram. Behind a socket for both families IPv4 is `::ffff:a.b.c.d`, and travels as IPv4.
+pub fn headers(a: *const api.Address) u64 {
     return switch (a.*) {
         .ip4 => 28,
-        .ip6 => 48,
+        .ip6 => |x| if (std.mem.allEqual(u8, x.bytes[0..10], 0) and std.mem.allEqual(u8, x.bytes[10..12], 0xff)) 28 else 48,
     };
 }
 
@@ -46,9 +46,14 @@ pub const Page = struct {
     /// `factor` is that of the server. With 3 the rule is that of RFC 9000 §8.1, of payloads; below it headers count.
     pub fn check(p: *const Page, factor: u8) Error!void {
         if (p.proved) return;
+        const in, const out = p.sums(factor);
+        if (out > factor * in) return error.Amplification;
+    }
+
+    /// What came and what went, as the limit counts it.
+    pub fn sums(p: *const Page, factor: u8) [2]u64 {
         const h: u64 = if (factor == 3) 0 else headers(&p.addr);
-        if (p.out + p.out_count * h <= factor * (p.in + p.in_count * h)) return;
-        return error.Amplification;
+        return .{ p.in + p.in_count * h, p.out + p.out_count * h };
     }
 
     pub fn print(p: *const Page) void {
@@ -98,4 +103,20 @@ test "book: as many octets in more datagrams are more with a factor of 1, and wi
     p.sent(1 << 20);
     try p.check(1);
     try std.testing.expectEqual(@as(u64, 301), p.out);
+}
+
+test "book: headers are those of the family that is on the wire" {
+    var six: api.Address = .{ .ip6 = .{ .bytes = @splat(0), .port = 1 } };
+    try std.testing.expectEqual(@as(u64, 48), headers(&six));
+    six.ip6.bytes[10] = 0xff;
+    try std.testing.expectEqual(@as(u64, 48), headers(&six));
+    var p: Page = .{ .addr = six };
+    p.received(100);
+    p.sent(26);
+    p.sent(26);
+    try p.check(1);
+    p.sent(0);
+    try std.testing.expectError(error.Amplification, p.check(1));
+    six.ip6.bytes[11] = 0xff;
+    try std.testing.expectEqual(@as(u64, 28), headers(&six));
 }

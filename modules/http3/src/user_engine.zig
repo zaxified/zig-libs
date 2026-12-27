@@ -183,10 +183,10 @@ const App = struct {
 
     pub fn drive(a: *App, conn: *Conn, c: *Connection, now: quic.Instant) quicio.Turn {
         const h3 = &conn.*.h3;
-        if (conn.*.unproved and c.addressProved() and !c.isOver()) {
+        if (conn.*.unproved and !c.isOver()) if (c.provedAddress()) |address| {
             conn.*.unproved = false;
-            if (!a.tellProved(conn.*, c)) h3.close(&conn.*.carrier, code.excessive_load);
-        }
+            if (!a.tellProved(conn.*, address)) h3.close(&conn.*.carrier, code.excessive_load);
+        };
         return switch (h3.drive(&conn.*.carrier, now)) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },
@@ -195,9 +195,9 @@ const App = struct {
     }
 
     /// Before `h3` takes a request of it.
-    fn tellProved(a: *App, p: *Peer, c: *const Connection) bool {
+    fn tellProved(a: *App, p: *Peer, address: Io.net.IpAddress) bool {
         const x = a.admission.?;
-        const client: serve.Admission.Client = .{ .address = c.peer() orelse return true, .proved = true };
+        const client: serve.Admission.Client = .{ .address = address, .proved = true };
         var token = p.token.raw;
         const stays = x.proved.?(x.ctx, a.index, &client, &token);
         p.token.store(token, .release);

@@ -730,6 +730,11 @@ acknowledges once more what it has received: an ACK that went elsewhere is never
 sends the same again after twice the time, and twice that. If there is no
 address that was proved, or where it began, to go back to, it is over (`Closed.path_lost`).
 
+**The first proof has an end of its own.** A client whose address changes during the handshake may be at its end without having proved any. Each
+address then has its time (3 s, or 6 s), and going back and forth between two begins it anew: such a client was kept for as long as it liked, with
+the question never answered. So the first proof is due `Config.handshake_timeout_ms` after the handshake, over all addresses it uses; then the connection is over (`Closed.path_lost`).
+0 is no limit for the handshake, and none for this. After one proof only the rules of each address hold. `Connection.provedAddress` is that first address, for whoever counts clients by address.
+
 **Not asked again.** An address that was asked beside the one in use, and is taken again after it answered, is not asked for a full datagram even if three times what
 came from it paid for a smaller question only. It can only be the address where the connection began, and that has carried Initial packets of 1200 octets.
 
@@ -776,6 +781,8 @@ proved itself: 3, what §8.1 allows, or 2 or 1. It holds for the address of the 
 - *The question is as small as it can be:* first octet, connection ID, number, PATH_CHALLENGE and tag, 35 octets for a connection ID of 8, so that the smallest packets of a
   client pay for it, if not the first then the second. §8.2.1 and §8.2.2 want 1200, "unless the limit does not permit": then an address is asked again for a full datagram once it is
   proved, as at 3. An answer to a question of the peer goes before our own when only one is paid for.
+- *What is kept for the questions still to come* is counted with a packet number of four octets. With the length of the moment, one that had grown by an octet since left the server
+  with one question of three.
 - *A proof has 6 probe timeouts* and not 3, for the peer has to speak more often.
 - *A handshake still ends.* An Initial of 1200 octets pays for one datagram of 1200 with the ServerHello in it. A flight that needs more waits for the client's first Handshake packet, an ACK as a rule,
   which proves the address: one round trip. If what it needs for that is lost, the client's timer (RFC 9002 §6.2.2.1) has it send 1200 octets again and again. After a Retry nothing waits: it has proved the address before.
@@ -939,13 +946,15 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   more whose request was in the datagram with its Finished, 63 with quic-go). RFC 9002 §6.2.1 gives such a client no timer for 1-RTT packets, so it repeats Handshake packets. The server has no keys
   for those any more (RFC 9001 §4.9.2), and may not follow what it cannot read. It repeats HANDSHAKE_DONE, 15 to 17 times until its idle timeout, to the only address it
   knows, and the NAT has forgotten that. Our client sends a 1-RTT packet with each probe of the handshake, so it gets through.
-- **Addresses that change** (`connection_paths_test.zig`: 43 tests by hand; `connection_test.zig`: the network): a NAT that takes
+- **Addresses that change** (`connection_paths_test.zig`: tests by hand; `connection_test.zig`: the network): a NAT that takes
   another port, another host, or first one and then the other, at every 5 ms from the first Initial until after the end of a transfer, over a clean path,
   with 8 % loss, and with loss and reordering; one that changes every 7 to 900 ms; on paths that take ECN away or mark each packet;
   somebody who copies the client's datagrams and is faster, with every second to fifth of them, with and without a Retry, and with each one once the handshake is over. Everything arrives, and no address
   that proved nothing gets more than three times what came from it.
 - **Sizes** (`connection_mtu_test.zig`): paths of every width from 1200, with loss, and one that narrows in the middle, alone or with
   another port or host.
+- **The book of the fuzz harness** begins at zero with the first datagram, and not with the server's own figures after the handshake. Its addresses, and those of the forged flood in `amplification_test.zig`, are of
+  IPv4, of IPv6, and of IPv4 as a socket for both families writes it.
 - **Fuzz** `quic-connection` (`connection_fuzz_test.zig`): network, time, applications, a peer that sends any frame at any
   level under the right keys, and an allocator that fails, with the state compared after each step. Three runs of 75 s
   (ReleaseSafe, 130 000 seeds) are clean and reach every label of the harness. It found
@@ -1136,11 +1145,16 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
 
 **What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`) that endpoints of all threads share and
-its owner may store anew at any time. It is loaded once for each first contact of a client, whose factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
+its owner may store anew at any time. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
 `retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
 Retry (its host was proved within the day), and has the limit of 1 all the same.
 
+**No number of handshakes turns the question off.** Half of the places that are left, and half of the handshakes of `drop_from` (2,000 of 4,000), are the most that clients who proved nothing may have. Were the
+bound `drop_from` itself, nobody would be asked before all are turned away, and a flood of forged addresses could have every place.
+
 **What the operator sees:** `Stats.unproved_octets_received` and `unproved_octets_sent`, of the endpoint for what is of no connection and of each connection for its own; `retries` (asked) and `retry_clients` (came back).
+The two figures count as the limit does: payloads at a factor of 3, and headers too below it. So their ratio is never above the factor (the highest there was, if it changed), whatever sizes come and go: each datagram is
+taken back from the endpoint's figure as it was counted there. A first datagram that was junk stays in them.
 
 The rates allow a tenth of a second's worth at once. Retry has its own, 10,000 a second: with the 100 of the others the defence would lock out the clients
 it is there for. Trials have theirs, so that a flood cannot take the Retries away with them, or the other way round.
@@ -1153,7 +1167,7 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   are enough for that for ever, 96 end at 2^32 tokens.
 - **Retry: 10 s; NEW_TOKEN: 24 h.** One NEW_TOKEN token goes to each client after its handshake, and one more each time it has proved another host: the one
   before names the host it left. A new port needs none. Each names an address that was proved: where the handshake ended at one that was
-  not, because the last packet was a copy or came from another port, the token waits for the proof of an address.
+  not, because the last packet was a copy or came from another port, or because Initial packets had gone to two addresses, the endpoint owes it (`Connection.token_owed`) until an address is proved.
 - **The address in a NEW_TOKEN token** is a whole IPv4 address, also when a socket for both families writes it as `::ffff:a.b.c.d`, or the first 64 bits of an IPv6
   address, because clients change the rest (RFC 8981). In a Retry token it is the whole address and the port.
 - **NEW_TOKEN tokens can be used again** within their day, from the same address. No memory is kept to forbid it, so a copy is good for

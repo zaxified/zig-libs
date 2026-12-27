@@ -1224,3 +1224,55 @@ test "endpoint: connect as long as there is room, and until the end" {
     e.close(r.t.now, second, 0, "");
     try testing.expectError(error.Closing, r.t.connect(0, .{}));
 }
+
+test "endpoint: the octets of a first datagram that was junk stay in the figures" {
+    for ([_]u8{ 3, 1 }, [_]u64{ 1200, 1228 }) |factor, counted| {
+        var c = base;
+        c.unproved_factor = factor;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const e = r.server();
+        const bad = r.copy(try r.initial(.{}));
+        bad[600] ^= 1;
+        const id = r.hit(e, from(1), bad).?.incoming;
+        try testing.expectEqual(counted, e.stats().unproved_octets_received);
+        try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+        try testing.expectEqual(counted, e.stats().unproved_octets_received);
+        try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_sent);
+    }
+}
+
+test "endpoint: a factor that changes while a client waits leaves the figures right" {
+    var live: endpoint.AddressCheck.Shared = .init(.{ .unproved_factor = 1 });
+    var c = base;
+    c.address_check = &live;
+    var r: Rig = try .init(.{ .server = c });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const id = r.hit(e, from(1), r.copy(sent)).?.incoming;
+    live.store(.{}, .monotonic);
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    try testing.expectEqual(@as(u64, 1228 + 1200), e.stats().unproved_octets_received);
+    // The connection has the factor its client came in with.
+    const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_received);
+    try testing.expectEqual(@as(u64, 2 * 1228), e.get(h).?.stats.unproved_octets_received);
+}
+
+test "endpoint: no number of handshakes means that nobody is ever asked for a proof" {
+    // Half of those at which clients are not answered any more.
+    for ([_]u32{ 11, 10, 1 }, [_]usize{ 5, 5, 1 }) |drop, most| {
+        var c = base;
+        c.retry_from.handshakes = std.math.maxInt(u32);
+        c.drop_from.handshakes = drop;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const e = r.server();
+        const sent = try r.initial(.{});
+        for (0..most) |i| try testing.expect(r.hit(e, from(@intCast(i)), r.copy(sent)).? == .incoming);
+        const o = r.hit(e, from(100), r.copy(sent));
+        if (drop == 1) try testing.expect(o == null) else try testing.expect(o.? == .reply);
+        try testing.expectEqual(@as(u64, @intFromBool(drop != 1)), e.stats().retries);
+    }
+}

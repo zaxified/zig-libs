@@ -144,11 +144,13 @@ test "attack: clients with an address of their own stop at the second limit" {
     }
     try testing.expectEqual([3]u64{ 15, 10, 15 }, [3]u64{ e.stats().half_open.handshakes, retried, e.stats().dropped_full });
     // Clients that wait count as well.
-    c.drop_from.handshakes = 3;
     var q: Rig = try .init(.{ .server = c });
     defer q.deinit();
+    q.t.server().cfg.drop_from.handshakes = 6;
     const sent = try q.initial(.{});
-    for (0..5) |i| try testing.expectEqual(i < 3, q.hit(q.server(), at(@intCast(i)), q.copy(sent)) != null);
+    for (0..5) |i| if (i == 3) {
+        q.t.server().cfg.drop_from.handshakes = 3;
+    } else try testing.expectEqual(i < 3, q.hit(q.server(), at(@intCast(i)), q.copy(sent)) != null);
 }
 
 /// Two endpoints whose answers go to each other: how many until both are silent.

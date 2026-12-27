@@ -658,7 +658,11 @@ pub const Town = struct {
             const w = bytes[1] ^ h.workers[0].cfg.cid_mask;
             if (w < n) return &h.workers[w];
         }
-        return &h.workers[(from.ip4.bytes[3] +% from.ip4.port +% t.shift) % n];
+        const last = switch (from) {
+            .ip4 => |x| x.bytes[3],
+            .ip6 => |x| x.bytes[15],
+        };
+        return &h.workers[(last +% from.getPort() +% t.shift) % n];
     }
 
     /// What has arrived by now, in batches, then every worker's turns.

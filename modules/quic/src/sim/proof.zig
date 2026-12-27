@@ -45,8 +45,9 @@ fn waits(c: *const Connection) bool {
         if (i == @backingInt(@import("../recovery.zig").Space.application) and !c.recovery.confirmed) continue;
         if (s.eliciting != 0 or s.held) return true;
     }
-    // §6.2.2.1: its server may be able to say nothing until it hears more.
-    return c.side == .client and c.state != .confirmed;
+    // §6.2.2.1: its server may be able to say nothing until it hears more. One that stops that timer as early as the RFC lets it
+    // (`real.Setup.impatient`) is excused.
+    return c.side == .client and c.state != .confirmed and c.recovery.patient;
 }
 
 /// Is there a timer for the next challenge? The end of the validation is none: it gives the address up.

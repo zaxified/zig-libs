@@ -86,7 +86,8 @@ pub const Config = struct {
     streams: streams_mod.Config = .{},
     /// Milliseconds, 0 is none. The smaller of the two ends' counts (RFC 9000 §10.1).
     idle_timeout_ms: u32 = 30_000,
-    /// From `init` until the peer is authenticated; 0 is no limit.
+    /// From `init` until the peer is authenticated; 0 is no limit. A client whose handshake is over before any address of it is
+    /// proved, because it changed on the way, has as long again for the first proof.
     handshake_timeout_ms: u32 = 10_000,
     /// A PING after so much silence of the peer, for a connection that has to stay; 0: none.
     keep_alive_ms: u32 = 0,
@@ -247,7 +248,8 @@ pub const Closed = union(enum) {
     idle_timeout,
     handshake_timeout,
     /// The peer's address changed, nobody answered at the new one, and there was none to go back to
-    /// (RFC 9000 §9.3.2).
+    /// (RFC 9000 §9.3.2). Or, at a server, the peer has proved none of its addresses in `Config.handshake_timeout_ms`
+    /// after its handshake.
     path_lost,
     /// The peer does not know this connection any more.
     stateless_reset,
@@ -300,7 +302,9 @@ pub const Stats = struct {
     datagrams_sent: u64 = 0,
     octets_received: u64 = 0,
     octets_sent: u64 = 0,
-    /// Among them, at a server: from and to addresses that were not proved at that moment.
+    /// Among them, at a server: from and to addresses that were not proved at that moment, counted as the limit of
+    /// `Options.unproved_factor` counts them: with a factor below 3 the headers of IP and UDP too. So the second is never
+    /// more than so many times the first.
     unproved_octets_received: u64 = 0,
     unproved_octets_sent: u64 = 0,
     packets_received: u64 = 0,
@@ -476,9 +480,13 @@ pub const Connection = struct {
     /// Server: Initial packets went to another address than the first, if only to another port of its host, so
     /// whoever makes a Handshake packet may have read them there.
     hello_moved: bool = false,
-    /// The peer has proved that it is at another host now, or its handshake was over before it had proved any: the
-    /// endpoint owes it a token for the address it proves. The endpoint takes it back.
-    host_changed: bool = false,
+    /// The peer has proved that it is at another host now, or its handshake was over before it had proved where it is: the
+    /// endpoint owes it a token for the address it proves. Only the endpoint takes it back.
+    token_owed: bool = false,
+    /// The first address the peer has shown to receive at.
+    first_proof: ?Address,
+    /// Server: then the connection is over, unless there is a `first_proof`.
+    prove_by: ?Instant = null,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,
     /// Client: the server said `disable_active_migration`.
@@ -637,6 +645,7 @@ pub const Connection = struct {
             .streams = .init(o.pool, side, cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
             .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .factor = o.unproved_factor, .overhead = paths.overheadOf(o.unproved_factor, &o.remote), .began = true },
+            .first_proof = if (side == .client or o.address_validated) o.remote else null,
             .challenge_key = undefined,
             .moves_from = o.now,
             .largest = cfg.max_datagram,
@@ -867,6 +876,10 @@ pub const Connection = struct {
             .handshaking, .connected, .confirmed => {},
         }
         if (c.handshakeDeadline()) |t| if (t <= c.now) return c.over(.handshake_timeout);
+        if (c.prove_by) |t| if (t <= c.now) {
+            c.stats.paths_failed += 1;
+            return c.over(.path_lost);
+        };
         if (c.idleDeadline()) |t| if (t <= c.now) return c.over(.idle_timeout);
         c.keys.tick(c.now);
         if (c.early_until) |t| if (t <= c.now) {
@@ -902,7 +915,7 @@ pub const Connection = struct {
         }
         if (c.datagram_room_unseen) return c.now;
         var t = c.recovery.nextTimeout();
-        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, paths.deadline(c) }) |x| {
+        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, c.prove_by, paths.deadline(c) }) |x| {
             if (x) |at| t = @min(at, t orelse at);
         }
         return t;
@@ -1296,10 +1309,11 @@ pub const Connection = struct {
         return c.state == .handshaking and (c.early == .accepted or c.early == .offered);
     }
 
-    /// The peer has shown that it receives where it is now, and the handshake is over: a server may count it as
-    /// a client of that address. A later change of address makes it false until the new one is proved.
-    pub fn addressProved(c: *const Connection) bool {
-        return c.path.validated and c.state != .handshaking;
+    /// The first address the peer has shown to receive at, from the end of the handshake on: a server may count it as a client
+    /// of that address. It stays the same when the peer goes elsewhere (`peer`). Null: it has shown that nowhere yet, because
+    /// its address changed during the handshake; that ends with a proof or the connection (`Config.handshake_timeout_ms`).
+    pub fn provedAddress(c: *const Connection) ?Address {
+        return if (c.state == .handshaking) null else c.first_proof;
     }
 
     /// Server: the name the client asked for, from the end of the handshake on.

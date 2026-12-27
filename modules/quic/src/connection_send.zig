@@ -178,7 +178,7 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
     const withheld = permit != null and !permit.?;
     // What the next challenges need stays, or one lost datagram is the end of an address whose peer waits in silence.
     // So would an ACK be, sent before the first one: three times the smallest packet pays for little more than that.
-    const kept = (ask_size + c.path.overhead) * (@as(u64, paths.challengesLeft(c)) + @intFromBool(withheld));
+    const kept = paths.askReserve(c) * (@as(u64, paths.challengesLeft(c)) + @intFromBool(withheld));
     const budget = if (c.path.ask and !withheld) @max(@min(all, least_budget), all -| kept) else all -| kept;
     if (budget < least_budget) {
         // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it. While there is enough for
