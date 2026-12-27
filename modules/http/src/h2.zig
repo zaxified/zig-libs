@@ -1579,6 +1579,23 @@ pub const Connection = struct {
         return t == @backingInt(FrameType.headers) or t == @backingInt(FrameType.continuation);
     }
 
+    /// The DATA frame that has begun and is not whole: its stream, and how many
+    /// octets of its data are here, padding not counted. Null: what is not whole
+    /// is another frame, or nothing.
+    pub fn dataBegun(c: *const Connection) ?struct { stream_id: u31, octets: usize } {
+        const rest = c.recv_buf.items[c.recv_pos..];
+        if (c.preface_pending or rest.len < frame_header_len) return null;
+        const h = FrameHeader.decode(rest[0..frame_header_len]);
+        if (h.frame_type != .data) return null;
+        var here = rest.len - frame_header_len;
+        var whole: usize = h.length;
+        if (h.flags & Flags.padded != 0) {
+            whole -|= 1 + @as(usize, if (here == 0) 0 else rest[frame_header_len]);
+            here -|= 1;
+        }
+        return .{ .stream_id = h.stream_id, .octets = @min(here, whole) };
+    }
+
     fn handleFrame(
         c: *Connection,
         h: FrameHeader,
@@ -4468,6 +4485,28 @@ test "mutation run: a frame of the maximum 24-bit length encodes and decodes" {
     const h: FrameHeader = .{ .length = max_allowed_frame_size, .frame_type = .data, .flags = 0, .stream_id = 1 };
     const back = FrameHeader.decode(&(try h.encode()));
     try testing.expect(back.length == max_allowed_frame_size);
+}
+
+test "dataBegun: the octets of a DATA frame that are here, padding not counted, and nothing of any other frame" {
+    const gpa = testing.allocator;
+    for ([_]struct { bytes: []const u8, here: []const ?usize }{
+        .{ .bytes = "\x00\x00\x04\x00\x00\x00\x00\x00\x01abcd", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 1, 2, 3 } },
+        // Its pad length, two octets, two of padding.
+        .{ .bytes = "\x00\x00\x05\x00\x08\x00\x00\x00\x01\x02ab\x00\x00", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 0, 1, 2, 2 } },
+        // More padding than frame.
+        .{ .bytes = "\x00\x00\x03\x00\x08\x00\x00\x00\x01\xffab", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 0, 0 } },
+        .{ .bytes = "\x00\x00\x04\x01\x04\x00\x00\x00\x01abcd", .here = &@as([13]?usize, @splat(null)) },
+    }) |x| {
+        for (x.here, 0..) |here, n| {
+            var c: Connection = .init(gpa, .server, .{});
+            defer c.deinit();
+            c.preface_pending = false;
+            try c.recv_buf.appendSlice(gpa, x.bytes[0..n]);
+            const d = c.dataBegun();
+            try testing.expectEqual(here, if (d) |got| got.octets else null);
+            if (d) |got| try testing.expectEqual(1, got.stream_id);
+        }
+    }
 }
 
 test "mutation run: a padded DATA frame that is only its pad length byte is an empty DATA frame" {

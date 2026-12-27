@@ -552,8 +552,17 @@ pub const Job = struct {
     /// alone.
     since: ?u64 = null,
     mark: u32 = 0,
-    /// Pieces of the body that arrived.
-    pieces: u32 = 0,
+    /// The clock of a body its session waits for (`h2_server.Limits.body_rate`),
+    /// the session's as well: octets that arrived, and how many of them had when
+    /// the window began; how long the clock has run in the window, and since when
+    /// it runs, null while it stands.
+    arrived: u64 = 0,
+    base: u64 = 0,
+    waited: u64 = 0,
+    runs: ?u64 = null,
+    /// Its handler waits for octets of the body. Set only for a session with
+    /// `awaitsBody`.
+    reads: bool = false,
     /// Octets a declared `content-length` still has to bring (§8.1.1), counted
     /// as they arrive. Null: none was declared, or the body is collected, whose
     /// total `checkHead` compares.
