@@ -2370,3 +2370,63 @@ test "commit: a pending cancel applies the delta once and ends only the wait for
     }
     try inCanceledTask(canceledCommit, .{st});
 }
+
+fn canceledReadsAndRevert(st: uci.Store) !void {
+    try t.expect(try st.stamp("net") != null);
+    const names = try st.stagedPackages(t.allocator);
+    defer {
+        for (names) |n| t.allocator.free(n);
+        t.allocator.free(names);
+    }
+    try t.expectEqual(1, names.len);
+    try st.revert("net");
+    try t.expect(!try st.hasStaged(t.allocator, "net"));
+}
+
+test "stamp, stagedPackages and revert work under a pending cancel and leave it pending" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.put(fx.conf, "net", base_conf);
+    try fx.put(fx.save, "net", "net.lan.proto='dhcp'\n");
+    try inCanceledTask(canceledReadsAndRevert, .{fx.store()});
+}
+
+/// Releases the lock at the second open of the lock file, and arms the task's
+/// cancel request again at that point.
+const ArriveAfterWait = struct {
+    var opens: u32 = 0;
+    var holder: std.Io.File = undefined;
+    fn afterOpen() void {
+        opens += 1;
+        if (opens != 2) return;
+        holder.unlock(std.testing.io);
+        std.testing.io.recancel();
+    }
+};
+
+test "commit: a cancel that arrives after a wait for the lock does not stop the commit" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.put(fx.conf, "net", base_conf);
+    try fx.put(fx.save, "net", "net.lan.proto='dhcp'\n");
+    var st = fx.store();
+    st.options.lock_timeout_ms = 5000;
+    ArriveAfterWait.opens = 0;
+    ArriveAfterWait.holder = try fx.conf.openFile(t.io, "net", .{ .lock = .exclusive });
+    defer ArriveAfterWait.holder.close(t.io);
+    const hook = store_mod.crash_hook;
+    hook.after_open = &ArriveAfterWait.afterOpen;
+    defer hook.after_open = null;
+    const Task = struct {
+        fn run(s: uci.Store) anyerror!void {
+            const tio = std.testing.io;
+            // Take the cancel, so that the hook can arm it again.
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            try s.commitStaged(t.allocator, "net", null);
+            try t.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{st});
+    try task.cancel(std.testing.io);
+    try t.expect(ArriveAfterWait.opens >= 2);
+}
