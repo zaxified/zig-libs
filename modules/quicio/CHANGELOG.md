@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **Fix** (in `Worker.move`, not yet released): after a connection had come back to the socket before, a
+  worker that takes clients could end by an overflow, and one that does not could close a good connection. One that is
+  only asking at a socket that goes, and is proved at another, goes back there and is not closed. A socket of the
+  caller's given back does not add its old drops to `Stats.kernel_drops` again; `ip6_only` holds for one of the caller's
+  too; a client taken by an `App.incoming` that moves does not keep its place at a socket that has gone.
 - **2026-12-27** — **Fix** (in `Worker.move`, not yet released): an IPv6 worker asked to move to an IPv4 address was bound to
   another one, or to all; a connection that a client had opened at the socket of a move was left without one when that
   socket went, and is now closed and told; at a worker that takes clients a listener that had broken was not noticed

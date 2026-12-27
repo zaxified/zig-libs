@@ -331,8 +331,8 @@ pub fn Worker(comptime App: type) type {
         prior: ?Prior = null,
         /// From the first move on: an epoll instance with the sockets, which is what a sleeper waits for.
         both: linux.fd_t = -1,
-        /// Client connections that are proved only on `prior`.
-        bound: u32 = 0,
+        /// Since it was last asked whether any client connection is proved only on `prior`, one may have left it.
+        unsure: bool = false,
         /// `got` came from `prior`; which of the two was read last.
         got_prior: bool = false,
         read_prior: bool = false,
@@ -434,6 +434,8 @@ pub fn Worker(comptime App: type) type {
             if (@hasDecl(App, "ceiling")) if (w.cfg.ceiling) |*x| {
                 x.shared = app.ceiling();
             };
+            w.remember();
+            if (!w.owned) w.drops = droppedAt(&w.socket);
             try w.e.init(gpa, &w.cfg, &seed);
         }
 
@@ -523,7 +525,6 @@ pub fn Worker(comptime App: type) type {
                 w.gpa.destroy(entry);
                 slot.* = null;
             };
-            w.bound = 0;
         }
 
         /// What is left goes: tasks, connections, the endpoint, and what users sent.
@@ -578,7 +579,10 @@ pub fn Worker(comptime App: type) type {
                 return if (w.empty()) .left else .again;
             }
             if (w.turns()) busy = true;
-            if (w.prior != null and !w.cfg.server and w.bound == 0) w.retire();
+            if (w.unsure) {
+                w.unsure = false;
+                if (w.prior != null and !w.needsPrior()) w.retire();
+            }
             if (!busy) return w.rest();
             w.look = true;
             return .again;
@@ -806,10 +810,14 @@ pub fn Worker(comptime App: type) type {
 
         fn message(w: *Self, d: *const udpio.Datagram) void {
             if (d.meta.drops) |x| {
-                // Each socket counts from its own beginning.
+                // Each socket has its own count.
                 const seen = if (w.got_prior) &w.prior.?.drops else &w.drops;
-                w.count("kernel_drops", x -% seen.*);
-                seen.* = x;
+                // Less: it was in the queue of a socket of the caller's before that was given here.
+                const more: i32 = @bitCast(x -% seen.*);
+                if (more > 0) {
+                    w.count("kernel_drops", @intCast(more));
+                    seen.* = x;
+                }
             }
             const socket = if (w.got_prior) &w.prior.?.socket else &w.socket;
             var local = d.meta.local orelse socket.address();
@@ -1014,10 +1022,10 @@ pub fn Worker(comptime App: type) type {
                 while (c.notice()) |x| {
                     var n = x;
                     // Back on a socket that has gone meanwhile: it goes on to an open one, and is told so.
-                    if (n == .migrated and !n.migrated.proved and w.isDead(entry, c)) n.migrated.local = w.refuge().address();
+                    if (n == .migrated and !n.migrated.proved and !w.has(&c.path.local)) n.migrated.local = w.refuge().address();
                     if (@hasDecl(App, "notice")) w.app.notice(&entry.conn, c, n);
                 }
-                w.rescue(entry, c);
+                w.rescue(c);
                 var said = @as(Turn, w.app.drive(&entry.conn, c, w.now));
                 // Nothing will happen here any more. The App has one more turn, then the place is free.
                 if (said == .wait and c.finished()) {
@@ -1041,8 +1049,7 @@ pub fn Worker(comptime App: type) type {
             if (w.e.blocked) {
                 w.e.hold(h);
             } else if (c.transmit(w.now, w.out, udpio.segments_max)) |t| {
-                // With no socket for it nothing leaves: another would link two addresses (RFC 9000 section 9.5).
-                if (w.isDead(entry, c) or w.sendBatch(&t)) w.e.wake(h) else w.e.hold(h);
+                if (w.sendBatch(&t)) w.e.wake(h) else w.e.hold(h);
             } else if (again) w.e.wake(h);
             w.account(entry, c);
             w.e.rearm(h, also);
@@ -1052,7 +1059,7 @@ pub fn Worker(comptime App: type) type {
             w.account(entry, c);
             w.entries[entry.h.index] = null;
             w.live -= 1;
-            if (w.isBound(entry)) w.bound -= 1;
+            w.unsure = true;
             w.e.release(entry.h);
             w.gpa.destroy(entry);
         }
@@ -1067,9 +1074,10 @@ pub fn Worker(comptime App: type) type {
         ///
         /// Only two at a time. A move while two are open replaces the newest if nothing is proved on it (or the worker
         /// takes clients), else the oldest. A connection with an unproved attempt on a newest that is replaced gives
-        /// it up first and moves again from its proved path; if it cannot, it stays there. It is closed only if it
-        /// cannot leave the socket that is given up. One that falls back to a socket given up since moves on to an
-        /// open one (and `Notice.migrated` names that one), or is closed.
+        /// it up and moves again from its proved path; if it cannot, it goes back there. Closed are those that are at
+        /// the socket given up and can neither move nor go back: also what a client opened there. One that falls back to
+        /// a socket given up since moves on to an open one (and `Notice.migrated` names that one), or is closed.
+        /// A socket on every address and another one may not share a port: `error.InvalidSocket`.
         ///
         /// A socket of the caller's is let go at a later move or when its connections have left it, without a word:
         /// keep it open until `deinit`. What was received and not yet looked at is lost. After an error nothing
@@ -1117,9 +1125,6 @@ pub fn Worker(comptime App: type) type {
                 }
                 const why: ?StayError = blk: {
                     if (!entry.client) break :blk error.NotClient;
-                    if (gone) |*g| if (new_current and c.path.local.eql(&g.socket.address()) and !entry.home.eql(&g.socket.address())) {
-                        _ = c.abandonMigration(w.now);
-                    };
                     const remote = c.path.remote;
                     if (!(reach.to(remote) orelse break :blk error.AddressFamilyUnsupported).eql(&remote)) break :blk error.AddressFamilyUnsupported;
                     c.migrate(w.now, label) catch |err| break :blk err;
@@ -1129,7 +1134,7 @@ pub fn Worker(comptime App: type) type {
                     out.stayed += 1;
                     entry.why = y;
                     // It may not be sent from another address without moving.
-                    if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local)) w.sayClosed(c);
+                    if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local) and !w.returns(c, g)) w.sayClosed(c);
                 } else out.moved += 1;
                 w.e.wake(entry.h);
             };
@@ -1144,17 +1149,14 @@ pub fn Worker(comptime App: type) type {
             w.owned = owned;
             w.wildcard = wildcard;
             w.reach = reach;
-            w.drops = 0;
+            w.drops = droppedAt(&socket);
             // What was received and not looked at is lost, as on a network.
             w.got = &.{};
             w.got_prior = false;
             w.look = true;
 
-            w.bound = 0;
-            for (w.entries) |slot| if (slot) |entry| {
-                if (w.isBound(entry)) w.bound += 1;
-            };
-            if (w.bound == 0 and !w.cfg.server) w.retire();
+            w.remember();
+            if (!w.needsPrior()) w.retire();
             // Last: a call of the App may do anything a call of the App does.
             for (w.entries) |slot| if (slot) |entry| if (entry.why) |y| {
                 entry.why = null;
@@ -1191,17 +1193,26 @@ pub fn Worker(comptime App: type) type {
             return if (w.prior) |*p| &p.socket else &w.socket;
         }
 
-        /// A client connection whose path names no socket of ours.
-        fn isDead(w: *const Self, entry: *const Entry, c: *const quic.Connection) bool {
-            if (w.both == -1 or !entry.client) return false;
-            const a = &c.path.local;
-            if (w.prior) |*p| if (isAt(&p.socket, p.wildcard, a)) return false;
-            return !isAt(&w.socket, w.wildcard, a);
+        /// Whether `a`, the label of a path, names a socket of ours. A socket that has gone is in labels yet.
+        fn has(w: *const Self, a: *const Address) bool {
+            if (w.both == -1) return true;
+            if (w.prior) |*p| if (isAt(&p.socket, p.wildcard, a)) return true;
+            return isAt(&w.socket, w.wildcard, a);
         }
 
-        /// It fell back to a socket that is no more: on to an open one, or the end.
-        fn rescue(w: *Self, entry: *Entry, c: *quic.Connection) void {
-            if (!w.isDead(entry, c) or c.state != .confirmed) return;
+        /// Whether a connection that is asking at a socket that goes, or has gone, has a path at another one of ours to
+        /// return to: a client's is on it again at once, a server's when `quic` hears no answer or the peer sends there.
+        fn returns(w: *Self, c: *quic.Connection, gone: ?*const Prior) bool {
+            if (c.path.validated) return false;
+            const side = c.side_paths orelse return false;
+            const a = side.slots[side.fallback orelse return false].?.local;
+            if (gone) |g| if (isAt(&g.socket, g.wildcard, &a)) return false;
+            return w.has(&a) and (c.side == .server or c.abandonMigration(w.now));
+        }
+
+        /// It fell back to a socket that is no more, or came to one: on to an open one, or the end.
+        fn rescue(w: *Self, c: *quic.Connection) void {
+            if (w.has(&c.path.local) or w.returns(c, null)) return;
             const socket = w.refuge();
             const remote = c.path.remote;
             const to = Reach.of(socket).to(remote);
@@ -1211,18 +1222,18 @@ pub fn Worker(comptime App: type) type {
             c.close(0, "");
         }
 
-        /// A socket is given up without a move: its connections go to `to`, or are closed; those of clients always are,
-        /// for these know no other address.
-        fn evacuate(w: *Self, from: *const udpio.Socket, wildcard: bool, to: *const udpio.Socket) void {
+        /// A socket is given up without a move: its connections go to `to` or return to where they were proved, or are
+        /// closed. One of a client's cannot move: it knows no other address.
+        fn evacuate(w: *Self, from: *const Prior, to: *const udpio.Socket) void {
             const label = to.address();
             const reach: Reach = .of(to);
             for (w.entries) |slot| if (slot) |entry| {
                 const c = w.e.get(entry.h).?;
-                if (!isAt(from, wildcard, &c.path.local)) continue;
+                if (!isAt(&from.socket, from.wildcard, &c.path.local)) continue;
                 const remote = c.path.remote;
                 const there = reach.to(remote);
                 const moved = there != null and there.?.eql(&remote) and if (c.migrate(w.now, label)) |_| true else |_| false;
-                if (!moved) w.sayClosed(c);
+                if (!moved and !w.returns(c, from)) w.sayClosed(c);
                 w.e.wake(entry.h);
             };
         }
@@ -1230,9 +1241,9 @@ pub fn Worker(comptime App: type) type {
         /// At a worker that takes clients, the socket of a move is broken: the listener is the only one again.
         fn abandonCurrent(w: *Self) void {
             const p = w.prior.?;
-            w.dropKept(false);
-            w.evacuate(&w.socket, w.wildcard, &p.socket);
             const broken = w.asPrior();
+            w.dropKept(false);
+            w.evacuate(&broken, &p.socket);
             w.socket = p.socket;
             w.owned = p.owned;
             w.wildcard = p.wildcard;
@@ -1254,13 +1265,18 @@ pub fn Worker(comptime App: type) type {
                 // In two steps: in one, the tag of `address_` would be written before it is read.
                 const mapped: Io.net.Ip6Address = .fromAny(address_);
                 address_ = .{ .ip6 = mapped };
-                var only: u32 = 0;
-                var len: linux.socklen_t = @sizeOf(u32);
-                _ = linux.getsockopt(w.socket.net.handle, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&only), &len);
-                // What the kernel says of a socket on one address is not what was asked: only of a wildcard.
-                options.ip6_only = (if (w.wildcard) only != 0 else w.options.ip6_only orelse false) and Io.net.Ip4Address.fromIp6(address_.ip6) == null;
+                options.ip6_only = (w.options.ip6_only orelse false) and Io.net.Ip4Address.fromIp6(address_.ip6) == null;
             }
             return udpio.Socket.bind(w.shared.io, address_, options);
+        }
+
+        /// Whether a socket on every address is for IPv6 only is kept for the next one, for a move to one address and back.
+        /// What the kernel says of any other is not what was asked.
+        fn remember(w: *Self) void {
+            if (w.wildcard) switch (w.reach) {
+                .ip6, .both => w.options.ip6_only = w.reach == .ip6,
+                .ip4, .mapped => {},
+            };
         }
 
         /// Whether a client connection that is here has been proved on the current socket.
@@ -1272,27 +1288,32 @@ pub fn Worker(comptime App: type) type {
             return false;
         }
 
-        fn isBound(w: *const Self, entry: *const Entry) bool {
-            const p = if (w.prior) |*x| x else return false;
-            return entry.client and entry.home.eql(&p.socket.address());
+        /// Whether the socket before, which is there, is the listener, or the only one on which some client connection is
+        /// proved. Asked anew each time: a count of them has to be right at each way a connection comes and goes.
+        fn needsPrior(w: *const Self) bool {
+            if (w.cfg.server) return true;
+            const label = w.prior.?.socket.address();
+            for (w.entries) |slot| if (slot) |entry| {
+                if (entry.home.eql(&label)) return true;
+            };
+            return false;
         }
 
         /// Where the connection's path is proved. Asked of the path, not of `Notice.migrated`, which a `migrate` that
         /// comes before it is taken would lose.
         fn proved(w: *Self, entry: *Entry, c: *const quic.Connection) void {
             if (w.both == -1 or !entry.client or !c.path.validated) return;
-            const was = w.isBound(entry);
+            if (entry.home.eql(&c.path.local)) return;
             entry.home = c.path.local;
-            if (was and !w.isBound(entry)) w.bound -= 1;
+            w.unsure = true;
         }
 
         /// The socket before is of no use any more.
         fn retire(w: *Self) void {
             const p = w.prior.?;
             w.dropKept(true);
-            w.evacuate(&p.socket, p.wildcard, &w.socket);
+            w.evacuate(&p, &w.socket);
             w.prior = null;
-            w.bound = 0;
             if (w.got_prior) w.got = &.{};
             w.got_prior = false;
             w.look = true;
@@ -1379,6 +1400,8 @@ pub fn Worker(comptime App: type) type {
         }
 
         fn send(w: *Self, t: *const Transmit, bytes: []const u8) udpio.TrySendError!usize {
+            // With no socket for it nothing leaves: another would link two addresses (RFC 9000 section 9.5).
+            if (!w.has(&t.local)) return bytes.len;
             const prior = w.byPrior(t.local);
             const socket = if (prior) &w.prior.?.socket else &w.socket;
             const wildcard = if (prior) w.prior.?.wildcard else w.wildcard;
@@ -1511,6 +1534,15 @@ const Reach = enum {
 fn isAt(socket: *const udpio.Socket, wildcard: bool, a: *const Address) bool {
     const own = socket.address();
     return if (wildcard) a.getPort() == own.getPort() else a.eql(&own);
+}
+
+/// What the kernel has counted at `s` so far: one of the caller's may have been in use before.
+fn droppedAt(s: *const udpio.Socket) u32 {
+    // SK_MEMINFO_DROPS of nine.
+    var info: [9]u32 = @splat(0);
+    var len: linux.socklen_t = @sizeOf(@TypeOf(info));
+    if (linux.errno(linux.getsockopt(s.net.handle, linux.SOL.SOCKET, linux.SO.MEMINFO, std.mem.asBytes(&info), &len)) != .SUCCESS) return 0;
+    return info[8];
 }
 
 /// Whether what belongs to one of two sockets could be taken for the other's.

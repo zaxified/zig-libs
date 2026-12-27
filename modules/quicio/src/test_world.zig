@@ -227,6 +227,16 @@ pub fn alone(w: *Worker) bool {
     return w.prior == null;
 }
 
+/// Client connections proved only on the socket before.
+pub fn onPrior(w: *const Worker) u32 {
+    const p = if (w.prior) |*x| x else return 0;
+    var n: u32 = 0;
+    for (w.entries) |slot| if (slot) |e| {
+        n += @intFromBool(e.client and e.home.eql(&p.socket.address()));
+    };
+    return n;
+}
+
 /// Receives on it fail with an error no UDP socket has.
 pub fn breakIt(s: *const udpio.Socket) !void {
     const bad: linux.fd_t = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));

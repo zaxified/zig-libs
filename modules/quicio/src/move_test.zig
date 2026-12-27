@@ -38,7 +38,7 @@ const Mover = struct {
         };
         if (m.to) |to| m.moved = w.move(to);
         m.two = w.prior != null;
-        m.bound = w.bound;
+        m.bound = @import("test_world.zig").onPrior(w);
         m.done.store(1, .release);
     }
 

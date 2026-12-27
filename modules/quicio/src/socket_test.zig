@@ -717,13 +717,16 @@ test "sendNonQuic that names no address leaves from where the worker is reached"
         try w.connect(.{ .remote = sock.address(), .tls = &app.client_tls, .config = &Other.plain }, null);
         _ = try w.move(.{ .address = app.any4 });
         try testing.expect(w.prior != null);
-        try w.sendNonQuic(sock.address(), null, "hello");
-        var datagrams: [1]udpio.Datagram = undefined;
-        var controls: [1]udpio.Batch.Control = undefined;
-        var buffer: [2048]u8 = undefined;
-        const got = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-        try testing.expectEqualStrings("hello", got[0].data);
-        try testing.expectEqual(w.address().getPort(), got[0].from.getPort());
+        // Nor does one whose socket has gone: at the peer's port there is none of ours.
+        for ([_]?quic.Address{ null, sock.address() }) |from| {
+            try w.sendNonQuic(sock.address(), from, "hello");
+            var datagrams: [1]udpio.Datagram = undefined;
+            var controls: [1]udpio.Batch.Control = undefined;
+            var buffer: [2048]u8 = undefined;
+            const got = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+            try testing.expectEqualStrings("hello", got[0].data);
+            try testing.expectEqual(w.address().getPort(), got[0].from.getPort());
+        }
     }
     // Nor does one that names all of them, whatever the family of the peer.
     for ([_]quic.Address{ .{ .ip4 = .unspecified(0) }, .{ .ip6 = .unspecified(0) } }) |every| {
