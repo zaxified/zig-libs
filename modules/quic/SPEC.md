@@ -225,7 +225,10 @@ challenge to another address carries none.
 - **Probes.** With datagrams waiting a probe timeout sends them as its new data (ack-eliciting, RFC 9002 §6.2.4)
   instead of repeating stream data, which then waits for the loss to be declared.
 - **Closing.** What waits to be sent is wiped when the connection closes, drains or times out; what was received stays
-  to be read until consumed or `deinit`.
+  to be read until consumed, `close` or `deinit`. **An owner that is done with a closed connection calls `close`**, also
+  after `closed` was taken: unread stream data and datagrams, send buffers and borrowed pieces go at once, not three probe
+  timeouts later. Until it does they count against a `Config.ceiling`, and the ceiling closes no connection that is over, so
+  live ones pay for them.
 - **Bounds.** Each queue is bounded in octets and in number (`Config.datagrams.send`, `recv`; 64 KiB and 64). A full send
   queue refuses (`QueueFull`, then `Notice.datagram_room`): the caller knows what to give up. A full receive queue drops its
   oldest, because no flow control exists and RFC 9221 §5.3 allows dropping. Without memory the new one is dropped, the
@@ -549,7 +552,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 | `receive`, `transmit`, `handleTimeout`, `nextTimeout` | endpoint | any time; `now` may repeat, an earlier one counts as the latest |
 | `notice`, `signatureRequest`, `provideSignature` | endpoint | any time; before the session sees `event` |
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
-| `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does |
+| `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does. A `close` after `closed` was taken frees what is left |
 
 **The order of news.** `notice` gives `signature_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
 each: a newer one replaces an older one that nobody took. `event` gives `early_data_rejected`, then

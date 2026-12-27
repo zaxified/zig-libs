@@ -998,12 +998,16 @@ pub const Connection = struct {
     /// Ends the connection with a code of the application. Every stream is gone at once, with what it
     /// had not yet delivered, and borrowed pieces are released (a `Release` runs inside this call and
     /// must not call back). The next event is `closed`, the last one: with the peer's reason if it was
-    /// faster, though its `closed` had not been taken yet. After `closed` this does nothing.
+    /// faster, though its `closed` had not been taken yet.
+    ///
+    /// After `closed` it sends nothing, raises no event and changes no state, but gives back what was
+    /// received and not read, and what waited to be sent: call it when done with a connection the peer
+    /// has closed, or that memory is held for until `deinit`. Calling it again finds nothing.
     pub fn close(c: *Connection, code: u62, reason: []const u8) void {
-        if (c.events.closed_taken) return;
         c.streams.rejectEarlyData(&.{});
         c.datagram_out.clear(c.gpa);
         c.datagram_in.clear(c.gpa);
+        if (c.events.closed_taken) return;
         c.events = .{ .closed = c.events.closed };
         if (!c.isOver()) c.beginClosing(.{ .space = .application, .code = code, .reason = c.keepReason(reason) });
     }
