@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **Faster check of a field section** (`message.check`, what is read and what is sent), with the same verdict on every section: values are scanned 16 octets at a time, names looked at
+  by their length and a table. A request and its answer in `Session` take about a quarter less time.
 - **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was
   reset after `write_timeout` though the client read as fast as it could; now all answers of the connection are judged together while one waits. An answer the client gives no credit for is late as before.
 - **2026-12-27** — **ADDED: `transport.Caps.send_progress`** (false by default) and with it `sendProgress(StreamId) ?transport.SendProgress`: what the peer acknowledged of a stream, and whether the rest waits for its turn or for
