@@ -6,7 +6,7 @@
 
 **Scope:** parity — quinn-udp 0.6.3 (surveyed 2026-12-26); on Linux everything it does is here, and more (steering, error queue with send stamps)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-25 (141/150, 9 eq) · src a25c6cf722df75da
+**Audit:** review 2026-12-23 · mutation 2026-12-27 (218/235, 17 eq) · src 18e48f3b55b01d91
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract)
 
@@ -142,6 +142,17 @@ calls, or add a branch whose other arm gives the same answer (the port check of 
 for one).
 
 **Mutation 2026-12-25** (delta, 3 mutants over `tryReceive`, ReleaseSafe): 3 killed, none open.
+
+**Mutation 2026-12-27** (delta: `bind`, `configure`, `adopt`, `growBuffer`, `marked`, the send paths and
+`encodeControl`, ReleaseSafe): 85 mutants, 77 killed, 7 equivalent, 1 unobservable, none open. Equivalent: what
+`adopt` clears although it is asked for is written again by `configure` (four); an empty timestamping mask written
+over an empty one; a buffer of exactly the granted size set once more; the family check of `adopt`, which no socket
+with type datagram and the protocol number of UDP gets past otherwise. Unobservable: how much of a partial
+`sendmmsg` is skipped when a message goes one segment at a time. New tests: what `adopt` clears, keeps, grows and
+refuses; the DSCP of a message against that of the socket on every send path; a transmit stamp waking `receive`
+without the error queue option; `trySendMany` over a refused GSO, a split message and a refused later message. Two
+of the refused kinds (ping and raw sockets) need the ping group range or a privilege and are left out where neither
+is there.
 
 Tests that need an interface MTU run in a forked child with its own user and network namespace and skip by name where
 that is not permitted.

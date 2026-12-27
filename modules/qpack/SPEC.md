@@ -6,7 +6,7 @@
 
 **Scope:** parity — litespeedtech/ls-qpack 2.7.1 (surveyed 2026-12-26; all of RFC 9204 on both sides, decoding a section as it arrives, a do-not-insert mark and a flow-control limit; nothing a user would notice is missing)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (261/277, 16 eq) · src c1f01ad7509da066
+**Audit:** review 2026-12-23 · mutation 2026-12-27 (462/491, 29 eq) · src 71676f21e2bb4e2c
 
 **Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors)
 
@@ -188,6 +188,11 @@ ReleaseFast: freeing sets the block to undefined in safe builds, which hides a
 missing wipe), 1 equivalent (a wider scratch space decodes a string that
 `insert` then refuses).
 
+2026-12-27, the changes of 2026-12-26 and 2026-12-27: 214 mutants of the
+changed functions, 201 killed (18 of them only by the tests added for them), 12
+equivalent, 1 unobservable (the wipe of the kept field buffer, which safe
+builds overwrite anyway).
+
 ## Measured
 
 `zig build bench-qpack`, user-mode cycles, ours / ls-qpack 2.7.1, i7-7920HQ,
@@ -226,8 +231,6 @@ No security review by a second reader yet. nghttp3 is not timed.
   `wire.zig`): two implementations of the same RFC 7541 code. Needs a small
   module both import.
 - **Insertion policy**: 0.162 against ls-qpack's 0.152 on response headers.
-- **Mutation delta** owed by the changes of 2026-12-26 (`encoder.zig`,
-  `decoder.zig`) and 2026-12-27 (`huffman.zig`, `wire.zig`, `encoder.zig`).
 - **A keyed hash context for the encoder's maps** (module `keyedhash`), should
   a caller raise the table capacity far above 4 KiB and forward foreign values.
 - **The do-not-insert mark as a member of `Field`**: it is a slice beside the
