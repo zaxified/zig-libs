@@ -290,3 +290,18 @@ test "strict: a wrong path is told apart from an empty result; off by default" {
         try testing.expectEqual(@as(usize, 1), try S.run(a, "[{\"v\":1}]", "$", strict, &cols));
     }
 }
+
+test "a comparison's right side is a singular query too; blanks in it are refused by compile only" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "$[?@.a == @.*]", "$[?1 == @..b]", "$[?@.a == @[ 'b' ]]" }) |text|
+        try std.testing.expectError(error.InvalidPath, js.compile(a, text, null));
+    _ = try js.compile(a, "$[?@['a'] == @['b']]", null);
+    // `ShapeSpec.path` keeps its permissive reading of such blanks.
+    const f = try js.shape(a, "[{\"a\":1,\"v\":3},{\"a\":2,\"v\":4}]", .{
+        .path = "$[?@[ 'a' ] == 1]",
+        .columns = &.{.{ .name = "v", .key = "v", .type = .float }},
+    });
+    try std.testing.expectEqual(1, f.rowCount());
+}
