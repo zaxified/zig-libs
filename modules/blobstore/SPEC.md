@@ -6,7 +6,7 @@
 
 **Scope:** parity — ipfs/go-ds-flatfs v0.6.1 (the like-for-like file-backed block store), with the git object store, restic and cacache-rs as design yardsticks (surveyed 2026-11-02; every substantial feature closed, rejected with a reason or owned by a sibling, see Compared with and *What is deliberately not done*; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-25 (257/288, 31 eq) · src 5f1c9c9782b4be09
+**Audit:** review 2026-09-11 · mutation 2026-12-27 (275/306, 31 eq) · src ee966b69a59651d1
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — content-addressed blobs (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: `uniqSafe` (temp name ≤ 255 B), fanout validated everywhere, put ≤ 64 MiB and exactly 64 MiB readable, gc mtime/keep casts; delta audit 23/25 + 2 eq)
 
@@ -294,6 +294,10 @@ blocking on a swapped-in FIFO, a `put` stalled past `stale_after_ns`) are part o
 - **Bench:** `tools/bench.zig` and its foreign side `tools/go_bench` (`zig build bench-blobstore`, needs go 1.26 and the
   pinned modules in the module cache).
 - **Delta mutation 2026-11-25:** 6 mutants over the changes since 2026-11-17; 5 killed, 1 equivalent (cost-only: the lock retry sleep); a new test that `initOptions` carries `lock_timeout_ns` into the store.
+- **Delta mutation (2026-12-27, the cancel-protection changes):** 18 mutants (each blocked-cancel section left
+  unblocked or left blocked, and both `error.Canceled` checks behind a listing's `stat` dropped or made
+  unconditional), 18 killed. Eight survived the existing tests: nothing canceled a `casDelete`, a `gc`, a raw
+  `commit` or `names`, and nothing made a listed entry vanish before its `stat`. Two new tests cover them.
 
 ## Performance
 Against go-ds-flatfs (like-for-like: temp + fsync + rename + directory fsync) and diskv: `zig build bench-blobstore`,
