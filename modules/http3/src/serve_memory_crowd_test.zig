@@ -118,8 +118,6 @@ const Kind = struct {
     asks: usize = 99,
     /// By how much it may be passed for a moment, more than an eighth of the ceiling.
     beyond: u64 = 0,
-    /// How many of the three uploads may be closed.
-    may_close: usize = 0,
 };
 
 fn attack(k: Kind) !void {
@@ -202,7 +200,7 @@ fn attack(k: Kind) !void {
         }
     }
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{s}: {d} clients, ceiling {d}, most {d}, now {d}, above it {d} ms at a stretch, last at {d} ms; {d} closed for memory, refused {d}; honest closed {d} of 3, attackers {d}; their requests open {d}, whole {d}, reset {d}, failed {d}, dropped {d}; they took {d} octets\n", .{ k.name, k.crowd, k.top, most, t.transport.memory_held, above_ms, last_above, t.transport.memory_closed, t.transport.memory_refused, gone, bad_gone, ends[0], ends[1], ends[2], ends[3], ends[4], taken });
-    try testing.expect(gone <= k.may_close);
+    try testing.expectEqual(@as(usize, 0), gone);
     try testing.expect(most <= k.top + @max(k.beyond, k.top / 8));
     try testing.expect(t.transport.memory_held <= k.top + k.top / 8);
 }
@@ -384,10 +382,9 @@ test "max_memory: a page of 100 requests with bodies beside an open event stream
 
 const asks: Call = .{ .fields = h.request("GET", "/page"), .appetite = 0 };
 
-test "max_memory: 40 clients that were idle ask for 99 pages each at once: it is passed for a moment only" {
-    // Each had credit for its streams, and a request weighs some 1,350 octets until it is rejected. When what is too much has gone down to what
-    // is unread together, uploads beside them are closed for it.
-    try attack(.{ .name = "40 idle", .call = asks, .group = 99, .crowd = 40, .top = 4 * mib, .per_connection = 8, .beyond = 40 * 99 * 1350, .may_close = 3 });
+test "max_memory: 40 clients that were idle ask for 99 pages each at once: it is passed for a moment, and no upload is closed for it" {
+    // Each had credit for its streams, and a request weighs some 1,350 octets until it is rejected.
+    try attack(.{ .name = "40 idle", .call = asks, .group = 99, .crowd = 40, .top = 4 * mib, .per_connection = 8, .beyond = 40 * 99 * 1350 });
 }
 
 test "max_memory: 60 clients whose handlers wait more than a second for a thread keep to the ceiling, and no upload is closed" {

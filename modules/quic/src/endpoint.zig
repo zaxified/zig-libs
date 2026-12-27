@@ -91,7 +91,8 @@ pub const AddressCheck = packed struct(u64) {
 ///   CONNECTION_REFUSED, before anything is made for them.
 /// - Closing is the last resort. What is written cannot pass the ceiling, but octets for which credit was given earlier can come at
 ///   once. Above the ceiling, and only down to it, connections are closed for received octets that nobody has read, those with the most
-///   first and none with less than `closed_from`. Memory that no connection holds (handlers whose client has gone) closes nobody.
+///   first and none with less than `closed_from`. Not for less than a 32nd of the ceiling, not while it goes down by itself, and not
+///   when all those octets together are not enough. Memory that no connection holds (handlers whose client has gone) closes nobody.
 ///
 /// Looked at once for each `receive` and `next`, so what one of them, or one turn, adds may be above it.
 pub const Ceiling = struct {
@@ -108,6 +109,8 @@ pub const Ceiling = struct {
     pub const aside = 16 << 10;
     pub const none_from = 64 << 10;
     pub const closed_from = 4 << 10;
+    /// Nobody is closed for less than a 32nd of the ceiling.
+    pub const closes_from = 32;
 
     pub const Shared = struct {
         /// Octets held for connections beside the endpoint. Whoever takes and gives them back adds and subtracts, on any thread. Tell
@@ -551,6 +554,10 @@ pub const Endpoint = struct {
     going: u64 = 0,
     /// After a pass that did not find enough to close: not again before.
     shed_from: Instant = 0,
+    /// The least that was too much since the ceiling was passed, when that was, and when to look again whether it is less.
+    excess_least: u64 = std.math.maxInt(u64),
+    excess_at: Instant = 0,
+    shed_again: ?Instant = null,
     /// Since the ceiling was passed, owners were asked for what they can give back: the last of them that has not had its turn.
     asked: bool = false,
     asked_last: u32 = none,
@@ -1484,7 +1491,8 @@ pub const Endpoint = struct {
     /// null it is in the future, whatever the owner did or left undone.
     pub fn nextTimeout(e: *const Endpoint) ?Instant {
         if (e.ready.first != none or (!e.blocked and e.held.first != none)) return 0;
-        const t = if (e.timers.first()) |x| x.at else null;
+        const first = if (e.timers.first()) |x| x.at else null;
+        const t = if (e.shed_again) |x| @min(x, first orelse x) else first;
         const by = e.close_by orelse return t;
         return if (e.used == 0 or e.close_told) t else @min(by, t orelse by);
     }
@@ -1588,14 +1596,33 @@ pub const Endpoint = struct {
         if (top.shared) |x| x.allowance.store(allowance, .monotonic);
         const over = held -| e.going > top.octets;
         if (top.shared) |x| x.over.store(over, .monotonic);
+        e.shed_again = null;
         if (!over) {
+            e.excess_least = std.math.maxInt(u64);
             e.asked = false;
             e.asked_last = none;
         } else if (e.asked_last != none) {
             // Not before all of them had it: a worker with much to do needs a while for that.
         } else if (now >= e.shed_from) {
-            if (e.asked or !e.ask()) e.shed(now, top);
+            if ((e.asked or !e.ask()) and !e.falls(now, held - e.going - top.octets, top)) e.shed(now, top);
         }
+    }
+
+    /// It is so little that nobody is closed for it (what comes at once passes the ceiling by more than that for a moment), or it goes
+    /// down by itself, an eighth of it in 10 ms or more: what was too much is on its way back, and who is closed on the way would be
+    /// for nothing. Each time it has to be less than ever since the ceiling was passed, so that is soon over. It is given 3 ms when it
+    /// grows.
+    fn falls(e: *Endpoint, now: Instant, excess: u64, top: *const Ceiling) bool {
+        if (excess < top.octets / Ceiling.closes_from) return true;
+        const ms = std.time.ns_per_ms;
+        const was = e.excess_least;
+        if (was == 0) return false;
+        if (excess <= was - was / 8) {
+            e.excess_least = excess;
+            e.excess_at = now;
+        } else if (now >= e.excess_at +| @as(u64, if (excess > was +| was / 8) 3 * ms else 10 * ms)) return false;
+        e.shed_again = e.excess_at +| 10 * ms;
+        return true;
     }
 
     /// Gives a turn to all whose owner has something to give back, behind those that have one anyway: what came for them is unread only
@@ -1665,11 +1692,13 @@ pub const Endpoint = struct {
         const excess = e.holdsAll(top) -| goal;
         var all: u64 = 0;
         for (sums[1..]) |x| all += x;
-        // Nobody to close, or all of them together would not be enough: then it is not they who are above it. Not again for each datagram.
-        if (excess == 0 or all < excess) {
+        // Too little without what is nobody's, nobody to close, or all of them together would not be enough: then it is not they who are above it. Not again for each datagram.
+        if (excess < @max(1, top.octets / Ceiling.closes_from) or all < excess) {
             e.shed_from = now +| 10 * std.time.ns_per_ms;
             return;
         }
+        // From here on what is above it is closed for as it comes, until it is reached again.
+        e.excess_least = 0;
         var least: usize = sums.len - 1;
         var sum = sums[least];
         while (sum < excess and least > 1) {

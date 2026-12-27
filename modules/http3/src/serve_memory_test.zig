@@ -401,8 +401,8 @@ test "max_memory: what a closed upload held is free although its handler has not
     const t = s.stats();
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 uploads of 90,000 nobody reads: ceiling {d}, held {d}, closed {d}, connections {d}\n", .{ top, t.transport.memory_held, t.transport.memory_closed, t.connections });
     try testing.expect(t.transport.memory_closed != 0 and t.transport.memory_closed < 16);
-    // No handler has returned, and what each has for itself is not free.
-    try testing.expect(t.transport.memory_held <= top + t.transport.memory_closed * 36_000);
+    // No handler has returned, and what each has for itself is not free. And nobody is closed for the last 32nd.
+    try testing.expect(t.transport.memory_held <= top + top / 32 + t.transport.memory_closed * 36_000);
     go_on.store(true, .release);
     var whole: usize = 0;
     for (&all) |*v| {
@@ -811,7 +811,7 @@ fn handlersHold(gone: bool) !void {
     } else {
         // To close who has a handler would free nothing. An upload that is just being collected goes for what it has brought itself.
         try testing.expectEqual(@as(u64, bad.len), running.load(.monotonic) + t.memory_closed + t.memory_refused);
-        try testing.expect(t.memory_held <= o.connections.max_memory);
+        try testing.expect(t.memory_held <= o.connections.max_memory / 32 * 33);
     }
     for (&idle) |*v| try testing.expect(!v.over());
     for (&idle) |*v| c.leave(v);
