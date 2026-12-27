@@ -6,7 +6,7 @@
 
 **Scope:** parity — prometheus/procfs v0.21.1 (surveyed 2026-10-17)
 
-**Audit:** review 2026-11-13 · mutation 2026-11-25 (215/238, 23 eq) · src e3732d5da5fb6c67
+**Audit:** review 2026-11-13 · mutation 2026-12-27 (223/246, 23 eq) · src 3a0f7b2305fa26b3
 
 **Hardening:** fuzz 2026-10-04 (3000-script deterministic driver) · ct n/a — /proc parsers (keyword review, 2026-10-07) · panic 2026-10-30 (sweep of every pub entry point + blind review: no crash found; `max_total_fds` bounds the socket-owner walk, `find`/`findAll` O(log n); delta audit 13/15 + 1 eq)
 
@@ -245,6 +245,8 @@ elevated privileges beyond normal `/proc` read permissions.
   listing path runs only on older kernels).
 - **Delta mutation 2026-11-25:** 24 mutants, 23 killed, 1 equivalent (`kvNth`'s `seen >= n`), 0 open; new tests for
   conntrack and the `max_bytes` scan cap.
+
+**Delta mutation 2026-12-27** (`Name` in `/proc/<pid>/status` keeps its spaces and undoes the kernel's two escapes): 8 mutants (the clamp, the escape guard and its two characters, the replaced byte, the skipped second byte, the tab separator, no trimming), 8 killed, 0 open.
 
 ## Performance
 

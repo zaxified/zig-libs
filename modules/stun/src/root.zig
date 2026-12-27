@@ -2021,7 +2021,11 @@ test "query: an unknown comprehension-required attribute in a success response f
     const cases = [_]struct { extra: u16, accepted: bool }{
         .{ .extra = 0x0030, .accepted = false },
         .{ .extra = 0x7fff, .accepted = false },
+        .{ .extra = 0x0001, .accepted = true },
+        .{ .extra = 0x0002, .accepted = true },
         .{ .extra = 0x0004, .accepted = true },
+        .{ .extra = 0x0005, .accepted = true },
+        .{ .extra = 0x0007, .accepted = true },
         .{ .extra = 0x0009, .accepted = true },
         .{ .extra = 0x000a, .accepted = true },
         .{ .extra = 0x000b, .accepted = true },

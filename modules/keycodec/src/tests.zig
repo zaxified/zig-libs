@@ -419,6 +419,13 @@ test "spki: an id-RSAES-OAEP key reads as RSA, its parameters not interpreted" {
     for ([_][]const u8{ "\x05\x00", "\x30\x00\x30\x00" }) |params| {
         try t.expectError(error.MalformedKey, kc.parseSpki(oaepSpki(&out, oaep_oid, params, source.key)));
     }
+    // The key inside must be a whole RSAPublicKey: one octet short, and an
+    // empty SEQUENCE, are not.
+    for ([_][]const u8{ source.key[0 .. source.key.len - 1], "\x30\x00" }) |key| {
+        var big: [kc.max_public_der_len]u8 = @splat(0);
+        @memcpy(big[0..key.len], key);
+        try t.expectError(error.MalformedKey, kc.parseSpki(oaepSpki(&out, oaep_oid, "", big[0..key.len])));
+    }
 }
 
 /// SEQUENCE { SEQUENCE { oid, params }, BIT STRING key }, lengths in the
