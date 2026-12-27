@@ -185,6 +185,24 @@ test "packed: add equals the dense add, saturated or not, into itself too" {
     try testing.expectError(error.IncompatibleConfig, a.p.add(&b.p));
 }
 
+test "packed: add refuses a configuration that differs in any one option" {
+    const base: root.HistogramOptions = .{ .lowest = 2, .highest = 100_000, .sigfigs = 2 };
+    const others = [_]root.HistogramOptions{
+        .{ .lowest = 4, .highest = 100_000, .sigfigs = 2 },
+        .{ .lowest = 2, .highest = 100_001, .sigfigs = 2 },
+        .{ .lowest = 2, .highest = 100_000, .sigfigs = 3 },
+    };
+    var a: PackedHistogram = try .init(testing.allocator, base);
+    defer a.deinit();
+    for (others) |o| {
+        var b: PackedHistogram = try .init(testing.allocator, o);
+        defer b.deinit();
+        try b.record(500);
+        try testing.expectError(error.IncompatibleConfig, a.add(&b));
+        try testing.expectEqual(@as(u64, 0), a.totalCount());
+    }
+}
+
 test "packed: a saturated add cuts the slot where the total fills up" {
     var a = try Pair.init(configs[1]);
     defer a.deinit();

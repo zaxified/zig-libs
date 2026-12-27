@@ -193,6 +193,43 @@ test "unstable's in-place merge keeps the elements under a lying comparator" {
     }
 }
 
+test "unstable's in-place merge never touches the element past the end" {
+    // `v[len]` holds a value below every key: the comparator counts each time
+    // it is shown it, and the merged part must not take it in. Direct calls, so
+    // the shorter side can be the left one, which `sort` itself never passes.
+    const Ctx = struct {
+        seen: *usize,
+        fn lt(c: @This(), a: u64, b: u64) bool {
+            if (a == 0 or b == 0) c.seen.* += 1;
+            return a < b;
+        }
+    };
+    const U = @import("unstable.zig").Unstable(u64, Ctx, Ctx.lt);
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9a5d);
+    const r = prng.random();
+    const len = 6000;
+    const v = try gpa.alloc(u64, len + 1);
+    defer gpa.free(v);
+    for ([_]usize{ 1, 100, 512, 600, 3000, 5400, 5999 }) |mid| {
+        // Left side above the right one, below it, and interleaved with it.
+        for ([_]u64{ 1_000_000, 1, 5000 }) |base| {
+            for (v[0..mid]) |*x| x.* = base + r.uintLessThan(u64, 10_000);
+            for (v[mid..len]) |*x| x.* = 2 + r.uintLessThan(u64, 10_000);
+            std.sort.block(u64, v[0..mid], {}, std.sort.asc(u64));
+            std.sort.block(u64, v[mid..len], {}, std.sort.asc(u64));
+            v[len] = 0;
+            const model = try gpa.dupe(u64, v[0..len]);
+            defer gpa.free(model);
+            std.sort.block(u64, model, {}, std.sort.asc(u64));
+            var seen: usize = 0;
+            U.mergeInPlace(v.ptr, mid, len, .{ .seen = &seen });
+            try testing.expectEqualSlices(u64, model, v[0..len]);
+            try testing.expectEqual(0, seen);
+        }
+    }
+}
+
 test "unstable on a zero-sized type is a no-op" {
     var v: [5]void = @splat({});
     sort.unstable(void, &v, {}, struct {

@@ -132,6 +132,78 @@ test "bin.find_many: refusals as str.find_many" {
     try testing.expectError(error.BadExpr, evalOne(a, f, .{ .bin = .{ .x = &x, .op = .{ .find_many = .{ .patterns = &.{"a"}, .overlapping = true, .leftmost = true } } } }));
 }
 
+test "bin.find_many: ASCII case folding, and the list is declared uint32" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cols = try a.dupe(df.Column, &.{.{ .name = "b", .type = .binary }});
+    const data = try a.alloc(fm.ColumnData, 1);
+    data[0] = try fm.columnFromCells(a, &.{.{ .text = "xAa" }});
+    const f: df.Frame = .{ .columns = cols, .data = data, .len = 1 };
+    const x: Expr = .{ .col = "b" };
+    const find: Expr = .{ .bin = .{ .x = &x, .op = .{ .find_many = .{ .patterns = &.{"a"}, .ascii_case_insensitive = true } } } };
+    const r = try evalOne(a, f, find);
+    try testing.expectEqual(@as(usize, 2), r.get(0).list.len());
+    try testing.expectEqual(@as(i64, 1), r.get(0).list.get(0).int);
+
+    const g = try df.mutate(a, f, &.{.{ .out = "o", .expr = find }});
+    try testing.expectEqual(vm.ColumnType.uint32, g.columns[g.columnIndex("o").?].inner[0].type);
+}
+
+test "replace_expr: a binary operand is BadExpr, a null value leaves no text in a number's place" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cols = try a.dupe(df.Column, &.{ .{ .name = "b", .type = .binary }, .{ .name = "n", .type = .int } });
+    const data = try a.alloc(fm.ColumnData, 2);
+    data[0] = try fm.columnFromCells(a, &.{.{ .text = "a" }});
+    data[1] = try fm.columnFromCells(a, &.{.{ .int = 7 }});
+    const f: df.Frame = .{ .columns = cols, .data = data, .len = 1 };
+    const b: Expr = .{ .col = "b" };
+    const n: Expr = .{ .col = "n" };
+    const t: Expr = .{ .lit = .{ .text = "a" } };
+    const nothing: Expr = .{ .lit = .null };
+    for ([_][3]*const Expr{ .{ &b, &t, &t }, .{ &t, &b, &t }, .{ &t, &t, &b } }) |o|
+        try testing.expectError(error.BadExpr, evalOne(a, f, .{ .replace_expr = .{ .x = o[0], .pattern = o[1], .value = o[2] } }));
+    const r = try evalOne(a, f, .{ .replace_expr = .{ .x = &n, .pattern = &t, .value = &nothing } });
+    try testing.expect(r.get(0) == .null);
+}
+
+test "find_many in a cell that is no UTF-8 counts bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try textColumn(a, &.{"s"}, &.{&.{"\xff\x80\x80a"}});
+    const s: Expr = .{ .col = "s" };
+    const r = try evalOne(a, f, .{ .find_many = .{ .x = &s, .patterns = &.{"a"} } });
+    try testing.expectEqual(@as(i64, 3), r.get(0).list.get(0).int);
+}
+
+test "BoundedText takes a vectored write and a splat whole" {
+    var out: fnx.BoundedText = .{ .a = testing.allocator };
+    defer out.list.deinit(testing.allocator);
+    var parts = [_][]const u8{ "ab", "cd", "e" };
+    try out.writer.writeVecAll(&parts);
+    var pat = [_][]const u8{"-="};
+    try out.writer.writeSplatAll(&pat, 3);
+    try testing.expectEqualStrings("abcde-=-=-=", out.list.items);
+}
+
+test "replaceLiteral: the bound holds for the text behind the last replacement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try a.alloc(u8, fnx.max_text_result);
+    @memset(t, 'a');
+    try testing.expectError(error.TooLarge, fnx.replaceLiteral(a, t, "a", "bb", 1));
+}
+
+test "roundSigFigs counts the digits of an unsigned integer and of a decimal" {
+    try testing.expectEqual(@as(?f64, 12300), fnx.roundSigFigs(.{ .uint = 12345 }, 3).asFloat());
+    const scale = 1_000_000_000_000; // `Value.decimal`'s
+    try testing.expectEqual(@as(?f64, 12300), fnx.roundSigFigs(.{ .decimal = 12345 * scale }, 3).asFloat());
+}
+
 /// An allocator that refuses past `cap` live bytes and remembers the most that were live.
 const Peak = struct {
     child: std.mem.Allocator,
@@ -242,6 +314,8 @@ test "replace_expr: the pattern cache holds no more for 10,000 distinct patterns
         _ = try evalOne(arena.allocator(), f, .{ .replace_expr = .{ .x = &x, .pattern = &p, .value = &v } });
         out.* = peak.peak;
     }
+    // An evicted slot reuses its memory: 100 patterns take no more than 8 that all stay.
+    try testing.expect(peaks[1] <= peaks[0] + (1 << 20));
     // 100 patterns already miss on every row, so only the number of distinct ones differs.
     try testing.expect(peaks[2] <= peaks[1] + (1 << 20));
 }

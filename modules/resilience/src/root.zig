@@ -1608,6 +1608,40 @@ test "run: an attempt that outlived its state generation is not the probe's verd
     try testing.expectEqual(.half_open, cb.state());
 }
 
+test "run: a late retryOnResult refusal, error or timeout is not the probe's verdict" {
+    const Late = enum { refused, failed, timed_out };
+    for ([_]Late{ .refused, .failed, .timed_out }) |late| {
+        var tc: TestClock = .{};
+        var cb: CircuitBreaker = .init(.{ .failure_threshold = 1, .cooldown_ms = 1000, .clock = tc.clock() });
+        var op: struct {
+            cb: *CircuitBreaker,
+            tc: *TestClock,
+            late: Late,
+            pub fn call(o: *@This()) error{Boom}!u8 {
+                // While this call is in flight: trip, cool down, admit a probe.
+                o.cb.onFailure();
+                o.tc.advanceMs(1000); // also past the 500 ms per-attempt timeout
+                std.debug.assert(o.cb.allow());
+                return if (o.late == .failed) error.Boom else 1;
+            }
+            pub fn retryOnResult(o: *@This(), _: *const u8) bool {
+                return o.late == .refused;
+            }
+        } = .{ .cb = &cb, .tc = &tc, .late = late };
+        const got = run(&op, .{
+            .breaker = cb.handle(),
+            .clock = tc.clock(),
+            .timeout_ms = if (late == .timed_out) 500 else 0,
+        });
+        switch (late) {
+            .refused => try testing.expectEqual(@as(u8, 1), try got),
+            .failed => try testing.expectError(error.Boom, got),
+            .timed_out => try testing.expectError(error.Timeout, got),
+        }
+        try testing.expectEqual(.half_open, cb.state());
+    }
+}
+
 test "CircuitBreaker: cooldown elapses -> half_open probe; probe success closes" {
     var tc: TestClock = .{};
     var cb: CircuitBreaker = .init(.{ .failure_threshold = 1, .cooldown_ms = 1000, .clock = tc.clock() });

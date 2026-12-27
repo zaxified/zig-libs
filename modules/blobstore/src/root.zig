@@ -3438,3 +3438,72 @@ test "a cancel arriving mid-operation: a commit completes, a listing does not dr
     // Arrives at the `stat` of a listed entry.
     try cancelArrivesAt(0, listNames, .{hooked});
 }
+
+fn deleteContent(store: Store, hex: []const u8) !void {
+    try std.testing.expect(try store.casDelete(hex));
+}
+
+fn collect(store: Store) !void {
+    _ = try store.gc(std.testing.allocator, &.{}, .{});
+}
+
+fn commitRaw(store: Store, key: []const u8) !void {
+    var tmp_buf: [800]u8 = undefined;
+    var temp = try store.createTemp("ns", key, &tmp_buf);
+    temp.file.close(std.testing.io);
+    try store.commit("ns", key, temp.tmp);
+}
+
+fn namesAreCanceled(store: Store) !void {
+    var it = try store.names(.raw, "ns");
+    defer it.deinit();
+    try std.testing.expectError(error.Canceled, it.next());
+    std.testing.io.recancel();
+}
+
+test "a cancel arriving mid-operation: casDelete, gc and a raw commit complete" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    var hooked = store;
+    hooked.io = Arrival.hook();
+    // Arrives at the lock's check and inside the delete.
+    for ([_][]const u8{ "a", "b" }, 0..) |content, at| {
+        const d = try store.putBytes(content);
+        try cancelArrivesAt(at, deleteContent, .{ hooked, d.slice() });
+        try std.testing.expectEqual(@as(?u64, 0), try store.refcountOf(d));
+    }
+    // Arrives at each of the first calls inside the sweep of one dead blob.
+    for ([_][]const u8{ "c", "d", "e" }, 0..) |content, at| {
+        const d = try store.putBytes(content);
+        _ = try store.casDelete(d.slice());
+        try cancelArrivesAt(at, collect, .{hooked});
+        try std.testing.expect(!store.has(d));
+    }
+    // Arrives at the rename of a raw commit.
+    try cancelArrivesAt(0, commitRaw, .{ hooked, "k" });
+    try cancelArrivesAt(0, namesAreCanceled, .{hooked});
+}
+
+test "list and names skip an entry that cannot be statted" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    try commitRaw(store, "gone");
+    const Gone = struct {
+        fn statFile(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            return error.FileNotFound; // removed between the listing and the stat
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirStatFile = Gone.statFile;
+    store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(0, (try store.list(arena.allocator(), "ns")).len);
+    var it = try store.names(.raw, "ns");
+    defer it.deinit();
+    try std.testing.expectEqual(null, try it.next());
+}
