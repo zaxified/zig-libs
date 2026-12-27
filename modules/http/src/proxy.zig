@@ -587,7 +587,7 @@ pub const ProxyHandler = struct {
         if (res.status == 101) return self.relayUpgrade(rw, req, &res, upgrade, &key_buf, &via_buf);
         var names = res.head.iterate();
         while (names.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "trailer")) declareTrailers(rw, f.value);
-        const at_hand = bodyAtHand(&res);
+        const at_hand: AtHand = if (bodyIsNone(&res)) .nothing else if (bodyAtHand(&res)) .octets else .no;
         try self.finishResponse(rw, req, res.status, res.header("via"), res.reader(), at_hand, &via_buf, beside);
         // The end of the connection is the end of such a body; here it may be
         // one that `BodyUpload` made, when the client failed or time ran out.
@@ -645,6 +645,15 @@ pub const ProxyHandler = struct {
         splice(self.config.client.io, front, back);
     }
 
+    /// What of the response's body is here with its head.
+    const AtHand = enum {
+        /// The next read waits for the backend.
+        no,
+        octets,
+        /// There is none, and no trailers.
+        nothing,
+    };
+
     /// The shared tail of both forward paths, once the backend's headers are
     /// on `rw`: response-side `Via`, the `ModifyResponse` hook, the body.
     fn finishResponse(
@@ -654,8 +663,7 @@ pub const ProxyHandler = struct {
         status: u16,
         backend_via: ?[]const u8,
         body: *std.Io.Reader,
-        /// The next read of `body` does not wait for the backend.
-        at_hand: bool,
+        at_hand: AtHand,
         via_buf: []u8,
         upload: ?*BodyUpload,
     ) anyerror!void {
@@ -679,8 +687,11 @@ pub const ProxyHandler = struct {
             .auto => rw.declared_len == null or isEventStream(rw.getHeader("content-type")),
         };
         // Nor does the head of a stream wait for its first octet (Go flushes it,
-        // too). One write is enough for an answer that is here with its head.
-        if (both_ways or (flush_each and !at_hand and presp.body.bufferedLen() == 0))
+        // too). One write is enough for an answer that is here with its head. One
+        // that is nothing else has nobody waiting for what comes behind it, and has
+        // to end with the head: a gRPC status is one in trailers or in such a head.
+        const head_is_all = at_hand == .nothing and presp.body == body;
+        if (!head_is_all and (both_ways or (flush_each and at_hand == .no and presp.body.bufferedLen() == 0)))
             rw.commitHead() catch return error.ProxyBackendStreamAborted;
         relayBody(presp.body, rw, flush_each) catch {
             // Head may already be on the wire (large body outgrew the
@@ -855,7 +866,8 @@ pub const ProxyHandler = struct {
         var answer: H2Body = .{ .pool = pool, .call = &call, .cap = cap };
         answer.reader = .{ .vtable = &.{ .stream = H2Body.stream }, .buffer = &answer.buf, .seek = 0, .end = 0 };
         defer if (answer.trailers) |*list| list.deinit(pool.gpa);
-        try self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, pool.bodyAtHand(&call), &via_buf, up);
+        const at_hand: AtHand = if (pool.headIsAll(&call)) .nothing else if (pool.bodyAtHand(&call)) .octets else .no;
+        try self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, at_hand, &via_buf, up);
         const fields_after: []const hpack.Field = if (answer.trailers) |list| list.fields else &.{};
         const trailers = try pool.gpa.alloc(http.Header, fields_after.len);
         defer pool.gpa.free(trailers);
@@ -1454,6 +1466,15 @@ const BodyUpload = struct {
         };
     }
 };
+
+/// Whether the response has no body, as its head says.
+fn bodyIsNone(res: *Client.Response) bool {
+    return switch (res.conn.body) {
+        .none => true,
+        .limited => |*l| l.remaining == 0,
+        else => false,
+    };
+}
 
 /// Whether the next read of the response's body does not wait for the backend:
 /// octets came with the head, or there are none.
@@ -2743,8 +2764,13 @@ const RawH2Peer = struct {
     rst: std.AutoArrayHashMapUnmanaged(u31, h2.ErrorCode) = .empty,
     status: std.AutoArrayHashMapUnmanaged(u31, u16) = .empty,
     ended: std.AutoArrayHashMapUnmanaged(u31, void) = .empty,
+    /// The ones whose head carried END_STREAM.
+    head_ended: std.AutoArrayHashMapUnmanaged(u31, void) = .empty,
+    /// Octets of DATA, of all streams.
+    octets: usize = 0,
 
     fn deinit(p: *RawH2Peer) void {
+        p.head_ended.deinit(p.gpa);
         p.ended.deinit(p.gpa);
         p.status.deinit(p.gpa);
         p.rst.deinit(p.gpa);
@@ -2772,9 +2798,15 @@ const RawH2Peer = struct {
                         if (std.mem.eql(u8, f.name, ":status"))
                             try p.status.put(p.gpa, hd.stream_id, std.fmt.parseInt(u16, f.value, 10) catch 0);
                     }
-                    if (hd.end_stream) try p.ended.put(p.gpa, hd.stream_id, {});
+                    if (hd.end_stream) {
+                        try p.ended.put(p.gpa, hd.stream_id, {});
+                        try p.head_ended.put(p.gpa, hd.stream_id, {});
+                    }
                 },
-                .data => |d| if (d.end_stream) try p.ended.put(p.gpa, d.stream_id, {}),
+                .data => |d| {
+                    p.octets += d.data.len;
+                    if (d.end_stream) try p.ended.put(p.gpa, d.stream_id, {});
+                },
                 .stream_reset => |rs| {
                     try p.rst.put(p.gpa, rs.stream_id, rs.code);
                     try p.ended.put(p.gpa, rs.stream_id, {});
@@ -4887,6 +4919,78 @@ test "proxy: the head of a stream does not wait for its body; a backend that fai
                 try testing.expectEqual(@as(usize, 0), try pool.readBody(&call, &got));
             }
         }
+    };
+}
+
+/// Its whole answer is a head, sent before the body of the request is there: what a
+/// gRPC server says to a method it does not have.
+fn headIsAll(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("Grpc-Status", "12");
+}
+
+/// A body that a hook puts in the place of none, and that is not there before `go`.
+const LateBody = struct {
+    io: std.Io,
+    go: std.Io.Event = .unset,
+    reader: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+    done: bool = false,
+
+    fn put(ctx: ?*anyopaque, pr: *ProxyResponse) anyerror!void {
+        const b: *LateBody = @ptrCast(@alignCast(ctx.?));
+        try pr.rw.delHeader("Content-Length");
+        pr.body = &b.reader;
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const b: *LateBody = @alignCast(@fieldParentPtr("reader", r));
+        if (b.done) return error.EndOfStream;
+        b.go.waitTimeout(b.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }) catch return error.ReadFailed;
+        b.done = true;
+        try w.writeAll("late");
+        return 4;
+    }
+};
+
+test "proxy: a head that ends the response ends it at the client too, also while the request is on its way" {
+    // For gRPC a status in a head without END_STREAM is no status (grpc-go: "server
+    // closed the stream without sending trailers", `Internal`).
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]UpstreamProtocol{ .http1, .h2c }) |backend| for ([_]bool{ false, true }) |replaced| {
+        errdefer std.debug.print("backend {t}, a hook gives it a body: {}\n", .{ backend, replaced });
+        var late: LateBody = .{ .io = io };
+        var hop: Hop = undefined;
+        try hop.start(io, .{ .backend = backend, .handler = headIsAll });
+        defer hop.stop();
+        if (replaced) hop.ph.config.modify_response = .{ .ctx = &late, .func = LateBody.put };
+        const s = try hop.front.boundAddress().connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [1024]u8 = undefined;
+        var sr = s.reader(io, &rbuf);
+        var sw = s.writer(io, &wbuf);
+        var peer: RawH2Peer = .{ .gpa = gpa, .conn = .init(gpa, .client, .{}) };
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        // The request does not end: the proxy still waits for its body.
+        const sid = try peer.conn.startStream(&peer.wire, &.{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = "/s.S/Missing" },
+            .{ .name = ":authority", .value = "t" },
+        }, false);
+        try peer.flush(&sw.interface);
+        while (!peer.ended.contains(sid)) {
+            try peer.pump(&sr.interface);
+            try peer.flush(&sw.interface);
+            // Not before the client has the head.
+            if (peer.status.contains(sid)) late.go.set(io);
+        }
+        try testing.expectEqual(@as(?u16, 200), peer.status.get(sid));
+        try testing.expectEqual(!replaced, peer.head_ended.contains(sid));
+        try testing.expectEqual(@as(usize, if (replaced) 4 else 0), peer.octets);
     };
 }
 
