@@ -862,3 +862,16 @@ test "calendar keys in years 2100 and 2105 (century rule, ISO week)" {
     try testing.expectEqual(@as(u8, 1), w[0].period);
     try testing.expectEqual(@as(u8, 2), w[1].period);
 }
+
+test "gpdRiskEstimates: a loss probability equal to the share of losses is still estimated" {
+    // Two losses in four returns, both above the first threshold.
+    const g = try cal.gpdRiskEstimates(std.testing.allocator, &.{ -0.5, -0.6, 0.1, 0.1 }, 0.5);
+    try std.testing.expectEqual(@as(f64, 0.2), g.threshold);
+}
+
+test "gpdVarEs: the shortfall is infinite from shape 1 on, also with no scale" {
+    for ([_]f64{ 1, 1.5 }) |shape| {
+        const ve = cal.gpdVarEs(0.1, 0, shape, 10, 2, 0.1);
+        try std.testing.expect(std.math.isPositiveInf(ve.es_estimate));
+    }
+}
