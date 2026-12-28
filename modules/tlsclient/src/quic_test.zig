@@ -580,6 +580,37 @@ test "quic: a HelloRetryRequest for each group -- one new share, no session id, 
     }
 }
 
+test "quic: shares of both ML-KEM sizes in one hello -- the server's choice of any, made first or last, agrees" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    // The client has room for one decapsulation key: the other is made again.
+    const small = [_]tls.NamedGroup{ .x25519_ml_kem768, Client.secp256r1_mlkem768 };
+    const large = [_]tls.NamedGroup{ Client.mlkem1024, Client.secp384r1_mlkem1024 };
+    for (small, 0..) |a, i| for (large, 0..) |b, j| {
+        for ([_][2]tls.NamedGroup{ .{ a, b }, .{ b, a } }) |offer| for (offer) |g| {
+            const p: *Peer = try .create(w, .{ .groups = &.{@backingInt(g)} });
+            defer p.destroy();
+            const entropy = entropyOf(300 + 2 * i + j);
+            var storage: [16 * 1024]u8 = undefined;
+            var info: Client.ConnectionInfo = .init(&storage);
+            var o = w.options(&entropy);
+            o.groups = &offer;
+            o.key_share_groups = &offer;
+            o.connection_info = &info;
+            var c: QuicClient = undefined;
+            _ = try connect(&c, p, &o, .whole);
+            defer c.deinit();
+            try testing.expectEqual(@as(?tls.NamedGroup, g), info.negotiated_group);
+            try testing.expect(!info.hello_retry_request);
+        };
+    };
+}
+
+test "quic: a client with its options is a block an allocator serves without mmap" {
+    // `std.heap.smp_allocator` maps and unmaps what is over 32 KiB, 40 us a connection.
+    try testing.expect(@sizeOf(QuicClient) + @sizeOf(quic.Options) + @sizeOf(quic.Buffers) <= 32 * 1024);
+}
+
 test "quic: the ClientHello -- empty session id, TLS 1.3 only, the three suites, the parameters once, no early data" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

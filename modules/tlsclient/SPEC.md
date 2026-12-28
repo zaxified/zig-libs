@@ -709,6 +709,10 @@ that are no message) makes the client read the first six rows: it has its own co
 go to is found by pointer and generation, not by name. The test lends everything from pages that it makes unreadable at
 `handshake_done`.
 
+**Size.** `QuicClient` is 25 KiB, 16 of them the key shares (wiped at the ServerHello), and a test keeps it and its options under 32 KiB,
+above which `std.heap.smp_allocator` maps and unmaps memory for each connection. `KeyShare.kem` is therefore one ML-KEM decapsulation
+key, the one made last; with shares of both sizes on offer the other is generated again when the server picks it.
+
 **Stack.** 160 KiB in `initInto` and in the `feed` of the ServerHello, 32 KiB in that of the Finished, each zeroed below the caller
 afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML-DSA as over TCP.
 

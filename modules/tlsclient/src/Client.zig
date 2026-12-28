@@ -4191,8 +4191,17 @@ fn groupSupported(g: tls.NamedGroup) bool {
 }
 
 const KeyShare = struct {
-    ml_kem768_kp: mlkem.MLKem768.KeyPair,
-    ml_kem1024_kp: mlkem.MLKem1024.KeyPair,
+    /// The decapsulation key of the ML-KEM share made last: 8 KiB (768) or 12
+    /// KiB (1024) with its expanded matrix, so there is room for one. A hello
+    /// with shares of both sizes and a server that picks the other one cost a
+    /// second key generation (`kem768`, `kem1024`). With a whole key pair for
+    /// each size a `QuicClient` was 52 KiB, over what an allocator serves
+    /// without `mmap` (`std.heap.smp_allocator`: 32 KiB).
+    kem: union(enum) {
+        none,
+        mlkem768: mlkem.MLKem768.SecretKey,
+        mlkem1024: mlkem.MLKem1024.SecretKey,
+    },
     secp256r1_kp: crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair,
     secp384r1_kp: p384.EcdsaP384Sha384.KeyPair,
     secp521r1_kp: p521.EcdsaP521Sha512.KeyPair,
@@ -4203,13 +4212,17 @@ const KeyShare = struct {
     /// zig-libs tlsclient: each share's wire encoding, made once at
     /// generation. The ClientHello (and a TLS 1.2 ClientKeyExchange) used to
     /// re-encode the NIST keys, a field inversion each -- on std's slow P-256
-    /// `divstep` for P-256.
-    hybrid_pub: [mlkem.MLKem768.PublicKey.encoded_length + crypto.dh.X25519.public_length]u8,
-    p256_hybrid_pub: [65 + mlkem.MLKem768.PublicKey.encoded_length]u8,
-    p384_hybrid_pub: [97 + mlkem.MLKem1024.PublicKey.encoded_length]u8,
-    ml_kem1024_pub: [mlkem.MLKem1024.PublicKey.encoded_length]u8,
-    secp256r1_sec1: [65]u8,
-    secp384r1_sec1: [97]u8,
+    /// `divstep` for P-256. The lone groups and the hybrids share theirs: a
+    /// hybrid's share is its two parts one after the other.
+    shares768: extern struct {
+        p256: [65]u8,
+        ml_kem: [mlkem.MLKem768.PublicKey.encoded_length]u8,
+        x25519: [crypto.dh.X25519.public_length]u8,
+    },
+    shares1024: extern struct {
+        p384: [97]u8,
+        ml_kem: [mlkem.MLKem1024.PublicKey.encoded_length]u8,
+    },
     secp521r1_sec1: [133]u8,
     /// zig-libs tlsclient: which key pairs exist. A pair is generated when a
     /// share is offered or a server picks its group (HelloRetryRequest, TLS
@@ -4223,7 +4236,8 @@ const KeyShare = struct {
     have_p256: bool = false,
     have_p384: bool = false,
     have_p521: bool = false,
-    /// `Options.entropy[64..240]`; read only during `init`.
+    /// `Options.entropy[64..240]`; read only during `init` (over QUIC until the
+    /// ServerHello), by `ensure` and `exchange`.
     seed: *const [176]u8,
     sk_buf: [sk_max_len]u8,
     sk_len: std.math.IntFittingRange(0, sk_max_len),
@@ -4239,18 +4253,13 @@ const KeyShare = struct {
 
     pub fn init(seed: *const [176]u8) KeyShare {
         return .{
-            .ml_kem768_kp = undefined,
-            .ml_kem1024_kp = undefined,
-            .p256_hybrid_pub = undefined,
-            .p384_hybrid_pub = undefined,
-            .ml_kem1024_pub = undefined,
+            .kem = .none,
             .secp256r1_kp = undefined,
             .secp384r1_kp = undefined,
             .secp521r1_kp = undefined,
             .x25519_kp = undefined,
-            .hybrid_pub = undefined,
-            .secp256r1_sec1 = undefined,
-            .secp384r1_sec1 = undefined,
+            .shares768 = undefined,
+            .shares1024 = undefined,
             .secp521r1_sec1 = undefined,
             .seed = seed,
             .sk_buf = undefined,
@@ -4269,7 +4278,7 @@ const KeyShare = struct {
                 try ks.ensure(.x25519);
                 if (ks.have_ml_kem) return;
                 ks.ensureMlKem768();
-                ks.hybrid_pub = ks.ml_kem768_kp.public_key.toBytes() ++ ks.x25519_kp.public_key;
+                ks.shares768.x25519 = ks.x25519_kp.public_key;
                 ks.have_ml_kem = true;
             },
             // zig-libs tlsclient: Go 1.26's NIST hybrids, the ECDH share
@@ -4280,14 +4289,12 @@ const KeyShare = struct {
                 try ks.ensure(.secp256r1);
                 if (ks.have_p256_hybrid) return;
                 ks.ensureMlKem768();
-                ks.p256_hybrid_pub = ks.secp256r1_sec1 ++ ks.ml_kem768_kp.public_key.toBytes();
                 ks.have_p256_hybrid = true;
             },
             secp384r1_mlkem1024 => {
                 try ks.ensure(.secp384r1);
                 if (ks.have_p384_hybrid) return;
                 ks.ensureMlKem1024();
-                ks.p384_hybrid_pub = ks.secp384r1_sec1 ++ ks.ml_kem1024_pub;
                 ks.have_p384_hybrid = true;
             },
             // The same ML-KEM-1024 key pair as SecP384r1MLKEM1024's.
@@ -4300,12 +4307,12 @@ const KeyShare = struct {
             // public keys from fixed-base combs (keygen.zig: p256's, p384's) —
             // std's `basePoint.mul` for these two was ~2/3 of the client's CPU.
             .secp256r1 => if (!ks.have_p256) {
-                ks.secp256r1_kp = try keygen.keyPairP256(ks.seed[64..96].*, &ks.secp256r1_sec1);
+                ks.secp256r1_kp = try keygen.keyPairP256(ks.seed[64..96].*, &ks.shares768.p256);
                 ks.have_p256 = true;
             },
             .secp384r1 => if (!ks.have_p384) {
                 ks.secp384r1_kp = try keygen.keyPairP384(ks.seed[96..144].*);
-                ks.secp384r1_sec1 = ks.secp384r1_kp.public_key.toUncompressedSec1();
+                ks.shares1024.p384 = ks.secp384r1_kp.public_key.toUncompressedSec1();
                 ks.have_p384 = true;
             },
             .secp521r1 => if (!ks.have_p521) {
@@ -4323,26 +4330,59 @@ const KeyShare = struct {
         }
     }
 
-    /// The ML-KEM-768 key pair (std's seed 0..64), once.
+    /// The ML-KEM-768 key pair, once.
     fn ensureMlKem768(ks: *KeyShare) void {
         if (ks.have_ml_kem768) return;
-        ks.ml_kem768_kp = .generateDeterministic(ks.seed[0..64].*);
+        ks.makeMlKem768();
         ks.have_ml_kem768 = true;
     }
 
-    /// The ML-KEM-1024 key pair, once: std's seed layout lacks it, so an
-    /// HKDF expansion of the whole seed, as P-521's.
+    /// The ML-KEM-1024 key pair, once.
     fn ensureMlKem1024(ks: *KeyShare) void {
         if (ks.have_ml_kem1024) return;
+        ks.makeMlKem1024();
+        ks.have_ml_kem1024 = true;
+    }
+
+    /// The decapsulation key of the share sent, made again if the other size
+    /// has taken its place.
+    fn kem768(ks: *KeyShare) *const mlkem.MLKem768.SecretKey {
+        if (ks.kem != .mlkem768) ks.makeMlKem768();
+        return &ks.kem.mlkem768;
+    }
+
+    fn kem1024(ks: *KeyShare) *const mlkem.MLKem1024.SecretKey {
+        if (ks.kem != .mlkem1024) ks.makeMlKem1024();
+        return &ks.kem.mlkem1024;
+    }
+
+    /// `kem` and the encoded public key, from std's seed 0..64.
+    fn makeMlKem768(ks: *KeyShare) void {
+        ks.kem = .{ .mlkem768 = undefined };
+        makeMlKem(mlkem.MLKem768, &ks.kem.mlkem768, &ks.shares768.ml_kem, ks.seed[0..64]);
+    }
+
+    /// As `makeMlKem768`; std's seed layout has no place for this one, so an
+    /// HKDF expansion of the whole seed, as P-521's.
+    fn makeMlKem1024(ks: *KeyShare) void {
         const Hkdf = crypto.kdf.hkdf.HkdfSha512;
         var prk = Hkdf.extract("zig-libs tlsclient ML-KEM-1024 key share", ks.seed);
         defer crypto.secureZero(u8, &prk);
         var s: [64]u8 = undefined;
         defer crypto.secureZero(u8, &s);
         Hkdf.expand(&s, "", prk);
-        ks.ml_kem1024_kp = .generateDeterministic(s);
-        ks.ml_kem1024_pub = ks.ml_kem1024_kp.public_key.toBytes();
-        ks.have_ml_kem1024 = true;
+        ks.kem = .{ .mlkem1024 = undefined };
+        makeMlKem(mlkem.MLKem1024, &ks.kem.mlkem1024, &ks.shares1024.ml_kem, &s);
+    }
+
+    /// The pair is as large as the two keys kept of it and the matrix twice:
+    /// a frame of its own.
+    noinline fn makeMlKem(comptime K: type, sk: *K.SecretKey, public: *[K.PublicKey.encoded_length]u8, seed: *const [64]u8) void {
+        var kp: K.KeyPair = undefined;
+        defer crypto.secureZero(u8, mem.asBytes(&kp.secret_key));
+        K.KeyPair.generateDeterministicInto(&kp, seed);
+        public.* = kp.public_key.toBytes();
+        sk.* = kp.secret_key;
     }
 
     fn has(ks: *const KeyShare, group: tls.NamedGroup) bool {
@@ -4364,13 +4404,13 @@ const KeyShare = struct {
     pub fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
         assert(ks.has(group));
         return switch (group) {
-            .x25519_ml_kem768 => &ks.hybrid_pub,
-            secp256r1_mlkem768 => &ks.p256_hybrid_pub,
-            secp384r1_mlkem1024 => &ks.p384_hybrid_pub,
-            mlkem1024 => &ks.ml_kem1024_pub,
+            .x25519_ml_kem768 => mem.asBytes(&ks.shares768)[65..],
+            secp256r1_mlkem768 => mem.asBytes(&ks.shares768)[0 .. 65 + mlkem.MLKem768.PublicKey.encoded_length],
+            secp384r1_mlkem1024 => mem.asBytes(&ks.shares1024),
+            mlkem1024 => &ks.shares1024.ml_kem,
             .x25519 => &ks.x25519_kp.public_key,
-            .secp256r1 => &ks.secp256r1_sec1,
-            .secp384r1 => &ks.secp384r1_sec1,
+            .secp256r1 => &ks.shares768.p256,
+            .secp384r1 => &ks.shares1024.p384,
             .secp521r1 => &ks.secp521r1_sec1,
             else => unreachable,
         };
@@ -4392,37 +4432,33 @@ const KeyShare = struct {
                 if (server_pub_key.len != xksl) return error.TlsIllegalParameter;
 
                 // mlkem's decaps is infallible (implicit rejection), so no error to map.
-                const hsk = ks.ml_kem768_kp.secret_key.decaps(server_pub_key[0..hksl]);
+                ks.kem768().decapsInto(server_pub_key[0..hksl], ks.sk_buf[0..32]);
                 const xsk = ct25519.X25519.scalarmult(ks.x25519_kp.secret_key, server_pub_key[hksl..xksl].*) catch
                     return error.TlsDecryptFailure;
-                @memcpy(ks.sk_buf[0..hsk.len], &hsk);
-                @memcpy(ks.sk_buf[hsk.len..][0..xsk.len], &xsk);
-                ks.sk_len = hsk.len + xsk.len;
+                @memcpy(ks.sk_buf[32..][0..xsk.len], &xsk);
+                ks.sk_len = 32 + xsk.len;
             },
             secp256r1_mlkem768 => {
                 // ECDH share (65) ‖ ML-KEM-768 ciphertext; secret ECDH x ‖ ML-KEM.
                 const ct_len = mlkem.MLKem768.ciphertext_length;
                 if (server_pub_key.len != 65 + ct_len) return error.TlsIllegalParameter;
                 try ks.exchange(.secp256r1, server_pub_key[0..65]);
-                const ss = ks.ml_kem768_kp.secret_key.decaps(server_pub_key[65..][0..ct_len]);
-                @memcpy(ks.sk_buf[32..][0..ss.len], &ss);
-                ks.sk_len = 32 + ss.len;
+                ks.kem768().decapsInto(server_pub_key[65..][0..ct_len], ks.sk_buf[32..][0..32]);
+                ks.sk_len = 32 + 32;
             },
             secp384r1_mlkem1024 => {
                 const ct_len = mlkem.MLKem1024.ciphertext_length;
                 if (server_pub_key.len != 97 + ct_len) return error.TlsIllegalParameter;
                 try ks.exchange(.secp384r1, server_pub_key[0..97]);
-                const ss = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[97..][0..ct_len]);
-                @memcpy(ks.sk_buf[48..][0..ss.len], &ss);
-                ks.sk_len = 48 + ss.len;
+                ks.kem1024().decapsInto(server_pub_key[97..][0..ct_len], ks.sk_buf[48..][0..32]);
+                ks.sk_len = 48 + 32;
             },
             mlkem1024 => {
                 // The ML-KEM-1024 ciphertext; the secret is ML-KEM's 32 octets.
                 const ct_len = mlkem.MLKem1024.ciphertext_length;
                 if (server_pub_key.len != ct_len) return error.TlsIllegalParameter;
-                const ss = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[0..ct_len]);
-                @memcpy(ks.sk_buf[0..ss.len], &ss);
-                ks.sk_len = ss.len;
+                ks.kem1024().decapsInto(server_pub_key[0..ct_len], ks.sk_buf[0..32]);
+                ks.sk_len = 32;
             },
             .secp256r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey;

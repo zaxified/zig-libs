@@ -249,8 +249,8 @@ const State = enum {
     connected,
 };
 
-/// One QUIC connection's TLS client. Large (`@sizeOf`, some 20 KiB: the key
-/// shares), holds secrets, not to be copied; it may move between calls, not
+/// One QUIC connection's TLS client. Large (`@sizeOf`, some 25 KiB: the key
+/// shares; a test keeps it under 32), holds secrets, not to be copied; it may move between calls, not
 /// during one. One thread at a time.
 pub const QuicClient = struct {
     /// The caller's: read before `.connected` only, but for `session_cache`.
