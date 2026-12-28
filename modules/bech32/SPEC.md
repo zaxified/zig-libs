@@ -6,7 +6,7 @@
 
 **Scope:** core — BIP173/BIP350 reference codec + Bitcoin Core `base58.cpp` / rust-bitcoin `Address` layer (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-14 · mutation 2026-12-13 (414/432, 18 eq) · src 730b034f03197be5
+**Audit:** review 2026-09-14 · mutation 2026-12-28 (440/460, 20 eq) · src 0076368b844456de
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BECH32_FUZZ) · ct 2026-09-06 (ctgrind) · panic 2026-12-04
 
@@ -226,6 +226,12 @@ property, not cryptographic unforgeability.
   Constant-time rows that read `base58.zig` (`bip32` xprv, `btcaddr` wif): `ctgrind.sh --check` counts unchanged, digests
   untouched (they cover the consumer's own source). No defect.
 - **Delta mutation 2026-12-13** (`base58.decodeSecret` and its staging decoder `decodeSecretInto`): 21 mutants (both bounds of the length and result guards, the digit and carry arithmetic, the zero-run accounting, the copy window and the returned slice), 19 killed, 2 equivalent, 0 open. The equivalents are the overflow flag (`overflow |= carry` and the `overflow != 0` test): 58^180 < 256^132, the 180-character cap and the alphabet check come first, so no string reaches the flag. The wipes are not mutated (the dead-stack probe covers them).
+
+**Delta mutation 2026-12-28** (`base58.encodeSecret` and its `div58`, the codec without a division): 28 mutants,
+26 killed, 2 equivalent or unobservable, 0 open. Unobservable: the dropped wipe of the digit scratch (no stack-residue
+probe in this module). Equivalent: one extra shift stage (`<=` in the barrel-shift loop): the skip is always below the
+digit count, so that stage selects nothing. A mutant that puts a division back computes the same value and is equivalent
+for the tests; `scripts/checks/ct-divisions.py` is the guard against that.
 
 ## No-panic sweep (2026-12-04)
 
