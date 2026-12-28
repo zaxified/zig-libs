@@ -398,6 +398,20 @@ test "datagrams: after close nothing is taken or sent" {
     try testing.expectEqual(@as(?usize, null), c.maxDatagramPayload());
 }
 
+test "datagrams: a close after the peer's close was heard gives up what was never taken" {
+    const p = try Pair.init(.{ 65535, 65535 });
+    defer p.deinit();
+    const d = p.d;
+    const c = d.client();
+    try d.server().sendDatagram("never read");
+    d.server().close(0, "");
+    _ = try d.send(1);
+    try d.deliver(0);
+    while (c.event()) |ev| if (ev == .closed) break;
+    c.close(0, "");
+    try testing.expectEqual(@as(?Connection.ReceivedDatagram, null), c.peekDatagram());
+}
+
 test "datagrams: 0-RTT under the remembered limit, dropped when the server refuses it" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

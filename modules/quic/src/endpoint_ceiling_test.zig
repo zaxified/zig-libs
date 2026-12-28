@@ -944,8 +944,8 @@ test "ceiling: when those with the most are just enough, nobody with less goes b
     defer r.deinit();
     const e = r.server();
     try connected(&r, 3);
-    // What the second has unread is exactly what is too much, and closing it gives more than that back.
-    fill(e, &shared, top, &.{ unread(20_000), .{ .octets = 100_000, .unread = 70_000 } }, 0, 70_000);
+    // What the two have unread is exactly what is too much. The one that has more goes first, and gives that much back.
+    fill(e, &shared, top, &.{ unread(30_000), .{ .octets = 100_000, .unread = 40_000 } }, 0, 70_000);
     try testing.expectEqual(@as(u64, 1), twice(e, r.t.now));
     try testing.expect(e.slots[1].c.?.isOver() and !e.slots[0].c.?.isOver());
 }
@@ -964,7 +964,9 @@ test "ceiling: one that its peer has closed is not closed once more, and what ar
     try testing.expect(c.isOver() and !c.finished());
     c.beside = unread(3 * mib);
     shared.octets.store(3 * mib, .monotonic);
-    try testing.expectEqual(@as(u64, 0), twice(e, r.t.now));
+    // Those with a turn have it first, and then it has to stay above for 10 ms.
+    _ = twice(e, r.t.now);
+    try testing.expectEqual(@as(u64, 0), twice(e, r.t.now + 10 * ms));
 }
 
 test "ceiling: a handshake that is closed for it is no longer counted with what it gave back" {
