@@ -269,6 +269,11 @@ and hands it over. For a packet with a short header that costs one copy and one 
 receiving endpoint has to open it to know, which it does at most 2,000 times a second (`quic`, "trials"); more are dropped.
 A program that connects a lot therefore uses `shared_port = false`.
 
+**With a port each, workers do not share the key of stateless resets.** Such a worker does not know the others, so to it one of their
+connection IDs is one that is no more, and it answers with a reset. With the same key that answer holds the token of the living connection:
+whoever saw the ID could have it from the wrong port and end the connection (RFC 9000 §21.11). So each draws its own key, or derives it from the
+caller's by HKDF with its index, which after a restart gives each worker its key again. With one port the key is shared: there an ID says whose it is.
+
 ## Plaintext
 
 `quic` opens packets in place. So the receive slots and the slabs of the hand-over hold what peers sent, decrypted, until the

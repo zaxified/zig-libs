@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (security):** with `shared_port = false` and several workers, whoever saw a connection ID could end that connection. All workers
+  had one key for stateless resets, so a packet with the ID, sent to the port of another worker, was answered with the token that ends it. Each has a key of its own now,
+  derived by its index where the caller gives `endpoint.keys.reset`. Servers on one port, `http3.Server` among them, were not affected.
 - **2026-12-28** — **Fix:** connections have the whole of their share of a turn (`Options.share_ns`), also while datagrams keep arriving. It was
   counted from the start of the turn, so a worker busy with new clients let one connection answer for each client it took in: under
   load clients that had been accepted waited for seconds, and some gave up (`handshake_timeout`) without having heard anything.

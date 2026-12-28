@@ -233,8 +233,9 @@ pub const Config = struct {
         /// The key `token` replaced, for as long as its tokens are to be taken: a day.
         token_before: ?*const token_mod.Key = null,
         /// For stateless resets. Without one a key is drawn, and after a restart peers find out by
-        /// their timers that their connections are gone. Hosts may share it only if every datagram for
-        /// a living connection reaches its host, or anybody can have it reset (RFC 9000 §21.11).
+        /// their timers that their connections are gone. Endpoints may share it only if every datagram with the
+        /// ID of a living connection reaches the endpoint that has it, whoever sends it: so never with addresses or
+        /// ports of their own, or anybody who sees the ID can have it reset (RFC 9000 §21.11).
         reset: ?*const token_mod.Key = null,
     };
 

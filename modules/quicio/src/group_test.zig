@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
 const quic = @import("quic");
+const udpio = @import("udpio");
 const root = @import("root.zig");
 const handover_test = @import("handover_test.zig");
 const tlsclient = @import("tlsclient");
@@ -496,6 +497,74 @@ test "ports of their own: each worker has one, nothing is steered, and a fixed p
     o.address.?.setPort(ports[0]);
     var other: Group = undefined;
     try testing.expectError(error.InvalidConfig, other.init(testing.allocator, app.io, &apps, o));
+}
+
+fn turnAll(groups: []const *Group, times: usize) !void {
+    for (0..times) |_| {
+        for (groups) |g| for (0..g.workers.len) |i| {
+            _ = try g.turn(i);
+        };
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "ports of their own: the port of another worker does not give away what ends a living connection" {
+    const key: [32]u8 = @splat(7);
+    for ([_]?*const [32]u8{ null, &key }) |given| {
+        errdefer std.debug.print("the caller's key: {}\n", .{given != null});
+        var apps: [3]Peer = undefined;
+        for (&apps) |*x| try x.init();
+        var g: Group = undefined;
+        var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true), .shared_port = false };
+        o.endpoint.keys.reset = given;
+        try app.make(&g, testing.allocator, apps[0..2], o);
+        defer g.deinit();
+        var client: Group = undefined;
+        try app.make(&client, testing.allocator, apps[2..], .{ .address = app.any4, .endpoint = app.endpoint(false) });
+        defer client.deinit();
+        const groups = [_]*Group{ &g, &client };
+        var j: Job = .{ .remote = g.workers[0].address(), .octets = 100, .stay = true };
+        try testing.expect(client.post(0, &j.task));
+        for (0..10_000) |_| {
+            if (j.state.load(.acquire) == .settled) break;
+            try turnAll(&groups, 1);
+        } else return error.Stuck;
+        const c = for (client.workers[0].e.slots) |*s| {
+            if (s.c) |x| break x;
+        } else return error.NoConnection;
+        const id = c.remote_ids.cid().*;
+        const token = c.remote_ids.slots[c.remote_ids.current].token.?;
+
+        var other: udpio.Socket = try .bind(app.io, app.any4, .{});
+        defer other.close(app.io);
+        var short: [100]u8 = @splat(0x5a);
+        short[0] = 0x41;
+        @memcpy(short[1..][0..id.slice().len], id.slice());
+        var long: [100]u8 = @splat(0x5a);
+        const h = try quic.packet.writeLong(&long, .{ .version = .v1, .type = .handshake, .dcid = id.slice(), .scid = "", .pn = 7, .pn_len = 1 });
+        try quic.packet.setLength(&long, h, long.len - h.pn_offset - 1);
+        const to = g.workers[1].address();
+        for ([_][]const u8{ &short, &long }) |x| {
+            try other.send(app.io, .{ .to = &to, .data = x });
+            var got: [100]u8 = undefined;
+            const n = for (0..1000) |_| {
+                try turnAll(&groups, 1);
+                const rc = linux.recvfrom(other.net.handle, &got, got.len, linux.MSG.DONTWAIT, null, null);
+                if (linux.errno(rc) == .SUCCESS) break rc;
+            } else return error.NoAnswer;
+            // It is a reset, of nothing.
+            try testing.expect(!std.mem.eql(u8, got[n - 16 ..][0..16], &token));
+        }
+        // The same key after a restart, for the same worker.
+        if (given != null) {
+            var again: Group = undefined;
+            try app.make(&again, testing.allocator, apps[0..2], o);
+            defer again.deinit();
+            for (g.workers, again.workers) |*x, *y| try testing.expectEqualSlices(u8, x.e.resetKey(), y.e.resetKey());
+        }
+        j.leave.store(true, .release);
+        try turnAll(&groups, 20);
+    }
 }
 
 /// Clients that are all to be in at the same time.

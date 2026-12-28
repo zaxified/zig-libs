@@ -21,6 +21,7 @@ pub const Options = struct {
     /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn. `address_check` has
     /// to be null: the group has one value for all of its workers, which begins with `retry_from.handshakes` and
     /// `unproved_factor`, and `Group.setAddressCheck` changes it.
+    /// `keys.reset` with several workers that have a port each: every worker uses a key of its own derived from it, by its index.
     /// Borrowed is what it points to, until `Group.deinit`.
     endpoint: quic.endpoint.Config,
     /// False: each worker has a port of its own, which the kernel chooses, so `address` has to name
@@ -208,7 +209,10 @@ pub fn Group(comptime App: type) type {
             const e = &setup.endpoint;
             e.unix_at_zero = Io.Clock.real.now(io).toSeconds();
             if (e.keys.token == null) e.keys.token = &g.keys.token;
-            if (e.keys.reset == null) e.keys.reset = &g.keys.reset;
+            // Workers with a port each cannot tell a connection ID of another worker from one that is no more. With one key a
+            // datagram sent to the wrong port would get the token that ends a living connection (RFC 9000 §21.11).
+            setup.apart = n > 1 and !together;
+            if (e.keys.reset == null and !setup.apart) e.keys.reset = &g.keys.reset;
             e.workers = if (together) @intCast(n) else 1;
             e.cid_mask = mask[0];
             e.address_check = &g.address_check;

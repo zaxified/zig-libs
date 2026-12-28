@@ -320,7 +320,8 @@ directions whose client may be quiet (gRPC streams); tunnels have no such limit.
 
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
-the start. Whoever has it can end every connection.
+the start. Whoever has it can end every connection. Give each address and port a secret of its own: with one for two servers, whoever sees a connection ID can end that connection by
+way of the other server.
 
 ## In a loop of your own
 

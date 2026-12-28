@@ -265,6 +265,8 @@ pub const Setup = struct {
     receive_slots: u16,
     /// 0: datagrams are not handed over.
     handed: u32,
+    /// The others have ports of their own, and `endpoint.keys.reset` is not used as it is.
+    apart: bool = false,
     /// Instead of binding `address`: a socket of the caller's, ready, and not to be closed here.
     adopted: ?udpio.Socket = null,
 };
@@ -293,6 +295,8 @@ pub fn Worker(comptime App: type) type {
         handover: ?Handover,
 
         cfg: quic.endpoint.Config,
+        /// Where `cfg` points to it.
+        reset: [32]u8 = @splat(0),
         e: quic.Endpoint,
         entries: []?*Entry,
         live: u32 = 0,
@@ -436,6 +440,14 @@ pub fn Worker(comptime App: type) type {
             };
             w.remember();
             if (!w.owned) w.drops = droppedAt(&w.socket);
+            errdefer secureZero(u8, &w.reset);
+            if (s.apart) if (w.cfg.keys.reset) |key| {
+                const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+                var prk = Hkdf.extract("zig-libs quicio worker", key);
+                defer secureZero(u8, &prk);
+                Hkdf.expand(&w.reset, &.{w.index}, prk);
+                w.cfg.keys.reset = &w.reset;
+            };
             try w.e.init(gpa, &w.cfg, &seed);
         }
 
@@ -454,6 +466,7 @@ pub fn Worker(comptime App: type) type {
             if (w.prior) |p| w.dispose(p);
             if (w.both != -1) _ = linux.close(w.both);
             if (w.owned) w.socket.close(w.shared.io);
+            secureZero(u8, &w.reset);
             w.* = undefined;
         }
 

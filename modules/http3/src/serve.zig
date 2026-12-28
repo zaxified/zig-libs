@@ -48,14 +48,16 @@ pub const Options = struct {
     /// Null: none is taken.
     early_data: ?EarlyData = null,
     engine: Engine = .{ .user = .{} },
-    /// One secret of the service, from which the keys of stateless resets and of address tokens (Retry and
+    /// One secret of this server, from which the keys of stateless resets and of address tokens (Retry and
     /// NEW_TOKEN) are derived, so that they survive a restart and are the same in every process behind one
     /// address: after a restart an old client is told at its next request that its connection is gone, and a token of
     /// before is taken. Null: both keys are drawn at the start. **Whoever has it can end every connection
     /// and prove any address.** Draw it from a CSPRNG and use it for nothing else. Another secret (a
     /// rotation) makes old tokens worthless (their client is one with an unproved address again) and old
-    /// connections wait for their idle timeout. Processes may share it only if every datagram of a living
-    /// connection reaches its own process: another one would reset it (RFC 9000 section 21.11). Their wall
+    /// connections wait for their idle timeout. **A secret for each address and port.** A second server with the same one,
+    /// also at another port or on another host, takes the first one's connections for its own that are gone: whoever sees a
+    /// connection ID sends it there, and has in the answer what ends that connection (RFC 9000 section 21.11). Processes behind
+    /// one address may share it if what routes to them goes by the connection ID, for anybody's datagram. Their wall
     /// clocks have to agree within 5 s, or a Retry token of one is INVALID_TOKEN at another; each reads its
     /// clock once, at `init`, and goes on by the monotonic one.
     /// Read by `init` only, and not kept.
