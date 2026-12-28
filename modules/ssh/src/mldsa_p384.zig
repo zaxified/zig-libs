@@ -405,6 +405,18 @@ test "setFromSeed: d outside [1, n - 1] is refused and the pair zeroed; privateF
     try t.expect(!privateFromWire(&out, &long));
 }
 
+test "privateFromWire: a short scalar is padded with zeros, a negative one is refused" {
+    var wire: [MlDsa87.seed_length + 5]u8 = @splat(0x07);
+    wire[MlDsa87.seed_length..].* = .{ 0, 0, 0, 1, 0x05 };
+    var out: [seed_length]u8 = @splat(0xee);
+    try t.expect(privateFromWire(&out, &wire));
+    try t.expect(std.mem.allEqual(u8, out[MlDsa87.seed_length .. seed_length - 1], 0));
+    try t.expectEqual(@as(u8, 5), out[seed_length - 1]);
+    // 0x80 without the leading zero is a negative mpint.
+    wire[wire.len - 1] = 0x80;
+    try t.expect(!privateFromWire(&out, &wire));
+}
+
 test "zeroize wipes the secret and the public key" {
     var kp = try KeyPair.fromSeed(&@as([seed_length]u8, @splat(9)));
     kp.zeroize();

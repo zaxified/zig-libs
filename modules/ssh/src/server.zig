@@ -2217,9 +2217,18 @@ test "serverHandshake refuses a host key whose halves do not match, before any b
     try rsa_key.rsa.public_key.n.toBytes(&n, .big);
     rsa_other_e.rsa.public_key = try rsa.PublicKey.fromBytes(std.mem.trimStart(u8, &n, &.{0}), &.{3});
 
+    // Another modulus (still odd), the same public exponent.
+    var rsa_other_n = rsa_key;
+    var e: [rsa.max_modulus_len]u8 = undefined;
+    try rsa_key.rsa.public_key.e.toBytes(&e, .big);
+    var n_other = n;
+    n_other[n_other.len - 1] ^= 2;
+    rsa_other_n.rsa.public_key = try rsa.PublicKey.fromBytes(std.mem.trimStart(u8, &n_other, &.{0}), std.mem.trimStart(u8, &e, &.{0}));
+
     const bad = [_]HostKey{
         .{ .ed25519 = .{ .public_key = two.public_key, .secret_key = one.secret_key } },
         rsa_other_e,
+        rsa_other_n,
     };
     for (bad) |key| {
         // A good key first: every loaded key is looked at, not only the one used.
@@ -2276,6 +2285,13 @@ test "HostKey.check: every key type passes as loaded and fails with another key'
             .mldsa87_p384 => |*kp| kp.public_key[0] ^= 1,
         }
         try t.expectError(error.InvalidPrivateKey, bad.check());
+        // Only the copy of the public key behind the seed: nothing signs with it here.
+        if (key == .ed25519) {
+            var tail = key;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&tail));
+            tail.ed25519.secret_key.bytes[32] ^= 1;
+            try t.expectError(error.InvalidPrivateKey, tail.check());
+        }
     }
 }
 
@@ -2721,6 +2737,185 @@ test "transport.verifySignature: ssh-mldsa44-ed25519 refuses a key or signature 
     }
 }
 
+test "transport.verifySignature: ssh-mldsa87-p384 refuses a longer key string and a changed signature" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const hk: HostKey = .{ .mldsa87_p384 = try .fromSeed(&@as([mldsa_p384.seed_length]u8, @splat(0x37))) };
+    const h = @as([32]u8, @splat(0x21));
+    const sig_blob = try hk.sign(gpa, &h);
+    defer gpa.free(sig_blob);
+    const pk_ok = try hk.publicBlob(gpa);
+    defer gpa.free(pk_ok);
+    try transport.verifySignature(mldsa_p384.name, pk_ok, sig_blob, &h);
+
+    var pk_arr: [mldsa_p384.public_length + 1]u8 = @splat(0);
+    @memcpy(pk_arr[0..mldsa_p384.public_length], &hk.mldsa87_p384.public_key);
+    var kbuf: [3072]u8 = undefined;
+    var kw: std.Io.Writer = .fixed(&kbuf);
+    try messages.writeString(&kw, mldsa_p384.name);
+    try messages.writeString(&kw, &pk_arr);
+    try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature(mldsa_p384.name, kw.buffered(), sig_blob, &h));
+
+    const other = @as([32]u8, @splat(0x22));
+    try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature(mldsa_p384.name, pk_ok, sig_blob, &other));
+}
+
+/// The client's half of one RFC 10042 exchange over `port`, against whatever answers.
+const MlkemNistClient = struct {
+    port: u16,
+    name: []const u8,
+    policy: transport.HostKeyPolicy,
+    result: transport.KexResult = .{},
+    err: ?anyerror = null,
+
+    fn run(self: *MlkemNistClient) void {
+        self.runInner() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runInner(self: *MlkemNistClient) !void {
+        var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", self.port);
+        var stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [8192]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var none: transport.CipherState = .plaintext;
+        try transport.mlkemNistKex(&self.result, &sr.interface, &sw.interface, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", self.policy, self.name, "ssh-ed25519");
+    }
+};
+
+test "RFC 10042 client: the reply's message number, the host-key policy and the key's digest" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const hk: HostKey = .{ .ed25519 = try Ed25519.KeyPair.generateDeterministic(@splat(9)) };
+    const k_s = try HostIdentity.of(&hk).publicBlob(gpa);
+    defer gpa.free(k_s);
+
+    const Refuse = struct {
+        fn f(_: *anyopaque, _: transport.HostKeyInfo) transport.HostKeyVerdict {
+            return .{ .reject = .unknown_host };
+        }
+    };
+    const Case = enum { accepted, refused, other_message };
+    for ([_][]const u8{ "mlkem768nistp256-sha256", "mlkem1024nistp384-sha384" }) |name| {
+        for (std.enums.values(Case)) |case| {
+            var port: u16 = 0;
+            var listener = try listenLoopback(io, &port);
+            defer listener.deinit(io);
+            var client: MlkemNistClient = .{
+                .port = port,
+                .name = name,
+                .policy = if (case == .refused) .{ .verifier = .{ .verifyFn = Refuse.f } } else accept_any_host_key,
+            };
+            const th = try std.Thread.spawn(.{}, MlkemNistClient.run, .{&client});
+            var joined = false;
+            defer if (!joined) th.join();
+            var stream = try acceptBounded(io, &listener, accept_timeout_ms);
+            defer stream.close(io);
+            var rbuf: [8192]u8 = undefined;
+            var wbuf: [32 * 1024]u8 = undefined;
+            var sr = stream.reader(io, &rbuf);
+            var sw = stream.writer(io, &wbuf);
+
+            // The server's reply goes to a buffer first, so it can be changed.
+            var reply_buf: [32 * 1024]u8 = undefined;
+            var reply: std.Io.Writer = .fixed(&reply_buf);
+            var none: transport.CipherState = .plaintext;
+            var kr: transport.KexResult = .{};
+            try mlkemNistKexServer(&kr, &sr.interface, &reply, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &hk, gpa, name);
+            var rr: std.Io.Reader = .fixed(reply.buffered());
+            var pbuf: [32 * 1024]u8 = undefined;
+            const pkt = try transport.readPacket(&rr, &none, &pbuf);
+            var payload: [32 * 1024]u8 = undefined;
+            @memcpy(payload[0..pkt.payload.len], pkt.payload);
+            if (case == .other_message) payload[0] = @backingInt(messages.MessageType.SSH_MSG_KEXDH_INIT);
+            var clear: transport.CipherState = .plaintext;
+            try transport.writePacket(&sw.interface, &clear, .os, payload[0..pkt.payload.len]);
+            th.join();
+            joined = true;
+
+            switch (case) {
+                .accepted => {
+                    try t.expectEqual(@as(?anyerror, null), client.err);
+                    try t.expectEqualSlices(u8, kr.hash(), client.result.hash());
+                    var digest: [32]u8 = undefined;
+                    Sha256.hash(k_s, &digest, .{});
+                    try t.expectEqualSlices(u8, &digest, &client.result.host_key_digest);
+                },
+                .refused => try t.expectEqual(@as(?anyerror, error.HostKeyVerificationFailed), client.err),
+                .other_message => try t.expectEqual(@as(?anyerror, error.KexFailed), client.err),
+            }
+        }
+    }
+}
+
+/// A client that asks for a re-exchange before it asks for the userauth service.
+const EarlyKexinitClient = struct {
+    port: u16,
+    err: ?anyerror = null,
+
+    fn run(self: *EarlyKexinitClient) void {
+        self.runInner() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runInner(self: *EarlyKexinitClient) !void {
+        const gpa = std.testing.allocator;
+        var threaded = std.Io.Threaded.init(gpa, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", self.port);
+        var stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var t = transport.Transport.init(&sr.interface, &sw.interface);
+        defer t.deinit();
+        try t.clientHandshake(gpa, accept_any_host_key);
+        try t.sendPacket(&.{@backingInt(messages.MessageType.SSH_MSG_KEXINIT)});
+        var pbuf: [8192]u8 = undefined;
+        try t.requestService("ssh-userauth", &pbuf);
+    }
+};
+
+test "serverHandshake refuses a re-exchange asked for before the userauth service" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const keys = [_]HostKey{.{ .ed25519 = try Ed25519.KeyPair.generateDeterministic(@splat(9)) }};
+    var port: u16 = 0;
+    var listener = try listenLoopback(io, &port);
+    defer listener.deinit(io);
+    var client: EarlyKexinitClient = .{ .port = port };
+    const th = try std.Thread.spawn(.{}, EarlyKexinitClient.run, .{&client});
+    var joined = false;
+    defer if (!joined) th.join();
+    var stream = try acceptBounded(io, &listener, accept_timeout_ms);
+    defer stream.close(io);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var tr = try accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &keys });
+    defer tr.deinit();
+    th.join();
+    joined = true;
+    try std.testing.expectEqual(@as(?anyerror, null), client.err);
+}
+
 const MldsaContainerCase = struct {
     check2: u32 = 0x1122_3344,
     /// `M.name` unless set.
@@ -2820,6 +3015,10 @@ fn containerGuards(comptime M: type, comptime parse: anytype) !void {
     var out: M.KeyPair = undefined;
     try t.expectError(error.InvalidPrivateKey, parseHybridBody(M, &out, mldsaContainer(M, &buf, &kp, .{ .container_pub_flipped = true }), ""));
     try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
+    // A private field that is refused must not leave a zero seed to be used: a
+    // file whose public key is the zero seed's is refused all the same.
+    const zero = M.KeyPair.fromSeed(&@splat(0)) catch return; // no key for a P-384 scalar of 0
+    try t.expectError(error.InvalidPrivateKey, parse(&out, mldsaContainer(M, &buf, &zero, .{ .private_long = true }), ""));
 }
 
 test "a hybrid host key through every KEX method: the reply buffers hold K_S and the 2.5 and 4.7 KiB signatures" {

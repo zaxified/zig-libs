@@ -491,6 +491,17 @@ pub const Pool = struct {
         return s.unreadLen(call.sid) != 0 or st.end or st.malformed or st.rst != null or s.broken != null;
     }
 
+    /// Whether the response is over with its head: no body, and no trailers. For
+    /// after `awaitHead`, before the first `readBody`.
+    pub fn headIsAll(p: *Pool, call: *const Call) bool {
+        _ = p;
+        const shared = call.shared;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        const s = &shared.hs.session;
+        return s.ended(call.sid) and s.unreadLen(call.sid) == 0 and s.trailers(call.sid) == null;
+    }
+
     /// The response trailer section once the body is complete, else null;
     /// borrowed until `finish`.
     ///

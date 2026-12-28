@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **NO CONSUMER-VISIBLE CHANGE:** new tests of `cancel`, the `stackprobe` needle report and `longForm` from a delta mutation run; no production line changed.
 - **2026-12-25** — **CONSUMER-VISIBLE (additive):** `testkit.longForm("NAME")`: whether a test that thins its grid in Debug runs the whole of it (every optimized build, or the variable set).
 - **2026-12-25** — **CONSUMER-VISIBLE (additive):** `testkit.cancel`: `inCanceledTask` (a call made with a cancel request pending), `keptPending` (the same, and the request must still be pending afterwards) and `At("dirRead")` (an `Io` on which the request arrives at call number n of that `std.Io.VTable` function).
 - **2026-12-25** — **CONSUMER-VISIBLE (additive):** a red `stackprobe` run says which octets of which secret it found and how deep (`STACKPROBE <label>: <n> B deep: octets a..b of secret k (n B)`, the first 8 of them), so that a run nobody can repeat still names its needle; `Expect.quiet` keeps it silent. New `Expect.blind_ok`: do not say that a secret gave no needle window (secrets that are zeros until they exist).

@@ -1684,6 +1684,40 @@ test "serverconn: answering a request sent without want_reply puts nothing on th
     try testing.expectEqual(before, (try h.sent()).len);
 }
 
+test "serverconn: only a global request still waiting for its reply holds back a refusal" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const wants = try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "wants" }, .{ .b = 1 } });
+    const silent = try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "silent" }, .{ .b = 0 } });
+    try h.init(&.{ wants, silent, silent, wants, wants }, .{});
+    try h.conn.pumpPacket();
+    try h.conn.pumpPacket();
+    // Answered but still the current one, a queued one that wants no reply.
+    try (try h.conn.next()).global_request.reply(true, "");
+    const before_refusal = (try h.sent()).len;
+    h.conn.refuse_global_requests = true;
+    try h.conn.pumpPacket(); // `silent`: dropped, nothing to send
+    try h.conn.pumpPacket(); // `wants`: refused at once
+    try testing.expectEqual(before_refusal + 1, (try h.sent()).len);
+    // The current one wants no reply.
+    _ = try h.conn.next();
+    try h.conn.pumpPacket();
+    try testing.expectEqual(before_refusal + 2, (try h.sent()).len);
+}
+
+test "serverconn: after DISCONNECT nothing more is read" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try msg(a, &.{ ty(.SSH_MSG_DISCONNECT), .{ .u = 11 }, .{ .s = "bye" }, .{ .s = "" } }),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "late" }, .{ .b = 1 } }),
+    }, .{});
+    try h.conn.pumpPacket();
+    try testing.expectError(error.ChannelClosed, h.conn.pumpPacket());
+}
+
 test "serverconn: refuse_global_requests answers while nobody calls next, and never before an earlier one" {
     var h = harness();
     defer h.deinit();

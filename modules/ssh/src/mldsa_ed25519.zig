@@ -394,6 +394,17 @@ test "signing is deterministic FIPS 204 (rnd = 0) and RFC 8032: each half equals
     try t.expectEqualSlices(u8, &want, &got);
 }
 
+test "privateFromWire: exactly the seed; anything else is refused and the output zeroed" {
+    const wire: [seed_length + 1]u8 = @splat(0x07);
+    var out: [seed_length]u8 = undefined;
+    try std.testing.expect(privateFromWire(&out, wire[0..seed_length]));
+    for ([_]usize{ 0, seed_length - 1, seed_length + 1 }) |n| {
+        out = @splat(0xee);
+        try std.testing.expect(!privateFromWire(&out, wire[0..n]));
+        try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    }
+}
+
 test "zeroize wipes the seed and the public key" {
     var kp = try KeyPair.fromSeed(&@as([seed_length]u8, @splat(9)));
     try std.testing.expect(!std.mem.allEqual(u8, &kp.seed, 0));

@@ -296,3 +296,134 @@ test "workers: a first job with a prefix, long after the round buffer was filled
     while (try d.decompressStream(&bo, &bi) != 0) {}
     try std.testing.expect(std.mem.eql(u8, src, back[0..bo.pos]));
 }
+
+test "a dictionary is out of reach once exactly a window is decoded" {
+    var dict: [3000]u8 = @splat('d');
+    var f: std.ArrayList(u8) = .empty;
+    defer f.deinit(gpa);
+    // a window of 1 KB, one block of it, then a match 2000 back: in the dictionary
+    try f.appendSlice(gpa, &magic ++ [_]u8{ 0, 0 });
+    const block: [1024]u8 = @splat('x');
+    try f.appendSlice(gpa, &blockHeader(.raw, block.len, false));
+    try f.appendSlice(gpa, &block);
+    try matchBlock(&f, "abcd", 2000);
+    var s = try zstd.DecompressStream.init(gpa, .{ .dictionary = &dict });
+    defer s.deinit();
+    var out: [2048]u8 = undefined;
+    try std.testing.expectError(error.CorruptionDetected, byteByByte(&s, f.items, &out));
+}
+
+test "workers: input offered after the frame's last job exists stays for the next frame" {
+    const src = try gpa.alloc(u8, 600_000);
+    defer gpa.free(src);
+    for (src, 0..) |*c, i| c.* = @truncate(i *% 7 +% i / 300);
+    const z = try gpa.alloc(u8, zstd.compressBound(src.len));
+    defer gpa.free(z);
+    var s = try zstd.Stream.init(gpa, .{ .level = 1, .pledged_size = src.len, .advanced = .{ .nb_workers = 2 } });
+    defer s.deinit();
+    // one byte of room: nothing gets out while the jobs are made
+    var o: zstd.OutBuffer = .{ .dst = z[0..1] };
+    var in: zstd.InBuffer = .{ .src = src };
+    for (0..1000) |_| {
+        _ = try s.compressStream2(&o, &in, .end);
+        if (s.mt.?.frame_ended) break;
+    }
+    try std.testing.expect(s.mt.?.frame_ended);
+    var more: zstd.InBuffer = .{ .src = "tail" };
+    o.dst = z;
+    var left: usize = 1;
+    for (0..100_000) |_| {
+        left = try s.compressStream2(&o, &more, .end);
+        if (left == 0) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), left);
+    try std.testing.expectEqual(@as(usize, 0), more.pos);
+    const back = try gpa.alloc(u8, src.len);
+    defer gpa.free(back);
+    try std.testing.expectEqualSlices(u8, src, back[0..try zstd.decompress(gpa, back, z[0..o.pos])]);
+}
+
+test "workers: stable input held back counts towards the pledged size" {
+    const src = try gpa.alloc(u8, 600_000);
+    defer gpa.free(src);
+    @memset(src, 's');
+    const z = try gpa.alloc(u8, zstd.compressBound(src.len));
+    defer gpa.free(z);
+    var s = try zstd.Stream.init(gpa, .{ .level = 1, .pledged_size = src.len, .advanced = .{ .nb_workers = 2, .stable_in_buffer = true } });
+    defer s.deinit();
+    var o: zstd.OutBuffer = .{ .dst = z };
+    var in: zstd.InBuffer = .{ .src = src[0..1000] };
+    _ = try s.compressStream2(&o, &in, .@"continue");
+    in.src = src;
+    while (try s.compressStream2(&o, &in, .end) != 0) {}
+}
+
+test "workers: a size that cannot match the pledge is refused by the call that shows it" {
+    // inputs of several jobs, so that the workers' own count sees the
+    // mismatch only calls later
+    const src = try gpa.alloc(u8, 1_300_000);
+    defer gpa.free(src);
+    @memset(src, 's');
+    var z: [4096]u8 = undefined;
+    var s = try zstd.Stream.init(gpa, .{ .level = 1, .pledged_size = 1_000_000, .advanced = .{ .nb_workers = 2, .job_size = 512 << 10 } });
+    defer s.deinit();
+    var o: zstd.OutBuffer = .{ .dst = &z };
+    var in: zstd.InBuffer = .{ .src = src };
+    try std.testing.expectError(error.SrcSizeWrong, s.compressStream2(&o, &in, .@"continue"));
+    // before any of it went to a worker
+    try std.testing.expectEqual(@as(u32, 0), s.mt.?.next_job_id);
+    // and too little, at the end
+    var short = try zstd.Stream.init(gpa, .{ .level = 1, .pledged_size = 1_200_000, .advanced = .{ .nb_workers = 2, .job_size = 512 << 10 } });
+    defer short.deinit();
+    in = .{ .src = src[0..1000] };
+    _ = try short.compressStream2(&o, &in, .@"continue");
+    in.src = src[0..1_100_000];
+    try std.testing.expectError(error.SrcSizeWrong, short.compressStream2(&o, &in, .end));
+    try std.testing.expectEqual(@as(u32, 0), short.mt.?.next_job_id);
+}
+
+test "an ID the dictionary set does not have is refused, whatever `ddict` holds" {
+    var other_bytes: [kats.full_dict.len]u8 = kats.full_dict[0..kats.full_dict.len].*;
+    const id = std.mem.readInt(u32, kats.full_dict[4..8], .little);
+    std.mem.writeInt(u32, other_bytes[4..8], id +% 1, .little);
+    var right = try zstd.DDict.init(gpa, kats.full_dict, .full);
+    defer right.deinit(gpa);
+    var other = try zstd.DDict.init(gpa, &other_bytes, .full);
+    defer other.deinit(gpa);
+    // a frame that names `right`, with a window of 128 KB
+    var f: std.ArrayList(u8) = .empty;
+    defer f.deinit(gpa);
+    var id_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &id_le, id, .little);
+    try f.appendSlice(gpa, &magic ++ [_]u8{ 3, 0x38 });
+    try f.appendSlice(gpa, &id_le);
+    try f.appendSlice(gpa, &blockHeader(.raw, 1, true));
+    try f.append(gpa, 'x');
+    var out: [8]u8 = undefined;
+    for ([_]bool{ true, false }) |listed| {
+        const set: []const *const zstd.DDict = if (listed) &.{ &other, &right } else &.{&other};
+        var d = try zstd.Decompressor.init(gpa, .{ .ddicts = set, .ddict = &right });
+        defer d.deinit();
+        if (listed) {
+            try std.testing.expectEqual(@as(usize, 1), try d.decompress(&out, f.items));
+        } else try std.testing.expectError(error.DictionaryWrong, d.decompress(&out, f.items));
+    }
+}
+
+test "workers: a frame flushed to the end and then ended with nothing more" {
+    // the last job is then an end marker no worker runs
+    const src = try gpa.alloc(u8, 600_000);
+    defer gpa.free(src);
+    @memset(src, 'e');
+    const z = try gpa.alloc(u8, zstd.compressBound(src.len));
+    defer gpa.free(z);
+    var s = try zstd.Stream.init(gpa, .{ .level = 1, .advanced = .{ .nb_workers = 2 } });
+    defer s.deinit();
+    var o: zstd.OutBuffer = .{ .dst = z };
+    var in: zstd.InBuffer = .{ .src = src };
+    while (try s.compressStream2(&o, &in, .flush) != 0) {}
+    while (try s.compressStream2(&o, &in, .end) != 0) {}
+    const back = try gpa.alloc(u8, src.len);
+    defer gpa.free(back);
+    try std.testing.expectEqualSlices(u8, src, back[0..try zstd.decompress(gpa, back, z[0..o.pos])]);
+}

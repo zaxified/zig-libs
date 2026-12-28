@@ -1425,3 +1425,36 @@ test "the input of a first job with a prefix of its own is in use, not only the 
     try is(round[24..32], MtCtx.jobInputRange(round[24..32], round[32..64], false));
     try is(round[32..64], MtCtx.jobInputRange(&.{}, round[32..64], false));
 }
+
+test "the range in use is that of the first job's input while it runs" {
+    var round: [64]u8 = undefined;
+    const outside: [16]u8 = undefined;
+    var jobs = [_]Job{.{ .src = round[0..32], .prefix = &outside, .first = true }};
+    var mt: MtCtx = .{ .gpa = std.testing.allocator, .jobs = &jobs, .round = &round, .target_section_size = 32, .done_job_id = 1, .next_job_id = 2 };
+    try std.testing.expectEqual(MtCtx.Range.of(round[0..32]), mt.getInputDataInUse());
+}
+
+/// A worker's last step on a job, late.
+fn leaveLate(job: *Job) void {
+    std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+    job.left.store(true, .release);
+}
+
+test "a completed job's slot is not reused before the worker has left it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var buf: [4]u8 align(64) = "abcd".*;
+    var out: [8]u8 = undefined;
+    for ([_]bool{ true, false }) |flush| {
+        var jobs = [_]Job{.{ .dst_buf = &buf, .completed = .init(true), .c_size = .init(if (flush) 4 else 0) }};
+        var mt: MtCtx = .{ .gpa = std.testing.allocator, .jobs = &jobs, .next_job_id = 1 };
+        const worker = try std.Thread.spawn(.{}, leaveLate, .{&jobs[0]});
+        defer worker.join();
+        if (flush) {
+            var o: stream.OutBuffer = .{ .dst = &out };
+            _ = try mt.flushProduced(&o, false, .end);
+            try std.testing.expectEqualStrings("abcd", out[0..o.pos]);
+        } else mt.waitForAllJobsCompleted();
+        try std.testing.expect(jobs[0].left.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), mt.done_job_id);
+    }
+}

@@ -1104,3 +1104,85 @@ test "addImage: exactly max_windows windows fit, one more sets overflow" {
     try std.testing.expectEqual(@as(usize, 4), Q.n_win);
     try std.testing.expect(Q.overflow);
 }
+
+test "originOf: a match that ends with the secret, with the snapshot, and the last window" {
+    const secrets = [_][]const u8{"0123456789abcdef"};
+    const snapshot = "....89abcdef";
+    const whole = originOf(snapshot, 4, &secrets, 4).?;
+    try std.testing.expectEqual(@as(usize, 8), whole.from);
+    try std.testing.expectEqual(@as(usize, 8), whole.len);
+    const last = originOf(snapshot, 8, &secrets, 4).?;
+    try std.testing.expectEqual(@as(usize, 4), last.len);
+}
+
+/// An entry that burns and then leaves one 16-octet window of the secret.
+fn LeakWindow(comptime from: usize) type {
+    return struct {
+        noinline fn leak(secret: *const [48]u8) void {
+            var local: [512]u8 = @splat(0);
+            local[64..][0..16].* = secret[from..][0..16].*;
+            std.mem.doNotOptimizeAway(&local);
+        }
+        fn entry(secret: *const [48]u8, out: *[32]u8) void {
+            goodEntry(secret, out);
+            leak(secret);
+        }
+        fn task() void {
+            entry(&t_secret, &t_out);
+        }
+        fn spawned(io: std.Io) void {
+            spawnAndAwait(io, task);
+        }
+    };
+}
+
+test "stackprobe: any one window of a secret is found, by run and by runWorker" {
+    // Several windows: a needle table left unsorted still finds some by luck.
+    try skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe one window", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    inline for (.{ 0, 5, 12, 20, 27, 32 }) |from| {
+        const E = LeakWindow(from);
+        try std.testing.expectError(error.DeadStackResidue, T.run("one window (expected to fail)", E.entry, .{ &t_secret, &t_out }, &.{&t_secret}, .{ .residue = false, .quiet = true }));
+        try std.testing.expectError(error.DeadStackResidue, T.runWorker("worker one window (expected to fail)", &threaded, E.spawned, .{threaded.io()}, &.{&t_secret}, .{ .residue = false, .quiet = true }));
+    }
+}
+
+test "stackprobe: the needle table holds this call's secrets only" {
+    // The controls fill 49 windows and the secret 33: 64 hold either, not both.
+    try skipUnlessOptimized();
+    const P = Probe(.{ .window = 64 * 1024, .max_windows = 64 });
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe table", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    _ = try P.run("table", goodEntry, .{ &t_secret, &t_out }, &.{&t_secret}, .{});
+    _ = try P.runWorker("worker table", &threaded, entrySpawnsGood, .{threaded.io()}, &.{&t_secret}, .{});
+}
+
+test "stackprobe: run reports too many needle windows; an empty secret is not a short one" {
+    try skipUnlessOptimized();
+    const P = Probe(.{ .window = 64 * 1024, .max_windows = 4 });
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe run overflow", &t_secret, .{});
+    try std.testing.expectError(error.TooManyNeedles, P.run("overflow (expected to fail)", goodEntry, .{ &t_secret, &t_out }, &.{&t_secret}, .{ .quiet = true }));
+    const r = try T.run("empty secret", goodEntry, .{ &t_secret, &t_out }, &.{ t_secret[0..0], &t_secret }, .{ .quiet = true });
+    try std.testing.expectEqual(@as(usize, 0), r.unprobed_secrets);
+}
+
+fn taskPublicResidue() void {
+    publicResidueEntry(&t_secret, &t_out);
+}
+fn entrySpawnsPublicResidue(io: std.Io) void {
+    spawnAndAwait(io, taskPublicResidue);
+}
+
+test "stackprobe: runWorker allows public residue with `residue = false`, and forgets an earlier worker change" {
+    try skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe worker public", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const args: std.meta.ArgsTuple(@TypeOf(entrySpawnsGood)) = .{threaded.io()};
+    try std.testing.expectError(error.DeadStackResidue, T.runWorker("worker public residue (expected to fail)", &threaded, entrySpawnsPublicResidue, args, &.{&t_secret}, .{ .quiet = true }));
+    T.worker_failed = true;
+    _ = try T.runWorker("worker public residue allowed", &threaded, entrySpawnsPublicResidue, args, &.{&t_secret}, .{ .residue = false });
+}

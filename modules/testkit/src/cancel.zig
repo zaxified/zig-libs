@@ -139,3 +139,85 @@ test "a request that arrives at a chosen call" {
     };
     try Sleep.arrivesAt(1, true, Body.second, .{Sleep.io()});
 }
+
+test "the body runs, and its failure is the caller's" {
+    const Body = struct {
+        var ran: u32 = 0;
+        fn fails() !void {
+            ran += 1;
+            return error.BodyFailed;
+        }
+    };
+    try std.testing.expectError(error.BodyFailed, inCanceledTask(Body.fails, .{}));
+    try std.testing.expectError(error.BodyFailed, keptPending(Body.fails, .{}));
+    try std.testing.expectEqual(@as(u32, 2), Body.ran);
+}
+
+/// Runs `f` with stderr on /dev/null, for a check that is expected to fail:
+/// `expectError` says there what it got, and a lane takes stderr from a passing
+/// test for a failure.
+fn quietly(f: *const fn () anyerror!void) !void {
+    const linux = std.os.linux;
+    const saved: i32 = @intCast(linux.dup(2));
+    defer _ = linux.close(saved);
+    const sink: i32 = @intCast(linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0));
+    defer _ = linux.close(sink);
+    _ = linux.dup2(sink, 2);
+    defer _ = linux.dup2(saved, 2);
+    return f();
+}
+
+test "a request the body takes: inCanceledTask allows it, keptPending fails" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const Body = struct {
+        fn consumes() !void {
+            try std.testing.expectError(error.Canceled, std.testing.io.checkCancel());
+        }
+        fn kept() !void {
+            try keptPending(consumes, .{});
+        }
+    };
+    try inCanceledTask(Body.consumes, .{});
+    try std.testing.expectError(error.TestExpectedError, quietly(Body.kept));
+}
+
+test "a chosen call: the body must reach it, and must leave the request unless it takes it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const Sleep = At("sleep");
+    const Body = struct {
+        fn once(io: Io) !void {
+            try io.sleep(.fromNanoseconds(1), .awake);
+        }
+        fn takes(io: Io) !void {
+            try std.testing.expectError(error.Canceled, io.sleep(.fromSeconds(1), .awake));
+        }
+        fn notLeft() !void {
+            try Sleep.arrivesAt(0, false, takes, .{Sleep.io()});
+        }
+    };
+    // Outside `arrivesAt` nothing is due.
+    try Sleep.io().sleep(.fromNanoseconds(1), .awake);
+    // The second call never comes, and the request is not left due after that.
+    try std.testing.expectError(error.TestUnexpectedResult, Sleep.arrivesAt(1, true, Body.once, .{Sleep.io()}));
+    try std.testing.expect(!Sleep.armed);
+    try std.testing.expectError(error.TestExpectedError, quietly(Body.notLeft));
+}
+
+test "a chosen call of three and of four parameters" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "x" });
+    const Read = At("dirRead");
+    const Stat = At("dirStatFile");
+    const Body = struct {
+        fn read(io: Io, dir: Io.Dir) !void {
+            var it = dir.iterate();
+            try std.testing.expectError(error.Canceled, it.next(io));
+        }
+        fn stat(io: Io, dir: Io.Dir) !void {
+            try std.testing.expectError(error.Canceled, dir.statFile(io, "f", .{}));
+        }
+    };
+    try Read.arrivesAt(0, true, Body.read, .{ Read.io(), tmp.dir });
+    try Stat.arrivesAt(0, true, Body.stat, .{ Stat.io(), tmp.dir });
+}

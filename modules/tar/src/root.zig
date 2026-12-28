@@ -4257,3 +4257,35 @@ test "packDir: a canceled walk fails instead of leaving entries out, and the can
     const Write = testkit.cancel.At("fileWritePositional");
     try Write.arrivesAt(0, false, Body.toPath, .{ Write.io(), root, out });
 }
+
+test "packDir counts a directory that fails mid-listing and a link that cannot be read" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tree = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}/tree", .{tmp.sub_path});
+    var buf: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buf);
+
+    const Failing = struct {
+        fn dirRead(_: ?*anyopaque, _: *std.Io.Dir.Reader, _: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
+            return error.AccessDenied;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirRead = Failing.dirRead;
+    const broken: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const listed = try packDir(broken, testing.allocator, &.{tree}, &sink.writer);
+    try testing.expectEqual(@as(usize, 1), listed.dirs);
+    try testing.expectEqual(@as(usize, 1), listed.skipped);
+
+    // A link `statx` shows and `readlink` refuses: another user's /proc entry.
+    var target: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = std.os.linux.readlink("/proc/1/exe", &target, target.len);
+    if (std.os.linux.errno(rc) != .ACCES) return error.SkipZigTest; // same user as pid 1
+    const link = try packDir(io, testing.allocator, &.{ tree, "/proc/1/exe" }, &sink.writer);
+    try testing.expectEqual(@as(usize, 0), link.symlinks);
+    try testing.expectEqual(@as(usize, 1), link.skipped);
+}

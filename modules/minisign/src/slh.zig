@@ -438,6 +438,66 @@ test "generate, seal, open; SL and Ed25519 readers refuse each other" {
     try testing.expectError(error.WrongLength, parseSignatureFile(kat.prehashed_signature_file));
 }
 
+test "Ed25519 verification refuses a public key labelled SL, at every entry" {
+    const gpa = testing.allocator;
+    var pk = (try m.parsePublicKeyFile(kat.unencrypted_public_key_file)).key;
+    const parsed = try m.parseSignatureFile(kat.prehashed_signature_file);
+    const file_digest: [64]u8 = @splat(0); // refused before it is looked at
+    try m.verifyMessage(pk, kat.message, parsed.signature);
+    pk.sig_alg = sig_alg;
+    try testing.expectError(error.UnsupportedAlgorithm, m.verifyMessage(pk, kat.message, parsed.signature));
+    try testing.expectError(error.UnsupportedAlgorithm, m.verifyDigest(pk, file_digest, parsed.signature));
+    try testing.expectError(error.UnsupportedAlgorithm, m.verifyTrustedComment(gpa, pk, parsed.signature, parsed.trusted_comment, parsed.global_signature));
+}
+
+test "SL signature file: a wrong line prefix, algorithm or comment is refused" {
+    const gpa = testing.allocator;
+    const pk = (try parsePublicKeyFile(vec.public_key_file)).key;
+    var parsed = try parseSignatureFile(vec.signature_file);
+
+    const bad_first = try std.mem.concat(gpa, u8, &.{ "x", vec.signature_file });
+    defer gpa.free(bad_first);
+    try testing.expectError(error.MissingUntrustedCommentPrefix, parseSignatureFile(bad_first));
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeSignatureFile(&out.writer, "u", &parsed.signature, "t");
+    const at = std.mem.findLast(u8, out.written(), "trusted comment: ").?;
+    out.written()[at] = 'x';
+    try testing.expectError(error.MissingTrustedCommentPrefix, parseSignatureFile(out.written()));
+    out.written()[at] = 't';
+    out.written()[out.written().len - 2] = 0x1b;
+    try testing.expectError(error.UnprintableComment, parseSignatureFile(out.written()));
+
+    try testing.expectError(error.EmbeddedNewline, writeSignatureFile(&out.writer, "a\nb", &parsed.signature, "t"));
+    try testing.expectError(error.EmbeddedNewline, writeSignatureFile(&out.writer, "u", &parsed.signature, "a\nb"));
+    try testing.expectError(error.UnprintableComment, writeSignatureFile(&out.writer, "u", &parsed.signature, "a\x1bb"));
+
+    // The algorithm is checked, not only the key number and the signature bytes.
+    parsed.signature.sig_alg = "Ed".*;
+    out.clearRetainingCapacity();
+    try writeSignatureFile(&out.writer, "u", &parsed.signature, parsed.trusted_comment);
+    try testing.expectError(error.UnsupportedAlgorithm, parseSignatureFile(out.written()));
+    try testing.expectError(error.UnsupportedAlgorithm, verifyFile(gpa, pk, kat.message, &parsed));
+    parsed.signature.sig_alg = sig_alg;
+    var ed_pk = pk;
+    ed_pk.sig_alg = "Ed".*;
+    try testing.expectError(error.UnsupportedAlgorithm, verifyFile(gpa, ed_pk, kat.message, &parsed));
+}
+
+test "SL signing refuses a trusted comment it could not write; wipe clears the secret half" {
+    var kp: KeyPair = undefined;
+    KeyPair.generate(&kp, testing.io);
+    var sig: RawSignature = undefined;
+    try testing.expectError(error.EmbeddedNewline, signFile(testing.allocator, testing.io, &sig, &kp, "f", "a\nb"));
+    try testing.expectError(error.UnprintableComment, signFile(testing.allocator, testing.io, &sig, &kp, "f", "a\x1bb"));
+    const before = kp.publicKey();
+    kp.wipe();
+    try testing.expectEqualSlices(u8, &@as([Impl.n]u8, @splat(0)), &kp.slh.seed);
+    try testing.expectEqualSlices(u8, &@as([Impl.n]u8, @splat(0)), &kp.slh.prf);
+    try testing.expectEqual(before, kp.publicKey());
+}
+
 test "the secret paths shared with root.zig are not part of the module's API" {
     inline for (.{ "parseSecretKeyFileBody", "computeChecksum", "sealBytes", "unlockBytes" }) |name| {
         try testing.expect(!@hasDecl(m, name));

@@ -302,8 +302,9 @@ if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ 
     done
     "$REF" -q -c --patch-from=nothing text > r.zst; "$BIN" -q -c --patch-from=nothing text > o.zst
     cmp -s r.zst o.zst || fail "--patch-from of an empty file differs from zstd 1.6.0"
-    # the help, less what this port does not have and the line naming the author
-    help() { "$1" -H | grep -Ev -e '^\*\*\*|--trace|--train-legacy'; }
+    # the help, less what this port does not have (the other formats are a
+    # build option of the real command too) and the line naming the author
+    help() { "$1" -H | grep -Ev -e '^\*\*\*|--trace|--train-legacy|--format=(gzip|xz|lzma|lz4) '; }
     diff <(help "$REF") <(help "$BIN") >&2 || fail "-H differs from zstd 1.6.0"
     ok; ok
     for d in ref ours; do

@@ -101,6 +101,16 @@ test "a POSIX rule that crosses into the next UTC year is read from the year it 
     try testing.expectEqual(@as(i32, -11 * 3600), tz.offsetAt(&late, jan1 + 10 * 3600 - 1).off);
     try testing.expectEqual(@as(i32, -10 * 3600), tz.offsetAt(&late, jan1 + 10 * 3600).off);
     try testing.expectEqual(jan1 + 10 * 3600, tz.nextTransition(&late, jan1).?.ts);
+    // The end instant itself is standard time again (day 100 at 02:00 daylight time).
+    const end = jan1 + 99 * 86400 + 12 * 3600;
+    try testing.expectEqual(@as(i32, -10 * 3600), tz.offsetAt(&late, end - 1).off);
+    try testing.expectEqual(@as(i32, -11 * 3600), tz.offsetAt(&late, end).off);
+    // A January rule far east of UTC starts in the previous UTC year: the first
+    // Sunday of 2034 is January 1, and its 00:00 is Dec 31 10:00 UTC of 2033.
+    const early: tz.Zone = .{ .name = "early", .init_off = 0, .init_dst = false, .trans = &.{}, .posix = "XXX-14YYY,M1.1.0/0,M7.1.0" };
+    const jan1_2034: i64 = 2_019_686_400;
+    try testing.expectEqual(@as(i32, 14 * 3600), tz.offsetAt(&early, jan1_2034 - 14 * 3600 - 1).off);
+    try testing.expectEqual(@as(i32, 15 * 3600), tz.offsetAt(&early, jan1_2034 - 14 * 3600).off);
     // RFC 9636's DST all year: each end meets the next start.
     const always: tz.Zone = .{ .name = "always", .init_off = 0, .init_dst = false, .trans = &.{}, .posix = "EST5EDT,0/0,J365/25" };
     for ([_]i64{ -1, 0, 5 * 3600 - 1, 5 * 3600, 5 * 3600 + 1, 180 * 86400 }) |d| {

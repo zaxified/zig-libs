@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for what a delta mutation left standing in
+  the re-exchange, the RFC 10042 key exchanges, the ML-DSA hybrids, `HostKey.check` and global requests.
 - **2026-12-26** — **ADDITIVE:** `ssh-mldsa87-p384` (ML-DSA-87 + ECDSA P-384, draft-ietf-sshm-composite-sigs-04, OpenSSH's encoding)
   as host, user, CA, certificate and agent key: `HostKey.mldsa87_p384`, `HostKey.fromOpenSSH`, `keys.KeyType.mldsa87_p384`,
   `certs.mldsa87_cert_type`, module `mldsa_p384`. A `switch` over `HostKey` or `KeyType` without `else` needs the new arm.

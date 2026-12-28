@@ -4315,3 +4315,50 @@ test "LzmaCodec.open: the lzma decoder gets no output cap of its own, max_entry 
     const s: *LzmaCodec.R = @ptrCast(@alignCast(cr.state));
     try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), s.r.dec.max_out);
 }
+
+test "a canceled addTree fails in the read and the cancel stays pending" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "abc" });
+    const Read = testkit.cancel.At("fileReadPositional");
+    const Body = struct {
+        fn add(io: std.Io, dir: std.Io.Dir) !void {
+            var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer aw.deinit();
+            var zw = ArchiveWriter.init(testing.allocator, &aw.writer);
+            defer zw.deinit();
+            try testing.expectError(error.ReadFailed, zw.addTree(io, dir, .{}));
+        }
+    };
+    try Read.arrivesAt(0, false, Body.add, .{ Read.io(), tmp.dir });
+}
+
+test "extractAll refuses a directory component that opens as something else" {
+    // Windows opens a junction itself instead of failing; no POSIX system does,
+    // so the answer of `stat` on the opened handle is injected.
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var zw = ArchiveWriter.init(testing.allocator, &aw.writer);
+    defer zw.deinit();
+    try zw.addEntry("sub/x", "abc", .{ .method = .store });
+    try zw.finish();
+    var ms: MemorySource = .{ .bytes = aw.written() };
+    var archive: Archive = undefined;
+    try archive.initSource(testing.allocator, ms.source(), .{});
+    defer archive.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Link = struct {
+        fn stat(userdata: ?*anyopaque, dir: std.Io.Dir) std.Io.Dir.StatError!std.Io.Dir.Stat {
+            var st = try testing.io.vtable.dirStat(userdata, dir);
+            st.kind = .sym_link;
+            return st;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.dirStat = Link.stat;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    try testing.expectError(error.ZipUnsafeSymlink, extractAll(&archive, io, tmp.dir, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "sub/x", .{}));
+}

@@ -286,3 +286,8 @@ test "getEnv returns null on windows without touching Environ.getPosix" {
     if (builtin.target.os.tag != .windows) return;
     try std.testing.expectEqual(@as(?[]const u8, null), getEnv("ANYTHING"));
 }
+
+test "longForm: every optimized build, and Debug only with the variable set" {
+    try std.testing.expectEqual(builtin.mode != .debug, longForm("TESTKIT_NO_SUCH_VARIABLE"));
+    if (builtin.os.tag != .windows) try std.testing.expect(longForm("PATH"));
+}
