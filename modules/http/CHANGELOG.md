@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** client tests against a scripted HTTP/2 server (tunnels, resets and half-closes of uploads and responses, trailers).
+
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests of the client from a mutation run (refusals at every entry point, interim responses on a redialed connection, declared uploads, upgraded and synthetic tunnels).
 
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** more tests from the delta mutation of the server
