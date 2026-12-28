@@ -541,7 +541,18 @@ allowance;** 16 KiB are laid aside for each until it holds as much. What keeps t
 - *With next to nothing free* (an allowance of 64 KiB) a new client is refused with CONNECTION_REFUSED, so that a browser goes to HTTP/2.
 - *Above the whole* first a turn for each connection that has requests waiting or datagrams, to give them back; if that is not enough, H3_EXCESSIVE_LOAD for the connections with most request octets nobody has read, bodies that are collected before their handler begins and datagrams among them, down to the whole; nobody for less than a 32nd of it, nor while it goes down by itself. Their handlers see the client gone. What handlers hold whose client has gone closes nobody.
 
-**What is not promised.** *Clients with halves of long heads pass the ceiling at times,* for a moment: against 8 MiB, some 180 of them one after another with 99 such requests each, in 15 of 66 runs, by 10 % at most (9,221,380), and in runs with other sizes by 15 % (9,656,601). Each always has credit for 16 KiB, and when some of what waits is rejected because the whole
+**What is not promised.** *The ceiling is passed when much comes at once,* because credit once given stays. A client may still send what was its allowance when it came in, and of all clients together that is many times the ceiling: 2.9 GB for 400 that came
+while 64 MiB were free. What keeps the excess small is not that sum but time: nobody is closed in the first 3 to 10 ms, so what the network brings until then lies above it. After that it is the 16 KiB of credit that each connection always has, and the 7.6 KB of state each closed one keeps for three probe
+timeouts, which are not counted again when the next one is chosen. **So it grows with the number of clients and with the speed of the network, not with `max_memory`.** The buffer of a body adds at most an eighth of itself while nothing is free. Measured over the loopback address (2026-12-28, ReleaseSafe, one worker, 12 s each; before
+the last two repairs of that day, in Debug, 87 to 120 % of 4 MiB in 12 storms, after them 64 to 104 %):
+
+| Clients | 4 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|
+| a storm (`serve_storm_test`), 24, 48, 96 of them against 4 MiB, 96, 192 against 16, 384, 768 against 64; two seeds, one of them with 768 | 4 to 17 % above, 24 to 114 ms at most | 2 % above once, 8 ms, else below | 65 % of it at most |
+| idle ones that all begin an upload of 900,000 octets at once (one run each) | 24: 14 % above; 100: 25 %, 292 ms | 24: below; 100: 9 %; 300: 21 %, 660 ms | 24: below; 100: 0.2 %; 400: 9 %, 2.2 s |
+
+In the second row most of the uploads were closed (96 of 100 against 4 MiB, 326 of 400 against 64): they are what was above it. The excess was 0.14 to 5.9 MB, in each run less than 16 KiB for each open connection and what the closed ones still held.
+*Clients with halves of long heads pass the ceiling at times,* for a moment: against 8 MiB, some 180 of them one after another with 99 such requests each, in 15 of 66 runs, by 10 % at most (9,221,380), and in runs with other sizes by 15 % (9,656,601). Each always has credit for 16 KiB, and when some of what waits is rejected because the whole
 is passed, all send at once. So what is above it are octets on streams that nobody has read yet: they go from 1.5 to 2.6 MB and more while what waits falls from 3.5 MB to 2.5 and less. It goes down by itself with the turns that read and reject them, after 20 to 349 ms where that was measured, and may come again; nobody is closed for it.
 *Clients that were idle and then send all their requests at once* pass it too: each has credit for its streams, and a request weighs some 1,350 octets until it is rejected. 200 clients with 99 each against 8 MiB: 18.5 to 26.6 MB for 1.5 to 1.8 s, and at the end still some 0.4 to 1.1 MB too much, which is what each connection may have in any case; with one request each 8.9 MB; 40 with 99 each against 4 MiB: 6.6 to 7.3 MB for some 0.5 s. No upload beside them was closed in 10 and 5 runs, because it goes down by itself (`quic` SPEC, "closing"); before that rule 1 to 3 of three were in 12 of 15 runs with the 40; 1,500 with 99 each against 64 MiB did not pass it (one run, 61,059,525).
 *With a small ceiling an honest client waits too:* a page of 100 uploads of 3,000 octets, alone on the server, has 24 to 31 of them rejected at 4 MiB, 74 to 76 at 2 MiB and 89 to 90 at 1 MiB, and gets them when it sends them again (2, 4 to 5, and 13 visits or more: in one run of ours 3 were left after 60). Beside a download that stands still the next request is served after 5 ms at 4 MiB and 55 ms at 2 MiB, but at 1 MiB only when `write_timeout` has ended the download, and never with `write_timeout` 0; with 64 MiB that is so when less than about 1 MiB is free (reckoned).
@@ -935,6 +946,11 @@ over TCP, as if it had not been early ("Sent or not").
 - `server_stress_test`: handlers on threads that run at once; `HTTP3_STRESS=<n>` makes it longer.
 - `HTTP3_LATE=<n>` makes every handler of these tests give up its time n times after it began: a test that takes
   "it began" for "it has read" fails.
+- `serve_storm_test`: a storm of clients that do everything at once for a while: halves of heads, uploads that nobody reads, tunnels, answers taken slowly or given up,
+  both kinds of close, sockets that move and stand still. Each comes to its end, nothing stays, an honest client beside them is served, and the ceiling holds as SPEC says.
+  `HTTP3_STORM=<ms>` makes it longer; `HTTP3_STORM_SEED`, `_MIB` (`max_memory`), `_CROWD` (clients at once), `_WORKERS`, `_LOOPS=1` (`Driver.loops`); `HTTP3_STATS=1` prints the figures. The seed draws what clients
+  do, not when, so a run does not repeat to the letter. With more than the default 600 ms it also waits until every octet is back. Closed connections stay for three probe timeouts of the round
+  trip they measured, 10 s at most.
 - `server_bench_test`: see "Cost of the server".
 - `serve_test`, `serve_life_test`: `Server` over the loopback address against a client of `Session` in the same process
   (`serve_harness`). Bodies larger than every window, trailers, 103, answers in pieces, event streams left open, handlers

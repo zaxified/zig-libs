@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): the buffer of a request body doubled whatever was free,** so one piece of an upload could add 512 KiB at once, and the ceiling was passed by up to 20 % by clients that uploaded near `max_body_bytes`. It grows by a quarter of the
+  allowance now, and by an eighth of itself at least. Without `max_memory` it doubles as before.
+- **2026-12-28** — Tests: a storm (`serve_storm_test`, `HTTP3_STORM=<ms>`), clients that do everything at once against a ceiling. SPEC says how far they pass it, and why.
 - **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a connection that is over kept two more things as long as a handler of it ran:** heads of requests that were not whole, where the server had closed it, and
   datagrams nobody had read, whoever had. The heads go now, and of the datagrams all but the newest, up to 4 KiB a request: a handler that reads on after the end may miss the older ones. Without `max_memory` all stay.
 - **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
