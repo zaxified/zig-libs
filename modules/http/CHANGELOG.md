@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests of the HTTP/2 client session (turns, wake-ups, flow control, resets,
+  GOAWAY, teardown), of the upstream pool and of the reverse proxy (tunnels to an HTTP/2 backend, uploads), from the delta
+  mutation run.
+
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests that failed on a busy machine wait for what they assume (a
   request in its handler, a socket that stays full) and allow for late scheduling; the suite runs in parts
   (`test_parts` in `build.zig`).

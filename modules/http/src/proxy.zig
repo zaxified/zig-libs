@@ -5677,3 +5677,23 @@ test "proxy h2: the length of a known body goes to the backend, and `te: trailer
         try testing.expectEqual(c.te, std.mem.find(u8, seen, "\nte: trailers\n") != null);
     }
 }
+
+test "proxy: trailers a backend sent that did not fit do not cost an HTTP/1.0 client the response" {
+    const line = "x-t: " ++ @as([1000]u8, @splat('v')) ++ "\r\n";
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    try reply.appendSlice(testing.allocator, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n");
+    for (0..24) |_| try reply.appendSlice(testing.allocator, line);
+    try reply.appendSlice(testing.allocator, "\r\n");
+    var out: HopOut = .{};
+    var cap: ErrCap = .{};
+    try freeHop(&out, .{
+        .wire = "GET /x HTTP/1.0\r\nHost: t\r\n\r\n",
+        .reply = reply.items,
+        .on_error = captureHandlerError,
+        .on_error_ctx = &cap,
+    });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+    try testing.expectEqual(@as(?anyerror, null), cap.err);
+}
