@@ -1177,7 +1177,8 @@ pub fn Worker(comptime App: type) type {
 
         /// Closes a connection whose socket is about to go, and says so from that socket, once.
         fn sayClosed(w: *Self, c: *quic.Connection) void {
-            c.close(0, "");
+            // What came with the peer's close is still to be read: ours would drop it.
+            if (!c.isOver()) c.close(0, "");
             var buffer: [1500]u8 = undefined;
             if (c.transmit(w.now, &buffer, 1)) |t| _ = w.send(&t, buffer[0..t.len]) catch w.count("lost", 1);
         }
@@ -1218,7 +1219,7 @@ pub fn Worker(comptime App: type) type {
 
         /// It fell back to a socket that is no more, or came to one: on to an open one, or the end.
         fn rescue(w: *Self, c: *quic.Connection) void {
-            if (w.has(&c.path.local) or w.returns(c, null)) return;
+            if (c.isOver() or w.has(&c.path.local) or w.returns(c, null)) return;
             const socket = w.refuge();
             const remote = c.path.remote;
             const to = Reach.of(socket).to(remote);

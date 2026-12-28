@@ -840,6 +840,67 @@ test "a worker that never moved answers whatever address was asked, by its socke
     try testing.expect(got[0].from.eql(&w.address()));
 }
 
+/// What came together with the peer's close, and is not read yet: when that was seen, and when the App has its turn.
+const Last = struct {
+    var x: *World = undefined;
+    var how: enum { moves, gone } = undefined;
+    var before: u64 = 0;
+    var after: ?u64 = null;
+
+    fn over(_: *World) anyerror!bool {
+        const w = x.worker();
+        const c = connection(w, &x.out[0]);
+        if (!c.isOver()) return false;
+        before = c.streams.unread();
+        x.apps[1].drive_trap = driven;
+        switch (how) {
+            .moves => _ = try w.move(.{ .address = ip4(3) }),
+            // As if its socket had gone before that.
+            .gone => c.path.local = at(ip4(9), 9),
+        }
+        return true;
+    }
+
+    fn driven(p: *Peer) void {
+        p.drive_trap = null;
+        after = connection(x.worker(), &x.out[0]).streams.unread();
+    }
+};
+
+test "what came with the peer's close is there for the App, also if the socket goes in that turn" {
+    for ([_]@TypeOf(Last.how){ .moves, .gone }) |how| {
+        errdefer std.debug.print("{t}\n", .{how});
+        var x: World = .{};
+        try x.init(.{});
+        defer x.deinit();
+        Last.x = &x;
+        Last.how = how;
+        Last.after = null;
+        const f = &x.far.workers[0];
+        const h = for (f.entries) |slot| {
+            if (slot) |e| break e.h;
+        } else unreachable;
+        const c = f.e.get(h).?;
+        const id = try c.openStream(.uni);
+        try testing.expectEqual(@as(usize, 5), try c.write(id, "hello"));
+        try c.finish(id);
+        f.e.wake(h);
+        _ = try x.far.turn(0);
+        c.close(7, "bye");
+        f.e.wake(h);
+        _ = try x.far.turn(0);
+        // Both are on their way to the first socket.
+        _ = try x.worker().move(.{ .address = ip4(2) });
+        try x.between(Last.over);
+        try testing.expectEqual(@as(u64, 5), Last.before);
+        for (0..50) |_| {
+            if (Last.after != null) break;
+            _ = try x.middle.turn(0);
+        }
+        try testing.expectEqual(@as(?u64, 5), Last.after);
+    }
+}
+
 test "a sleeper is woken by the socket that was full, by one that is deaf not at all, and by none that was let go" {
     const OUT = linux.EPOLL.OUT;
     var own = try bound(ip4(2), .{});

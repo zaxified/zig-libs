@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix** (in `Worker.move`, not yet released): what came together with the peer's close, and the App had not
+  read yet, was thrown away if the socket went in the same turn.
 - **2026-12-27** — **Fix** (in `Worker.move`, not yet released): after a connection had come back to the socket before, a
   worker that takes clients could end by an overflow, and one that does not could close a good connection. One that is
   only asking at a socket that goes, and is proved at another, goes back there and is not closed. A socket of the
