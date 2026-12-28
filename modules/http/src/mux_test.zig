@@ -1557,6 +1557,8 @@ test "mux: a body that lost octets for want of memory never ends as a whole one"
     c.starved = &failing;
     c.data(0, &(@as([4096]u8, @splat('x'))));
     c.starved = null;
+    // What comes behind the gap is not the body's next piece.
+    c.data(0, "de");
     try c.finish(0, &.{});
     probe.go.store(1, .release);
     try c.settle();

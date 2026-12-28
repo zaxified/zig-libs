@@ -197,7 +197,7 @@ test "priorities: a tunnel does not wait for a more urgent response (it may have
 }
 
 test "priorities: what the urgent response leaves of the room goes to the waiting one at once" {
-    for (0..3) |_| {
+    for (0..10) |_| {
         var app: App = .{};
         app.init();
         var r: Rig = undefined;
@@ -230,6 +230,117 @@ test "priorities: a response that waits for the client's credit sleeps until the
     const before = waits.starved.load(.monotonic);
     try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
     try testing.expect(waits.starved.load(.monotonic) -% before < 5);
+}
+
+test "priorities: a response behind a more urgent one is not one that waits for the client's credit" {
+    var app: App = .{};
+    app.init();
+    var waits: h2_server.Waits = .{};
+    var r: Rig = undefined;
+    try r.startWith(.{ .handler = App.handler, .context = &app, .priorities = true, .waits = &waits }, wide, null);
+    defer r.stop();
+    const urgent = try get(&r, "/100000", "u=0");
+    while (r.seen[urgent / 2].octets < first_window) try r.receive();
+    const low = try get(&r, "/90000", "u=5");
+    while (r.seen[low / 2].status == 0) try r.receive();
+    try std.Io.sleep(testing.io, .fromMilliseconds(20), .awake);
+    const before = waits.starved.load(.monotonic);
+    for (0..100) |_| {
+        try grant(&r, 1);
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    // One wait for credit for each octet: the urgent response's.
+    const waited = waits.starved.load(.monotonic) -% before;
+    try testing.expect(waited > 0 and waited <= 150);
+    try testing.expectEqual(@as(usize, 0), r.seen[low / 2].octets);
+}
+
+test "priorities: a response that waited for a more urgent one that was given up has a clock again" {
+    var app: App = .{};
+    app.init();
+    var r: Rig = undefined;
+    try r.startWith(.{ .handler = App.handler, .context = &app, .priorities = true }, wide, 100);
+    defer r.stop();
+    const urgent = try get(&r, "/100000", "u=0");
+    while (r.seen[urgent / 2].octets < first_window) try r.receive();
+    const low = try get(&r, "/5000", "u=5");
+    // The client says nothing more: first the one's clock runs out, then the other's.
+    try testing.expectEqual(@as(?h2.ErrorCode, .cancel), (try r.receiveUntilEnd(urgent)).reset);
+    try testing.expectEqual(@as(?h2.ErrorCode, .cancel), (try r.receiveUntilEnd(low)).reset);
+}
+
+/// A request as its fields, over HTTP/2 with WebSockets on: what comes back.
+fn asked(r: *Rig, fields: []const hpack.Field) !struct { status: u16, reset: ?h2.ErrorCode } {
+    const id = try r.conn.startStream(&r.wire, fields, true);
+    try r.send();
+    const seen = try r.receiveUntilEnd(id);
+    return .{ .status = seen.status, .reset = seen.reset };
+}
+
+test "h2: an extended CONNECT without `:path` or with an empty authority, and an unknown pseudo-header, are malformed (RFC 8441 §4, RFC 9113 §8.3)" {
+    var app: App = .{};
+    var r: Rig = undefined;
+    try r.start(.{ .handler = App.handler, .context = &app, .websocket = true });
+    defer r.stop();
+    const connect: hpack.Field = .{ .name = ":method", .value = "CONNECT" };
+    const scheme: hpack.Field = .{ .name = ":scheme", .value = "http" };
+    const path: hpack.Field = .{ .name = ":path", .value = "/ws" };
+    const authority: hpack.Field = .{ .name = ":authority", .value = "t" };
+    const protocol: hpack.Field = .{ .name = ":protocol", .value = "websocket" };
+    for ([_][]const hpack.Field{
+        &.{ connect, protocol, scheme, authority },
+        &.{ connect, protocol, scheme, path, .{ .name = ":authority", .value = "" } },
+        &.{ connect, .{ .name = ":other", .value = "websocket" }, scheme, path, authority },
+    }) |fields| try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), (try asked(&r, fields)).reset);
+}
+
+test "tunnel: `content-length` on its request bounds nothing (RFC 9110 §9.3.6)" {
+    var app: App = .{};
+    var r: Rig = undefined;
+    try r.start(.{ .handler = App.handler, .context = &app, .websocket = true });
+    defer r.stop();
+    const id = try tunnel(&r, "/ws", &.{.{ .name = "content-length", .value = "3" }});
+    try say(&r, id, 100, true);
+    try expectEchoed(&r, id, 100);
+}
+
+fn answers300(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    rw.setStatus(300);
+    try rw.writeAll("choose");
+}
+
+test "tunnel: an answer that is no 2xx is an ordinary response, 300 too" {
+    var r: Rig = undefined;
+    try r.start(.{ .handler = answers300, .websocket = true });
+    defer r.stop();
+    const id = try r.conn.startStream(&r.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/ws" },
+        .{ .name = ":authority", .value = "t" },
+    }, false);
+    try r.send();
+    try testing.expectEqual(@as(u16, 300), (try r.receiveUntilEnd(id)).status);
+}
+
+test "priorities: waiting behind a more urgent response that moves costs no clock" {
+    var app: App = .{};
+    app.init();
+    var r: Rig = undefined;
+    try r.startWith(.{ .handler = App.handler, .context = &app, .priorities = true }, wide, 200);
+    defer r.stop();
+    const urgent = try get(&r, "/100000", "u=0");
+    while (r.seen[urgent / 2].octets < first_window) try r.receive();
+    const low = try get(&r, "/5000", "u=5");
+    while (r.seen[low / 2].status == 0) try r.receive();
+    // Longer than the clock, the urgent one never still for as long.
+    for (0..8) |_| {
+        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
+        try grant(&r, 1000);
+    }
+    try testing.expectEqual(@as(?h2.ErrorCode, null), r.seen[low / 2].reset);
+    try testing.expectEqual(@as(usize, 0), r.seen[low / 2].octets);
 }
 
 fn detachesAndFails(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {

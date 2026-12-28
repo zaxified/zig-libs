@@ -16439,3 +16439,62 @@ test "cancel: a canceled wait that would have asked the peer asks nobody" {
     try testing.expect(tr.canceled);
     try testing.expectEqual(@as(u32, 0), asked);
 }
+
+test "a deadline that is here asks the peer nothing and waits for nothing more" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var listener = try cancelListener(io);
+    defer listener.deinit(io);
+    var pair = try SilentPeer.open(io, &listener);
+    defer pair.close(io);
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var tr: TimeoutReader = .init(&sr, io, null, 50, 0, &buf);
+    tr.deadline_ns = 1;
+    var dest: [64]u8 = undefined;
+    var w: Writer = .fixed(&dest);
+    var asked: u32 = 0;
+    try testing.expectEqual(@as(?usize, null), try askForMore(&tr, &w, &asked));
+    try testing.expectEqual(@as(u32, 0), asked);
+}
+
+test "on_conn_closed: a client that never sends its PROXY header or its ClientHello timed out" {
+    if (!tls_enabled) return error.SkipZigTest;
+    const tlsserver = @import("tlsserver");
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const trusted = [_]netaddr.Prefix{netaddr.parsePrefix("127.0.0.0/8").?};
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(testing.allocator);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(3);
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random() };
+    for ([_]bool{ false, true }) |tls| {
+        var rec: SummaryRec = .{};
+        var server = init(io, testing.allocator, .{
+            .handler = testHandler,
+            .proxy_protocol = if (tls) null else .{ .trusted = &trusted },
+            .tls = if (tls) .{ .config = &cfg } else null,
+            .read_timeout_ms = 100,
+            .on_conn_closed = SummaryRec.record,
+            .on_conn_closed_ctx = &rec,
+        });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [64]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        _ = sr.interface.discardRemaining() catch {};
+        try waitNoConns(io, &server);
+        try testing.expectEqual(ConnEnd.timed_out, rec.sum.end);
+    }
+}
