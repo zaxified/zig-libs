@@ -330,6 +330,17 @@ pub fn maxEncodedLenFor(n: usize) usize {
     return std.math.lossyCast(usize, wide);
 }
 
+/// `n / 58` for n < 2^15 (`encodeSecret` stays below 256·57 + 256) as a
+/// multiplication: ReleaseSmall compiles `/` to a `div`, whose time depends on
+/// its operands.
+fn div58(n: u32) u32 {
+    return (n * 18079) >> 20;
+}
+
+test "div58 divides by 58 over its whole range" {
+    for (0..1 << 15) |n| try std.testing.expectEqual(@as(u32, @intCast(n / 58)), div58(@intCast(n)));
+}
+
 /// `encode` for a SECRET payload: the same string, computed in time and
 /// memory-access pattern that depend only on `data.len`. `out` must hold
 /// `maxEncodedLenFor(data.len)` bytes (checked up front; the bytes past the
@@ -351,8 +362,9 @@ pub fn encodeSecret(data: []const u8, out: []u8) Error![]const u8 {
         while (j > 0) {
             j -= 1;
             carry += @as(u32, 256) * b58[j];
-            b58[j] = @intCast(carry % 58);
-            carry /= 58;
+            const q = div58(carry);
+            b58[j] = @intCast(carry - q * 58);
+            carry = q;
         }
     }
 

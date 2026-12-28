@@ -1810,8 +1810,8 @@ mls	ReleaseFast	mldsa	1	<=57	1fc3e02a07bc2456	504d4cc942d46149
 # the base32 module; its encoder indexed its alphabet by the secret 5-bit
 # group (8 = base32 root.zig `encode`) until base32 went constant-time the same
 # day: uri 8 -> 0.
-otp	ReleaseFast	code	1	0	9c0c7df5a86a5712	df6ca288cedbb864
-otp	ReleaseFast	uri	1	0	929fafeb8b338558	36cedfe2472c9cba
+otp	ReleaseFast	code	1	0	a742bca556e18d0c	df6ca288cedbb864
+otp	ReleaseFast	uri	1	0	4b11d0929fd80bfb	36cedfe2472c9cba
 # aeskw (2026-10-10) — wrap: KEK + wrapped key tainted, AES-128/192/256 KEKs
 # (192 via the aes192 module since 2026-10-10), wrap, unwrap, tampered unwrap.
 # 6 = the integrity verdict after the constant-time IV compare, twice per KEK

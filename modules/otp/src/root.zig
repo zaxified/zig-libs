@@ -139,6 +139,44 @@ test "truncateCt equals the RFC 4226 indexed truncation for every offset" {
     }
 }
 
+/// 10^d as a reciprocal: `n / 10^d == (n * mul) >> shift` for n < 2^31.
+const Reciprocal = struct { mul: u64, shift: u6 };
+const recip10 = blk: {
+    var t: [pow10.len]Reciprocal = undefined;
+    for (&t, pow10) |*r, d| {
+        // 2^(shift - 31) > d, so the rounding of `mul` stays below one unit.
+        const shift: u6 = 31 + 32 - @as(u6, @clz(d));
+        r.* = .{ .mul = (@as(u64, 1) << shift) / d + 1, .shift = shift };
+    }
+    break :blk t;
+};
+
+/// `p % 10^digits` for p < 2^31, without a `div`: its time depends on the
+/// operands and `p` is a MAC under the secret key.
+fn modPow10(p: u32, digits: u5) u32 {
+    const r = recip10[digits];
+    const q: u32 = @intCast((@as(u64, p) * r.mul) >> r.shift);
+    return p - q * pow10[digits];
+}
+
+test "modPow10 equals % on both sides of the multiples of 10^digits" {
+    const max: u32 = (1 << 31) - 1;
+    for (min_digits..max_digits + 1) |digits| {
+        const d = pow10[digits];
+        const last = max / d;
+        for (0..4096) |k| {
+            for ([_]u32{ @intCast(@min(k, last)), @intCast(last - @min(k, last)) }) |m| {
+                const n = m * d;
+                for ([_]u32{ n -| 1, n, n + 1, @min(max, n + (d - 1)) }) |p| {
+                    if (p > max) continue;
+                    try std.testing.expectEqual(p % d, modPow10(p, @intCast(digits)));
+                }
+            }
+        }
+        try std.testing.expectEqual(max % d, modPow10(max, @intCast(digits)));
+    }
+}
+
 /// RFC 4226 HOTP: `Truncate(HMAC-alg(key, counter)) mod 10^digits`,
 /// returned as a number. Left-zero-pad to `digits` when displaying (use
 /// `hotpFmt` / `fmtCode` for the exact ASCII form). `digits` must be in
@@ -147,7 +185,7 @@ test "truncateCt equals the RFC 4226 indexed truncation for every offset" {
 /// untrusted settings first, or use `hotpFmt`, which refuses them.
 pub fn hotp(comptime alg: Algorithm, key: []const u8, counter: u64, digits: u5) u32 {
     std.debug.assert(digits >= min_digits and digits <= max_digits);
-    return dynamicTruncate(alg, key, counter) % pow10[digits];
+    return modPow10(dynamicTruncate(alg, key, counter), digits);
 }
 
 pub const FmtCodeError = error{
@@ -176,14 +214,22 @@ pub const FmtCodeError = error{
 /// ReleaseFast, until the 2026-12-22 no-panic sweep).
 pub fn fmtCode(code: u32, digits: u5, out: []u8) FmtCodeError![]u8 {
     if (digits < min_digits or digits > max_digits) return error.InvalidDigits;
-    if (out.len < digits) return error.OutputTooSmall;
+    if (out.len < digits) return error.OutputTooSmall; // before CodeTooLarge
     if (code >= pow10[digits]) return error.CodeTooLarge;
+    return writeDigits(code, digits, out);
+}
+
+/// `fmtCode` after its checks. A code from `hotp` is below `10^digits`, and a
+/// comparison that asks anyway is a branch on a secret.
+fn writeDigits(code: u32, digits: u5, out: []u8) error{OutputTooSmall}![]u8 {
+    if (out.len < digits) return error.OutputTooSmall;
     var rem = code;
     var i: usize = digits;
     while (i > 0) {
         i -= 1;
-        out[i] = @intCast('0' + rem % 10);
-        rem /= 10;
+        const q: u32 = @intCast((@as(u64, rem) * 0xcccc_cccd) >> 35); // rem / 10, exact for every u32
+        out[i] = @intCast('0' + (rem - q * 10));
+        rem = q;
     }
     return out[0..digits];
 }
@@ -192,7 +238,7 @@ pub fn fmtCode(code: u32, digits: u5, out: []u8) FmtCodeError![]u8 {
 /// authenticator app displays). Returns `out[0..digits]`.
 pub fn hotpFmt(comptime alg: Algorithm, key: []const u8, counter: u64, digits: u5, out: []u8) FmtCodeError![]u8 {
     if (digits < min_digits or digits > max_digits) return error.InvalidDigits;
-    return fmtCode(hotp(alg, key, counter, digits), digits, out);
+    return writeDigits(hotp(alg, key, counter, digits), digits, out);
 }
 
 // ── TOTP (RFC 6238) ─────────────────────────────────────────────────────────
@@ -223,7 +269,7 @@ pub fn totpFmt(comptime alg: Algorithm, key: []const u8, unix_time: u64, period:
     if (digits < min_digits or digits > max_digits) return error.InvalidDigits;
     if (period == 0) return error.InvalidPeriod;
     if (unix_time < t0) return error.TimeBeforeT0;
-    return fmtCode(totp(alg, key, unix_time, period, t0, digits), digits, out);
+    return writeDigits(totp(alg, key, unix_time, period, t0, digits), digits, out);
 }
 
 /// Verify a submitted TOTP `code` against the time steps within
