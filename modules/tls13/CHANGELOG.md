@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Performance:** on x86_64 an X25519MLKEM768 key exchange clears 56 KiB of stack below itself instead of 160 (`burn.kex_hybrid_burn`). The size dated from std's ML-KEM; `mlkem` clears its own frames, and what this module leaves above them reaches 36.6 KiB at the deepest (stack probe in ReleaseFast and ReleaseSmall, which fails when the burn no longer covers it). Other CPUs keep 160 KiB, not measured there.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** the stack probe of the key schedule runs with the hashes of `sha2` as well as std's; the burns hold for both.
 - **2026-12-24** — Fix: on arm64 ReleaseFast `prf12.prf` left copies of its secret, chain value and output on the dead stack; it now clears 4 KiB below itself there. Other builds are unchanged.
 - **2026-12-05** — NO CONSUMER-VISIBLE CHANGE: delta mutation audit of `prf12` and the `certverify` signer path (34 mutants, all killed); tests added for the exporter's reserved labels and context edges and `HashAlg.len`; card refreshed (214/240, 26 eq).

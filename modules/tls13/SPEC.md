@@ -410,4 +410,8 @@ benchmark `zig build bench-tls13` (see *Performance*), the example `zig build ru
 
 ## Backlog / deferred
 
-None open. (`cli_x25519`, the one row over the 1.25× fastest-candidate bound, closed 2026-12-04: `ct25519` § P12, 1.01×.)
+- **`kex_hybrid_burn` on arm64** is still the 160 KiB of std's ML-KEM (x86_64: 56, 2026-12-28). Under qemu-aarch64 the depth
+  probe in ReleaseFast gives the same 36.5 KiB; in ReleaseSmall it did not end within five minutes. To close it: that
+  probe on a real arm64 machine, both modes. Saves about 2 µs an exchange. Size: S.
+
+Closed: (`cli_x25519`, the one row over the 1.25× fastest-candidate bound, closed 2026-12-04: `ct25519` § P12, 1.01×.)

@@ -738,7 +738,7 @@ go to is found by pointer and generation, not by name. The test lends everything
 above which `std.heap.smp_allocator` maps and unmaps memory for each connection. `KeyShare.kem` is therefore one ML-KEM decapsulation
 key, the one made last; with shares of both sizes on offer the other is generated again when the server picks it.
 
-**Stack.** 160 KiB in `initInto` and in the `feed` of the ServerHello, 32 KiB in that of the Finished, each zeroed below the caller
+**Stack.** 64 KiB (x86_64; elsewhere 160) in `initInto` and in the `feed` of the ServerHello, 32 KiB in that of the Finished, each zeroed below the caller
 afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML-DSA as over TCP.
 
 **Tested:**
@@ -812,6 +812,8 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 ## Backlog / deferred
 
+- **`quic_hello_burn` on arm64** is still 160 KiB (x86_64: 64, 2026-12-28): the depths were not measured there. To close it:
+  the depth probe of `stackprobe_test.zig` on a real arm64 machine in ReleaseFast and ReleaseSmall. Size: S.
 - **A session does not remember the scheme of the server's CertificateVerify** (2026-12-28). With
   `Options.signature_algorithms` narrowed since it was made, a full handshake would refuse a server that signs
   only with a scheme removed; the resumption, which has no CertificateVerify, goes on. Go, rustls and BoringSSL do
