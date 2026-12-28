@@ -320,6 +320,8 @@ Packet headers are not authenticated: no `packet.Error` closes a connection, the
 
 ## Verification
 
+**What the suite costs** (2026-12-28, one core of a loaded machine): a cold `scripts/modtest quic` 291 s, of it some 170 s the tests and the example and the rest the build; the edit loop takes LLVM for this module (`scripts/lib/dev-zig`), since half of the run is handshake and packet crypto and every test that shows something about a crowd makes that many handshakes.
+
 `scripts/modtest quic`. Test files: `packet_test`, `frame_test`, `params_test` (refusals and limits),
 `vectors_test` (quic-go), `nopanic_test` (every input of up to two octets, prefixes, short buffers), `fuzz_test`
 (driver `QUIC_FUZZ`: `quic-datagram`, `quic-frames`, `quic-params`, `quic-pn`). Streams: `buffers_test` (receive
