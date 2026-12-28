@@ -822,15 +822,19 @@ test "endpoint: a Handshake packet for nobody gets a reset, also when it was han
     defer r.deinit();
     const w = &r.t.hosts[0].workers[0];
     const name: [8]u8 = .{ w.cfg.cid_mask, 2, 3, 4, 5, 6, 7, 8 };
-    const Kind = enum { alone, handed, short, other_length, zero_rtt };
-    for ([_]Kind{ .alone, .handed, .short, .other_length, .zero_rtt }) |kind| {
+    const Kind = enum { alone, handed, short, other_length, zero_rtt, handed_short, handed_other_length, at_client };
+    for (std.enums.values(Kind)) |kind| {
         errdefer std.debug.print("kind: {t}\n", .{kind});
-        const out = r.a[0..if (kind == .short) 42 else 43];
+        const out = r.a[0..if (kind == .short or kind == .handed_short) 42 else 43];
         @memset(out, 0);
-        const x = try packet.writeLong(out, .{ .version = .v1, .type = if (kind == .zero_rtt) .zero_rtt else .handshake, .dcid = if (kind == .other_length) name[0..7] else &name, .scid = "", .pn = 0, .pn_len = 1 });
+        const other = kind == .other_length or kind == .handed_other_length;
+        const x = try packet.writeLong(out, .{ .version = .v1, .type = if (kind == .zero_rtt) .zero_rtt else .handshake, .dcid = if (other) name[0..7] else &name, .scid = "", .pn = 0, .pn_len = 1 });
         try packet.setLength(out, x, out.len - x.pn_offset - 1);
-        var b: endpoint.Batch = .{ .local = server_at, .remote = from(1), .bytes = out, .handed = kind == .handed };
-        const o = w.e.receive(r.t.now, &b, &r.reply);
+        const handed = kind == .handed or kind == .handed_short or kind == .handed_other_length or kind == .at_client;
+        var b: endpoint.Batch = .{ .local = server_at, .remote = from(1), .bytes = out, .handed = handed };
+        // Only a server has given up on a client that is through.
+        const e = if (kind == .at_client) r.t.hosts[1].workers[0].e else w.e;
+        const o = e.receive(r.t.now, &b, &r.reply);
         if (kind == .alone or kind == .handed) {
             const said = o.?.reply;
             try testing.expect(said.len < 43);

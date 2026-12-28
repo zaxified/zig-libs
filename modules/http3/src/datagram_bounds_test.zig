@@ -250,7 +250,9 @@ test "datagrams nobody has read go when the connection is past its allowance" {
 }
 
 test "under a ceiling a connection that is over keeps a few of the datagrams nobody has read, whoever closed it, and without one all" {
-    for ([_]enum { client, server }{ .client, .server }) |who| for ([_]bool{ true, false }) |bounded| {
+    // 4096 octets stay: of 1000 each and what each costs three fit, of 960 four exactly.
+    const Size = struct { octets: usize, kept: u64, first: u8 };
+    for ([_]Size{ .{ .octets = 1000, .kept = 3, .first = 37 }, .{ .octets = 960, .kept = 4, .first = 36 } }) |size| for ([_]enum { client, server }{ .client, .server }) |who| for ([_]bool{ true, false }) |bounded| {
         const Shared = @import("quic").endpoint.Ceiling.Shared;
         var shared: Shared = .{};
         shared.allowance.store(1 << 20, .monotonic);
@@ -268,7 +270,7 @@ test "under a ceiling a connection that is over keeps a few of the datagrams nob
         for (&bytes, &list, 0..) |*b, *x, i| {
             b.* = @splat(@intCast(i));
             b[0] = 0;
-            x.* = b;
+            x.* = b[0 .. size.octets + 1];
         }
         // One turn takes what a handler may find waiting; more turns, more of them.
         for (0..4) |i| {
@@ -276,7 +278,7 @@ test "under a ceiling a connection that is over keeps a few of the datagrams nob
             for (0..3) |_| _ = try r.turn();
         }
         const full = r.conn.queued().unread;
-        try testing.expect(full >= 30_000);
+        try testing.expect(full >= 30 * size.octets);
         switch (who) {
             .client => r.h.ses(.client).close(r.h.t(.client), code.no_error),
             .server => r.conn.close(r.h.t(.server), code.excessive_load),
@@ -287,9 +289,9 @@ test "under a ceiling a connection that is over keeps a few of the datagrams nob
             try testing.expectEqual(full, r.conn.queued().unread);
             continue;
         }
-        // Three of 1000 octets and what each costs; the newest.
-        try testing.expectEqual(@as(u64, 3000), r.conn.queued().unread);
-        try testing.expectEqual(@as(u8, 37), r.conn.find(@backingInt(id)).?.dg.?.in.front().?[0]);
+        // The newest.
+        try testing.expectEqual(size.kept * size.octets, r.conn.queued().unread);
+        try testing.expectEqual(size.first, r.conn.find(@backingInt(id)).?.dg.?.in.front().?[0]);
     };
 }
 

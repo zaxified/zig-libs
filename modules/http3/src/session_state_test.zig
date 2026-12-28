@@ -376,6 +376,60 @@ test "while an answer is stuck, a body up to the bound is held, one octet more i
     }
 }
 
+test "a body taken aside is read after the peer's close, and our own close gives it back" {
+    inline for (both) |T| for ([_]harness.Side{ .client, .server }) |who| {
+        var counting: Counting = .{ .inner = gpa };
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        var h: Harness(T) = undefined;
+        const id = try stuckAnswer(T, &h, .{ .max_held_stream = 8 * 1024 }, counting.allocator(), &bytes);
+        defer h.deinit();
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        bytes.clearRetainingCapacity();
+        try harness.frameOf(&bytes, gpa, 0x00, &@as([1000]u8, @splat('b')));
+        try h.write(.client, id, bytes.items);
+        try h.run();
+        try testing.expectEqual(@as(usize, 1000), s.heldOctets());
+        const before = counting.held;
+        if (who == .client) h.t(.client).close(code.no_error, "") else s.close(q, code.no_error);
+        try h.run();
+        var out: [2000]u8 = undefined;
+        if (who == .client) {
+            try testing.expectEqual(@as(usize, 1000), try s.readBody(q, id, &out, h.now));
+        } else {
+            // Nobody reads any more, and the connection may be kept long.
+            try testing.expectEqual(@as(usize, 0), s.heldOctets());
+            try testing.expect(counting.held + 1000 <= before);
+        }
+    };
+}
+
+test "a transport keeps the code of its first close, and one after the peer's only drops what was not read" {
+    for ([_]bool{ false, true }) |peer_first| {
+        var h: Harness(StreamsTransport) = undefined;
+        try h.init(gpa, .{});
+        defer h.deinit();
+        h.end(.server).read = false;
+        const id = try h.ses(.client).request(h.t(.client), &post, false, h.now);
+        _ = try h.ses(.client).sendData(h.t(.client), id, "unread", false, h.now);
+        try h.run();
+        const t = h.t(.server);
+        if (peer_first) {
+            h.t(.client).close(code.no_error, "");
+            try h.run();
+            try testing.expect((try t.peek(id)).bytes.len != 0);
+            t.close(code.internal_error, "");
+            try testing.expectEqual(null, t.close_code);
+            try testing.expectError(error.UnknownStream, t.peek(id));
+        } else {
+            t.close(code.internal_error, "");
+            t.close(code.no_error, "");
+            try testing.expectEqual(@as(?u62, code.internal_error), t.close_code);
+        }
+    }
+}
+
 test "a body read in small steps while the answer is stuck costs no more than it holds" {
     inline for (both) |T| {
         var counting: Counting = .{ .inner = gpa };
