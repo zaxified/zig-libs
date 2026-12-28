@@ -6,7 +6,7 @@
 
 **Scope:** parity — curve25519-dalek 5.0 (secret-scalar group operations), not a full curve25519 library: point and scalar types are `std`'s (surveyed 2026-10-10)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-27 (311/363, 52 eq) · src f781b46cb3765d79
+**Audit:** review 2026-09-15 · mutation 2026-12-27 (311/363, 52 eq) · src 11b53a509ce25889
 
 **Hardening:** fuzz 2026-11-01 (160,000 runs clean, CT25519_FUZZ, 8 jobs × 20,000, every reach label hit) · ct 2026-09-29 (ctgrind) · panic 2026-10-30 (sweep + blind review: nothing to fix (fixed-size inputs, mulMulti already a checked panic); stack minimum in Backlog)
 
@@ -522,6 +522,10 @@ for the property the module is named after.** Re-run it after any change to
 - **Delta audit 2026-12-04 (`fastMulVar`, `selectCached`, `ladderBody` split, commit 0975ba54c):** 58 mutants over `selectCached` whole (the four neutral-element initialisers, the masked-scan index, the mask expression once per operator class, the entry-field wiring, every `& m` and every store into the n-slots), `mulVar` whole (state set-up and the four point loads, table build bound / source / skipped addition, identity start, top position, digit byte and shift, the select and addition skipped, loop exit, each of the three plain doublings and the last one), `fastMulVar`'s two wipes, `toStd`'s four slot reads and the `mulBody` dispatch. 49 killed, 9 not observable by any test and argued: 5 equivalent (`>> 7` for `>> 8` in the select mask: x−1 is 2^64−1 for x = 0 and below 16 otherwise, so every shift from 4 to 63 yields the same bit; the extra `T` product of a doubling the next doubling recomputes; the three dispatch variants (`p.is_base` inverted, never fast, non-ADX instance), all returning the same group element, cost-only) and 4 unobservable (the optimizer barrier of the mask, a compiler-codegen property only ctgrind could see; the three wipe mutants of `fastMulVar`, which sit under the `burn.stack(mul_burn)` of `mul`/`mulRistretto`, the only callers, and survive the ReleaseFast stack probes too: a kill would need an entry point that calls `fastMulVar` without the burn). 0 open; no defect; the tests' expected values come from `ladderBody` and std's `mul`, none from `fastMulVar`, and no new test was needed. The `toStd` slot-read mutants initially read as survivors only because a `comptime` slot argument cannot take a runtime switch; they were rewritten as whole-expression mutants and are killed. **Constant-time positive control:** in a scratch copy `selectCached` was made to index the table by the secret digit (`if (digit != 0) tab[digit - 1]` after the masked scan); `scripts/checks/ctgrind.sh --check ct25519` then fails on the `ladder` row (in-file contexts 2, expected 0), so the harness does see a digit-indexed select; on the unmutated tree the check passes with every count unchanged (the digests were re-pinned by 0975ba54c). The `!fast_ed` fallback (`modtest ct25519 --fresh -Dcpu=x86_64`) was run by the maintainer: 45 passed, 16 skipped.
 
 **Delta mutation 2026-12-27** (`verifyEd25519Zip215`, variable time, public inputs only): 17 mutants over it, `isIdentityPoint` and `decodeZip215`, 15 killed, 2 equivalent, 0 open. Equivalent: `isIdentityPoint` without the `x = 0` test (`y = z` alone is the identity) and without the `y = z` test (`x = 0` leaves the identity and the point of order two, and both callers pass points of the prime-order subgroup).
+
+**Delta audit 2026-12-28** (`verify_vectors.zig`, its test and the line that imports it): tests and vectors only, no
+production line changed behaviour, so there is no mutant; `scripts/modtest ct25519`: 58 passed, 11 skipped. The `src`
+pin moves, the counts stay.
 
 ## P7 — X25519 shared secret: ladder order and ADX squaring
 
