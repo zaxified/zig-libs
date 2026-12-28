@@ -13,6 +13,7 @@ const rigmod = @import("sim/rig.zig");
 const frame = @import("frame.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
+const mtu = @import("connection_mtu.zig");
 const ids = @import("connection_ids.zig");
 const outbound = @import("connection_send.zig");
 const proof = @import("sim/proof.zig");
@@ -578,6 +579,44 @@ test "paths: an address that has not paid for a full datagram is proved by a sma
     try expectOnePath(s);
 }
 
+test "paths: once an address is proved, what comes from it and goes to it is counted as unproved no more" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    d.outside = host(0);
+    d.client().ping_owed = true;
+    try d.settle();
+    try testing.expect(at(s, host(0)) and s.path.validated);
+    const received = s.stats.unproved_octets_received;
+    const sent = s.stats.unproved_octets_sent;
+    try testing.expect(received != 0 and sent != 0);
+    _ = try request(d, 3000);
+    try d.settle();
+    try testing.expectEqual(received, s.stats.unproved_octets_received);
+    try testing.expectEqual(sent, s.stats.unproved_octets_sent);
+}
+
+test "paths: what is kept of a small allowance pays for the questions to come, and no more" {
+    var server = plain;
+    server.unproved_factor = 1;
+    var b: Bench = try .connected(plain, server);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const id = try request(d, 10);
+    try d.settle();
+    const chunk: [4096]u8 = @splat('a');
+    for (0..4) |_| _ = try s.write(id, &chunk);
+    try say(d, host(1), &.{.ping}, 1200);
+    _ = try d.send(1);
+    try testing.expect(s.path.asked == 1);
+    // Two more questions may follow on a path nobody has measured: their octets stay, and everything else is data.
+    const each = paths.askReserve(s);
+    try testing.expect(each < paths.challenge_size);
+    try testing.expectEqual(2 * each - s.path.overhead, s.path.budget());
+}
+
 test "paths: data leaves room for the challenges that may have to be repeated" {
     // So many are sent there: three where the round trip is known, two where it is not.
     for ([_]Address{ port(1), host(1) }, [_]usize{ 3, 2 }) |a, last| {
@@ -1068,6 +1107,57 @@ test "paths: a client that proves none of its addresses has as long as for the h
         try testing.expect(s.isOver() and s.closed == .path_lost);
         try testing.expectEqual(@as(u64, timeout_ms) * ms, d.now - start);
     }
+}
+
+test "paths: a path lost for want of any proof is counted as a failed one" {
+    // Less than the three probe timeouts a validation takes: only the time for the first proof ends it.
+    var b = try unprovedAnywhere(2000);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try testing.expectEqual(@as(u64, 0), s.stats.paths_failed);
+    try deafSecond(d);
+    try deafSecond(d);
+    try deafSecond(d);
+    try testing.expect(s.isOver() and s.closed == .path_lost);
+    try testing.expectEqual(@as(u64, 1), s.stats.paths_failed);
+}
+
+test "paths: no address is told as proved before the handshake is over, though one has been proved" {
+    // A client knows its server's address from the start, and says so only then too.
+    var first: Bench = try .init(plain, null);
+    defer first.deinit();
+    try testing.expect(first.d.client().provedAddress() == null);
+    var b = try heard(null);
+    defer b.deinit();
+    const d = b.d;
+    try early(d, home, .handshake);
+    const s = d.server();
+    try testing.expect(s.state == .handshaking and s.path.validated);
+    try testing.expect(s.provedAddress() == null);
+    try d.connect();
+    try testing.expectEqual(home, s.provedAddress().?);
+}
+
+test "paths: the answer to a question asked at the address left behind proves that address" {
+    var b = try heard(null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try begunUnproved(d);
+    // It moves on before it has proved anything. Where it began is kept and asked there too.
+    try say(d, port(1), &.{.ping}, 1200);
+    const side = s.side_paths.?;
+    const p = &side.slots[side.fallback.?].?;
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(p.remote.eql(&home) and p.asked == 1 and s.provedAddress() == null);
+    // That answer arrives, whatever way it takes (RFC 9000 §8.2.3); the new address stays unproved.
+    try say(d, port(1), &.{.{ .path_response = paths.challenge(s, p.first_asked) }}, 0);
+    try testing.expect(at(s, port(1)) and !s.path.validated);
+    try testing.expectEqual(home, s.provedAddress().?);
+    // So no time runs out on it any more.
+    try testing.expect(s.prove_by == null);
 }
 
 test "paths: one answer of such a client is enough, and what it does later has its own rules" {
@@ -1848,6 +1938,253 @@ test "migrate: a second one after that does not return to the path that was neve
     try testing.expect(!outcome(c).?.proved);
     try testing.expect(outcome(c) == null);
     try expectOnePath(c);
+}
+
+test "migrate: an attempt given up takes back nothing that went the old way before it" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    _ = try request(d, 100);
+    _ = try d.send(0);
+    try testing.expect(!c.streams.wantsWrite());
+    try c.migrate(d.now, host(0));
+    try testing.expect(c.abandonMigration(d.now));
+    // It may still arrive: it is not sent a second time.
+    try testing.expect(!c.streams.wantsWrite());
+}
+
+test "migrate: again before the proof, nothing of the path in between is kept for the next" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    // As if an acknowledgement had come that way already, and data were under way there.
+    c.recovery.current.rtt.smoothed = 7 * ms;
+    _ = try request(d, 3000);
+    _ = try d.send(0);
+    try testing.expect(c.recovery.current.in_flight > 3000);
+    try c.migrate(d.now, host(1));
+    // RFC 9000 §9.4: round trip and window of a new path, which has nothing under way.
+    try testing.expect(c.recovery.current.rtt.smoothed != 7 * ms);
+    try testing.expectEqual(@as(u64, 0), c.recovery.current.in_flight);
+}
+
+test "migrate: the first datagram of a move acknowledges again what was acknowledged the old way" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    const id = try request(d, 10);
+    try d.settle();
+    _ = try s.write(id, "answer");
+    _ = try d.send(1);
+    try d.deliver(0);
+    d.now += 30 * ms;
+    if (c.nextTimeout()) |t| if (t <= d.now) c.handleTimeout(d.now);
+    _ = try d.send(0);
+    d.lose(1);
+    const lost = s.recovery.spaces[2].next - 1;
+    try testing.expect(s.recovery.largestAcked(.application).? < lost);
+    try c.migrate(d.now, host(0));
+    d.outside = host(0);
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expectEqual(lost, s.recovery.largestAcked(.application).?);
+}
+
+test "migrate: an outcome not taken is gone with the next move, and a failed one is not told as proved" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    d.outside = host(0);
+    try c.migrate(d.now, host(0));
+    try d.settle();
+    // Proved, and nobody has asked. Told now it would say that of the next address.
+    try c.migrate(d.now, host(1));
+    try testing.expect(outcome(c) == null);
+    try deadEnd(d);
+    const got = outcome(c).?;
+    try testing.expect(!got.proved and got.local.eql(&host(0)));
+}
+
+test "migrate: a move begins with datagrams of the smallest size" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    mtu.use(c, 1452);
+    const seen = c.paths_changed;
+    try c.migrate(d.now, host(0));
+    // RFC 9000 §14 and §9.4: nothing is known of the new path. And an endpoint's tables are to look again.
+    try testing.expectEqual(@as(u16, 1200), c.max_datagram);
+    try testing.expect(c.paths_changed != seen);
+}
+
+test "migrate: a server gives nothing up" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try say(d, host(0), &.{.ping}, 1200);
+    try testing.expect(!s.abandonMigration(d.now));
+    try testing.expect(at(s, host(0)) and s.side_paths != null and s.validation.ends_at != null);
+}
+
+test "migrate: without a connection ID left for it the path before is not taken again" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    try replaceIds(d, 4, 4);
+    const id = inUse(c);
+    // RFC 9000 §9.5: not with the one of the new path, and the old one is retired.
+    try testing.expect(!c.abandonMigration(d.now));
+    try testing.expect(c.path.local.eql(&host(0)) and inUse(c) == id and c.side_paths != null);
+}
+
+/// One new connection ID of the server, nothing retired.
+fn oneMoreId(d: *Duo, seq: u8) !void {
+    var cid: [20]u8 = @splat(0xc0 + seq);
+    try d.attack(1, &.{.{ .new_connection_id = .{ .sequence = seq, .retire_prior_to = 0, .cid = cid[0..d.server().local_ids.len], .reset_token = @splat(seq) } }}, .{});
+}
+
+/// The sequence number of the connection ID kept for the path to return to.
+fn keptId(c: *const Connection) u62 {
+    const side = c.side_paths.?;
+    return side.slots[side.fallback.?].?.theirs;
+}
+
+test "migrate: a connection ID that comes later goes to the path before, and to no other" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    // All that there was is retired, and one is left: it is for the path in use.
+    try replaceIds(d, 4, 4);
+    try testing.expect(c.remote_ids.cidOf(keptId(c)) == null);
+    const seen = c.paths_changed;
+    try oneMoreId(d, 5);
+    // The next one is the path's that waits, and a reset may come with its token from now on.
+    try testing.expectEqual(@as(u62, 5), keptId(c));
+    try testing.expect(c.paths_changed != seen);
+    // So it is not there for a third address (RFC 9000 §9.5).
+    try testing.expectError(error.NoConnectionId, c.migrate(d.now, host(1)));
+    try testing.expect(c.abandonMigration(d.now));
+    try testing.expectEqual(@as(u62, 5), inUse(c));
+}
+
+test "migrate: an ID that could not be taken when it came is taken at the return" {
+    for ([_]bool{ true, false }) |by_will| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        unit.drain(c);
+        try c.migrate(d.now, host(0));
+        try replaceIds(d, 4, 4);
+        // So many retirements are unacknowledged that no further ID may be taken into use.
+        const kept = c.remote_ids.retiring;
+        for (&c.remote_ids.retiring, 0..) |*x, i| {
+            if (x.state == .free) x.* = .{ .state = .sent, .seq = 1000 + @as(u62, @intCast(i)) };
+        }
+        try oneMoreId(d, 5);
+        try testing.expect(c.remote_ids.spare() == null and c.remote_ids.cidOf(keptId(c)) == null);
+        // Their acknowledgements come.
+        c.remote_ids.retiring = kept;
+        if (by_will) {
+            try testing.expect(c.abandonMigration(d.now));
+        } else {
+            try deadEnd(d);
+        }
+        try testing.expect(!c.isOver() and c.path.local.eql(&home));
+        try testing.expectEqual(@as(u62, 5), inUse(c));
+    }
+}
+
+/// A packet of the server under the client's connection ID number `seq`.
+fn sayUnder(d: *Duo, seq: u62, frames: []const frame.Frame) !connection.Datagram {
+    const r = &d.server().remote_ids;
+    const now = r.slots[r.current].seq;
+    try testing.expect(r.use(seq));
+    const bytes = try d.forge(1, frames, .{ .pad_to = 100 });
+    try testing.expect(r.use(now));
+    return .{ .local = home, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = bytes };
+}
+
+test "migrate: with one socket, what still comes on the old path leaves it told from the new one" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    const old = inUse(s);
+    try c.migrate(d.now, c.path.local);
+    const side = c.side_paths.?;
+    const p = &side.slots[side.fallback.?].?;
+    try testing.expectEqual(old, p.ours.?);
+    // Something newer that was on its way the old way, and then the question to that path (RFC 9000 §9.3.3).
+    c.receive(d.now, try sayUnder(d, old, &.{.ping}));
+    c.receive(d.now, try sayUnder(d, old, &.{.{ .path_challenge = @splat(7) }}));
+    // The answer is the old path's, so it goes with that path's connection ID (§9.5).
+    try testing.expect(p.answer != null and c.path.answer == null);
+}
+
+test "migrate: a client without a connection ID is asked at two sockets and at one" {
+    for ([_]Address{ host(0), home }) |label| {
+        var b: Bench = try .connected(.{ .world = undefined, .client_cid_len = 0 }, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        unit.drain(c);
+        // Something of the server has come on the path, under the only ID there is.
+        _ = try request(d, 10);
+        try d.settle();
+        try c.migrate(d.now, label);
+        const side = c.side_paths.?;
+        const p = &side.slots[side.fallback.?].?;
+        // The question to the path before comes to its socket, if that is another one.
+        const bytes = try d.forge(1, &.{.{ .path_challenge = @splat(7) }}, .{ .pad_to = 100 });
+        c.receive(d.now, .{ .local = home, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = bytes });
+        if (label.eql(&home)) {
+            // Nothing tells the two apart, and one socket serves both.
+            try testing.expect(c.path.answer != null and p.answer == null);
+        } else {
+            // RFC 9000 §8.2.2: answered where it was asked.
+            try testing.expect(p.answer != null and c.path.answer == null);
+        }
+    }
+}
+
+test "paths: a server answers where it was asked, under whichever of its connection IDs" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const r = &d.client().remote_ids;
+    const old = r.slots[r.current].seq;
+    // The client moves with another ID of ours, and its new address is being proved.
+    try testing.expect(r.use(r.spare().?));
+    try say(d, host(0), &.{.ping}, 1200);
+    try testing.expect(at(s, host(0)) and s.side_paths != null);
+    // A question from there under the ID of before (RFC 9000 §8.2.2): its answer goes there.
+    try testing.expect(r.use(old));
+    try say(d, host(0), &.{.{ .path_challenge = @splat(7) }}, 1200);
+    const side = s.side_paths.?;
+    try testing.expect(s.path.answer != null and side.slots[side.fallback.?].?.answer == null);
 }
 
 test "conn: the spin bit is another one for another connection ID of the peer (RFC 9000 17.4)" {
