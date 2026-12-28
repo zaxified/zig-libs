@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests only: the guards of the events work that a mutation run found unchecked (held listens, the response and SSE writers, the feeder).
 - **2026-12-26** — **SECURITY, fix:** the registry of held `subscriptions/listen` streams (`Listens`) had the same defect as the session registry: a tombstone for every closed stream, so in time each peer without a stream walked the whole table under its lock. It is an array hash map with `swapRemove` now. No API or behaviour change.
 - **2026-12-26** — **SECURITY, fix:** the session registry (by id and by peer handle) grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under its lock, and a stranger can cause it by opening and ending sessions. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-12-25** — **Fix (not in a release yet):** with `post_keepalive`, a cancelation of the request's task that came while it waited for the task that writes the comments was lost.
