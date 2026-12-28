@@ -48,6 +48,7 @@
 //! in-file count means "no branch found", not "the taint never arrived".
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const builtin = @import("builtin");
 const tls13 = @import("root.zig");
 
@@ -317,8 +318,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("valgrind_support={} target={t}\n", .{ builtin.valgrind_support, target });
 
     switch (target) {
-        .ks256 => keySchedule(std.crypto.hash.sha2.Sha256, taint),
-        .ks384 => keySchedule(std.crypto.hash.sha2.Sha384, taint),
+        // `sha2`, as `tlsclient` and `tlsserver` hand it to the schedule.
+        .ks256 => keySchedule(sha2.Sha256, taint),
+        .ks384 => keySchedule(sha2.Sha384, taint),
         .x25519_shared => try kexShared(kex.x25519_group, taint),
         .x25519_server => try kexServer(kex.x25519_group, taint),
         .p256_shared => try kexShared(kex.secp256r1_group, taint),

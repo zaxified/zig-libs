@@ -70,12 +70,6 @@ pub const Error = error{
     KeyMismatch,
 };
 
-/// The burn of `fromPem`'s body: the key DER buffer (16 KiB), PBKDF2 and the
-/// EC public-key derivation for the match check below it. An EC key dirties
-/// 38 KiB in ReleaseFast (2026-12-13) above the `p256` / `p384` frames, which
-/// those modules burn.
-const key_burn = 64 * 1024;
-
 /// The burn of an ML-DSA key's expansion from its seed (std's
 /// `newKeyFromSeed`), per parameter set -- `jwt`'s, measured there
 /// (ReleaseFast, 2026-10-21) on the same std call.
@@ -107,7 +101,7 @@ pub const ClientKeyPair = struct {
     /// Loads into `out`, which must not move afterwards (`clientAuth`
     /// borrows from it). On an error nothing stays allocated.
     pub fn fromPem(out: *ClientKeyPair, gpa: std.mem.Allocator, chain_pem: []const u8, key_text: []const u8, password: ?[]const u8) Error!void {
-        return burn.run(key_burn, Error!void, fromPemBody, .{ out, gpa, chain_pem, key_text, password });
+        return burn.run(burn.key_burn, Error!void, fromPemBody, .{ out, gpa, chain_pem, key_text, password });
     }
 
     fn fromPemBody(out: *ClientKeyPair, gpa: std.mem.Allocator, chain_pem: []const u8, key_text: []const u8, password: ?[]const u8) Error!void {
@@ -450,6 +444,7 @@ const DerBuf = @import("testkit").der.Buf(16384);
 
 const mldsa44_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
 const mldsa65_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+const mldsa87_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
 
 /// A certificate (v3, no extensions) for the key `key_bits` under the
 /// algorithm `oid`; the signature is a placeholder, loading does not check it.
@@ -621,6 +616,71 @@ test "STACKPROBE: ClientKeyPair.fromPem leaves no EC scalar on the dead stack" {
         _ = try P.run("fromPem " ++ curve ++ " DER", S.load, .{ chain, der }, &.{der[at..][0..n]}, .{});
         _ = try P.run("fromPem " ++ curve ++ " PEM", S.load, .{ chain, pem_text }, &.{der[at..][0..n]}, .{});
     }
+}
+
+// ReleaseSafe's frames are far deeper than the other modes' (an EC scalar was
+// left below a 64 KiB burn there, 2026-12-28), so this runs there too, with
+// the burn as shipped and cut to four fifths (reach * 5 <= burn * 4).
+test "STACKPROBE: key_burn covers every key kind of fromPem with a quarter to spare" {
+    if (@import("builtin").mode == .debug) return error.SkipZigTest;
+    const sp = @import("testkit").stackprobe;
+    // Past the deepest ML-DSA expansion burn (1280 KiB).
+    const P = sp.Probe(.{ .window = 1536 * 1024, .repeats = 1 });
+    const S = struct {
+        var pair: ClientKeyPair = undefined;
+        fn load(chain: []const u8, key: []const u8, password: ?[]const u8) void {
+            ClientKeyPair.fromPem(&pair, std.heap.page_allocator, chain, key, password) catch unreachable; // global-alloc-ok: freed by the line below
+            pair.deinit(std.heap.page_allocator); // global-alloc-ok: the fixture above
+        }
+    };
+    const p256_der = @embedFile("testdata/client-p256.key.der");
+    var prng: std.Random.DefaultPrng = .init(7);
+    var enc_buf: [4096]u8 = undefined;
+    const enc_pem = try keycodec.writeEncryptedPrivateKeyPem(&enc_buf, try keycodec.parsePrivateKeyDer(p256_der), "s3cret", prng.random(), .{});
+    var pem_buf: [3][1024]u8 = undefined;
+    const Case = struct { name: []const u8, chain: []const u8, key: []const u8, password: ?[]const u8 = null, secret: []const u8 };
+    const p384_der = @embedFile("testdata/client-p384.key.der");
+    const ed_der = @embedFile("testdata/client-ed25519.key.der");
+    const p256_scalar = p256_der[std.mem.find(u8, p256_der, &.{ 0x02, 0x01, 0x01, 0x04, 32 }).? + 5 ..][0..32];
+    const p384_scalar = p384_der[std.mem.find(u8, p384_der, &.{ 0x02, 0x01, 0x01, 0x04, 48 }).? + 5 ..][0..48];
+    // RSA: the last octets of the DER are the CRT coefficient's.
+    var rsa_buf: [4096]u8 = undefined;
+    var rsa_it: keycodec.pem.Iterator = .init(@embedFile("testdata/client-rsa.key.pem"));
+    const rsa_der = try (try rsa_it.next()).?.decode(&rsa_buf);
+    var mldsa_cert: [2]DerBuf = .{ .{}, .{} };
+    var mldsa_pem: [2][12 * 1024]u8 = undefined;
+    var mldsa_key: [2]DerBuf = .{ .{}, .{} };
+    const seed: [32]u8 = .{ 0x6d, 0x6c, 0x2d, 0x64, 0x73, 0x61, 0x20, 0x70, 0x72, 0x6f, 0x62, 0x65, 0x20, 0x73, 0x65, 0x65, 0x64, 0x20, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45 };
+    var cases: [8]Case = .{
+        .{ .name = "p256 DER", .chain = @embedFile("testdata/client-p256.pem"), .key = p256_der, .secret = p256_scalar },
+        .{ .name = "p256 PEM", .chain = @embedFile("testdata/client-p256.pem"), .key = derToPem(&pem_buf[0], "EC PRIVATE KEY", p256_der), .secret = p256_scalar },
+        .{ .name = "p256 encrypted", .chain = @embedFile("testdata/client-p256.pem"), .key = enc_pem, .password = "s3cret", .secret = p256_scalar },
+        .{ .name = "p384 PEM", .chain = @embedFile("testdata/client-p384.pem"), .key = derToPem(&pem_buf[1], "EC PRIVATE KEY", p384_der), .secret = p384_scalar },
+        .{ .name = "ed25519 PEM", .chain = @embedFile("testdata/client-ed25519.pem"), .key = derToPem(&pem_buf[2], "PRIVATE KEY", ed_der), .secret = ed_der[ed_der.len - 32 ..] },
+        .{ .name = "rsa PEM", .chain = @embedFile("testdata/client-rsa.pem"), .key = @embedFile("testdata/client-rsa.key.pem"), .secret = rsa_der[rsa_der.len - 64 ..] },
+        undefined,
+        undefined,
+    };
+    // ML-DSA: the smallest and the largest set (seed form, RFC 9881).
+    inline for (.{ .{ 6, MlDsa44, mldsa44_oid, "mldsa44" }, .{ 7, MlDsa87, mldsa87_oid, "mldsa87" } }, 0..) |m, i| {
+        const pk = m[1].newKeyFromSeed(&seed).pk.toBytes();
+        const oid = m[2];
+        const chain = derToPem(&mldsa_pem[i], "CERTIFICATE", mldsaCertDer(&mldsa_cert[i], &oid, &pk));
+        const key = mldsaKeyDer(&mldsa_key[i], &oid, &seed, "");
+        cases[m[0]] = .{ .name = m[3], .chain = chain, .key = key, .secret = &seed };
+    }
+    defer burn.probe_four_fifths = false;
+    var failed: usize = 0;
+    for ([_]bool{ false, true }) |short| {
+        burn.probe_four_fifths = short;
+        for (cases) |c| {
+            _ = P.run("fromPem", S.load, .{ c.chain, c.key, c.password }, &.{c.secret}, .{}) catch {
+                std.debug.print("    the case above: {s}, burn {s}\n", .{ c.name, if (short) "four fifths" else "as shipped" });
+                failed += 1;
+            };
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failed);
 }
 
 test "mutation 2026-12-15: ecMatches refuses a leaf with no named curve, a point off the curve and a scalar that is no key, each with its own error" {

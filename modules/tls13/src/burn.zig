@@ -30,9 +30,13 @@ pub noinline fn stack(comptime n: usize) void {
 /// only pointers and public values, never a secret by value.
 pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args: anytype) R {
     const r: R = @call(.never_inline, f, args);
-    stack(n);
+    if (@import("builtin").is_test and n == kex_hybrid_burn and probe_four_fifths) stack(n / 5 * 4) else stack(n);
     return r;
 }
+
+/// Test builds only (`stackprobe_test.zig`): `run` clears four fifths of
+/// `kex_hybrid_burn`, so residue below that means less than a quarter to spare.
+pub var probe_four_fifths = false;
 
 /// `keyschedule` building blocks: HKDF-Expand / Extract / HMAC with a
 /// handful of 32..48-byte locals, ~15 per handshake. Deepest 3.1 KiB
@@ -94,12 +98,14 @@ pub const kex_p256_burn = 4 * 1024;
 /// secp384r1: 1.6 / 2.0 / 0.2 KiB.
 pub const kex_p384_burn = 4 * 1024;
 /// X25519MLKEM768 (ML-KEM-768 keygen / encaps / decaps plus X25519). `mlkem`
-/// burns its own frames; the ones of this module above them hold secrets down
-/// to 29.9 KiB (`generate`), 15.9 (`serverExchange`), 36.6 (`sharedSecret`)
-/// and 28.5 (`expand`), and nothing below them does (x86_64 ReleaseFast and
-/// ReleaseSafe, `stackprobe_test.zig` with this burn at 1 KiB, 2026-12-28;
-/// ReleaseSmall 28.5 at the deepest); 1.5x. Not measured on another CPU: there
-/// the burn stays the one of std's ML-KEM, 57-91 KiB deep.
+/// burns its own frames; the ones of this module above them hold secrets, and
+/// nothing below them does. Counted from where this burn starts (x86_64,
+/// 2026-12-28): 35.6 KiB at the deepest (`sharedSecret`, ReleaseFast and
+/// ReleaseSafe), 30 KiB or less in `generate`, `serverExchange` (a refused
+/// share included) and `expand`; ReleaseSmall stays below that. 1.57x, and
+/// `stackprobe_test.zig` fails when less than a quarter is left to spare. Not
+/// measured on another CPU: there the burn stays the one of std's ML-KEM,
+/// 57-91 KiB deep.
 pub const kex_hybrid_burn = if (@import("builtin").cpu.arch == .x86_64) 56 * 1024 else 160 * 1024;
 /// MLKEM1024 (ML-KEM-1024 keygen / encaps / decaps): 98.4 / 78.1 / 137.2 KiB
 /// measured with std's ML-KEM; the probe is clean with `mlkem` too (2026-11-01).

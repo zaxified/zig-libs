@@ -282,8 +282,9 @@ verified for it when the entry says along which path they were (`ClientSession.p
   constraints or key usages.
 
 Everything else `x509.verifyChain` judges is a function of the path's own octets. The recorded path is judged by
-itself: where the anchors changed, the full search may find another one first and refuse on that one's name
-constraints (it does not try the next), while the recorded one is valid; it is offered then. When one of the two fails, or the
+itself, and the full search goes on past a path it refuses, so both find a session valid while some path is,
+within the search's bounds: where the anchors changed, the full search could use up its budget on other paths
+before it reaches the recorded one, which is offered then. When one of the two fails, or the
 entry has no record (filled by hand), the chain is verified in full, as every offer did before 2026-12-28, and a
 success rewrites the record; a failure ends the session. The host name and the kind of verification are asked
 either way. Under `.self_signed` the path is the leaf alone. Go does the same (`anyValidVerifiedChain`: dates of

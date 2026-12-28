@@ -72,6 +72,40 @@ test "STACKPROBE: no ephemeral or shared secret residue after any kex entry poin
     try probeGroup("ffdhe8192", kex.ffdhe8192_group);
 }
 
+// ── the margin of `burn.kex_hybrid_burn` ─────────────────────────────────
+
+const burn = @import("burn.zig");
+const builtin = @import("builtin");
+
+// The probe above goes red only once the burn is shorter than what it has to
+// cover. This one asks for the margin: with the burn cut to four fifths there
+// must still be nothing below it, i.e. reach * 5 <= burn * 4, both counted
+// from where the burn starts. ReleaseSafe too; Debug frames are not shipped.
+test "STACKPROBE: kex_hybrid_burn covers the reach with a quarter to spare" {
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    const g = kex.x25519_mlkem768_group;
+    csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x5c)));
+    const rnd = csprng.random();
+    burn.probe_four_fifths = true;
+    defer burn.probe_four_fifths = false;
+    var exp: kex.Expanded = .none;
+    defer exp.wipe();
+    _ = try P.run("margin generate", kex.generate, .{ g, rnd, &client }, &.{}, .{});
+    _ = try P.run("margin generateExpanded", kex.generateExpanded, .{ g, rnd, &client, &exp }, &.{}, .{});
+    const secret = client.secret[0..kex.scalarLen(g)];
+    _ = try P.run("margin serverExchange", kex.serverExchange, .{ g, client.public[0..client.public_len], rnd, &ex }, &.{}, .{});
+    _ = try P.run("margin sharedSecret", kex.sharedSecret, .{ g, secret, ex.public[0..ex.public_len], &shared }, &.{}, .{});
+    _ = try P.run("margin sharedSecretExpanded", kex.sharedSecretExpanded, .{ g, secret, &exp, ex.public[0..ex.public_len], &shared }, &.{}, .{});
+    var exp2: kex.Expanded = .none;
+    defer exp2.wipe();
+    _ = try P.run("margin expand", kex.expand, .{ g, secret, &exp2 }, &.{}, .{});
+    // A client share whose ML-KEM key is refused: the error path goes deeper.
+    var bad = client.public;
+    @memset(bad[0..3], 0xff); // coefficients over q
+    try std.testing.expect(std.meta.isError(kex.serverExchange(g, bad[0..client.public_len], rnd, &ex)));
+    _ = try P.run("margin serverExchange refused", kex.serverExchange, .{ g, bad[0..client.public_len], rnd, &ex }, &.{}, .{});
+}
+
 // ── certverify: P-521 and ML-DSA (their burns are this module's own) ─────
 
 const certverify = @import("certverify.zig");

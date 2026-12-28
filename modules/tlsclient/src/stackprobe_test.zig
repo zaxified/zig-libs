@@ -920,7 +920,7 @@ fn quicAddSecrets(n: *Needles, c: *const quic.QuicClient, L: usize) void {
     }
 }
 
-fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, comptime mode: enum { plain, resumed, ech, remade }, ci: u8) !usize {
+fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, comptime mode: enum { plain, resumed, ech, remade, retried, refused }, ci: u8) !usize {
     const gpa = std.testing.allocator;
     const L: usize = if (suite == .AES_256_GCM_SHA384) 48 else 32;
     const w: *quic_test.World = try .create(gpa);
@@ -945,6 +945,13 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
     // one's decapsulation key is generated again when the server picks it.
     q_opts.groups = if (mode == .remade) &.{ group, Client.mlkem1024 } else &.{group};
     q_opts.key_share_groups = q_opts.groups;
+    // `retried`: the only share offered is of a group the server does not take,
+    // so it asks for one of `group` with a HelloRetryRequest.
+    if (mode == .retried) {
+        const other: tls.NamedGroup = if (group == .x25519) .secp256r1 else .x25519;
+        q_opts.groups = &.{ other, group };
+        q_opts.key_share_groups = &.{other};
+    }
     q_opts.early_data = true;
     q_cache = .init(&q_storage, null);
     q_opts.session_cache = &q_cache;
@@ -983,10 +990,38 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
         _ = try p.server.quicFeed(.initial, h);
         q_client.discardOutput(h.len);
 
+        if (mode == .retried) {
+            const hrr = p.server.quicOutput().?.data;
+            quicSave(.initial, hrr);
+            p.server.discardOutput(hrr.len);
+            callQuicFeed();
+            try std.testing.expectEqual(@as(?anyerror, null), q_err);
+            try std.testing.expect(q_client.retried);
+            n.sort();
+            bad += try runProbe("QuicClient.feed HelloRetryRequest " ++ what, callQuicFeed, &n);
+            const second = q_client.output().?.data;
+            _ = try p.server.quicFeed(.initial, second);
+            q_client.discardOutput(second.len);
+        }
+
         // ServerHello: the needles are the secrets it brings.
         const sh = p.server.quicOutput().?.data;
         quicSave(.initial, sh);
         p.server.discardOutput(sh.len);
+        if (mode == .refused) {
+            // A share the client refuses: a low-order X25519 point, or a
+            // P-256 / P-384 point off the curve.
+            const share: []u8 = @constCast(quicShare(q_msg[0..q_msg_len]));
+            switch (group) {
+                .x25519, .x25519_ml_kem768 => @memset(share[share.len - 32 ..], 0),
+                else => share[share.len - 1] ^= 1,
+            }
+            callQuicFeed();
+            try std.testing.expect(q_err != null);
+            n.sort();
+            bad += try runProbe("QuicClient.feed refused share " ++ what, callQuicFeed, &n);
+            break;
+        }
         const saved_seed = q_client.seed;
         {
             // The shared secret, by the same functions, off the measured call.
@@ -1017,7 +1052,9 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
         try std.testing.expect((q_client.output().?.data.len > 300) != q_client.didResume());
         quicAddSecrets(&n, &q_client, L);
         if (round == 0 or mode == .resumed) n.addBoth("resumption", q_storage[0].resumption_secret[0..L]);
-        if (measured) {
+        // The margin test is about the hello's burn alone.
+        const late = measured and !quic_burn.probe_four_fifths;
+        if (late) {
             n.sort();
             bad += try runProbe("QuicClient.feed Finished " ++ what, callQuicFeed, &n);
             bad += try runProbe("QuicClient.exportKeyingMaterial " ++ what, callQuicExport, &n);
@@ -1032,7 +1069,7 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
         callQuicFeed();
         try std.testing.expectEqual(@as(?anyerror, null), q_err);
         n.addBoth("psk", q_storage[0].psk[0..L]);
-        if (measured) {
+        if (late) {
             n.sort();
             bad += try runProbe("QuicClient.feed NewSessionTicket " ++ what, callQuicFeed, &n);
         }
@@ -1080,7 +1117,42 @@ test "STACKPROBE: no secret on the dead stack after QuicClient's calls -- hello,
     bad += try quicCase(.secp384r1, .AES_256_GCM_SHA384, .resumed, ci + 1);
     bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .ech, ci + 2);
     bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .remade, ci + 3);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .retried, ci + 4);
+    bad += try quicCase(.secp384r1, .AES_256_GCM_SHA384, .retried, ci + 5);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .refused, ci + 6);
+    bad += try quicCase(.secp256r1, .AES_128_GCM_SHA256, .refused, ci + 7);
     try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+const quic_burn = @import("burn.zig");
+
+// The probe above goes red only once the burn is shorter than what it has to
+// cover. This one asks for the margin: with `quic_hello_burn` cut to four
+// fifths there must still be nothing below it in `initInto` or a `feed` of a
+// ServerHello or HelloRetryRequest, i.e. reach * 5 <= burn * 4, both counted
+// from where the burn starts. ReleaseSafe too; Debug frames are not shipped.
+test "STACKPROBE: quic_hello_burn covers the reach with a quarter to spare" {
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    const before = residue_failures;
+    // Judged here, not again by the residue rule's own test below.
+    defer residue_failures = before;
+    quic_burn.probe_four_fifths = true;
+    defer quic_burn.probe_four_fifths = false;
+    var bad: usize = 0;
+    var ci: u8 = 96;
+    inline for (.{ .x25519_ml_kem768, .x25519, .secp256r1, .secp384r1, Client.secp256r1_mlkem768, Client.secp384r1_mlkem1024, Client.mlkem1024, .secp521r1 }) |g| {
+        bad += try quicCase(g, .AES_256_GCM_SHA384, .plain, ci);
+        ci += 1;
+    }
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .resumed, ci);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .ech, ci + 1);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .remade, ci + 2);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .retried, ci + 3);
+    bad += try quicCase(.secp384r1, .AES_256_GCM_SHA384, .retried, ci + 4);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .refused, ci + 5);
+    bad += try quicCase(.secp256r1, .AES_128_GCM_SHA256, .refused, ci + 6);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+    try std.testing.expectEqual(before, residue_failures);
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
