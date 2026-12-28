@@ -183,6 +183,9 @@ None open.
 
 ## Roadmap
 
+- **A handler's 1xx as the final status is recorded.** `http` answers 500 in its place (a 1xx is no final answer) and the record keeps
+  the 199, so a repeated request gets a 500 as well, by the same rule. Decide whether such an answer should not be recorded at all; the
+  test "capture: a 1xx answer declaring a length …" pins today's behaviour. Found 2026-12-24.
 - **A bundled backend shared between hosts** — over a network key-value or SQL store, closing the first-flight race across machines (`KvBackend` already closes it across processes on one host, through `kv`'s cross-process lock). Today: implement `Backend` over the shared store (contract on the type; `lease_ns` for crashed holders). Size: weeks — zig-libs has no network key-value or SQL client yet, so it needs a new store module (a client with an atomic set-if-absent and a lease) before the backend is a few hundred lines. Fits §2.
 
 ## Anchoring
