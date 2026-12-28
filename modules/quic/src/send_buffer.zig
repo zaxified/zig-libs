@@ -45,6 +45,8 @@ pub const SendBuffer = struct {
     /// its tail even with borrowed pieces in between.
     open: ?[*]u8 = null,
     open_used: u32 = 0,
+    /// The piece `copyOut` ended in, or any number: what is sent next lies there or in the one behind it.
+    near: u32 = 0,
     /// Where new data starts: everything below was sent at least once.
     sent: u64 = 0,
     /// What was written.
@@ -126,6 +128,7 @@ pub const SendBuffer = struct {
             const p = b.pieces.at(0).*;
             if (p.offset + p.len > below) break;
             b.pieces.popFront(pool);
+            b.near -|= 1;
             if (p.owned) {
                 freed += @intCast(p.len);
                 // A chunk goes with the piece at its end, or, while it is being filled, with the
@@ -176,15 +179,9 @@ pub const SendBuffer = struct {
     }
 
     /// The octets of `[offset, offset + out.len)`, which lie between `base` and `end`.
-    pub fn copyOut(b: *const SendBuffer, offset: u64, out: []u8) void {
+    pub fn copyOut(b: *SendBuffer, offset: u64, out: []u8) void {
         if (out.len == 0) return;
-        var lo: u32 = 0;
-        var hi: u32 = b.pieces.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const p = b.pieces.at(mid);
-            if (p.offset + p.len <= offset) lo = mid + 1 else hi = mid;
-        }
+        var lo = b.pieceOf(offset);
         var at = offset;
         var done: usize = 0;
         while (done < out.len) : (lo += 1) {
@@ -195,6 +192,25 @@ pub const SendBuffer = struct {
             done += n;
             at += n;
         }
+        b.near = lo - 1;
+    }
+
+    /// Where the piece with the octet at `offset` is.
+    fn pieceOf(b: *const SendBuffer, offset: u64) u32 {
+        for (0..2) |i| {
+            const at = b.near +| @as(u32, @intCast(i));
+            if (at >= b.pieces.len) break;
+            const p = b.pieces.at(at);
+            if (p.offset <= offset and offset - p.offset < p.len) return at;
+        }
+        var lo: u32 = 0;
+        var hi: u32 = b.pieces.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const p = b.pieces.at(mid);
+            if (p.offset + p.len <= offset) lo = mid + 1 else hi = mid;
+        }
+        return lo;
     }
 
     /// Records that `n`, as `next` gave it or a prefix of it without the FIN, went out.

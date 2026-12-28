@@ -6875,3 +6875,180 @@ test "OutOfMemory reading the hosts file is passed on, not taken for no file" {
     defer r.deinit();
     try testing.expectError(error.OutOfMemory, r.readHosts());
 }
+
+/// Answers every A with 127.0.0.1 and every AAAA with ::1, until idle. An AAAA
+/// query that carries an OPT record is answered FORMERR when `aaaa_no_edns`.
+/// Ends on `stop`; the idle bound only keeps a failing test from hanging.
+const LoopbackStub = struct {
+    io: std.Io,
+    sock: net.Socket,
+    aaaa_no_edns: bool = false,
+
+    fn stop(st: *LoopbackStub) void {
+        st.sock.send(st.io, &st.sock.address, "x") catch {};
+    }
+
+    fn run(st: *LoopbackStub) void {
+        st.serve() catch |err| std.debug.print("LoopbackStub: {t}\n", .{err});
+    }
+
+    fn serve(st: *LoopbackStub) !void {
+        var rbuf: [message.max_query_len]u8 = undefined;
+        while (true) {
+            const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const inc = st.sock.receiveTimeout(st.io, &rbuf, t.toDeadline(st.io)) catch |err| switch (err) {
+                error.Timeout => return,
+                else => |e| return e,
+            };
+            const q = inc.data;
+            if (q.len < message.header_len) return;
+            const qlen = EchoStub.questionLen(q[message.header_len..]);
+            const question = q[message.header_len..][0..qlen];
+            const aaaa = std.mem.readInt(u16, question[qlen - 4 ..][0..2], .big) == 28;
+            const has_opt = std.mem.readInt(u16, q[10..12], .big) > 0;
+            const rr_a = "\xc0\x0c" ++ "\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" ++ "\x7f\x00\x00\x01";
+            const rr_aaaa = "\xc0\x0c" ++ "\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10" ++ @as([15]u8, @splat(0)) ++ "\x01";
+            var out: [512]u8 = undefined;
+            const resp = if (aaaa and has_opt and st.aaaa_no_edns)
+                stubResponse(&out, q, 0x8181, question, "", 0)
+            else
+                stubResponse(&out, q, 0x8180, question, if (aaaa) rr_aaaa else rr_a, 1);
+            try st.sock.send(st.io, &inc.from, resp);
+        }
+    }
+};
+
+test "lookupIp: what the parallel AAAA query learned is kept -- EDNS refusal, rotation -- and both share one per-server state" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var stub: LoopbackStub = .{ .io = io, .sock = addr.bind(io, .{ .mode = .dgram }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err}), .aaaa_no_edns = true };
+    defer stub.sock.close(io);
+    var fut = try io.concurrent(LoopbackStub.run, .{&stub});
+    defer fut.await(io);
+    defer stub.stop();
+
+    const twice = [_]netaddr.Ip{ .{ .v4 = .{ 127, 0, 0, 1 } }, .{ .v4 = .{ 127, 0, 0, 1 } } };
+    // `server_metrics` needs state on the heap: a copy that made its own would leak it.
+    var r = Resolver.init(io, testing.allocator, .{ .servers = &twice, .port = stub.sock.address.getPort(), .timeout_ms = 1500, .attempts = 1, .use_hosts = false, .use_search = false, .rotate = true, .server_metrics = true });
+    defer r.deinit();
+    var found = try r.lookupIp("example.com.");
+    defer found.deinit();
+    try testing.expectEqual(@as(usize, 2), found.items.len);
+    // RFC 6724: ::1 sorts before 127.0.0.1, though the A answer is taken first.
+    if (builtin.os.tag == .linux) try testing.expect(found.items[0] == .v6);
+    try testing.expect(r.refusedEdns(twice[0]));
+    // A took server 0, AAAA server 1: the next query starts after both.
+    try testing.expectEqual(@as(usize, 2), r.rotate_next);
+}
+
+test "lookupIp: resolv.conf ndots decides the order; an answer for one family alone carries no refresh detail" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var stub: LoopbackStub = .{ .io = io, .sock = addr.bind(io, .{ .mode = .dgram }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err}) };
+    defer stub.sock.close(io);
+    var fut = try io.concurrent(LoopbackStub.run, .{&stub});
+    defer fut.await(io);
+    defer stub.stop();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "resolv.conf", .data = "search test\noptions ndots:3\n" });
+    var pbuf: [256]u8 = undefined;
+    const path = try std.mem.print(&pbuf, ".zig-cache/tmp/{s}/resolv.conf", .{&tmp.sub_path});
+    for ([_]Family{ .v4, .v6 }) |family| {
+        var r = Resolver.init(io, testing.allocator, .{ .servers = &loopback_servers, .resolv_conf_path = path, .port = stub.sock.address.getPort(), .timeout_ms = 1500, .attempts = 1, .use_hosts = false, .family = family });
+        defer r.deinit();
+        var found = try r.lookupIp("a.b");
+        defer found.deinit();
+        try testing.expectEqual(@as(usize, 1), found.items.len);
+        try testing.expectEqualStrings("a.b.test", found.canonical.?);
+        try testing.expectEqual(@as(?[]const u8, null), found.detail.candidate);
+    }
+}
+
+test "ensureConfig: OutOfMemory reading resolv.conf is passed on, not read as an empty file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "resolv.conf", .data = "nameserver 192.0.2.1\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const conf = try std.mem.print(&buf, ".zig-cache/tmp/{s}/resolv.conf", .{&tmp.sub_path});
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var r = Resolver.init(testing.io, failing.allocator(), .{ .resolv_conf_path = conf });
+    defer r.deinit();
+    try testing.expectError(error.OutOfMemory, r.ensureConfig());
+    try testing.expect(r.conf == null);
+}
+
+test "refreshConfig: the interval counts from the last look, the first read included" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "resolv.conf", .data = "nameserver 192.0.2.1\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const conf = try std.mem.print(&buf, ".zig-cache/tmp/{s}/resolv.conf", .{&tmp.sub_path});
+    var r = Resolver.init(io, testing.allocator, .{ .resolv_conf_path = conf, .resolv_conf_recheck_ms = 3_600_000 });
+    defer r.deinit();
+    try r.ensureConfig();
+    // Just read: a changed file is not looked at yet.
+    try tmp.dir.writeFile(io, .{ .sub_path = "resolv.conf", .data = "nameserver 192.0.2.2\nnameserver 192.0.2.3\n" });
+    r.refreshConfig();
+    try testing.expect(r.conf != null);
+    // An interval ago: it is looked at, and dropped as changed.
+    const long_ago = std.Io.Clock.Timestamp.now(io, .awake).subDuration(.{ .raw = .fromSeconds(7200), .clock = .awake });
+    r.conf_checked = long_ago;
+    r.refreshConfig();
+    try testing.expect(r.conf == null);
+    // Unchanged after an interval: the look itself starts the next one.
+    try r.ensureConfig();
+    r.conf_checked = long_ago;
+    r.refreshConfig();
+    try testing.expect(r.conf != null);
+    try testing.expect(r.conf_checked.?.raw.nanoseconds > long_ago.raw.nanoseconds);
+}
+
+test "DoT: without verification no trust anchors are loaded by a lookup" {
+    if (!dot_enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var rig: DotRig = undefined;
+    try rig.init(io, .answer, null, .insecure_no_verify);
+    defer rig.deinit(io);
+    var fut = try io.concurrent(DotStub.run, .{&rig.stub});
+    defer fut.await(io);
+    rig.r.dot_ca.scanned = false;
+    rig.r.options.family = .v4;
+    var found = try rig.r.lookupIp("example.com");
+    defer found.deinit();
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+    try testing.expect(!rig.r.dot_ca.scanned);
+}
+
+test "DoT: a cancel while the trust anchors load or the key material is drawn is Canceled, not TlsFailed" {
+    if (!dot_enabled) return error.SkipZigTest;
+    const Body = struct {
+        fn anchors(on: std.Io) !void {
+            var r = Resolver.init(on, testing.allocator, .{ .servers = &loopback_servers, .transport = .tls, .tls_server_name = "localhost", .use_hosts = false, .use_search = false });
+            defer r.deinit();
+            try testing.expectError(error.Canceled, r.lookupIp("example.com"));
+        }
+        fn entropy(on: std.Io) !void {
+            var rig: DotRig = undefined;
+            try rig.init(testing.io, .answer, null, .insecure_no_verify);
+            defer rig.deinit(testing.io);
+            rig.r.io = on;
+            defer rig.r.io = testing.io;
+            // `dotConnect` itself: a query runs it on a task of its own, where the
+            // simulated cancel cannot arrive.
+            try testing.expectError(error.Canceled, rig.r.dotConnect(loopback_servers[0]));
+        }
+    };
+    const Open = testkit.cancel.At("dirOpenFile");
+    const Random = testkit.cancel.At("randomSecure");
+    try Open.arrivesAt(0, true, Body.anchors, .{Open.io()});
+    try Random.arrivesAt(0, true, Body.entropy, .{Random.io()});
+}

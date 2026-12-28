@@ -148,6 +148,9 @@ test "received numbers against a bit per number" {
             if (verdict != .new) continue;
             seen[pn] = true;
             newest = @max(newest, pn);
+            // A frame now and then: it moves `solid`, which must not change what the bits say.
+            var buf: [400]u8 = undefined;
+            if (rand.uintLessThan(u8, 4) == 0) _ = t.write(step, 0, &buf).?;
             // The ranges say what was seen, whole and in order.
             var it = t.ranges();
             var n: usize = newest + 1;
@@ -178,6 +181,22 @@ test "received numbers: a step forward forgets what falls out, a jump everything
     try expectRanges(&t, &.{.{ 1 << 50, 1 << 50 }});
     try testing.expectEqual(.new, t.received(0, (1 << 50) - 192, false, .not_ect));
     try testing.expectEqual(.too_old, t.received(0, (1 << 50) - 193, false, .not_ect));
+}
+
+test "received numbers: 65,536 in a row and no frame, then a hole" {
+    var t: AckTracker = .init(25 * ms);
+    // As many as `solid` and `eliciting` cannot count.
+    for (0..1 << 16) |pn| try testing.expectEqual(.new, t.received(0, @intCast(pn), true, .not_ect));
+    try testing.expectEqual(@as(u16, std.math.maxInt(u16)), t.eliciting);
+    try expectRanges(&t, &.{.{ t.bottom(), 65_535 }});
+    try testing.expectEqual(.new, t.received(0, 65_537, true, .not_ect));
+    var buf: [100]u8 = undefined;
+    _ = t.write(0, 0, &buf).?;
+    const p = try frame.parse(&buf);
+    var it = p.frame.ack.ranges();
+    try testing.expectEqual(Range{ .smallest = 65_537, .largest = 65_537 }, it.next().?);
+    try testing.expectEqual(Range{ .smallest = t.bottom(), .largest = 65_535 }, it.next().?);
+    try testing.expectEqual(null, it.next());
 }
 
 test "received numbers: both ends of the number space" {

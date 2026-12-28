@@ -108,6 +108,7 @@ test {
     _ = @import("params_test.zig");
     _ = @import("vectors_test.zig");
     _ = @import("buffers_test.zig");
+    _ = @import("burn_test.zig");
     _ = @import("streams_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("streams_fuzz_test.zig");

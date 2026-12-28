@@ -614,7 +614,7 @@ pub const Endpoint = struct {
         var key: keyedhash.Key = undefined;
         defer std.crypto.secureZero(u8, &key.bytes);
         e.draw(&key.bytes);
-        e.routes = try .init(gpa, @as(usize, n) * each + waiting_n, key);
+        try e.routes.init(gpa, @as(usize, n) * each + waiting_n, &key);
         e.draw(&e.own_token);
         e.draw(&e.own_reset);
         e.pool = .init(e.count.allocator(), cfg.pool);

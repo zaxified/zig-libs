@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests only, added by a mutation run over the code changed since the last one.
 - **2026-12-26** — **SECURITY, fix:** the subscription tries and the Shared Subscription table grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under the broker's lock, and a stranger can cause it by subscribing and unsubscribing. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-12-25** — **Fix:** a cancel of `TcpServer.serve` while it waited for the connections after `shutdown` was swallowed: `serve` returned success, and a connection whose cancel request a write had used up read again, so the wait might not end. Both waits now end the connections in one place and return `error.Canceled`.
 - **2026-12-25** — **Fix, BREAKING (error set):** a cancel of the task in `TcpServer.serve` now ends it: the connections are ended and `error.Canceled` returned, so an exhaustive `switch` over `serve`'s errors needs that arm. Before, the accept's `Canceled` was taken for a transient accept failure: the server backed off and went on accepting, and the cancel never finished. `shutdown` is unchanged. Since release `2026-08-14`.

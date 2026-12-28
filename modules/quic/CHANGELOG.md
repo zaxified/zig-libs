@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix**, `quic.Endpoint`: built for size (ReleaseSmall), `init` left the seed of its generator and the key that names connections on the stack below it. The clearing behind each draw is 3 KiB there, not 1, and that key is handed over by pointer. Other builds left nothing.
+- **2026-12-28** — **Performance:** a packet takes the record of its frames in registers, not from memory just written: up to 0.9 % fewer cycles.
+- **2026-12-28** — **Performance:** an ACK frame is written without reading the bits of its first range again, up to 128 words each time: about 3 % fewer cycles for requests with small answers.
+- **2026-12-28** — **Performance:** the flags of a stream are changed together where one change was read back at once: 0.8 to 1.4 % fewer cycles for requests with small answers.
+- **2026-12-28** — **Performance:** `recv_buffer.RecvBuffer` divides by the chunk size only when octets are not for its last chunk: 0.4 to 1.3 % fewer cycles for larger transfers.
+- **2026-12-28** — **CHANGED, Performance:** `send_buffer.SendBuffer.copyOut` takes a `*SendBuffer`, not a `*const` one: it begins to look at the piece it stopped at last. Up to 2.4 % fewer cycles with much data waiting.
+- **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time (`quic-crypto` too): 1.4 to 2.9 % fewer cycles. As much is cleared as before, in the same place, in each optimized mode: `burn_test.zig` looks, on a stack of its own.
+- **2026-12-28** — **Performance:** varints and packet numbers are written and read with one access of their width, not octet by octet through a buffer: a transfer costs 1.5 to 2.8 % fewer cycles. The octets are the same.
 - **2026-12-28** — **BEHAVIOURAL**, `quic.Endpoint`: `Config.retries_per_second` is 100,000 by default (was 10,000), more than one worker gets done. In a flood of first packets every new client shares that number with the flood: with a
   server of two workers, always asking for a Retry, and 71,000 datagrams a second one of five honest clients ran out of its 5 s and others waited for up to 3 s; without the limit all five were served in 100 ms at 85,000 a second.
 - **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: where `Config.connection.grease` is on (the default), a packet with a short header for a connection that is no more is answered with a stateless reset also when its

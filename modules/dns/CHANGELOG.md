@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests only, added by a mutation run over the code changed since the last one.
 - **2026-12-26** — **SECURITY, fix, ADDITIVE:** `CachingResolver` hashed names with std's Wyhash under seed 0, so names built to collide made every lookup walk all of them (up to `max_entries`), under the mutex. Both name tables (cache and lookups in flight) are keyed SipHash now (`keyedhash`, new dependency). New `Options.hash_key` (`?keyedhash.Key`); null draws one from the cache's `Io`.
 - **2026-12-26** — **SECURITY, fix:** `CachingResolver`'s table grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under its mutex, and a stranger can cause it by having new names looked up. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-12-25** — **Fix, BEHAVIOURAL:** `OutOfMemory` while reading the hosts file is returned by `lookupIp`/`reverse`; it was taken for no file, so the name went to DNS although the file may have had it.

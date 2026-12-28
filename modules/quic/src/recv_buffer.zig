@@ -133,13 +133,10 @@ pub const RecvBuffer = struct {
         return b.insert(pool, offset, data, false, bound);
     }
 
-    /// The position of chunk `index` in the deque, or where it would go.
+    /// The position of chunk `index` in the deque, or where it would go: for one that `locate` does not see at once.
     fn find(b: *const RecvBuffer, index: u64) u32 {
         var lo: u32 = 0;
         var hi: u32 = b.chunks.len;
-        // In order, the wanted chunk is the last one or comes right after it.
-        if (hi != 0 and b.chunks.at(hi - 1).index <= index)
-            return if (b.chunks.at(hi - 1).index == index) hi - 1 else hi;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (b.chunks.at(mid).index < index) lo = mid + 1 else hi = mid;
@@ -147,12 +144,26 @@ pub const RecvBuffer = struct {
         return lo;
     }
 
+    /// Where the chunk of `offset` is in the deque, or would go, and its number. In order it is the last one
+    /// or the one behind that, without the division: that is a measurable part of receiving a packet.
+    fn locate(b: *const RecvBuffer, pool: *const Pool, offset: u64) struct { u32, u64 } {
+        const size: u64 = pool.chunk_size;
+        const n = b.chunks.len;
+        if (n != 0) {
+            const last = b.chunks.at(n - 1).index;
+            // Below the last chunk it wraps to more than two chunks.
+            const in = offset -% last * size;
+            if (in < size) return .{ n - 1, last };
+            if (in < 2 * size) return .{ n, last + 1 };
+        }
+        const index = offset / size;
+        return .{ b.find(index), index };
+    }
+
     /// The chunks under `[start, end)`, which is not empty. They lie next to each other in the deque;
     /// returns the position of the first.
     fn ensure(b: *RecvBuffer, pool: *Pool, start: u64, end: u64) error{OutOfMemory}!u32 {
-        // One division for the whole insert: it is a measurable part of receiving a packet.
-        var index = start / pool.chunk_size;
-        const low = b.find(index);
+        const low, var index = b.locate(pool, start);
         var i = low;
         while (index * pool.chunk_size < end) : ({
             index += 1;
@@ -186,10 +197,10 @@ pub const RecvBuffer = struct {
     pub fn readable(b: *const RecvBuffer, pool: *const Pool) Readable {
         if (b.read_off == b.ready_end) return .{ .bytes = "", .fin = b.read_off == b.final };
         const size = pool.chunk_size;
-        const in: usize = @intCast(b.read_off % size);
-        const n: usize = @intCast(@min(b.ready_end - b.read_off, size - in));
         const c = b.chunks.at(0);
-        std.debug.assert(c.index == b.read_off / size);
+        const in: usize = @intCast(b.read_off - c.index * size);
+        std.debug.assert(in < size);
+        const n: usize = @intCast(@min(b.ready_end - b.read_off, size - in));
         return .{ .bytes = c.ptr[in..][0..n], .fin = b.read_off + n == b.final };
     }
 
@@ -200,8 +211,7 @@ pub const RecvBuffer = struct {
         if (b.read_off == b.ready_end and b.ranges.count() == 0) {
             b.dropData(pool);
         } else {
-            const index = b.read_off / pool.chunk_size;
-            while (b.chunks.len != 0 and b.chunks.at(0).index < index) b.dropFront(pool);
+            while (b.chunks.len != 0 and (b.chunks.at(0).index + 1) * pool.chunk_size <= b.read_off) b.dropFront(pool);
         }
         return taken;
     }

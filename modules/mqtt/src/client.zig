@@ -1376,6 +1376,43 @@ test "v5 UNSUBACK with another number of codes than filters is a protocol violat
     try testing.expectError(error.ProtocolViolation, c.poll(2));
 }
 
+test "subscribe and unsubscribe refuse what they cannot send and keep no packet id for it" {
+    var tt = TestTransport{};
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var idle = Client.init(tt.transport(), .{ .rx = &rx, .tx = &tx });
+    try testing.expectError(error.NotConnected, idle.unsubscribe(0, &.{"a"}));
+    var c = try makeConnected(&tt, &rx, &tx);
+    try testing.expectError(error.EmptyTopicList, c.subscribe(1, &.{}));
+    try testing.expectError(error.EmptyTopicList, c.unsubscribe(1, &.{}));
+    const long: [100]u8 = @splat('x');
+    if (c.subscribe(1, &.{.{ .filter = &long }})) |_| return error.TestUnexpectedResult else |_| {}
+    if (c.unsubscribe(1, &.{&long})) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(@as(usize, 0), c.pending_len);
+}
+
+test "a SUBACK for an UNSUBSCRIBE, or an UNSUBACK for a SUBSCRIBE, is a protocol violation" {
+    var tt = TestTransport{};
+    var rx: [256]u8 = undefined;
+    var tx: [256]u8 = undefined;
+    var buf: [16]u8 = undefined;
+    var c = try makeConnected(&tt, &rx, &tx);
+    const uid = try c.unsubscribe(1, &.{"a"});
+    try c.feed(try packet.encodeSuback(&buf, uid, &.{0x00}));
+    try testing.expectError(error.ProtocolViolation, c.poll(2));
+    tt = .{};
+    c = try makeConnected(&tt, &rx, &tx);
+    const sid = try c.subscribe(1, &.{.{ .filter = "a" }});
+    try c.feed(try packet.encodeUnsuback(&buf, sid));
+    try testing.expectError(error.ProtocolViolation, c.poll(2));
+    tt = .{};
+    c = try makeConnected(&tt, &rx, &tx);
+    const done = try c.unsubscribe(1, &.{"a"});
+    try c.feed(try packet.encodeUnsuback(&buf, done));
+    _ = (try c.poll(2)).?;
+    try testing.expectEqual(@as(usize, 0), c.pending_len);
+}
+
 test "QoS 1 receive: message delivered and PUBACK sent automatically" {
     var tt = TestTransport{};
     var rx: [256]u8 = undefined;

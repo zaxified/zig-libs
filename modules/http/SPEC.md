@@ -1292,6 +1292,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
+  delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
+  `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.
 - **Credit for a client is lost when there is no memory for its frame, HTTP/2 server** (2026-12-28). `h2_server.Session.grant`
   raises our window and forgets what is owed, and then the 13 octets of WINDOW_UPDATE find no memory: the client never hears of
   it, and its upload stands until a clock ends the stream. The frame's room has to be reserved before anything is counted, and

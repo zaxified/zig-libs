@@ -1950,8 +1950,9 @@ pub const Response = struct {
     /// (`Upgraded.finish`), leaving its connection in the pool.
     pub fn upgraded(res: *Response) ?Upgraded {
         if (res.conn.tunnel) return .{ .conn = res.conn };
-        // A synthetic 101 has no connection to hand over.
-        if (res.status != 101 or res.conn.synthetic) return null;
+        // A synthetic 101 has no connection to hand over, and an exchange that
+        // shares its connection must not: other exchanges are on it.
+        if (res.status != 101 or res.conn.synthetic or res.conn.parent != null) return null;
         return .{ .conn = res.conn };
     }
 
@@ -4264,7 +4265,9 @@ const h2glue = struct {
         h.shared.sync.lock();
         defer unlock(h.shared);
         h.shared.session.sendData(h.sid.?, bytes, false) catch |err| {
-            if (!h.beside) h.failure.set(mapError(h.shared.conn, err));
+            // What ended the stream stays: after it the session only says that
+            // it does not know the stream.
+            if (!h.beside and h.failure.get() == null) h.failure.set(mapError(h.shared.conn, err));
             return error.WriteFailed;
         };
     }
@@ -14699,6 +14702,39 @@ test "http2 tunnel refused: a reset right behind the answer leaves the answer" {
     var res = try rig.tunnel();
     defer res.deinit();
     try testing.expectEqual(403, res.status);
+}
+
+test "http2: a 101, and any interim response that ends the stream, is malformed and hands out no connection" {
+    const heads = [_]struct { status: []const u8, end: bool }{
+        .{ .status = "101", .end = true },
+        .{ .status = "101", .end = false },
+        .{ .status = "103", .end = true },
+    };
+    for (heads) |x| for ([_]bool{ true, false }) |tunnel| {
+        var rig: ScriptRig = undefined;
+        try rig.start(&.{ .request, .{ .head = .{ .status = x.status, .end = x.end } }, .{ .reset_by_client = .protocol_error }, .say });
+        defer rig.stop();
+        const got = if (tunnel) rig.tunnel() else rig.client.request(.get, rig.url, .{});
+        if (got) |res| {
+            var open = res;
+            defer open.deinit();
+            try testing.expect(open.upgraded() == null);
+            return error.AcceptedAsResponse;
+        } else |err| try testing.expectEqual(error.MalformedResponse, err);
+        try rig.heard();
+    };
+}
+
+test "http2 tunnel: a write after the reader met the server's reset reports the reset" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .reset = .cancel }, .say });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    try testing.expectError(error.ReadFailed, up.reader().takeByte());
+    try up.writer().writeAll("late");
+    try testing.expectError(error.StreamReset, up.flush());
 }
 
 test "http2 tunnel: ended once by hand, finish still succeeds" {

@@ -539,8 +539,10 @@ pub const Streams = struct {
     }
 
     fn raise(s: *Streams, st: *Stream, comptime which: enum { reset, stop, readable, writable, done }) void {
-        @field(st.flags, "ev_" ++ @tagName(which)) = true;
-        if (!st.flags.in_ev) s.pushEvent(st);
+        var f = st.flags;
+        @field(f, "ev_" ++ @tagName(which)) = true;
+        st.flags = f;
+        if (!f.in_ev) s.pushEvent(st);
     }
 
     fn queueCtl(s: *Streams, st: *Stream) void {
@@ -565,27 +567,30 @@ pub const Streams = struct {
         while (s.ev_head) |st| {
             s.ev_head = st.ev_next;
             if (s.ev_head == null) s.ev_tail = null;
-            st.flags.in_ev = false;
+            var f = st.flags;
+            f.in_ev = false;
             const id: StreamId = @fromBackingInt(@intCast(st.id));
             var out: ?Event = null;
-            if (st.flags.ev_reset) {
-                st.flags.ev_reset = false;
+            const was_reset = f.ev_reset;
+            if (was_reset) {
+                f.ev_reset = false;
                 out = .{ .stream_reset = .{ .id = id, .code = @intCast(st.recv_code) } };
-                // The application knows: nothing more to read.
-                s.recvDone(st);
-            } else if (st.flags.ev_stop) {
-                st.flags.ev_stop = false;
+            } else if (f.ev_stop) {
+                f.ev_stop = false;
                 out = .{ .stop_sending = .{ .id = id, .code = @intCast(st.reset_code) } };
-            } else if (st.flags.ev_readable) {
-                st.flags.ev_readable = false;
+            } else if (f.ev_readable) {
+                f.ev_readable = false;
                 out = .{ .readable = id };
-            } else if (st.flags.ev_writable) {
-                st.flags.ev_writable = false;
+            } else if (f.ev_writable) {
+                f.ev_writable = false;
                 out = .{ .writable = id };
-            } else if (st.flags.ev_done) {
-                st.flags.ev_done = false;
+            } else if (f.ev_done) {
+                f.ev_done = false;
                 out = .{ .stream_done = id };
             }
+            st.flags = f;
+            // The application knows: nothing more to read.
+            if (was_reset) s.recvDone(st);
             if (st.flags.hasEvent()) s.pushEvent(st) else s.maybeReap(st);
             if (out) |e| return e;
         }
@@ -595,6 +600,14 @@ pub const Streams = struct {
     // ── the scheduler ──────────────────────────────────────────────────────
 
     fn unschedule(s: *Streams, st: *Stream) void {
+        if (st.flags.where == .none) return;
+        s.unlink(st);
+        st.flags.where = .none;
+    }
+
+    /// Out of the list it is in. What `where` is then the caller says, together with what else changes in
+    /// `flags`: a flag is written as one octet, and reading all of them right after that is slow.
+    fn unlink(s: *Streams, st: *Stream) void {
         const l = &s.levels[st.flags.urgency];
         const bit = @as(u8, 1) << st.flags.urgency;
         switch (st.flags.where) {
@@ -611,7 +624,6 @@ pub const Streams = struct {
                 if (l.incremental.head == null and l.sequential.head == null) s.ready &= ~bit;
             },
         }
-        st.flags.where = .none;
     }
 
     fn connCredit(s: *const Streams) u64 {
@@ -640,10 +652,11 @@ pub const Streams = struct {
         };
         if (where != st.flags.where) {
             if (where == .none) st.turns +%= 1;
-            s.unschedule(st);
+            s.unlink(st);
+            const f = st.flags;
             st.flags.where = where;
-            const l = &s.levels[st.flags.urgency];
-            const bit = @as(u8, 1) << st.flags.urgency;
+            const l = &s.levels[f.urgency];
+            const bit = @as(u8, 1) << f.urgency;
             switch (where) {
                 .none => {},
                 .resend => {
@@ -651,7 +664,7 @@ pub const Streams = struct {
                     s.resend |= bit;
                 },
                 .ready => {
-                    if (st.flags.incremental) {
+                    if (f.incremental) {
                         l.incremental.append(st);
                         l.incremental_len += 1;
                     } else {
@@ -854,7 +867,8 @@ pub const Streams = struct {
 
     /// It holds nothing past the allowance any more: another one may.
     fn comeBack(s: *Streams, st: *Stream) void {
-        s.past -= @intFromBool(st.flags.past);
+        if (!st.flags.past) return;
+        s.past -= 1;
         st.flags.past = false;
     }
 
@@ -1449,11 +1463,14 @@ pub const Streams = struct {
                 s.held -= freed;
                 if (st.send.held == 0) s.comeBack(st);
                 if (st.send.allAcked()) {
-                    st.flags.send_done = true;
-                    st.flags.want_write = false;
                     s.unwait(st);
-                    st.flags.ev_writable = false;
-                    s.unschedule(st);
+                    s.unlink(st);
+                    var f = st.flags;
+                    f.send_done = true;
+                    f.want_write = false;
+                    f.ev_writable = false;
+                    f.where = .none;
+                    st.flags = f;
                     s.raise(st, .done);
                 } else {
                     s.updateSched(st);
