@@ -24,7 +24,7 @@ const certs = tlsserver.test_fixtures;
 
 const host = "good.example.test";
 /// 2026-12-23, inside every fixture's validity.
-const base_s: i64 = 1_797_984_000;
+pub const base_s: i64 = 1_797_984_000;
 const client_tp = "\x01\x04\x80\x00\x75\x30client parameters";
 const server_tp = "\x04\x04\x80\x10\x00\x00server parameters";
 
@@ -273,7 +273,7 @@ pub const Peer = struct {
 const Cut = union(enum) { whole, every: usize, random: u64 };
 
 /// The secrets of both sides as they appeared, and what `feed` reported.
-const Seen = struct {
+pub const Seen = struct {
     const Slot = struct { len: usize = 0, buf: [48]u8 = undefined };
     client: [2][4]Slot = @splat(@splat(.{})),
     server: [2][4]Slot = @splat(@splat(.{})),
@@ -334,7 +334,7 @@ fn result(seen: *Seen, r: quic.Result) !void {
 }
 
 /// Both ends until neither has anything to say.
-fn drive(c: *QuicClient, s: *Server, cut: Cut, seen: *Seen) !void {
+pub fn drive(c: *QuicClient, s: *Server, cut: Cut, seen: *Seen) !void {
     var prng = std.Random.DefaultPrng.init(if (cut == .random) cut.random else 0);
     const r = prng.random();
     try seen.look(c, s);
@@ -401,7 +401,7 @@ const Snapshot = struct {
 
 /// A whole handshake that must succeed with equal secrets, exporters and
 /// parameters on both sides; `c` is the caller's to `deinit`.
-fn connect(c: *QuicClient, p: *Peer, o: *const quic.Options, cut: Cut) !Seen {
+pub fn connect(c: *QuicClient, p: *Peer, o: *const quic.Options, cut: Cut) !Seen {
     try c.initInto(o, buffers(o));
     var seen: Seen = .{};
     const offered = c.earlyOffer() != null;
@@ -580,6 +580,37 @@ test "quic: a HelloRetryRequest for each group -- one new share, no session id, 
     }
 }
 
+test "quic: shares of both ML-KEM sizes in one hello -- the server's choice of any, made first or last, agrees" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    // The client has room for one decapsulation key: the other is made again.
+    const small = [_]tls.NamedGroup{ .x25519_ml_kem768, Client.secp256r1_mlkem768 };
+    const large = [_]tls.NamedGroup{ Client.mlkem1024, Client.secp384r1_mlkem1024 };
+    for (small, 0..) |a, i| for (large, 0..) |b, j| {
+        for ([_][2]tls.NamedGroup{ .{ a, b }, .{ b, a } }) |offer| for (offer) |g| {
+            const p: *Peer = try .create(w, .{ .groups = &.{@backingInt(g)} });
+            defer p.destroy();
+            const entropy = entropyOf(300 + 2 * i + j);
+            var storage: [16 * 1024]u8 = undefined;
+            var info: Client.ConnectionInfo = .init(&storage);
+            var o = w.options(&entropy);
+            o.groups = &offer;
+            o.key_share_groups = &offer;
+            o.connection_info = &info;
+            var c: QuicClient = undefined;
+            _ = try connect(&c, p, &o, .whole);
+            defer c.deinit();
+            try testing.expectEqual(@as(?tls.NamedGroup, g), info.negotiated_group);
+            try testing.expect(!info.hello_retry_request);
+        };
+    };
+}
+
+test "quic: a client with its options is a block an allocator serves without mmap" {
+    // `std.heap.smp_allocator` maps and unmaps what is over 32 KiB, 40 us a connection.
+    try testing.expect(@sizeOf(QuicClient) + @sizeOf(quic.Options) + @sizeOf(quic.Buffers) <= 32 * 1024);
+}
+
 test "quic: the ClientHello -- empty session id, TLS 1.3 only, the three suites, the parameters once, no early data" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
@@ -612,6 +643,19 @@ test "quic: the ClientHello -- empty session id, TLS 1.3 only, the three suites,
 test "quic: the client may move between calls, a HelloRetryRequest included" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
+    // The key share of the second hello comes from the seed inside the client.
+    // A key made from what is left at the old place would do for a handshake,
+    // but it is not the key of a client that stayed.
+    var stayed: [65]u8 = undefined;
+    var moved: [65]u8 = undefined;
+    try moveThroughRetry(w, false, &stayed);
+    try moveThroughRetry(w, true, &moved);
+    try testing.expectEqualSlices(u8, &stayed, &moved);
+}
+
+/// A handshake with a HelloRetryRequest to P-256, the client moved before every
+/// answer of the server's; `share`: the public key of its second hello.
+fn moveThroughRetry(w: *World, move: bool, share: *[65]u8) !void {
     const p: *Peer = try .create(w, .{ .groups = &.{0x0017} });
     defer p.destroy();
     const entropy = entropyOf(41);
@@ -619,23 +663,32 @@ test "quic: the client may move between calls, a HelloRetryRequest included" {
     var slots: [2]QuicClient = undefined;
     var now: usize = 0;
     try slots[0].initInto(&o, buffers(&o));
+    var hellos: usize = 0;
     var done = false;
     while (!done or slots[now].output() != null) {
         const c = &slots[now];
         while (c.output()) |x| {
+            if (x.level == .initial) {
+                hellos += 1;
+                // KeyShareEntry: group, length, point (client_shares' length first).
+                if (hellos == 2) share.* = ech.findExt(x.data, 51).?[6..71].*;
+            }
             _ = try p.server.quicFeed(@fromBackingInt(@backingInt(x.level)), x.data);
             c.discardOutput(x.data.len);
         }
         if (p.server.quicOutput()) |x| {
-            slots[1 - now] = slots[now];
-            @memset(mem.asBytes(&slots[now]), 0xaa);
-            now = 1 - now;
+            if (move) {
+                slots[1 - now] = slots[now];
+                @memset(mem.asBytes(&slots[now]), 0xaa);
+                now = 1 - now;
+            }
             const n = @min(x.data.len, 100);
             const r = try slots[now].feed(@fromBackingInt(@backingInt(x.level)), x.data[0..n]);
             p.server.discardOutput(n);
             done = done or r.handshake_done;
         }
     }
+    try testing.expectEqual(@as(usize, 2), hellos);
     try testing.expect(p.server.isConnected());
     try testing.expectEqualSlices(u8, p.server.quicSecret(.write, .application).?, slots[now].secret(.read, .application).?);
     slots[now].deinit();
@@ -1944,7 +1997,7 @@ test "quic: connections resuming one ticket at once, with a session view -- none
 
 /// A TCP `Client` and `p`'s server, in one thread: what the client reads is
 /// made when it asks.
-const TcpPair = struct {
+pub const TcpPair = struct {
     p: *Peer,
     reader: std.Io.Reader,
     writer: std.Io.Writer,
@@ -1962,8 +2015,11 @@ const TcpPair = struct {
     /// Runs when the hello is out and nothing of the server's is there.
     before_answer: ?*const fn (*TcpPair) anyerror!void,
     other: ?*TcpPair,
+    /// Null: the world's bundle.
+    ca: ?@FieldType(Client.Options, "ca"),
+    verify_connection: ?Client.VerifyConnection,
 
-    fn create(w: *World, setup: ServerSetup, seed: u64) !*TcpPair {
+    pub fn create(w: *World, setup: ServerSetup, seed: u64) !*TcpPair {
         const t = try w.gpa.create(TcpPair);
         errdefer w.gpa.destroy(t);
         t.p = try .create(w, setup);
@@ -1978,31 +2034,34 @@ const TcpPair = struct {
         t.info = .init(&t.info_buf);
         t.before_answer = null;
         t.other = null;
+        t.ca = null;
+        t.verify_connection = null;
         return t;
     }
 
-    fn destroy(t: *TcpPair) void {
+    pub fn destroy(t: *TcpPair) void {
         const gpa = t.p.w.gpa;
         t.p.destroy();
         gpa.destroy(t);
     }
 
-    fn connect(t: *TcpPair, cache: *session.SessionCache) !void {
+    pub fn connect(t: *TcpPair, cache: *session.SessionCache) !void {
         const w = t.p.w;
         try Client.initInto(&t.client, &t.reader, &t.writer, .{
             .host = .{ .explicit = host },
-            .ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &w.bundle } },
+            .ca = t.ca orelse .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &w.bundle } },
             .read_buffer = &t.rb,
             .write_buffer = &t.wb,
             .entropy = &t.entropy,
             .realtime_now = at(0),
             .session_cache = cache,
             .connection_info = &t.info,
+            .verify_connection = t.verify_connection,
         });
-        const chain = w.chain.certifiedKey().chain;
+        const chain = t.p.ck.chain;
         try testing.expectEqual(chain.len, t.info.peerCertificates().len);
         for (chain, t.info.peerCertificates()) |want, got| try testing.expectEqualSlices(u8, want, got);
-        try testing.expectEqual(@as(usize, 3), t.info.verifiedChain().len);
+        try testing.expectEqual(@as(usize, if (t.ca == null) 3 else 0), t.info.verifiedChain().len);
         // One octet of data brings the tickets before it.
         try t.client.writer.flush();
         try t.pump();

@@ -51,8 +51,13 @@ pub const sign_burn = 16 * 1024;
 pub const init_burn = 384 * 1024;
 
 /// `QuicClient.initInto` and its `feed` of a ServerHello (`quic.zig`): the key
-/// shares, the key exchange and the key schedule.
-pub const quic_hello_burn = 160 * 1024;
+/// shares, the key exchange and the key schedule. `mlkem`, `p256` and the rest
+/// burn their own frames; the ones above them reach 34.8 KiB (`initInto`) and
+/// 43.7 KiB (`feed`, what `p256` leaves below its burn included; without that
+/// 35.2) in x86_64 ReleaseFast, 35.0 and 35.5 in ReleaseSmall (every group,
+/// `stackprobe_test.zig` with this burn at 1 KiB, 2026-12-28); 1.5x. Not
+/// measured on another CPU, which keeps the former size.
+pub const quic_hello_burn = if (@import("builtin").cpu.arch == .x86_64) 64 * 1024 else 160 * 1024;
 
 /// `QuicClient`'s `feed` of the server's Finished: the key schedule and the
 /// client's CertificateVerify (which burns its own signers' frames too).

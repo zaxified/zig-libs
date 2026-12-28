@@ -20,9 +20,17 @@
 //! leaf exactly as before.
 
 const std = @import("std");
+const sha2 = @import("sha2");
+const builtin = @import("builtin");
 const x509 = @import("x509");
 const testkit = @import("testkit");
 const Certificate = std.crypto.Certificate;
+const VerifiedPath = @import("session.zig").VerifiedPath;
+
+/// Tests only: how many times certificates' signatures were verified
+/// (`verifyPathWith`, `verifySelfSigned`). An offer of a session with a path
+/// record must not add to it.
+pub var signature_checks: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
 
 /// The most certificates a server's Certificate message may carry. Real
 /// chains are 2-4; `x509.Options.max_intermediates` (8) plus the leaf and a
@@ -57,13 +65,14 @@ pub fn verifyAgainstBundle(chain: []const []const u8, bundle: *const Certificate
 
 /// `.ca = .self_signed`: the leaf `der` is signed by its own key and valid at
 /// `now_sec`. `parsed` is std's reading of it, null when std's parser does not
-/// know it. std checks issuer name, validity window and signature
-/// (`Parsed.verify` against itself); a leaf std cannot read is checked the
+/// know it. `x509.verifyParsedLink` checks issuer name, validity window and
+/// signature, by the rules a chain is checked with; a leaf std cannot read is checked the
 /// same way by `x509` when it is ML-DSA (RFC 9881, 2026-12-09; std's parser
 /// refuses the OID), and refused otherwise (RSASSA-PSS, SLH-DSA).
 /// `noinline`: ML-DSA verification needs a large frame (see `Client.init`).
 pub noinline fn verifySelfSigned(der: []const u8, parsed: ?Certificate.Parsed, now_sec: i64) !void {
-    if (parsed) |p| return p.verify(p, now_sec);
+    if (builtin.is_test) _ = signature_checks.fetchAdd(1, .monotonic);
+    if (parsed) |p| return x509.verifyParsedLink(p, p, now_sec);
     x509.chain.verifyMlDsaLink(der, der, now_sec) catch |e| return switch (e) {
         error.CertificateExpired => error.CertificateExpired,
         error.CertificateNotYetValid => error.CertificateNotYetValid,
@@ -95,6 +104,7 @@ pub const max_extra_anchors = 16;
 /// calls it from four places, and inlined each copy brought `x509.verifyChain`'s
 /// frames into `Client.init`'s (ReleaseFast stack probe, 2026-12-03).
 pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, path_out: ?*[max_path_len][]const u8) Error![]const []const u8 {
+    if (builtin.is_test) _ = signature_checks.fetchAdd(1, .monotonic);
     if (chain.len == 0 or chain.len > max_chain_len) return error.TlsCertificateNotVerified;
     if (extra.len > max_extra_anchors) return error.TlsCertificateNotVerified;
     // Trust anchors: the bundle's certificate for every issuer name the chain
@@ -124,6 +134,8 @@ pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certifi
 
     var scratch: [scratch_len]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    // An option whose answer may change while the certificates do not (a CRL,
+    // say) must be asked in `recordedPath` too: a resumption comes by there.
     const opts: x509.Options = .{ .now_sec = now_sec, .required_eku = .server_auth };
     const out = path_out orelse {
         _ = x509.verifyChain(fba.allocator(), chain, anchors[0..n], opts) catch return error.TlsCertificateNotVerified;
@@ -134,6 +146,86 @@ pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certifi
     if (vp.certs.len > out.len) return error.TlsCertificateNotVerified;
     for (vp.certs, out[0..vp.certs.len]) |c, *o| o.* = c;
     return out[0..vp.certs.len];
+}
+
+/// What `recordedPath` needs of `path`, along which `chain` was verified
+/// (`verifyPathWith`: slices of `chain`, then the anchor). No record (`len` 0)
+/// for a path that is an anchor alone.
+pub fn recordPath(chain: []const []const u8, path: []const []const u8) VerifiedPath {
+    if (path.len < 2 or path.len - 1 > max_chain_len) return .{};
+    const last = path.len - 1;
+    var rec = recordValidity(path) orelse return .{};
+    for (path[0..last], rec.idx[0..last]) |der, *i| i.* = indexIn(chain, der) orelse return .{};
+    rec.anchor_len = std.math.cast(u32, path[last].len) orelse return .{};
+    sha2.Sha256.hash(path[last], &rec.anchor_sha256, .{});
+    rec.len = @intCast(last);
+    return rec;
+}
+
+/// `recordPath` for a leaf that `verifySelfSigned` took.
+pub fn recordSelfSigned(leaf: []const u8) VerifiedPath {
+    var rec = recordValidity(&.{leaf}) orelse return .{};
+    rec.idx[0] = 0;
+    rec.len = 1;
+    return rec;
+}
+
+/// The seconds every certificate of `path` is valid at, in a record with
+/// nothing else. Null: a certificate that cannot be read.
+fn recordValidity(path: []const []const u8) ?VerifiedPath {
+    var rec: VerifiedPath = .{ .valid_from_s = std.math.minInt(i64), .valid_until_s = std.math.maxInt(i64) };
+    for (path) |der| {
+        const v = x509.chain.certValidity(der) catch return null;
+        rec.valid_from_s = @max(rec.valid_from_s, std.math.cast(i64, v.not_before) orelse std.math.maxInt(i64));
+        rec.valid_until_s = @min(rec.valid_until_s, std.math.cast(i64, v.not_after) orelse std.math.maxInt(i64));
+    }
+    return rec;
+}
+
+/// The place of `der`, one of `chain`'s own slices, in `chain`.
+pub fn indexIn(chain: []const []const u8, der: []const u8) ?u8 {
+    for (chain, 0..) |c, i| if (c.ptr == der.ptr and c.len == der.len) return @intCast(i);
+    return null;
+}
+
+/// Whether `now_sec` is inside the validity of every certificate recorded.
+pub fn recordValidAt(rec: *const VerifiedPath, now_sec: i64) bool {
+    return rec.len != 0 and rec.valid_from_s <= now_sec and now_sec <= rec.valid_until_s;
+}
+
+/// The path of `rec`, made for `chain`, if it is still valid at `now_sec`:
+/// everything `verifyPathWith` judges of a path is a function of the path's own
+/// octets, but for two things. The clock must be inside the validity of every
+/// certificate, and the trust anchor still be one of the caller's -- the same
+/// certificate, not one of the same name and key, which may have other dates
+/// and constraints. (Go asks the same of a cached session:
+/// `anyValidVerifiedChain`.) No signature is verified. Null says nothing about
+/// the chain: `verifyPathWith` then has the verdict, and may know another path.
+pub fn recordedPath(chain: []const []const u8, rec: *const VerifiedPath, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, out: *[max_path_len][]const u8) ?[]const []const u8 {
+    if (!recordValidAt(rec, now_sec)) return null;
+    if (rec.len > max_chain_len) return null;
+    for (rec.idx[0..rec.len], out[0..rec.len]) |i, *der| {
+        if (i >= chain.len) return null;
+        der.* = chain[i];
+    }
+    out[rec.len] = recordedAnchor(out[rec.len - 1], rec, bundle, extra) orelse return null;
+    return out[0 .. rec.len + 1];
+}
+
+/// The trust anchor of `rec` among the caller's: where `verifyPathWith` looks
+/// for the issuer of `last`, then the extra ones.
+fn recordedAnchor(last: []const u8, rec: *const VerifiedPath, bundle: *const Certificate.Bundle, extra: []const []const u8) ?[]const u8 {
+    const issuer = (x509.chain.certSerialAndIssuer(last) catch return null).issuer;
+    if (bundle.find(issuer)) |at| if (anchorDer(bundle, at)) |der| if (isAnchor(rec, der)) return der;
+    for (extra) |der| if (isAnchor(rec, der)) return der;
+    return null;
+}
+
+fn isAnchor(rec: *const VerifiedPath, der: []const u8) bool {
+    if (der.len != rec.anchor_len) return false;
+    var digest: [32]u8 = undefined;
+    sha2.Sha256.hash(der, &digest, .{});
+    return std.mem.eql(u8, &digest, &rec.anchor_sha256);
 }
 
 /// The whole DER of the bundle certificate starting at `at`. The bundle's
@@ -560,12 +652,12 @@ test "verifySelfSigned (2026-12-10): an ML-DSA leaf std cannot read is checked b
     try testing.expectError(error.TlsCertificateNotVerified, verifySelfSigned(forged, null, now_pq));
 }
 
-test "verifySelfSigned (2026-12-10): a leaf std reads is checked by std against itself; without std's reading a non-ML-DSA leaf is refused" {
+test "verifySelfSigned (2026-12-10): a leaf std reads is checked against itself; without std's reading a non-ML-DSA leaf is refused" {
     var buf: [4096]u8 = undefined;
     const self = try pemToDer(@embedFile("testdata/selfsigned.pem"), &buf);
     const parsed = (try stdParse(self)).?;
     try verifySelfSigned(self, parsed, now);
-    // std's verdict is the verdict: past notAfter (2036) it is refused.
+    // Past notAfter (2036) it is refused.
     try testing.expectError(error.CertificateExpired, verifySelfSigned(self, parsed, 2_200_000_000));
     // The same honest ECDSA leaf with no std reading goes to x509, which only knows ML-DSA here.
     try testing.expectError(error.TlsCertificateNotVerified, verifySelfSigned(self, null, now));
@@ -575,4 +667,51 @@ test "verifySelfSigned (2026-12-10): a leaf std reads is checked by std against 
     const leaf = try pemToDer(@embedFile("testdata/leaf.pem"), &buf_l);
     const lp = (try stdParse(leaf)).?;
     if (verifySelfSigned(leaf, lp, now)) |_| return error.TestUnexpectedSuccess else |_| {}
+}
+
+test "verifySelfSigned: a leaf is held to the rules of a chain -- a P-384 signature that is not DER, which std's verify takes, is refused" {
+    const E = @import("p384").EcdsaP384Sha384;
+    const der = testkit.der;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kp = try E.KeyPair.generateDeterministic(@splat(0x38));
+    const alg = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"; // ecdsa-with-SHA384
+    const name = try der.tlv(a, 0x30, &.{try der.tlv(a, 0x31, &.{try der.tlv(a, 0x30, &.{ "\x06\x03\x55\x04\x03", "\x0c\x04self" })})});
+    const tbs = try der.tlv(a, 0x30, &.{
+        "\xa0\x03\x02\x01\x02", // v3
+        "\x02\x01\x01",
+        alg,
+        name,
+        try der.tlv(a, 0x30, &.{ "\x17\x0d200101000000Z", "\x17\x0d400101000000Z" }),
+        name,
+        try der.tlv(a, 0x30, &.{
+            "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22", // secp384r1
+            try der.tlv(a, 0x03, &.{ "\x00", &kp.public_key.toUncompressedSec1() }),
+        }),
+    });
+    // An `r` of 47 octets, one signature in 256, written with a zero that its
+    // first octet does not need, or without the one it does.
+    var noise: [E.noise_length]u8 = @splat(0);
+    const sig = while (true) {
+        const s = try kp.sign(tbs, noise);
+        if (s.r[0] == 0 and s.r[1] != 0) break s;
+        noise[0] +%= 1;
+        if (noise[0] == 0) noise[1] += 1;
+    };
+    var sig_buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+    const good = sig.toDer(&sig_buf);
+    const lax = try der.tlv(a, 0x30, &.{
+        try der.tlv(a, 0x02, &.{if (sig.r[1] < 0x80) &sig.r else sig.r[1..]}),
+        good[4 + @as(usize, good[3]) ..],
+    });
+    for ([_][]const u8{ good, lax }, [_]bool{ true, false }) |sig_der, honest| {
+        const cert = try der.tlv(a, 0x30, &.{ tbs, alg, try der.tlv(a, 0x03, &.{ "\x00", sig_der }) });
+        const parsed = (try stdParse(cert)).?;
+        try parsed.verify(parsed, now);
+        if (honest)
+            try verifySelfSigned(cert, parsed, now)
+        else
+            try testing.expectError(error.CertificateSignatureInvalid, verifySelfSigned(cert, parsed, now));
+    }
 }

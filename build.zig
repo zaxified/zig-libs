@@ -408,7 +408,7 @@ pub const module_list = [_]Module{
     .{ .name = "stun", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "opcua", .libs = &.{"net"}, .deps = &.{ "rsa", "x509" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "noise", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "mlkem" }, .test_deps = &.{"testkit"} },
-    .{ .name = "x509", .libs = &.{ "crypto", "net" }, .deps = &.{ "rsa", "slhdsa", "p521", "p256", "netaddr", "keyedhash" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} },
+    .{ .name = "x509", .libs = &.{ "crypto", "net" }, .deps = &.{ "rsa", "slhdsa", "p521", "p256", "p384", "ct25519", "netaddr", "keyedhash" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} },
     .{ .name = "ocsp", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "p256", "p384", "p521", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "ocspcache", .libs = &.{"crypto"}, .deps = &.{ "ocsp", "http", "x509" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
     .{ .name = "dnssec", .libs = &.{"net"}, .deps = &.{ "dns", "rsa", "p256", "p384", "base32", "ed448" }, .test_deps = &.{"testkit"} },
@@ -417,10 +417,10 @@ pub const module_list = [_]Module{
     .{ .name = "falcon", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "hqc", .libs = &.{"crypto"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "dtls", .libs = &.{"crypto"}, .deps = &.{ "rsa", "x509", "chachapoly", "aesgcm", "aesccm", "tls13", "mlkem", "tlsresume", "aesct" }, .test_deps = &.{"testkit"} },
-    .{ .name = "tlsclient", .libs = &.{ "crypto", "net" }, .deps = &.{ "x509", "p256", "p384", "p521", "rsa", "tlsresume", "ct25519", "mlkem", "aesgcm", "hpke", "keycodec", "tls13" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true }, // tlsserver (tests only): the other end of the QUIC handshake (`quic_test.zig`), as tlsclient is of its tests; x509: RFC 5280 chain verification + DER guard; aesgcm: AES-GCM records
-    .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
-    .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
-    .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
+    .{ .name = "tlsclient", .libs = &.{ "crypto", "net" }, .deps = &.{ "x509", "p256", "p384", "p521", "rsa", "tlsresume", "ct25519", "mlkem", "aesgcm", "hpke", "keycodec", "tls13", "sha2" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true }, // tlsserver (tests only): the other end of the QUIC handshake (`quic_test.zig`), as tlsclient is of its tests; x509: RFC 5280 chain verification + DER guard; aesgcm: AES-GCM records
+    .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{ "testkit", "sha2" }, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
+    .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke", "sha2" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
+    .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{ "testkit", "sha2" }, .interop_deps = &.{"tlsserver"} },
     .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient", "keyedhash", "chachapoly" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" }, .test_parts = 4 }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); keyedhash: the routing table of an endpoint, whose keys peers choose; chachapoly: its tokens; tlsresume (tests): the keys of session tickets
     .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline", "netaddr" }, .test_deps = &.{ "testkit", "dns" }, .loopback = true, .test_parts = 4 }, // RFC 9114; session and connection sans-I/O; `http` for the handlers and in front of the client, never the other way round; quicio: `user_engine.zig` and `client_engine.zig` alone; workerpool: the handlers' threads; tlsserver: the identity `Server` takes; tlsresume: its replay register; tlsclient: the trust `Client` takes; deadline: its lookups of names; netaddr: the order of what they find (RFC 6724); dns (tests): the README's hook for HTTPS records
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct", "sha2" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend); sha2: HKDF's hash (AVX2 / SHA-NI)
@@ -504,7 +504,7 @@ pub const module_list = [_]Module{
     .{ .name = "aesgcm", .libs = &.{ "crypto", "net" }, .deps = &.{ "aes192", "aesct" }, .test_deps = &.{"testkit"} }, // aes192: Aes192Gcm's generic backend; aesct: the generic backend's AES-128/256 key schedule (constant time on std's software AES)
     .{ .name = "aesccm", .libs = &.{"crypto"}, .deps = &.{ "aes192", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the AES-128/256 key schedule (table-free on the software backend)
     .{ .name = "k256", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
-    .{ .name = "p256", .libs = &.{ "crypto", "web" }, .test_deps = &.{"testkit"} },
+    .{ .name = "p256", .libs = &.{ "crypto", "web" }, .deps = &.{"sha2"}, .test_deps = &.{"testkit"} },
     .{ .name = "ripemd160", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "b64ct", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "asn1ber", .libs = &.{ "format", "crypto", "net" }, .test_deps = &.{"testkit"} }, // X.690 BER/DER TLV headers under a strictness policy; shared by keycodec, ldap, snmp, iec62351, iec61850, rsa
@@ -1110,6 +1110,13 @@ pub fn build(b: *std.Build) void {
                 .dest_dir = .{ .override = .{ .custom = "bench" } },
             }).step);
             if (in_group) check_interop.dependOn(&bench_exe.step);
+            // Audit probe of the key exchange (branch campaign/kex-audit-20261228).
+            if (std.mem.eql(u8, m.name, "quic")) {
+                const kex_mod = b.createModule(.{ .root_source_file = b.path("modules/quic/tools/kex_audit.zig"), .target = target, .optimize = .fast, .omit_frame_pointer = false });
+                for ([_][]const u8{ "quic", "tlsserver", "tlsclient", "tlsresume", "fastmem", "benchkit" }) |dep| kex_mod.addImport(dep, fastModuleGraph(b, target, &fast_mods, dep));
+                const kex_exe = b.addExecutable(.{ .name = "kex_audit", .root_module = kex_mod, .use_llvm = true });
+                b.step("install-bench-kex", "Install the key exchange audit probe into zig-out/bench/").dependOn(&b.addInstallArtifact(kex_exe, .{ .dest_dir = .{ .override = .{ .custom = "bench" } } }).step);
+            }
         }
 
         // An offline inspection program, `modules/<m>/tools/<m>-dump/main.zig`

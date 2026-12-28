@@ -17,6 +17,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   that of the first one refused, and `Options.diagnostics` describes that path. `Options.max_constraint_comparisons` and
   the two caps of `policy.Options` now bound one call over all paths tried, and a certificate sent twice is tried once
   per link. `buildPath` still returns the first path found.
+- **2026-12-28** — **BEHAVIOURAL:** signatures under a P-384 key are verified by `p384` and under an Ed25519 key by
+  `ct25519`, both in chains and of CRLs; std did it before. Two kinds of signature that std took are refused with
+  `CertificateSignatureInvalid`, as OpenSSL, BoringSSL and Go refuse them: a P-384 signature that is not DER (an INTEGER
+  with a needless leading zero or without its sign octet; possible in about one signature of 128, from an encoder that
+  does not write DER) and an Ed25519 signature that satisfies only the cofactored equation (only the holder of the key can
+  make one, and no RFC 8032 signer does). **Performance:** a link under a P-384 key takes a fifth of the time; every
+  Let's Encrypt ECDSA intermediate has such an issuer. New dependencies `p384` and `ct25519`.
+- **2026-12-28** — **ADDITIVE:** `verifyParsedLink(subject, issuer, now_sec)`: issuer name, validity window and signature
+  of one link that std has parsed, with the verdict `verifyChain` gives it. For a self-signed certificate it is called with
+  the certificate twice.
 - **2026-12-25** — Fix: chain verification used several hundred KiB of the caller's stack for every chain, ML-DSA or not
   (ReleaseFast, x86_64: a two-link ECDSA chain 360 KB, now 33 KB; ML-DSA-87 571 KB, now 329 KB), because std's ML-DSA
   locals were inlined into the path builder's frame. The check of each parameter set is now a function of its own. No

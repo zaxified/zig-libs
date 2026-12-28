@@ -93,10 +93,14 @@ pub const kex_x25519_burn = 4 * 1024;
 pub const kex_p256_burn = 4 * 1024;
 /// secp384r1: 1.6 / 2.0 / 0.2 KiB.
 pub const kex_p384_burn = 4 * 1024;
-/// X25519MLKEM768 (ML-KEM-768 keygen / encaps / decaps plus X25519): 58.1 /
-/// 57.2 / 90.8 KiB measured with std's ML-KEM; after the switch to `mlkem`
-/// (2026-11-01) the ReleaseFast probe is clean with this burn, depths not re-measured.
-pub const kex_hybrid_burn = 160 * 1024;
+/// X25519MLKEM768 (ML-KEM-768 keygen / encaps / decaps plus X25519). `mlkem`
+/// burns its own frames; the ones of this module above them hold secrets down
+/// to 29.9 KiB (`generate`), 15.9 (`serverExchange`), 36.6 (`sharedSecret`)
+/// and 28.5 (`expand`), and nothing below them does (x86_64 ReleaseFast and
+/// ReleaseSafe, `stackprobe_test.zig` with this burn at 1 KiB, 2026-12-28;
+/// ReleaseSmall 28.5 at the deepest); 1.5x. Not measured on another CPU: there
+/// the burn stays the one of std's ML-KEM, 57-91 KiB deep.
+pub const kex_hybrid_burn = if (@import("builtin").cpu.arch == .x86_64) 56 * 1024 else 160 * 1024;
 /// MLKEM1024 (ML-KEM-1024 keygen / encaps / decaps): 98.4 / 78.1 / 137.2 KiB
 /// measured with std's ML-KEM; the probe is clean with `mlkem` too (2026-11-01).
 pub const kex_mlkem1024_burn = 256 * 1024;

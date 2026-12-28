@@ -114,7 +114,8 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
   a full handshake's NewSessionTicket replaces the entry, an empty one (a
   withdrawal) or any failure after a session was offered drops it. Not by
   server-assigned session IDs (Go does not either). Tickets over 2 KiB are not
-  cached.
+  cached. Before an offer the kept chain is judged under the anchors and clock
+  of now; its signatures are verified again only when an anchor has changed.
 - **KeyUpdate:** answered when the server asks, and sent on our own after
   2^23 records.
 - **Encrypted Client Hello** (RFC 9849, as Go's client): `ech_config_list` is

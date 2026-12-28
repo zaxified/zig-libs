@@ -920,7 +920,7 @@ fn quicAddSecrets(n: *Needles, c: *const quic.QuicClient, L: usize) void {
     }
 }
 
-fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, comptime mode: enum { plain, resumed, ech }, ci: u8) !usize {
+fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, comptime mode: enum { plain, resumed, ech, remade }, ci: u8) !usize {
     const gpa = std.testing.allocator;
     const L: usize = if (suite == .AES_256_GCM_SHA384) 48 else 32;
     const w: *quic_test.World = try .create(gpa);
@@ -941,7 +941,10 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
         .x25519 = X25519.KeyPair.generateDeterministic(kex_entropy[208..240].*),
     };
     q_opts = w.options(&kex_entropy);
-    q_opts.key_share_groups = &.{group};
+    // `remade`: a share of the other ML-KEM size behind this one, so that this
+    // one's decapsulation key is generated again when the server picks it.
+    q_opts.groups = if (mode == .remade) &.{ group, Client.mlkem1024 } else &.{group};
+    q_opts.key_share_groups = q_opts.groups;
     q_opts.early_data = true;
     q_cache = .init(&q_storage, null);
     q_opts.session_cache = &q_cache;
@@ -958,7 +961,7 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
         var n: Needles = .{};
         keyNeedles(&n);
         n.addBoth("client key", server_key_der[7..39]);
-        const what = @tagName(group) ++ " / " ++ @tagName(suite) ++ " " ++ @tagName(mode);
+        const what = comptime quicGroupName(group) ++ " / " ++ @tagName(suite) ++ " " ++ @tagName(mode);
         if (round == 1) {
             n.addBoth("psk", q_storage[0].psk[0..L]);
             n.addBoth("resumption", q_storage[0].resumption_secret[0..L]);
@@ -1038,6 +1041,15 @@ fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, com
     return bad;
 }
 
+fn quicGroupName(comptime group: tls.NamedGroup) []const u8 {
+    return switch (group) {
+        Client.secp256r1_mlkem768 => "secp256r1mlkem768",
+        Client.secp384r1_mlkem1024 => "secp384r1mlkem1024",
+        Client.mlkem1024 => "mlkem1024",
+        else => @tagName(group),
+    };
+}
+
 /// The key_exchange octets of a ServerHello.
 fn quicShare(sh: []const u8) []const u8 {
     var at: usize = 4 + 2 + 32 + 1 + 2 + 1 + 2; // the session id is empty
@@ -1059,9 +1071,15 @@ test "STACKPROBE: no secret on the dead stack after QuicClient's calls -- hello,
             ci += 1;
         }
     }
+    // The other groups share the frames of a suite's key schedule: one each.
+    inline for (.{ Client.secp256r1_mlkem768, Client.secp384r1_mlkem1024, Client.mlkem1024, .secp521r1 }) |g| {
+        bad += try quicCase(g, .AES_256_GCM_SHA384, .plain, ci);
+        ci += 1;
+    }
     bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .resumed, ci);
     bad += try quicCase(.secp384r1, .AES_256_GCM_SHA384, .resumed, ci + 1);
     bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .ech, ci + 2);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .remade, ci + 3);
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
@@ -1093,6 +1111,7 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
 var residue_failures: usize = 0;
 fn residueCheck(label: []const u8) void {
     const r = @import("testkit").stackprobe.residueOf(&snap, 0xC7, 512);
+    if (verbose) std.debug.print("\n=== STACKPROBE burn ({t}) {s}: {d} B from {d}, residue {d} B down to {d}, dirty {d}\n", .{ builtin.mode, label, r.burn_len, r.burn_top, r.residue_bytes, r.residue_deepest, r.dirty_depth });
     // Burn presence (2026-11-26): a snapshot with no zero run is "not judged" by the residue rule, so a
     // removed entry-point burn passed this probe unless a named needle survived (dtls 1.3, whole-module
     // mutation run). Every measured call must burn.

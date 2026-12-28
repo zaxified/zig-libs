@@ -10,8 +10,8 @@
 //! **Implemented.** `verifyChain` performs full RFC 5280 §6 path validation:
 //! RFC 4158-style path building with backtracking over multiple
 //! same-subject-DN candidates, per-link signature verification (RSA
-//! PKCS1v15 via `rsa.VerifyKey`, ECDSA P-256 via `p256`, P-384/Ed25519 via
-//! `std.crypto.Certificate.Parsed.verify`,
+//! PKCS1v15 via `rsa.VerifyKey`, ECDSA P-256 via `p256`, P-384 via `p384`,
+//! Ed25519 via `ct25519`,
 //! ECDSA P-521 via `chain.zig`'s `verifyP521Link` + the `p521` module,
 //! RSASSA-PSS via this module's own `verifyPssLink` + the `rsa` module,
 //! ML-DSA-44/65/87 via `verifyMlDsaLink` + std's `std.crypto.sign.mldsa`,
@@ -184,8 +184,10 @@ pub const VerifyChainError = chain.VerifyChainError;
 pub const PubKeyAlgo = algorithm.PubKeyAlgo;
 pub const MlDsa = algorithm.MlDsa;
 pub const SlhDsa = algorithm.SlhDsa;
-/// Single-link verification for the two algorithms std cannot parse, for
-/// consumers holding a certificate and its issuer without a path to build.
+/// Single-link verification for consumers holding a certificate and its issuer
+/// without a path to build: `verifyParsedLink` for what std can parse, the
+/// others for the algorithms it cannot.
+pub const verifyParsedLink = chain.verifyParsedLink;
 pub const verifyPssLink = chain.verifyPssLink;
 pub const verifyMlDsaLink = chain.verifyMlDsaLink;
 pub const verifySlhDsaLink = chain.verifySlhDsaLink;
@@ -215,7 +217,7 @@ pub const meta = .{
     .role = .util, // pure verification logic; no I/O, no wire framing of its own
     .concurrency = .reentrant, // no shared/global state; every function is a pure value-in/value-out check
     .model_after = "RFC 5280 (X.509 v3 / PKIX) + RFC 9881 (ML-DSA in X.509); built on std.crypto.Certificate (MIT) for DER + single-link verify",
-    .deps = .{ "rsa", "slhdsa", "p521", "p256", "netaddr", "keyedhash" }, // netaddr: the IP-literal parsers (one implementation, not a copy); p256 + rsa.VerifyKey: the P-256 and PKCS#1 v1.5 signature math (std's is 6–7× slower); p521: ECDSA under P-521 issuer keys (std refuses the curve); rsa.verifyPss for the RSASSA-PSS gap; slhdsa for RFC 9882 certificates (std has no SLH-DSA)
+    .deps = .{ "rsa", "slhdsa", "p521", "p256", "p384", "ct25519", "netaddr", "keyedhash" }, // netaddr: the IP-literal parsers (one implementation, not a copy); p256 + p384 + ct25519 + rsa.VerifyKey: the P-256, P-384, Ed25519 and PKCS#1 v1.5 signature math (std's ECDSA and RSA are 5–7× slower; its Ed25519 is cofactored); p521: ECDSA under P-521 issuer keys (std refuses the curve); rsa.verifyPss for the RSASSA-PSS gap; slhdsa for RFC 9882 certificates (std has no SLH-DSA)
 };
 
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────────

@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const verify = @import("verify.zig");
 const x509 = @import("x509");
 const p256 = @import("p256");
@@ -315,8 +316,9 @@ pub const Options = struct {
     /// anchors through it. `x509.verifyChain` reads and verifies these
     /// itself. With an empty bundle they are the whole trust store, e.g. a
     /// private post-quantum PKI. At most `verify.max_extra_anchors`
-    /// (`error.AnchorsInvalid`). Borrowed for the connection (resumption
-    /// re-verifies the chain against them).
+    /// (`error.AnchorsInvalid`). Borrowed for the connection (an offer
+    /// to resume looks the session's own anchor up among them, and verifies
+    /// the kept chain against them when that or the clock fails).
     anchors: []const []const u8 = &.{},
     /// Ask for a stapled OCSP response (status_request, RFC 6066 §8) and for
     /// the certificate's SCTs (RFC 6962 §3.3.1), as Go does. Neither is
@@ -429,6 +431,11 @@ pub const ConnectionInfo = struct {
     held_chain: ?[]const u8 = null,
     held_lens: [session.max_chain_len]u16 = undefined,
     held_count: usize = 0,
+    /// The path the session's chain is verified along: places in the chain,
+    /// its length standing for the trust anchor, whose octets are held behind
+    /// the chain.
+    held_path: [verify.max_path_len]u8 = undefined,
+    held_path_len: usize = 0,
 
     pub const max_scts = 16;
 
@@ -444,8 +451,8 @@ pub const ConnectionInfo = struct {
     /// The path the chain was verified along, leaf first, the trust anchor
     /// from the bundle last (Go `ConnectionState.VerifiedChains`, its first
     /// chain: `x509.verifyChainPath` builds one). Empty without `.bundle`
-    /// verification. On a resumption, the kept chain verified again under
-    /// the current bundle (as at offer time).
+    /// verification. On a resumption, the path the kept chain was verified
+    /// along, its anchor still trusted when the session was offered.
     pub fn verifiedChain(ci: *const ConnectionInfo) []const []const u8 {
         return ci.verified_chain_buf[0..ci.verified_chain_len];
     }
@@ -509,10 +516,12 @@ pub const ConnectionInfo = struct {
         return out;
     }
 
-    /// The chain kept with `e`, the session about to be offered, copied while
-    /// the caller holds the cache lock: by the time the server accepts,
-    /// another connection may have the entry.
-    fn hold(ci: *ConnectionInfo, e: *const ClientSession) void {
+    /// The chain kept with `e`, the session about to be offered, and `path`,
+    /// along which it is verified (slices of the entry's chain, the trust
+    /// anchor last; empty without one), copied while the caller holds the cache
+    /// lock and the bundle's: by the time the server accepts, another
+    /// connection may have the entry, and the bundle may be another.
+    fn hold(ci: *ConnectionInfo, e: *const ClientSession, path: []const []const u8) void {
         var buf: [session.max_chain_len][]const u8 = undefined;
         const chain = e.chain(&buf);
         var n: usize = 0;
@@ -521,14 +530,19 @@ pub const ConnectionInfo = struct {
             n += der.len;
         }
         ci.held_count = chain.len;
-        if (n > ci.storage.len - ci.used) return;
-        const at = ci.storage[ci.storage.len - n ..];
-        @memcpy(at, e.chain_buf[0..n]);
+        ci.held_chain = null;
+        const anchor: []const u8 = if (path.len != 0) path[path.len - 1] else "";
+        for (path, ci.held_path[0..path.len]) |der, *i| i.* = verify.indexIn(chain, der) orelse @intCast(chain.len);
+        ci.held_path_len = path.len;
+        if (n + anchor.len > ci.storage.len - ci.used) return;
+        const at = ci.storage[ci.storage.len - n - anchor.len ..];
+        @memcpy(at[0..n], e.chain_buf[0..n]);
+        @memcpy(at[n..], anchor);
         ci.held_chain = at;
     }
 
     /// The server accepted the session on offer: what was held becomes
-    /// `peerCertificates`.
+    /// `peerCertificates` and `verifiedChain`.
     fn takeHeld(ci: *ConnectionInfo) error{ConnectionInfoTooSmall}!void {
         const held = ci.held_chain orelse return error.ConnectionInfoTooSmall;
         var rest = ci.storage[ci.used..][0..held.len];
@@ -539,6 +553,10 @@ pub const ConnectionInfo = struct {
             rest = rest[n..];
         }
         ci.peer_certificates_len = ci.held_count;
+        for (ci.held_path[0..ci.held_path_len], ci.verified_chain_buf[0..ci.held_path_len]) |i, *der| {
+            der.* = if (i < ci.held_count) ci.peer_certificates_buf[i] else rest;
+        }
+        ci.verified_chain_len = ci.held_path_len;
     }
 
     fn reset(ci: *ConnectionInfo) void {
@@ -572,6 +590,16 @@ fn hashKind(comptime digest_len: usize) HashKind {
 }
 
 fn HashOf(comptime k: HashKind) type {
+    return switch (k) {
+        .sha256 => sha2.Sha256,
+        .sha384 => sha2.Sha384,
+        .sha512 => sha2.Sha512,
+    };
+}
+
+/// The hash of a signature. By std's names: `rsa`, `p256`, `p384` and `p521`
+/// know a hash (its DigestInfo) by its type.
+fn SignatureHashOf(comptime k: HashKind) type {
     return switch (k) {
         .sha256 => crypto.hash.sha2.Sha256,
         .sha384 => crypto.hash.sha2.Sha384,
@@ -936,6 +964,8 @@ const ServerCertificate = struct {
     chain_len: usize = 0,
     /// The leaf's notAfter (seconds).
     not_after: i64 = std.math.maxInt(i64),
+    /// How the chain was verified, for the session cache.
+    path: session.VerifiedPath = .{},
 
     pub fn certificates(sc: *const ServerCertificate) []const []const u8 {
         return sc.chain[0..sc.chain_len];
@@ -1060,14 +1090,16 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
             // std cannot read is checked by x509 when it
             // is ML-DSA, and refused otherwise (RSASSA-PSS).
             try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
+            if (options.session_cache != null) out.path = verify.recordSelfSigned(peer_chain[0]);
         },
         .bundle => |ca| {
             try ca.lock.lockShared(ca.io);
             defer ca.lock.unlockShared(ca.io);
-            if (info) |ci| {
-                var path: [verify.max_path_len][]const u8 = undefined;
-                try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
-            } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
+            const sent = peer_chain[0..peer_chain_len];
+            var path_buf: [verify.max_path_len][]const u8 = undefined;
+            const path = try verify.verifyPathWith(sent, ca.bundle, options.anchors, now_sec, if (info != null or options.session_cache != null) &path_buf else null);
+            if (info) |ci| try ci.keepPath(path, sent);
+            if (options.session_cache != null) out.path = verify.recordPath(sent, path);
         },
     }
     return certs;
@@ -1141,7 +1173,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
         ech_picked = try ech.pick(list);
         // The outer random and the HPKE ephemeral key from the secret part
         // of the entropy (as the client-auth CSPRNG below).
-        const Hkdf = crypto.kdf.hkdf.HkdfSha256;
+        const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256));
         var prk = Hkdf.extract("zig-libs tlsclient ech", options.entropy[64..240]);
         defer crypto.secureZero(u8, &prk);
         var ikm: [32]u8 = undefined;
@@ -1204,7 +1236,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
             } else {
                 offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(now_ms), e.ticket_age_add) };
                 @memcpy(offer.?.ticket_buf[0..e.ticket_len], e.ticket());
-                if (info) |ci| ci.hold(e);
             }
         };
     };
@@ -1235,7 +1266,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     offer12 = .{ .entry = e, .generation = e.generation, .ticket_len = e.ticket_len, .suite = e.suite12, .ems = e.ems12, .group = e.group12 };
                     @memcpy(offer12.?.master[0..], e.resumption_secret[0..48]);
                     @memcpy(offer12.?.ticket_buf[0..e.ticket_len], e.ticket());
-                    if (info) |ci| ci.hold(e);
                     track.* = e.generation;
                 }
             }
@@ -1270,7 +1300,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // `rsa` module's blinding come from a CSPRNG keyed from the secret part
     // of the entropy; TLS 1.2's CertificateVerify needs the messages' hashes.
     const auth_configured = options.client_auth != null or options.client_auth_select != null;
-    var auth_csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.HkdfSha256.extract("zig-libs tlsclient client auth", options.entropy[64..240]));
+    var auth_csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256)).extract("zig-libs tlsclient client auth", options.entropy[64..240]));
     defer crypto.secureZero(u8, mem.asBytes(&auth_csprng));
     var cv12: ?Cv12Hashes = if (auth_configured and offer_12) .{} else null;
     if (cv12) |*h| h.update(hello_msg);
@@ -2068,7 +2098,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         if (psk_accepted) {
                             handshake_state = .finished;
                             if (info) |ci| {
-                                try takeKeptChainVerified(ci, &options, now_sec);
+                                try ci.takeHeld();
                                 fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, false);
                                 ci.did_resume = true;
                                 if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2103,7 +2133,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 e.wipe();
                                 e.leaf_not_after_s = server_cert.not_after;
                                 e.verification = verificationOf(options.ca);
-                                _ = e.setChain(server_cert.certificates());
+                                _ = e.setVerifiedChain(server_cert.certificates(), &server_cert.path);
                                 entry12 = e;
                                 entry12_gen = e.generation;
                                 track.* = e.generation;
@@ -2528,7 +2558,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                                 e.ticket_len = 0;
                                                 e.leaf_not_after_s = server_cert.not_after;
                                                 e.verification = verificationOf(options.ca);
-                                                _ = e.setChain(server_cert.certificates());
+                                                _ = e.setVerifiedChain(server_cert.certificates(), &server_cert.path);
                                             }
                                             session_entry = e;
                                             session_generation = e.generation;
@@ -2571,7 +2601,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         // transcript through the server's.
                                         p.transcript_hash.update(wrapped_handshake);
                                         if (info) |ci| {
-                                            try takeKeptChainVerified(ci, &options, now_sec);
+                                            try ci.takeHeld();
                                             fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, ems_negotiated);
                                             ci.did_resume = true;
                                             if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2863,7 +2893,7 @@ pub const internal = struct {
     pub const resetInfo = ConnectionInfo.reset;
     pub const keepInInfo = ConnectionInfo.keep;
     pub const keepLocalInInfo = ConnectionInfo.keepLocal;
-    pub const holdInInfo = ConnectionInfo.hold;
+    pub const takeHeldInInfo = ConnectionInfo.takeHeld;
     pub const fillInfo = Client.fillInfo;
     pub const alpnExtension = Client.alpnExtension;
     pub const alpnSelected = Client.alpnSelected;
@@ -2876,7 +2906,6 @@ pub const internal = struct {
     pub const storedChainValid = Client.storedChainValid;
     pub const resumableUnder = Client.resumableUnder;
     pub const verificationOf = Client.verificationOf;
-    pub const takeKeptChainVerified = Client.takeKeptChainVerified;
     pub const keepTicket = Client.keepTicket;
     pub const echOuter = Client.echOuter;
     pub const echShConfirmed = Client.echShConfirmed;
@@ -3001,31 +3030,29 @@ fn fillBinder(comptime H: type, msg: []u8, psk: *const [64]u8, prefix: *const H)
     tlsresume.psk.computeBinder(Hkdf, Hmac, msg[msg.len - n ..][0..n], &bk, &th);
 }
 
-/// A resumed session's view: the certificates kept with the ticket (held
-/// since the offer) and, under `.bundle`, the path they verify along now
-/// (`verifiedChain`).
-fn takeKeptChainVerified(ci: *ConnectionInfo, options: *const Options, now_s: i64) (error{ConnectionInfoTooSmall} || verify.Error || std.Io.Cancelable)!void {
-    try ci.takeHeld();
-    switch (options.ca) {
-        .bundle => |ca| {
-            try ca.lock.lockShared(ca.io);
-            defer ca.lock.unlockShared(ca.io);
-            var path: [verify.max_path_len][]const u8 = undefined;
-            try ci.keepPath(try verify.verifyPathWith(ci.peerCertificates(), ca.bundle, options.anchors, now_s, &path), ci.peerCertificates());
-        },
-        else => {},
+/// Go's `loadSession` checks at offer time over the chain kept with the
+/// session (`e`, caller holds the cache lock): the host name still matches the
+/// leaf, and the chain still verifies under the CURRENT roots and clock
+/// (`anyValidVerifiedChain`) -- a CA removed from the bundle, or a certificate
+/// expired since, ends the session. `.no_verification` sessions are resumed
+/// only without verification (`resumableUnder`): nothing is re-checked for
+/// them.
+///
+/// The signatures are not verified when the entry says along which path they
+/// were (`ClientSession.path`) and that path still holds
+/// (`verify.recordedPath`); else the chain is verified in full, and the path
+/// recorded.
+///
+/// True: the session may be offered, and `options.connection_info` holds its
+/// chain and path for when the server accepts it. Over QUIC the ticket itself
+/// is copied later (`QuicClient.loadSession`), if the entry is still of the
+/// same generation: then it has the same chain.
+fn storedChainValid(e: *ClientSession, options: *const Options, host: []const u8, now_s: i64) bool {
+    const info = options.connection_info;
+    if (options.ca == .no_verification) {
+        if (info) |ci| ci.hold(e, &.{});
+        return true;
     }
-}
-
-/// Go's `loadSession` checks at offer time, run again over the chain kept
-/// with the session (`e`, caller holds the cache lock): the host name still
-/// matches the leaf, and the chain still verifies under the CURRENT roots and
-/// clock (`anyValidVerifiedChain`) -- a CA removed from the bundle, or a
-/// certificate expired since, ends the session. `.no_verification` sessions
-/// are resumed only without verification (`resumableUnder`): nothing is
-/// re-checked for them.
-fn storedChainValid(e: *const ClientSession, options: *const Options, host: []const u8, now_s: i64) bool {
-    if (options.ca == .no_verification) return true;
     var buf: [session.max_chain_len][]const u8 = undefined;
     const chain = e.chain(&buf);
     if (chain.len == 0) return false;
@@ -3033,17 +3060,27 @@ fn storedChainValid(e: *const ClientSession, options: *const Options, host: []co
     switch (options.ca) {
         .no_verification => unreachable,
         .self_signed => {
-            const parsed: ?Certificate.Parsed = (Certificate{ .buffer = chain[0], .index = 0 }).parse() catch |perr| switch (perr) {
-                error.CertificateHasUnrecognizedObjectId => null,
-                else => return false,
-            };
-            verify.verifySelfSigned(chain[0], parsed, now_s) catch return false;
+            if (!verify.recordValidAt(&e.path, now_s)) {
+                const parsed: ?Certificate.Parsed = (Certificate{ .buffer = chain[0], .index = 0 }).parse() catch |perr| switch (perr) {
+                    error.CertificateHasUnrecognizedObjectId => null,
+                    else => return false,
+                };
+                verify.verifySelfSigned(chain[0], parsed, now_s) catch return false;
+                e.path = verify.recordSelfSigned(chain[0]);
+            }
+            if (info) |ci| ci.hold(e, &.{});
             return true;
         },
         .bundle => |ca| {
             ca.lock.lockShared(ca.io) catch return false;
             defer ca.lock.unlockShared(ca.io);
-            _ = verify.verifyPathWith(chain, ca.bundle, options.anchors, now_s, null) catch return false;
+            var path_buf: [verify.max_path_len][]const u8 = undefined;
+            const path = verify.recordedPath(chain, &e.path, ca.bundle, options.anchors, now_s, &path_buf) orelse full: {
+                const p = verify.verifyPathWith(chain, ca.bundle, options.anchors, now_s, &path_buf) catch return false;
+                e.path = verify.recordPath(chain, p);
+                break :full p;
+            };
+            if (info) |ci| ci.hold(e, path);
             return true;
         },
     }
@@ -3480,9 +3517,9 @@ fn clientCertificate12(buf: *[max_client_auth_len]u8, req: *const CertRequest) e
 /// `handshake_messages` with its scheme's hash (RFC 5246 §7.4.8), which need
 /// not be the suite's.
 const Cv12Hashes = struct {
-    s256: crypto.hash.sha2.Sha256 = .init(.{}),
-    s384: crypto.hash.sha2.Sha384 = .init(.{}),
-    s512: crypto.hash.sha2.Sha512 = .init(.{}),
+    s256: sha2.Sha256 = .init(.{}),
+    s384: sha2.Sha384 = .init(.{}),
+    s512: sha2.Sha512 = .init(.{}),
 
     fn update(h: *Cv12Hashes, bytes: []const u8) void {
         h.s256.update(bytes);
@@ -3537,7 +3574,7 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
     switch (key.*) {
         inline .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => |*raw, tag| switch (schemeHash(scheme)) {
             inline else => |hk| {
-                const H = HashOf(hk);
+                const H = SignatureHashOf(hk);
                 // Not std's: its base-point multiplication can branch on the secret.
                 const E = if (tag == .ecdsa_secp256r1_sha256) p256.sign.Ecdsa(H) else p384.Ecdsa(H);
                 var sk = E.SecretKey.fromBytes(raw.*) catch return error.ClientKeyInvalid;
@@ -3570,7 +3607,7 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
         },
         .rsa => |kp| switch (schemeHash(scheme)) {
             inline else => |hk| {
-                const H = HashOf(hk);
+                const H = SignatureHashOf(hk);
                 const pss = scheme == .rsa_pss_rsae_sha256 or scheme == .rsa_pss_rsae_sha384 or scheme == .rsa_pss_rsae_sha512;
                 const r = switch (input) {
                     .message => |m| if (pss)
@@ -4191,8 +4228,17 @@ fn groupSupported(g: tls.NamedGroup) bool {
 }
 
 const KeyShare = struct {
-    ml_kem768_kp: mlkem.MLKem768.KeyPair,
-    ml_kem1024_kp: mlkem.MLKem1024.KeyPair,
+    /// The decapsulation key of the ML-KEM share made last: 8 KiB (768) or 12
+    /// KiB (1024) with its expanded matrix, so there is room for one. A hello
+    /// with shares of both sizes and a server that picks the other one cost a
+    /// second key generation (`kem768`, `kem1024`). With a whole key pair for
+    /// each size a `QuicClient` was 52 KiB, over what an allocator serves
+    /// without `mmap` (`std.heap.smp_allocator`: 32 KiB).
+    kem: union(enum) {
+        none,
+        mlkem768: mlkem.MLKem768.SecretKey,
+        mlkem1024: mlkem.MLKem1024.SecretKey,
+    },
     secp256r1_kp: crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair,
     secp384r1_kp: p384.EcdsaP384Sha384.KeyPair,
     secp521r1_kp: p521.EcdsaP521Sha512.KeyPair,
@@ -4203,13 +4249,17 @@ const KeyShare = struct {
     /// zig-libs tlsclient: each share's wire encoding, made once at
     /// generation. The ClientHello (and a TLS 1.2 ClientKeyExchange) used to
     /// re-encode the NIST keys, a field inversion each -- on std's slow P-256
-    /// `divstep` for P-256.
-    hybrid_pub: [mlkem.MLKem768.PublicKey.encoded_length + crypto.dh.X25519.public_length]u8,
-    p256_hybrid_pub: [65 + mlkem.MLKem768.PublicKey.encoded_length]u8,
-    p384_hybrid_pub: [97 + mlkem.MLKem1024.PublicKey.encoded_length]u8,
-    ml_kem1024_pub: [mlkem.MLKem1024.PublicKey.encoded_length]u8,
-    secp256r1_sec1: [65]u8,
-    secp384r1_sec1: [97]u8,
+    /// `divstep` for P-256. The lone groups and the hybrids share theirs: a
+    /// hybrid's share is its two parts one after the other.
+    shares768: extern struct {
+        p256: [65]u8,
+        ml_kem: [mlkem.MLKem768.PublicKey.encoded_length]u8,
+        x25519: [crypto.dh.X25519.public_length]u8,
+    },
+    shares1024: extern struct {
+        p384: [97]u8,
+        ml_kem: [mlkem.MLKem1024.PublicKey.encoded_length]u8,
+    },
     secp521r1_sec1: [133]u8,
     /// zig-libs tlsclient: which key pairs exist. A pair is generated when a
     /// share is offered or a server picks its group (HelloRetryRequest, TLS
@@ -4223,7 +4273,8 @@ const KeyShare = struct {
     have_p256: bool = false,
     have_p384: bool = false,
     have_p521: bool = false,
-    /// `Options.entropy[64..240]`; read only during `init`.
+    /// `Options.entropy[64..240]`; read only during `init` (over QUIC until the
+    /// ServerHello), by `ensure` and `exchange`.
     seed: *const [176]u8,
     sk_buf: [sk_max_len]u8,
     sk_len: std.math.IntFittingRange(0, sk_max_len),
@@ -4239,18 +4290,13 @@ const KeyShare = struct {
 
     pub fn init(seed: *const [176]u8) KeyShare {
         return .{
-            .ml_kem768_kp = undefined,
-            .ml_kem1024_kp = undefined,
-            .p256_hybrid_pub = undefined,
-            .p384_hybrid_pub = undefined,
-            .ml_kem1024_pub = undefined,
+            .kem = .none,
             .secp256r1_kp = undefined,
             .secp384r1_kp = undefined,
             .secp521r1_kp = undefined,
             .x25519_kp = undefined,
-            .hybrid_pub = undefined,
-            .secp256r1_sec1 = undefined,
-            .secp384r1_sec1 = undefined,
+            .shares768 = undefined,
+            .shares1024 = undefined,
             .secp521r1_sec1 = undefined,
             .seed = seed,
             .sk_buf = undefined,
@@ -4269,7 +4315,7 @@ const KeyShare = struct {
                 try ks.ensure(.x25519);
                 if (ks.have_ml_kem) return;
                 ks.ensureMlKem768();
-                ks.hybrid_pub = ks.ml_kem768_kp.public_key.toBytes() ++ ks.x25519_kp.public_key;
+                ks.shares768.x25519 = ks.x25519_kp.public_key;
                 ks.have_ml_kem = true;
             },
             // zig-libs tlsclient: Go 1.26's NIST hybrids, the ECDH share
@@ -4280,14 +4326,12 @@ const KeyShare = struct {
                 try ks.ensure(.secp256r1);
                 if (ks.have_p256_hybrid) return;
                 ks.ensureMlKem768();
-                ks.p256_hybrid_pub = ks.secp256r1_sec1 ++ ks.ml_kem768_kp.public_key.toBytes();
                 ks.have_p256_hybrid = true;
             },
             secp384r1_mlkem1024 => {
                 try ks.ensure(.secp384r1);
                 if (ks.have_p384_hybrid) return;
                 ks.ensureMlKem1024();
-                ks.p384_hybrid_pub = ks.secp384r1_sec1 ++ ks.ml_kem1024_pub;
                 ks.have_p384_hybrid = true;
             },
             // The same ML-KEM-1024 key pair as SecP384r1MLKEM1024's.
@@ -4300,16 +4344,16 @@ const KeyShare = struct {
             // public keys from fixed-base combs (keygen.zig: p256's, p384's) —
             // std's `basePoint.mul` for these two was ~2/3 of the client's CPU.
             .secp256r1 => if (!ks.have_p256) {
-                ks.secp256r1_kp = try keygen.keyPairP256(ks.seed[64..96].*, &ks.secp256r1_sec1);
+                ks.secp256r1_kp = try keygen.keyPairP256(ks.seed[64..96].*, &ks.shares768.p256);
                 ks.have_p256 = true;
             },
             .secp384r1 => if (!ks.have_p384) {
                 ks.secp384r1_kp = try keygen.keyPairP384(ks.seed[96..144].*);
-                ks.secp384r1_sec1 = ks.secp384r1_kp.public_key.toUncompressedSec1();
+                ks.shares1024.p384 = ks.secp384r1_kp.public_key.toUncompressedSec1();
                 ks.have_p384 = true;
             },
             .secp521r1 => if (!ks.have_p521) {
-                const Hkdf = crypto.kdf.hkdf.HkdfSha512;
+                const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha512));
                 var prk = Hkdf.extract("zig-libs tlsclient P-521 key share", ks.seed);
                 defer crypto.secureZero(u8, &prk);
                 var s: [p521.EcdsaP521Sha512.KeyPair.seed_length]u8 = undefined;
@@ -4323,26 +4367,59 @@ const KeyShare = struct {
         }
     }
 
-    /// The ML-KEM-768 key pair (std's seed 0..64), once.
+    /// The ML-KEM-768 key pair, once.
     fn ensureMlKem768(ks: *KeyShare) void {
         if (ks.have_ml_kem768) return;
-        ks.ml_kem768_kp = .generateDeterministic(ks.seed[0..64].*);
+        ks.makeMlKem768();
         ks.have_ml_kem768 = true;
     }
 
-    /// The ML-KEM-1024 key pair, once: std's seed layout lacks it, so an
-    /// HKDF expansion of the whole seed, as P-521's.
+    /// The ML-KEM-1024 key pair, once.
     fn ensureMlKem1024(ks: *KeyShare) void {
         if (ks.have_ml_kem1024) return;
-        const Hkdf = crypto.kdf.hkdf.HkdfSha512;
+        ks.makeMlKem1024();
+        ks.have_ml_kem1024 = true;
+    }
+
+    /// The decapsulation key of the share sent, made again if the other size
+    /// has taken its place.
+    fn kem768(ks: *KeyShare) *const mlkem.MLKem768.SecretKey {
+        if (ks.kem != .mlkem768) ks.makeMlKem768();
+        return &ks.kem.mlkem768;
+    }
+
+    fn kem1024(ks: *KeyShare) *const mlkem.MLKem1024.SecretKey {
+        if (ks.kem != .mlkem1024) ks.makeMlKem1024();
+        return &ks.kem.mlkem1024;
+    }
+
+    /// `kem` and the encoded public key, from std's seed 0..64.
+    fn makeMlKem768(ks: *KeyShare) void {
+        ks.kem = .{ .mlkem768 = undefined };
+        makeMlKem(mlkem.MLKem768, &ks.kem.mlkem768, &ks.shares768.ml_kem, ks.seed[0..64]);
+    }
+
+    /// As `makeMlKem768`; std's seed layout has no place for this one, so an
+    /// HKDF expansion of the whole seed, as P-521's.
+    fn makeMlKem1024(ks: *KeyShare) void {
+        const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha512));
         var prk = Hkdf.extract("zig-libs tlsclient ML-KEM-1024 key share", ks.seed);
         defer crypto.secureZero(u8, &prk);
         var s: [64]u8 = undefined;
         defer crypto.secureZero(u8, &s);
         Hkdf.expand(&s, "", prk);
-        ks.ml_kem1024_kp = .generateDeterministic(s);
-        ks.ml_kem1024_pub = ks.ml_kem1024_kp.public_key.toBytes();
-        ks.have_ml_kem1024 = true;
+        ks.kem = .{ .mlkem1024 = undefined };
+        makeMlKem(mlkem.MLKem1024, &ks.kem.mlkem1024, &ks.shares1024.ml_kem, &s);
+    }
+
+    /// The pair is as large as the two keys kept of it and the matrix twice:
+    /// a frame of its own.
+    noinline fn makeMlKem(comptime K: type, sk: *K.SecretKey, public: *[K.PublicKey.encoded_length]u8, seed: *const [64]u8) void {
+        var kp: K.KeyPair = undefined;
+        defer crypto.secureZero(u8, mem.asBytes(&kp.secret_key));
+        K.KeyPair.generateDeterministicInto(&kp, seed);
+        public.* = kp.public_key.toBytes();
+        sk.* = kp.secret_key;
     }
 
     fn has(ks: *const KeyShare, group: tls.NamedGroup) bool {
@@ -4364,13 +4441,13 @@ const KeyShare = struct {
     pub fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
         assert(ks.has(group));
         return switch (group) {
-            .x25519_ml_kem768 => &ks.hybrid_pub,
-            secp256r1_mlkem768 => &ks.p256_hybrid_pub,
-            secp384r1_mlkem1024 => &ks.p384_hybrid_pub,
-            mlkem1024 => &ks.ml_kem1024_pub,
+            .x25519_ml_kem768 => mem.asBytes(&ks.shares768)[65..],
+            secp256r1_mlkem768 => mem.asBytes(&ks.shares768)[0 .. 65 + mlkem.MLKem768.PublicKey.encoded_length],
+            secp384r1_mlkem1024 => mem.asBytes(&ks.shares1024),
+            mlkem1024 => &ks.shares1024.ml_kem,
             .x25519 => &ks.x25519_kp.public_key,
-            .secp256r1 => &ks.secp256r1_sec1,
-            .secp384r1 => &ks.secp384r1_sec1,
+            .secp256r1 => &ks.shares768.p256,
+            .secp384r1 => &ks.shares1024.p384,
             .secp521r1 => &ks.secp521r1_sec1,
             else => unreachable,
         };
@@ -4392,37 +4469,33 @@ const KeyShare = struct {
                 if (server_pub_key.len != xksl) return error.TlsIllegalParameter;
 
                 // mlkem's decaps is infallible (implicit rejection), so no error to map.
-                const hsk = ks.ml_kem768_kp.secret_key.decaps(server_pub_key[0..hksl]);
+                ks.kem768().decapsInto(server_pub_key[0..hksl], ks.sk_buf[0..32]);
                 const xsk = ct25519.X25519.scalarmult(ks.x25519_kp.secret_key, server_pub_key[hksl..xksl].*) catch
                     return error.TlsDecryptFailure;
-                @memcpy(ks.sk_buf[0..hsk.len], &hsk);
-                @memcpy(ks.sk_buf[hsk.len..][0..xsk.len], &xsk);
-                ks.sk_len = hsk.len + xsk.len;
+                @memcpy(ks.sk_buf[32..][0..xsk.len], &xsk);
+                ks.sk_len = 32 + xsk.len;
             },
             secp256r1_mlkem768 => {
                 // ECDH share (65) ‖ ML-KEM-768 ciphertext; secret ECDH x ‖ ML-KEM.
                 const ct_len = mlkem.MLKem768.ciphertext_length;
                 if (server_pub_key.len != 65 + ct_len) return error.TlsIllegalParameter;
                 try ks.exchange(.secp256r1, server_pub_key[0..65]);
-                const ss = ks.ml_kem768_kp.secret_key.decaps(server_pub_key[65..][0..ct_len]);
-                @memcpy(ks.sk_buf[32..][0..ss.len], &ss);
-                ks.sk_len = 32 + ss.len;
+                ks.kem768().decapsInto(server_pub_key[65..][0..ct_len], ks.sk_buf[32..][0..32]);
+                ks.sk_len = 32 + 32;
             },
             secp384r1_mlkem1024 => {
                 const ct_len = mlkem.MLKem1024.ciphertext_length;
                 if (server_pub_key.len != 97 + ct_len) return error.TlsIllegalParameter;
                 try ks.exchange(.secp384r1, server_pub_key[0..97]);
-                const ss = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[97..][0..ct_len]);
-                @memcpy(ks.sk_buf[48..][0..ss.len], &ss);
-                ks.sk_len = 48 + ss.len;
+                ks.kem1024().decapsInto(server_pub_key[97..][0..ct_len], ks.sk_buf[48..][0..32]);
+                ks.sk_len = 48 + 32;
             },
             mlkem1024 => {
                 // The ML-KEM-1024 ciphertext; the secret is ML-KEM's 32 octets.
                 const ct_len = mlkem.MLKem1024.ciphertext_length;
                 if (server_pub_key.len != ct_len) return error.TlsIllegalParameter;
-                const ss = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[0..ct_len]);
-                @memcpy(ks.sk_buf[0..ss.len], &ss);
-                ks.sk_len = ss.len;
+                ks.kem1024().decapsInto(server_pub_key[0..ct_len], ks.sk_buf[0..32]);
+                ks.sk_len = 32;
             },
             .secp256r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey;
@@ -4513,17 +4586,17 @@ fn SchemeHash(comptime scheme: tls.SignatureScheme) type {
         .ecdsa_secp256r1_sha256,
         .rsa_pss_rsae_sha256,
         .rsa_pss_pss_sha256,
-        => crypto.hash.sha2.Sha256,
+        => SignatureHashOf(.sha256),
         .rsa_pkcs1_sha384,
         .ecdsa_secp384r1_sha384,
         .rsa_pss_rsae_sha384,
         .rsa_pss_pss_sha384,
-        => crypto.hash.sha2.Sha384,
+        => SignatureHashOf(.sha384),
         .rsa_pkcs1_sha512,
         .ecdsa_secp521r1_sha512,
         .rsa_pss_rsae_sha512,
         .rsa_pss_pss_sha512,
-        => crypto.hash.sha2.Sha512,
+        => SignatureHashOf(.sha512),
         .rsa_pkcs1_sha1,
         .ecdsa_sha1,
         => crypto.hash.Sha1,
@@ -4812,14 +4885,16 @@ const CertificatePublicKey = struct {
                 }
             },
             inline .ed25519 => |comptime_scheme| {
+                // zig-libs tlsclient: `ct25519` by the cofactorless equation,
+                // as `x509` checks a link and `tls13` a client; std's
+                // incremental verifier is cofactored. `fromBytes` refuses a
+                // key that is not canonically encoded, which
+                // `verifyEd25519Strict` alone would decode.
                 const Eddsa = SchemeEddsa(comptime_scheme);
                 if (encoded_sig.len != Eddsa.Signature.encoded_length) return error.InvalidEncoding;
-                const sig = Eddsa.Signature.fromBytes(encoded_sig[0..Eddsa.Signature.encoded_length].*);
                 if (pub_key.len != Eddsa.PublicKey.encoded_length) return error.InvalidEncoding;
-                const key = try Eddsa.PublicKey.fromBytes(pub_key[0..Eddsa.PublicKey.encoded_length].*);
-                var ver = try sig.verifier(key);
-                for (msg) |part| ver.update(part);
-                try ver.verify();
+                _ = try Eddsa.PublicKey.fromBytes(pub_key[0..Eddsa.PublicKey.encoded_length].*);
+                try ct25519.verifyEd25519Strict(encoded_sig[0..Eddsa.Signature.encoded_length].*, signed, pub_key[0..Eddsa.PublicKey.encoded_length].*);
             },
             else => unreachable,
         }
@@ -5191,6 +5266,53 @@ test "server signature: a genuine P-256 / P-384 / RSA-PSS / PKCS#1 signature ver
     }
 }
 
+test "server signature: Ed25519 is cofactorless, and its key canonically encoded, in TLS 1.3 and 1.2" {
+    const Ed25519 = crypto.sign.Ed25519;
+    const Curve = crypto.ecc.Edwards25519;
+    const Sha512 = crypto.hash.sha2.Sha512;
+    const parts = [_][]const u8{ "signed ", "in ", "parts" };
+    const content = "signed in parts";
+    const seed: [32]u8 = @splat(0x42);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    const pk = kp.public_key.toBytes();
+    var key: CertificatePublicKey = undefined;
+    try key.init(.curveEd25519, &pk);
+    const honest = (try kp.sign(content, null)).toBytes();
+    // R' = [r]B + (0, -1), S = r + H(R' || A || m)·a: the cofactored equation
+    // holds, [S]B = R' + [k]A does not. Only the holder of the key can make it.
+    var expanded: [64]u8 = undefined;
+    Sha512.hash(&seed, &expanded, .{});
+    var a = expanded[0..32].*;
+    Curve.scalar.clamp(&a);
+    const r = Curve.scalar.reduce64(@splat(0x17));
+    var t: [32]u8 = @splat(0xff);
+    t[0] = 0xec;
+    t[31] = 0x7f;
+    const r_bytes = (try Curve.basePoint.mul(r)).add(try Curve.fromBytes(t)).toBytes();
+    var h = Sha512.init(.{});
+    h.update(&r_bytes);
+    h.update(&pk);
+    h.update(content);
+    var hram: [64]u8 = undefined;
+    h.final(&hram);
+    const torsion = r_bytes ++ Curve.scalar.mulAdd(Curve.scalar.reduce64(hram), a, r);
+    try Ed25519.Signature.fromBytes(torsion).verify(content, kp.public_key);
+    // y = p + 3, on the curve and of large order: 3 written with p added.
+    var wide: [32]u8 = @splat(0xff);
+    wide[0] = 0xf0;
+    wide[31] = 0x7f;
+    try (try Curve.fromBytes(wide)).rejectLowOrder();
+    var wide_key: CertificatePublicKey = undefined;
+    try wide_key.init(.curveEd25519, &wide);
+    for ([_]tls.ProtocolVersion{ .tls_1_3, .tls_1_2 }) |v| {
+        try testServerSignatureIn(v, &key, .ed25519, &honest, &parts);
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignatureIn(v, &key, .ed25519, &honest, parts[0..2]));
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignatureIn(v, &key, .ed25519, &torsion, &parts));
+        try std.testing.expectError(error.NonCanonical, testServerSignatureIn(v, &wide_key, .ed25519, &honest, &parts));
+        try std.testing.expectError(error.InvalidEncoding, testServerSignatureIn(v, &key, .ed25519, honest[0..63], &parts));
+    }
+}
+
 test "server signature: a scheme of another key category than the key is TlsBadSignatureScheme (audit 2026-10-26, mutant 63)" {
     // An ECDSA P-256 key offered an RSA-PSS or an Ed25519 signature must be
     // refused up front, not handed to a verifier of the wrong kind.
@@ -5247,7 +5369,7 @@ test "ConnectionInfo.hold: the chain of the session on offer waits at the end of
     var ci: ConnectionInfo = .init(&storage);
     // Fits exactly beside six octets kept meanwhile; the entry is not read
     // again.
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     e.wipe();
     try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
     try std.testing.expectEqualStrings("staple", try ci.keep("staple"));
@@ -5259,21 +5381,33 @@ test "ConnectionInfo.hold: the chain of the session on offer waits at the end of
     // One more octet kept takes its room: too small only if it is needed.
     ci.reset();
     try std.testing.expect(e.setChain(&.{ "leaf", "issuer" }));
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     try std.testing.expectEqualStrings("staples", try ci.keep("staples"));
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
     try std.testing.expectEqualStrings("the rest.", try ci.keep("the rest."));
     // A storage it fills, and one it does not fit into at all.
     ci = .init(storage[0..10]);
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     try ci.takeHeld();
     try std.testing.expectEqualStrings("issuer", ci.peerCertificates()[1]);
     ci = .init(storage[0..9]);
-    ci.hold(&e);
+    ci.hold(&e, &.{});
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    // The path: the chain's own certificates and the anchor behind them.
+    ci = .init(storage[0..14]);
+    var kept_buf: [session.max_chain_len][]const u8 = undefined;
+    const kept_chain = e.chain(&kept_buf);
+    ci.hold(&e, &.{ kept_chain[0], kept_chain[1], "root" });
+    try ci.takeHeld();
+    try std.testing.expectEqual(@as(usize, 3), ci.verifiedChain().len);
+    for (ci.peerCertificates(), ci.verifiedChain()[0..2]) |sent, on_path| try std.testing.expectEqual(sent.ptr, on_path.ptr);
+    try std.testing.expectEqualStrings("root", ci.verifiedChain()[2]);
+    ci = .init(storage[0..13]);
+    ci.hold(&e, &.{ kept_chain[0], kept_chain[1], "root" });
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
     // A session made without verification may have no chain.
     e.chain_count = 0;
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     try ci.takeHeld();
     try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
 }
@@ -5934,7 +6068,7 @@ fn mutConfirm(random: *const [32]u8, label: []const u8, th: []const u8) [8]u8 {
 
 test "mutation 2026-11-28: echShConfirmed checks the last 8 random octets over the transcript, the inner hello and the ServerHello with them zero" {
     const P = @FieldType(cipher.HandshakeCipher, "AES_128_GCM_SHA256").A;
-    const Sha256 = crypto.hash.sha2.Sha256;
+    const Sha256 = sha2.Sha256;
     const inner_random: [32]u8 = @splat(0x42);
     var sh: [4 + 2 + 32 + 1 + 32 + 10]u8 = undefined;
     for (&sh, 0..) |*b, i| b.* = @truncate(i * 3 + 1);
@@ -5966,7 +6100,7 @@ test "mutation 2026-11-28: echShConfirmed checks the last 8 random octets over t
 
 test "mutation 2026-11-28: echHrrConfirmed checks the extension's 8 octets over message_hash(inner hello 1) and the HelloRetryRequest with them zero" {
     const P = @FieldType(cipher.HandshakeCipher, "AES_128_GCM_SHA256").A;
-    const Sha256 = crypto.hash.sha2.Sha256;
+    const Sha256 = sha2.Sha256;
     const inner_random: [32]u8 = @splat(0x24);
     var hrr: [60]u8 = undefined;
     for (&hrr, 0..) |*b, i| b.* = @truncate(i * 5 + 3);

@@ -50,15 +50,19 @@ That decision requires, per RFC 5280 — and `verifyChain` implements all of it:
   RFC 5280 doesn't specify an algorithm for this; RFC 4158 is the closest
   reference) — `buildPath`, with backtracking over alternate candidates.
 - Per-link cryptographic verification — std's `Parsed.verify` order and
-  errors (`verifyParsed`: issuer name, validity window, std's RSA gates — key DER,
+  errors (`verifyParsedLink`, public for a caller with one parsed link: issuer name, validity window, std's RSA gates — key DER,
   exponent ≤ modulus length, signature length, 1024/2048/3072/4096-bit modulus), with
   PKCS#1 v1.5 through `rsa.VerifyKey` and ECDSA under a P-256 key (any of
-  SHA-224/256/384/512) through `p256.sign.ecdsaVerifyDigest`; P-384 and Ed25519 stay on std;
+  SHA-224/256/384/512) through `p256.sign.ecdsaVerifyDigest`, under a P-384 key through `p384.Ecdsa`, and Ed25519 through `ct25519.verifyEd25519Strict`;
   RSASSA-PSS (`verifyPssLink`), ML-DSA (`verifyMlDsaLink`), SLH-DSA
   (`verifySlhDsaLink`) and P-521 links are this module's own, since std cannot
-  parse or refuses them. One behaviour differs from std on purpose: std accepts an RSA
+  parse or refuses them. Behaviour that differs from std on purpose, always the narrower: std accepts an RSA
   exponent of 1, under which any encoded message is its own signature; `rsa` refuses
-  `e < 3`, so such a link fails with `CertificateSignatureInvalid`. SHA-1 signatures are
+  `e < 3`, so such a link fails with `CertificateSignatureInvalid`. A signature under a P-384 or
+  P-521 key must be DER, where std's parser takes needless leading zeros and negative INTEGERs (P-256 signatures are
+  still parsed by std). Ed25519 is verified by the cofactorless equation, where std's is cofactored and also takes a
+  signature whose two sides differ by a point of small order; the key must be canonically encoded, as in std. OpenSSL, BoringSSL and
+  Go refuse all of these. SHA-1 signatures are
   refused unless `Options.allow_sha1_signatures` (§ "Go Verify parity").
 - basicConstraints/keyUsage enforcement (every non-leaf cert must be a CA
   with `keyCertSign`) — real values come from `extensions.zig`; the

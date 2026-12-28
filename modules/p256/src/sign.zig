@@ -27,8 +27,10 @@ const builtin = @import("builtin");
 const group = @import("group.zig");
 const scalarmod = @import("scalar.zig");
 
-const Sha256 = std.crypto.hash.sha2.Sha256;
-const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const sha2 = @import("sha2");
+const Sha256 = sha2.Sha256;
+const std_sha2 = std.crypto.hash.sha2;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256; // tests: the oracle
 const P256 = group.P256;
 const Scalar = scalarmod.Scalar;
 const Fe = @import("field.zig").Fe;
@@ -70,9 +72,17 @@ const burn = @import("burn.zig");
 /// leftmost 256 bits (bits2int) by std's scaffold; `Hash.digest_length` is
 /// the size `signPrehashed` takes. The fast `ecdsaVerify` below stays
 /// SHA-256-only (`ecdsaVerifyDigest` takes any digest).
+///
+/// std's SHA-256, SHA-384 and SHA-512 name the hash; `sha2` computes it, the
+/// same digest and the same nonce sooner.
 pub fn Ecdsa(comptime Hash: type) type {
     return struct {
-        const Std = std.crypto.sign.ecdsa.Ecdsa(P256, Hash);
+        const Std = std.crypto.sign.ecdsa.Ecdsa(P256, switch (Hash) {
+            std_sha2.Sha256 => sha2.Sha256,
+            std_sha2.Sha384 => sha2.Sha384,
+            std_sha2.Sha512 => sha2.Sha512,
+            else => Hash,
+        });
 
         pub const noise_length = Std.noise_length;
         pub const SecretKey = Std.SecretKey;
@@ -364,7 +374,7 @@ pub fn Ecdsa(comptime Hash: type) type {
 
 /// ECDSA-P256/SHA-256 (JWS `ES256`, TLS `ecdsa_secp256r1_sha256`): the
 /// drop-in for `std.crypto.sign.ecdsa.EcdsaP256Sha256`.
-pub const EcdsaP256Sha256 = Ecdsa(Sha256);
+pub const EcdsaP256Sha256 = Ecdsa(std_sha2.Sha256);
 
 pub const SignError = error{ InvalidSecretKey, InvalidNonce };
 
@@ -989,8 +999,7 @@ test "KeyPair.generate: the range test keeps exactly 0 < d < n" {
 }
 
 test "Ecdsa(Hash): signatures are byte-identical to std's Ecdsa(P256, Hash) for SHA-256/384/512 and SHA3-256" {
-    const sha2 = std.crypto.hash.sha2;
-    inline for (.{ sha2.Sha256, sha2.Sha384, sha2.Sha512, std.crypto.hash.sha3.Sha3_256 }) |H| {
+    inline for (.{ std_sha2.Sha256, std_sha2.Sha384, std_sha2.Sha512, std.crypto.hash.sha3.Sha3_256 }) |H| {
         const Ours = Ecdsa(H);
         const Theirs = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, H);
         const seed: [Ours.KeyPair.seed_length]u8 = @splat(0x4b);

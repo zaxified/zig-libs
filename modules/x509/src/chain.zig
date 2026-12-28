@@ -14,8 +14,9 @@
 //! exception (`checkPathLength`), and anchor-to-leaf for accumulated
 //! `nameConstraints` (`checkNameConstraints`) and extended-key-usage
 //! chaining (`checkExtendedKeyUsage`). Per-link signature verification
-//! reuses `std.crypto.Certificate.Parsed.verify` for every algorithm std can
-//! parse (RSA PKCS1v15, ECDSA P-256/P-384, Ed25519). Three algorithms std
+//! starts from std's `Certificate.parse` for every algorithm std can
+//! parse (RSA PKCS1v15, ECDSA P-256/P-384, Ed25519) and computes with this
+//! repository's modules (`verifyParsedLink`). Three algorithms std
 //! cannot even parse are filled in here, all through the same raw-DER walk
 //! (`parseShape`) and all for the same underlying reason — std's OID table
 //! is closed and none of the three OIDs is in it: RSASSA-PSS (RFC 4055) via
@@ -49,6 +50,8 @@ const algorithm = @import("algorithm.zig");
 const rsa = @import("rsa");
 const p521 = @import("p521");
 const p256 = @import("p256");
+const p384 = @import("p384");
+const ct25519 = @import("ct25519");
 const crl = @import("crl.zig");
 const safe = @import("safe.zig");
 const names = @import("names.zig");
@@ -819,7 +822,7 @@ fn checkIsCaSigner(cand_der: CertDer) VerifyChainError!void {
 /// `std.crypto.Certificate` cannot even parse) routes to `verifyPssLink`;
 /// a P-521 issuer key routes to `verifyP521Link` (std refuses the curve);
 /// everything std supports (RSA PKCS1v15, ECDSA P-256/P-384, Ed25519)
-/// routes to `std.crypto.Certificate.Parsed.verify`. For that std path, the
+/// routes to `verifyParsedLink`. For that path, the
 /// issuer only needs to supply its public key and subject DN — fields that
 /// parse independently of whether the issuer's OWN signature is PSS — so a
 /// PSS-signed issuer whose `Certificate.parse()` fails outright is handled
@@ -876,7 +879,7 @@ fn verifyLink(subject_der: CertDer, issuer_der: CertDer, now_sec: i64, allow_sha
         else => |e| return e,
     };
 
-    try verifyParsed(subject_parsed, issuer_parsed, now_sec);
+    try verifyParsedLink(subject_parsed, issuer_parsed, now_sec);
 }
 
 const oid_sha1_with_rsa = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05 };
@@ -937,15 +940,27 @@ fn signedWithSha1(shape: Shape) ParsePssParamsError!bool {
 }
 
 /// `std.crypto.Certificate.Parsed.verify`, check for check and error for
-/// error, with the signature mathematics of its two hot cases swapped for
-/// this repository's: PKCS#1 v1.5 through `rsa.VerifyKey` and ECDSA under a
-/// P-256 key through `p256`. std's own RSA path builds an `ff.Modulus` per
+/// error, with the signature mathematics of its hot cases swapped for
+/// this repository's: PKCS#1 v1.5 through `rsa.VerifyKey`, ECDSA under a
+/// P-256 key through `p256` and under a P-384 key through `p384`, Ed25519
+/// through `ct25519`. std's own RSA path builds an `ff.Modulus` per
 /// call and its P-256 is the portable `pcurves` code; the two were 6.4–7.3×
 /// Go's `crypto/x509` on a three-certificate chain (bench-x509, 2026-10-11).
-/// P-384 and Ed25519 stay on std. One deliberate difference: std accepts an
-/// RSA exponent of 1, under which any `EM` is its own signature; `rsa`
-/// refuses `e < 3` and the link fails with `CertificateSignatureInvalid`.
-fn verifyParsed(subject: Certificate.Parsed, issuer: Certificate.Parsed, now_sec: i64) Certificate.Parsed.VerifyError!void {
+/// Under a P-384 key std took 5× `p384`'s time (every Let's Encrypt ECDSA
+/// intermediate has a P-384 issuer). Three deliberate differences, each a
+/// signature std accepts and this refuses with `CertificateSignatureInvalid`:
+/// an RSA exponent of 1, under which any `EM` is its own signature (`rsa`
+/// refuses `e < 3`); a P-384 signature that is not DER (`verifyEcdsaP384`);
+/// an Ed25519 signature that only the cofactored equation holds for
+/// (`verifyEd25519`).
+///
+/// Public for a consumer that has std's reading of one certificate and of its
+/// issuer (the same one twice when it is self-signed) and wants the verdict
+/// `verifyChain` gives that link: names, validity window and signature. No
+/// more than that: extensions, SHA-1 and the parameters of the
+/// AlgorithmIdentifiers are not looked at, and both certificates must have
+/// been through `safe.validateForStdParse` before std parsed them.
+pub fn verifyParsedLink(subject: Certificate.Parsed, issuer: Certificate.Parsed, now_sec: i64) Certificate.Parsed.VerifyError!void {
     if (!std.mem.eql(u8, subject.issuer(), issuer.subject())) return error.CertificateIssuerMismatch;
     if (now_sec < subject.validity.not_before) return error.CertificateNotYetValid;
     if (now_sec > subject.validity.not_after) return error.CertificateExpired;
@@ -962,10 +977,15 @@ fn verifyParsed(subject: Certificate.Parsed, issuer: Certificate.Parsed, now_sec
         .ecdsa_with_SHA384,
         .ecdsa_with_SHA512,
         => |alg| switch (issuer.pub_key_algo) {
-            .X9_62_id_ecPublicKey => |curve| if (curve == .X9_62_prime256v1)
-                return verifyEcdsaP256(alg.Hash(), subject.message(), subject.signature(), issuer.pubKey()),
+            .X9_62_id_ecPublicKey => |curve| switch (curve) {
+                .X9_62_prime256v1 => return verifyEcdsaP256(alg.Hash(), subject.message(), subject.signature(), issuer.pubKey()),
+                .secp384r1 => return verifyEcdsaP384(alg.Hash(), subject.message(), subject.signature(), issuer.pubKey()),
+                .secp521r1 => {},
+            },
             else => {},
         },
+        .curveEd25519 => if (issuer.pub_key_algo == .curveEd25519)
+            return verifyEd25519(subject.message(), subject.signature(), issuer.pubKey()),
         else => {},
     }
     return subject.verify(issuer, now_sec);
@@ -996,6 +1016,101 @@ fn verifyEcdsaP256(comptime Hash: type, msg: []const u8, sig_der: []const u8, se
     var digest: [Hash.digest_length]u8 = undefined;
     Hash.hash(msg, &digest, .{});
     if (!p256.sign.ecdsaVerifyDigest(sec1_key, &digest, sig.toBytes())) return error.CertificateSignatureInvalid;
+}
+
+/// std's `verify_ecdsa` for a P-384 key, through `p384`. The signature must be
+/// DER (RFC 3279 §2.2.3; Go, OpenSSL and BoringSSL ask it, and this module of a
+/// P-521 signature): std's parser also takes an INTEGER with needless leading
+/// zeros or one that is negative. Every failure is
+/// `CertificateSignatureInvalid`, as in std.
+///
+/// `noinline`: not in the path builder's frame (see `mlDsaVerify`).
+noinline fn verifyEcdsaP384(comptime Hash: type, msg: []const u8, sig_der: []const u8, sec1_key: []const u8) Certificate.Parsed.VerifyError!void {
+    const E = p384.Ecdsa(Hash);
+    const sig = E.Signature.fromDer(sig_der) catch return error.CertificateSignatureInvalid;
+    const key = E.PublicKey.fromSec1(sec1_key) catch return error.CertificateSignatureInvalid;
+    sig.verify(msg, key) catch return error.CertificateSignatureInvalid;
+}
+
+/// std's `verifyEd25519`, through `ct25519` and by the cofactorless equation
+/// `[S]B = R + [k]A`. std checks the cofactored one, which also holds when the
+/// two sides differ by a point of small order. Only the holder of the key can
+/// make such a signature; no RFC 8032 signer does, and OpenSSL, BoringSSL and
+/// Go refuse it (RFC 8032 §5.1.7 leaves the choice open).
+/// `PublicKey.fromBytes` stays in front: it refuses a key that is not
+/// canonically encoded, which `verifyEd25519Strict` alone decodes.
+/// Every failure is `CertificateSignatureInvalid`, as in std.
+noinline fn verifyEd25519(msg: []const u8, sig: []const u8, key: []const u8) Certificate.Parsed.VerifyError!void {
+    const invalid = error.CertificateSignatureInvalid;
+    if (sig.len != 64 or key.len != 32) return invalid;
+    _ = std.crypto.sign.Ed25519.PublicKey.fromBytes(key[0..32].*) catch return invalid;
+    ct25519.verifyEd25519Strict(sig[0..64].*, msg, key[0..32].*) catch return invalid;
+}
+
+test "verifyEcdsaP384: every hash of a certificate against std's signer; only DER; a changed octet anywhere is refused" {
+    const invalid = error.CertificateSignatureInvalid;
+    inline for (.{ std.crypto.hash.sha2.Sha224, std.crypto.hash.sha2.Sha256, std.crypto.hash.sha2.Sha384, std.crypto.hash.sha2.Sha512 }) |H| {
+        const E = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, H);
+        const kp = try E.KeyPair.generateDeterministic(@splat(0x38));
+        const key = kp.public_key.toUncompressedSec1();
+        var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+        const sig = (try kp.sign("tbs", null)).toDer(&buf);
+        try verifyEcdsaP384(H, "tbs", sig, &key);
+        try verifyEcdsaP384(H, "tbs", sig, &kp.public_key.toCompressedSec1());
+        try std.testing.expectError(invalid, verifyEcdsaP384(H, "tbt", sig, &key));
+        for (0..sig.len) |i| {
+            buf[i] ^= 1;
+            try std.testing.expectError(invalid, verifyEcdsaP384(H, "tbs", sig, &key));
+            buf[i] ^= 1;
+        }
+        try std.testing.expectError(invalid, verifyEcdsaP384(H, "tbs", sig[0 .. sig.len - 1], &key));
+        try std.testing.expectError(invalid, verifyEcdsaP384(H, "tbs", sig, key[0..96]));
+        try std.testing.expectError(invalid, verifyEcdsaP384(H, "tbs", sig, &.{0})); // the point at infinity
+        // r = 0, s = 1.
+        try std.testing.expectError(invalid, verifyEcdsaP384(H, "tbs", "\x30\x06\x02\x01\x00\x02\x01\x01", &key));
+    }
+    // Two forms std's parser takes and DER does not know, both of an r of 47
+    // octets: a zero that its first octet does not need, and that octet's top
+    // bit set without the zero it does need. The nonce is a hash of the key and
+    // the message, so such an r comes up by counting, one message in 256;
+    // `p384` signs, std's Debug build takes a minute for it.
+    const Sha384 = std.crypto.hash.sha2.Sha384;
+    const E = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, Sha384);
+    const kp = try E.KeyPair.generateDeterministic(@splat(0x38));
+    const key = kp.public_key.toUncompressedSec1();
+    const fast = try p384.Ecdsa(Sha384).KeyPair.fromSecretKey(.{ .bytes = kp.secret_key.bytes });
+    for ([_]bool{ false, true }) |top_bit| {
+        var msg: [2]u8 = undefined;
+        var i: u16 = 0;
+        const s = while (true) : (i += 1) {
+            std.mem.writeInt(u16, &msg, i, .big);
+            const s = try fast.sign(&msg, null);
+            if (s.r[0] == 0 and s.r[1] != 0 and (s.r[1] >= 0x80) == top_bit) break E.Signature{ .r = s.r, .s = s.s };
+        };
+        var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+        const good = s.toDer(&buf);
+        try std.testing.expectEqual(@as(u8, if (top_bit) 48 else 47), good[3]);
+        try verifyEcdsaP384(Sha384, &msg, good, &key);
+        const tail = good[4 + @as(usize, good[3]) ..]; // s
+        const zero: []const u8 = if (top_bit) "" else "\x00";
+        var lax_buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+        var n: usize = 0;
+        for ([_][]const u8{
+            &.{ 0x30, @intCast(2 + zero.len + 47 + tail.len), 0x02, @intCast(zero.len + 47) },
+            zero,
+            s.r[1..],
+            tail,
+        }) |part| {
+            @memcpy(lax_buf[n..][0..part.len], part);
+            n += part.len;
+        }
+        const lax = lax_buf[0..n];
+        try (try E.Signature.fromDer(lax)).verify(&msg, kp.public_key);
+        try std.testing.expectError(invalid, verifyEcdsaP384(Sha384, &msg, lax, &key));
+        // (r, n - s) is as valid as (r, s): X.509 has no low-s rule.
+        const high: E.Signature = .{ .r = s.r, .s = try std.crypto.ecc.P384.scalar.neg(s.s, .big) };
+        try verifyEcdsaP384(Sha384, &msg, high.toDer(&buf), &key);
+    }
 }
 
 fn isP521(algo: algorithm.PubKeyAlgo) bool {
@@ -1297,7 +1412,7 @@ pub fn verifySignedBy(data: SignedData, issuer_der: CertDer) VerifyChainError!vo
         error.CertificateHasUnrecognizedObjectId => try partialIssuerParsed(issuer_cert, issuer_shape),
         else => |e| return e,
     };
-    try verifyParsed(subject, issuer_parsed, 0);
+    try verifyParsedLink(subject, issuer_parsed, 0);
 }
 
 /// The certificate's `serialNumber` (INTEGER content) and issuer `Name`
@@ -1598,7 +1713,7 @@ fn offsetsIn(buf: []const u8, sub: []const u8) der.Element.Slice {
 /// `Parsed.verify` reads from its subject argument: the issuer name, the real
 /// validity window, the signature algorithm, the signed message and the
 /// signature, all from `shape` (the bounded walk `parseShape` did). Nothing is
-/// skipped: `verifyParsed` still checks the issuer name, both ends of the
+/// skipped: `verifyParsedLink` still checks the issuer name, both ends of the
 /// window and the signature. `pub_key_algo` and the name slices are inert
 /// placeholders never read through a subject (as in `partialIssuerParsed` for
 /// the issuer side). An unsupported signature algorithm is refused here, as

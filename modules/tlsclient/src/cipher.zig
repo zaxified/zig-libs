@@ -10,6 +10,7 @@
 //! and AEGIS stay std's.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const crypto = std.crypto;
 const aesgcm = @import("aesgcm");
 
@@ -38,11 +39,11 @@ pub fn HandshakeCipherT(comptime AeadType: type, comptime HashType: type, compti
 }
 
 pub const HandshakeCipher = union(enum) {
-    AES_128_GCM_SHA256: HandshakeCipherT(aesgcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8),
-    AES_256_GCM_SHA384: HandshakeCipherT(aesgcm.Aes256Gcm, crypto.hash.sha2.Sha384, 8),
-    CHACHA20_POLY1305_SHA256: HandshakeCipherT(crypto.aead.chacha_poly.ChaCha20Poly1305, crypto.hash.sha2.Sha256, 0),
-    AEGIS_256_SHA512: HandshakeCipherT(crypto.aead.aegis.Aegis256, crypto.hash.sha2.Sha512, 0),
-    AEGIS_128L_SHA256: HandshakeCipherT(crypto.aead.aegis.Aegis128L, crypto.hash.sha2.Sha256, 0),
+    AES_128_GCM_SHA256: HandshakeCipherT(aesgcm.Aes128Gcm, sha2.Sha256, 8),
+    AES_256_GCM_SHA384: HandshakeCipherT(aesgcm.Aes256Gcm, sha2.Sha384, 8),
+    CHACHA20_POLY1305_SHA256: HandshakeCipherT(crypto.aead.chacha_poly.ChaCha20Poly1305, sha2.Sha256, 0),
+    AEGIS_256_SHA512: HandshakeCipherT(crypto.aead.aegis.Aegis256, sha2.Sha512, 0),
+    AEGIS_128L_SHA256: HandshakeCipherT(crypto.aead.aegis.Aegis128L, sha2.Sha256, 0),
 };
 
 pub fn ApplicationCipherT(comptime AeadType: type, comptime HashType: type, comptime explicit_iv_length: comptime_int) type {
@@ -86,11 +87,11 @@ pub fn ApplicationCipherT(comptime AeadType: type, comptime HashType: type, comp
 
 /// Encryption parameters for application traffic.
 pub const ApplicationCipher = union(enum) {
-    AES_128_GCM_SHA256: ApplicationCipherT(aesgcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8),
-    AES_256_GCM_SHA384: ApplicationCipherT(aesgcm.Aes256Gcm, crypto.hash.sha2.Sha384, 8),
-    CHACHA20_POLY1305_SHA256: ApplicationCipherT(crypto.aead.chacha_poly.ChaCha20Poly1305, crypto.hash.sha2.Sha256, 0),
-    AEGIS_256_SHA512: ApplicationCipherT(crypto.aead.aegis.Aegis256, crypto.hash.sha2.Sha512, 0),
-    AEGIS_128L_SHA256: ApplicationCipherT(crypto.aead.aegis.Aegis128L, crypto.hash.sha2.Sha256, 0),
+    AES_128_GCM_SHA256: ApplicationCipherT(aesgcm.Aes128Gcm, sha2.Sha256, 8),
+    AES_256_GCM_SHA384: ApplicationCipherT(aesgcm.Aes256Gcm, sha2.Sha384, 8),
+    CHACHA20_POLY1305_SHA256: ApplicationCipherT(crypto.aead.chacha_poly.ChaCha20Poly1305, sha2.Sha256, 0),
+    AEGIS_256_SHA512: ApplicationCipherT(crypto.aead.aegis.Aegis256, sha2.Sha512, 0),
+    AEGIS_128L_SHA256: ApplicationCipherT(crypto.aead.aegis.Aegis128L, sha2.Sha256, 0),
 };
 
 test "the unions keep std's tags in std's order" {

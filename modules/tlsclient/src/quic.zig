@@ -30,6 +30,7 @@
 //! - **Key updates** are QUIC's (RFC 9001 §6): a TLS KeyUpdate is refused.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const tls = std.crypto.tls;
 const mem = std.mem;
 const crypto = std.crypto;
@@ -227,8 +228,8 @@ fn Kdf(comptime H: type) type {
 
 const Transcript = union(enum) {
     none,
-    sha256: crypto.hash.sha2.Sha256,
-    sha384: crypto.hash.sha2.Sha384,
+    sha256: sha2.Sha256,
+    sha384: sha2.Sha384,
 
     fn update(t: *Transcript, bytes: []const u8) void {
         switch (t.*) {
@@ -249,8 +250,8 @@ const State = enum {
     connected,
 };
 
-/// One QUIC connection's TLS client. Large (`@sizeOf`, some 20 KiB: the key
-/// shares), holds secrets, not to be copied; it may move between calls, not
+/// One QUIC connection's TLS client. Large (`@sizeOf`, some 25 KiB: the key
+/// shares; a test keeps it under 32), holds secrets, not to be copied; it may move between calls, not
 /// during one. One thread at a time.
 pub const QuicClient = struct {
     /// The caller's: read before `.connected` only, but for `session_cache`.
@@ -446,7 +447,7 @@ pub const QuicClient = struct {
         if (c.ech_picked != null) {
             // The outer random and the HPKE ephemeral key, as the TCP client
             // derives them from the secret part of the entropy.
-            const Hkdf = crypto.kdf.hkdf.HkdfSha256;
+            const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256));
             var prk = Hkdf.extract("zig-libs tlsclient ech", &c.seed);
             defer secureZero(u8, &prk);
             var ikm: [32]u8 = undefined;
@@ -510,7 +511,6 @@ pub const QuicClient = struct {
         if (e.generation != generation or !e.fresh(c.now_ms)) return;
         c.offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(c.now_ms), e.ticket_age_add) };
         @memcpy(c.offer.?.ticket_buf[0..e.ticket_len], e.ticket());
-        if (c.opts.connection_info) |ci| shared.holdInInfo(ci, e);
 
         // 0-RTT needs the protocol the ticket was issued under on offer again
         // (RFC 9001 §4.6.3) and its transport parameters (RFC 9000 §7.4.1).
@@ -1007,7 +1007,7 @@ pub const QuicClient = struct {
         if (c.psk_accepted) {
             c.state = .finished;
             if (info) |ci| {
-                try shared.takeKeptChainVerified(ci, o, o.realtime_now.toSeconds());
+                try shared.takeHeldInInfo(ci);
                 shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, try shared.keepInInfo(ci, c.alpnProtocol().?), c.retried, false);
                 ci.did_resume = true;
                 if (o.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -1092,7 +1092,7 @@ pub const QuicClient = struct {
                 const fin_len = 4 + S.L;
                 var n: usize = 0;
                 if (c.cert_request) |*req| {
-                    var csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.HkdfSha256.extract("zig-libs tlsclient client auth", &c.seed));
+                    var csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256)).extract("zig-libs tlsclient client auth", &c.seed));
                     defer secureZero(u8, mem.asBytes(&csprng));
                     n = (try shared.clientAuthMessages(out[0 .. out.len - fin_len], req, t, csprng.random())).len;
                     if (c.opts.connection_info) |ci| shared.keepLocalInInfo(ci, req);
@@ -1147,7 +1147,7 @@ pub const QuicClient = struct {
             e.wipe();
             e.leaf_not_after_s = c.server_cert.not_after;
             e.verification = shared.verificationOf(c.opts.ca);
-            _ = e.setChain(c.server_cert.certificates());
+            _ = e.setVerifiedChain(c.server_cert.certificates(), &c.server_cert.path);
         }
         e.hash = kind;
         @memcpy(e.resumption_secret[0..resumption.len], resumption);

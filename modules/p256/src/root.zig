@@ -90,7 +90,7 @@ pub const meta = .{
     .role = .util, // pure computation — no I/O
     .concurrency = .reentrant, // no globals; all values are plain types
     .model_after = "OpenSSL nistz256 (P-256 special-prime/Solinas reduction + windowed/comb scalarmul + MULX/ADX field asm); std.crypto.ecc.P256 as the byte-exact correctness oracle",
-    .deps = .{}, // std only
+    .deps = .{"sha2"}, // the hash of `Ecdsa(Hash)` and of the RFC 6979 nonce
 };
 
 // Pull every submodule's tests into the test binary (CONVENTIONS.md §6

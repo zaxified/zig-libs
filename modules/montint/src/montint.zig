@@ -659,9 +659,14 @@ pub fn Modint(comptime max_bits: comptime_int) type {
             const w: usize = 5;
             const table_len: usize = 1 << w;
 
-            const base_mont = self.toMontgomery(base);
+            // The four elements the ladder works on start on a cache line. They
+            // are read and written 32 octets at a time, and where they lay was
+            // the caller's stack pointer: moved by 16 octets, every second
+            // access crossed a line, and an RSA-2048 signature took 3 % longer
+            // with not one instruction changed (Kaby Lake, 2026-12-28).
+            const base_mont align(64) = self.toMontgomery(base);
             // table[k] = base^k in the Montgomery domain.
-            var table: [table_len]Elem = undefined;
+            var table: [table_len]Elem align(64) = undefined;
             table[0] = self.one_mont;
             table[1] = base_mont;
             var k: usize = 2;
@@ -669,7 +674,7 @@ pub fn Modint(comptime max_bits: comptime_int) type {
                 self.ladderMul(&table[k], &table[k - 1], &base_mont);
             }
 
-            var acc = self.one_mont;
+            var acc align(64) = self.one_mont;
             const total_bits = @min(nbits, L * 64);
             // number of windows, MSB-aligned (top window may be partly zero).
             const nwin = (total_bits + w - 1) / w;
@@ -688,7 +693,7 @@ pub fn Modint(comptime max_bits: comptime_int) type {
                 // recover "pick the matching entry" and lower it to a
                 // secret-indexed jump table (see `blackBox`). Every entry is
                 // read and blended unconditionally, in constant work.
-                const g = gather(&table, digit);
+                const g align(64) = gather(&table, digit);
                 self.ladderMul(&acc, &acc, &g);
             }
             // A full multiply (operand contract `a < R`, `b = 1 < m`): the
