@@ -643,6 +643,19 @@ test "quic: the ClientHello -- empty session id, TLS 1.3 only, the three suites,
 test "quic: the client may move between calls, a HelloRetryRequest included" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
+    // The key share of the second hello comes from the seed inside the client.
+    // A key made from what is left at the old place would do for a handshake,
+    // but it is not the key of a client that stayed.
+    var stayed: [65]u8 = undefined;
+    var moved: [65]u8 = undefined;
+    try moveThroughRetry(w, false, &stayed);
+    try moveThroughRetry(w, true, &moved);
+    try testing.expectEqualSlices(u8, &stayed, &moved);
+}
+
+/// A handshake with a HelloRetryRequest to P-256, the client moved before every
+/// answer of the server's; `share`: the public key of its second hello.
+fn moveThroughRetry(w: *World, move: bool, share: *[65]u8) !void {
     const p: *Peer = try .create(w, .{ .groups = &.{0x0017} });
     defer p.destroy();
     const entropy = entropyOf(41);
@@ -650,23 +663,32 @@ test "quic: the client may move between calls, a HelloRetryRequest included" {
     var slots: [2]QuicClient = undefined;
     var now: usize = 0;
     try slots[0].initInto(&o, buffers(&o));
+    var hellos: usize = 0;
     var done = false;
     while (!done or slots[now].output() != null) {
         const c = &slots[now];
         while (c.output()) |x| {
+            if (x.level == .initial) {
+                hellos += 1;
+                // KeyShareEntry: group, length, point (client_shares' length first).
+                if (hellos == 2) share.* = ech.findExt(x.data, 51).?[6..71].*;
+            }
             _ = try p.server.quicFeed(@fromBackingInt(@backingInt(x.level)), x.data);
             c.discardOutput(x.data.len);
         }
         if (p.server.quicOutput()) |x| {
-            slots[1 - now] = slots[now];
-            @memset(mem.asBytes(&slots[now]), 0xaa);
-            now = 1 - now;
+            if (move) {
+                slots[1 - now] = slots[now];
+                @memset(mem.asBytes(&slots[now]), 0xaa);
+                now = 1 - now;
+            }
             const n = @min(x.data.len, 100);
             const r = try slots[now].feed(@fromBackingInt(@backingInt(x.level)), x.data[0..n]);
             p.server.discardOutput(n);
             done = done or r.handshake_done;
         }
     }
+    try testing.expectEqual(@as(usize, 2), hellos);
     try testing.expect(p.server.isConnected());
     try testing.expectEqualSlices(u8, p.server.quicSecret(.write, .application).?, slots[now].secret(.read, .application).?);
     slots[now].deinit();

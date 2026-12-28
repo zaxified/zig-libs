@@ -981,10 +981,11 @@ noinline fn verifyEcdsaP384(comptime Hash: type, msg: []const u8, sig_der: []con
 
 /// std's `verifyEd25519`, through `ct25519` and by the cofactorless equation
 /// `[S]B = R + [k]A`. std checks the cofactored one, which also holds when the
-/// holder of the key put a point of small order into `R`; no RFC 8032 signer
-/// does, and OpenSSL, BoringSSL and Go refuse it (RFC 8032 §5.1.7 leaves the
-/// choice open). `PublicKey.fromBytes` stays in front: it refuses a key that
-/// is not canonically encoded, which `verifyEd25519Strict` alone decodes.
+/// two sides differ by a point of small order. Only the holder of the key can
+/// make such a signature; no RFC 8032 signer does, and OpenSSL, BoringSSL and
+/// Go refuse it (RFC 8032 §5.1.7 leaves the choice open).
+/// `PublicKey.fromBytes` stays in front: it refuses a key that is not
+/// canonically encoded, which `verifyEd25519Strict` alone decodes.
 /// Every failure is `CertificateSignatureInvalid`, as in std.
 noinline fn verifyEd25519(msg: []const u8, sig: []const u8, key: []const u8) Certificate.Parsed.VerifyError!void {
     const invalid = error.CertificateSignatureInvalid;
@@ -1017,19 +1018,21 @@ test "verifyEcdsaP384: every hash of a certificate against std's signer; only DE
     }
     // Two forms std's parser takes and DER does not know, both of an r of 47
     // octets: a zero that its first octet does not need, and that octet's top
-    // bit set without the zero it does need. std's nonce is a hash of the key
-    // and the message, so such an r comes up by counting, one message in 256.
+    // bit set without the zero it does need. The nonce is a hash of the key and
+    // the message, so such an r comes up by counting, one message in 256;
+    // `p384` signs, std's Debug build takes a minute for it.
     const Sha384 = std.crypto.hash.sha2.Sha384;
     const E = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, Sha384);
     const kp = try E.KeyPair.generateDeterministic(@splat(0x38));
     const key = kp.public_key.toUncompressedSec1();
+    const fast = try p384.Ecdsa(Sha384).KeyPair.fromSecretKey(.{ .bytes = kp.secret_key.bytes });
     for ([_]bool{ false, true }) |top_bit| {
         var msg: [2]u8 = undefined;
         var i: u16 = 0;
         const s = while (true) : (i += 1) {
             std.mem.writeInt(u16, &msg, i, .big);
-            const s = try kp.sign(&msg, null);
-            if (s.r[0] == 0 and s.r[1] != 0 and (s.r[1] >= 0x80) == top_bit) break s;
+            const s = try fast.sign(&msg, null);
+            if (s.r[0] == 0 and s.r[1] != 0 and (s.r[1] >= 0x80) == top_bit) break E.Signature{ .r = s.r, .s = s.s };
         };
         var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
         const good = s.toDer(&buf);

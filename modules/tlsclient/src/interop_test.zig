@@ -1130,6 +1130,35 @@ fn primeStale12(cache: *Client.SessionCache) *Client.ClientSession {
     return e;
 }
 
+test "interop: a TLS 1.2 session carries the verification it was made under -- a self-signed one resumes as such, not under a bundle" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    const gen = std.process.run(testing.allocator, io, .{
+        .argv = &.{ "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "self.key", "-out", "self.pem", "-days", "2", "-subj", "/CN=self", "-addext", "subjectAltName=DNS:good.example.test" },
+        .cwd = .{ .dir = tmp.dir },
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(gen.stdout);
+    testing.allocator.free(gen.stderr);
+    // The certificate as its own anchor: under this bundle it verifies too.
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    try bundle.addCertsFromFilePath(testing.allocator, io, .now(io, .real), tmp.dir, "self.pem");
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    var srv = try Server.startProto(io, tmp.dir, "-tls1_2", "self.pem", "self.key", "self.pem", &.{ "-rev", "-naccept", "3" });
+    defer srv.stop(io);
+    const first = try session(io, srv.port, &bundle, .{ .session_cache = &cache, .max_version = .tls_1_2, .self_signed = true });
+    try testing.expect(!first.resumed);
+    const e = cache.find("good.example.test").?;
+    try testing.expect(e.usable and e.version12);
+    try testing.expectEqual(.self_signed, e.verification);
+    try testing.expect((try session(io, srv.port, &bundle, .{ .session_cache = &cache, .max_version = .tls_1_2, .self_signed = true })).resumed);
+    try testing.expect(cache.find("good.example.test").?.usable);
+    if (session(io, srv.port, &bundle, .{ .session_cache = &cache, .max_version = .tls_1_2 })) |s| try testing.expect(!s.resumed) else |_| {}
+}
+
 test "interop: TLS 1.2 resumption -- the ticket of a full handshake resumes, twice; the view keeps the chain; the entry is complete" {
     const io = testing.io;
     var tmp = try setUp(io);

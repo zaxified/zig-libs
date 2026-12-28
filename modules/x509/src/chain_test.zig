@@ -1952,3 +1952,75 @@ test "an Ed25519 link is cofactorless: a signature with a torsion part in R, whi
     try testing.expectError(error.CertificateExpired, chain_mod.verifyParsedLink(std_good, issuer, certgen.t_na + 1));
     try testing.expectError(error.CertificateNotYetValid, chain_mod.verifyParsedLink(std_good, issuer, certgen.t_nb - 1));
 }
+
+/// Signs with a P-384 key over SHA-384. `lax`: `r` of 47 octets, written with
+/// a leading zero that its first octet does not need, or without the one it does.
+const p384_der = struct {
+    const E = @import("p384").EcdsaP384Sha384;
+
+    fn pair() E.KeyPair {
+        return E.KeyPair.generateDeterministic(@splat(0x38)) catch unreachable;
+    }
+
+    fn honest(m: []const u8, out: *[128]u8) []const u8 {
+        const sig = pair().sign(m, null) catch unreachable;
+        return sig.toDer(out[0..E.Signature.der_encoded_length_max]);
+    }
+
+    fn lax(comptime needless: bool) *const fn ([]const u8, *[128]u8) []const u8 {
+        return struct {
+            fn f(m: []const u8, out: *[128]u8) []const u8 {
+                const kp = pair();
+                var noise: [E.noise_length]u8 = @splat(0);
+                // One signature in 512.
+                const sig = while (true) {
+                    const s = kp.sign(m, noise) catch unreachable;
+                    if (s.r[0] == 0 and s.r[1] != 0 and (s.r[1] < 0x80) == needless) break s;
+                    noise[0] +%= 1;
+                    if (noise[0] == 0) noise[1] += 1;
+                };
+                var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+                const good = sig.toDer(&buf);
+                const tail = good[4 + @as(usize, good[3]) ..];
+                const r: []const u8 = if (needless) &sig.r else sig.r[1..];
+                out[0..4].* = .{ 0x30, @intCast(2 + r.len + tail.len), 0x02, @intCast(r.len) };
+                @memcpy(out[4..][0..r.len], r);
+                @memcpy(out[4 + r.len ..][0..tail.len], tail);
+                return out[0 .. 4 + r.len + tail.len];
+            }
+        }.f;
+    }
+};
+
+test "a link under a P-384 key takes DER only: a signature with a needless or a missing zero octet, which std's verify takes, is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const alg = try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03 }})});
+    const spki = try g.seq(&.{
+        try g.seq(&.{
+            try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }}),
+            try g.tlv(0x06, &.{&.{ 0x2b, 0x81, 0x04, 0x00, 0x22 }}),
+        }),
+        try g.tlv(0x03, &.{ &.{0x00}, &p384_der.pair().public_key.toUncompressedSec1() }),
+    });
+    const other = certgen.key(0x61);
+    const ca = try g.name("P-384 CA");
+    const root: certgen.Gen.Spec = .{ .subject = ca, .issuer = ca, .key = &other, .signer = &other, .spki = spki, .sig_alg = alg, .sign = p384_der.honest, .exts = &.{ try g.extCa(null), try g.extKuCa() } };
+    const roots = [_]chain_mod.CertDer{try g.cert(root)};
+    const issuer = try Certificate.parse(.{ .buffer = roots[0], .index = 0 });
+    var leaf = root;
+    leaf.subject = try g.name("leaf");
+    leaf.spki = null;
+    leaf.exts = &.{ try g.extSanDns("example.com"), try g.extKuLeaf() };
+    _ = try chain_mod.verifyChain(testing.allocator, &.{try g.cert(leaf)}, &roots, .{ .now_sec = certgen.t_now });
+    inline for ([_]bool{ true, false }) |needless| {
+        leaf.sign = p384_der.lax(needless);
+        const bad = try g.cert(leaf);
+        const parsed = try Certificate.parse(.{ .buffer = bad, .index = 0 });
+        // The certificate means something: std takes it.
+        try parsed.verify(issuer, certgen.t_now);
+        try testing.expectError(error.CertificateSignatureInvalid, chain_mod.verifyParsedLink(parsed, issuer, certgen.t_now));
+        if (chain_mod.verifyChain(testing.allocator, &.{bad}, &roots, .{ .now_sec = certgen.t_now })) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}

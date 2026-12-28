@@ -193,8 +193,8 @@ pub fn recordValidAt(rec: *const VerifiedPath, now_sec: i64) bool {
     return rec.len != 0 and rec.valid_from_s <= now_sec and now_sec <= rec.valid_until_s;
 }
 
-/// The path of `rec`, made for `chain`, if `verifyPathWith` would find it
-/// again at `now_sec`: everything it judges is a function of the path's own
+/// The path of `rec`, made for `chain`, if it is still valid at `now_sec`:
+/// everything `verifyPathWith` judges of a path is a function of the path's own
 /// octets, but for two things. The clock must be inside the validity of every
 /// certificate, and the trust anchor still be one of the caller's -- the same
 /// certificate, not one of the same name and key, which may have other dates
@@ -657,7 +657,7 @@ test "verifySelfSigned (2026-12-10): a leaf std reads is checked against itself;
     const self = try pemToDer(@embedFile("testdata/selfsigned.pem"), &buf);
     const parsed = (try stdParse(self)).?;
     try verifySelfSigned(self, parsed, now);
-    // std's verdict is the verdict: past notAfter (2036) it is refused.
+    // Past notAfter (2036) it is refused.
     try testing.expectError(error.CertificateExpired, verifySelfSigned(self, parsed, 2_200_000_000));
     // The same honest ECDSA leaf with no std reading goes to x509, which only knows ML-DSA here.
     try testing.expectError(error.TlsCertificateNotVerified, verifySelfSigned(self, null, now));
@@ -667,4 +667,51 @@ test "verifySelfSigned (2026-12-10): a leaf std reads is checked against itself;
     const leaf = try pemToDer(@embedFile("testdata/leaf.pem"), &buf_l);
     const lp = (try stdParse(leaf)).?;
     if (verifySelfSigned(leaf, lp, now)) |_| return error.TestUnexpectedSuccess else |_| {}
+}
+
+test "verifySelfSigned: a leaf is held to the rules of a chain -- a P-384 signature that is not DER, which std's verify takes, is refused" {
+    const E = @import("p384").EcdsaP384Sha384;
+    const der = testkit.der;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kp = try E.KeyPair.generateDeterministic(@splat(0x38));
+    const alg = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"; // ecdsa-with-SHA384
+    const name = try der.tlv(a, 0x30, &.{try der.tlv(a, 0x31, &.{try der.tlv(a, 0x30, &.{ "\x06\x03\x55\x04\x03", "\x0c\x04self" })})});
+    const tbs = try der.tlv(a, 0x30, &.{
+        "\xa0\x03\x02\x01\x02", // v3
+        "\x02\x01\x01",
+        alg,
+        name,
+        try der.tlv(a, 0x30, &.{ "\x17\x0d200101000000Z", "\x17\x0d400101000000Z" }),
+        name,
+        try der.tlv(a, 0x30, &.{
+            "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22", // secp384r1
+            try der.tlv(a, 0x03, &.{ "\x00", &kp.public_key.toUncompressedSec1() }),
+        }),
+    });
+    // An `r` of 47 octets, one signature in 256, written with a zero that its
+    // first octet does not need, or without the one it does.
+    var noise: [E.noise_length]u8 = @splat(0);
+    const sig = while (true) {
+        const s = try kp.sign(tbs, noise);
+        if (s.r[0] == 0 and s.r[1] != 0) break s;
+        noise[0] +%= 1;
+        if (noise[0] == 0) noise[1] += 1;
+    };
+    var sig_buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+    const good = sig.toDer(&sig_buf);
+    const lax = try der.tlv(a, 0x30, &.{
+        try der.tlv(a, 0x02, &.{if (sig.r[1] < 0x80) &sig.r else sig.r[1..]}),
+        good[4 + @as(usize, good[3]) ..],
+    });
+    for ([_][]const u8{ good, lax }, [_]bool{ true, false }) |sig_der, honest| {
+        const cert = try der.tlv(a, 0x30, &.{ tbs, alg, try der.tlv(a, 0x03, &.{ "\x00", sig_der }) });
+        const parsed = (try stdParse(cert)).?;
+        try parsed.verify(parsed, now);
+        if (honest)
+            try verifySelfSigned(cert, parsed, now)
+        else
+            try testing.expectError(error.CertificateSignatureInvalid, verifySelfSigned(cert, parsed, now));
+    }
 }

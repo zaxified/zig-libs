@@ -316,8 +316,9 @@ pub const Options = struct {
     /// anchors through it. `x509.verifyChain` reads and verifies these
     /// itself. With an empty bundle they are the whole trust store, e.g. a
     /// private post-quantum PKI. At most `verify.max_extra_anchors`
-    /// (`error.AnchorsInvalid`). Borrowed for the connection (resumption
-    /// re-verifies the chain against them).
+    /// (`error.AnchorsInvalid`). Borrowed for the connection (an offer
+    /// to resume looks the session's own anchor up among them, and verifies
+    /// the kept chain against them when that or the clock fails).
     anchors: []const []const u8 = &.{},
     /// Ask for a stapled OCSP response (status_request, RFC 6066 §8) and for
     /// the certificate's SCTs (RFC 6962 §3.3.1), as Go does. Neither is
@@ -3037,10 +3038,10 @@ fn fillBinder(comptime H: type, msg: []u8, psk: *const [64]u8, prefix: *const H)
 /// only without verification (`resumableUnder`): nothing is re-checked for
 /// them.
 ///
-/// The verdict is a full verification's. The signatures are not verified for
-/// it when the entry says along which path they were (`ClientSession.path`)
-/// and that path still holds (`verify.recordedPath`); else the chain is
-/// verified in full, and the path recorded.
+/// The signatures are not verified when the entry says along which path they
+/// were (`ClientSession.path`) and that path still holds
+/// (`verify.recordedPath`); else the chain is verified in full, and the path
+/// recorded.
 ///
 /// True: the session may be offered, and `options.connection_info` holds its
 /// chain and path for when the server accepts it. Over QUIC the ticket itself

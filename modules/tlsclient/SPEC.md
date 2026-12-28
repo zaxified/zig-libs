@@ -271,9 +271,9 @@ marked `zig-libs tlsclient` in `Client.zig`:
   abbreviated handshake, ticket handler), `session.zig` (`version12` entries, `fresh12`, `wipe`, `drop`),
   `hello.zig` (`session_ticket`); the ticket codec is `tlsresume.ticket12`.
 
-**The kept chain at the offer** (TLS 1.3, TLS 1.2 and QUIC; `Client.storedChainValid`). The verdict is that of a
-full verification under the caller's anchors and clock of now. The chain's signatures are not verified for it when
-the entry says along which path they were (`ClientSession.path`, written where the chain is) and that path holds:
+**The kept chain at the offer** (TLS 1.3, TLS 1.2 and QUIC; `Client.storedChainValid`). A session goes on
+while some path of its chain is valid under the caller's anchors and clock of now. The chain's signatures are not
+verified for it when the entry says along which path they were (`ClientSession.path`, written where the chain is) and that path holds:
 
 - the clock is inside the validity of every certificate of the path, the trust anchor included, both ends inclusive
   (of the path, not of what the server sent: an expired certificate beside it does not count);
@@ -281,7 +281,9 @@ the entry says along which path they were (`ClientSession.path`, written where t
   length and SHA-256 of the whole DER. A root replaced by one of the same name and key may have other dates,
   constraints or key usages.
 
-Everything else `x509.verifyChain` judges is a function of the path's own octets. When one of the two fails, or the
+Everything else `x509.verifyChain` judges is a function of the path's own octets. The recorded path is judged by
+itself: where the anchors changed, the full search may find another one first and refuse on that one's name
+constraints (it does not try the next), while the recorded one is valid; it is offered then. When one of the two fails, or the
 entry has no record (filled by hand), the chain is verified in full, as every offer did before 2026-12-28, and a
 success rewrites the record; a failure ends the session. The host name and the kind of verification are asked
 either way. Under `.self_signed` the path is the leaf alone. Go does the same (`anyValidVerifiedChain`: dates of

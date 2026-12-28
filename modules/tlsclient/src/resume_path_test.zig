@@ -554,3 +554,42 @@ test "resumption: the view has the path of the full handshake, the root taken at
         for ([_][]const u8{ m.sent[0], m.sent[1], m.root }, pin.path[0..3]) |want, got| try testing.expectEqualSlices(u8, want, got);
     };
 }
+
+test "resumption of a self-signed session: the view has its certificate and no path; no signature is verified" {
+    const m: *Made = try .create(.{ .self_signed = true });
+    defer m.destroy();
+    const lk = keyOf(leaf_key);
+    const setup: qt.ServerSetup = .{ .suites = &.{.aes_128_gcm_sha256}, .tickets = true };
+    for ([_]Transport{ .quic, .tls13 }) |t| {
+        errdefer std.debug.print("{t}\n", .{t});
+        _ = m.prime(t);
+        const before = verify.signature_checks.load(.monotonic);
+        if (t == .quic) {
+            const p: *Peer = try .create(m.w, setup);
+            defer p.destroy();
+            m.certify(p, &lk.secret_key);
+            var info_buf: [16 * 1024]u8 = undefined;
+            var info: Client.ConnectionInfo = .init(&info_buf);
+            const e = qt.entropyOf(520);
+            var o = m.w.options(&e);
+            o.ca = .self_signed;
+            o.session_cache = &m.cache;
+            o.connection_info = &info;
+            var c: quic.QuicClient = undefined;
+            _ = try qt.connect(&c, p, &o, .whole);
+            defer c.deinit();
+            try testing.expect(c.didResume() and info.did_resume);
+            try testing.expectEqual(@as(usize, 1), info.peerCertificates().len);
+            try testing.expectEqualSlices(u8, m.sent[0], info.peerCertificates()[0]);
+            try testing.expectEqual(@as(usize, 0), info.verifiedChain().len);
+        } else {
+            const p: *qt.TcpPair = try .create(m.w, setup, 521);
+            defer p.destroy();
+            m.certify(p.p, &lk.secret_key);
+            p.ca = .self_signed;
+            try p.connect(&m.cache); // looks at the view
+            try testing.expect(p.info.did_resume);
+        }
+        try testing.expectEqual(before, verify.signature_checks.load(.monotonic));
+    }
+}

@@ -60,8 +60,8 @@ That decision requires, per RFC 5280 — and `verifyChain` implements all of it:
   exponent of 1, under which any encoded message is its own signature; `rsa` refuses
   `e < 3`, so such a link fails with `CertificateSignatureInvalid`. A signature under a P-384 or
   P-521 key must be DER, where std's parser takes needless leading zeros and negative INTEGERs (P-256 signatures are
-  still parsed by std). Ed25519 is verified by the cofactorless equation, where std's is cofactored and takes a
-  signature with a small-order point in `R`; the key must be canonically encoded, as in std. OpenSSL, BoringSSL and
+  still parsed by std). Ed25519 is verified by the cofactorless equation, where std's is cofactored and also takes a
+  signature whose two sides differ by a point of small order; the key must be canonically encoded, as in std. OpenSSL, BoringSSL and
   Go refuse all of these. SHA-1 signatures are
   refused unless `Options.allow_sha1_signatures` (§ "Go Verify parity").
 - basicConstraints/keyUsage enforcement (every non-leaf cert must be a CA
@@ -603,6 +603,10 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 
 ## Backlog / deferred
 
+- **Name constraints are judged on the first path only** (2026-12-28). `verifyChain` checks them after path building
+  (`checkBuiltPath`) and does not go back for another path when they fail: with two editions of a root among the anchors, one
+  of which excludes the name, the chain may be refused although the other edition vouches for it. Go tries every chain. A
+  refusal too many, never an acceptance. To close it: the check inside the search, or a search that goes on. Size: medium.
 - *BOUNCED (waits-external):* **Composite ML-DSA signatures and keys (RFC 10073, 2026-11).** Waits for a reference that
   ships them; none does (checked 2026-12-26). `algorithm.zig` names ML-DSA and SLH-DSA
   only, so a certificate with a composite OID is refused. Add the composite OIDs here and in `keycodec` once a
