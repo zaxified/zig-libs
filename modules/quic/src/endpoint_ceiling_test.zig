@@ -950,23 +950,16 @@ test "ceiling: when those with the most are just enough, nobody with less goes b
     try testing.expect(e.slots[1].c.?.isOver() and !e.slots[0].c.?.isOver());
 }
 
-test "ceiling: one that its peer has closed is not closed once more, and what arrived can still be read" {
-    const top = 2 * mib;
-    var shared: Ceiling.Shared = .{};
-    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+test "ceiling: nothing is laid aside for a connection that is over" {
+    var r: Rig = try .init(.{ .server = under(.{ .octets = 8 * mib }) });
     defer r.deinit();
     const e = r.server();
-    const n = try r.t.connect(0, .{ .stay = true });
-    try r.t.run(second);
-    r.clientOf(n).close(3, "enough");
-    _ = r.hit(e, r.t.hosts[1].address, (try r.transmit(n)).?);
-    const c = e.slots[0].c.?;
-    try testing.expect(c.isOver() and !c.finished());
-    c.beside = unread(3 * mib);
-    shared.octets.store(3 * mib, .monotonic);
-    // Those with a turn have it first, and then it has to stay above for 10 ms.
-    _ = twice(e, r.t.now);
-    try testing.expectEqual(@as(u64, 0), twice(e, r.t.now + 10 * ms));
+    try connected(&r, 1);
+    try testing.expectEqual(@as(u64, Ceiling.aside), e.aside);
+    const h: endpoint.Handle = .{ .index = 0, .generation = e.slots[0].generation };
+    e.get(h).?.close(0, "");
+    e.rearm(h, null);
+    try testing.expectEqual(@as(u64, 0), e.aside);
 }
 
 test "ceiling: a handshake that is closed for it is no longer counted with what it gave back" {

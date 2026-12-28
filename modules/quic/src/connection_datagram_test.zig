@@ -404,10 +404,13 @@ test "datagrams: a close after the peer's close was heard gives up what was neve
     const d = p.d;
     const c = d.client();
     try d.server().sendDatagram("never read");
+    _ = try d.send(1);
+    try d.deliver(0);
     d.server().close(0, "");
     _ = try d.send(1);
     try d.deliver(0);
     while (c.event()) |ev| if (ev == .closed) break;
+    try testing.expect(c.peekDatagram() != null);
     c.close(0, "");
     try testing.expectEqual(@as(?Connection.ReceivedDatagram, null), c.peekDatagram());
 }
