@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract) · 2026-12-27: panic sweep of the 12-25/26 additions with seeded values (`bind`, `adopt` over descriptors of every kind, `wrap`, `send`, `trySend`, `sendMany`, `trySendMany`, `tryReceive`, `receive`, `takeQueued`, `takeErrors`, `decodeQueued`, `Outgoing.dscp`; 6,000 seeds, 600 in every test run), no panic
 
-**Performance:** ref 1.09× quinn-udp 0.6.3 · fastest ref (measured 2026-12-23)
+**Performance:** ref 0.88–1.10× quinn-udp 0.6.3 · fastest ref (measured 2026-12-28)
 
 **Known defects:** none recorded
 
@@ -61,7 +61,8 @@ shield, three rounds, medians; CPU seconds per GB of each side's volume, sender 
 | GSO | 0.492 / 0.489 | 0.484 / 0.660 | 1.68 M / 1.27 M |
 | GSO + GRO | 0.178 / 0.115 | 0.183 / 0.131 | 4.68 M / 4.55 M |
 
-The worst ratio is the plain send (1.09). In the GSO row quinn-udp's receiver drops about a quarter of the datagrams.
+The worst ratio is the plain send (1.09). **Again 2026-12-28**, ours / theirs, medians of three runs: plain send 1.08, receive 1.06; GSO send 1.00, receive 1.10
+(0.99 to 1.13: how many datagrams the receiver drops differs from run to run); GSO + GRO send 0.99, receive 0.88. In the GSO row quinn-udp's receiver drops about a quarter of the datagrams.
 Program: `tools/bench.zig` and `tools/rust_bench/`.
 
 ## Design

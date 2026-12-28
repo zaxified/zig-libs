@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors) · 2026-12-27: panic sweep of `SectionReader`, `encodeSectionWith` and the options (every decoder and encoder call with bound values, untrue section lengths and a failing allocator; 40,000 seeds each, 600 in every test run); found: a second `finish` after a result reached `unreachable`, repaired
 
-**Performance:** ref 0.41–0.91× litespeedtech/ls-qpack 2.7.1 · fastest ? (measured 2026-12-27)
+**Performance:** ref 0.41–0.91× litespeedtech/ls-qpack 2.7.1 · fastest ? (measured 2026-12-28)
 
 **Known defects:** none recorded
 

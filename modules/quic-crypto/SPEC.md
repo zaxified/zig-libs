@@ -9,7 +9,7 @@
 **Audit:** review 2026-12-27 · mutation 2026-12-28 (197/208, 11 eq) · src 2c502f3a0b8b5be0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-12-27 (ctgrind, again over the key derivation with `sha2`, native and `CTGRIND_CPU=x86_64`, the same places: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
-**Performance:** ref 0.66–1.03× rustls 0.23.49 quic (aws-lc-rs 1.20.0, its default provider) · fastest 1.23× rustls 0.23.49 quic with ring 0.17.14 (worst rows: `vs_open_chacha20_1400` against aws-lc-rs, `vs_initial` against ring; key update 0.83–0.91×) (measured 2026-12-27)
+**Performance:** ref 0.64–1.04× rustls 0.23.49 quic (aws-lc-rs 1.20.0, its default provider) · fastest 1.23× rustls 0.23.49 quic with ring 0.17.14 (worst rows: `vs_open_chacha20_1400` against aws-lc-rs, `vs_initial` against ring; key update 0.82–0.91×) (measured 2026-12-28)
 
 **Known defects:** none recorded
 

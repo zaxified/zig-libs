@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
-**Performance:** ref 0.20–1.07× ngtcp2/nghttp3 1.20.0 · fastest ? (measured 2026-12-27)
+**Performance:** ref 0.20–1.08× ngtcp2/nghttp3 1.20.0 · fastest ? (measured 2026-12-28)
 
 
 **Model:** src/toy_test.zig:expected · src/socket_model.zig:SocketModel · src/session_fuzz_test.zig:fuzzSession
@@ -429,7 +429,7 @@ same day with all repairs. Ours divided by nghttp3's, user-mode cycles: "before"
 | `conc8_dyn` | 1.43 | 0.97 · 0.96 · 0.97 | 3.62 | 2.46 |
 | `start_dyn` | 0.65 | 0.56 · 0.56 · 0.57 | 0.70 | 0.63 |
 
-- **`Session` is the like-for-like layer, and the card's figure:** its worst row is the answer of 64 KiB, 1.04 to 1.07. Of its 4.9 us the test transport's own copying is 2.2.
+- **`Session` is the like-for-like layer, and the card's figure:** its worst row is the answer of 64 KiB, 1.04 to 1.07, and 1.08 on 2026-12-28 (the other rows as in the table, within 2 %). Of its 4.9 us the test transport's own copying is 2.2.
 - **`ServerConnection` does more than nghttp3 does:** it runs the handler with the request and response interface of `http` and copies the answer, which `Session`
   sends from the caller's memory. A GET costs 4.9 us, half of it `Session`; an answer of 64 KiB 12.7 us (119 us before), of which 7 are beyond a GET's: two copies, and
   zeroing the first one. No single place stands out in the rest; the largest are `drive` itself (about a tenth) and the check of the request's fields in `http`'s `Handoff` (less).
