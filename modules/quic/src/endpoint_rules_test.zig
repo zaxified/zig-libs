@@ -788,6 +788,53 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     try testing.expectEqual(@as(usize, 10), said);
 }
 
+test "endpoint: a client that is through hears it when its server gave up before" {
+    // What it sends is lost until the time of the server's side is over. It sends nothing but Handshake packets then.
+    for ([_]u8{ 1, 2 }) |workers| {
+        var r: Rig = try .init(.{ .workers = workers });
+        defer r.deinit();
+        const n = try r.t.connect(0, .{});
+        const c = r.clientOf(n);
+        // Until the answer of the server is under way.
+        while (r.t.hosts[0].workers[0].e.stats().accepted + r.t.hosts[0].workers[workers - 1].e.stats().accepted == 0) try r.t.run(ms / 10);
+        r.t.o.loss = 1000;
+        try r.t.run(11 * second);
+        r.t.o.loss = 0;
+        try testing.expectEqual(End.running, r.t.ends.items[n]);
+        try testing.expect(c.state != .handshaking and !c.isOver());
+        const began = r.t.now;
+        while (r.t.ends.items[n] == .running) try r.t.run(100 * ms);
+        try testing.expectEqual(End.reset, r.t.ends.items[n]);
+        // With its next probe, not at the end of its idle timeout.
+        try testing.expect(r.t.now - began < 15 * second);
+    }
+}
+
+test "endpoint: a Handshake packet for nobody gets a reset, also when it was handed over, and no shorter one does" {
+    var r: Rig = try .init(.{ .workers = 2 });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    const name: [8]u8 = .{ w.cfg.cid_mask, 2, 3, 4, 5, 6, 7, 8 };
+    const Kind = enum { alone, handed, short, other_length, zero_rtt };
+    for ([_]Kind{ .alone, .handed, .short, .other_length, .zero_rtt }) |kind| {
+        errdefer std.debug.print("kind: {t}\n", .{kind});
+        const out = r.a[0..if (kind == .short) 42 else 43];
+        @memset(out, 0);
+        const x = try packet.writeLong(out, .{ .version = .v1, .type = if (kind == .zero_rtt) .zero_rtt else .handshake, .dcid = if (kind == .other_length) name[0..7] else &name, .scid = "", .pn = 0, .pn_len = 1 });
+        try packet.setLength(out, x, out.len - x.pn_offset - 1);
+        var b: endpoint.Batch = .{ .local = server_at, .remote = from(1), .bytes = out, .handed = kind == .handed };
+        const o = w.e.receive(r.t.now, &b, &r.reply);
+        if (kind == .alone or kind == .handed) {
+            const said = o.?.reply;
+            try testing.expect(said.len < 43);
+            var want: [16]u8 = undefined;
+            token.reset(&want, w.e.resetKey(), &name);
+            try testing.expectEqualSlices(u8, &want, r.reply[said.len - 16 ..][0..16]);
+        } else try testing.expect(o == null);
+    }
+    try testing.expectEqual(@as(u64, 2), w.e.stats().resets);
+}
+
 test "endpoint: the reset of a peer finds its connection by token and address, before anything else" {
     var r: Rig = try .init(.{});
     defer r.deinit();
@@ -973,6 +1020,64 @@ test "endpoint: the token of a Retry is good at a worker that did not send it" {
     try testing.expectEqual(@as(u64, 1200), one.unproved_octets_received + two.unproved_octets_received);
 }
 
+test "endpoint: copies of a first packet, some answered with a Retry and one accepted: the client gets in in every order" {
+    // A server that is slow finds the packet two or three times, and may stop asking for Retries in between. The copy it accepts
+    // then becomes a connection beside the client's own, which answers it as well.
+    for ([_]enum { copy_accepted, two_retries, second_retry_first, answer_overtakes_retry, copy_when_done }{ .copy_accepted, .two_retries, .second_retry_first, .answer_overtakes_retry, .copy_when_done }) |order| {
+        errdefer std.debug.print("order: {t}\n", .{order});
+        var check: endpoint.AddressCheck.Shared = .init(.{ .retry_from = 0 });
+        var config = base;
+        config.address_check = &check;
+        var r: Rig = try .init(.{ .server = config });
+        defer r.deinit();
+        const e = r.server();
+        const who = r.t.hosts[1].address;
+        const first: [1200]u8 = (try r.initial(.{ .octets = 5000 }))[0..1200].*;
+        const n = r.t.ends.items.len - 1;
+        var said: [2][endpoint.max_reply]u8 = undefined;
+        var retries: [2]quic.connection.Transmit = undefined;
+        for (&retries, &said) |*x, *bytes| {
+            x.* = r.hit(e, who, r.copy(&first)).?.reply;
+            bytes.* = r.reply;
+        }
+        const Send = struct {
+            fn retry(t: *Town, x: *const quic.connection.Transmit, bytes: []const u8) !void {
+                try t.send(x, bytes[0..x.len]);
+            }
+        };
+        switch (order) {
+            .copy_accepted => try Send.retry(r.t, &retries[0], &said[0]),
+            .two_retries => for (&retries, &said) |*x, *bytes| try Send.retry(r.t, x, bytes),
+            .second_retry_first => for ([_]usize{ 1, 0 }) |i| try Send.retry(r.t, &retries[i], &said[i]),
+            .answer_overtakes_retry => {},
+            .copy_when_done => {
+                try Send.retry(r.t, &retries[0], &said[0]);
+                try r.t.run(500 * ms);
+                try testing.expectEqual(End.done, r.t.ends.items[n]);
+            },
+        }
+        check.store(.{}, .monotonic);
+        try r.t.server().admit(r.hit(e, who, r.copy(&first)).?.incoming);
+        try r.t.server().turns();
+        if (order == .answer_overtakes_retry) {
+            try r.t.run(15 * ms);
+            try Send.retry(r.t, &retries[0], &said[0]);
+        }
+        try r.t.run(800 * ms);
+        // Before anybody had to send something twice.
+        try testing.expectEqual(End.done, r.t.ends.items[n]);
+        const overtook = order == .answer_overtakes_retry;
+        try testing.expectEqual(@as(u64, if (overtook) 1 else 2), e.stats().accepted);
+        try testing.expectEqual(@as(u64, @intFromBool(!overtook)), e.stats().retry_clients);
+        try testing.expectEqual(@as(u64, 1), e.stats().established);
+        try testing.expectEqual(@as(u32, @intFromBool(!overtook)), e.stats().half_open.handshakes);
+        // The other one never hears of anybody, and goes when its time is over.
+        try r.t.run(11 * second);
+        try testing.expectEqual(@as(u32, 0), e.stats().connections);
+        try testing.expectEqual(End.done, r.t.ends.items[n]);
+    }
+}
+
 test "endpoint: a new client is a new client, whatever worker its connection ID names" {
     var r: Rig = try .init(.{ .workers = 2, .server = serverWith(.{ .trials_per_second = 20 }) });
     defer r.deinit();
@@ -1113,13 +1218,13 @@ test "endpoint: how long an Initial may be that is tried, and one that is kept" 
         // The first is no packet: it has no Length. To the others nobody listens.
         try testing.expectEqual([2]u64{ @intFromBool(k == 0), @intFromBool(k != 0) }, [2]u64{ s.dropped_malformed - before.dropped_malformed, s.dropped_unknown - before.dropped_unknown });
     }
-    // A good Handshake packet for nobody.
+    // A good Handshake packet for nobody is answered, not dropped.
     @memset(&r.a, 0);
     const x = try packet.writeLong(&r.a, .{ .version = .v1, .type = .handshake, .dcid = names[1], .scid = "", .pn = 0, .pn_len = 1 });
     try packet.setLength(&r.a, x, 100);
     const known = e.stats().dropped_unknown;
-    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]) == null);
-    try testing.expectEqual(known + 1, e.stats().dropped_unknown);
+    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]).? == .reply);
+    try testing.expectEqual(known, e.stats().dropped_unknown);
 }
 
 test "endpoint: what is for a connection that is here or elsewhere is not counted as unproved" {

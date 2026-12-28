@@ -685,6 +685,11 @@ pub const Endpoint = struct {
             e.counters.dropped_unknown += 1;
             return null;
         }
+        return e.gone(now, d, dcid, reply);
+    }
+
+    /// Tells the sender that the connection with our ID `dcid` is no more. `d` has `reset_cause` octets or more.
+    fn gone(e: *Endpoint, now: Instant, d: *const connection.Datagram, dcid: []const u8, reply: *[max_reply]u8) ?Outcome {
         if (!e.allowed(&e.resets, now, e.cfg.answers_per_second)) return null;
         var token: [16]u8 = undefined;
         token_mod.reset(&token, e.resetKey(), dcid);
@@ -705,8 +710,13 @@ pub const Endpoint = struct {
             e.counters.unproved_octets_received -= e.weight(d);
             return e.feed(now, i, d);
         };
-        // Nobody new comes in this way, and nobody is answered.
+        // A client that is through sends nothing but Handshake packets until it hears that its server is too (RFC 9002 §6.2.1).
+        // When that server gave up before, silence would cost it its whole idle timeout, and it has the reset token.
+        const named = h.dcid.len != 0 and h.dcid.len == e.cfg.cid_len and d.bytes.len >= answers.reset_cause;
+        // Nobody new comes in this way, and nobody else is answered.
         if (handed) {
+            const p = packet.parse(d.bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease }) catch null;
+            if (e.cfg.server and p != null and p.? == .handshake and named) return e.gone(now, d, h.dcid, reply);
             e.counters.dropped_handed += 1;
             return null;
         }
@@ -753,9 +763,12 @@ pub const Endpoint = struct {
                 }
             },
             // It is addressed to a connection ID that a server made, so the octet means something.
-            .handshake => if (e.otherWorker(h.dcid)) |w| {
-                e.counters.unproved_octets_received -= e.weight(d);
-                return e.handOver(w, d);
+            .handshake => {
+                if (e.otherWorker(h.dcid)) |w| {
+                    e.counters.unproved_octets_received -= e.weight(d);
+                    return e.handOver(w, d);
+                }
+                if (named) return e.gone(now, d, h.dcid, reply);
             },
             else => {},
         }

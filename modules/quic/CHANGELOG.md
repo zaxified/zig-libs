@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: a server answers a Handshake packet for a connection it does not have with a stateless reset, as it does a packet with a short header: from 43 octets on, within
+  `answers_per_second`, counted in `Stats.resets`. Before, a client that was through while its server had given up the handshake (`handshake_timeout_ms`) heard nothing and stood still until its idle timeout.
 - **2026-12-28** — **Fix**, `quic.Connection.close`: after `Event.closed` was taken it did nothing, so what a peer that had closed left unread stayed until `deinit`, three probe timeouts later, and against a `Config.ceiling` other connections were closed for it. It now frees streams, borrowed pieces and received datagrams, without a packet or an event.
 - **2026-12-27** — Tests only: the simulation counted octets to an address as too many when the answer that proved it had come from another one. The endpoint was right (RFC 9000 §8.2.3).
 - **2026-12-27** — **The ceiling (not yet released) closes nobody for less than a 32nd of it (`Ceiling.closes_from`), nor while what is too much goes down by itself.** Before, uploads were closed for octets that were on their way back. The first closing comes 3 to 10 ms after the ceiling was passed; `nextTimeout` names that moment.
