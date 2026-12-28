@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests that failed on a busy machine wait for what they assume (a
+  request in its handler, a socket that stays full) and allow for late scheduling; the suite runs in parts
+  (`test_parts` in `build.zig`).
+
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** client tests of pooled connections found dead, a 408, the deadline of the extended CONNECT wait and declared uploads.
 
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** client tests of HTTP/2 sessions on their own socket, failing uploads, declared lengths and tunnels over TLS and HTTP/2.
