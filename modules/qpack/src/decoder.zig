@@ -555,7 +555,8 @@ pub const Decoder = struct {
         /// would return it now: the fields, or
         /// `blocked`, after which the decoder holds it and `nextUnblocked`
         /// returns it, and the reader is only to be freed. A section that is
-        /// not all there is `DecompressionFailed`.
+        /// not all there is `DecompressionFailed`. A reader gives one result:
+        /// a second call after it is `StreamCancelled`.
         ///
         /// On `DecoderStreamBacklog` or `OutOfMemory` the reader keeps the
         /// section: take the decoder stream (or free memory) and call again.
@@ -563,7 +564,7 @@ pub const Decoder = struct {
             const d = r.s.d;
             switch (r.state) {
                 .failed => |e| return e,
-                .finished => unreachable, // one result per reader
+                .finished => return error.StreamCancelled,
                 else => {},
             }
             if (r.open() == null) return r.fail(error.StreamCancelled);

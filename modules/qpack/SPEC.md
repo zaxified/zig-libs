@@ -6,9 +6,9 @@
 
 **Scope:** parity — litespeedtech/ls-qpack 2.7.1 (surveyed 2026-12-26; all of RFC 9204 on both sides, decoding a section as it arrives, a do-not-insert mark and a flow-control limit; nothing a user would notice is missing)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-27 (462/491, 29 eq) · src 71676f21e2bb4e2c
+**Audit:** review 2026-12-23 · mutation 2026-12-27 (463/492, 29 eq) · src b098d2fed9a82756
 
-**Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors)
+**Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors) · 2026-12-27: panic sweep of `SectionReader`, `encodeSectionWith` and the options (every decoder and encoder call with bound values, untrue section lengths and a failing allocator; 40,000 seeds each, 600 in every test run); found: a second `finish` after a result reached `unreachable`, repaired
 
 **Performance:** ref 0.41–0.91× litespeedtech/ls-qpack 2.7.1 · fastest ? (measured 2026-12-27)
 
@@ -192,6 +192,9 @@ missing wipe), 1 equivalent (a wider scratch space decodes a string that
 changed functions, 201 killed (18 of them only by the tests added for them), 12
 equivalent, 1 unobservable (the wipe of the kept field buffer, which safe
 builds overwrite anyway).
+
+2026-12-27, the repair found by the panic sweep (`finish` after a result): 1
+mutant of the changed line, 1 killed.
 
 ## Measured
 

@@ -731,6 +731,287 @@ fn smithServer(_: void, smith: *testing.Smith) !void {
     try fuzzServer(testing.Smith, smith, testing.allocator);
 }
 
+// ── options of HTTP datagrams, of a ceiling and of an idle connection ───────
+
+const Extra = enum {
+    datagrams_answered,
+    datagram_received,
+    datagram_sent,
+    datagram_refused,
+    tunnel_protocol,
+    request_rejected,
+    info_read,
+    soon_taken,
+    idle_drained,
+    out_of_memory,
+};
+var extra_counts: [@typeInfo(Extra).@"enum".field_names.len]usize = @splat(0);
+
+fn markExtra(comptime l: Extra) void {
+    extra_counts[@backingInt(l)] += 1;
+    driver.hit(@tagName(l));
+}
+
+/// Zero, one, the largest, anything, or something ordinary.
+fn extreme(src: anytype, comptime T: type, ordinary: u32) T {
+    return switch (upTo(src, 7)) {
+        0 => 0,
+        1 => 1,
+        2 => std.math.maxInt(T),
+        3 => @truncate(src.value(u64)),
+        else => std.math.cast(T, upTo(src, ordinary)) orelse std.math.maxInt(T),
+    };
+}
+
+/// A server connection whose new options are anything, with a client that sends what it likes. The
+/// handlers never wait: they run on the thread of the test. Only that nothing panics, overflows or
+/// goes on for ever is looked at, and that all memory comes back.
+fn Hostile(comptime Src: type) type {
+    return struct {
+        const Self = @This();
+        const Conn = Rig(StreamsTransport).Conn;
+
+        r: Rig(StreamsTransport),
+        src: *Src,
+        shared: @import("quic").endpoint.Ceiling.Shared,
+        own: std.atomic.Value(usize),
+        soon_all: std.atomic.Value(usize),
+        soon: server.Soon,
+        rejected: std.atomic.Value(u64),
+        failing: std.testing.FailingAllocator,
+        ids: [32]StreamId,
+        count: usize,
+        noise: [2100]u8,
+        list: [2][8][]const u8,
+
+        fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+            const s: *Self = @ptrCast(@alignCast(req.context.?));
+            const src = s.src;
+            const name = req.connect_protocol orelse {
+                try rw.writer().writeAll(s.noise[0..upTo(src, 64)]);
+                return;
+            };
+            markExtra(.tunnel_protocol);
+            try rw.upgrade(name);
+            if (Conn.datagramsOf(req)) |d| {
+                markExtra(.datagrams_answered);
+                var buf: [2100]u8 = undefined;
+                for (0..upTo(src, 8)) |_| switch (upTo(src, 2)) {
+                    0 => _ = d.maxSize(),
+                    1 => if (d.send(s.noise[0..upTo(src, s.noise.len)])) |_| markExtra(.datagram_sent) else |_| markExtra(.datagram_refused),
+                    else => if (d.tryReceive(buf[0..upTo(src, buf.len)])) |got| {
+                        if (got != null) markExtra(.datagram_received);
+                    } else |_| {},
+                };
+            }
+            try req.upgraded(rw).?.writer.writeAll(s.noise[0..upTo(src, 64)]);
+        }
+
+        /// Datagrams as they might arrive: a quarter stream ID that fits a request or not, or noise.
+        fn arriving(s: *Self, side: usize, to: *StreamsTransport) void {
+            const src = s.src;
+            const n = upTo(src, 8);
+            for (s.list[side][0..n]) |*x| {
+                const at = upTo(src, s.noise.len - 1);
+                x.* = s.noise[at..][0..upTo(src, @intCast(@min(s.noise.len - at, 300)))];
+            }
+            to.datagrams_in = s.list[side][0..n];
+        }
+
+        fn some(s: *Self) ?StreamId {
+            return if (s.count == 0) null else s.ids[upTo(s.src, @intCast(s.count - 1))];
+        }
+
+        fn ask(s: *Self) !void {
+            if (s.count == s.ids.len) return;
+            const protocol = ([_][]const u8{ "chat", "CHAT", "websocket", "other", "" })[upTo(s.src, 4)];
+            const fields = [_]harness.Field{
+                field(":protocol", protocol),
+                field(":method", "CONNECT"),
+                field(":scheme", "https"),
+                field(":authority", "a.example"),
+                field(":path", "/c"),
+            };
+            const get = [_]harness.Field{ field(":method", "GET"), field(":scheme", "https"), field(":authority", "a.example"), field(":path", "/") };
+            const tunnel = !chance(s.src, 4);
+            const end = !tunnel and chance(s.src, 2);
+            const h = &s.r.h;
+            const id = h.ses(.client).request(h.t(.client), if (tunnel) &fields else &get, end, h.now) catch return;
+            _ = s.r.seen(id);
+            s.ids[s.count] = id;
+            s.count += 1;
+        }
+
+        fn shake(s: *Self) void {
+            const src = s.src;
+            switch (upTo(src, 5)) {
+                0 => s.shared.allowance.store(switch (upTo(src, 3)) {
+                    0 => 4095 + upTo(src, 2),
+                    1 => upTo(src, 200_000),
+                    else => extreme(src, u64, 100_000),
+                }, .monotonic),
+                1 => s.shared.pressed.store(chance(src, 2), .monotonic),
+                2 => s.shared.over.store(chance(src, 2), .monotonic),
+                // A count of allocated octets: not one that no allocator can reach.
+                3 => s.own.store(extreme(src, u48, 100_000), .monotonic),
+                4 => {
+                    s.soon.take(extreme(src, usize, 100_000));
+                    markExtra(.soon_taken);
+                },
+                else => s.rejected.store(extreme(src, u64, 10), .monotonic),
+            }
+        }
+
+        fn step(s: *Self) !void {
+            const src = s.src;
+            const r = &s.r;
+            const h = &r.h;
+            h.now +|= switch (upTo(src, 30)) {
+                0 => second,
+                1 => 600 * second,
+                2 => 1 << 40,
+                else => upTo(src, 2) * std.time.ns_per_ms,
+            };
+            switch (upTo(src, 23)) {
+                0...4 => _ = try r.turn(),
+                5 => _ = r.drive(),
+                6, 7 => _ = r.tasks.one(),
+                8, 9 => try s.ask(),
+                10 => if (s.some()) |id| {
+                    _ = h.ses(.client).sendData(h.t(.client), id, s.noise[0..upTo(src, 500)], chance(src, 6), h.now) catch {};
+                },
+                11 => if (s.some()) |id| {
+                    _ = h.ses(.client).maxDatagramSize(h.t(.client), id);
+                    h.ses(.client).sendDatagram(h.t(.client), id, s.noise[0..upTo(src, s.noise.len)]) catch {};
+                },
+                12 => s.arriving(0, h.t(.server)),
+                13 => s.arriving(1, h.t(.client)),
+                14 => h.t(.server).datagram_max = if (chance(src, 6)) null else extreme(src, usize, 1500),
+                15 => h.t(.client).datagram_max = if (chance(src, 6)) null else extreme(src, usize, 1500),
+                16, 17 => s.shake(),
+                18 => if (s.some()) |id| if (chance(src, 3)) h.ses(.client).abort(h.t(.client), id, code.request_cancelled),
+                19 => {
+                    const q = r.conn.queued();
+                    _ = q;
+                    _ = r.conn.wanted();
+                    _ = r.conn.nextDeadline();
+                    if (r.conn.askInfo()) |asked| {
+                        for (0..2) |_| {
+                            if (r.conn.takeInfo(asked) == .info) markExtra(.info_read);
+                            _ = r.drive();
+                        }
+                    }
+                },
+                20 => if (chance(src, 6)) r.conn.drain(),
+                21 => if (chance(src, 12)) r.conn.close(h.t(.server), code.internal_error),
+                22 => if (chance(src, 10)) {
+                    markExtra(.out_of_memory);
+                    s.failing.fail_index = s.failing.alloc_index + upTo(src, 6);
+                },
+                else => {},
+            }
+        }
+
+        fn go(s: *Self, src: *Src, gpa: std.mem.Allocator) !void {
+            s.src = src;
+            s.shared = .{};
+            s.own = .init(1000);
+            s.soon_all = .init(extreme(src, usize, 100_000));
+            s.soon = .{ .all = &s.soon_all };
+            s.rejected = .init(0);
+            s.failing = .init(gpa, .{});
+            s.count = 0;
+            var prng: std.Random.DefaultPrng = .init(src.value(u64));
+            prng.random().bytes(&s.noise);
+            // Most quarter stream IDs are of requests that are there.
+            for (&s.noise) |*x| if (prng.random().uintLessThan(u8, 4) != 0) {
+                x.* %= 4;
+            };
+            _ = server.handlerOwn(extreme(src, usize, 1 << 20));
+
+            const protocols: []const []const u8 = ([_][]const []const u8{
+                &.{"chat"},
+                &.{ "chat", "chat", "" },
+                &.{ "websocket", "chat", "other" },
+                &.{},
+            })[upTo(src, 3)];
+            const ceiling = !chance(src, 3);
+            try s.r.init(.{
+                .options = .{
+                    .handler = handler,
+                    .context = s,
+                    .websocket = chance(src, 2),
+                    .connect_protocols = protocols,
+                    .datagrams = if (chance(src, 8)) null else .{
+                        .queue = extreme(src, u16, 40),
+                        .octets = extreme(src, u32, 70_000),
+                        .connection_octets = extreme(src, u32, 1 << 20),
+                    },
+                    .ceiling = if (ceiling) &s.shared else null,
+                    .own = if (chance(src, 2)) &s.own else null,
+                    .soon = if (chance(src, 2)) &s.soon else null,
+                    .rejected = if (chance(src, 2)) &s.rejected else null,
+                    .write_rate = if (chance(src, 2)) extreme(src, u32, 1000) else 0,
+                    .write_timeout = if (chance(src, 2)) extreme(src, u64, 1000) *| second else 60 * second,
+                    .delivery_timeout = if (chance(src, 3)) extreme(src, u64, 1000) *| second else 300 * second,
+                    .unread_timeout = if (chance(src, 3)) extreme(src, u64, 1000) *| second else 60 * second,
+                    .request_idle_timeout = if (chance(src, 2)) extreme(src, u64, 1000) *| second else 0,
+                    .goaway_grace = if (chance(src, 4)) extreme(src, u64, 10) *| second else second,
+                    .max_requests = if (chance(src, 4)) extreme(src, u32, 20) else 10_000,
+                    .response_buffer_size = 1 + upTo(src, 2000),
+                },
+                .client = .{ .datagrams = !chance(src, 6), .stuck_reader = 0, .body_timeout = 0 },
+                .seed = src.value(u64),
+                .gpa = s.failing.allocator(),
+                .max_handlers = 1 + upTo(src, 7),
+            });
+            r: {
+                defer s.r.deinit();
+                s.r.auto = false;
+                // As long as this is null nothing of datagrams is heard of.
+                s.r.h.t(.server).datagram_max = 1200;
+                s.r.h.t(.client).datagram_max = 1200;
+                s.r.run() catch |err| if (err == error.NeverEnds) return err else break :r;
+                for (0..100 + upTo(src, 300)) |_| try s.step();
+                if (s.r.conn.phase != .serving and s.r.conn.opts.request_idle_timeout != 0) markExtra(.idle_drained);
+                if (s.rejected.load(.monotonic) != 0) markExtra(.request_rejected);
+                // What is under way comes to rest, with the time standing still.
+                s.failing.fail_index = std.math.maxInt(usize);
+                s.r.auto = true;
+                for (0..100_000) |_| {
+                    if (!try s.r.turn()) break;
+                } else return error.NeverEnds;
+            }
+        }
+    };
+}
+
+pub fn fuzzOptions(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var counting: bound.Counting = .{ .inner = gpa };
+    const run = try testing.allocator.create(Hostile(S));
+    defer testing.allocator.destroy(run);
+    try run.go(src, counting.allocator());
+    if (counting.held != 0) return error.HeldAfterDeinit;
+}
+
+test "fuzz driver: HTTP3_FUZZ (server options)" {
+    try driver.run(fuzzOptions, .{ .prefix = "HTTP3_FUZZ", .name = "http3-server-options" });
+}
+
+test "fuzz harness: 600 seeds of server options and datagrams, nothing panics" {
+    extra_counts = @splat(0);
+    for (0..600) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var rng: driver.Rng = .{ .r = prng.random() };
+        errdefer std.debug.print("http3-server-options seed {d}\n", .{seed});
+        try fuzzOptions(driver.Rng, &rng, testing.allocator);
+    }
+    for (extra_counts, 0..) |c, i| if (c == 0) {
+        std.debug.print("never reached: {t}\n", .{@as(Extra, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}
+
 test "fuzz: a server connection over both transports" {
     try testing.fuzz({}, smithServer, .{});
 }

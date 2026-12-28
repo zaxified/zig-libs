@@ -1273,3 +1273,96 @@ test "admission: a gate that counts in admit and in proved counts each client on
         try testing.expectEqual(@as(u64, if (case.asks) 2 else 0), t.retry_handshakes);
     }
 }
+
+fn sweepAdmit(_: ?*anyopaque, _: usize, _: *const serve.Admission.Client) serve.Admission.Verdict {
+    return .refuse;
+}
+
+fn sweepHandler(_: *Request, _: *ResponseWriter) anyerror!void {}
+
+fn pick(random: std.Random, comptime T: type, ordinary: T) T {
+    return switch (random.uintLessThan(u8, 8)) {
+        0 => 0,
+        1 => 1,
+        2 => std.math.maxInt(T),
+        3 => random.int(T),
+        else => ordinary,
+    };
+}
+
+test "sweep: options of a loop-driven server with any values, and its calls in any state" {
+    const key: [32]u8 = @splat(7);
+    const gpa = testing.allocator;
+    var started: u32 = 0;
+    var refused: u32 = 0;
+    for (0..300) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        errdefer std.debug.print("serve options sweep seed {d}\n", .{seed});
+        var options = h.plain(sweepHandler, null);
+        options.driver = .loops;
+        options.workers = pick(random, u16, 2);
+        // Tables of the size of `max` are allocated: not more places than a machine has memory for.
+        options.connections.max = @min(pick(random, u32, 16), 1 << 12);
+        options.connections.max_memory = pick(random, u64, 1 << 20);
+        options.connections.idle_timeout_ms = pick(random, u32, 30_000);
+        options.connections.handshake_timeout_ms = pick(random, u32, 10_000);
+        options.connections.keep_alive_ms = pick(random, u32, 0);
+        options.connections.max_stream_window = pick(random, u32, 6 << 20);
+        options.connections.max_connection_window = pick(random, u64, 16 << 20);
+        options.connections.max_streams_uni = pick(random, u32, 8);
+        options.connections.migration = random.boolean();
+        options.address_check = .{ .retry_from = pick(random, u32, 1000), .unproved_factor = if (random.boolean()) 2 else pick(random, u8, 3) };
+        options.admission = if (random.boolean()) .{ .admit = sweepAdmit } else null;
+        options.host_key = if (random.boolean()) &key else null;
+        options.engine.user.gso = random.boolean();
+        if (random.boolean()) options.engine.user.share_ns = pick(random, u64, std.time.ns_per_ms);
+        if (random.boolean()) options.engine.user.receive_buffer = pick(random, u31, 1 << 16);
+        if (random.boolean()) options.engine.user.send_buffer = pick(random, u31, 1 << 16);
+        if (random.uintLessThan(u8, 4) == 0) options.http.datagrams = .{ .queue = pick(random, u16, 32), .octets = pick(random, u32, 64), .connection_octets = pick(random, u32, 64) };
+
+        var s: serve.Server = undefined;
+        s.init(gpa, h.io, options) catch {
+            refused += 1;
+            continue;
+        };
+        defer s.deinit();
+        started += 1;
+        var seat: Loop.Seat = .{};
+        defer seat.baton.deinit();
+        var attached: [256]bool = @splat(false);
+        var left: [256]bool = @splat(false);
+        var stopped = false;
+        for (0..40) |_| {
+            const worker: usize = switch (random.uintLessThan(u8, 8)) {
+                0 => options.workers,
+                1 => std.math.maxInt(usize),
+                else => random.uintLessThan(usize, @min(options.workers, 3)),
+            };
+            switch (random.uintLessThan(u8, 6)) {
+                0 => if (s.attach(worker, .{ .dispatcher = if (random.uintLessThan(u8, 4) == 0) null else seat.dispatcher() })) |_| {
+                    attached[worker] = true;
+                } else |_| {},
+                // A turn of a worker that is not attached is a documented panic, and after `.left` there is none.
+                1, 2 => if (worker < 256 and attached[worker] and !left[worker]) switch (s.turn(worker)) {
+                    .wait => |w| _ = s.timeLeft(&w),
+                    .left => left[worker] = true,
+                    .again => {},
+                },
+                3 => s.setAddressCheck(.{ .retry_from = pick(random, u32, 1000), .unproved_factor = pick(random, u8, 3) }),
+                4 => {
+                    _ = s.now();
+                    _ = s.address();
+                    _ = s.stats();
+                    _ = s.timeLeft(&.{ .fds = undefined, .until = if (random.boolean()) null else pick(random, u64, 5) });
+                },
+                else => if (random.uintLessThan(u8, 4) == 0) {
+                    stopped = true;
+                    s.stop(.{ .grace_ns = pick(random, u64, seconds) });
+                },
+            }
+        }
+    }
+    try testing.expect(started > 20);
+    try testing.expect(refused > 20);
+}

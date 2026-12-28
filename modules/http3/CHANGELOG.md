@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
+  window, closed and came again made the ceiling close others. The server now tells the transport in the turn it hears of the end that it reads no more. For a transport of your own: `close` may come after `closed`.
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
+  its answer, and what a handler had of a request that was reset did not count. Now it holds up the next until its handler has returned or its first second is over, and what it has counts until it returns.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): where answers waited at `max_staged`, more handlers began at once than there was memory for.** Each may leave 4 KiB more past that, which the short way in `begin` did not count.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): what the client had acknowledged before a handler began by the short way was taken for room made since,** so one more began past the allowance.
+- **2026-12-28** — **Fix (server, `session.Limits.body_rate`, not yet released): a handler that answered first and read on had no clock for the body,** so a client that sent nothing more kept its thread for ever. Its read fails now and the client gets STOP_SENDING; the answer stays.
+- **2026-12-28** — **Fix (server): such a handler was also not seen as one that waits when requests without a handler had filled the shared window,** and with `unread_timeout` they did not give way to it. With `body_rate` only: without it nobody tells the server whether a
+  handler that has answered still reads, and they stay.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): when an answer that held up the next request was given up, or its last octets went to a transport without `Caps.send_progress`, the next one did not begin** before something came from the client.
 - **2026-12-27** — **Fix (`Client`): requests after an error of the client's own socket.** The error ends the client's worker, and nobody told those who asked later, or whose
   name was being looked up then: they waited for their time limit, or for ever without one. Now they get `ConnectionClosed` at once, and in the mode `.discover` they go over TCP.
 - **2026-12-27** — **ADDED (`Server`): `engine.user.share_ns`,** how long a turn is at each kind of its work while there is more (`quicio.Options.share_ns`): 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidOptions`.

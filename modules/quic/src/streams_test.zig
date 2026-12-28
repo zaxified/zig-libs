@@ -245,7 +245,10 @@ test "receive: readable, peek, consume, and the end of the stream" {
     // Once, until handled.
     try expectEvents(s, &.{.{ .readable = sid(2) }});
     try testing.expectEqualStrings("abcdefg", (try s.peek(sid(2))).bytes);
+    // Received and not read is of what is held.
+    try testing.expectEqual(7, s.holds());
     s.consume(sid(2), 7);
+    try testing.expectEqual(0, s.holds());
     try testing.expectEqual(null, s.event());
     // A FIN after everything was read is news.
     try ok(s, data(2, 7, "", true));
@@ -738,6 +741,22 @@ test "sendProgress: what the peer has, and whether the rest waits for its turn o
     // Theirs alone, and never there.
     try testing.expectEqual(null, s.sendProgress(sid(3)));
     try testing.expectEqual(null, s.sendProgress(sid(400)));
+}
+
+test "sendProgress: what a reset gives up is under way no longer" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const a = try s.openStream(.bidi);
+    _ = try s.write(a, "thirty octets that are on a way");
+    const b = try s.openStream(.bidi);
+    _ = try s.write(b, "and five more");
+    var p: Sent = .{};
+    try p.write(s, 200);
+    try testing.expectEqual(31 + 13, s.sendProgress(b).?.out_all);
+    s.reset(a, 1);
+    try testing.expectEqual(13, s.sendProgress(b).?.out_all);
 }
 
 // Who writes "waited for its turn" must see that a stream got one, also when all it got was octets sent before and more
@@ -1941,6 +1960,143 @@ test "past its allowance a writer with nothing under way is woken by credit of i
         try expectEvents(s, &.{.{ .writable = id }});
         try testing.expectEqual(@as(usize, 4096), try s.write(id, &bytes));
     }
+}
+
+test "an allowance: what is received and not read is of it" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    o.pool.allowance = 100_000;
+    const upload: [1000]u8 = @splat('u');
+    for (0..60) |k| try ok(s, data(0, @intCast(1000 * k), &upload, false));
+    const bytes: [200_000]u8 = @splat('x');
+    try testing.expectEqual(@as(usize, 40_000), try s.write(sid(0), &bytes));
+}
+
+test "a pressed pool: a writer takes no more than it has credit for and 16 KiB, however large its share is" {
+    var o: One = undefined;
+    o.pool = Pool.init(testing.allocator, .{});
+    o.pool.pressed = true;
+    // The windows would take more than the cap of the connection: it is the cap that counts, and the pressure.
+    o.s = Streams.init(&o.pool, .server, .{ .send_conn_cap = 100_000, .send_stream_share = 60_000 });
+    defer o.deinit();
+    const s = &o.s;
+    var peer = big_peer;
+    peer.initial_max_stream_data_uni = 5000;
+    s.setPeerLimits(&peer);
+    s.windowIs(100_000);
+    const bytes: [200_000]u8 = @splat('x');
+    const id = try s.openStream(.uni);
+    try testing.expectEqual(@as(usize, 5000 + streams_mod.ahead), try s.write(id, &bytes));
+}
+
+test "an allowance: the only writer past it that waits is topped up as the peer takes what it holds" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    o.pool.allowance = 0;
+    const bytes: [10_000]u8 = @splat('x');
+    const id = try s.openStream(.bidi);
+    try testing.expectEqual(@as(usize, 4096), try s.write(id, &bytes));
+    var p: Sent = .{};
+    // Half of it, and a chunk is free again.
+    try flushOne(s, &p, 1200);
+    try flushOne(s, &p, 1200);
+    try testing.expect(s.held != 0);
+    try expectEvents(s, &.{.{ .writable = id }});
+    try testing.expect(try s.write(id, &bytes) > 0);
+}
+
+test "a stream that holds all it may by its own cap does not stand in line for the connection's" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 8000, .send_conn_cap = 100_000 });
+    defer o.deinit();
+    const s = &o.s;
+    o.pool.allowance = 50_000;
+    const bytes: [20_000]u8 = @splat('x');
+    const id = try s.openStream(.bidi);
+    try testing.expectEqual(@as(usize, 8000), try s.write(id, &bytes));
+    try testing.expect(!s.hasWaiters());
+    var p: Sent = .{};
+    for (0..10) |_| try p.write(s, 1200);
+    try testing.expectEqual(@as(u64, 8000), s.send_sent);
+    try testing.expect(!s.sendProgress(id).?.waits);
+}
+
+test "sendProgress: a writer in line that has used up the peer's credit waits for the peer, not for its turn" {
+    var o: One = undefined;
+    const id = try pressedWriter(&o, 1 << 30, 5000, 100_000, 5000 + streams_mod.ahead);
+    defer o.deinit();
+    try testing.expect(o.s.hasWaiters());
+    try testing.expect(o.s.sendProgress(id).?.waits);
+    var p: Sent = .{};
+    for (0..10) |_| try p.write(&o.s, 1200);
+    try testing.expectEqual(@as(u64, 5000), o.s.send_sent);
+    try testing.expect(!o.s.sendProgress(id).?.waits);
+}
+
+test "a writer that could not be put in line for lack of memory is still told when the peer's credit or the end of the pressure makes room" {
+    var peer = big_peer;
+    peer.initial_max_stream_data_uni = 5000;
+    const bytes: [200_000]u8 = @splat('x');
+    var reached: usize = 0;
+    for (0..64) |k| {
+        for ([_]bool{ true, false }) |by_credit| {
+            var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+            var o: One = undefined;
+            o.pool = Pool.init(failing.allocator(), .{});
+            o.pool.pressed = true;
+            o.s = Streams.init(&o.pool, .server, .{});
+            defer o.deinit();
+            const s = &o.s;
+            s.setPeerLimits(&peer);
+            s.windowIs(100_000);
+            const id = try s.openStream(.uni);
+            failing.fail_index = failing.alloc_index + k;
+            failing.resize_fail_index = failing.resize_index;
+            const n = s.write(id, &bytes) catch 0;
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            // All of it was taken, and nothing but the place in the line was refused.
+            if (n != 5000 + streams_mod.ahead or s.hasWaiters()) continue;
+            reached += 1;
+            if (by_credit) {
+                try ok(s, .{ .max_stream_data = .{ .id = id, .max = 40_000 } });
+            } else {
+                // An acknowledgement while the pressure lasts: still no room, so it goes in line now.
+                var p: Sent = .{};
+                try flushOne(s, &p, 1200);
+                try expectEvents(s, &.{});
+                o.pool.pressed = false;
+                s.relieved();
+            }
+            try expectEvents(s, &.{.{ .writable = id }});
+        }
+    }
+    try testing.expect(reached >= 2);
+}
+
+test "an allowance: a window does not grow past it, to be given all at once when there is more again" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 30_000, .max_data_window = 1 << 20, .stream_data_bidi_remote = 24_000, .max_stream_window = 1 << 20 });
+    defer o.deinit();
+    const s = &o.s;
+    o.pool.allowance = 40_000;
+    const bytes: [1000]u8 = @splat('y');
+    var at: u62 = 0;
+    for (0..200) |i| {
+        try ok(s, data(0, at, &bytes, false));
+        if (i == 0) while (try s.acceptStream(.bidi)) |_| {};
+        at += bytes.len;
+        s.consume(sid(0), bytes.len);
+        var buf: [1200]u8 = undefined;
+        const w = try s.writeFrames(&buf, 1000 + i, 1 << 30);
+        try s.onAcked(w.record);
+    }
+    try testing.expect(s.kinds[0].list.items[0].window.size <= 40_000);
+    try testing.expect(s.window.size <= 40_000);
 }
 
 test "past its allowance a peer gets less credit for what waits, down to half" {

@@ -110,3 +110,84 @@ test "a side that does not ask for datagrams gets none, and capsules carry them 
     try run(true, false);
     try run(false, false);
 }
+
+test "a WebSocket has no datagrams, whatever the client and the server allow" {
+    var o: Origin = undefined;
+    var options = find.patient;
+    options.datagrams = .{};
+    try o.init(options, .{ .http2 = .alpn() }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    var echo: Echo = .{ .server = &s };
+    var served = h.plain(Echo.handler, &echo);
+    served.http.websocket = true;
+    served.http.datagrams = .{};
+    try h.begin(&s, gpa, served);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.address().getPort()});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+    var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "WebSocket" } });
+    defer res.deinit();
+    var up = res.upgraded().?;
+    _ = try up.reader().take(5);
+    try testing.expectEqual(null, o.h3.datagrams(&res));
+    try testing.expect(up.finish(10_000));
+}
+
+test "sweep: a client's datagram options and handle with any lengths, before and after the tunnel ends" {
+    const seed: u64 = 0x6467;
+    errdefer std.debug.print("client datagram sweep seed {d}\n", .{seed});
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    const long = try gpa.alloc(u8, 70_000);
+    defer gpa.free(long);
+    random.bytes(long);
+    var taken: u32 = 0;
+    for ([_]u16{ 0, 1, std.math.maxInt(u16) }) |queue| for ([_]u32{ 0, 1, std.math.maxInt(u32) }) |octets| {
+        var o: Origin = undefined;
+        var options = find.patient;
+        options.datagrams = .{ .queue = queue, .octets = octets, .connection_octets = octets };
+        o.init(options, .{ .http2 = .alpn() }, .{}) catch |err| switch (err) {
+            error.InvalidOptions => continue,
+            else => return err,
+        };
+        defer o.deinit();
+        var s: serve.Server = undefined;
+        var echo: Echo = .{ .server = &s };
+        var served = h.plain(Echo.handler, &echo);
+        served.http.connect_protocols = &.{"chat"};
+        served.http.datagrams = .{};
+        try h.begin(&s, gpa, served);
+        defer s.deinit();
+        o.says("h3=\":{d}\"", .{s.address().getPort()});
+        o.h3.learn(try .parse(o.url("localhost")), o.alt);
+        var url_buf: [96]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+        var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "chat" } });
+        defer res.deinit();
+        var up = res.upgraded().?;
+        _ = try up.reader().take(5);
+        const d = o.h3.datagrams(&res) orelse continue;
+        taken += 1;
+        var buf: [2000]u8 = undefined;
+        for (0..3) |state| {
+            // Open, our side ended, and the server gone.
+            if (state == 1) _ = up.finish(1000);
+            if (state == 2) s.stop(.{ .grace_ns = 0 });
+            for (0..50) |_| {
+                _ = d.maxSize();
+                const n = switch (random.uintLessThan(u8, 4)) {
+                    0 => 0,
+                    1 => long.len,
+                    2 => random.uintAtMost(usize, long.len),
+                    else => random.uintAtMost(usize, 1500),
+                };
+                d.send(long[0..n]) catch {};
+                _ = d.tryReceive(buf[0..random.uintAtMost(usize, buf.len)]) catch {};
+            }
+        }
+    };
+    try testing.expect(taken > 0);
+}

@@ -96,6 +96,31 @@ test "a queue holds what its bounds allow, in order" {
     try testing.expectError(error.Full, q.push(testing.allocator, limits, "01234567890", false));
 }
 
+// `Allocator.free` overwrites with `undefined` itself where safety is on, so this one says something in
+// ReleaseFast and ReleaseSmall only.
+test "a payload is wiped before its memory is given back" {
+    const Watch = struct {
+        child: Allocator,
+        unwiped: usize = 0,
+        fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            return w.child.rawAlloc(n, a, ra);
+        }
+        fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            w.unwiped += std.mem.count(u8, mem, "secret");
+            w.child.rawFree(mem, a, ra);
+        }
+    };
+    var watch: Watch = .{ .child = testing.allocator };
+    const gpa: Allocator = .{ .ptr = &watch, .vtable = &.{ .alloc = Watch.alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = Watch.free } };
+    var q: Queue = .{};
+    defer q.deinit(gpa);
+    try q.push(gpa, .{ .octets = 100, .count = 1 }, "secret", false);
+    try testing.expect(q.dropOldest(gpa));
+    try testing.expectEqual(@as(usize, 0), watch.unwiped);
+}
+
 test "a failed allocation leaves the queue as it was" {
     for (0..2) |fail_at| {
         var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_at });

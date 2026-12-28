@@ -448,3 +448,53 @@ test "move: a download survives several moves in a row, as events of one network
         try testing.expectEqual(Site.big - 1000, rest);
     }
 }
+
+test "move: any address, with and without a connection, is an answer or an error" {
+    for ([_]u16{ 1, 3 }) |workers| {
+        var r: Rig = undefined;
+        try r.init(ch.plain, .{}, null);
+        defer r.deinit();
+        var h3: client.Client = undefined;
+        var options = ch.plain;
+        options.workers = workers;
+        try h3.init(gpa, ch.v4(), options);
+        defer h3.deinit();
+        var http_client: http.Client = .init(io, gpa, Rig.with(.{}, &h3));
+        defer http_client.deinit();
+        const seed: u64 = 0x6d6f7665;
+        errdefer std.debug.print("move sweep seed {d}, {d} workers\n", .{ seed, workers });
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        for (0..3) |state| {
+            // No connection yet, one that is open, and one whose server is gone.
+            if (state == 1) {
+                var res = try http_client.request(.get, r.url("/hello"), .{});
+                defer res.deinit();
+                try testing.expectEqual(200, res.status);
+                _ = try res.reader().discardRemaining();
+            }
+            if (state == 2) r.server.stop(.{});
+            for (0..60) |_| {
+                var address: ?std.Io.net.IpAddress = switch (random.uintLessThan(u8, 8)) {
+                    0 => null,
+                    1 => .{ .ip4 = .loopback(0) },
+                    2 => .{ .ip4 = .loopback(r.server.address().getPort()) },
+                    3 => .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0 } },
+                    4 => .{ .ip6 = .loopback(0) },
+                    5 => .{ .ip4 = .{ .bytes = @splat(random.int(u8)), .port = random.int(u16) } },
+                    else => .{ .ip6 = .loopback(0) },
+                };
+                if (random.boolean()) if (address) |*a| switch (a.*) {
+                    .ip4 => |*x| random.bytes(&x.bytes),
+                    .ip6 => |*x| {
+                        random.bytes(&x.bytes);
+                        x.port = random.int(u16);
+                        x.flow = random.int(u32);
+                        x.interface = .{ .index = random.int(u32) };
+                    },
+                };
+                _ = h3.move(address) catch {};
+            }
+        }
+    }
+}

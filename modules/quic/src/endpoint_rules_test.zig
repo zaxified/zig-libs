@@ -417,6 +417,23 @@ test "endpoint: a configuration nobody can work with is refused at the start" {
 
 // ── tokens ──────────────────────────────────────────────────────────────────
 
+test "endpoint: what a client sends with the token of a Retry is not counted as unproved, nor the refusal it hears" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    r.t.policy = wait;
+    const e = r.server();
+    _ = try r.t.connect(0, .{});
+    // Long enough for the client to send its second first datagram again.
+    try r.t.run(3 * second);
+    try testing.expectEqual(@as(u64, 1), e.stats().retries);
+    try testing.expectEqual(@as(u64, 1200), e.stats().unproved_octets_received);
+    const id: endpoint.WaitingId = .{ .index = 0, .generation = 0 };
+    try testing.expect(e.incoming(id).?.validated == .retry);
+    const sent = e.stats().unproved_octets_sent;
+    _ = e.refuse(r.t.now, id, &r.reply).?;
+    try testing.expectEqual(sent, e.stats().unproved_octets_sent);
+}
+
 test "endpoint: above the first limit a client comes in with a Retry only" {
     var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
     defer r.deinit();
@@ -431,6 +448,8 @@ test "endpoint: above the first limit a client comes in with a Retry only" {
     try r.t.run(second);
     try testing.expectEqual(End.done, r.t.ends.items[c]);
     try testing.expectEqual(@as(u64, 2), e.stats().retries);
+    // Unproved for good are the two datagrams that were answered with a Retry, and nothing of what came since.
+    try testing.expectEqual(@as(u64, 2400), e.stats().unproved_octets_received);
     // From another address that token says nothing.
     const sent = try r.initial(.{ .token = true });
     const o = r.hit(e, from(1), sent).?.reply;
@@ -496,6 +515,17 @@ test "endpoint: 0-RTT is found in a datagram as its connection reads it" {
         try testing.expectEqual(@as(u64, 1 + k), e.stats().dropped_early);
         try testing.expectEqual(@as(u64, 1 + k), c.stats.dropped_early);
     }
+}
+
+test "endpoint: a handshake is counted as established when it has come to its end, and only then" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    for (0..2) |_| _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    try testing.expectEqual(@as(u64, 2), e.stats().established);
+    _ = try e.accept(r.t.now, r.hit(e, from(1), try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 2), e.stats().established);
 }
 
 test "endpoint: a client is given a token that is like no other" {
@@ -939,6 +969,8 @@ test "endpoint: the token of a Retry is good at a worker that did not send it" {
     try testing.expectEqual(@as(u64, 1), one.retries + two.retries);
     try testing.expect(one.retries != one.accepted);
     try testing.expect(one.trials + two.trials >= 1);
+    // Handed over, it is counted once: by neither worker but for what was answered with the Retry.
+    try testing.expectEqual(@as(u64, 1200), one.unproved_octets_received + two.unproved_octets_received);
 }
 
 test "endpoint: a new client is a new client, whatever worker its connection ID names" {
@@ -958,8 +990,11 @@ test "endpoint: a new client is a new client, whatever worker its connection ID 
     try testing.expectEqual(@as(u64, 1), w.e.stats().trials);
     // One octet spoiled, and it is a packet of somebody the other worker may know.
     x[1100] ^= 1;
+    const counted = w.e.stats().unproved_octets_received;
     const o = r.hit(w.e, from(2), r.copy(&x)).?.other_worker;
     try testing.expectEqual(@as(u8, 1), o.worker);
+    // The other worker counts it, not this one too.
+    try testing.expectEqual(counted, w.e.stats().unproved_octets_received);
     try testing.expect(o.batch.handed and o.batch.bytes.len == 1200 and o.batch.at == 0);
     // As it came: the trial was made on a copy.
     try testing.expectEqualSlices(u8, &x, o.batch.bytes);
@@ -1085,6 +1120,27 @@ test "endpoint: how long an Initial may be that is tried, and one that is kept" 
     const known = e.stats().dropped_unknown;
     try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]) == null);
     try testing.expectEqual(known + 1, e.stats().dropped_unknown);
+}
+
+test "endpoint: what is for a connection that is here or elsewhere is not counted as unproved" {
+    var r: Rig = try .init(.{ .workers = 2 });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    const e = w.e;
+    const other = r.t.hosts[0].workers[1].cfg.worker ^ w.cfg.cid_mask;
+    var name: [8]u8 = @splat(0x5a);
+    name[0] = other;
+    // A Handshake packet for a connection of the other worker.
+    @memset(&r.a, 0);
+    const x = try packet.writeLong(&r.a, .{ .version = .v1, .type = .handshake, .dcid = &name, .scid = "", .pn = 0, .pn_len = 1 });
+    try packet.setLength(&r.a, x, 100);
+    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]).? == .other_worker);
+    try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_received);
+    // A datagram too short to name any connection is counted.
+    @memset(r.a[0..5], 0x40);
+    try testing.expect(r.hit(e, from(1), r.a[0..5]) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_malformed);
+    try testing.expect(e.stats().unproved_octets_received > 0);
 }
 
 // ── connection IDs ──────────────────────────────────────────────────────────

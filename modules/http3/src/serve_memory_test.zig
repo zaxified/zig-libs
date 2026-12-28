@@ -50,6 +50,11 @@ fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
     }
 }
 
+/// More than a connection that asked for little holds, and far less than one with bodies nobody has read.
+const connection_kept = 50_000;
+/// A handler that stands, of a request with a body.
+const handler_kept = 10_000;
+
 /// Its credit for all answers is a drop, so what was written stays with the server.
 const stingy: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 } };
 
@@ -414,6 +419,124 @@ test "max_memory: what a closed upload held is free although its handler has not
         whole += @intFromBool(v.calls[0].end == .whole);
     }
     try testing.expectEqual(24 - t.transport.memory_closed, whole);
+}
+
+// Waves of clients send bodies nobody reads yet, close at once and come back as new ones, beside an honest upload and an
+// honest reader that takes nothing yet. Their handlers stand. What the clients sent and nobody will read is given back in
+// the turn in which the server hears of the close (`at_once`), and not only when no handler has anything of the
+// connection any more, or once it has drained.
+fn closedClients(comptime at_once: bool) !void {
+    const waves = 4;
+    const crowd = 4;
+    go_on.store(false, .release);
+    defer go_on.store(true, .release);
+    var o = options(16 * mib);
+    o.http.max_body_bytes = mib;
+    o.http.stream_request = struct {
+        fn f(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+            return true;
+        }
+    }.f;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    defer go_on.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+    errdefer std.debug.print("{any}\n", .{s.stats()});
+    var upload = [_]Call{.{ .fields = h.request("POST", "/hold"), .upload = 90_000, .hold_end = true }};
+    var download = [_]Call{.{ .fields = h.request("GET", "/large"), .appetite = 0 }};
+    var uploader: Visit = .{ .client = &c, .remote = s.address(), .calls = &upload, .stay = true };
+    var reader: Visit = .{ .client = &c, .remote = s.address(), .calls = &download, .stay = true };
+    defer uploader.deinit();
+    defer reader.deinit();
+    try c.send(&uploader);
+    try c.send(&reader);
+    try h.wait(&s, struct {
+        fn f(x: *serve.Server) bool {
+            return x.stats().requests == 2;
+        }
+    }.f);
+    try h.io.sleep(.fromMilliseconds(200), .awake);
+    const before = s.stats().transport.memory_held;
+    var bad: [waves][crowd][2]Call = @splat(@splat(@splat(.{ .fields = h.request("POST", "/hold"), .upload = 400_000, .hold_end = true })));
+    var visits: [waves][crowd]Visit = undefined;
+    // The server's probe timeout has the peer's `max_ack_delay` in it: these connections drain for most of a minute, far
+    // longer than what is waited for below.
+    const config: quic.connection.Config = .{ .max_ack_delay_ms = 16_000, .keep_alive_ms = 200 };
+    for (&visits, &bad) |*wave, *calls| for (wave, calls) |*v, *x| {
+        v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    };
+    defer for (&visits) |*wave| for (wave) |*v| v.deinit();
+    const Held = struct { s: *serve.Server, bound: u64 };
+    for (&visits) |*wave| {
+        const empty = s.stats().transport.memory_held;
+        for (wave) |*v| try c.send(v);
+        // Until much of what they send is held.
+        try h.wait(Held{ .s = &s, .bound = empty + crowd * 150_000 }, struct {
+            fn f(x: Held) bool {
+                return x.s.stats().transport.memory_held >= x.bound;
+            }
+        }.f);
+        for (wave) |*v| c.quit(v);
+        for (wave) |*v| try c.join(v);
+        if (!at_once) continue;
+        // Of each the connection and its two handlers.
+        h.wait(Held{ .s = &s, .bound = empty + crowd * (connection_kept + 2 * handler_kept) }, struct {
+            fn f(x: Held) bool {
+                return x.s.stats().transport.memory_held <= x.bound;
+            }
+        }.f) catch |err| {
+            std.debug.print("before the wave {d}, bound {d}\n", .{ empty, empty + crowd * (connection_kept + 2 * handler_kept) });
+            return err;
+        };
+        if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("closed, handlers standing: {d} more than before the wave\n", .{s.stats().transport.memory_held -| empty});
+    }
+    const full = s.stats().transport.memory_held;
+    go_on.store(true, .release);
+    // What stays of each is the connection itself.
+    const bound = before + waves * crowd * connection_kept;
+    h.wait(Held{ .s = &s, .bound = bound }, struct {
+        fn f(x: Held) bool {
+            const now = x.s.stats();
+            return now.running == 1 and now.transport.memory_held <= x.bound;
+        }
+    }.f) catch |err| {
+        std.debug.print("before {d}, full {d}, bound {d}\n", .{ before, full, bound });
+        return err;
+    };
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{d} closed clients: held {d} before them, {d} while their handlers stood, then {d}\n", .{ waves * crowd, before, full, s.stats().transport.memory_held });
+    // The honest ones are still there, and are served.
+    try testing.expectEqual(@as(u64, 0), s.stats().transport.memory_closed);
+    try testing.expect(!uploader.over() and !reader.over());
+    c.change(&uploader, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[0].hold_end = false;
+        }
+    }.f);
+    c.change(&reader, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[0].appetite = std.math.maxInt(usize);
+        }
+    }.f);
+    for ([_]*Visit{ &uploader, &reader }) |v| try c.until(v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.calls[0].end != .open;
+        }
+    }.f);
+    try upload[0].status("200");
+    try testing.expectEqualStrings("90000", upload[0].body.items);
+    try download[0].status("200");
+    try testing.expectEqual(@as(usize, large), download[0].body.items.len);
+}
+
+test "max_memory: of clients that have closed, what was left unread is free as soon as their handlers return" {
+    try closedClients(false);
+}
+
+test "max_memory: of clients that have closed, what was left unread is free at once, while their handlers stand" {
+    try closedClients(true);
 }
 
 test "max_memory: datagrams nobody reads keep to the ceiling, and nobody is closed for them" {
@@ -1094,6 +1217,22 @@ test "what a handler may leave and will take counts for all until it has a threa
     }
 }
 
+test "a handler the dispatcher does not take leaves nothing laid aside for it" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        x.shared.allowance.store(8 * mib, .monotonic);
+        r.tasks.full = 1;
+        _ = try r.request(&to("/ok"), true);
+        try r.run();
+        try testing.expectEqual(@as(u32, 1), r.tasks.refused);
+        try testing.expectEqual(@as(usize, 0), x.shared.soon.load(.monotonic));
+        try r.empty();
+    }
+}
+
 const Late = struct {
     var go: std.atomic.Value(u32) = .init(0);
     var began: std.atomic.Value(u32) = .init(0);
@@ -1232,4 +1371,57 @@ test "max_memory: idle connections until new ones are refused, then each asks fo
     }
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a page of {d} octets for each of them, all at once: at most {d} seen\n", .{ large, most });
     try testing.expectEqual(@as(u64, 0), s.stats().transport.memory_closed);
+}
+
+test "max_memory: what a client left unread is free when it closes, while its handlers stand and its connection drains" {
+    const crowd = 4;
+    go_on.store(false, .release);
+    defer go_on.store(true, .release);
+    var o = options(16 * mib);
+    o.http.max_body_bytes = mib;
+    o.http.stream_request = struct {
+        fn f(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+            return true;
+        }
+    }.f;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    defer go_on.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+    errdefer std.debug.print("{any}\n", .{s.stats()});
+    // The server's probe timeout has the client's `max_ack_delay` in it: these drain for far longer than is waited for below.
+    const config: quic.connection.Config = .{ .max_ack_delay_ms = 16_000 };
+    var calls: [crowd][2]Call = @splat(@splat(.{ .fields = h.request("POST", "/hold"), .upload = 400_000, .hold_end = true }));
+    var visits: [crowd]Visit = undefined;
+    for (&visits, &calls) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    defer for (&visits) |*v| v.deinit();
+    for (&visits) |*v| try c.send(v);
+    const Seen = struct { s: *serve.Server, bound: u64 };
+    try h.wait(Seen{ .s = &s, .bound = crowd * 200_000 }, struct {
+        fn f(x: Seen) bool {
+            const now = x.s.stats();
+            return now.running == 2 * crowd and now.transport.memory_held >= x.bound;
+        }
+    }.f);
+    const full = s.stats().transport.memory_held;
+    for (&visits) |*v| c.quit(v);
+    for (&visits) |*v| try c.join(v);
+    // The connections, and what their handlers have for themselves.
+    const kept = crowd * 100_000;
+    h.wait(Seen{ .s = &s, .bound = kept }, struct {
+        fn f(x: Seen) bool {
+            return x.s.stats().transport.memory_held <= x.bound;
+        }
+    }.f) catch |err| {
+        std.debug.print("full {d}, then {d}\n", .{ full, s.stats().transport.memory_held });
+        return err;
+    };
+    const t = s.stats();
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{d} clients that closed: held {d} before, {d} after\n", .{ crowd, full, t.transport.memory_held });
+    // All of them are still there.
+    try testing.expectEqual(@as(@TypeOf(t.running), 2 * crowd), t.running);
+    try testing.expectEqual(@as(u64, 0), t.transport.memory_closed);
 }

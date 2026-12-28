@@ -229,8 +229,26 @@ test "a request over another protocol has no figures" {
     try testing.expect(std.mem.find(u8, got.raw, "none") != null);
 }
 
+const Waits = enum { answer, body };
+
+/// Turns until the only handler waits for the client, or its request is over. A thread may be slow, also to wait again after
+/// somebody woke all that wait, and time stands meanwhile.
+fn settle(r: *Rig(StreamsTransport), what: Waits) !void {
+    const c = &r.conn;
+    const w: harness.Watchdog = .start();
+    while (true) {
+        try r.within(&w);
+        for (0..20) |_| _ = try r.turn();
+        c.gate.lock();
+        defer c.gate.unlock();
+        if (c.outs.items.len == 0) return;
+        const o = c.outs.items[0];
+        if (o.over or if (what == .body) o.awaits else o.room_wanted) return;
+    }
+}
+
 /// The fake time at which the owner gave the only stream up, with or without somebody who asks all along.
-fn givenUpAt(comptime what: enum { answer, body }, asking: bool) !u64 {
+fn givenUpAt(comptime what: Waits, asking: bool) !u64 {
     var p: Probe = .{};
     var r: Rig(StreamsTransport) = undefined;
     var o = options(StreamsTransport, &p);
@@ -245,15 +263,18 @@ fn givenUpAt(comptime what: enum { answer, body }, asking: bool) !u64 {
         .answer => try r.request(&get("/big"), true),
         .body => try r.request(&post("/read"), false),
     };
+    r.h.tick = 0;
     try r.until(&p.entered, 1);
     const c = &r.conn;
+    try settle(&r, what);
+    // The client has all it gives credit for.
     for (0..200) |_| _ = try r.turn();
     const began = r.h.now;
     var asked: ?u32 = null;
     for (0..200) |_| {
         r.h.now += second;
         if (asking and asked == null) asked = c.askInfo();
-        for (0..20) |_| _ = try r.turn();
+        try settle(&r, what);
         if (asked) |n| if (c.takeInfo(n) != .wait) {
             asked = null;
         };

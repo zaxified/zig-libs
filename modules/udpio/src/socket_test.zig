@@ -14,6 +14,7 @@ const net = Io.net;
 const IpAddress = net.IpAddress;
 const root = @import("root.zig");
 const Socket = root.Socket;
+const ReceiveFault = @import("socket.zig").ReceiveFault;
 
 const io = testing.io;
 
@@ -491,6 +492,8 @@ test "every send errno has its error" {
         .{ .NONET, error.NetworkUnreachable },
         .{ .NODEV, error.NetworkUnreachable },
         .{ .CONNREFUSED, error.ConnectionRefused },
+        .{ .NOPROTOOPT, error.ProtocolError },
+        .{ .PROTO, error.ProtocolError },
         .{ .NOBUFS, error.SystemResources },
         .{ .NOMEM, error.SystemResources },
         .{ .BADMSG, error.Unexpected },
@@ -836,6 +839,63 @@ test "a connected socket reports the peer's ICMP refusal by name" {
     try s.send(io, .{ .to = &dead, .data = "x" });
     try io.sleep(.fromMilliseconds(20), .awake);
     try testing.expectError(error.ConnectionRefused, s.send(io, .{ .to = &dead, .data = "x" }));
+}
+
+test "every receive errno of an ICMP report has its error" {
+    var s = try bind(ip4(1, 0), .{});
+    defer s.close(io);
+    var area: Area(1, 64) = .{};
+    for ([_]struct { linux.E, anyerror }{
+        .{ .CONNREFUSED, error.ConnectionRefused },
+        .{ .ACCES, error.AccessDenied },
+        .{ .HOSTUNREACH, error.HostUnreachable },
+        .{ .HOSTDOWN, error.HostUnreachable },
+        .{ .NETUNREACH, error.NetworkUnreachable },
+        .{ .NONET, error.NetworkUnreachable },
+        .{ .MSGSIZE, error.MessageOversize },
+        .{ .NOPROTOOPT, error.ProtocolError },
+        .{ .PROTO, error.ProtocolError },
+        .{ .NETDOWN, error.NetworkDown },
+        .{ .NOBUFS, error.SystemResources },
+        .{ .NOMEM, error.SystemResources },
+        .{ .BADMSG, error.Unexpected },
+    }) |case| {
+        var fault: ReceiveFault = .{ .errno = case[0] };
+        s.receive_fault = &fault;
+        try testing.expectError(case[1], s.tryReceive(area.batch()));
+        fault.count = 1;
+        s.own_wait = true;
+        try testing.expectError(case[1], s.receive(io, area.batch(), patience));
+    }
+}
+
+test "error queue: a failure after entries were taken returns them" {
+    var gone = try bind(ip4(1, 0), .{});
+    const dead = gone.address();
+    gone.close(io);
+    var tx = try bind(ip4(1, 0), .{ .recv_errors = true });
+    defer tx.close(io);
+    var out: [4]root.Queued = undefined;
+    var errors: [4]root.QueuedError = undefined;
+    for ([_]bool{ false, true }) |only_errors| {
+        for (0..2) |_| try tx.send(io, .{ .to = &dead, .data = "x" });
+        try io.sleep(.fromMilliseconds(20), .awake);
+        var fault: ReceiveFault = .{ .errno = .NOMEM, .after = 1 };
+        tx.receive_fault = &fault;
+        // One entry, then the failure: the entry comes back.
+        const first = if (only_errors) (try tx.takeErrors(&errors)).len else (try tx.takeQueued(&out)).len;
+        try testing.expectEqual(@as(usize, 1), first);
+        try testing.expectEqual(@as(u16, 0), fault.count);
+        // Nothing taken yet: the failure is the answer, and the entry stays.
+        fault.count = 1;
+        if (only_errors)
+            try testing.expectError(error.SystemResources, tx.takeErrors(&errors))
+        else
+            try testing.expectError(error.SystemResources, tx.takeQueued(&out));
+        const rest = if (only_errors) (try tx.takeErrors(&errors)).len else (try tx.takeQueued(&out)).len;
+        try testing.expectEqual(@as(usize, 1), rest);
+        tx.receive_fault = null;
+    }
 }
 
 // ── wrap ────────────────────────────────────────────────────────────────────
