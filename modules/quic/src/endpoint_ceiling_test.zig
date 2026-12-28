@@ -963,6 +963,24 @@ test "ceiling: a worker that is late closes nobody before all that waited had th
     };
 }
 
+test "ceiling: a worker that looks many times in a millisecond waits no longer than one that looks once" {
+    const top = 8 * mib;
+    const step = 200 * std.time.ns_per_us;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    try connected(&r, 3);
+    const parts: [2]quic.Connection.Beside = @splat(unread(300 << 10));
+    fill(e, &shared, top, &parts, 0, 400 << 10);
+    for (0..10 * ms / step) |i| {
+        look(e, r.t.now + i * step);
+        try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    }
+    look(e, r.t.now + 10 * ms);
+    try testing.expect(e.stats().memory_closed > 0);
+}
+
 test "ceiling: what comes while the worker is not there is taken in before anybody is closed" {
     const top = 8 * mib;
     var shared: Ceiling.Shared = .{};
