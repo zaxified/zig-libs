@@ -2040,6 +2040,32 @@ pub fn build(b: *std.Build) void {
         check_ctgrind.dependOn(&cexe.step);
     }
     test_step.dependOn(check_ctgrind);
+
+    // ── BINSEC harness ──────────────────────────────────────────────────
+    //
+    // `zig build binsec` puts `scripts/checks/binsec_harness.zig` into
+    // `<prefix>/binsec/`; `scripts/checks/binsec.sh` analyses it. One program
+    // over several modules, so it takes them from `mods`. `check-binsec`, part
+    // of `check-ctgrind`, only compiles it, as a rot guard.
+    const binsec = b.step("binsec", "Build the BINSEC harness into <prefix>/binsec/ (run it with scripts/checks/binsec.sh)");
+    const check_binsec = b.step("check-binsec", "Compile the BINSEC harness (a guard against rot)");
+    if (ctgrind_only.len == 0) check_ctgrind.dependOn(check_binsec);
+    for ([_]bool{ false, true }) |guard| {
+        const bmod = b.createModule(.{
+            .root_source_file = b.path("scripts/checks/binsec_harness.zig"),
+            .target = target,
+            .optimize = if (guard) .debug else optimize,
+            // The analysis starts from symbol names.
+            .strip = false,
+        });
+        for ([_][]const u8{ "aesct", "b64ct", "chachapoly", "falcon", "hqc" }) |dep| bmod.addImport(dep, mods.get(dep).?);
+        const exe = b.addExecutable(.{ .name = if (guard) "check-binsec" else "binsec-harness", .root_module = bmod, .use_llvm = use_llvm });
+        if (guard) {
+            check_binsec.dependOn(&exe.step);
+        } else {
+            binsec.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "binsec" } } }).step);
+        }
+    }
 }
 
 // ── Repo gates (Zig 0.17) ───────────────────────────────────────────────
