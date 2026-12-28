@@ -560,6 +560,8 @@ if [[ "$compiler" == zig-fast ]]; then
 fi
 if [[ "$mode" == lane && "$rc" == 0 && "$has_filter" == 0 ]] && grep -aqE "run test .*\([0-9]+ total\)" "$counts" 2>/dev/null; then
     dark_tests=$("$REPO_ROOT/scripts/lib/dark-tests.sh" --summary "$counts" "$module" 2>&1) && dark_tests="" || final_rc=1
+    # The suite of a large module runs in parts, and a part from the cache prints no count.
+    [[ -n "$dark_tests" && "$fresh" == 0 ]] && dark_tests+=$'\n(parts that came from the cache are not counted: repeat with --fresh before looking for a file nobody references)'
 fi
 [[ "$example_rc" != 0 ]] && final_rc=1
 fuzz_block=""

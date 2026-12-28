@@ -791,7 +791,12 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
     var turned_away: usize = 0;
     while (left != 0) : (visits += 1) {
         // How often it is refused is up to the others.
-        try testing.expect(visits - turned_away < 40 and began.durationTo(std.Io.Clock.awake.now(h.io)).toSeconds() < 15);
+        const so_far = began.durationTo(std.Io.Clock.awake.now(h.io)).toMilliseconds();
+        // 26 visits and 3 s as a rule. The time only ends a page that never comes through.
+        if (visits - turned_away >= 40 or so_far >= 60_000) {
+            std.debug.print("{d} of 100 left after {d} visits, {d} of them refused, and {d} ms, {any}\n", .{ left, visits, turned_away, so_far, s.stats() });
+            return error.PageNeverWhole;
+        }
         var page: [100]Call = @splat(.{ .fields = h.request("GET", "/ok") });
         var v: Visit = .{ .client = &browser, .remote = s.address(), .calls = page[0..left] };
         defer v.deinit();
