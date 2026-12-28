@@ -380,7 +380,7 @@ pub const Traffic = struct {
     /// those not yet decided about, the bound on handshakes under way, or a stop. It counts what
     /// arrived, not clients: one that keeps trying is counted each time.
     no_room: u64 = 0,
-    /// With `Connections.max_memory`: octets held now (not a sum over time, the only one here that goes down too), first datagrams of
+    /// With `Connections.max_memory`: octets held at the last turn of each worker (not a sum over time, the only one here that goes down too), first datagrams of
     /// new clients turned away for it, and connections closed for it.
     memory_held: u64 = 0,
     memory_refused: u64 = 0,

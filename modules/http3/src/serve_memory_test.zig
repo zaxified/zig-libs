@@ -690,23 +690,41 @@ test "a handler takes what the server reckons with, with a small response buffer
                 return x.calls[0].end != .open;
             }
         }.f);
-        try h.io.sleep(.fromMilliseconds(50), .awake);
-        const before = s.stats().transport.memory_held;
+        // The first request is over at the server too, and what it held has gone.
+        const Rest = struct { s: *serve.Server, last: u64 = 0, same: u32 = 0 };
+        var rest: Rest = .{ .s = &s };
+        try h.wait(&rest, struct {
+            fn f(x: *Rest) bool {
+                const now = x.s.stats();
+                x.same = if (now.running == 0 and now.transport.memory_held == x.last) x.same + 1 else 0;
+                x.last = now.transport.memory_held;
+                return x.same == 20;
+            }
+        }.f);
+        const before = rest.last;
         c.change(&v, {}, struct {
             fn f(_: void, x: *Visit) void {
                 for (x.calls[1..]) |*y| y.go = true;
             }
         }.f);
-        try h.wait(&s, struct {
-            fn f(x: *serve.Server) bool {
-                return x.stats().running == 8;
+        const said = server.handlerOwn(buffer);
+        // `memory_held` is what the worker saw in its last turn, and once all handlers stand there is none: a datagram that is
+        // nobody's gives it one.
+        const nudge = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(h.io, .{ .mode = .dgram });
+        defer nudge.close(h.io);
+        const Each = struct { s: *serve.Server, nudge: *const std.Io.net.Socket, before: u64, least: u64, most: u64, each: u64 = 0 };
+        var own: Each = .{ .s = &s, .nudge = &nudge, .before = before, .least = said * 3 / 4, .most = said + said / 4 + 3000 };
+        const reached = h.wait(&own, struct {
+            fn f(y: *Each) bool {
+                const server_at: std.Io.net.IpAddress = .{ .ip4 = .loopback(y.s.address().getPort()) };
+                y.nudge.send(h.io, &server_at, "x") catch {};
+                const now = y.s.stats();
+                y.each = (now.transport.memory_held -| y.before) / 8;
+                return now.running == 8 and y.each > y.least and y.each < y.most;
             }
         }.f);
-        try h.io.sleep(.fromMilliseconds(50), .awake);
-        const each = (s.stats().transport.memory_held - before) / 8;
-        const said = server.handlerOwn(buffer);
-        if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a handler with a buffer of {d}: {d} with its request, reckoned {d}\n", .{ buffer, each, said });
-        try testing.expect(each > said * 3 / 4 and each < said + said / 4 + 3000);
+        if (testkit.getEnv("HTTP3_STATS") != null or std.meta.isError(reached)) std.debug.print("a handler with a buffer of {d}: {d} with its request, reckoned {d}\n", .{ buffer, own.each, said });
+        try reached;
         go_on.store(true, .release);
         try c.until(&v, {}, struct {
             fn f(_: void, x: *Visit) bool {
