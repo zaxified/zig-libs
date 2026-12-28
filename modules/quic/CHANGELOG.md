@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix**, `quic.Connection`: the closing and the draining period last 10 s at most (`quic.connection.closing_most`). They were three probe timeouts whatever those were, and a client that announced a `max_ack_delay` of 16,383 ms and closed kept its state and its place in `max_connections` for 49 s. RFC 9000 §10.2 says SHOULD; SPEC names the departure.
+- **2026-12-28** — **Fix**, `quic.Connection`: one that was over before its handshake was confirmed kept its TLS object, 17 KB of a server, until `deinit`, three probe timeouts later, and it counted against a `Config.ceiling`. It goes with the next `transmit` now. What `signatureRequest` gave out stays until `deinit`; `alpn` is empty then if the handshake was not done.
 - **2026-12-28** — **Fix**, `quic.Connection.close`: after `Event.closed` was taken it did nothing, so what a peer that had closed left unread stayed until `deinit`, three probe timeouts later, and against a `Config.ceiling` other connections were closed for it. It now frees streams, borrowed pieces and received datagrams, without a packet or an event.
 - **2026-12-27** — Tests only: the simulation counted octets to an address as too many when the answer that proved it had come from another one. The endpoint was right (RFC 9000 §8.2.3).
 - **2026-12-27** — **The ceiling (not yet released) closes nobody for less than a 32nd of it (`Ceiling.closes_from`), nor while what is too much goes down by itself.** Before, uploads were closed for octets that were on their way back. The first closing comes 3 to 10 ms after the ceiling was passed; `nextTimeout` names that moment.

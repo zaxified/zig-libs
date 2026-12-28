@@ -943,12 +943,15 @@ fn handlersHold(gone: bool) !void {
     var bad: [6]Visit = undefined;
     for (&bad, &calls) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true };
     defer for (&bad) |*v| v.deinit();
-    for (&bad, 0..) |*v, i| {
+    for (&bad) |*v| {
+        const before = running.load(.monotonic);
         try c.send(v);
-        for (0..200) |_| {
-            if (running.load(.monotonic) > i) break;
-            try h.io.sleep(.fromMilliseconds(5), .awake);
-        }
+        // It has a handler, or is rejected, closed or not let in.
+        try c.until(v, before, struct {
+            fn f(n: u32, x: *Visit) bool {
+                return running.load(.monotonic) > n or x.over() or x.calls[0].end != .open;
+            }
+        }.f);
         if (gone) c.quit(v);
     }
     try h.io.sleep(.fromMilliseconds(700), .awake);
@@ -965,8 +968,12 @@ fn handlersHold(gone: bool) !void {
         try testing.expect(t.memory_refused != 0);
         try testing.expect(t.memory_closed <= 1);
     } else {
-        // To close who has a handler would free nothing. An upload that is just being collected goes for what it has brought itself.
-        try testing.expectEqual(@as(u64, bad.len), running.load(.monotonic) + t.memory_closed + t.memory_refused);
+        // To close who has a handler would free nothing. An upload that is just being collected goes for what it has brought itself,
+        // and who comes too late is not let in; `memory_refused` counts his datagrams.
+        var away: usize = 0;
+        for (&bad) |*v| away += @intFromBool(v.over());
+        try testing.expectEqual(bad.len, running.load(.monotonic) + away);
+        try testing.expect(t.memory_closed <= away);
         try testing.expect(t.memory_held <= o.connections.max_memory / 32 * 33);
     }
     for (&idle) |*v| try testing.expect(!v.over());

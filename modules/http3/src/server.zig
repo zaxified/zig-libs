@@ -1768,6 +1768,7 @@ pub fn ServerConnection(comptime T: type) type {
                         job.owed += n;
                         c.unread_total += n;
                     }
+                    c.makePlace(job, n);
                     // False is for more octets than declared, which the session does not hand out.
                     if (!Core.takeBody(c, job, scratch[0..n])) c.fail(o, code.message_error);
                     if (job.over_cap) c.dispatch_due = true;
@@ -1775,6 +1776,20 @@ pub fn ServerConnection(comptime T: type) type {
                 }
             }
             return any;
+        }
+
+        /// Under a ceiling: for `n` more octets of a body. Left to itself its buffer doubles, at once and whatever is free, by up to half
+        /// of `max_body_bytes`. Now by a quarter of the allowance, and by an eighth of itself at least, which keeps the copying short.
+        fn makePlace(c: *Self, job: *mux.Job, n: usize) void {
+            const all = c.opts.ceiling orelse return;
+            const list = &job.body;
+            // Nothing is added to one that is given up, or that its handler reads whole already.
+            if (job.rst or job.over_cap or job.dispatched and !job.streaming) return;
+            if (list.unusedCapacitySlice().len >= n) return;
+            const free: usize = std.math.lossyCast(usize, all.allowance.load(.monotonic) / 4);
+            const more = @max(n, list.capacity / 8, @min(list.capacity, free));
+            // Without memory for it the body is given up where the octets are added.
+            wipe.growTo(c.gpa, list, list.items.len +| more) catch {};
         }
 
         /// How many body octets of `o` have a place.

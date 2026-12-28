@@ -579,17 +579,19 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 | `handshaking` | `init` | TLS done: `connected`; 10 s (`handshake_timeout_ms`): `finished` |
 | `connected` | the peer is authenticated | client: HANDSHAKE_DONE; server: at once (RFC 9001 §4.1.2): `confirmed` |
 | `confirmed` | Initial and Handshake keys gone, TLS freed | — |
-| `closing` | `close`, or a fault found here | three PTO after the first call that has a time: `finished`; the peer's close: `draining` |
-| `draining` | the peer's close, a stateless reset | three PTO: `finished`. Sends nothing |
+| `closing` | `close`, or a fault found here | three PTO after the first call that has a time, 10 s at most: `finished`; the peer's close: `draining` |
+| `draining` | the peer's close, a stateless reset | three PTO, 10 s at most: `finished`. Sends nothing |
 | `finished` | the end; idle, handshake timeout and Version Negotiation come here directly | `deinit` |
 
 - Closing sends one CONNECTION_CLOSE at every level it has keys for, in one datagram, and again for the 1st, 2nd,
   4th, 8th … packet that comes (RFC 9000 §10.2.1). It counts against the amplification limit like all else, needs no
   memory, and closing ends in time even when it could never be sent. An application's close is APPLICATION_ERROR
   (0x0c) without a reason below 1-RTT (§10.2.3).
+- **A departure from RFC 9000 §10.2:** the closing and the draining period SHOULD last three PTO at least, and here they last no longer than 10 s (`closing_most`). The peer has a say in the PTO, by its `max_ack_delay` (up to 16.4 s) and by
+  how late it acknowledges, and all that time it has 7.6 KB of state and a place in `max_connections` of an owner it no longer needs. Three PTO are longer than 10 s only with a PTO above 3.3 s. What comes later than that gets a stateless reset.
 - Idle: the smaller of both ends' timeouts, at least three PTO, from the last packet received or the first
   ack-eliciting one sent after it. `keep_alive_ms` sends a PING.
-- TLS objects are freed when the handshake is confirmed. What comes in CRYPTO frames of 1-RTT packets afterwards is
+- TLS objects are freed when the handshake is confirmed, or with the first `transmit` after the connection is over, unless a signature is still asked for. What comes in CRYPTO frames of 1-RTT packets afterwards is
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read
   offset is acknowledged and nothing more. A client **with** a session cache keeps its TLS object to its end.

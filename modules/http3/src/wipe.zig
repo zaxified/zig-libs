@@ -27,7 +27,11 @@ inline fn store(comptime n: usize, at: [*]u8) void {
 pub fn ensureUnused(gpa: std.mem.Allocator, list: *std.ArrayList(u8), n: usize) std.mem.Allocator.Error!void {
     if (list.unusedCapacitySlice().len >= n) return;
     const need = std.math.add(usize, list.items.len, n) catch return error.OutOfMemory;
-    const cap = @max(need, list.capacity *| 2);
+    try growTo(gpa, list, @max(need, list.capacity *| 2));
+}
+
+/// The same for a capacity of `cap` octets, no less than what is there.
+pub fn growTo(gpa: std.mem.Allocator, list: *std.ArrayList(u8), cap: usize) std.mem.Allocator.Error!void {
     const new = try gpa.alloc(u8, cap);
     const len = list.items.len;
     @memcpy(new[0..len], list.items);
