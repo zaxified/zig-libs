@@ -449,6 +449,106 @@ test "ceiling: when the handler of a request that was given up returns, the next
     }
 }
 
+/// The owner is there until it says that it sleeps.
+fn untilAsleep(r: anytype) !void {
+    for (0..1000) |_| {
+        if (r.drive() != .again) return;
+    }
+    return error.NeverSleeps;
+}
+
+/// An answer that began past the ceiling, whose handler has returned and of which the client takes no more, and a request that
+/// waits for it.
+fn heldUp(r: anytype, x: *Stand, write_timeout: u64) !StreamId {
+    const T = @TypeOf(r.h.pair.server);
+    var o = x.options();
+    o.write_timeout = write_timeout;
+    try r.init(.{ .options = o, .client = .{ .stuck_reader = 0, .body_timeout = 0 }, .config = @import("server_state_test.zig").tight(T) });
+    errdefer r.deinit();
+    still(r);
+    r.h.end(.client).read = false;
+    x.free(0);
+    const id = try r.request(&to("/big"), true);
+    try r.run();
+    // There is room for all of it while the handler writes.
+    x.free(plenty);
+    try testing.expect(r.tasks.one());
+    x.free(0);
+    try r.run();
+    try testing.expect(!r.conn.jobs.contains(@backingInt(id)));
+    r.h.now += 2 * second;
+    try testing.expectEqual(@as(usize, 0), try begins(r, 1));
+    try testing.expect(r.conn.find(@backingInt(id)).?.held != 0);
+    return id;
+}
+
+test "ceiling: an answer that is given up lets the next one begin before the owner sleeps" {
+    inline for (both) |T| {
+        var x: Stand = .{};
+        var r: Rig(T) = undefined;
+        const id = try heldUp(&r, &x, 30 * second);
+        defer r.deinit();
+        while (r.conn.find(@backingInt(id))) |o| {
+            if (o.over) break;
+            try testing.expectEqual(@as(usize, 0), r.tasks.queue.items.len);
+            r.h.now = r.conn.nextDeadline() orelse return error.NoClock;
+            try untilAsleep(&r);
+        }
+        try testing.expectEqual(@as(usize, 1), r.tasks.queue.items.len);
+        try done(&r, &x);
+        try r.empty();
+    }
+}
+
+test "ceiling: over a transport that does not tell what the client took, the next one begins when all is given to it" {
+    var x: Stand = .{};
+    var r: Rig(both[1]) = undefined;
+    const id = try heldUp(&r, &x, 0);
+    defer r.deinit();
+    r.h.end(.client).read = true;
+    r.h.end(.client).slow = 1000;
+    for (0..1000) |_| {
+        const waits = if (r.conn.find(@backingInt(id))) |o| o.held != 0 else false;
+        try testing.expectEqual(@as(usize, @intFromBool(!waits)), r.tasks.queue.items.len);
+        if (!waits) break;
+        _ = try r.h.turn();
+        try untilAsleep(&r);
+    } else return error.NeverGiven;
+    try done(&r, &x);
+    try r.empty();
+}
+
+test "ceiling: a request given up late lets the next one begin at once, and one given up early when its second is over" {
+    inline for (both) |T| for ([_]bool{ false, true }) |late| {
+        var x: Stand = .{};
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        still(&r);
+        x.free(0);
+        const id = try r.request(&harness.get, true);
+        try r.run();
+        const began = r.h.now;
+        // It has a thread, and does not return.
+        r.conn.gate.lock();
+        r.conn.countRequest();
+        r.conn.gate.unlock();
+        if (late) r.h.now += 10 * second;
+        try testing.expectEqual(@as(usize, 1), r.tasks.queue.items.len);
+        giveUp(&r, id);
+        try r.run();
+        try testing.expectEqual(@as(usize, @intFromBool(late)), try begins(&r, 1));
+        if (!late) {
+            try testing.expectEqual(@as(?u64, began + second), r.conn.nextDeadline());
+            r.h.now = r.conn.nextDeadline().?;
+            try untilAsleep(&r);
+            try testing.expectEqual(@as(usize, 2), r.tasks.queue.items.len);
+        }
+        try done(&r, &x);
+        try r.empty();
+    };
+}
+
 test "ceiling: who has left something does not begin anew while others wait for a thread" {
     for ([_]u64{ 0, 1 }) |short| {
         var x: Stand = .{};

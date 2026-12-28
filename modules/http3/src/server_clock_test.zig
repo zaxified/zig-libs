@@ -400,27 +400,33 @@ test "body_rate: a handler that has answered and reads on is not left waiting by
     }
 }
 
-test "octets of a request that waits give way to a handler that has answered and reads on" {
-    var x: Hand(StreamsTransport) = .{};
-    var o = x.p.options();
-    o.stream_request = state.always;
-    o.max_unread_stream = 1000;
-    try x.init(o, .{ .max_handlers = 1 });
-    defer x.deinit();
-    const id = try x.open(&postTo("/"));
-    try x.answers(id, "whole", true);
-    x.r.conn.gate.lock();
-    x.r.conn.find(id).?.awaits = true;
-    x.r.conn.gate.unlock();
-    // No handler is left for this one, and it has more than there is a place for.
-    const other = try x.open(&postTo("/"));
-    try x.r.send(@fromBackingInt(other), &@as([2000]u8, @splat('b')), false);
-    try x.after(second);
-    try testing.expect(x.r.conn.find(id).?.over);
-    try ticks(&x.r, @fromBackingInt(other), 58 * second);
-    try testing.expectEqual(@as(?u62, null), x.over(other));
-    try ticks(&x.r, @fromBackingInt(other), 2 * second);
-    try testing.expectEqual(@as(?u62, code.request_rejected), x.over(other));
+test "octets of a request that waits give way to a handler that has answered and is known to read on, and to no other" {
+    // Whether it waits for more of its body is told with a rate only.
+    for ([_]enum { reads, lingers, untold }{ .reads, .lingers, .untold }) |what| {
+        var x: Hand(StreamsTransport) = .{};
+        var o = if (what == .untold) x.p.options() else rated(&x.p);
+        o.stream_request = state.always;
+        o.max_unread_stream = 1000;
+        try x.init(o, .{ .max_handlers = 1 });
+        defer x.deinit();
+        const id = try x.open(&postTo("/"));
+        try x.answers(id, "whole", true);
+        if (what == .reads) x.waits(id);
+        // No handler is left for this one, and it has more than there is a place for.
+        const other = try x.open(&postTo("/"));
+        try x.r.send(@fromBackingInt(other), &@as([2000]u8, @splat('b')), false);
+        try x.after(second);
+        try testing.expect(x.r.conn.find(id).?.over);
+        try testing.expect(x.r.conn.find(other).?.held_back);
+        try ticks(&x.r, @fromBackingInt(other), 58 * second);
+        try testing.expectEqual(@as(?u62, null), x.over(other));
+        try ticks(&x.r, @fromBackingInt(other), 2 * second);
+        try testing.expectEqual(if (what == .reads) @as(?u62, code.request_rejected) else null, x.over(other));
+        try testing.expect(!x.r.conn.jobs.getPtr(id).?.rst);
+        if (what == .reads) continue;
+        try ticks(&x.r, @fromBackingInt(other), 200 * second);
+        try testing.expectEqual(@as(?u62, null), x.over(other));
+    }
 }
 
 test "body_rate: octets at the rate feed who waits for a handler, however late the first of them comes" {

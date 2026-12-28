@@ -1069,12 +1069,13 @@ over a kernel's QUIC sockets has to answer these.
 - **Mutation 2026-12-23, one end of a request** (delta: `Stream.ended` in `session`): 4 mutants, all killed.
 
 - **Mutation 2026-12-28, delta over what HTTP/3 to grade 2 changed** (`server`, `session`, `datagram`, `user_engine`, the
-  clients' datagrams; not the functions of `Driver.loops`): 381 mutants, 366 killed, 15 equivalent or unobservable, none
+  clients' datagrams; not the functions of `Driver.loops`): 385 mutants, 370 killed, 15 equivalent or unobservable, none
   open. The first run left 95 alive. Each of them was read for whether its line is right, which found five defects of the
   server, all in what is not released yet: a client that asks and resets at once got a handler for each request past the
   allowance of `max_memory`; more handlers began at once than there was memory for where answers waited at `max_staged`;
   what the client took before a handler began counted as room made since; a handler that had answered and read on had no
-  clock of `body_rate`; and it was not seen as one that waits when other requests filled the shared window. Seven
+  clock of `body_rate`; and it was not seen as one that waits when other requests filled the shared window. A review of
+  the repairs found that nobody woke the owner for the next request when an answer that held it up was given up. Seven
   conditions that decided nothing are gone, and `server_ceiling_test` and `server_clock_test` hold the rules under a
   ceiling to the octet and the clocks to the nanosecond, with a transport and handlers that do what the test says. Three
   kills of the first run came from a test that fails under load: they were judged anew.

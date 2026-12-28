@@ -1187,6 +1187,8 @@ pub fn ServerConnection(comptime T: type) type {
             Core.dropJob(c, o.id);
             c.giveBack(o.id);
             c.moved = true;
+            // It may have held up the next one, and nothing else brings the owner back for that.
+            if (c.requests_wait) c.look = true;
         }
 
         fn loseJob(c: *Self, o: *Out) void {
@@ -1465,8 +1467,8 @@ pub fn ServerConnection(comptime T: type) type {
         }
 
         /// The next one past the allowance has to wait for it: until the client has its answer, or, when the handler takes its time,
-        /// has all there is of it. One that the client gave up is not over for that: its handler has the time of every other one to
-        /// return, or a client that asks and gives up at once would have as many as there may be.
+        /// has all there is of it. One that is over, given up or answered, is not over for that: its handler has the time of every other
+        /// one to return, or a client that asks and gives up at once would have as many as there may be.
         fn stillPast(c: *Self, q: *const T, o: *const Out) bool {
             if (!o.past) return false;
             if (o.over) return c.jobs.contains(o.id) and c.now -| o.began.? < promise;
@@ -1532,6 +1534,8 @@ pub fn ServerConnection(comptime T: type) type {
                     freed = true;
                 }
             }
+            // The next one may have waited for just these to go.
+            if (freed and c.requests_wait) c.look = true;
             // Who waits has octets staged, so whatever else makes room under a ceiling is found when some of them go.
             if (freed) for (c.outs.items) |o| {
                 if (o.room_wanted and c.room(o) >= @min(min_share, @max(1, c.opts.max_staged_stream))) {
@@ -1936,6 +1940,8 @@ pub fn ServerConnection(comptime T: type) type {
         fn hungry(c: *Self) bool {
             for (c.outs.items) |o| {
                 if (o.read_over or o.more_body) continue;
+                // One that has answered may be done with the request, so only if it says that it waits: it does with `body_rate`.
+                if (o.over and !o.awaits) continue;
                 const job = c.jobs.getPtr(o.id) orelse continue;
                 if (job.dispatched and job.streaming and (job.owed == 0 or o.last_in == c.now)) return true;
             }
