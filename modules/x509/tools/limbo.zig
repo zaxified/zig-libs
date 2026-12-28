@@ -255,8 +255,16 @@ pub fn run(gpa: Allocator, arena: Allocator, io: std.Io, env: *const std.process
         if (j.ns > slowest.ns) slowest = .{ .ns = j.ns, .id = c.id };
         const ok = j.err == null;
         n[@intFromBool(c.accept)][@intFromBool(ok)] += 1;
-        const known = listed.swapRemove(c.id);
-        if ((ok != c.accept) == known) continue;
+        const reason: ?[]const u8 = if (listed.fetchSwapRemove(c.id)) |kv| kv.value else null;
+        const known = reason != null;
+        if ((ok != c.accept) == known) {
+            // A row that claims to do as Go does is held to it.
+            if (reason == null or !std.ascii.endsWithIgnoreCase(reason.?, "as Go")) continue;
+            if (g) |r| if (r.ok == ok) continue;
+            surprises += 1;
+            try w.print("SURPRISE listed \"as Go\", and Go does not\t{s}\tgo: {s}\n", .{ c.id, if (g) |r| (if (r.ok) "ok" else r.msg) else "not asked" });
+            continue;
+        }
         surprises += 1;
         try w.print("SURPRISE {s}\t{s}\t{s}\tgo {s}: {s}\n", .{
             if (known) "listed, but as the suite expects" else if (ok) "accepted" else "rejected",

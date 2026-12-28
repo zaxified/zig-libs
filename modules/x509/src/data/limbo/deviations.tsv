@@ -5,7 +5,7 @@ rfc5280::aki::leaf-missing-aki	the profile rule that an issuer writes authorityK
 rfc5280::ca-empty-subject	an empty CA subject is not refused; it is matched like any other name. As Go
 rfc5280::crl::crlnumber-critical	cRLNumber is not used: only full CRLs are read, a delta CRL is refused
 rfc5280::crl::crlnumber-missing	cRLNumber is not used: only full CRLs are read, a delta CRL is refused
-rfc5280::leaf-ku-keycertsign	a certificate with CA attributes is accepted as a leaf (rfc5280::ca-as-leaf expects that). As Go
+rfc5280::leaf-ku-keycertsign	keyCertSign without cA is not refused in a leaf. As Go
 rfc5280::nc::invalid-dnsname-leading-period	`.example.com` as a dNSName constraint means subdomains only. As Go
 rfc5280::nc::nc-permits-email-domain-rejects-subdomain	a bare rfc822/URI domain constraint covers subdomains too (names.zig module doc). As Go
 rfc5280::nc::nc-permits-uri-host-rejects-subdomain	a bare rfc822/URI domain constraint covers subdomains too (names.zig module doc). As Go
@@ -16,7 +16,7 @@ rfc5280::nc::permitted-self-issued	name constraints also apply to self-issued in
 rfc5280::pc::ica-noncritical-pc	policyConstraints not marked critical is enforced all the same. As Go
 rfc5280::root-non-critical-basic-constraints	criticality of basicConstraints is not checked. As Go
 rfc5280::san::noncritical-with-empty-subject	criticality of subjectAltName is not checked against the subject. As Go
-rfc5280::san::underscore-dns	an underscore in a dNSName matches byte for byte. As Go
+rfc5280::san::underscore-dns	an underscore is allowed in a dNSName label. As Go
 rfc5280::serial::too-long	a zero or long serialNumber is not refused, a negative one is. As Go
 rfc5280::serial::zero	a zero or long serialNumber is not refused, a negative one is. As Go
 rfc5280::ski::intermediate-missing-ski	a missing subjectKeyIdentifier is not refused. As Go

@@ -147,10 +147,11 @@ pub const Options = struct {
 /// Where path building failed (`Options.diagnostics`): the deepest link whose
 /// issuer candidate was rejected, the way OpenSSL reports an error depth and
 /// the failing certificate. Recorded are the failures of a link (signature,
-/// validity, CA checks, revocation, chain length, no issuer found) and, at its
-/// last link, a complete path refused as a whole (pathLen, name constraints,
-/// policy, EKU). The checks of the leaf alone (extension hygiene, hostname)
-/// return their own error and record nothing. The slices borrow the
+/// validity, CA checks, revocation, chain length, no issuer found). When a
+/// complete path was refused as a whole (the leaf's extension hygiene, pathLen,
+/// name constraints, policy, EKU), it is the last link of the first such path,
+/// the one whose error is returned. The host name check returns its own error
+/// and records nothing. The slices borrow the
 /// caller's `chain`/`trust_anchors` buffers. Reset it before reuse.
 pub const Diagnostics = struct {
     /// Position of `subject` in the path being built (0 is the leaf).
@@ -298,13 +299,12 @@ pub const VerifyChainError = error{
 /// basicConstraints/keyUsage as it goes (backtracking over alternate
 /// same-subject-DN candidates on failure — see `buildPath`'s doc comment).
 /// Each path that reaches an anchor gets two more passes:
-/// `checkPathLength` leaf-to-anchor (pathLenConstraint bookkeeping) and
+/// the leaf's extension hygiene and `checkPathLength` leaf-to-anchor, and
 /// `checkNameConstraints`/`policy.check`/`checkExtendedKeyUsage`
 /// anchor-to-leaf (accumulated name constraints, certificate policies, EKU
 /// chaining). One that fails them is backtracked over too; when no path is
-/// left, the error is that of the first one refused here. Then come the
-/// leaf's extension hygiene and `expected_host`, which, if
-/// set, is checked by `hostname.verify`, and the leaf is parsed via
+/// left, the error is that of the first one refused here. Then `expected_host`,
+/// if set, is checked by `hostname.verify`, and the leaf is parsed via
 /// `std.crypto.Certificate.parse` for `VerifiedChain.leaf`.
 ///
 /// A leaf whose algorithm std cannot name (RSASSA-PSS, ML-DSA, SLH-DSA) no longer
@@ -371,13 +371,15 @@ pub fn verifyChainPath(
 const PathCheck = struct {
     /// (name, constraint) comparisons left, over every path tried.
     comparisons: u64,
-    /// Why the first complete path was refused.
-    first_error: ?VerifyChainError = null,
+    /// Policy work done, over every path tried.
+    policy_work: policy.Work = .{},
+    /// The refusal of the first complete path.
+    refused: ?Diagnostics = null,
 };
 
 /// `buildPathMemo` that accepts only a path `checkPath` accepts. When every
-/// complete path is refused, the error is the first one's own, not the
-/// `NoTrustedPath` the search ends with.
+/// complete path is refused, the error (and `Options.diagnostics`) is the first
+/// one's own, not the `NoTrustedPath` the search ends with.
 fn buildCheckedPath(
     gpa: std.mem.Allocator,
     chain: []const CertDer,
@@ -387,14 +389,22 @@ fn buildCheckedPath(
     memo: *Memo,
 ) VerifyChainError![]PathEntry {
     var pc: PathCheck = .{ .comparisons = opts.max_constraint_comparisons };
-    return buildPathMemo(gpa, chain, trust_anchors, opts, checks, memo, &pc) catch |err| switch (err) {
-        error.OutOfMemory => |e| e,
-        else => |e| pc.first_error orelse e,
+    return buildPathMemo(gpa, chain, trust_anchors, opts, checks, memo, &pc) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const refused = pc.refused orelse return err;
+        if (opts.diagnostics) |d| d.* = refused;
+        return refused.cause.?;
     };
 }
 
-/// The checks of RFC 5280 §6.1 that depend on the path as a whole.
-fn checkPath(gpa: std.mem.Allocator, path: []const PathEntry, opts: Options, memo: *Memo, comparisons: *u64) VerifyChainError!void {
+/// The checks of RFC 5280 §6.1 that depend on the path as a whole, after the
+/// leaf's extension hygiene, whose error comes first.
+fn checkPath(gpa: std.mem.Allocator, path: []const PathEntry, opts: Options, memo: *Memo, pc: *PathCheck) VerifyChainError!void {
+    // RFC 5280 §4.2 / §6.1.4 (o): no repeated extension, no critical one
+    // this module would silently not enforce. The CAs were checked as
+    // candidates in `acceptCandidate`, so a bad one could be backtracked over.
+    try extensions.checkHygiene(.{ .buffer = path[0].der, .index = 0 }, opts.ignore_critical_oids);
+
     // RFC 5280 §6.1.4 (h)/(i)/(l): pathLenConstraint, leaf-to-anchor order,
     // with the self-issued-certificate exception. `path[1..]` is every CA
     // certificate in the path (everything except the leaf at path[0]).
@@ -421,7 +431,7 @@ fn checkPath(gpa: std.mem.Allocator, path: []const PathEntry, opts: Options, mem
             const entry = path[i];
             const shape = try memo.shape(entry.der);
             const san = try findSan(entry.der);
-            try checkNameConstraintsBudget(permitted.items, excluded.items, shape.subject, san, comparisons);
+            try checkNameConstraintsBudget(permitted.items, excluded.items, shape.subject, san, &pc.comparisons);
             if (i != 0) {
                 // Every non-leaf path entry is a CA (buildPath already
                 // required this) — its own nameConstraints, if any, apply
@@ -441,7 +451,7 @@ fn checkPath(gpa: std.mem.Allocator, path: []const PathEntry, opts: Options, mem
         const top_down = try gpa.alloc([]const u8, path.len - 1);
         defer gpa.free(top_down);
         for (top_down, 0..) |*c, k| c.* = path[path.len - 2 - k].der;
-        try policy.check(gpa, top_down, opts.policy);
+        try policy.checkWithin(gpa, top_down, opts.policy, &pc.policy_work);
     }
 
     // RFC 5280 §4.2.1.12-adjacent EKU chaining, plus the leaf's own
@@ -462,13 +472,8 @@ fn checkPath(gpa: std.mem.Allocator, path: []const PathEntry, opts: Options, mem
     }
 }
 
-/// The checks of the leaf alone, the same whatever path was found.
+/// The host name and the parsed leaf, the same whatever path was found.
 fn checkLeaf(path: []const PathEntry, opts: Options, memo: *Memo) VerifyChainError!VerifiedChain {
-    // RFC 5280 §4.2 / §6.1.4 (o): no repeated extension, no critical one
-    // this module would silently not enforce. The CAs were checked as
-    // candidates in `acceptCandidate`, so a bad one could be backtracked over.
-    try extensions.checkHygiene(.{ .buffer = path[0].der, .index = 0 }, opts.ignore_critical_oids);
-
     const leaf_shape = try memo.shape(path[0].der);
     // Own walk of the SAN, the same for every leaf algorithm (std cannot
     // parse PSS/ML-DSA/SLH-DSA leaves) and without std's commonName fallback.
@@ -673,10 +678,15 @@ fn findIssuerAndVerify(
         return;
     }
 
-    for (candidates.items) |cand| {
+    next: for (candidates.items, 0..) |cand, k| {
+        // The same certificate sent again fails the same way.
+        if (!cand.is_anchor) for (candidates.items[0..k]) |tried| {
+            if (std.mem.eql(u8, tried.der, cand.der)) continue :next;
+        };
         if (acceptCandidate(gpa, chain, trust_anchors, opts, cur_der, cand, used_chain, depth, path, checks, memo, path_check)) {
             return;
         } else |e| {
+            if (e == error.OutOfMemory) return e;
             if (opts.diagnostics) |d| d.note(depth, cur_der, cand.der, e);
         }
     }
@@ -733,8 +743,8 @@ fn acceptCandidate(
 
     if (cand.is_anchor) {
         const pc = path_check orelse return;
-        checkPath(gpa, path.items, opts, memo, &pc.comparisons) catch |err| {
-            if (pc.first_error == null) pc.first_error = err;
+        checkPath(gpa, path.items, opts, memo, pc) catch |err| {
+            if (pc.refused == null) pc.refused = .{ .depth = depth, .subject = cur_der, .issuer = cand.der, .cause = err };
             return err;
         };
         return;
@@ -2251,6 +2261,28 @@ test "buildPath: same-DN, same-key intermediates are refused after a bounded num
     try std.testing.expect(checks <= max_signature_checks);
     try std.testing.expect(checks > 6); // the search did run
     if (verifyChain(std.testing.allocator, &chain, &.{root}, opts)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "a refused path is not tried again through copies of its intermediate" {
+    const k = try Ed25519.KeyPair.generateDeterministic(@splat(1));
+    const kr = try Ed25519.KeyPair.generateDeterministic(@splat(2));
+    var bufs: [4][256]u8 = undefined;
+    const leaf = try budgetCert(&bufs[0], 1, 'L', 'X', false, k.public_key.toBytes(), k);
+    const x = try budgetCert(&bufs[1], 2, 'X', 'R', true, k.public_key.toBytes(), kr);
+    const root = try budgetCert(&bufs[2], 3, 'R', 'R', true, kr.public_key.toBytes(), kr);
+    @memcpy(bufs[3][0..x.len], x);
+    var chain: [50]CertDer = @splat(bufs[3][0..x.len]);
+    chain[0] = leaf;
+    chain[1] = x;
+    // No certificate asserts a policy: every path is refused.
+    var diag: Diagnostics = .{};
+    const opts: Options = .{ .now_sec = 1_800_000_000, .policy = .{ .require_explicit = true }, .diagnostics = &diag };
+    var checks: u32 = 0;
+    var memo: Memo = .{};
+    try std.testing.expectError(error.PolicyViolation, buildCheckedPath(std.testing.allocator, &chain, &.{root}, opts, &checks, &memo));
+    try std.testing.expectEqual(@as(u32, 2), checks);
+    try std.testing.expectEqual(error.PolicyViolation, diag.cause.?);
+    try std.testing.expectEqual(x.ptr, diag.subject.?.ptr);
 }
 
 test "buildPath: a chain that needs backtracking past a failing same-DN candidate still verifies within the budget" {

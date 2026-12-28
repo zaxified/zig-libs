@@ -518,7 +518,8 @@ never a bypass.
 Attacker-controlled cost: N SAN entries × M accumulated subtrees is capped by
 `Options.max_constraint_comparisons` (250 000, `TooManyConstraints`), the
 policy graph by `policy.Options.max_graph_edges` (100 000,
-`PolicyGraphTooLarge`) and its work by `policy.Options.max_steps`; the duplicate-extension scan is
+`PolicyGraphTooLarge`) and its work by `policy.Options.max_steps`, all three over every
+path one `verifyChain` call tries, and a certificate sent twice is tried once per link; the duplicate-extension scan is
 capped at `extensions.max_extensions` (128) and is quadratic in the extension count of one certificate (≤ 64 KiB). Path building verifies at most
 100 link signatures per `verifyChain`/`verifyChainPath` call
 (`chain.max_signature_checks`, private; Go's `maxChainSignatureChecks`):
@@ -594,7 +595,7 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 
 - **Certificate / CSR / CRL construction.** This module is the verifier; signing needs private keys of every algorithm, and the one consumer, ACME, owns its CSR in `acme/src/x509.zig`.
 - **Every-valid-path enumeration.** `verifyChainPath` returns the first path, which is what consumers use.
-- **Go's per-certificate error detail** (`CertificateInvalidError`): the flat error set maps its reasons. Where path building stops, the opt-in `Options.diagnostics` (`Diagnostics`: depth, subject, rejected issuer candidate, cause) names the link even when several same-subject candidates collapse the returned error into `NoTrustedPath` (OpenSSL reports an error depth and the failing certificate the same way; Go has no equivalent for the collapsed case). A complete path refused as a whole (pathLen, name constraints, policy, EKU) is recorded at its last link and also keeps its own error; the checks of the leaf alone (hygiene, hostname) return theirs and are not recorded.
+- **Go's per-certificate error detail** (`CertificateInvalidError`): the flat error set maps its reasons. Where path building stops, the opt-in `Options.diagnostics` (`Diagnostics`: depth, subject, rejected issuer candidate, cause) names the link even when several same-subject candidates collapse the returned error into `NoTrustedPath` (OpenSSL reports an error depth and the failing certificate the same way; Go has no equivalent for the collapsed case). When complete paths were refused as a whole (leaf hygiene, pathLen, name constraints, policy, EKU), the error and the diagnostics are those of the first one; a host name mismatch returns its own error and is not recorded.
 - **`SystemRoots`.** No I/O (`meta.role = .util`).
 - **otherName / x400Address / ediPartyName / registeredID name constraints.** No RFC rule; they fail closed (§ Threat model).
 - **Subject-DN `emailAddress` as an rfc822Name constraint target.** Go does not either (OpenSSL does).
