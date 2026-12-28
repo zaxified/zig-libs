@@ -299,6 +299,8 @@ test "what is not QUIC goes to the App, which answers from the port, and QUIC go
         try testing.expectEqualStrings("re:", back[0..3]);
         try testing.expectEqualStrings(x, back[3..]);
     }
+    // The answer is here before the App has counted.
+    try app.until(&.{}, Reached{ .a = &other.seen, .n = theirs.len }, reached);
     try testing.expectEqual(@as(u32, theirs.len), other.seen.load(.acquire));
     try testing.expectEqual(@as(u64, theirs.len), server.stats(0).non_quic);
 

@@ -162,6 +162,9 @@ test "what the kernel dropped is the sum of both sockets, and no move takes it b
         .{ .prior = true, .drops = 6, .sum = 8 },
         .{ .prior = true, .drops = null, .sum = 8 },
         .{ .prior = false, .drops = 2, .sum = 8 },
+        // It was in the queue before those were dropped.
+        .{ .prior = false, .drops = 1, .sum = 8 },
+        .{ .prior = false, .drops = 2, .sum = 8 },
     }) |s| {
         arrives(w, from, &data, s.drops);
         w.got_prior = s.prior;
@@ -230,6 +233,11 @@ test "the socket of a move is for IPv6 only if that was asked for, or the wildca
         _ = try w.move(.{ .address = .{ .ip6 = .loopback(0) } });
         _ = try w.move(.{ .address = null });
         try testing.expectEqual(only, onlySix(&w.socket));
+        // Nor of one that a move brought.
+        var other = try bound(every6, .{ .ip6_only = !only });
+        defer other.close(io);
+        for ([_]root.Move{ .{ .socket = other.net.handle }, .{ .address = .{ .ip6 = .loopback(0) } }, .{ .address = null } }) |to| _ = try w.move(to);
+        try testing.expectEqual(!only, onlySix(&w.socket));
     }
 }
 
@@ -707,6 +715,131 @@ test "a connection that asks at the socket that goes returns to where it was pro
     }
 }
 
+test "a connection that asks at the socket that goes, and was proved at none that is left, says that it ends" {
+    // Or the App has done with it, and that has not been said yet: the other socket, not this one, is full.
+    for ([_]bool{ false, true }) |done| {
+        errdefer std.debug.print("done: {}\n", .{done});
+        var x: World = .{};
+        try x.init(.{ .out = 2 });
+        defer x.deinit();
+        const w = x.worker();
+        const c = connection(w, &x.out[1]);
+        c.peer_no_migration = true;
+        _ = try w.move(.{ .address = ip4(2) });
+        try x.until(&x.out[0], proved);
+        try x.quiet();
+        c.peer_no_migration = false;
+        try c.migrate(w.now, w.socket.address());
+        c.peer_no_migration = true;
+        // From here on nobody answers.
+        _ = try w.move(.{ .address = ip4(3) });
+        try testing.expect(!c.isOver());
+        try testing.expect(c.path.local.eql(&w.prior.?.socket.address()));
+        const entry = entryOf(w, &x.out[1]);
+        if (done) {
+            _ = try x.middle.turn(0);
+            x.apps[1].quits = true;
+            w.e.wake(entry.h);
+            w.e.blocked = true;
+        }
+        // As if the other one had been proved now.
+        entryOf(w, &x.out[0]).home = w.socket.address();
+        w.unsure = true;
+        const sends = w.counts.sends;
+        _ = try x.middle.turn(0);
+        try testing.expect(w.prior == null);
+        try testing.expect(c.isOver());
+        try testing.expectEqual(done, entry.done);
+        if (done) try testing.expectEqual(sends + 1, w.counts.sends);
+        x.apps[1].quits = false;
+        try testing.expect(!anyOver(&x.far.workers[0]));
+        for (0..300) |_| {
+            _ = try x.far.turn(0);
+            if (anyOver(&x.far.workers[0])) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.PeerNotTold;
+    }
+}
+
+fn anyOver(w: *Worker) bool {
+    for (w.entries) |slot| if (slot) |e| if (w.e.get(e.h).?.isOver()) return true;
+    return false;
+}
+
+test "a client that opened at the socket of a move, and has another address now: it is told all the same when that goes" {
+    var x: World = .{};
+    try x.init(.{ .takes = true, .out = 0, .near = ip4(1) });
+    defer x.deinit();
+    const w = x.worker();
+    _ = try w.move(.{ .address = ip4(2) });
+    try x.begin(&x.near, &x.in, w.socket.address());
+    try x.quiet();
+    _ = try x.near.workers[0].move(.{ .address = ip4(4) });
+    try x.say(&x.near, &x.in);
+    for (0..50) |_| {
+        _ = try x.near.turn(0);
+        _ = try x.middle.turn(0);
+        if (!x.taken().path.validated) break;
+    } else return error.NotFollowed;
+    // Both of its paths are at this one.
+    _ = try w.move(.{ .address = ip4(3) });
+    try testing.expect(x.taken().isOver());
+    for (0..300) |_| {
+        if (over(&x.in)) break;
+        try x.round();
+    } else return error.PeerNotTold;
+}
+
+test "the last word of a connection the App has done with waits for its own socket, whatever socket goes" {
+    var x: World = .{};
+    try x.init(.{ .takes = true, .in = true });
+    defer x.deinit();
+    const w = x.worker();
+    connection(w, &x.out[0]).peer_no_migration = true;
+    _ = try w.move(.{ .address = ip4(2) });
+    try x.quiet();
+    // The listener is full, by the connection that stayed there.
+    try x.fill(&x.out[0], &w.prior.?.socket, 100);
+    const taken = for (w.entries) |slot| {
+        if (slot) |e| if (!e.client) break e;
+    } else unreachable;
+    x.apps[1].quits = true;
+    w.e.wake(taken.h);
+    _ = try x.middle.turn(0);
+    x.apps[1].quits = false;
+    try testing.expect(taken.done);
+    const lost = w.counts.lost;
+    _ = try w.move(.{ .address = ip4(3) });
+    try testing.expectEqual(lost, w.counts.lost);
+    w.prior.?.socket.again_faults = 0;
+    for (0..300) |_| {
+        if (over(&x.in)) break;
+        try x.round();
+    } else return error.PeerNotTold;
+}
+
+test "a worker that never moved answers whatever address was asked, by its socket" {
+    var x: World = .{};
+    try x.init(.{ .takes = true, .out = 0 });
+    defer x.deinit();
+    const w = x.worker();
+    var rx = try bound(ip4(1), .{});
+    defer rx.close(io);
+    // A client's first packet of a version nobody has, at an address the socket has not: as steered there by a program
+    // of the kernel's.
+    var data: [1200]u8 = @splat(0);
+    data[0..6].* = "\xc0\x1a\x2a\x3a\x4a\x08".*;
+    data[14] = 8;
+    arrives(w, rx.address(), &data, null);
+    w.slots[0].meta.local = ip4(9);
+    _ = try x.middle.turn(0);
+    var slots: [1]udpio.Datagram = undefined;
+    var controls: [1]udpio.Batch.Control = undefined;
+    var buffer: [2048]u8 = undefined;
+    const got = try rx.receive(io, .init(&slots, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try testing.expect(got[0].from.eql(&w.address()));
+}
+
 test "a sleeper is woken by the socket that was full, by one that is deaf not at all, and by none that was let go" {
     const OUT = linux.EPOLL.OUT;
     var own = try bound(ip4(2), .{});
@@ -891,14 +1024,18 @@ test "a client's connection that somebody's copy of a packet drew to the socket 
         defer rogue.close(io);
         try follow(&x, &rogue);
         try testing.expect(!x.taken().path.validated);
-        // Asked whether he receives there.
-        try testing.expect(try waiting(&rogue) != 0);
+        // Asked whether he receives there, in this turn or, if its time was over, in the next.
+        for (0..50) |_| {
+            if (try waiting(&rogue) != 0) break;
+            _ = try x.middle.turn(0);
+        } else return error.NotAsked;
         if (moves) _ = try w.move(.{ .address = ip4(3) });
         try testing.expect(!x.taken().isOver());
         if (moves) {
             // Until it is back nothing leaves for the stranger: it would come from another address.
             for (0..3) |_| _ = try x.middle.turn(0);
             try testing.expectEqual(@as(usize, 0), try waiting(&rogue));
+            try testing.expect(!x.taken().isOver());
         }
         // The peer at its old address answers, or the proof runs out: back there.
         try testing.expect(try x.carries(&x.near, &x.in));

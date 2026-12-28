@@ -177,7 +177,8 @@ pub const World = struct {
         const before = c.stats.packets_received;
         try x.say(g, j);
         for (0..2000) |_| {
-            if (c.stats.packets_received != before) return true;
+            // The word that it is over is no answer.
+            if (c.stats.packets_received != before) return !c.isOver();
             try x.round();
         }
         return false;

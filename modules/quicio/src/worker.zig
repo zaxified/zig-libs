@@ -1203,7 +1203,7 @@ pub fn Worker(comptime App: type) type {
         /// Whether a connection that is asking at a socket that goes, or has gone, has a path at another one of ours to
         /// return to: a client's is on it again at once, a server's when `quic` hears no answer or the peer sends there.
         fn returns(w: *Self, c: *quic.Connection, gone: ?*const Prior) bool {
-            if (c.path.validated) return false;
+            // There is a path to fall back to for as long as the one in use is asked.
             const side = c.side_paths orelse return false;
             const a = side.slots[side.fallback orelse return false].?.local;
             if (gone) |g| if (isAt(&g.socket, g.wildcard, &a)) return false;

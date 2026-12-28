@@ -403,6 +403,16 @@ a receive that finds nothing (two), a ring for a mark that was set already, and 
 Conditions of the two test seams are not counted. The first build left 77 of 332 alive, and three defects came out of
 that: see the CHANGELOG.
 
+**Mutation 2026-12-27** (what changed since the 25th: each function touched, as a whole; 274 mutants, most of them over the
+worker with two sockets): 256 killed, 18 equivalent, none open. ReleaseSafe. The first tests left 118 undecided, and reading those lines
+showed nine defects in what `Worker.move` leaves behind; a review of the repairs showed more: see the CHANGELOG. The
+equivalent ones: a system call, a turn or a question more with the same answer (seven), a value written again before it is
+read (four), an option of several workers where there is one (two), a check where nothing is there to tell apart (four), and
+a connection ID that a stranger would have to guess (one). The card adds these to the 314 of the 25th, so a function that changed is
+counted in both. Two tests carry most of it: `two_sockets_test.zig` stands between two turns of a worker, and `walk_test.zig`
+moves at random and asks after each turn whether every connection is at a socket that is there (280 walks at its first
+run, 8 in each lane; `QUICIO_WALKS`). A test that failed once without a mutant had read the App's count before the App had counted.
+
 ## Anchoring
 
 **Anchor grade:** class B · oracle EXTERNAL
