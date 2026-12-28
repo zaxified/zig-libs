@@ -10,6 +10,8 @@ const http = @import("http");
 const serve = @import("serve.zig");
 const h = @import("serve_harness.zig");
 const Baton = @import("baton.zig").Baton;
+const transport = @import("transport.zig");
+const code = @import("error_code.zig");
 const linux = std.os.linux;
 const mux = http.mux;
 const Call = h.Call;
@@ -353,6 +355,16 @@ test "deinit in place of the last turns: clients in the middle of a handshake, a
         try testing.expectEqual(@as(u32, if (case == .handshake) 0 else 3), deaf.entered.load(.acquire));
         try testing.expectEqual(deaf.door.accepted, deaf.door.gone.load(.acquire));
         try testing.expectEqual(0, deaf.door.soon.load(.acquire));
+        // The one that is still there is told, and does not find out by its own clock.
+        if (case == .both) {
+            const v = &visits[2];
+            try v.client.until(v, {}, struct {
+                fn f(_: void, x: *Visit) bool {
+                    return x.closed != null;
+                }
+            }.f);
+            try testing.expectEqual(transport.Closed{ .application = code.no_error }, v.closed.?);
+        }
     }
 }
 
