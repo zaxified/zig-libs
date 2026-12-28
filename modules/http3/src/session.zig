@@ -743,6 +743,14 @@ pub fn Session(comptime T: type) type {
         fn closedEvent(s: *Self) ?Event {
             if (s.close_told) return null;
             s.close_told = true;
+            // Of a connection we closed nothing is told or read any more, and it may be kept long after: for a handler that has not
+            // returned. (Where the peer closed, the streams ended one by one.)
+            if (s.dead()) for (s.streams.items) |st| {
+                s.held -= st.heldLen();
+                st.payload.clearAndFree(s.gpa);
+                st.taken.clearAndFree(s.gpa);
+                st.taken_at = 0;
+            };
             return .{ .closed = .{ .cause = s.closed.?, .code = s.sent_code } };
         }
 

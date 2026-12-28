@@ -1373,6 +1373,34 @@ test "max_memory: idle connections until new ones are refused, then each asks fo
     try testing.expectEqual(@as(u64, 0), s.stats().transport.memory_closed);
 }
 
+test "a connection we closed keeps nothing of the heads that were not whole, while a handler of it stands" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        r.auto = false;
+        x.shared.allowance.store(8 * mib, .monotonic);
+        _ = try r.request(&to("/ok"), true);
+        try r.run();
+        const one = r.conn.queued().waiting;
+        // A HEADERS frame of 15000 octets, of which 12000 come.
+        const part = "\x01\x7a\x98".* ++ @as([12_000]u8, @splat('h'));
+        for (0..4) |_| {
+            const id = try r.h.t(.client).openStream(.bidi);
+            try r.h.write(.client, id, &part);
+        }
+        try r.run();
+        try testing.expect(r.conn.queued().waiting >= one + 4 * 12_000);
+        r.conn.close(r.h.t(.server), code.excessive_load);
+        try r.run();
+        try testing.expect(r.conn.left);
+        // The handler has not begun: its request, and an empty record of each of the others.
+        try testing.expect(r.conn.queued().waiting <= one + 4 * 1000);
+        try testing.expectEqual(@as(usize, 0), r.conn.session.held);
+    }
+}
+
 test "max_memory: what a client left unread is free when it closes, while its handlers stand and its connection drains" {
     const crowd = 4;
     go_on.store(false, .release);

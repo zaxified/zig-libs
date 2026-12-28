@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a connection that is over kept two more things as long as a handler of it ran:** heads of requests that were not whole, where the server had closed it, and
+  datagrams nobody had read, whoever had. The heads go now, and of the datagrams all but the newest, up to 4 KiB a request: a handler that reads on after the end may miss the older ones. Without `max_memory` all stay.
 - **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
   window, closed and came again made the ceiling close others. The server now tells the transport in the turn it hears of the end that it reads no more. For a transport of your own: `close` may come after `closed`.
 - **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
