@@ -503,11 +503,12 @@ test "many connections at once" {
     const p = try testing.allocator.create(Pair);
     defer testing.allocator.destroy(p);
     p.* = .{};
+    // Before the groups: a worker looks at its jobs until it has ended.
+    const jobs = try testing.allocator.alloc(Job, n);
+    defer testing.allocator.free(jobs);
     try p.init(.{ .servers = 4, .clients = Pair.most, .connections = @intCast(n) });
     defer p.deinit();
     try p.start();
-    const jobs = try testing.allocator.alloc(Job, n);
-    defer testing.allocator.free(jobs);
     make(jobs, p, 5000);
     for (jobs) |*j| j.stay = true;
     try p.begin(jobs);
@@ -519,8 +520,18 @@ test "many connections at once" {
         }
     }.f);
     var live: u32 = 0;
-    for (0..4) |i| live += p.opened(i) - p.goneAt(i);
+    for (Pair.most..2 * Pair.most) |i| live += p.opened(i) - p.goneAt(i);
     try testing.expectEqual(@as(u32, @intCast(n)), live);
+    // Not `opened` of the servers: under load a client sends its first packet again, and a copy that comes when Retries
+    // are no longer asked for is one more client, which never answers. An answer may be here before it is counted there.
+    errdefer for (0..4) |i| std.debug.print("server {d}: {any}\n", .{ i, p.server.stats(i) });
+    const Counted = struct { pair: *const Pair, n: u64 };
+    try p.wait(Counted{ .pair = p, .n = n }, struct {
+        fn f(x: Counted) bool {
+            return x.pair.sum("established") >= x.n;
+        }
+    }.f);
+    try testing.expectEqual(@as(u64, n), p.sum("established"));
     for (jobs) |*j| {
         j.leave.store(true, .release);
         j.link.wake();

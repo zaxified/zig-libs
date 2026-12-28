@@ -99,6 +99,7 @@ pub const Peer = struct {
     /// At the end of `open`; in `gone`.
     open_trap: ?*const fn (*Peer) void = null,
     gone_trap: ?*const fn (*Peer) void = null,
+    stayed_trap: ?*const fn (*Peer) void = null,
     /// Has finished with each connection as soon as the handshake is done.
     quits: bool = false,
     fail_open: bool = false,
@@ -170,6 +171,7 @@ pub const Peer = struct {
 
     pub fn stayed(p: *Peer, s: *Conn, _: *Connection, why: root.StayError) void {
         if (s.job) |j| j.stayed = why else p.stayed_here = why;
+        if (p.stayed_trap) |f| f(p);
     }
 
     pub fn incoming(p: *Peer, in: *const quic.endpoint.Incoming) root.Decision {

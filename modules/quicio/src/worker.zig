@@ -1075,8 +1075,9 @@ pub fn Worker(comptime App: type) type {
         /// The network has changed, or the program wants to send from elsewhere: a new socket, and every client
         /// connection of this worker that may move does (RFC 9000 section 9). On the worker's thread, from a `Task` or
         /// a call of the App. New connections begin on the new socket. A connection that cannot move stays, and
-        /// `App.stayed` hears why; how a move ends, `Notice.migrated` says. The socket before is kept until no
-        /// connection is proved only there; at a worker that takes clients it is never closed.
+        /// `App.stayed` hears why; how a move ends, `Notice.migrated` says. Out of `stayed` it may be called again: who
+        /// has not been told by then hears of the last move only. The socket before is kept until no connection is
+        /// proved only there; at a worker that takes clients it is never closed.
         ///
         /// Only two at a time. A move while two are open replaces the newest if nothing is proved on it (or the worker
         /// takes clients), else the oldest. A connection with an unproved attempt on a newest that is replaced gives
@@ -1136,9 +1137,10 @@ pub fn Worker(comptime App: type) type {
                     c.migrate(w.now, label) catch |err| break :blk err;
                     break :blk null;
                 };
-                if (why) |y| {
+                // Also if there is none: this may be a call of `App.stayed`, by a move that has not told this one yet.
+                entry.why = why;
+                if (why != null) {
                     out.stayed += 1;
-                    entry.why = y;
                     // It may not be sent from another address without moving.
                     if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local) and !w.returns(c, g)) w.sayClosed(c);
                 } else out.moved += 1;

@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-28 (569/591, 22 eq) · src 92521da9fffa0f51
+**Audit:** review 2026-12-25 · mutation 2026-12-28 (570/592, 22 eq) · src 10e9ae8c6bc5e94f
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice)
 
@@ -405,8 +405,8 @@ that: see the CHANGELOG.
 
 **Mutation 2026-12-27** (delta: the arm of `receiveFailed` for ICMP reports, Debug): 1 mutant, killed.
 
-**Mutation 2026-12-28** (what changed since the 25th: each function touched, as a whole; 276 mutants, most of them over the
-worker with two sockets): 258 killed, 18 equivalent, none open. ReleaseSafe. The first tests left 118 undecided, and reading those lines
+**Mutation 2026-12-28** (what changed since the 25th: each function touched, as a whole; 277 mutants, most of them over the
+worker with two sockets): 259 killed, 18 equivalent, none open. ReleaseSafe. The first tests left 118 undecided, and reading those lines
 showed nine defects in what `Worker.move` leaves behind; a review of the repairs showed more: see the CHANGELOG. The
 equivalent ones: a system call, a turn or a question more with the same answer (seven), a value written again before it is
 read (four), an option of several workers where there is one (two), a check where nothing is there to tell apart (four), and

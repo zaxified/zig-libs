@@ -380,6 +380,54 @@ test "a move out of App.open: a connection that is not open yet hears nothing of
     for (x.out[0..2]) |*j| try testing.expectEqual(@as(?root.StayError, null), j.stayed);
 }
 
+const Staying = struct {
+    var x: *World = undefined;
+    var forbidden: bool = undefined;
+    var to: linux.fd_t = undefined;
+    var said: root.MoveError!root.Moved = undefined;
+    var calls: u32 = 0;
+
+    fn moves(_: *Peer) void {
+        calls += 1;
+        if (calls != 1) return;
+        const w = x.worker();
+        for (x.out[0..2]) |*j| if (j.stayed == null) {
+            connection(w, j).peer_no_migration = forbidden;
+        };
+        said = w.move(.{ .socket = to });
+    }
+};
+
+test "a move out of App.stayed: who has not heard yet that it stayed hears what became of it in the last one" {
+    for ([_]bool{ false, true }) |forbidden| {
+        errdefer std.debug.print("forbidden: {}\n", .{forbidden});
+        var own = try bound(ip4(2), .{});
+        defer own.close(io);
+        var x: World = .{};
+        try x.init(.{ .out = 2 });
+        defer x.deinit();
+        Staying.x = &x;
+        Staying.forbidden = forbidden;
+        Staying.to = own.net.handle;
+        Staying.calls = 0;
+        x.apps[1].stayed_trap = Staying.moves;
+        // Neither has a way to its peer from there.
+        try testing.expectEqual(root.Moved{ .stayed = 2 }, try x.worker().move(.{ .address = .{ .ip6 = .loopback(0) } }));
+        const stay: u32 = @intFromBool(forbidden);
+        try testing.expectEqual(root.Moved{ .moved = 2 - stay, .stayed = stay }, try Staying.said);
+        var told = [2]u32{ 0, 0 };
+        for (x.out[0..2]) |*j| if (j.stayed) |why| switch (why) {
+            error.AddressFamilyUnsupported => told[0] += 1,
+            error.Disabled => told[1] += 1,
+            else => return error.WrongReason,
+        };
+        try testing.expectEqual([2]u32{ 1, stay }, told);
+        // And once.
+        try testing.expectEqual(1 + stay, Staying.calls);
+        for (x.out[0..2]) |*j| try testing.expect(try x.carries(&x.middle, j));
+    }
+}
+
 test "a move out of App.gone: the connection the App has done with is no reason to keep a socket, and its peer is told" {
     for ([_]bool{ true, false }) |takes| {
         errdefer std.debug.print("takes clients: {}\n", .{takes});
