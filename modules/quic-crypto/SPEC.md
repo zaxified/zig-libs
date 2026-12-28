@@ -6,7 +6,7 @@
 
 **Scope:** parity — rustls `quic` 0.23.49 and ngtcp2_crypto (surveyed 2026-12-26); every function of the two is here, the handshake in `tlsserver` and `tlsclient`
 
-**Audit:** review 2026-07-18 · mutation 2026-12-25 (197/208, 11 eq) · src 483bd72660764394
+**Audit:** review 2026-07-18 · mutation 2026-12-28 (197/208, 11 eq) · src 2c502f3a0b8b5be0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-12-27 (ctgrind, again over the key derivation with `sha2`, native and `CTGRIND_CPU=x86_64`, the same places: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
 **Performance:** ref 0.66–1.03× rustls 0.23.49 quic (aws-lc-rs 1.20.0, its default provider) · fastest 1.23× rustls 0.23.49 quic with ring 0.17.14 (worst rows: `vs_open_chacha20_1400` against aws-lc-rs, `vs_initial` against ring; key update 0.83–0.91×) (measured 2026-12-27)
@@ -313,6 +313,8 @@ never `zig build --fuzz`); constant time: `scripts/checks/ctgrind.sh quic-crypto
 - **Delta mutation 2026-11-25** (`Protection.Keyed`): 26 mutants, 26 killed, 0 open. The four burn mutants (skip the
   wipe, shrink it to 1 KiB) first survived: the stack probe never called `Keyed.seal` / `open`; a ReleaseFast probe test
   now does.
+- **Delta 2026-12-28** (SHA-256 and SHA-384 under HMAC and HKDF now from the module `sha2`): no mutant, the changed lines
+  are declarations of types and imports, with nothing to switch at run time. The card's counts stand.
 - **Delta audit 2026-12-08 (`aesct` header-protection masks and the soft-backend `packet_burn`):** 12 mutants over `maskAes128Body`/`maskAes256Body` (encrypt skipped, zero key, the ctx wipe, the `aesct` schedule swapped back to std) and `packet_burn` (dropped, halved, eighth, soft constant negated). 8 killed, 4 equivalent or unobservable, 0 open. Burn mutants ran in a ReleaseFast schemata build, native and `-Dcpu=x86_64`, against `stackprobe_test.zig`; the soft constant negated back to 4 KiB dies on the software backend (the finding this constant fixed). The AES-128 std swap passes the tests but dies on the ctgrind `aes` row with `CTGRIND_CPU=x86_64` (in-file contexts 84, pinned 4). Equivalent: the halved burn (margin, no residue found), the two ctx wipes (inside the burned range). Unobservable: the AES-256 std swap, because the ctgrind `aes` row's header-protection mask is AES-128 only (the injection: an AES-256 mask in `ctgrind_harness.zig`, which re-pins the counts). `ctgrind` counts and digests unchanged. Table: wave-2 `daudit/quic-crypto-verdicts.tsv`.
 
 ## Performance
