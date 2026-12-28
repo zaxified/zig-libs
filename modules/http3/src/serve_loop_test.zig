@@ -813,12 +813,16 @@ test "deinit with an attached worker that nobody drives any more, and one that n
 test "admission: a token of an earlier visit proves nothing, whoever saw it can send it" {
     var gate: Gate = .{};
     defer gate.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = undefined;
+    var sent = false;
+    // After the client is gone: until then its thread writes into the visit, also when an expectation fails.
+    defer if (sent) v.deinit();
     var p: Plain = undefined;
     try p.init(&gate);
     defer p.deinit();
-    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
-    var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .stay = true };
-    defer v.deinit();
+    v = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .stay = true };
+    sent = true;
     try p.client.send(&v);
     try reached(&p.client.token_len, 1);
     gate.mode.store(.refuse, .release);

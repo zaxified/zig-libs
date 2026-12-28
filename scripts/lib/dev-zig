@@ -25,9 +25,9 @@ official="$(zig version 2>/dev/null)"
 grep -Eq "\.name = \"$m\".*\.heavy = true" "$REPO_ROOT/build.zig" && say zig "heavy module"
 # Bound by run time: LLVM Debug is faster as a whole. regex also overflows its small test stacks.
 case "$m" in
-    # quic (2026-12-28): half of the run is handshake and packet crypto. Its suite took 329 s of CPU with zig-fast
-    # (25 s to build) and 184 s with LLVM Debug (104 s to build).
-    k256|regex|brotli|mls|matrix-crypto|quic) say zig "compute-heavy tests" ;;
+    # quic is not here any more: its suite takes more CPU without LLVM (329 s against 184 s), but runs in four parts
+    # (`test_parts`), and then the much shorter build wins: 142 s against 214 s cold, on a loaded machine (2026-12-28).
+    k256|regex|brotli|mls|matrix-crypto) say zig "compute-heavy tests" ;;
 esac
 # ⛔ Code behind `builtin.zig_backend` is compiled out without LLVM (the assembly of crc32, aesgcm, p256, sha2 ...):
 # the tests would pass and say nothing about it.
