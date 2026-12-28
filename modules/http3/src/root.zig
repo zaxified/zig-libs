@@ -59,6 +59,8 @@ test {
     _ = @import("server_scenarios_test.zig");
     _ = @import("server_clients_test.zig");
     _ = @import("server_bounds_test.zig");
+    _ = @import("server_ceiling_test.zig");
+    _ = @import("server_clock_test.zig");
     _ = @import("server_fuzz_test.zig");
     _ = @import("server_stress_test.zig");
     _ = @import("server_bench_test.zig");

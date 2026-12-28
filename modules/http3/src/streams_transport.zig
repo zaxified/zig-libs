@@ -50,12 +50,23 @@ pub const StreamsTransport = struct {
     /// Datagrams are what a test says: nothing of them crosses the pair.
     datagram_max: ?usize = null,
     datagrams_in: []const []const u8 = &.{},
+    /// How many more it takes before it says that its queue is full.
+    datagram_room: u32 = std.math.maxInt(u32),
     /// The last one that was sent, and how many were.
     datagram_out: [64]u8 = undefined,
     datagram_out_len: usize = 0,
     datagrams_sent: u32 = 0,
     /// What `info` says: a test writes it.
     figures: quic.connection.Info = .{ .rtt = null, .congestion_window = 0, .bytes_in_flight = 0, .slow_start_threshold = null, .max_datagram = 1200, .stats = .{} },
+
+    /// What `held` says: a test writes it.
+    octets_held: u64 = 0,
+    /// What `sendProgress` says of every stream, if a test writes it.
+    says: ?transport.SendProgress = null,
+
+    pub fn held(t: *const StreamsTransport) u64 {
+        return t.octets_held;
+    }
 
     pub fn info(t: *const StreamsTransport) quic.connection.Info {
         return t.figures;
@@ -75,6 +86,8 @@ pub const StreamsTransport = struct {
     pub fn sendDatagram(t: *StreamsTransport, bytes: []const u8) transport.DatagramError!void {
         const most = t.datagram_max orelse return error.Unsupported;
         if (bytes.len > most or bytes.len > t.datagram_out.len) return error.TooLarge;
+        if (t.datagram_room == 0) return error.QueueFull;
+        t.datagram_room -= 1;
         @memcpy(t.datagram_out[0..bytes.len], bytes);
         t.datagram_out_len = bytes.len;
         t.datagrams_sent += 1;
@@ -165,6 +178,7 @@ pub const StreamsTransport = struct {
 
     pub fn sendProgress(t: *const StreamsTransport, id: StreamId) ?transport.SendProgress {
         if (t.close_code != null) return null;
+        if (t.says) |p| return p;
         const p = t.streams.sendProgress(id) orelse return null;
         return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .out_all = p.out_all, .waits = p.waits, .turns = p.turns };
     }
@@ -175,7 +189,9 @@ pub const StreamsTransport = struct {
 
     pub fn close(t: *StreamsTransport, code: u62, reason: []const u8) void {
         _ = reason;
-        if (t.told or t.close_code != null) return;
+        if (t.close_code != null) return;
+        // Nobody reads any more: as `quic.Connection` has it.
+        if (t.told) return t.streams.rejectEarlyData(&.{});
         t.close_code = transport.fitCode(caps, code);
         t.closed = .local;
     }

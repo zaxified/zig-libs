@@ -176,6 +176,9 @@ test "a queue of datagrams holds what its bounds allow, gives up the oldest, and
     try testing.expectError(error.Full, q.push(gpa, o, "1234567"));
     try q.push(gpa, o, "cd");
     try testing.expectError(error.Full, q.push(gpa, o, ""));
+    // One longer than all of it has no room in an empty queue either.
+    var empty: Queue = .{};
+    try testing.expectError(error.Full, empty.push(gpa, o, "123456789"));
     // The oldest go until there is room.
     q.pushDropping(gpa, o, "12345678", 0);
     try testing.expectEqual(1, q.len());
@@ -192,6 +195,9 @@ test "a queue of datagrams holds what its bounds allow, gives up the oldest, and
     try testing.expectError(error.BufferTooSmall, q.read(gpa, &small));
     try testing.expectEqualStrings("7", (try q.read(gpa, &buf)).?);
     try testing.expectEqual(@as(?[]u8, null), try q.read(gpa, &buf));
+    // One as long as the buffer fits it.
+    try q.push(gpa, o, "1234");
+    try testing.expectEqualStrings("1234", (try q.read(gpa, &small)).?);
     try q.push(gpa, o, "x");
     try q.push(gpa, o, "y");
     const first = q.take().?;

@@ -111,6 +111,31 @@ test "a side that does not ask for datagrams gets none, and capsules carry them 
     try run(false, false);
 }
 
+test "a WebSocket has no datagrams, whatever the client and the server allow" {
+    var o: Origin = undefined;
+    var options = find.patient;
+    options.datagrams = .{};
+    try o.init(options, .{ .http2 = .alpn() }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    var echo: Echo = .{ .server = &s };
+    var served = h.plain(Echo.handler, &echo);
+    served.http.websocket = true;
+    served.http.datagrams = .{};
+    try h.begin(&s, gpa, served);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.address().getPort()});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+    var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "WebSocket" } });
+    defer res.deinit();
+    var up = res.upgraded().?;
+    _ = try up.reader().take(5);
+    try testing.expectEqual(null, o.h3.datagrams(&res));
+    try testing.expect(up.finish(10_000));
+}
+
 test "sweep: a client's datagram options and handle with any lengths, before and after the tunnel ends" {
     const seed: u64 = 0x6467;
     errdefer std.debug.print("client datagram sweep seed {d}\n", .{seed});

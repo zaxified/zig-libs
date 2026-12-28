@@ -25,7 +25,7 @@ const Request = http.Server.Request;
 const ResponseWriter = http.Server.ResponseWriter;
 const Detached = http.mux.Detached;
 
-const Probe = struct {
+pub const Probe = struct {
     entered: std.atomic.Value(u32) = .init(0),
     left: std.atomic.Value(u32) = .init(0),
     failed: std.atomic.Value(u32) = .init(0),
@@ -40,7 +40,7 @@ const Probe = struct {
     opened: std.ArrayList(u62) = .empty,
     gone: std.ArrayList(u62) = .empty,
 
-    fn deinit(p: *Probe) void {
+    pub fn deinit(p: *Probe) void {
         p.opened.deinit(testing.allocator);
         p.gone.deinit(testing.allocator);
     }
@@ -65,7 +65,7 @@ const Probe = struct {
         }) catch @panic("memory");
     }
 
-    fn options(p: *Probe) server.Options {
+    pub fn options(p: *Probe) server.Options {
         return .{
             .handler = site,
             .context = p,
@@ -77,7 +77,7 @@ const Probe = struct {
     }
 };
 
-fn always(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+pub fn always(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
     return true;
 }
 
@@ -148,27 +148,27 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
 
 const sixteen = "0123456789abcdef";
 
-fn to(comptime p: []const u8) [4]@TypeOf(get[0]) {
+pub fn to(comptime p: []const u8) [4]@TypeOf(get[0]) {
     var f = get;
     f[3].value = p;
     return f;
 }
 
-fn postTo(comptime p: []const u8) [4]@TypeOf(get[0]) {
+pub fn postTo(comptime p: []const u8) [4]@TypeOf(get[0]) {
     var f = post;
     f[3].value = p;
     return f;
 }
 
 /// How the client saw a stream end without an answer.
-fn lost(s: *harness.Seen) ?u62 {
+pub fn lost(s: *harness.Seen) ?u62 {
     return s.reset orelse s.failed;
 }
 
 /// A client without clocks of its own.
-const patient: session.Limits = .{ .stuck_reader = 0, .body_timeout = 0 };
+pub const patient: session.Limits = .{ .stuck_reader = 0, .body_timeout = 0 };
 
-fn tight(comptime T: type) T.Config {
+pub fn tight(comptime T: type) T.Config {
     return .{ .stream_buffer = 2048, .connection_buffer = 16 * 1024 };
 }
 
@@ -458,9 +458,9 @@ test "a whole answer the client never takes is given up after five minutes" {
 }
 
 /// Only this transport tells what the client acknowledged.
-const Silent = Rig(StreamsTransport);
+pub const Silent = Rig(StreamsTransport);
 
-fn closedFor(r: *Silent) ?u62 {
+pub fn closedFor(r: *Silent) ?u62 {
     const x = r.h.pair.client.closed orelse return null;
     return if (x == .application) x.application else null;
 }
@@ -1126,7 +1126,7 @@ test "a body the server collects has a minute between its octets" {
 }
 
 /// Lets `ns` pass with a turn at every deadline, as an owner that sleeps until then. Ends early when `id` is gone.
-fn ticks(r: anytype, id: transport.StreamId, ns: u64) !void {
+pub fn ticks(r: anytype, id: transport.StreamId, ns: u64) !void {
     r.h.tick = 0;
     const end = r.h.now + ns;
     const w: harness.Watchdog = .start();
@@ -1168,10 +1168,10 @@ fn starved(r: anytype, id: transport.StreamId, ns: u64) !void {
     for (0..5) |_| _ = try r.turn();
 }
 
-const span = 16 * second;
+pub const span = 16 * second;
 
 /// Ten octets a second over sixteen seconds: 160 in a window.
-fn rated(p: *Probe) server.Options {
+pub fn rated(p: *Probe) server.Options {
     var o = p.options();
     o.limits.body_timeout = span;
     o.limits.body_rate = 10;
@@ -1588,7 +1588,7 @@ test "body_rate leaves tunnels alone" {
 }
 
 /// Reads for the client until more of the response is taken. It asks for more in pieces of its own choice.
-fn takes(r: anytype, id: transport.StreamId) !void {
+pub fn takes(r: anytype, id: transport.StreamId) !void {
     const before = takenOf(r, id);
     const w: harness.Watchdog = .start();
     while (takenOf(r, id) == before) {
@@ -2996,4 +2996,62 @@ test "calls of http.mux: a connection that is gone says so" {
     try testing.expectEqual(.closed, c.sendFields(id, &Calls(StreamsTransport).ok, false));
     try testing.expectEqual(http.mux.Taken.closed, c.sendData(id, "abc", true));
     try testing.expectEqual(.closed, c.sendEnd(id));
+}
+
+test "a client that closes: what the server left unread is given back in that turn, though a handler stands, and that one reads what it had" {
+    inline for (both) |T| {
+        const Reads = struct {
+            read: u64 = 0,
+            right: bool = true,
+            failed: bool = false,
+
+            fn handle(req: *Request, rw: *ResponseWriter) anyerror!void {
+                const s: *@This() = @ptrCast(@alignCast(req.context.?));
+                if (req.method == .get) return rw.writeAll(&@as([60_000]u8, @splat('y')));
+                var b: [1]u8 = undefined;
+                while (true) : (s.read += 1) {
+                    const n = req.reader().readSliceShort(&b) catch |err| {
+                        s.failed = true;
+                        return err;
+                    };
+                    if (n == 0) return;
+                    s.right = s.right and b[0] == @as(u8, @truncate(s.read / 7));
+                }
+            }
+        };
+        var x: Reads = .{};
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = .{ .handler = Reads.handle, .context = &x, .stream_request = always, .max_unread_stream = 5000 } });
+        defer r.deinit();
+        // An answer of which much is still to go.
+        r.h.end(.client).read = false;
+        _ = try r.request(&get, true);
+        try r.run();
+        r.auto = false;
+        const id = try r.request(&postTo("/up"), false);
+        var body: [40_000]u8 = undefined;
+        for (&body, 0..) |*b, i| b.* = @truncate(i / 7);
+        try r.send(id, &body, false);
+        try r.run();
+        const had = r.conn.queued().unread;
+        try testing.expect(had >= 5000 and had < 20_000);
+        const t = r.h.t(.server);
+        if (T == @import("streams_transport.zig").StreamsTransport) try testing.expect(t.streams.unread() > 20_000);
+        r.h.ses(.client).close(r.h.t(.client), code.no_error);
+        while (!r.conn.left) _ = try r.turn();
+        try testing.expectEqual(server.Turn.wait, r.turn_was);
+        if (T == @import("streams_transport.zig").StreamsTransport) {
+            try testing.expectEqual(@as(u64, 0), t.streams.holds());
+            try testing.expectEqual(@as(usize, 0), t.live());
+        }
+        try testing.expectEqual(had, r.conn.queued().unread);
+        // Once more is no mistake.
+        t.close(code.no_error, "");
+        try testing.expectEqual(null, t.event());
+        try testing.expect(r.tasks.one());
+        try testing.expect(x.failed and x.right);
+        try testing.expectEqual(had, x.read);
+        try testing.expectEqual(server.Turn.done, r.drive());
+        try testing.expectEqual(null, t.misused());
+    }
 }

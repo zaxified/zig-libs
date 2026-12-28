@@ -1094,6 +1094,22 @@ test "what a handler may leave and will take counts for all until it has a threa
     }
 }
 
+test "a handler the dispatcher does not take leaves nothing laid aside for it" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        x.shared.allowance.store(8 * mib, .monotonic);
+        r.tasks.full = 1;
+        _ = try r.request(&to("/ok"), true);
+        try r.run();
+        try testing.expectEqual(@as(u32, 1), r.tasks.refused);
+        try testing.expectEqual(@as(usize, 0), x.shared.soon.load(.monotonic));
+        try r.empty();
+    }
+}
+
 const Late = struct {
     var go: std.atomic.Value(u32) = .init(0);
     var began: std.atomic.Value(u32) = .init(0);
@@ -1232,4 +1248,57 @@ test "max_memory: idle connections until new ones are refused, then each asks fo
     }
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a page of {d} octets for each of them, all at once: at most {d} seen\n", .{ large, most });
     try testing.expectEqual(@as(u64, 0), s.stats().transport.memory_closed);
+}
+
+test "max_memory: what a client left unread is free when it closes, while its handlers stand and its connection drains" {
+    const crowd = 4;
+    go_on.store(false, .release);
+    defer go_on.store(true, .release);
+    var o = options(16 * mib);
+    o.http.max_body_bytes = mib;
+    o.http.stream_request = struct {
+        fn f(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+            return true;
+        }
+    }.f;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    defer go_on.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+    errdefer std.debug.print("{any}\n", .{s.stats()});
+    // The server's probe timeout has the client's `max_ack_delay` in it: these drain for far longer than is waited for below.
+    const config: quic.connection.Config = .{ .max_ack_delay_ms = 16_000 };
+    var calls: [crowd][2]Call = @splat(@splat(.{ .fields = h.request("POST", "/hold"), .upload = 400_000, .hold_end = true }));
+    var visits: [crowd]Visit = undefined;
+    for (&visits, &calls) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
+    defer for (&visits) |*v| v.deinit();
+    for (&visits) |*v| try c.send(v);
+    const Seen = struct { s: *serve.Server, bound: u64 };
+    try h.wait(Seen{ .s = &s, .bound = crowd * 200_000 }, struct {
+        fn f(x: Seen) bool {
+            const now = x.s.stats();
+            return now.running == 2 * crowd and now.transport.memory_held >= x.bound;
+        }
+    }.f);
+    const full = s.stats().transport.memory_held;
+    for (&visits) |*v| c.quit(v);
+    for (&visits) |*v| try c.join(v);
+    // The connections, and what their handlers have for themselves.
+    const kept = crowd * 100_000;
+    h.wait(Seen{ .s = &s, .bound = kept }, struct {
+        fn f(x: Seen) bool {
+            return x.s.stats().transport.memory_held <= x.bound;
+        }
+    }.f) catch |err| {
+        std.debug.print("full {d}, then {d}\n", .{ full, s.stats().transport.memory_held });
+        return err;
+    };
+    const t = s.stats();
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{d} clients that closed: held {d} before, {d} after\n", .{ crowd, full, t.transport.memory_held });
+    // All of them are still there.
+    try testing.expectEqual(@as(@TypeOf(t.running), 2 * crowd), t.running);
+    try testing.expectEqual(@as(u64, 0), t.transport.memory_closed);
 }
