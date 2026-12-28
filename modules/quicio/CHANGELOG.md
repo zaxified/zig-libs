@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix:** connections have the whole of their share of a turn (`Options.share_ns`), also while datagrams keep arriving. It was
+  counted from the start of the turn, so a worker busy with new clients let one connection answer for each client it took in: under
+  load clients that had been accepted waited for seconds, and some gave up (`handshake_timeout`) without having heard anything.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of any options and sockets of the caller, and of calls in any order
   from the test and from the App's hooks (`sweep_test.zig`, `QUICIO_OPTIONS_FUZZ`, `QUICIO_CALLS_FUZZ`).
 - **2026-12-28** — **Fix** (in `Worker.move`, not yet released): what came together with the peer's close, and the App had not

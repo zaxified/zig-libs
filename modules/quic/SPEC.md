@@ -1075,7 +1075,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 | short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 43 octets or more with the fixed bit |
 | long header | 1. a connection ID of ours · 2. version: unknown and 1200 octets or more | Version Negotiation |
 | — Initial, 0-RTT | 3. (first Destination Connection ID, the client's address) | an Initial: 4. a worker the first octet names, if the packet does not open with keys from the connection ID it carries; else a new client. 0-RTT: dropped |
-| — Handshake | 3. a worker the first octet names | dropped |
+| — Handshake | 3. a worker the first octet names | a stateless reset, for 43 octets or more |
 | — Retry, Version Negotiation | | dropped: we have not asked (a client's connection has a row 1) |
 
 - **One table for all names**, made for `max_connections` at the start and never grown, so nothing waits for it and nothing fails later. Open
@@ -1092,7 +1092,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
   ends it.
 - **A hand-over happens once.** `Outcome.other_worker` has a `Batch` with `handed` set, which exists between the workers of one process only and is never read from the
   wire. The worker that gets one looks for a connection that is there. It passes nothing on, takes no new client and sends no Retry and no Version Negotiation; what is for nobody is counted
-  (`Stats.dropped_handed`). One thing is still answered: a short header, with a reset within the usual rate and size. After a restart, where the kernel steers by address only, that is how a client learns
+  (`Stats.dropped_handed`). One thing is still answered: a short header or a Handshake packet, with a reset within the usual rate and size. After a restart, where the kernel steers by address only, that is how a client learns
   that its connection is gone. When the server came back with fewer workers, the octet names nobody and the worker that got the packet answers itself.
 - **Initials that name another worker are tried first.** Their octet may be the client's own, or that of the worker that answered it. The keys tell the two apart: a client's
   Initials are protected with keys from the connection ID it made up, or from that of a Retry, and still are when it has changed to its server's (RFC 9001 §5.2). So one that opens with the keys of the connection ID it
@@ -1234,6 +1234,9 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   a client may come back from the Retry of one to another.
 - **The reset token** of a connection ID is HMAC-SHA256 of it under `reset`, cut to 16 octets. A process that starts again with the same key can then reset
   what its predecessor had. Hosts may share that key only if every datagram of a living connection reaches its own host (RFC 9000 §21.11).
+- **A Handshake packet for nobody gets a reset too** (RFC 9000 §10.3 allows it and calls silence about as good; quinn is silent). A client that is through sends
+  nothing but Handshake packets until it hears that its server is too (RFC 9002 §6.2.1). A server short of CPU may read them after `handshake_timeout_ms`, when its side is over.
+  Until 2026-12-28 such a client stood still for its whole idle timeout, beside a server that had time again; now its next probe tells it. It has the token by then; one that has not takes no notice.
 - **A reset** has 39 to 42 octets, and a datagram of fewer than 43 has none (as in quic-go and nginx): so it is always shorter than its cause, looks like a real
   packet to who watches the path, and never causes another one. The price: a client that sends only packets of about 35 octets, a PING or an ACK, does not hear from the reset that
   its connection is gone. It hears with its next larger packet, or by its idle timer. Resets have a rate of their own.
