@@ -119,6 +119,7 @@ const Aside = struct {
     url: []const u8 = "",
     thread: ?std.Thread = null,
     result: Error!u16 = 0,
+    over: std.atomic.Value(bool) = .init(false),
 
     fn start(a: *Aside, url: []const u8) !void {
         @memcpy(a.buf[0..url.len], url);
@@ -128,6 +129,7 @@ const Aside = struct {
 
     fn run(a: *Aside) void {
         a.result = a.ask();
+        a.over.store(true, .release);
     }
 
     fn ask(a: *Aside) Error!u16 {
@@ -556,6 +558,71 @@ test "the end of the client: requests under way fail, an open response gives wha
     res.deinit();
     p.http.deinit();
     p.script.deinit();
+}
+
+/// Names that are looked up only once a test says so.
+const Names = struct {
+    asked: std.atomic.Value(u32) = .init(0),
+    open: std.atomic.Value(bool) = .init(true),
+    vtable: std.Io.VTable = undefined,
+
+    var held: Names = .{};
+
+    fn over() std.Io {
+        held = .{};
+        const v4 = ch.v4();
+        held.vtable = v4.vtable.*;
+        held.vtable.netLookup = lookup;
+        return .{ .userdata = v4.userdata, .vtable = &held.vtable };
+    }
+
+    fn lookup(ctx: ?*anyopaque, name: std.Io.net.HostName, results: *std.Io.Queue(std.Io.net.HostName.LookupResult), o: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+        _ = held.asked.fetchAdd(1, .release);
+        while (!held.open.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+        return ch.v4().vtable.netLookup(ctx, name, results, o);
+    }
+};
+
+test "a socket that breaks ends the client: whoever waits is told, and whoever comes later, too" {
+    // No limit of time would end the wait of any of them.
+    var r: Rig = undefined;
+    try r.initOver(Names.over(), ch.plain, .{ .connect_timeout_ms = 0, .total_timeout_ms = 0 }, null);
+    var there = true;
+    defer if (there) r.deinit();
+    defer Names.held.open.store(true, .release);
+    try hello(&r);
+    var asides: [3]Aside = @splat(.{ .http = &r.http });
+    const begun, const asks, const late = .{ &asides[0], &asides[1], &asides[2] };
+    try begun.start(r.url("/slow"));
+    try r.entered(2);
+    // The second one waits for the address of its server while the socket goes.
+    Names.held.open.store(false, .release);
+    const n = Names.held.asked.load(.acquire);
+    try asks.start("https://127.0.0.1.nip.invalid/");
+    try ch.reached(&Names.held.asked, n + 1);
+    ch.breakSocket(&r.h3);
+    try ch.workersLeft(&r.h3);
+    try testing.expectError(error.ConnectionClosed, begun.join());
+    // Nor does it wait for a worker that has gone.
+    try testing.expectError(error.Closing, r.h3.move(null));
+    try late.start(r.url("/hello"));
+    Names.held.open.store(true, .release);
+    const over = h.wait(@as([]Aside, asides[1..]), struct {
+        fn f(xs: []Aside) bool {
+            for (xs) |*x| if (!x.over.load(.acquire)) return false;
+            return true;
+        }
+    }.f);
+    // Whatever still waits is told by this, or the test would not end.
+    r.site.open.store(true, .release);
+    r.h3.deinit();
+    there = false;
+    const results = .{ asks.join(), late.join() };
+    r.http.deinit();
+    r.server.deinit();
+    try over;
+    try testing.expectError(error.ConnectionClosed, results[1]);
+    if (results[0]) |_| return error.Answered else |_| {}
 }
 
 test "an answer that came whole with the end of the connection is whole" {

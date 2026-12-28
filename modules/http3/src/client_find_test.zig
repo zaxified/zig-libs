@@ -134,6 +134,25 @@ const hasty: client.Options = blk: {
     break :blk o;
 };
 
+test "a socket that breaks: the client goes on over TCP, and does not wait for HTTP/3 first" {
+    var script: Script = undefined;
+    try script.init(overH3);
+    defer script.deinit();
+    var o: Origin = undefined;
+    // Only a word of the client's own ends the wait for HTTP/3.
+    var options = patient;
+    options.discovery.fallback_ms = 3_600_000;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    defer o.deinit();
+    o.says("h3=\":{d}\"", .{script.port()});
+    try o.expect("h1  -");
+    try o.expect("over h3");
+    ch.breakSocket(&o.h3);
+    try ch.workersLeft(&o.h3);
+    for (0..2) |_| try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
 test "the first answer comes over TCP and says where HTTP/3 is; the next one comes from there, until it is taken back" {
     for ([_]?http.Client.Http2{ null, .alpn() }) |http2| {
         var o: Origin = undefined;

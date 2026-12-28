@@ -752,6 +752,11 @@ not hold behind one that is up and full, all its streams in use: there a request
 **The end of a connection.** What had arrived whole is given to the reader whole, also after the connection is gone; it
 lies in memory then, at most what the windows let in. Everything else fails with `ConnectionClosed`.
 
+**The end of a worker.** An error of its socket ends it, and `deinit` does. The last thing it does is to shut its mailbox and to tell
+everybody who is in it or waits for a connection (`Pool.finish`, from the hook `idle` of `quicio`). A request that comes later is
+refused by the mailbox: `ConnectionClosed`, or TCP under discovery, with the mark `failed` for the alternative. The client does not
+open another socket by itself.
+
 **The seam.** `client_engine.zig` alone imports `quicio`. An engine gets a `client.Setup` and has `init`, `start`,
 `mailbox`, `finish`, `deinit` and `counts`; the pool asks of it `connect`, `now` and a carrier. Which one runs is a field,
 `Options.engine`, with one value today.
@@ -944,6 +949,11 @@ over TCP, as if it had not been early ("Sent or not").
   with `Dispatcher.io` (`baton`); a stop with a handler at work, and one whose connection went first; every verdict of `admission`,
   and `gone` once for six ends of a client, with loops and with threads (what a verdict points to is freed there); `peerOf` with
   a certificate, without, and in early data; loops that never came or went away.
+- `serve_loop_life_test`: the test itself calls `turn`, so each step has one order. A stop with four workers at four points of their
+  lives, before any loop has come, with a grace and a handler that outlives it, and with a socket that breaks behind it; `attach` after
+  the end; whose dispatcher has the handlers and hears of their ends; handlers that end one after another behind clients that are
+  gone; `deinit` in the middle of handshakes and with handlers at work; `init` with every allocation failing, memory and
+  descriptors counted.
 - `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig)): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
   trailer, 200 requests at once, 0-RTT, 103 and trailers, a download given up, an event stream left, the same handler over
   all three protocols by `alt-svc`), ngtcp2's client with nghttp3 (three requests) and curl with quiche 0.22 (a GET, 1 MB
