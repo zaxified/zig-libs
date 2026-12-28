@@ -1132,6 +1132,9 @@ over a kernel's QUIC sockets has to answer these.
 - **A bound for one client address** of the server's own. `admission` lets the caller keep one, with `proved` also without a round trip (2026-12-26).
 - **`admission` decides at once** (2026-12-26). One that has to ask somebody else first would need a client that waits, which `quic.Endpoint`
   has and `quicio` does not hand on. Size: S to M, when somebody needs it.
+- **Blocked sections of a connection that is over:** with a QPACK table (`qpack_max_table_capacity`, off by default) the decoder keeps
+  the sections that wait for it until the session is freed, which a handler that stands can delay. Bounded by the limits of the table;
+  found by reading (2026-12-28), not measured. Size: S.
 - **Several hosts behind one address:** stateless reset and address tokens have keys of one process; `quicio` would have
   to take them from outside.
 - **Signatures of the handshake off the worker.** An RSA signature stands in the way of the worker's other connections.
