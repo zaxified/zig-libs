@@ -56,6 +56,25 @@ pub const Kind = enum { tcp, quic };
 /// The tag of `Client.Options.ca`.
 pub const Verification = enum { no_verification, self_signed, bundle };
 
+/// The path a kept chain was verified along, so that an offer can look at what
+/// may have changed since instead of verifying every signature again
+/// (`Client.storedChainValid`). All public data.
+pub const VerifiedPath = struct {
+    /// The path's certificates without its trust anchor, as indices into the
+    /// kept chain, the leaf first. `len` 0: no record. Under `.self_signed`
+    /// the leaf alone.
+    len: u8 = 0,
+    idx: [max_chain_len]u8 = undefined,
+    /// The trust anchor: length and SHA-256 of its whole DER, since its dates,
+    /// constraints and key usages count too. Length 0 under `.self_signed`.
+    anchor_len: u32 = 0,
+    anchor_sha256: [32]u8 = @splat(0),
+    /// The first and the last second (of the epoch) at which every certificate
+    /// of the path is valid, the anchor included.
+    valid_from_s: i64 = 0,
+    valid_until_s: i64 = 0,
+};
+
 pub const ClientSession = struct {
     /// Set at `reserve`; kept by `wipe`, as the name is.
     kind: Kind = .tcp,
@@ -93,6 +112,9 @@ pub const ClientSession = struct {
     chain_buf: [max_chain_bytes]u8 = undefined,
     chain_lens: [max_chain_len]u16 = undefined,
     chain_count: u8 = 0,
+    /// How the kept chain was verified. An entry filled by hand has none:
+    /// its first offer verifies the chain in full and records the path.
+    path: VerifiedPath = .{},
 
     // QUIC only (all from the connection the ticket came over).
 
@@ -182,9 +204,11 @@ pub const ClientSession = struct {
         return out[0..s.chain_count];
     }
 
-    /// Store `certs` (false: too large, nothing kept).
+    /// Store `certs` (false: too large, nothing kept). They are not known to
+    /// be verified: a path recorded for the chain before goes.
     pub fn setChain(s: *ClientSession, certs: []const []const u8) bool {
         s.chain_count = 0;
+        s.path = .{};
         if (certs.len > max_chain_len) return false;
         var off: usize = 0;
         for (certs) |c| {
@@ -198,6 +222,13 @@ pub const ClientSession = struct {
             off += c.len;
         }
         s.chain_count = @intCast(certs.len);
+        return true;
+    }
+
+    /// `setChain` with the path `certs` were verified along.
+    pub fn setVerifiedChain(s: *ClientSession, certs: []const []const u8, path: *const VerifiedPath) bool {
+        if (!s.setChain(certs)) return false;
+        s.path = path.*;
         return true;
     }
 
@@ -388,6 +419,29 @@ test "ClientSession: an entry without a ticket is never fresh, however young (au
     try testing.expect(!s.fresh(1_000_000));
     s.usable = true;
     try testing.expect(s.fresh(1_000_000));
+}
+
+test "ClientSession: the path record goes with its chain -- another chain, one that does not fit, wipe, drop, a new name" {
+    var storage: [1]ClientSession = undefined;
+    var c: SessionCache = .init(&storage, null);
+    defer c.deinit();
+    const path: VerifiedPath = .{ .len = 1, .anchor_len = 7, .valid_until_s = 9 };
+    const big: [max_chain_bytes + 1]u8 = @splat(1);
+    for (0..6) |how| {
+        errdefer std.debug.print("case {d}\n", .{how});
+        const e = c.reserve("a.test").?;
+        try testing.expect(e.setVerifiedChain(&.{ "leaf", "inter" }, &path));
+        try testing.expectEqual(@as(u8, 1), e.path.len);
+        switch (how) {
+            0 => try testing.expect(e.setChain(&.{"other"})),
+            1 => try testing.expect(!e.setChain(&.{&big})),
+            2 => try testing.expect(!e.setVerifiedChain(&.{&big}, &path)),
+            3 => e.wipe(),
+            4 => try testing.expect(c.drop("a.test")),
+            else => _ = c.reserve("b.test").?,
+        }
+        try testing.expectEqual(@as(u8, 0), e.path.len);
+    }
 }
 
 test "ClientSession.setChain: exactly max_chain_bytes fits, one more does not (audit 2026-10-26, mutant 13)" {

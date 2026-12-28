@@ -72,6 +72,7 @@ test {
     _ = @import("keypair.zig");
     _ = quic;
     _ = @import("quic_test.zig");
+    _ = @import("resume_path_test.zig");
     // The handshake path: analysed in full, so a patch that does not
     // compile cannot hide behind laziness.
     std.testing.refAllDecls(Client);

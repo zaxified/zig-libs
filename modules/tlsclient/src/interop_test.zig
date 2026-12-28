@@ -11,6 +11,7 @@
 const std = @import("std");
 const Client = @import("Client.zig");
 const hello_msg = @import("hello.zig");
+const verify = @import("verify.zig");
 const ClientKeyPair = @import("keypair.zig").ClientKeyPair;
 const x509 = @import("x509");
 const testing = std.testing;
@@ -1154,6 +1155,9 @@ test "interop: TLS 1.2 resumption -- the ticket of a full handshake resumes, twi
     try testing.expectEqual(@as(i64, @intCast(leaf.validity.not_after)), e.leaf_not_after_s);
     try testing.expect(e.verification == .bundle);
     try testing.expectEqual(@as(u8, 2), e.chain_count);
+    // The path as well: the resumptions below verify no signature.
+    try testing.expectEqualSlices(u8, &.{ 0, 1 }, e.path.idx[0..e.path.len]);
+    const checks = verify.signature_checks.load(.monotonic);
     const gen = e.generation;
     for (0..2) |_| {
         var storage: [16 * 1024]u8 = undefined;
@@ -1169,6 +1173,8 @@ test "interop: TLS 1.2 resumption -- the ticket of a full handshake resumes, twi
         try testing.expectEqual(first.group, again.group);
         try testing.expectEqual(first.group, ci.negotiated_group);
         try testing.expectEqual(gen, e.generation);
+        try testing.expectEqual(@as(usize, 3), ci.verifiedChain().len);
+        try testing.expectEqual(checks, verify.signature_checks.load(.monotonic));
     }
 }
 

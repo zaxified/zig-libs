@@ -1194,12 +1194,13 @@ test "mutation 2026-12-03: Options.anchors are trusted when a stored chain is re
     _ = prime(&cache, .{ .real_chain = true });
     const r2 = runAnchored("", &cache, &none, &.{});
     try testing.expectEqual(@as(usize, 0), findExt(r2.out[5..], hello.ext_session_ticket).?.len);
-    // The resumption itself (`copyKeptChainVerified`): the kept chain is verified again, with the anchor.
+    // The resumption itself, with the anchor in its view.
     _ = prime(&cache, .{ .real_chain = true });
     var th: Sha256 = undefined;
     const server = buildServer(&srv_buf, ch, .{}, &th);
     const r3 = runAnchored(server, &cache, &none, &.{root});
     try testing.expect(r3.err == null);
     try testing.expect(info.did_resume);
+    try testing.expectEqualSlices(u8, root, info.verifiedChain()[2]);
     try expectClientFinished(r3.out, ch.len, &th);
 }

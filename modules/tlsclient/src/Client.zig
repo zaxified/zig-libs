@@ -429,6 +429,11 @@ pub const ConnectionInfo = struct {
     held_chain: ?[]const u8 = null,
     held_lens: [session.max_chain_len]u16 = undefined,
     held_count: usize = 0,
+    /// The path the session's chain is verified along: places in the chain,
+    /// its length standing for the trust anchor, whose octets are held behind
+    /// the chain.
+    held_path: [verify.max_path_len]u8 = undefined,
+    held_path_len: usize = 0,
 
     pub const max_scts = 16;
 
@@ -444,8 +449,8 @@ pub const ConnectionInfo = struct {
     /// The path the chain was verified along, leaf first, the trust anchor
     /// from the bundle last (Go `ConnectionState.VerifiedChains`, its first
     /// chain: `x509.verifyChainPath` builds one). Empty without `.bundle`
-    /// verification. On a resumption, the kept chain verified again under
-    /// the current bundle (as at offer time).
+    /// verification. On a resumption, the path the kept chain was verified
+    /// along, its anchor still trusted when the session was offered.
     pub fn verifiedChain(ci: *const ConnectionInfo) []const []const u8 {
         return ci.verified_chain_buf[0..ci.verified_chain_len];
     }
@@ -509,10 +514,12 @@ pub const ConnectionInfo = struct {
         return out;
     }
 
-    /// The chain kept with `e`, the session about to be offered, copied while
-    /// the caller holds the cache lock: by the time the server accepts,
-    /// another connection may have the entry.
-    fn hold(ci: *ConnectionInfo, e: *const ClientSession) void {
+    /// The chain kept with `e`, the session about to be offered, and `path`,
+    /// along which it is verified (slices of the entry's chain, the trust
+    /// anchor last; empty without one), copied while the caller holds the cache
+    /// lock and the bundle's: by the time the server accepts, another
+    /// connection may have the entry, and the bundle may be another.
+    fn hold(ci: *ConnectionInfo, e: *const ClientSession, path: []const []const u8) void {
         var buf: [session.max_chain_len][]const u8 = undefined;
         const chain = e.chain(&buf);
         var n: usize = 0;
@@ -521,14 +528,19 @@ pub const ConnectionInfo = struct {
             n += der.len;
         }
         ci.held_count = chain.len;
-        if (n > ci.storage.len - ci.used) return;
-        const at = ci.storage[ci.storage.len - n ..];
-        @memcpy(at, e.chain_buf[0..n]);
+        ci.held_chain = null;
+        const anchor: []const u8 = if (path.len != 0) path[path.len - 1] else "";
+        for (path, ci.held_path[0..path.len]) |der, *i| i.* = verify.indexIn(chain, der) orelse @intCast(chain.len);
+        ci.held_path_len = path.len;
+        if (n + anchor.len > ci.storage.len - ci.used) return;
+        const at = ci.storage[ci.storage.len - n - anchor.len ..];
+        @memcpy(at[0..n], e.chain_buf[0..n]);
+        @memcpy(at[n..], anchor);
         ci.held_chain = at;
     }
 
     /// The server accepted the session on offer: what was held becomes
-    /// `peerCertificates`.
+    /// `peerCertificates` and `verifiedChain`.
     fn takeHeld(ci: *ConnectionInfo) error{ConnectionInfoTooSmall}!void {
         const held = ci.held_chain orelse return error.ConnectionInfoTooSmall;
         var rest = ci.storage[ci.used..][0..held.len];
@@ -539,6 +551,10 @@ pub const ConnectionInfo = struct {
             rest = rest[n..];
         }
         ci.peer_certificates_len = ci.held_count;
+        for (ci.held_path[0..ci.held_path_len], ci.verified_chain_buf[0..ci.held_path_len]) |i, *der| {
+            der.* = if (i < ci.held_count) ci.peer_certificates_buf[i] else rest;
+        }
+        ci.verified_chain_len = ci.held_path_len;
     }
 
     fn reset(ci: *ConnectionInfo) void {
@@ -936,6 +952,8 @@ const ServerCertificate = struct {
     chain_len: usize = 0,
     /// The leaf's notAfter (seconds).
     not_after: i64 = std.math.maxInt(i64),
+    /// How the chain was verified, for the session cache.
+    path: session.VerifiedPath = .{},
 
     pub fn certificates(sc: *const ServerCertificate) []const []const u8 {
         return sc.chain[0..sc.chain_len];
@@ -1060,14 +1078,16 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
             // std cannot read is checked by x509 when it
             // is ML-DSA, and refused otherwise (RSASSA-PSS).
             try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
+            if (options.session_cache != null) out.path = verify.recordSelfSigned(peer_chain[0]);
         },
         .bundle => |ca| {
             try ca.lock.lockShared(ca.io);
             defer ca.lock.unlockShared(ca.io);
-            if (info) |ci| {
-                var path: [verify.max_path_len][]const u8 = undefined;
-                try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
-            } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
+            const sent = peer_chain[0..peer_chain_len];
+            var path_buf: [verify.max_path_len][]const u8 = undefined;
+            const path = try verify.verifyPathWith(sent, ca.bundle, options.anchors, now_sec, if (info != null or options.session_cache != null) &path_buf else null);
+            if (info) |ci| try ci.keepPath(path, sent);
+            if (options.session_cache != null) out.path = verify.recordPath(sent, path);
         },
     }
     return certs;
@@ -1204,7 +1224,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
             } else {
                 offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(now_ms), e.ticket_age_add) };
                 @memcpy(offer.?.ticket_buf[0..e.ticket_len], e.ticket());
-                if (info) |ci| ci.hold(e);
             }
         };
     };
@@ -1235,7 +1254,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     offer12 = .{ .entry = e, .generation = e.generation, .ticket_len = e.ticket_len, .suite = e.suite12, .ems = e.ems12, .group = e.group12 };
                     @memcpy(offer12.?.master[0..], e.resumption_secret[0..48]);
                     @memcpy(offer12.?.ticket_buf[0..e.ticket_len], e.ticket());
-                    if (info) |ci| ci.hold(e);
                     track.* = e.generation;
                 }
             }
@@ -2068,7 +2086,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         if (psk_accepted) {
                             handshake_state = .finished;
                             if (info) |ci| {
-                                try takeKeptChainVerified(ci, &options, now_sec);
+                                try ci.takeHeld();
                                 fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, false);
                                 ci.did_resume = true;
                                 if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2103,7 +2121,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 e.wipe();
                                 e.leaf_not_after_s = server_cert.not_after;
                                 e.verification = verificationOf(options.ca);
-                                _ = e.setChain(server_cert.certificates());
+                                _ = e.setVerifiedChain(server_cert.certificates(), &server_cert.path);
                                 entry12 = e;
                                 entry12_gen = e.generation;
                                 track.* = e.generation;
@@ -2528,7 +2546,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                                 e.ticket_len = 0;
                                                 e.leaf_not_after_s = server_cert.not_after;
                                                 e.verification = verificationOf(options.ca);
-                                                _ = e.setChain(server_cert.certificates());
+                                                _ = e.setVerifiedChain(server_cert.certificates(), &server_cert.path);
                                             }
                                             session_entry = e;
                                             session_generation = e.generation;
@@ -2571,7 +2589,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         // transcript through the server's.
                                         p.transcript_hash.update(wrapped_handshake);
                                         if (info) |ci| {
-                                            try takeKeptChainVerified(ci, &options, now_sec);
+                                            try ci.takeHeld();
                                             fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, ems_negotiated);
                                             ci.did_resume = true;
                                             if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2863,7 +2881,7 @@ pub const internal = struct {
     pub const resetInfo = ConnectionInfo.reset;
     pub const keepInInfo = ConnectionInfo.keep;
     pub const keepLocalInInfo = ConnectionInfo.keepLocal;
-    pub const holdInInfo = ConnectionInfo.hold;
+    pub const takeHeldInInfo = ConnectionInfo.takeHeld;
     pub const fillInfo = Client.fillInfo;
     pub const alpnExtension = Client.alpnExtension;
     pub const alpnSelected = Client.alpnSelected;
@@ -2876,7 +2894,6 @@ pub const internal = struct {
     pub const storedChainValid = Client.storedChainValid;
     pub const resumableUnder = Client.resumableUnder;
     pub const verificationOf = Client.verificationOf;
-    pub const takeKeptChainVerified = Client.takeKeptChainVerified;
     pub const keepTicket = Client.keepTicket;
     pub const echOuter = Client.echOuter;
     pub const echShConfirmed = Client.echShConfirmed;
@@ -3001,31 +3018,29 @@ fn fillBinder(comptime H: type, msg: []u8, psk: *const [64]u8, prefix: *const H)
     tlsresume.psk.computeBinder(Hkdf, Hmac, msg[msg.len - n ..][0..n], &bk, &th);
 }
 
-/// A resumed session's view: the certificates kept with the ticket (held
-/// since the offer) and, under `.bundle`, the path they verify along now
-/// (`verifiedChain`).
-fn takeKeptChainVerified(ci: *ConnectionInfo, options: *const Options, now_s: i64) (error{ConnectionInfoTooSmall} || verify.Error || std.Io.Cancelable)!void {
-    try ci.takeHeld();
-    switch (options.ca) {
-        .bundle => |ca| {
-            try ca.lock.lockShared(ca.io);
-            defer ca.lock.unlockShared(ca.io);
-            var path: [verify.max_path_len][]const u8 = undefined;
-            try ci.keepPath(try verify.verifyPathWith(ci.peerCertificates(), ca.bundle, options.anchors, now_s, &path), ci.peerCertificates());
-        },
-        else => {},
+/// Go's `loadSession` checks at offer time over the chain kept with the
+/// session (`e`, caller holds the cache lock): the host name still matches the
+/// leaf, and the chain still verifies under the CURRENT roots and clock
+/// (`anyValidVerifiedChain`) -- a CA removed from the bundle, or a certificate
+/// expired since, ends the session. `.no_verification` sessions are resumed
+/// only without verification (`resumableUnder`): nothing is re-checked for
+/// them.
+///
+/// The verdict is a full verification's. The signatures are not verified for
+/// it when the entry says along which path they were (`ClientSession.path`)
+/// and that path still holds (`verify.recordedPath`); else the chain is
+/// verified in full, and the path recorded.
+///
+/// True: the session may be offered, and `options.connection_info` holds its
+/// chain and path for when the server accepts it. Over QUIC the ticket itself
+/// is copied later (`QuicClient.loadSession`), if the entry is still of the
+/// same generation: then it has the same chain.
+fn storedChainValid(e: *ClientSession, options: *const Options, host: []const u8, now_s: i64) bool {
+    const info = options.connection_info;
+    if (options.ca == .no_verification) {
+        if (info) |ci| ci.hold(e, &.{});
+        return true;
     }
-}
-
-/// Go's `loadSession` checks at offer time, run again over the chain kept
-/// with the session (`e`, caller holds the cache lock): the host name still
-/// matches the leaf, and the chain still verifies under the CURRENT roots and
-/// clock (`anyValidVerifiedChain`) -- a CA removed from the bundle, or a
-/// certificate expired since, ends the session. `.no_verification` sessions
-/// are resumed only without verification (`resumableUnder`): nothing is
-/// re-checked for them.
-fn storedChainValid(e: *const ClientSession, options: *const Options, host: []const u8, now_s: i64) bool {
-    if (options.ca == .no_verification) return true;
     var buf: [session.max_chain_len][]const u8 = undefined;
     const chain = e.chain(&buf);
     if (chain.len == 0) return false;
@@ -3033,17 +3048,27 @@ fn storedChainValid(e: *const ClientSession, options: *const Options, host: []co
     switch (options.ca) {
         .no_verification => unreachable,
         .self_signed => {
-            const parsed: ?Certificate.Parsed = (Certificate{ .buffer = chain[0], .index = 0 }).parse() catch |perr| switch (perr) {
-                error.CertificateHasUnrecognizedObjectId => null,
-                else => return false,
-            };
-            verify.verifySelfSigned(chain[0], parsed, now_s) catch return false;
+            if (!verify.recordValidAt(&e.path, now_s)) {
+                const parsed: ?Certificate.Parsed = (Certificate{ .buffer = chain[0], .index = 0 }).parse() catch |perr| switch (perr) {
+                    error.CertificateHasUnrecognizedObjectId => null,
+                    else => return false,
+                };
+                verify.verifySelfSigned(chain[0], parsed, now_s) catch return false;
+                e.path = verify.recordSelfSigned(chain[0]);
+            }
+            if (info) |ci| ci.hold(e, &.{});
             return true;
         },
         .bundle => |ca| {
             ca.lock.lockShared(ca.io) catch return false;
             defer ca.lock.unlockShared(ca.io);
-            _ = verify.verifyPathWith(chain, ca.bundle, options.anchors, now_s, null) catch return false;
+            var path_buf: [verify.max_path_len][]const u8 = undefined;
+            const path = verify.recordedPath(chain, &e.path, ca.bundle, options.anchors, now_s, &path_buf) orelse full: {
+                const p = verify.verifyPathWith(chain, ca.bundle, options.anchors, now_s, &path_buf) catch return false;
+                e.path = verify.recordPath(chain, p);
+                break :full p;
+            };
+            if (info) |ci| ci.hold(e, path);
             return true;
         },
     }
@@ -5332,7 +5357,7 @@ test "ConnectionInfo.hold: the chain of the session on offer waits at the end of
     var ci: ConnectionInfo = .init(&storage);
     // Fits exactly beside six octets kept meanwhile; the entry is not read
     // again.
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     e.wipe();
     try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
     try std.testing.expectEqualStrings("staple", try ci.keep("staple"));
@@ -5344,21 +5369,33 @@ test "ConnectionInfo.hold: the chain of the session on offer waits at the end of
     // One more octet kept takes its room: too small only if it is needed.
     ci.reset();
     try std.testing.expect(e.setChain(&.{ "leaf", "issuer" }));
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     try std.testing.expectEqualStrings("staples", try ci.keep("staples"));
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
     try std.testing.expectEqualStrings("the rest.", try ci.keep("the rest."));
     // A storage it fills, and one it does not fit into at all.
     ci = .init(storage[0..10]);
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     try ci.takeHeld();
     try std.testing.expectEqualStrings("issuer", ci.peerCertificates()[1]);
     ci = .init(storage[0..9]);
-    ci.hold(&e);
+    ci.hold(&e, &.{});
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    // The path: the chain's own certificates and the anchor behind them.
+    ci = .init(storage[0..14]);
+    var kept_buf: [session.max_chain_len][]const u8 = undefined;
+    const kept_chain = e.chain(&kept_buf);
+    ci.hold(&e, &.{ kept_chain[0], kept_chain[1], "root" });
+    try ci.takeHeld();
+    try std.testing.expectEqual(@as(usize, 3), ci.verifiedChain().len);
+    for (ci.peerCertificates(), ci.verifiedChain()[0..2]) |sent, on_path| try std.testing.expectEqual(sent.ptr, on_path.ptr);
+    try std.testing.expectEqualStrings("root", ci.verifiedChain()[2]);
+    ci = .init(storage[0..13]);
+    ci.hold(&e, &.{ kept_chain[0], kept_chain[1], "root" });
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
     // A session made without verification may have no chain.
     e.chain_count = 0;
-    ci.hold(&e);
+    ci.hold(&e, &.{});
     try ci.takeHeld();
     try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
 }

@@ -24,7 +24,7 @@ const certs = tlsserver.test_fixtures;
 
 const host = "good.example.test";
 /// 2026-12-23, inside every fixture's validity.
-const base_s: i64 = 1_797_984_000;
+pub const base_s: i64 = 1_797_984_000;
 const client_tp = "\x01\x04\x80\x00\x75\x30client parameters";
 const server_tp = "\x04\x04\x80\x10\x00\x00server parameters";
 
@@ -273,7 +273,7 @@ pub const Peer = struct {
 const Cut = union(enum) { whole, every: usize, random: u64 };
 
 /// The secrets of both sides as they appeared, and what `feed` reported.
-const Seen = struct {
+pub const Seen = struct {
     const Slot = struct { len: usize = 0, buf: [48]u8 = undefined };
     client: [2][4]Slot = @splat(@splat(.{})),
     server: [2][4]Slot = @splat(@splat(.{})),
@@ -334,7 +334,7 @@ fn result(seen: *Seen, r: quic.Result) !void {
 }
 
 /// Both ends until neither has anything to say.
-fn drive(c: *QuicClient, s: *Server, cut: Cut, seen: *Seen) !void {
+pub fn drive(c: *QuicClient, s: *Server, cut: Cut, seen: *Seen) !void {
     var prng = std.Random.DefaultPrng.init(if (cut == .random) cut.random else 0);
     const r = prng.random();
     try seen.look(c, s);
@@ -401,7 +401,7 @@ const Snapshot = struct {
 
 /// A whole handshake that must succeed with equal secrets, exporters and
 /// parameters on both sides; `c` is the caller's to `deinit`.
-fn connect(c: *QuicClient, p: *Peer, o: *const quic.Options, cut: Cut) !Seen {
+pub fn connect(c: *QuicClient, p: *Peer, o: *const quic.Options, cut: Cut) !Seen {
     try c.initInto(o, buffers(o));
     var seen: Seen = .{};
     const offered = c.earlyOffer() != null;
@@ -1975,7 +1975,7 @@ test "quic: connections resuming one ticket at once, with a session view -- none
 
 /// A TCP `Client` and `p`'s server, in one thread: what the client reads is
 /// made when it asks.
-const TcpPair = struct {
+pub const TcpPair = struct {
     p: *Peer,
     reader: std.Io.Reader,
     writer: std.Io.Writer,
@@ -1993,8 +1993,11 @@ const TcpPair = struct {
     /// Runs when the hello is out and nothing of the server's is there.
     before_answer: ?*const fn (*TcpPair) anyerror!void,
     other: ?*TcpPair,
+    /// Null: the world's bundle.
+    ca: ?@FieldType(Client.Options, "ca"),
+    verify_connection: ?Client.VerifyConnection,
 
-    fn create(w: *World, setup: ServerSetup, seed: u64) !*TcpPair {
+    pub fn create(w: *World, setup: ServerSetup, seed: u64) !*TcpPair {
         const t = try w.gpa.create(TcpPair);
         errdefer w.gpa.destroy(t);
         t.p = try .create(w, setup);
@@ -2009,31 +2012,34 @@ const TcpPair = struct {
         t.info = .init(&t.info_buf);
         t.before_answer = null;
         t.other = null;
+        t.ca = null;
+        t.verify_connection = null;
         return t;
     }
 
-    fn destroy(t: *TcpPair) void {
+    pub fn destroy(t: *TcpPair) void {
         const gpa = t.p.w.gpa;
         t.p.destroy();
         gpa.destroy(t);
     }
 
-    fn connect(t: *TcpPair, cache: *session.SessionCache) !void {
+    pub fn connect(t: *TcpPair, cache: *session.SessionCache) !void {
         const w = t.p.w;
         try Client.initInto(&t.client, &t.reader, &t.writer, .{
             .host = .{ .explicit = host },
-            .ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &w.bundle } },
+            .ca = t.ca orelse .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &w.bundle } },
             .read_buffer = &t.rb,
             .write_buffer = &t.wb,
             .entropy = &t.entropy,
             .realtime_now = at(0),
             .session_cache = cache,
             .connection_info = &t.info,
+            .verify_connection = t.verify_connection,
         });
-        const chain = w.chain.certifiedKey().chain;
+        const chain = t.p.ck.chain;
         try testing.expectEqual(chain.len, t.info.peerCertificates().len);
         for (chain, t.info.peerCertificates()) |want, got| try testing.expectEqualSlices(u8, want, got);
-        try testing.expectEqual(@as(usize, 3), t.info.verifiedChain().len);
+        try testing.expectEqual(@as(usize, if (t.ca == null) 3 else 0), t.info.verifiedChain().len);
         // One octet of data brings the tickets before it.
         try t.client.writer.flush();
         try t.pump();

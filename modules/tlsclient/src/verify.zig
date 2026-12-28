@@ -20,9 +20,16 @@
 //! leaf exactly as before.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const x509 = @import("x509");
 const testkit = @import("testkit");
 const Certificate = std.crypto.Certificate;
+const VerifiedPath = @import("session.zig").VerifiedPath;
+
+/// Tests only: how many times certificates' signatures were verified
+/// (`verifyPathWith`, `verifySelfSigned`). An offer of a session with a path
+/// record must not add to it.
+pub var signature_checks: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
 
 /// The most certificates a server's Certificate message may carry. Real
 /// chains are 2-4; `x509.Options.max_intermediates` (8) plus the leaf and a
@@ -63,6 +70,7 @@ pub fn verifyAgainstBundle(chain: []const []const u8, bundle: *const Certificate
 /// refuses the OID), and refused otherwise (RSASSA-PSS, SLH-DSA).
 /// `noinline`: ML-DSA verification needs a large frame (see `Client.init`).
 pub noinline fn verifySelfSigned(der: []const u8, parsed: ?Certificate.Parsed, now_sec: i64) !void {
+    if (builtin.is_test) _ = signature_checks.fetchAdd(1, .monotonic);
     if (parsed) |p| return x509.verifyParsedLink(p, p, now_sec);
     x509.chain.verifyMlDsaLink(der, der, now_sec) catch |e| return switch (e) {
         error.CertificateExpired => error.CertificateExpired,
@@ -95,6 +103,7 @@ pub const max_extra_anchors = 16;
 /// calls it from four places, and inlined each copy brought `x509.verifyChain`'s
 /// frames into `Client.init`'s (ReleaseFast stack probe, 2026-12-03).
 pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, path_out: ?*[max_path_len][]const u8) Error![]const []const u8 {
+    if (builtin.is_test) _ = signature_checks.fetchAdd(1, .monotonic);
     if (chain.len == 0 or chain.len > max_chain_len) return error.TlsCertificateNotVerified;
     if (extra.len > max_extra_anchors) return error.TlsCertificateNotVerified;
     // Trust anchors: the bundle's certificate for every issuer name the chain
@@ -124,6 +133,8 @@ pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certifi
 
     var scratch: [scratch_len]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    // An option whose answer may change while the certificates do not (a CRL,
+    // say) must be asked in `recordedPath` too: a resumption comes by there.
     const opts: x509.Options = .{ .now_sec = now_sec, .required_eku = .server_auth };
     const out = path_out orelse {
         _ = x509.verifyChain(fba.allocator(), chain, anchors[0..n], opts) catch return error.TlsCertificateNotVerified;
@@ -134,6 +145,86 @@ pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certifi
     if (vp.certs.len > out.len) return error.TlsCertificateNotVerified;
     for (vp.certs, out[0..vp.certs.len]) |c, *o| o.* = c;
     return out[0..vp.certs.len];
+}
+
+/// What `recordedPath` needs of `path`, along which `chain` was verified
+/// (`verifyPathWith`: slices of `chain`, then the anchor). No record (`len` 0)
+/// for a path that is an anchor alone.
+pub fn recordPath(chain: []const []const u8, path: []const []const u8) VerifiedPath {
+    if (path.len < 2 or path.len - 1 > max_chain_len) return .{};
+    const last = path.len - 1;
+    var rec = recordValidity(path) orelse return .{};
+    for (path[0..last], rec.idx[0..last]) |der, *i| i.* = indexIn(chain, der) orelse return .{};
+    rec.anchor_len = std.math.cast(u32, path[last].len) orelse return .{};
+    std.crypto.hash.sha2.Sha256.hash(path[last], &rec.anchor_sha256, .{});
+    rec.len = @intCast(last);
+    return rec;
+}
+
+/// `recordPath` for a leaf that `verifySelfSigned` took.
+pub fn recordSelfSigned(leaf: []const u8) VerifiedPath {
+    var rec = recordValidity(&.{leaf}) orelse return .{};
+    rec.idx[0] = 0;
+    rec.len = 1;
+    return rec;
+}
+
+/// The seconds every certificate of `path` is valid at, in a record with
+/// nothing else. Null: a certificate that cannot be read.
+fn recordValidity(path: []const []const u8) ?VerifiedPath {
+    var rec: VerifiedPath = .{ .valid_from_s = std.math.minInt(i64), .valid_until_s = std.math.maxInt(i64) };
+    for (path) |der| {
+        const v = x509.chain.certValidity(der) catch return null;
+        rec.valid_from_s = @max(rec.valid_from_s, std.math.cast(i64, v.not_before) orelse std.math.maxInt(i64));
+        rec.valid_until_s = @min(rec.valid_until_s, std.math.cast(i64, v.not_after) orelse std.math.maxInt(i64));
+    }
+    return rec;
+}
+
+/// The place of `der`, one of `chain`'s own slices, in `chain`.
+pub fn indexIn(chain: []const []const u8, der: []const u8) ?u8 {
+    for (chain, 0..) |c, i| if (c.ptr == der.ptr and c.len == der.len) return @intCast(i);
+    return null;
+}
+
+/// Whether `now_sec` is inside the validity of every certificate recorded.
+pub fn recordValidAt(rec: *const VerifiedPath, now_sec: i64) bool {
+    return rec.len != 0 and rec.valid_from_s <= now_sec and now_sec <= rec.valid_until_s;
+}
+
+/// The path of `rec`, made for `chain`, if `verifyPathWith` would find it
+/// again at `now_sec`: everything it judges is a function of the path's own
+/// octets, but for two things. The clock must be inside the validity of every
+/// certificate, and the trust anchor still be one of the caller's -- the same
+/// certificate, not one of the same name and key, which may have other dates
+/// and constraints. (Go asks the same of a cached session:
+/// `anyValidVerifiedChain`.) No signature is verified. Null says nothing about
+/// the chain: `verifyPathWith` then has the verdict, and may know another path.
+pub fn recordedPath(chain: []const []const u8, rec: *const VerifiedPath, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, out: *[max_path_len][]const u8) ?[]const []const u8 {
+    if (!recordValidAt(rec, now_sec)) return null;
+    if (rec.len > max_chain_len) return null;
+    for (rec.idx[0..rec.len], out[0..rec.len]) |i, *der| {
+        if (i >= chain.len) return null;
+        der.* = chain[i];
+    }
+    out[rec.len] = recordedAnchor(out[rec.len - 1], rec, bundle, extra) orelse return null;
+    return out[0 .. rec.len + 1];
+}
+
+/// The trust anchor of `rec` among the caller's: where `verifyPathWith` looks
+/// for the issuer of `last`, then the extra ones.
+fn recordedAnchor(last: []const u8, rec: *const VerifiedPath, bundle: *const Certificate.Bundle, extra: []const []const u8) ?[]const u8 {
+    const issuer = (x509.chain.certSerialAndIssuer(last) catch return null).issuer;
+    if (bundle.find(issuer)) |at| if (anchorDer(bundle, at)) |der| if (isAnchor(rec, der)) return der;
+    for (extra) |der| if (isAnchor(rec, der)) return der;
+    return null;
+}
+
+fn isAnchor(rec: *const VerifiedPath, der: []const u8) bool {
+    if (der.len != rec.anchor_len) return false;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(der, &digest, .{});
+    return std.mem.eql(u8, &digest, &rec.anchor_sha256);
 }
 
 /// The whole DER of the bundle certificate starting at `at`. The bundle's

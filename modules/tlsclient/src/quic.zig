@@ -510,7 +510,6 @@ pub const QuicClient = struct {
         if (e.generation != generation or !e.fresh(c.now_ms)) return;
         c.offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(c.now_ms), e.ticket_age_add) };
         @memcpy(c.offer.?.ticket_buf[0..e.ticket_len], e.ticket());
-        if (c.opts.connection_info) |ci| shared.holdInInfo(ci, e);
 
         // 0-RTT needs the protocol the ticket was issued under on offer again
         // (RFC 9001 §4.6.3) and its transport parameters (RFC 9000 §7.4.1).
@@ -1007,7 +1006,7 @@ pub const QuicClient = struct {
         if (c.psk_accepted) {
             c.state = .finished;
             if (info) |ci| {
-                try shared.takeKeptChainVerified(ci, o, o.realtime_now.toSeconds());
+                try shared.takeHeldInInfo(ci);
                 shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, try shared.keepInInfo(ci, c.alpnProtocol().?), c.retried, false);
                 ci.did_resume = true;
                 if (o.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -1147,7 +1146,7 @@ pub const QuicClient = struct {
             e.wipe();
             e.leaf_not_after_s = c.server_cert.not_after;
             e.verification = shared.verificationOf(c.opts.ca);
-            _ = e.setChain(c.server_cert.certificates());
+            _ = e.setVerifiedChain(c.server_cert.certificates(), &c.server_cert.path);
         }
         e.hash = kind;
         @memcpy(e.resumption_secret[0..resumption.len], resumption);

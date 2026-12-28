@@ -250,9 +250,9 @@ marked `zig-libs tlsclient` in `Client.zig`:
   sent empty. The server then picks the version: a 1.3 ServerHello to a cached 1.2 session is a full 1.3
   handshake whose ticket replaces the entry.
 - *Before offering:* a leaf past its notAfter deletes the entry; a session made without verification is not
-  offered to a verifying config; the cipher suite must still be offered; the stored chain is verified again
+  offered to a verifying config; the cipher suite must still be offered; the stored chain is judged again
   under the current bundle and clock and the host name against the leaf (a removed CA or an expired
-  certificate ends the session; TLS 1.3 entries too, `Client.zig` offer-time re-check); a session whose EMS
+  certificate ends the session; TLS 1.3 entries too: *The kept chain at the offer*, below); a session whose EMS
   use differs from this hello's is not offered.
 - *On the ServerHello:* the session_id echo means "resumed" (an echo with nothing offered, also with no
   cache at all, is `TlsIllegalParameter`: Go's own check, an RFC 8446 §4.1.2 downgrade signal); version,
@@ -270,6 +270,31 @@ marked `zig-libs tlsclient` in `Client.zig`:
   `ClientHelloTooLarge`; OCSP response and SCTs are not kept with the session. Code: `Client.zig` (offer,
   abbreviated handshake, ticket handler), `session.zig` (`version12` entries, `fresh12`, `wipe`, `drop`),
   `hello.zig` (`session_ticket`); the ticket codec is `tlsresume.ticket12`.
+
+**The kept chain at the offer** (TLS 1.3, TLS 1.2 and QUIC; `Client.storedChainValid`). The verdict is that of a
+full verification under the caller's anchors and clock of now. The chain's signatures are not verified for it when
+the entry says along which path they were (`ClientSession.path`, written where the chain is) and that path holds:
+
+- the clock is inside the validity of every certificate of the path, the trust anchor included, both ends inclusive
+  (of the path, not of what the server sent: an expired certificate beside it does not count);
+- the trust anchor is still one of the caller's, in the bundle or in `Options.anchors`, as the same certificate:
+  length and SHA-256 of the whole DER. A root replaced by one of the same name and key may have other dates,
+  constraints or key usages.
+
+Everything else `x509.verifyChain` judges is a function of the path's own octets. When one of the two fails, or the
+entry has no record (filled by hand), the chain is verified in full, as every offer did before 2026-12-28, and a
+success rewrites the record; a failure ends the session. The host name and the kind of verification are asked
+either way. Under `.self_signed` the path is the leaf alone. Go does the same (`anyValidVerifiedChain`: dates of
+every link, the root looked up by its whole certificate, a verification when that fails); rustls and BoringSSL ask
+neither. A record describes the chain beside it and goes with it (`setChain`, `wipe`, `drop`), under one hold of the
+cache lock. Who can write an entry holds the PSK, so the record gives nobody anything the entry did not. An
+`x509.Options` whose answer can change while the certificates do not (revocation) must be asked in
+`verify.recordedPath` as well.
+
+On a resumption `ConnectionInfo.verifiedChain` is that path, with the anchor's octets copied at the offer:
+the server's acceptance verifies nothing again, and a bundle changed since the offer counts from the next one.
+Tests: `resume_path_test.zig`, every condition with sessions of genuine full handshakes, and a counter that tells
+which way an offer went.
 
 - **TLS 1.2-only extensions in a TLS 1.3 hello are refused.** A TLS 1.3 ServerHello or HelloRetryRequest
   carrying any of ALPN, status_request, SCT, extended_master_secret, SessionTicket or renegotiation_info is
@@ -787,6 +812,10 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 ## Backlog / deferred
 
+- **A session does not remember the scheme of the server's CertificateVerify** (2026-12-28). With
+  `Options.signature_algorithms` narrowed since it was made, a full handshake would refuse a server that signs
+  only with a scheme removed; the resumption, which has no CertificateVerify, goes on. Go, rustls and BoringSSL do
+  the same. To close it: the scheme's two octets in `ClientSession` and a look into the list at the offer.
 - *BOUNCED (waits-external):* **Stack requirement checked at run time**: `init` documents about 400 KiB; a caller on a small fibre stack
   overflows. A check needs the thread's stack bounds (no std API).
 - **ECH together with 0-RTT over QUIC:** `QuicClient` offers no `early_data` with `ech_config_list`. RFC 9849 §6.1 wants the
