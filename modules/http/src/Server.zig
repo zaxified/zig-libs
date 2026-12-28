@@ -11003,13 +11003,28 @@ test "integration: shutdownGraceful closes an idle keep-alive connection, lets a
     try testing.expectError(error.EndOfStream, a_r.interface.take(1));
 }
 
+/// A handler that stays in its request until the test lets it go.
+const HeldRequest = struct {
+    io: std.Io,
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn handle(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const h: *HeldRequest = @ptrCast(@alignCast(req.context.?));
+        h.entered.set(h.io);
+        h.release.waitUncancelable(h.io);
+        try rw.writeAll("done");
+    }
+};
+
 test "integration: shutdownGraceful reports DeadlineExceeded; close then ends what is left" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    var io = threaded.io();
+    const io = threaded.io();
+    var held: HeldRequest = .{ .io = io };
     var server = init(io, testing.allocator, .{
-        .handler = deadlineHandler,
-        .context = @ptrCast(&io),
+        .handler = HeldRequest.handle,
+        .context = @ptrCast(&held),
         .read_timeout_ms = 20_000,
     });
     defer server.deinit();
@@ -11017,6 +11032,7 @@ test "integration: shutdownGraceful reports DeadlineExceeded; close then ends wh
     const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
     defer thread.join();
     defer server.shutdown();
+    defer held.release.set(io); // before the join, also when the test fails
 
     const b = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
         return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
@@ -11027,9 +11043,12 @@ test "integration: shutdownGraceful reports DeadlineExceeded; close then ends wh
     var b_w = b.writer(io, &b_wbuf);
     try b_w.interface.writeAll("GET /slow HTTP/1.1\r\nHost: t\r\n\r\n");
     try b_w.interface.flush();
-    try sleepMs(io, 50);
+    // The request is in the handler: before that the connection may not even
+    // be accepted, and a shutdown has nothing to wait for.
+    try held.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     try testing.expectError(error.DeadlineExceeded, server.shutdownGraceful(20));
     server.close();
+    held.release.set(io); // an answer now would find the connection gone
     var buf: [512]u8 = undefined;
     var out: Writer = .fixed(&buf);
     _ = b_r.interface.streamRemaining(&out) catch {};
