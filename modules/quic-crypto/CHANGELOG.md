@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time, not 16. As much is cleared as before, up to the same place: the buffer still ends at the saved frame pointer.
+- **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time, not 16. As much is cleared as before, in the same place, in each optimized mode: the buffer still ends at the saved frame pointer, and `burn_test.zig` looks, on a stack of its own.
 - **2026-12-27** — **Performance:** the key derivations (Initial secrets, `Keys.initInto`, `PacketKey.initNext`) hash
   with the sibling `sha2` under std's HMAC and HKDF: the same octets, AVX2 / SHA-NI block functions. A new dependency.
   `derivePacketKeys` and `advanceKeys` hash with whatever `Hkdf` the caller passes, as before. No clearing changed.

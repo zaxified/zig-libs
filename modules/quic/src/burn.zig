@@ -11,12 +11,17 @@ const std = @import("std");
 /// Zero `n` bytes of stack below the caller; `n` is a multiple of 32.
 pub noinline fn stack(comptime n: usize) void {
     comptime std.debug.assert(n != 0 and n % 32 == 0);
+    // Not for speed: a safe build fills `buf` with 0xAA, by a call of `memset` that stays because of the
+    // `asm` below. A register is then saved above `buf`, which begins 16 octets lower for it, and what the
+    // body left there is not cleared (8 octets of a key in ReleaseSafe, 1 KiB and more, 2026-12-28). There
+    // is nothing here to check: the only input is `n`. `burn_test.zig` looks at the place in every mode.
+    @setRuntimeSafety(false);
     // Volatile vector stores (`secureZero` is a volatile byte memset, ~3 B/ns without libc). The buffer
     // is of 16-octet vectors: with 32 LLVM raised its alignment to 32 for small burns (n <= 2 KiB) and
     // realigned the frame (`and $-32, %rsp`), leaving 32..63 bytes between the buffer top and the saved
     // frame pointer unzeroed -- a callee's 32-byte scalar survived there (voprf stack probe, 2026-10-09;
     // `align(16)` on the buffer alone did not stop it). At 16 the frame needs no realignment and the
-    // buffer ends at the saved frame pointer.
+    // buffer ends at the saved frame pointer, in each of the three optimized modes.
     const V = @Vector(2, u64);
     var buf: [n / @sizeOf(V)]V align(16) = undefined;
     // The stores are of 32 octets all the same: twice the speed, and this runs for each packet. LLVM
@@ -25,11 +30,12 @@ pub noinline fn stack(comptime n: usize) void {
         : [out] "=r" (-> usize),
         : [in] "0" (&buf),
         : .{ .memory = true });
-    // The first and the last 16 octets, and between them what is aligned to 32.
+    // The first and the last 16 octets, and between them what is aligned to 32. Not `std.mem.alignForward`: it has
+    // its own check for overflow in a safe build, a call again, and on arm64 a register saved for it.
     @as(*align(16) volatile V, @ptrFromInt(start)).* = @splat(0);
     @as(*align(16) volatile V, @ptrFromInt(start + n - 16)).* = @splat(0);
-    var at = std.mem.alignForward(usize, start, 32);
-    const end = std.mem.alignBackward(usize, start + n, 32);
+    var at = (start + 31) & ~@as(usize, 31);
+    const end = (start + n) & ~@as(usize, 31);
     while (at != end) : (at += 32) @as(*volatile @Vector(4, u64), @ptrFromInt(at)).* = @splat(0);
 }
 
