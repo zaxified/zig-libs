@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Performance:** `recv_buffer.RecvBuffer` divides by the chunk size only when octets are not for its last chunk: 0.4 to 1.3 % fewer cycles for larger transfers.
 - **2026-12-28** — **Performance:** `send_buffer.SendBuffer.copyOut` begins to look at the piece it stopped at last: up to 2.4 % fewer cycles with much data waiting. It takes a `*SendBuffer` now, not a `*const` one, for that place.
 - **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time (`quic-crypto` too): 1.4 to 2.9 % fewer cycles. As much is cleared as before.
 - **2026-12-28** — **Performance:** varints and packet numbers are written and read with one access of their width, not octet by octet through a buffer: a transfer costs 1.5 to 2.8 % fewer cycles. The octets are the same.
