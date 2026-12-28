@@ -119,7 +119,7 @@ const cases = [_]Case{
     .{ .name = "ngtcp2-nat-hello", .side = .server, .down = 300_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{}, .nat = .{ .first = 2 }, .want = .{ .followed = 1, .validated = 1 } },
     .{ .name = "ngtcp2-nat-handshake", .side = .server, .down = 300_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{}, .nat = .{ .first = 3 }, .want = .{ .followed = 1, .validated = 1 } },
     .{ .name = "ngtcp2-nat-handshake-host", .side = .server, .down = 300_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{}, .nat = .{ .first = 3, .host = true }, .want = .{ .followed = 1, .validated = 1 } },
-    .{ .name = "ngtcp2-nat-bulk", .side = .server, .down = 3_000_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{}, .nat = .{ .first = 40, .every = 40, .host = true }, .want = .{ .followed = 2, .validated = 1 } },
+    .{ .name = "ngtcp2-nat-bulk", .side = .server, .down = 3_000_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{}, .nat = .{ .first = 20, .every = 20, .host = true }, .want = .{ .followed = 2, .validated = 1 } },
     .{ .name = "ngtcp2-rebinds", .side = .server, .down = 30_000_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{ "--change-local-addr", "10ms", "--nat-rebinding" }, .want = .{ .followed = 1, .validated = 1 } },
     .{ .name = "ngtcp2-moves", .side = .server, .down = 30_000_000, .endpoint = &.{.v1}, .no_retry = true, .ngtcp2 = &.{ "--change-local-addr", "10ms" }, .want = .{ .followed = 1, .validated = 1 } },
 };

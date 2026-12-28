@@ -624,11 +624,14 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   `on_error` keep the socket peer (the header is read after admission).
 - *h2 CONNECT:* `h2_server.Options.allow_connect` (`Server.Options.h2_allow_connect`; reference: Go hands CONNECT to
   the handler, RFC 9113 §8.5). Default off: 501 per stream. On: the handler runs at HEADERS with `method == .connect`,
-  `target` = `:authority`, empty `path` and the incremental request body; a 2xx status plus a flush opens the
-  tunnel, the client's DATA arrives through `req.reader()` until its END_STREAM, the handler's writes and flushes
+  `target` = `:authority`, empty `path` and the incremental request body; a 2xx head on the wire (`commitHead`, or a
+  flush behind an octet) opens the tunnel, the client's DATA arrives through `req.reader()` until its END_STREAM, the handler's writes and flushes
   are the other direction, returning ends the stream. `:scheme`/`:path` on a CONNECT, or no `:authority`, is a stream
   error. The handler runs the full duplex (with no `dispatcher` it owns the connection's task while the tunnel
-  lives: serve CONNECT from a dispatcher). Extended CONNECT is an option of its own, whichever way this one is set.
+  lives: serve CONNECT from a dispatcher). With that head the request becomes `Job.tunnel` (`mux.Framer.sendHead`) and has
+  the bounds of a tunnel, below; before it, and with another status, those of a body. h2o does the same for the body cap
+  and bounds a quiet tunnel in its connect handler; Go has no cap, and applies `ReadTimeout` to a CONNECT as to any request.
+  Extended CONNECT is an option of its own, whichever way this one is set.
 - *Extended CONNECT for WebSockets (RFC 8441; RFC 9220 over `http3`):* `websocket` in the options of `h2_server`
   (`Server.Options.h2_websocket`) and of `http3`'s server; the rules are in `mux`, once for both.
 
@@ -1285,6 +1288,10 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **Credit for a client is lost when there is no memory for its frame, HTTP/2 server** (2026-12-28). `h2_server.Session.grant`
+  raises our window and forgets what is owed, and then the 13 octets of WINDOW_UPDATE find no memory: the client never hears of
+  it, and its upload stands until a clock ends the stream. The frame's room has to be reserved before anything is counted, and
+  somebody has to try again. Size: S.
 - **`ProxyHandler`: the end of an answer over HTTP/2 and HTTP/3 waits for the end of the upload** (2026-12-25). The body of
   an early answer is flushed at once; END_STREAM, and the trailers before it, leave when the handler has returned, and it
   joins the upload first: up to 20 s behind a backend that takes the body slowly and has windows larger than the socket's
