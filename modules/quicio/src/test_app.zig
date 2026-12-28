@@ -218,6 +218,7 @@ pub const Peer = struct {
                 s.* = .{ .job = j, .link = s.link };
             },
             .closed => |why| {
+                if (s.job) |j| j.retried = c.retry_scid != null;
                 _ = p.duplicates.fetchAdd(c.stats.dropped_duplicate, .release);
                 _ = p.ecn_capable.fetchAdd(@intFromBool(c.recovery.path().ecn.state == .capable), .release);
                 if (s.job) |j| {

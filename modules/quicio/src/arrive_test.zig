@@ -379,6 +379,125 @@ test "a share of each turn is as long as `share_ns` says, for what arrives, for 
     }
 }
 
+/// One turn after the other of a worker without a thread, until it has had nothing to do for a while.
+fn driveQuiet(g: *Group, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+    const began = Io.Clock.awake.now(io);
+    var idle: usize = 0;
+    while (idle < 50 or !done(ctx)) {
+        if (began.durationTo(Io.Clock.awake.now(io)).toSeconds() >= 20) return error.Stuck;
+        const sent = g.stats(0).sends;
+        const got = g.stats(0).messages;
+        if (try g.turn(0) != .again and g.stats(0).sends == sent and g.stats(0).messages == got) {
+            idle += 1;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else idle = 0;
+    }
+}
+
+test "a share of each turn: what arrives takes none of what the connections have" {
+    // The clock of the test before: five looks are a share.
+    var peer: Peer = undefined;
+    try peer.init();
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    var g: Group = undefined;
+    try g.init(testing.allocator, Slowed.make(), (&peer)[0..1], .{ .address = app.any4, .endpoint = app.endpoint(true), .receive_slots = 1, .close_ns = 0, .share_ns = 5 * std.time.ns_per_us });
+    defer g.deinit();
+    try p.client.start();
+    var jobs: [Marked.n]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = g.address(), .octets = 10, .stay = true };
+    try p.begin(&jobs);
+    try driveQuiet(&g, @as([]Job, &jobs), settled);
+
+    var tx = try sender();
+    defer tx.close(io);
+    const to = g.address();
+    for (0..50) |_| try tx.send(io, .{ .to = &to, .data = "x" });
+    const w = &g.workers[0];
+    for (w.entries) |slot| if (slot) |entry| w.e.wake(entry.h);
+    const messages = g.stats(0).messages;
+    const driven = peer.turns.load(.acquire);
+    _ = try g.turn(0);
+    // More is there than it took, so it took all that it may.
+    const took = g.stats(0).messages - messages;
+    try testing.expect(took >= 3 and took <= 5);
+    const had = peer.turns.load(.acquire) - driven;
+    try testing.expect(had >= 4 and had <= 5);
+}
+
+/// A worker whose decision about a client takes so long that all of them together take longer than a client waits,
+/// which is 10 s.
+const Crowd = struct {
+    const n = 40;
+    const cost = 400 * std.time.ns_per_ms;
+    var late: u64 = undefined;
+    /// Decided about when their clients still had a second.
+    var early: usize = undefined;
+
+    fn decide(_: *Peer) void {
+        if (Slowed.t.fetchAdd(cost, .monotonic) + cost < late) early += 1;
+    }
+
+    fn decided(jobs: []Job) bool {
+        for (jobs) |*j| switch (j.state.load(.acquire)) {
+            .settled, .over => {},
+            else => return false,
+        };
+        return true;
+    }
+};
+
+test "a crowd of new clients: who is taken in is answered while others still come" {
+    // Both groups on this thread, and time goes on by what a decision costs, or to the next deadline.
+    var apps: [2]Peer = undefined;
+    for (&apps) |*a| try a.init();
+    apps[0].trap = Crowd.decide;
+    const o: @import("root.zig").Options = .{ .address = app.any4, .endpoint = app.endpoint(true), .close_ns = 0 };
+    var server: Group = undefined;
+    try server.init(testing.allocator, Slowed.make(), apps[0..1], o);
+    defer server.deinit();
+    var client: Group = undefined;
+    var oc = o;
+    oc.endpoint = app.endpoint(false);
+    try client.init(testing.allocator, Slowed.make(), apps[1..2], oc);
+    defer client.deinit();
+    var jobs: [Crowd.n]Job = undefined;
+    for (&jobs) |*j| {
+        j.* = .{ .remote = server.address(), .octets = 10, .stay = true };
+        try testing.expect(client.post(0, &j.task));
+    }
+    Crowd.early = 0;
+    Crowd.late = Slowed.t.load(.monotonic) + 9 * std.time.ns_per_s;
+    const groups = [_]*Group{ &server, &client };
+    errdefer for (&jobs, 0..) |*j, i| std.debug.print("client {d}: {t}, closed {?t} with {d}, refused {?}\n", .{ i, j.state.load(.acquire), j.closed, j.code, j.err });
+    while (!Crowd.decided(&jobs)) {
+        var until: ?quic.Instant = null;
+        var busy = false;
+        for (groups) |g| {
+            const before = g.stats(0).messages + g.stats(0).sends;
+            switch (try g.turn(0)) {
+                .again => busy = true,
+                .wait => |x| if (x.until) |t| {
+                    until = @min(until orelse t, t);
+                },
+                .left => return error.Left,
+            }
+            busy = busy or g.stats(0).messages + g.stats(0).sends != before;
+        }
+        if (busy or Crowd.decided(&jobs)) continue;
+        // Their clocks began at about the same time.
+        const now = @max(server.now(), client.now());
+        if ((until orelse return error.Stuck) > now) _ = Slowed.t.fetchAdd(until.? - now, .monotonic);
+    }
+    var unheard: usize = 0;
+    for (&jobs) |*j| unheard += @intFromBool(j.closed != null and j.closed.? == .handshake_timeout);
+    // Those it had not come to. Of the others some end later: their next packets wait in the socket behind the crowd, and
+    // the server gives up on them meanwhile.
+    errdefer std.debug.print("taken in: {d}, never answered: {d} of {d}\n", .{ Crowd.early, unheard, jobs.len });
+    try testing.expect(Crowd.early >= 20 and unheard <= jobs.len - Crowd.early);
+}
+
 test "share_ns: none and more than 100 ms are refused" {
     var peer: Peer = undefined;
     try peer.init();

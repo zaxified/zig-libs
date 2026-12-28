@@ -1010,10 +1010,13 @@ pub fn Worker(comptime App: type) type {
 
         /// Those whose turn it is, a share of them. True: others wait.
         fn turns(w: *Self) bool {
+            // Not since the turn of the worker began: what arrives may have taken all of that, and while it goes on each
+            // round would let one connection answer and take in one more.
+            const began = w.shared.now();
             var n: usize = 0;
             while (n < share) : (n += 1) {
                 w.turn(w.e.next(w.now) orelse return false);
-                if (w.shared.now() -| w.now >= w.shared.share_ns) break;
+                if (w.shared.now() -| began >= w.shared.share_ns) break;
             }
             return true;
         }

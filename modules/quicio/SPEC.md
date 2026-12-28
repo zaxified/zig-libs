@@ -61,9 +61,20 @@ that a thread which slept in a `pop` cannot take a slab that went and came back 
    with one system call. While the socket is full nothing is transmitted: the connection is held.
 6. Nothing left to do: sleep.
 
+Each `share_ns` begins with its own kind of work. Until 2026-12-28 that of the connections began with the turn, so what arrived had used it
+up: with a crowd of new clients each turn took one in and let one connection answer, the queue of those that wait never became shorter, and
+clients gave up after their 10 s without having heard a word.
+
 So no connection, no flood and no heap of tasks keeps the others waiting for more than about three times `share_ns` (3 ms), once for each of 3 to 5,
 and the longest call of an App or of a task. `Options.share_ns` is for a loop with other work, which waits for a whole turn; 0 is refused as a mistake,
 and more than 100 ms because the peers' timers would run out during a turn.
+
+**What this cannot help:** a worker that is short of CPU for longer than its clients wait. What arrives is read in its order, so when new clients
+come faster than their handshakes can be worked on, the socket holds packets that are seconds old. Then a client ends by its
+own `handshake_timeout`, or it is through while its second flight waits until the server's side has ended by the same limit:
+then its next probe brings it a stateless reset, after some three round trips, which were long. Or half-open connections of copies hold all
+places, and it is refused. A caller begins such a client again. `retry_from` and `drop_from` of `Options.endpoint` say how many handshakes a
+worker takes on.
 
 ## What sleeps on what
 

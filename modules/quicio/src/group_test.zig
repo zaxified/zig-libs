@@ -498,6 +498,47 @@ test "ports of their own: each worker has one, nothing is steered, and a fixed p
     try testing.expectError(error.InvalidConfig, other.init(testing.allocator, app.io, &apps, o));
 }
 
+/// Clients that are all to be in at the same time.
+const Crowd = struct {
+    pair: *Pair,
+    jobs: []Job,
+    again: u32 = 0,
+    lost: ?*Job = null,
+
+    /// A server that is short of CPU for ten seconds answers some too late: such a client gives up, or it hears that its
+    /// connection is no more, or that the places are taken (by copies of first packets, until their time is over), and
+    /// comes again, as a caller would. Any other end is not one of these.
+    fn in(x: *Crowd) bool {
+        var all = true;
+        for (x.jobs, 0..) |*j, i| switch (j.state.load(.acquire)) {
+            .settled => {},
+            .over => {
+                all = false;
+                const late = switch (j.closed orelse .local) {
+                    .handshake_timeout, .stateless_reset => true,
+                    .peer => j.code == @backingInt(quic.TransportError.connection_refused),
+                    else => false,
+                };
+                if (!late) {
+                    x.lost = j;
+                    return true;
+                }
+                x.again += 1;
+                j.* = .{ .remote = j.remote, .octets = j.octets, .stay = j.stay };
+                if (x.pair.client.post(i % x.pair.clients, &j.task)) continue;
+                x.lost = j;
+                return true;
+            },
+            .wrong, .refused => {
+                x.lost = j;
+                return true;
+            },
+            .waiting, .open => all = false,
+        };
+        return all;
+    }
+};
+
 test "many connections at once" {
     const n: usize = @intCast(try app.size("QUICIO_CONNECTIONS", 200));
     const p = try testing.allocator.create(Pair);
@@ -513,12 +554,14 @@ test "many connections at once" {
     for (jobs) |*j| j.stay = true;
     try p.begin(jobs);
     // All of them are open, at the same time.
-    try p.wait(jobs, struct {
-        fn f(x: []Job) bool {
-            for (x) |*j| if (j.state.load(.acquire) != .settled) return false;
-            return true;
-        }
-    }.f);
+    var crowd: Crowd = .{ .pair = p, .jobs = jobs };
+    errdefer {
+        std.debug.print("began again: {d}\n", .{crowd.again});
+        for (jobs, 0..) |*j, i| if (j.state.load(.acquire) != .settled)
+            std.debug.print("client {d}: {t}, closed {?t} with {d}, refused {?}, retried {}\n", .{ i, j.state.load(.acquire), j.closed, j.code, j.err, j.retried });
+    }
+    try p.wait(&crowd, Crowd.in);
+    if (crowd.lost != null) return error.Lost;
     var live: u32 = 0;
     for (Pair.most..2 * Pair.most) |i| live += p.opened(i) - p.goneAt(i);
     try testing.expectEqual(@as(u32, @intCast(n)), live);
