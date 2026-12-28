@@ -8,7 +8,7 @@
 
 **Ahead:** feature — scheduled STEK rotation with a grace lifetime: `maybeRotate` rotates the ticket key every `period_s` and a ticket under a rotated-out key still resumes until `lifetime_s`, then not, the key still in the ring; OpenSSL 3.5 makes one ticket key per `SSL_CTX` at `SSL_CTX_new` (`ssl/ssl_lib.c`) and replaces it only whole (`SSL_CTX_set_tlsext_ticket_keys`: every earlier ticket stops opening at once) or through an application-written ticket-key callback; rows `openssl-grace`, `openssl-expired`, `go-expired`, `openssl-k2-resume` of `zig build interop-tlsresume` (OpenSSL 3.5.5 and Go 1.26.8 clients), replayed in `interop_replay_test.zig` (measured 2026-10-26)
 
-**Audit:** review 2026-12-27 · mutation 2026-12-27 (264/286, 22 eq) · src fd00224f78dc2fb6
+**Audit:** review 2026-12-27 · mutation 2026-12-27 (264/286, 22 eq) · src 71993c9551cbf65f
 
 **Hardening:** fuzz 2026-10-26 (200,000 runs per harness clean, every reach label hit, TLSRESUME_FUZZ; the ticket harness now builds distinct extension types and lifetimes up to 7 days, as `encode` requires) · ct 2026-10-26 (re-measured after the audit fixes, counts unchanged, source digests re-pinned; ctgrind: STEK + session state through StekRing seal/open/tampered open, resumption secret through derivePsk/earlySecret/binderKey/computeBinder/verifyBinder, PSK through the 0-RTT key schedule, SHA-256 and SHA-384; 2 in-file = the AES-256-GCM tag verdict in std decrypt, one per open; the PSK/binder chain and the binder compare read 0; select.selectPsk is not a row, see the harness doc) · panic 2026-10-28 (independent sweep of every pub entry point, no data-reachable panic: `SessionCache` capacity 0 asserted then dereferenced null (a disabled cache now), HKDF-Expand-Label contexts over 255 bytes (a stack overrun in ReleaseFast, now a checked panic), `SessionState.serialize` nonce over 255 (`NonceTooLong`), clock and lifetime arithmetic in `StekRing`/`StrikeRegister`/`SessionCache`/`selectPsk` overflow-free, `depthFor` checked; state + ticket 200,000 driver runs clean after it; 2026-12-28, `StrikeRegister` with its rehash: 300 seeded walks of any capacity, window, instant, identifier and allocations that fail, clean)
 
@@ -296,6 +296,8 @@ through `interop_deps`); deterministic fuzz: `TLSRESUME_FUZZ=<runs>[,<first seed
 - **Dead-stack rule:** `src/stackprobe_test.zig` probes every entry point (testkit engine).
 - **ctgrind:** `src/ctgrind_harness.zig` (STEK and session state through seal/open, the resumption secret through the
   PSK/binder chain, the PSK through the 0-RTT key schedule, SHA-256 and SHA-384); the rows are the Hardening line's.
+- **Source re-pin 2026-12-28 (no run, `fd00224f78dc2fb6` → `71993c9551cbf65f`):** tests only: the stack probes run with the hashes of `sha2` too,
+  and a sweep of the strike register.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 - **Delta mutation 2026-12-25** (the arm64 ReleaseSmall size of `burn.ticket_burn`): 1 mutant, the old size in that build; equivalent, 0 open.
