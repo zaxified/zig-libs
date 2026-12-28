@@ -1994,7 +1994,12 @@ pub const Session = struct {
                     }
                     if (p.headers == null) {
                         const st = statusOf(hd.headers) orelse 0;
-                        if (st >= 100 and st < 200 and !hd.end_stream) {
+                        if (st == 101 or (st >= 100 and st < 200 and hd.end_stream)) {
+                            // HTTP/2 has no 101 (§8.6), and an interim response does not end
+                            // the stream (§8.1): malformed.
+                            hd.headers.deinit(s.gpa);
+                            s.refuseResponse(p, hd.stream_id);
+                        } else if (st >= 100 and st < 200) {
                             // Interim (§8.1), with no end to them: as over HTTP/1.1.
                             p.interim_count += 1;
                             if (p.interim_count > max_interim_heads or !fieldsValid(hd.headers)) {

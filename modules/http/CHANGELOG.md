@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix, BEHAVIOURAL (client over HTTP/2):** a server's `101` is malformed (RFC 9113 §8.6 has none), and so is any
+  interim response that ends the stream (§8.1): `error.MalformedResponse`, the stream is reset. A `101` with END_STREAM was taken for the
+  final response before, and `Response.upgraded` then handed out the socket of a connection other requests share.
+- **2026-12-28** — **Fix (reverse proxy to an HTTP/2 backend):** the answer to HEAD, and a 304, is passed on whatever `Content-Length` it
+  names. Above `Config.h2_max_body_bytes` (8 MiB by default) it was answered with 502, although no body comes.
+- **2026-12-28** — **Fix (client, tunnel over HTTP/2):** a write after the reader has met the server's reset reports `error.StreamReset`, not
+  `error.MalformedResponse`.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests of the reverse proxy (the HTTP/2 body cap, fields sent on,
   interim heads of a backend, extended CONNECT of another protocol), added where the delta mutation found no guard.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** client tests against a scripted HTTP/2 server (tunnels, resets and half-closes of uploads and responses, trailers).

@@ -843,8 +843,10 @@ pub const ProxyHandler = struct {
         // ── relay status + response headers ─────────────────────────────
         // h2 has no 101 (RFC 9113 §8.6) and a final head is never 1xx.
         if (!finalStatus(head.status)) return self.relayFailed(rw, req, up);
-        // A body the cap cannot take, announced: refused before the head.
-        if (if (accepted) null else head.header("content-length")) |cl| {
+        // A body the cap cannot take, announced: refused before the head. The answer
+        // to HEAD and a 304 announce one that does not come (RFC 9110 §8.6).
+        const bodiless = accepted or req.method == .head or head.status == 304;
+        if (if (bodiless) null else head.header("content-length")) |cl| {
             const len = std.fmt.parseUnsigned(u64, cl, 10) catch std.math.maxInt(u64);
             if (len > cap) return self.failBeside(rw, req, error.BodyTooLarge, up);
         }
@@ -3668,6 +3670,9 @@ const RawH2Server = struct {
     trailers: []const hpack.Field = &.{},
     /// Interim responses before it, `:status` included.
     interims: []const []const hpack.Field = &.{},
+    status: []const u8 = "200",
+    /// The response ends with its head.
+    head_only: bool = false,
     accepted: std.atomic.Value(bool) = .init(false),
     seen: [4096]u8 = undefined,
     seen_len: usize = 0,
@@ -3710,11 +3715,11 @@ const RawH2Server = struct {
                         for (hd.headers.fields) |f| w.print("{s}: {s}\n", .{ f.name, f.value }) catch {};
                         b.seen_len = w.buffered().len;
                         var fields: [24]hpack.Field = undefined;
-                        fields[0] = .{ .name = ":status", .value = "200" };
+                        fields[0] = .{ .name = ":status", .value = b.status };
                         for (b.reply, 0..) |f, i| fields[i + 1] = f;
                         for (b.interims) |list| try conn.sendHeaders(&wire, hd.stream_id, list, false);
-                        try conn.sendHeaders(&wire, hd.stream_id, fields[0 .. b.reply.len + 1], false);
-                        try conn.sendData(&wire, hd.stream_id, "ok", b.trailers.len == 0);
+                        try conn.sendHeaders(&wire, hd.stream_id, fields[0 .. b.reply.len + 1], b.head_only);
+                        if (!b.head_only) try conn.sendData(&wire, hd.stream_id, "ok", b.trailers.len == 0);
                         if (b.trailers.len != 0) try conn.sendHeaders(&wire, hd.stream_id, b.trailers, true);
                         answered = true;
                     },
@@ -3894,6 +3899,8 @@ const H2Hop = struct {
     reply: []const hpack.Field = &.{},
     trailers: []const hpack.Field = &.{},
     interims: []const []const hpack.Field = &.{},
+    status: []const u8 = "200",
+    head_only: bool = false,
     protocol: UpstreamProtocol = .h2c,
     rewrite: ?Rewrite = null,
     pool_gpa: ?std.mem.Allocator = null,
@@ -3912,7 +3919,7 @@ fn h2Hop(out: *HopOut, h: H2Hop) !void {
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("h2 backend listen failed ({t})", .{err});
     defer listener.deinit(io);
-    var backend: RawH2Server = .{ .io = io, .listener = &listener, .gpa = gpa, .reply = h.reply, .trailers = h.trailers, .interims = h.interims };
+    var backend: RawH2Server = .{ .io = io, .listener = &listener, .gpa = gpa, .reply = h.reply, .trailers = h.trailers, .interims = h.interims, .status = h.status, .head_only = h.head_only };
     const bt = try std.Thread.spawn(.{}, RawH2Server.run, .{&backend});
     var proxy_client = Client.init(io, gpa, .{});
     defer proxy_client.deinit();
@@ -3942,6 +3949,26 @@ fn h2Hop(out: *HopOut, h: H2Hop) !void {
 fn hookRewritePath(_: ?*anyopaque, pr: *ProxyRequest) anyerror!void {
     pr.path = "/rewritten";
     pr.query = "q=1";
+}
+
+test "proxy h2: the answer to HEAD and a 304 announce a body over the cap that does not come" {
+    const Case = struct { wire: []const u8, status: []const u8, want: u16 };
+    for ([_]Case{
+        .{ .wire = "HEAD /x HTTP/1.1\r\nHost: t\r\n\r\n", .status = "200", .want = 200 },
+        .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\nIf-None-Match: \"a\"\r\n\r\n", .status = "304", .want = 304 },
+        .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .status = "200", .want = 502 },
+    }) |c| {
+        var out: HopOut = .{};
+        try h2Hop(&out, .{
+            .wire = c.wire,
+            .status = c.status,
+            .head_only = c.want != 502,
+            .reply = &.{.{ .name = "content-length", .value = "100" }},
+            .h2_max_body_bytes = 10,
+        });
+        defer out.rec.deinit();
+        try testing.expectEqual(c.want, (try out.rec.only()).status);
+    }
 }
 
 test "proxy h2: the request target is the raw one (query marker kept) unless a hook rewrote it; the method token and scheme travel" {
