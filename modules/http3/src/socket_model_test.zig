@@ -290,8 +290,6 @@ test "what came whole before the close can still be read; what the kernel lost c
             try testing.expectError(error.UnknownStream, pair.client.finish(id));
             // Its own close takes everything with it.
             try testing.expectError(error.UnknownStream, pair.server.peek(id));
-            // Too late for one of its own, which would take what there is to read.
-            pair.client.close(0x100, "");
             var got: std.ArrayList(u8) = .empty;
             defer got.deinit(testing.allocator);
             if (try drain(&pair.client, id, &got)) {
@@ -302,10 +300,42 @@ test "what came whole before the close can still be read; what the kernel lost c
                 try testing.expectEqual(@as(usize, 0), got.items.len);
                 lost += 1;
             }
+            try testing.expectEqual(null, pair.client.misused());
         }
         try testing.expect(whole != 0);
         try testing.expectEqual(T == SocketModel, lost != 0);
     }
+}
+
+test "a close after the peer's was heard: no event, nothing for the peer, and twice is no mistake" {
+    inline for (both) |T| for (0..20) |seed| {
+        var pair: T.Pair = undefined;
+        try pair.init(testing.allocator, seed, .{});
+        defer pair.deinit();
+        const id = try pair.client.openStream(.bidi);
+        while (try pair.client.write(id, "?") == 0) {}
+        _ = try settle(&pair);
+        while (try pair.server.write(id, "answer") == 0) {}
+        if (T == StreamsTransport) while (pair.step()) {};
+        pair.server.close(0x100, "");
+        const seen = try settle(&pair);
+        try testing.expectEqual(std.meta.Tag(transport.Event).closed, seen[0].last.?);
+        // The answer lies there unread.
+        if (T == StreamsTransport) try testing.expect(pair.client.streams.unread() != 0);
+        for (0..2) |_| {
+            pair.client.close(0x101, "");
+            try testing.expectEqual(null, pair.client.event());
+            try testing.expect(!pair.step());
+            if (T == StreamsTransport) try testing.expectEqual(@as(u64, 0), pair.client.streams.holds());
+        }
+        // What an owner may still do on its way out.
+        try testing.expectError(error.UnknownStream, pair.client.write(id, "!"));
+        pair.client.consume(id, 0);
+        pair.client.reset(id, 0x100);
+        pair.client.stopSending(id, 0x100);
+        pair.client.keepAlive(false);
+        try testing.expectEqual(null, pair.server.event());
+    };
 }
 
 test "what is stream_done survives a close" {

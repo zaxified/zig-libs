@@ -762,7 +762,7 @@ The probe runs those three calls, so a deeper `validate` fails it as bytes below
 
 - *BOUNCED (waits-external):* Waits for the upstream release of `cggmp24-key-refresh`. **`refresh.shares` upstream pin:** `cggmp24-key-refresh` is upstream WIP. When upstream releases it or changes `threshold.rs`, move the pin (oracle `Cargo.toml` `rev`, `refresh.shares.upstream_rev`), regenerate `src/testdata/share_refresh.json` and rerun `refresh-reverse`.
 - **Reused single primes:** a pairwise gcd of new and old moduli would also catch a peer that reuses one old prime in `refresh.Party` / `reshare.Party`; not done (equality only, as decided).
-
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). `MemoryPresignatureStore.map` (`src/presig_store.zig:392`): random presignature ids, each inserted and taken once, as many as the pool holds; only a large pool would notice.
 
 ## Roadmap
 

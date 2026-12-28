@@ -290,7 +290,7 @@ ends of `i64`.
 
 ## Backlog / deferred
 
-- Nothing open.
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). `jobs`, `leased` and `unique` (`src/root.zig:556`, `573`, `578`): keys are job ids and the caller's unique keys, every job is inserted and removed, and nothing bounds the size.
 
 ## Roadmap
 

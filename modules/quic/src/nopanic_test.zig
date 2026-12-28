@@ -149,28 +149,34 @@ test "a prefix of a packet: long headers are refused, the forms without a length
     }
 }
 
-test "every writer, into every shorter buffer, says so" {
+test "every writer, into every shorter buffer, says so, and fills one of exactly its size" {
     var out: [256]u8 = undefined;
     var full: [256]u8 = undefined;
     var it = frame.Iterator.init(v.ack_ranges_ecn ++ v.new_connection_id ++ v.connection_close ++ v.stream_offset_fin);
     while (try it.next()) |f| {
         const need = try f.write(&full);
         for (0..need) |n| try testing.expectError(error.BufferTooShort, f.write(out[0..n]));
+        try testing.expectEqualSlices(u8, full[0..need], out[0..try f.write(out[0..need])]);
     }
     const p = try tp.parse(v.params_server, .server);
     const need = try tp.write(&full, &p, .server, .{ .n = 1, .value = "x" });
     for (0..need) |n| try testing.expectError(error.BufferTooShort, tp.write(out[0..n], &p, .server, .{ .n = 1, .value = "x" }));
+    try testing.expectEqualSlices(u8, full[0..need], out[0..try tp.write(out[0..need], &p, .server, .{ .n = 1, .value = "x" })]);
 
     const header: packet.LongHeader = .{ .version = .v2, .type = .initial, .dcid = "abc", .scid = "de", .token = "f", .pn = 1, .pn_len = 4 };
     const l = (try packet.writeLong(&full, header)).len;
     for (0..l) |n| try testing.expectError(error.BufferTooShort, packet.writeLong(out[0..n], header));
+    try testing.expectEqualSlices(u8, full[0..l], out[0..(try packet.writeLong(out[0..l], header)).len]);
     const sh: packet.ShortHeader = .{ .dcid = "abc", .pn = 1, .pn_len = 4 };
     const sl = (try packet.writeShort(&full, sh)).len;
     for (0..sl) |n| try testing.expectError(error.BufferTooShort, packet.writeShort(out[0..n], sh));
+    try testing.expectEqualSlices(u8, full[0..sl], out[0..(try packet.writeShort(out[0..sl], sh)).len]);
     const rl = try packet.writeRetry(&full, .v1, "ab", "cd", "tok", 0);
     for (0..rl) |n| try testing.expectError(error.BufferTooShort, packet.writeRetry(out[0..n], .v1, "ab", "cd", "tok", 0));
+    try testing.expectEqualSlices(u8, full[0..rl], out[0..try packet.writeRetry(out[0..rl], .v1, "ab", "cd", "tok", 0)]);
     const vl = try packet.writeVersionNegotiation(&full, "ab", "cd", &.{ 1, 2 }, 0);
     for (0..vl) |n| try testing.expectError(error.BufferTooShort, packet.writeVersionNegotiation(out[0..n], "ab", "cd", &.{ 1, 2 }, 0));
+    try testing.expectEqualSlices(u8, full[0..vl], out[0..try packet.writeVersionNegotiation(out[0..vl], "ab", "cd", &.{ 1, 2 }, 0)]);
 }
 
 test "a connection under every datagram of up to two octets, and every header with little behind it" {

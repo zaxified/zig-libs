@@ -11,6 +11,7 @@ const connection_paths = @import("connection_paths.zig");
 const endpoint = @import("endpoint.zig");
 const testkit = @import("testkit");
 const town = @import("sim/town.zig");
+const api = @import("sim/api.zig");
 const rules = @import("endpoint_rules_test.zig");
 const Rig = rules.Rig;
 const End = town.End;
@@ -237,6 +238,70 @@ test "endpoint: a client that proved another host gets a token for it, with anot
     try testing.expect(!r.clientOf(n).isOver());
 }
 
+test "endpoint: an answer that comes from a third address proves the one that was asked, and what goes there then is not too much" {
+    // With 2 the limit is one of octets on the wire, and a question that comes back to an address weighs 1200.
+    for ([_]u8{ 1, 2, 3 }) |factor| {
+        var r: Rig = try .init(.{ .book = true, .server_connection = patient, .client_connection = patient, .server = .{ .connection = undefined, .server = true, .unix_at_zero = 0, .unproved_factor = factor } });
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const c = only(r.server());
+        r.t.rebind(0, .host);
+        const second_home = r.t.hosts[1].outside;
+        speak(&r, n);
+        // Until what the client says to the question is in the air.
+        const heard_at = search: for (0..200) |_| {
+            try r.t.run(ms / 2);
+            const p = (try r.t.book.?.page(&second_home)).*;
+            if (!p.heard) continue;
+            for (r.t.air.items) |f| if (f.from.eql(&second_home) and f.seq > p.heard_at) break :search p.heard_at;
+        } else return error.NoAnswer;
+        // Its NAT takes another port for it, before it is through.
+        r.t.rebind(0, .port);
+        for (r.t.air.items) |*f| if (f.from.eql(&second_home) and f.seq > heard_at) {
+            f.from = r.t.hosts[1].outside;
+            f.proves = false;
+        };
+        try testing.expect(c.path.remote.eql(&second_home) and !c.path.validated);
+        try testing.expect(!(try r.t.book.?.page(&second_home)).proved);
+        const before = c.stats.paths_validated;
+        try r.t.run(2 * second);
+        try testing.expect((try r.t.book.?.page(&second_home)).proved);
+        try testing.expect(c.stats.paths_validated > before and c.path.remote.eql(&r.t.hosts[1].outside) and c.path.validated);
+        try testing.expect(!r.clientOf(n).isOver());
+        try auditAll(&r);
+    }
+}
+
+test "endpoint: a token names an address that was proved, never one from where the handshake only seemed to end" {
+    var r: Rig = try .init(.{ .client_connection = patient });
+    defer r.deinit();
+    const e = r.server();
+    const h = &r.t.hosts[1];
+    const home = h.outside;
+    var other = home;
+    other.ip4.bytes[2] = 77;
+    const n = try r.t.connect(0, .{ .stay = true });
+    // The client has read what the server says, and its Finished is on the way. Somebody writes another address on it.
+    while (!r.clientOf(n).keys.has(.write, .application)) try r.t.run(ms);
+    for (r.t.air.items) |*f| if (f.from.eql(&home)) {
+        f.from = other;
+    };
+    const c = only(e);
+    while (c.state == .handshaking) try r.t.run(ms);
+    try testing.expect(c.path.remote.eql(&other) and !c.path.validated);
+    try testing.expect(!c.new_token_owed and c.token.len == 0);
+    // Its next word comes from where it is. That is proved, and then there is a token.
+    try r.t.run(2 * second);
+    try testing.expect(c.path.remote.eql(&home) and c.path.validated and h.token_len != 0);
+    // It is good there, and the other address has none.
+    r.t.server().cfg.retry_from.handshakes = 0;
+    const m = try r.t.connect(0, .{ .token = true });
+    try r.t.run(2 * second);
+    try testing.expectEqual(End.done, r.t.ends.items[m]);
+    try testing.expectEqual(@as(u64, 0), e.stats().retries);
+}
+
 test "endpoint: a client whose address changes between the two datagrams of its ClientHello gets through, and what it left behind ends by its timer" {
     for ([_]u8{ 1, 3 }) |workers| {
         var r: Rig = try .init(.{ .workers = workers });
@@ -381,4 +446,216 @@ test "endpoint: clients without connection IDs are followed wherever they go" {
         try testing.expectEqual(@as(usize, 6), r.t.count(.done));
         try testing.expect(followed > 0 and r.t.rebinds > 10);
     }
+}
+
+// ── connection IDs of the caller ────────────────────────────────────────────
+
+/// A layout of a balancer: a first octet of its own, then the worker, then fresh octets.
+fn balanced(_: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    @memcpy(out, request.random);
+    out[0] = 0x07;
+    out[1] = request.worker;
+}
+
+fn balancedWorker(_: ?*anyopaque, cid: []const u8) ?u8 {
+    return if (cid.len < 2 or cid[0] != 0x07) null else cid[1];
+}
+
+/// The endpoint's own layout, made by the caller, with a mark that shows it was.
+fn steered(_: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    @memcpy(out, request.random);
+    out[0] = request.steering_octet;
+    out[1] = 0xee;
+}
+
+/// Broken: the same ID every time.
+fn stuck(_: ?*anyopaque, out: []u8, _: endpoint.CidGenerator.Request) void {
+    @memset(out, 0x5a);
+}
+
+/// Writes a whole ID twice, the same one, and from then on only its first two octets.
+fn dirty(ctx: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    const calls: *u8 = @ptrCast(ctx.?);
+    defer calls.* +|= 1;
+    if (calls.* < 2) @memset(out, 0xee);
+    out[0] = request.steering_octet;
+    out[1] = if (calls.* < 2) 0xee else calls.*;
+}
+
+test "endpoint: what a generator leaves out of an ID is zero, whatever the try before wrote" {
+    var calls: u8 = 0;
+    var o: town.Options = .{};
+    o.server.cid_generator = .{ .make = dirty, .ctx = &calls };
+    var r: Rig = try .init(o);
+    defer r.deinit();
+    const e = r.server();
+    var ids: [2]quic.Cid = undefined;
+    for (&ids, 0..) |*id, k| {
+        const from = api.address(@intCast(77 + k), 1);
+        const h = try e.accept(r.t.now, r.hit(e, from, try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+        id.* = e.get(h).?.local_cid;
+    }
+    try testing.expectEqual(@as(u8, 2), ids[1].slice()[1]);
+    for (ids[1].slice()[2..]) |octet| try testing.expectEqual(@as(u8, 0), octet);
+}
+
+fn generated(generator: endpoint.CidGenerator, workers: u8) !struct { handed: u64, fallbacks: u64 } {
+    var o: town.Options = .{ .workers = workers, .clients = 3 };
+    o.server.cid_generator = generator;
+    var r: Rig = try .init(o);
+    defer r.deinit();
+    for (0..24) |i| _ = try r.t.connect(i % 3, .{ .octets = 3000, .rounds = 3 });
+    // In the middle of the requests, while the connections are there to be looked at.
+    try r.t.run(150 * ms);
+    var handed: u64 = 0;
+    var fallbacks: u64 = 0;
+    var seen: usize = 0;
+    for (r.t.hosts[0].workers, 0..) |*w, k| {
+        for (w.e.slots) |*s| if (s.c) |c| for (&c.local_ids.slots) |*id| if (id.state == .active) {
+            if (generator.workerOf) |of| {
+                try testing.expectEqual(@as(?u8, @intCast(k)), of(null, id.cid.slice()));
+            } else if (generator.make == &steered) try testing.expectEqual(@as(u8, 0xee), id.cid.buf[1]);
+            seen += 1;
+        };
+    }
+    try testing.expect(seen >= 24);
+    try auditAll(&r);
+    try r.t.finish(60 * second);
+    try testing.expectEqual(@as(usize, 24), r.t.count(.done));
+    for (r.t.hosts[0].workers) |*w| {
+        handed += w.e.stats().handed_over;
+        fallbacks += w.e.stats().cid_fallbacks;
+    }
+    return .{ .handed = handed, .fallbacks = fallbacks };
+}
+
+test "endpoint: connection IDs of the caller's layout name their worker, wherever the socket put the datagram" {
+    // The kernel reads the first octet, which this layout does not use for the worker.
+    const x = try generated(.{ .make = balanced, .workerOf = balancedWorker }, 3);
+    try testing.expect(x.handed > 0);
+    try testing.expectEqual(@as(u64, 0), x.fallbacks);
+}
+
+test "endpoint: a generator that keeps the steering octet first needs no workerOf" {
+    const x = try generated(.{ .make = steered }, 3);
+    try testing.expectEqual(@as(u64, 0), x.handed);
+    try testing.expectEqual(@as(u64, 0), x.fallbacks);
+}
+
+test "endpoint: a generator that repeats itself is given up on, not waited for" {
+    const x = try generated(.{ .make = stuck }, 1);
+    try testing.expect(x.fallbacks > 0);
+}
+
+test "endpoint: a generator needs connection IDs" {
+    var cfg: endpoint.Config = .{ .connection = &.{}, .server = false, .cid_len = 0, .unix_at_zero = 0 };
+    try cfg.check();
+    cfg.cid_generator = .{ .make = stuck };
+    try testing.expectError(error.InvalidConfig, cfg.check());
+}
+
+test "migrate: through an endpoint, after 5 and after 20 seconds of silence" {
+    for ([_]u64{ 5, 20 }) |idle| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        try r.t.run(idle * second);
+        const w, const a = appOf(&r, n);
+        const c = w.e.get(a.handle).?;
+        try c.migrate(r.t.now, c.path.local);
+        r.t.rebind(0, .port);
+        w.e.wake(a.handle);
+        try r.t.run(second);
+        try testing.expect(c.path.validated);
+        try testing.expectEqual(@as(u64, 1), c.stats.paths_validated);
+        try testing.expectEqual(@as(u64, 0), c.stats.paths_failed);
+    }
+}
+
+/// The NAT of client 0 gives it another port than that of `home`, for what is on its way too.
+fn comesFrom(r: *Rig, home: quic.Address) void {
+    r.t.rebind(0, .port);
+    for (r.t.air.items) |*f| if (f.from.eql(&home)) {
+        f.from = r.t.hosts[1].outside;
+    };
+}
+
+/// Client 0 has just come to the end of its handshake, at an address it has not proved. `moves`: its last packets came from
+/// another port. Else its port changed and changed back while the server's Initial packets went out, so that both had them.
+fn unprovedAtTheEnd(r: *Rig, moves: bool) !*Connection {
+    const h = &r.t.hosts[1];
+    const home = h.outside;
+    // A post-quantum key share, so the ServerHello takes two datagrams.
+    const n = try r.t.connect(0, .{ .stay = true, .wide = !moves });
+    if (moves) {
+        while (!r.clientOf(n).keys.has(.write, .application)) try r.t.run(ms);
+        // A NAT that forgot: what is on its way comes from the new port too.
+        comesFrom(r, home);
+    } else {
+        while (r.server().used == 0) try r.t.run(ms);
+        // Only the first of them arrives, so the client knows the server's connection ID and has no keys for more.
+        var first: u64 = std.math.maxInt(u64);
+        for (r.t.air.items) |*f| if (f.to.eql(&home)) {
+            first = @min(first, f.seq);
+        };
+        for (r.t.air.items) |*f| if (f.to.eql(&home) and f.seq != first) {
+            f.to.setPort(1);
+        };
+        while (r.clientOf(n).stats.packets_received == 0) try r.t.run(ms);
+        comesFrom(r, home);
+        // The server sends the rest to the new port, and the client is at the old one again.
+        while (!only(r.server()).hello_moved) try r.t.run(ms);
+        h.outside = home;
+        try testing.expect(!r.clientOf(n).keys.has(.write, .handshake));
+    }
+    const c = only(r.server());
+    while (c.state == .handshaking) try r.t.run(ms);
+    try testing.expect(c.path.remote.eql(&h.outside) and c.path.remote.eql(&home) == !moves);
+    return c;
+}
+
+test "endpoint: a client whose address is proved only after the handshake gets its token then, and one" {
+    for ([_]bool{ true, false }) |moves| {
+        errdefer std.debug.print("moves {}\n", .{moves});
+        var r: Rig = try .init(.{ .client_connection = patient });
+        defer r.deinit();
+        const h = &r.t.hosts[1];
+        const c = try unprovedAtTheEnd(&r, moves);
+        try testing.expect(!c.path.validated and h.token_len == 0);
+        try r.t.run(5 * second);
+        try testing.expect(c.path.validated and c.stats.paths_validated == 1 and c.state == .confirmed and !c.token_owed);
+        try testing.expect(h.token_len != 0);
+        // It is good for the next visit.
+        r.t.server().cfg.retry_from.handshakes = 0;
+        const again = try r.t.connect(0, .{ .token = true });
+        try r.t.run(5 * second);
+        try testing.expectEqual(End.done, r.t.ends.items[again]);
+        try testing.expectEqual([2]u64{ 0, 1 }, .{ r.server().stats().retries, r.server().stats().token_clients });
+        try auditAll(&r);
+    }
+}
+
+test "endpoint: no token for an address while it is not known that full datagrams arrive there" {
+    // With a factor of 1 the question after the handshake is in a small datagram, and a second one follows its answer.
+    var r: Rig = try .init(.{ .client_connection = patient, .server = .{ .connection = undefined, .server = true, .unix_at_zero = 0, .unproved_factor = 1 } });
+    defer r.deinit();
+    const c = try unprovedAtTheEnd(&r, true);
+    const e = r.server();
+    const handle: endpoint.Handle = for (e.slots, 0..) |*x, i| {
+        if (x.c == c) break .{ .index = @intCast(i), .generation = x.generation };
+    } else unreachable;
+    var halfway: usize = 0;
+    for (0..5000) |_| {
+        try r.t.run(ms);
+        if (!c.path.validated or c.validation.ends_at == null) continue;
+        halfway += 1;
+        // Something about its paths changes, as with a probe from elsewhere, so the endpoint looks at them again.
+        c.paths_changed +%= 1;
+        e.wake(handle);
+        try r.t.run(ms);
+        if (c.validation.ends_at != null) try testing.expect(c.token.len == 0 and !c.new_token_owed);
+    }
+    try testing.expect(halfway != 0);
+    try testing.expect(c.stats.paths_validated == 1 and r.t.hosts[1].token_len != 0);
 }

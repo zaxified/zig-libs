@@ -275,6 +275,25 @@ pub fn main(init: std.process.Init) !u8 {
         .tickets = &tickets,
     };
 
+    // `-serve PORT 0|1`: the server alone, until it is killed, with or without a `host_key` that a
+    // second one has too. For what a restart does to clients.
+    if (args.len == 4 and std.mem.eql(u8, args[1], "-serve")) {
+        const host_key: [32]u8 = @splat(7);
+        var quick: http3.Server = undefined;
+        try quick.init(init.gpa, io, .{
+            .http = .{ .handler = site, .stream_request = whole, .max_body_bytes = null },
+            .tls = &tls,
+            .address = .{ .ip4 = .loopback(try std.fmt.parseInt(u16, args[2], 10)) },
+            .workers = 2,
+            .host_key = if (std.mem.eql(u8, args[3], "1")) &host_key else null,
+        });
+        defer quick.deinit();
+        try quick.start();
+        std.debug.print("serving\n", .{});
+        try quick.wait();
+        return 0;
+    }
+
     var failed: usize = 0;
     var ran: usize = 0;
     for (&cases) |*c| {

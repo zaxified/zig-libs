@@ -62,6 +62,106 @@ pub const WaitingId = packed struct(u64) { index: u32, generation: u32 };
 /// Handshakes that have not come to an end: how many, and what they hold in memory.
 pub const Load = struct { handshakes: u32, octets: u64 };
 
+/// How a server treats an address that has not proved itself, as one value that may change while endpoints
+/// run: `Config.address_check`.
+pub const AddressCheck = packed struct(u64) {
+    /// As `Config.retry_from.handshakes`. 0: every new client has to prove its address first.
+    retry_from: u32 = 1000,
+    /// As `Config.unproved_factor`. What is out of its range counts as the nearest that is not.
+    unproved_factor: u8 = paths.max_factor,
+    _: u24 = 0,
+
+    pub const Shared = std.atomic.Value(AddressCheck);
+};
+
+/// What all connections of an endpoint may hold together: `Config.ceiling`. Every other bound is one of a connection, and
+/// many slow clients have as many times that.
+///
+/// The rule: **a connection may hold an eighth of what is free**, its allowance. Free is what is neither held nor laid aside, and
+/// `aside` is laid aside for each connection until it holds as much. Nobody is judged by what it does. What keeps to it:
+///
+/// - Writing: `streams.Config.send_conn_cap` is no more than what is left of the allowance. Past it three streams at a time may
+///   hold 4 KiB each, so everybody goes on. An eighth alone would not do: a client that takes nothing keeps what it got, and some 36
+///   of them would leave nothing. So from half of the ceiling on (`Shared.pressed`) a connection holds no more than what is in flight
+///   and what can go soon: two congestion windows in all, as far as the peer gives credit, and `streams.ahead`.
+/// - Credit: no window is raised further than the allowance above what was read, and a new client is told windows for no more. Credit
+///   once given stays.
+/// - Who runs over the connections reads `Shared.allowance` and `Shared.pressed`.
+/// - New clients: with an allowance of `none_from` or less, or a 64th of the ceiling if that is less, they are told
+///   CONNECTION_REFUSED, before anything is made for them.
+/// - Closing is the last resort. What is written cannot pass the ceiling, but octets for which credit was given earlier can come at
+///   once. Above the ceiling, and only down to it, connections are closed for received octets that nobody has read, those with the most
+///   first and none with less than `closed_from`. Not for less than a 32nd of the ceiling, not while it goes down by itself, and not
+///   when all those octets together are not enough. Memory that no connection holds (handlers whose client has gone) closes nobody.
+///
+/// Looked at once for each `receive` and `next`, so what one of them, or one turn, adds may be above it.
+pub const Ceiling = struct {
+    /// Counted against `Endpoint.inUse` and `shared` together. The tables made at the start and what the pool keeps for reuse are not
+    /// in it. At least `least`.
+    octets: u64,
+    /// Of the application: what those hear that are closed.
+    close_code: u62 = 0,
+    /// For what runs over the connections: one for each endpoint, borrowed.
+    shared: ?*Shared = null,
+
+    /// One handshake needs up to 100 KB.
+    pub const least = 128 << 10;
+    pub const aside = 16 << 10;
+    pub const none_from = 64 << 10;
+    pub const closed_from = 4 << 10;
+    /// Nobody is closed for less than a 32nd of the ceiling.
+    pub const closes_from = 32;
+    /// What grows beyond an eighth of the ceiling is closed for in 3 ms, whoever still waits for a turn.
+    pub const waits_to = 8;
+
+    pub const Shared = struct {
+        /// Octets held for connections beside the endpoint. Whoever takes and gives them back adds and subtracts, on any thread. Tell
+        /// each connection its part by `Connection.beside`. What no connection has said is its own counts as nobody's.
+        octets: std.atomic.Value(usize) = .init(0),
+        /// Not held yet: what somebody will hold in a moment, and says so before others look at the same free octets. It lowers the
+        /// allowance, and has nobody asked or closed. Who allocates it or does not need it takes it out again.
+        soon: std.atomic.Value(usize) = .init(0),
+        /// What one connection may hold now, for others to keep to as well (`Connection.holds`). The endpoint alone writes it.
+        allowance: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+        /// Hold nothing ready that the connection does not take soon. The connections that wait get a turn when it ends.
+        pressed: std.atomic.Value(bool) = .init(false),
+        /// More is held than the ceiling: give back whatever can be. It is weighed anew before each turn, so when some of the connections
+        /// did it the others need not.
+        over: std.atomic.Value(bool) = .init(false),
+    };
+};
+
+/// Connection IDs of the caller's own layout, for a balancer in front of the servers that routes by
+/// them (draft-ietf-quic-load-balancers). Borrowed with `ctx` by `Config`, called on the thread of the
+/// endpoint. IDs of one connection must not be linkable by others (RFC 9000 §5.1): encrypting what
+/// names the server is the caller's work.
+pub const CidGenerator = struct {
+    ctx: ?*anyopaque = null,
+    /// Fills `out`, `Config.cid_len` octets, all of them. It must never give the same ID twice, also not
+    /// long after the first is gone: the reset token is made of the ID alone (RFC 9000 §10.3.2). The
+    /// endpoint sees only those in use now; one of these is asked for again, `cid_tries` times, and then
+    /// the endpoint takes a random one (`Stats.cid_fallbacks`). That is for a broken generator: such an
+    /// ID has not the caller's layout, so a balancer may send it to another server, and another worker
+    /// may answer it with a stateless reset.
+    make: *const fn (ctx: ?*anyopaque, out: []u8, request: Request) void,
+    /// The worker that made an ID of this layout, null if none can be told. The octets are anybody's:
+    /// it must cope with every one. Without it, and with several workers, `make` has to put
+    /// `Request.steering_octet` first.
+    workerOf: ?*const fn (ctx: ?*anyopaque, cid: []const u8) ?u8 = null,
+
+    pub const Request = struct {
+        /// `Config.worker`.
+        worker: u8,
+        /// The first octet of an ID as the endpoint would make it: `worker ^ cid_mask`.
+        steering_octet: u8,
+        /// `Config.cid_len` fresh octets of the endpoint's generator.
+        random: []const u8,
+    };
+};
+
+/// How often a generator is asked for an ID that nobody has.
+pub const cid_tries = 8;
+
 /// Borrowed with everything in it until `deinit`.
 pub const Config = struct {
     /// What a connection gets that is accepted or begun without its own.
@@ -70,20 +170,33 @@ pub const Config = struct {
     server: bool,
     /// What a server speaks, 1 to 4 of them. Others are answered with this list.
     versions: []const Version = &.{ .v1, .v2 },
-    /// Connections at once, clients that wait included. The tables for them, 250 octets each at
-    /// most, are allocated at the start.
+    /// Connections at once, clients that wait included. The tables for them, 258 octets each at
+    /// most, are allocated at the start. A `ceiling` may be reached before: an idle one counts there with its state and
+    /// `Ceiling.aside`, so some 2,700 have a place for each 64 MiB, and fewer with what runs over them.
     max_connections: u32 = 10_000,
     max_waiting: u16 = 64,
     /// Server: from here on a client has to prove its address with a Retry, or earlier: when handshakes
-    /// have half of the places of `max_connections` that finished ones leave. The octets are a limit for
+    /// have half of the places of `max_connections` that finished ones leave, or half of those of `drop_from`, so no number here
+    /// means never. 0 handshakes: always, which costs
+    /// each new client a round trip. One that brings a token of an earlier visit (NEW_TOKEN) is spared, and has the
+    /// limit of `unproved_factor` like any that proved nothing. The octets are a limit for
     /// 0-RTT data: a packet of it for a handshake not yet finished is dropped, and its client sends it
     /// again, when handshakes could then hold more than that. It is asked for the worst a packet can do,
     /// some 770,000 octets, and also for those that came before their ClientHello, up to four, so a small
     /// limit here takes no 0-RTT at all.
     retry_from: Load = .{ .handshakes = 1000, .octets = 32 << 20 },
+    /// Server: `connection.Options.unproved_factor` of each client: how many times what came from an address goes
+    /// there before it is proved, 1 to 3.
+    unproved_factor: u8 = paths.max_factor,
+    /// Server: then `retry_from.handshakes` and `unproved_factor` are those of this value and not the ones above. It is
+    /// read once for each `receive`, so its owner may store another one at any time, on any
+    /// thread, for all endpoints that share it. Clients that are in keep what they came in with.
+    address_check: ?*const AddressCheck.Shared = null,
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
     drop_from: Load = .{ .handshakes = 4000, .octets = 128 << 20 },
+    /// What all connections may hold together. Null: nothing but the bounds of each. `connect` is not held back by it.
+    ceiling: ?Ceiling = null,
     /// Octets of a connection ID of ours, 8 to 20. An endpoint without `server` may take 0: then it
     /// has one connection to each server address at most.
     cid_len: u8 = 8,
@@ -93,6 +206,9 @@ pub const Config = struct {
     worker: u8 = 0,
     workers: u16 = 1,
     cid_mask: u8 = 0,
+    /// Null, the default: connection IDs are random, the worker in the first octet. Needs `cid_len` 8
+    /// or more.
+    cid_generator: ?CidGenerator = null,
     keys: Keys = .{},
     /// Seconds since 1970 at `Instant` 0: tokens outlive a process. When it is wrong, clients that
     /// bring one are asked again or get a Retry, and nothing else.
@@ -100,8 +216,10 @@ pub const Config = struct {
     /// Version Negotiation, stateless resets and refusals, so many of each in a second; the next
     /// ones stay unsaid. 0: none.
     answers_per_second: u32 = 100,
-    /// Retries. More, because a client that gets none has no other way in.
-    retries_per_second: u32 = 10_000,
+    /// Retries. Far more, because a client that gets none has no other way in, and in a flood of first packets it shares
+    /// this number with them. The default is above what one worker gets done (some 50,000 a second), so its time is the
+    /// bound; a Retry is never longer than what it answers. Lower it where that time is needed for something else.
+    retries_per_second: u32 = 100_000,
     /// With several workers: Initials of unknown clients that are tried with the keys of a new one,
     /// because their connection ID names another worker, so many in a second. The next ones count as
     /// new clients untried. 0: none is tried, and a handshake whose packets begin to arrive at another
@@ -119,20 +237,24 @@ pub const Config = struct {
         /// The key `token` replaced, for as long as its tokens are to be taken: a day.
         token_before: ?*const token_mod.Key = null,
         /// For stateless resets. Without one a key is drawn, and after a restart peers find out by
-        /// their timers that their connections are gone. Hosts may share it only if every datagram for
-        /// a living connection reaches its host, or anybody can have it reset (RFC 9000 §21.11).
+        /// their timers that their connections are gone. Endpoints may share it only if every datagram with the
+        /// ID of a living connection reaches the endpoint that has it, whoever sends it: so never with addresses or
+        /// ports of their own, or anybody who sees the ID can have it reset (RFC 9000 §21.11).
         reset: ?*const token_mod.Key = null,
     };
 
     pub fn check(c: *const Config) error{InvalidConfig}!void {
         try c.connection.check();
         if (c.max_connections == 0 or c.max_connections > 1 << 24 or
+            c.unproved_factor == 0 or c.unproved_factor > paths.max_factor or
             c.workers == 0 or c.workers > 256 or c.worker >= c.workers or
             (c.keys.token == null and (c.workers != 1 or c.keys.token_before != null)) or
             @max(c.answers_per_second, c.retries_per_second, c.trials_per_second) > std.time.ns_per_s) return error.InvalidConfig;
         if (c.cid_len > types.max_cid_len or c.cid_len < 8) {
             if (c.cid_len != 0 or c.server or c.workers != 1) return error.InvalidConfig;
         }
+        if (c.cid_generator != null and c.cid_len == 0) return error.InvalidConfig;
+        if (c.ceiling) |x| if (x.octets < Ceiling.least) return error.InvalidConfig;
         if (c.server and (c.versions.len == 0 or c.versions.len > connection.max_versions or c.max_waiting == 0 or
             // A datagram of a client is kept in one chunk.
             c.pool.chunk_size < c.connection.max_datagram)) return error.InvalidConfig;
@@ -233,16 +355,32 @@ pub const Stats = struct {
     connections: u32 = 0,
     waiting: u32 = 0,
     half_open: Load = .{ .handshakes = 0, .octets = 0 },
+    /// With `Config.ceiling`: octets held at the last `receive` or `next`, `Ceiling.Shared.octets` among them.
+    memory_held: u64 = 0,
     /// Since `init`.
     datagrams: u64 = 0,
     accepted: u64 = 0,
     connected: u64 = 0,
+    /// Among the accepted: those whose handshake came to an end, those that brought the token of a
+    /// NEW_TOKEN frame of ours (of another connection), and those that came back from a Retry, which proved
+    /// their address. `retries` says how many were asked to.
+    established: u64 = 0,
+    token_clients: u64 = 0,
+    retry_clients: u64 = 0,
+    /// From addresses that proved nothing, for no connection that is here, and what they were answered (`retries`,
+    /// `negotiations`, `resets`, `refusals`): UDP payload, and with an `unproved_factor` below 3 the headers of IP and UDP too,
+    /// as the limit counts. The connections count their own: `connection.Stats` has the same two. Together the second is never
+    /// more than `unproved_factor` times the first.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     /// `accept` found nothing in what had come.
     junk: u64 = 0,
     /// Datagrams for another worker.
     handed_over: u64 = 0,
     /// Datagrams from another worker for no connection that is here.
     dropped_handed: u64 = 0,
+    /// `Config.cid_generator` gave `cid_tries` IDs in a row that were taken; a random one was used.
+    cid_fallbacks: u64 = 0,
     /// Initials tried with the keys of a new client, `Config.trials_per_second`, and those there was no
     /// trial left for.
     trials: u64 = 0,
@@ -262,6 +400,10 @@ pub const Stats = struct {
     dropped_unknown: u64 = 0,
     /// New clients there was no place for.
     dropped_full: u64 = 0,
+    /// First datagrams of new clients turned away because of `Config.ceiling`, also those that `answers_per_second` left without an
+    /// answer, and connections closed for it.
+    memory_refused: u64 = 0,
+    memory_closed: u64 = 0,
     /// More datagrams of a client that waits than are kept, or no memory for them.
     dropped_waiting: u64 = 0,
     /// 0-RTT packets for a handshake under way that `Config.retry_from` had no room for.
@@ -346,6 +488,12 @@ const Slot = struct {
     paths_seen: u32 = 0,
     /// While `half_open`: what it holds.
     octets: i64 = 0,
+    /// Closed for the ceiling: about what will come back once it is gone.
+    going: u64 = 0,
+    /// With `Config.ceiling`: what is laid aside for it.
+    aside: u32 = 0,
+    /// How soon it goes, among those of one pass. 0: not at all.
+    rank: u8 = 0,
 };
 const no_seq = std.math.maxInt(u64);
 
@@ -359,8 +507,9 @@ const Waiting = struct {
     prev: u32 = none,
     hash: u32 = undefined,
     incoming: Incoming = undefined,
+    factor: u8 = undefined,
     count: u8 = 0,
-    kept: [max_waiting_datagrams]struct { chunk: [*]u8, len: u32, ecn: types.Ecn } = undefined,
+    kept: [max_waiting_datagrams]struct { chunk: [*]u8, len: u32, weight: u32, ecn: types.Ecn } = undefined,
 };
 
 const Spare = struct { next: ?*Spare };
@@ -399,6 +548,28 @@ pub const Endpoint = struct {
     /// The half-open connection `get` gave out last, and what was in use then.
     measured: u32 = none,
     seen: usize = 0,
+    /// Of `Config.address_check`, or of the two fields it stands for, as it was at the last `receive`.
+    check: AddressCheck = .{},
+
+    /// By `Config.ceiling`, as `weigh` found it: no new clients.
+    crowded: bool = false,
+    /// The sum of `Slot.aside`.
+    aside: u64 = 0,
+    /// The sum of `Slot.going`.
+    going: u64 = 0,
+    /// After a pass that did not find enough to close: not again before.
+    shed_from: Instant = 0,
+    /// The least that was too much since the ceiling was passed, when that was, how long the worker was there since, the last of those that
+    /// waited for a turn then and have not had it, when it was looked at last, and when to look again whether it is less.
+    excess_least: u64 = std.math.maxInt(u64),
+    excess_at: Instant = 0,
+    excess_for: u64 = 0,
+    excess_last: u32 = none,
+    excess_seen: Instant = 0,
+    shed_again: ?Instant = null,
+    /// Since the ceiling was passed, owners were asked for what they can give back: the last of them that has not had its turn.
+    asked: bool = false,
+    asked_last: u32 = none,
 
     close_by: ?Instant = null,
     /// `next` was asked after `close_by`: `nextTimeout` names it no more.
@@ -449,7 +620,7 @@ pub const Endpoint = struct {
         var key: keyedhash.Key = undefined;
         defer std.crypto.secureZero(u8, &key.bytes);
         e.draw(&key.bytes);
-        e.routes = try .init(gpa, @as(usize, n) * each + waiting_n, key);
+        try e.routes.init(gpa, @as(usize, n) * each + waiting_n, &key);
         e.draw(&e.own_token);
         e.draw(&e.own_reset);
         e.pool = .init(e.count.allocator(), cfg.pool);
@@ -485,6 +656,9 @@ pub const Endpoint = struct {
     /// dropped shows in `stats` only.
     pub fn receive(e: *Endpoint, now: Instant, batch: *Batch, reply: *[max_reply]u8) ?Outcome {
         e.settle();
+        e.check = if (e.cfg.address_check) |x| x.load(.monotonic) else .{ .retry_from = e.cfg.retry_from.handshakes, .unproved_factor = e.cfg.unproved_factor };
+        e.check.unproved_factor = std.math.clamp(e.check.unproved_factor, 1, paths.max_factor);
+        e.weigh(now);
         while (batch.take()) |d| {
             e.counters.datagrams += 1;
             if (d.remote.getPort() == 0) {
@@ -503,6 +677,7 @@ pub const Endpoint = struct {
     fn short(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {
         const n = e.cfg.cid_len;
         if (d.bytes.len < 1 + @as(usize, n)) {
+            e.counters.unproved_octets_received += e.weight(d);
             e.counters.dropped_malformed += 1;
             return null;
         }
@@ -513,28 +688,44 @@ pub const Endpoint = struct {
             if (e.findReset(e.routes.ofReset(tail, &d.remote), tail, &d.remote)) |i| return e.feed(now, i, d);
         }
         if (!handed) if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
-        // Without the fixed bit it may be another protocol on this port.
-        if (n == 0 or d.bytes.len < answers.reset_cause or d.bytes[0] & 0x40 == 0) {
+        e.counters.unproved_octets_received += e.weight(d);
+        // Without the fixed bit it may be another protocol on this port, but not where peers were told that they may clear it.
+        if (n == 0 or d.bytes.len < answers.reset_cause or (d.bytes[0] & 0x40 == 0 and !e.cfg.connection.grease)) {
             e.counters.dropped_unknown += 1;
             return null;
         }
+        return e.gone(now, d, dcid, reply);
+    }
+
+    /// Tells the sender that the connection with our ID `dcid` is no more. `d` has `reset_cause` octets or more.
+    fn gone(e: *Endpoint, now: Instant, d: *const connection.Datagram, dcid: []const u8, reply: *[max_reply]u8) ?Outcome {
         if (!e.allowed(&e.resets, now, e.cfg.answers_per_second)) return null;
         var token: [16]u8 = undefined;
         token_mod.reset(&token, e.resetKey(), dcid);
         var noise: [answers.reset_most]u8 = undefined;
         e.draw(&noise);
         e.counters.resets += 1;
-        return answer(d.local, d.remote, answers.reset(reply, d.bytes.len, &token, &noise));
+        return e.answer(d.local, d.remote, answers.reset(reply, &token, &noise));
     }
 
     fn long(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {
+        // Taken back below where it is a connection's here or at another worker, which counts it.
+        e.counters.unproved_octets_received += e.weight(d);
         const h = Invariant.read(d.bytes) orelse {
             e.counters.dropped_malformed += 1;
             return null;
         };
-        if (h.dcid.len == e.cfg.cid_len) if (e.findOwn(h.dcid, &d.remote)) |i| return e.feed(now, i, d);
-        // Nobody new comes in this way, and nobody is answered.
+        if (h.dcid.len == e.cfg.cid_len) if (e.findOwn(h.dcid, &d.remote)) |i| {
+            e.counters.unproved_octets_received -= e.weight(d);
+            return e.feed(now, i, d);
+        };
+        // A client that is through sends nothing but Handshake packets until it hears that its server is too (RFC 9002 §6.2.1).
+        // When that server gave up before, silence would cost it its whole idle timeout, and it has the reset token.
+        const named = h.dcid.len != 0 and h.dcid.len == e.cfg.cid_len and d.bytes.len >= answers.reset_cause;
+        // Nobody new comes in this way, and nobody else is answered.
         if (handed) {
+            const p = packet.parse(d.bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease }) catch null;
+            if (e.cfg.server and p != null and p.? == .handshake and named) return e.gone(now, d, h.dcid, reply);
             e.counters.dropped_handed += 1;
             return null;
         }
@@ -551,7 +742,7 @@ pub const Endpoint = struct {
             }
             if (!e.allowed(&e.negotiations, now, e.cfg.answers_per_second)) return null;
             e.counters.negotiations += 1;
-            return answer(d.local, d.remote, answers.versionNegotiation(reply, h.dcid, h.scid, h.version, e.cfg.versions, e.random()));
+            return e.answer(d.local, d.remote, answers.versionNegotiation(reply, h.dcid, h.scid, h.version, e.cfg.versions, e.random()));
         }
         const p = packet.parse(d.bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease }) catch {
             e.counters.dropped_malformed += 1;
@@ -562,18 +753,32 @@ pub const Endpoint = struct {
                 const hash = e.routes.ofFirst(h.dcid, &d.remote);
                 if (e.findFirst(hash, h.dcid, &d.remote)) |ref| switch (ref.row) {
                     .waiting => {
-                        e.keep(&e.waiting[ref.slot], d);
+                        const w = &e.waiting[ref.slot];
+                        if (w.incoming.validated == .retry) e.counters.unproved_octets_received -= e.weight(d);
+                        e.keep(w, d);
                         return null;
                     },
-                    else => return e.feed(now, ref.slot, d),
+                    else => {
+                        e.counters.unproved_octets_received -= e.weight(d);
+                        return e.feed(now, ref.slot, d);
+                    },
                 };
                 if (p == .initial) {
-                    if (e.otherWorker(h.dcid)) |w| if (e.followsAnswer(now, d, &p.initial)) return e.handOver(w, d);
+                    if (e.otherWorker(h.dcid)) |w| if (e.followsAnswer(now, d, &p.initial)) {
+                        e.counters.unproved_octets_received -= e.weight(d);
+                        return e.handOver(w, d);
+                    };
                     return e.firstContact(now, hash, d, &p.initial, reply);
                 }
             },
             // It is addressed to a connection ID that a server made, so the octet means something.
-            .handshake => if (e.otherWorker(h.dcid)) |w| return e.handOver(w, d),
+            .handshake => {
+                if (e.otherWorker(h.dcid)) |w| {
+                    e.counters.unproved_octets_received -= e.weight(d);
+                    return e.handOver(w, d);
+                }
+                if (named) return e.gone(now, d, h.dcid, reply);
+            },
             else => {},
         }
         e.counters.dropped_unknown += 1;
@@ -632,7 +837,7 @@ pub const Endpoint = struct {
             room += e.earlyRoom(p.zero_rtt.bytes.len);
         };
         const dropped = c.stats.dropped_early;
-        c.refuse_early = held +| room > e.cfg.retry_from.octets;
+        c.refuse_early = held +| room > e.retryOctets();
         c.receive(now, d.*);
         c.refuse_early = false;
         e.counters.dropped_early += c.stats.dropped_early - dropped;
@@ -725,13 +930,31 @@ pub const Endpoint = struct {
     /// The worker a connection ID names, if that is another one of the group.
     fn otherWorker(e: *const Endpoint, dcid: []const u8) ?u8 {
         if (e.cfg.workers == 1 or dcid.len != e.cfg.cid_len) return null;
-        const w = dcid[0] ^ e.cfg.cid_mask;
+        const w = if (e.cfg.cid_generator) |*g|
+            if (g.workerOf) |of| of(g.ctx, dcid) orelse return null else dcid[0] ^ e.cfg.cid_mask
+        else
+            dcid[0] ^ e.cfg.cid_mask;
         return if (w == e.cfg.worker or w >= e.cfg.workers) null else w;
     }
 
     /// A connection ID nobody has.
     fn drawCid(e: *Endpoint) Cid {
         var cid: Cid = .{ .len = e.cfg.cid_len };
+        if (e.cfg.cid_generator) |*g| {
+            for (0..cid_tries) |_| {
+                var fresh: [types.max_cid_len]u8 = undefined;
+                e.draw(fresh[0..cid.len]);
+                // Whatever `make` leaves out is zero, not what was on the stack.
+                @memset(&cid.buf, 0);
+                g.make(g.ctx, cid.buf[0..cid.len], .{
+                    .worker = e.cfg.worker,
+                    .steering_octet = e.cfg.worker ^ e.cfg.cid_mask,
+                    .random = fresh[0..cid.len],
+                });
+                if (e.findCid(cid.slice()) == null) return cid;
+            }
+            e.counters.cid_fallbacks += 1;
+        }
         while (true) {
             e.draw(cid.buf[0..cid.len]);
             if (e.cfg.workers != 1) cid.buf[0] = e.cfg.worker ^ e.cfg.cid_mask;
@@ -796,8 +1019,10 @@ pub const Endpoint = struct {
             if (e.findReset(hash, x.token, x.remote) == null) e.addRow(i, row, hash);
         }
         // A token names the host: the one the client has is no good for its next connection from here.
-        if (c.host_changed) {
-            c.host_changed = false;
+        // Only the proof of an address says that the client is there: who copies its packets has the path until then.
+        // While something is still asked it is not known that full datagrams arrive there.
+        if (c.token_owed and c.path.validated and c.validation.ends_at == null) {
+            c.token_owed = false;
             e.giveToken(c);
         }
     }
@@ -853,6 +1078,7 @@ pub const Endpoint = struct {
             .retry => |original| {
                 in.validated = .retry;
                 in.original_dcid = original;
+                e.counters.unproved_octets_received -= e.weight(d);
             },
             .new_token => in.validated = .new_token,
             .bad_retry => {
@@ -866,6 +1092,10 @@ pub const Endpoint = struct {
             if (in.validated != .no) if (e.refusal(now, &in, .connection_refused, reply)) |t| return .{ .reply = t };
             e.counters.dropped_full += 1;
             return null;
+        }
+        if (e.crowded) {
+            e.counters.memory_refused += 1;
+            return .{ .reply = e.refusal(now, &in, .connection_refused, reply) orelse return null };
         }
         if (e.reached(e.cfg.drop_from)) {
             e.counters.dropped_full += 1;
@@ -884,7 +1114,7 @@ pub const Endpoint = struct {
         const k = e.waiting_free;
         const w = &e.waiting[k];
         e.waiting_free = w.next;
-        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in };
+        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in, .factor = e.check.unproved_factor };
         if (e.line.last == none) e.line.first = k else e.waiting[e.line.last].next = k;
         e.line.last = k;
         e.waiting_count += 1;
@@ -897,11 +1127,23 @@ pub const Endpoint = struct {
         return .{ .incoming = .{ .index = k, .generation = w.generation } };
     }
 
-    /// `Config.retry_from`, but clients that proved nothing never get more than half of the places that
-    /// connections past their handshake leave.
+    /// From when on a Retry is sent: but clients that proved nothing never get more than half of the places that
+    /// connections past their handshake leave, nor of the handshakes `drop_from` allows, or nobody would be asked before all
+    /// are turned away.
     fn retryFrom(e: *const Endpoint) Load {
         const places = e.cfg.max_connections - (e.used - e.half_open.handshakes);
-        return .{ .handshakes = @min(e.cfg.retry_from.handshakes, places / 2), .octets = e.cfg.retry_from.octets };
+        return .{ .handshakes = @min(e.check.retry_from, places / 2, @max(1, e.cfg.drop_from.handshakes / 2)), .octets = e.retryOctets() };
+    }
+
+    /// Not more than an eighth of `Config.ceiling`: addresses that proved nothing must not fill it.
+    fn retryOctets(e: *const Endpoint) u64 {
+        const most = e.cfg.retry_from.octets;
+        return if (e.cfg.ceiling) |x| @min(most, x.octets / 8) else most;
+    }
+
+    /// What a datagram counts at an address that is not proved, as in the limit of a connection.
+    fn weight(e: *const Endpoint, d: *const connection.Datagram) usize {
+        return d.bytes.len + paths.overheadOf(e.check.unproved_factor, &d.remote);
     }
 
     /// Clients that wait count as handshakes: accepted all at once, they are.
@@ -916,7 +1158,7 @@ pub const Endpoint = struct {
             return;
         };
         @memcpy(to[0..d.bytes.len], d.bytes);
-        w.kept[w.count] = .{ .chunk = to, .len = @intCast(d.bytes.len), .ecn = d.ecn };
+        w.kept[w.count] = .{ .chunk = to, .len = @intCast(d.bytes.len), .weight = @intCast(e.weight(d)), .ecn = d.ecn };
         w.count += 1;
     }
 
@@ -970,17 +1212,24 @@ pub const Endpoint = struct {
             // A token of NEW_TOKEN can be used again by whoever saw it, from its address (RFC 9000 §8.1.4): it
             // spares the Retry, and the limit against amplification stays.
             .address_validated = in.validated == .retry,
+            .unproved_factor = w.factor,
             .reset_token = &token,
+            .unread_most = @max(e.pool.allowance, Ceiling.aside),
         });
         for (w.kept[0..w.count]) |x| {
             const bytes = x.chunk[0..x.len];
+            // The connection counts it from here on, by its own factor.
+            if (in.validated != .retry) e.counters.unproved_octets_received -= x.weight;
             e.feedHalfOpen(c, now, e.half_open.octets + (e.inUse() -| before), &.{ .local = in.local, .remote = in.remote, .ecn = x.ecn, .bytes = bytes });
         }
         const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
         const hash = w.hash;
+        const by = in.validated;
         e.forget(id.index);
         if (c.stats.packets_received == 0) {
             e.counters.junk += 1;
+            // There is no connection to ask any more.
+            e.counters.unproved_octets_received += c.stats.unproved_octets_received;
             e.destroy(c);
             return error.Junk;
         }
@@ -993,6 +1242,8 @@ pub const Endpoint = struct {
         e.half_open.handshakes += 1;
         e.half_open.octets += @intCast(@max(0, octets));
         e.counters.accepted += 1;
+        e.counters.token_clients += @intFromBool(by == .new_token);
+        e.counters.retry_clients += @intFromBool(by == .retry);
         return handleOf(e, i);
     }
 
@@ -1026,7 +1277,9 @@ pub const Endpoint = struct {
         if (!e.allowed(&e.refusals, now, e.cfg.answers_per_second)) return null;
         e.counters.refusals += 1;
         const own = e.drawCid();
-        return answer(in.local, in.remote, answers.close(reply, in.version, &in.dcid, &in.scid, &own, code)).reply;
+        const said = answers.close(reply, in.version, &in.dcid, &in.scid, &own, code);
+        if (in.validated == .retry) return replyTo(in.local, in.remote, said);
+        return e.answer(in.local, in.remote, said).reply;
     }
 
     fn retryTo(e: *Endpoint, now: Instant, in: *const Incoming, reply: *[max_reply]u8) ?Transmit {
@@ -1037,7 +1290,7 @@ pub const Endpoint = struct {
         e.draw(&nonce);
         var token: [token_mod.retry_len]u8 = undefined;
         token_mod.sealRetry(&token, e.tokenKeys().now, &nonce, &in.remote, &scid, &in.dcid, e.unix(now));
-        return answer(in.local, in.remote, answers.retry(reply, in.version, &in.dcid, &in.scid, &scid, &token, @truncate(e.random()))).reply;
+        return e.answer(in.local, in.remote, answers.retry(reply, in.version, &in.dcid, &in.scid, &scid, &token, @truncate(e.random()))).reply;
     }
 
     fn allowed(e: *Endpoint, b: *Bucket, now: Instant, per_second: u32) bool {
@@ -1046,8 +1299,14 @@ pub const Endpoint = struct {
         return yes;
     }
 
-    fn answer(local: Address, remote: Address, bytes: []u8) Outcome {
-        return .{ .reply = .{ .local = local, .remote = remote, .ecn = .not_ect, .len = bytes.len, .segment_size = @intCast(bytes.len) } };
+    /// To an address that proved nothing.
+    fn answer(e: *Endpoint, local: Address, remote: Address, bytes: []const u8) Outcome {
+        e.counters.unproved_octets_sent += bytes.len + paths.overheadOf(e.check.unproved_factor, &remote);
+        return .{ .reply = replyTo(local, remote, bytes) };
+    }
+
+    fn replyTo(local: Address, remote: Address, bytes: []const u8) Transmit {
+        return .{ .local = local, .remote = remote, .ecn = .not_ect, .len = bytes.len, .segment_size = @intCast(bytes.len) };
     }
 
     // ── connections ─────────────────────────────────────────────────────────
@@ -1120,6 +1379,7 @@ pub const Endpoint = struct {
         e.free = s.next;
         s.* = .{ .c = c, .generation = s.generation };
         e.used += 1;
+        e.layAside(s);
         e.push(i);
         return i;
     }
@@ -1162,6 +1422,8 @@ pub const Endpoint = struct {
         e.timers.remove(i);
         e.unlink(i);
         if (s.half_open) e.forgetLoad(s);
+        e.going -= s.going;
+        e.aside -= s.aside;
         e.destroy(s.c.?);
         s.* = .{ .generation = s.generation +% 1, .next = e.free };
         e.free = i;
@@ -1176,6 +1438,7 @@ pub const Endpoint = struct {
     pub fn next(e: *Endpoint, now: Instant) ?Handle {
         e.settle();
         if (e.close_by) |by| e.close_told = by <= now;
+        e.weigh(now);
         // One each time, so neither what comes nor what is due can hold up the other.
         if (e.timers.first()) |t| if (t.at <= now) {
             e.timers.remove(t.slot);
@@ -1187,6 +1450,8 @@ pub const Endpoint = struct {
         e.unlink(i);
         const s = &e.slots[i];
         const c = s.c.?;
+        c.streams.others = @sizeOf(Connection) + c.beside.octets;
+        c.streams.waits(c.beside.waiting);
         if (c.nextTimeout()) |t| if (t <= now) {
             const before = if (s.half_open) e.inUse() else 0;
             c.handleTimeout(now);
@@ -1211,6 +1476,7 @@ pub const Endpoint = struct {
         e.settle();
         const s = e.slotOf(h) orelse return;
         e.identify(h.index);
+        e.layAside(s);
         e.blocked = true;
         e.timers.remove(h.index);
         if (s.list == .held) return;
@@ -1233,6 +1499,8 @@ pub const Endpoint = struct {
         e.settle();
         const s = e.slotOf(h) orelse return;
         e.identify(h.index);
+        e.layAside(s);
+        if (s.going != 0) e.expect(s);
         if (s.list == .held) return;
         const own = s.c.?.nextTimeout();
         const first = if (own) |t| @min(t, also orelse t) else also;
@@ -1245,7 +1513,8 @@ pub const Endpoint = struct {
     /// null it is in the future, whatever the owner did or left undone.
     pub fn nextTimeout(e: *const Endpoint) ?Instant {
         if (e.ready.first != none or (!e.blocked and e.held.first != none)) return 0;
-        const t = if (e.timers.first()) |x| x.at else null;
+        const first = if (e.timers.first()) |x| x.at else null;
+        const t = if (e.shed_again) |x| @min(x, first orelse x) else first;
         const by = e.close_by orelse return t;
         return if (e.used == 0 or e.close_told) t else @min(by, t orelse by);
     }
@@ -1271,6 +1540,8 @@ pub const Endpoint = struct {
             .ready => &e.ready,
             .held => &e.held,
         };
+        if (i == e.asked_last) e.asked_last = none;
+        if (i == e.excess_last) e.excess_last = none;
         if (s.prev == none) l.first = s.next else e.slots[s.prev].next = s.next;
         if (s.next == none) l.last = s.prev else e.slots[s.next].prev = s.prev;
         s.list = .none;
@@ -1298,7 +1569,9 @@ pub const Endpoint = struct {
         if (!c.keys.has(.read, .application)) return;
         e.forgetLoad(s);
         if (c.isOver()) return;
-        e.giveToken(c);
+        e.counters.established += 1;
+        // The last packet of the handshake may be a copy that came from elsewhere, or have come from another port.
+        if (c.path.validated) e.giveToken(c) else c.token_owed = true;
     }
 
     /// For the next connection of this client, from the host it is at.
@@ -1323,6 +1596,179 @@ pub const Endpoint = struct {
         if (i == none) return;
         e.measured = none;
         e.charge(i, e.seen);
+    }
+
+    // ── the ceiling ─────────────────────────────────────────────────────────
+
+    /// What is held against `Config.ceiling`, and what follows from it.
+    fn weigh(e: *Endpoint, now: Instant) void {
+        const top = if (e.cfg.ceiling) |*x| x else return;
+        const held = e.holdsAll(top);
+        e.counters.memory_held = held;
+        const free = top.octets -| (held + e.aside + if (top.shared) |x| x.soon.load(.monotonic) else 0);
+        const allowance = free / 8;
+        e.pool.allowance = allowance;
+        // Off somewhat lower than on, so that it does not go to and fro with each datagram.
+        const pressed = if (e.pool.pressed) free < top.octets / 16 * 9 else free < top.octets / 2;
+        if (pressed != e.pool.pressed) {
+            e.pool.pressed = pressed;
+            if (top.shared) |x| x.pressed.store(pressed, .monotonic);
+            if (!pressed) e.relieve();
+        }
+        e.crowded = allowance <= @min(Ceiling.none_from, top.octets / 64);
+        if (top.shared) |x| x.allowance.store(allowance, .monotonic);
+        const over = held -| e.going > top.octets;
+        if (top.shared) |x| x.over.store(over, .monotonic);
+        e.shed_again = null;
+        if (!over) {
+            e.excess_least = std.math.maxInt(u64);
+            e.excess_last = none;
+            e.asked = false;
+            e.asked_last = none;
+        } else if (e.asked_last != none) {
+            // Not before all of them had it: a worker with much to do needs a while for that.
+        } else if (now >= e.shed_from) {
+            if ((e.asked or !e.ask()) and !e.falls(now, held - e.going - top.octets, top)) e.shed(now, top);
+        }
+    }
+
+    /// It is so little that nobody is closed for it (what comes at once passes the ceiling by more than that for a moment), or it goes
+    /// down by itself, an eighth of it in 10 ms or more: what was too much is on its way back, and who is closed on the way would be
+    /// for nothing. Each time it has to be less than ever since the ceiling was passed, so that is soon over. It is given 3 ms when it
+    /// grows and is above `Ceiling.waits_to` of the ceiling; less than that goes to and fro with what comes and is read.
+    ///
+    /// The clock alone says nothing when the worker is late, by much work or because its thread did not run: octets come back in the turns
+    /// of the connections, and by what their peers answer. So all that waited for a turn have had it first (who asks for another comes
+    /// behind them and cannot put that off), and between two looks no more than `look_most` counts: what came meanwhile is taken in
+    /// before anybody is closed. Those 3 ms are of the clock alone.
+    fn falls(e: *Endpoint, now: Instant, excess: u64, top: *const Ceiling) bool {
+        const since = now -| e.excess_seen;
+        e.excess_seen = now;
+        if (excess < top.octets / Ceiling.closes_from) return true;
+        const ms = std.time.ns_per_ms;
+        const was = e.excess_least;
+        if (was == 0) return false;
+        if (excess <= was - was / 8) {
+            e.excess_least = excess;
+            e.excess_at = now;
+            e.excess_for = 0;
+            e.excess_last = e.ready.last;
+        } else {
+            e.excess_for += @min(since, look_most);
+            if (e.excess_last == none and e.excess_for >= 10 * ms) return false;
+            if (excess > was +| was / 8 and excess > top.octets / Ceiling.waits_to and now >= e.excess_at +| 3 * ms) return false;
+        }
+        e.shed_again = now +| look_most;
+        return true;
+    }
+
+    const look_most = std.time.ns_per_ms;
+
+    /// Gives a turn to all whose owner has something to give back, behind those that have one anyway: what came for them is unread only
+    /// until then. False: there is nobody. Once, until the ceiling is reached again: what comes meanwhile finds no allowance and is not
+    /// kept.
+    fn ask(e: *Endpoint) bool {
+        for (e.slots, 0..) |*s, i| {
+            const c = s.c orelse continue;
+            if (c.isOver() or c.beside.spare == 0) continue;
+            e.push(@intCast(i));
+        }
+        e.asked = true;
+        e.asked_last = e.ready.last;
+        return e.asked_last != none;
+    }
+
+    /// Whoever waits for room may have some now, and nothing of its own tells it.
+    fn relieve(e: *Endpoint) void {
+        for (e.slots, 0..) |*s, i| {
+            const c = s.c orelse continue;
+            if (!c.streams.hasWaiters()) continue;
+            c.streams.relieved();
+            e.push(@intCast(i));
+        }
+    }
+
+    fn holdsAll(e: *const Endpoint, top: *const Ceiling) u64 {
+        return e.inUse() + if (top.shared) |x| x.octets.load(.monotonic) else 0;
+    }
+
+    /// `Ceiling.aside`, less what it holds already of what a connection holds more or less of. What waits takes no more than half of it:
+    /// a peer whose requests wait can send as much again as one whose do not, and all of them can at once.
+    fn layAside(e: *Endpoint, s: *Slot) void {
+        if (e.cfg.ceiling == null) return;
+        const c = s.c.?;
+        const now: u32 = if (c.isOver()) 0 else @intCast(Ceiling.aside -| (c.streams.holds() + c.beside.unread + c.beside.unsent + @min(c.beside.waiting, Ceiling.aside / 2)));
+        e.aside = e.aside - s.aside + now;
+        s.aside = now;
+    }
+
+    /// What the peer sent and nobody read, for which it had credit.
+    fn unreadOf(c: *const Connection) u64 {
+        return c.streams.unread() + c.beside.unread;
+    }
+
+    /// Four steps for each doubling. Not 0.
+    fn rankOf(unread: u64) u8 {
+        const x = @max(4, unread);
+        const log = std.math.log2_int(u64, x);
+        return @intCast(@as(u64, log) * 4 + (x >> (log - 2) & 3) - 7);
+    }
+
+    /// Closes connections until the ceiling is reached again. Two passes over the slots, however many go: the first finds the rank
+    /// from which on it is enough.
+    fn shed(e: *Endpoint, now: Instant, top: *const Ceiling) void {
+        var sums: [256]u64 = @splat(0);
+        var said: u64 = 0;
+        for (e.slots) |*s| {
+            const c = s.c orelse continue;
+            said += c.beside.octets;
+            const unread = unreadOf(c);
+            s.rank = if (c.isOver() or unread < Ceiling.closed_from) 0 else rankOf(unread);
+            sums[s.rank] += unread;
+        }
+        const nobodys = if (top.shared) |x| x.octets.load(.monotonic) -| said else 0;
+        const goal = top.octets + e.going + nobodys;
+        const excess = e.holdsAll(top) -| goal;
+        var all: u64 = 0;
+        for (sums[1..]) |x| all += x;
+        // Too little without what is nobody's, nobody to close, or all of them together would not be enough: then it is not they who are above it. Not again for each datagram.
+        if (excess < @max(1, top.octets / Ceiling.closes_from) or all < excess) {
+            e.shed_from = now +| 10 * std.time.ns_per_ms;
+            return;
+        }
+        // From here on what is above it is closed for as it comes, until it is reached again.
+        e.excess_least = 0;
+        var least: usize = sums.len - 1;
+        var sum = sums[least];
+        while (sum < excess and least > 1) {
+            least -= 1;
+            sum += sums[least];
+        }
+        for ([_]bool{ true, false }) |above| for (e.slots, 0..) |*s, i| {
+            if (s.c == null or s.rank == 0 or (if (above) s.rank <= least else s.rank != least)) continue;
+            if (e.holdsAll(top) -| e.going <= top.octets + nobodys) return;
+            e.expel(@intCast(i), top.close_code);
+        };
+    }
+
+    /// Its streams are gone at once. The rest goes with the connection, three probe timeouts later.
+    fn expel(e: *Endpoint, i: u32, code: u62) void {
+        const s = &e.slots[i];
+        const before = if (s.half_open) e.inUse() else 0;
+        s.c.?.close(code, "");
+        if (s.half_open) e.charge(i, before);
+        s.rank = 0;
+        e.layAside(s);
+        e.expect(s);
+        e.push(i);
+        e.counters.memory_closed += 1;
+    }
+
+    /// What will come back without another connection being closed for it.
+    fn expect(e: *Endpoint, s: *Slot) void {
+        const now = @sizeOf(Connection) + s.c.?.beside.octets;
+        e.going = e.going - s.going + now;
+        s.going = now;
     }
 
     // ── the end ─────────────────────────────────────────────────────────────

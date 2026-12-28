@@ -15,6 +15,8 @@ const trace = @import("trace.zig");
 
 const Allocator = std.mem.Allocator;
 const StreamId = api.StreamId;
+const Book = @import("book.zig").Book;
+const Page = @import("book.zig").Page;
 const Side = api.Side;
 const client_node = netmod.client_node;
 const server_node = netmod.server_node;
@@ -80,6 +82,8 @@ pub const Options = struct {
     out_len: usize = 65536,
     /// The client's address has proved itself before the run, with a token.
     proved: bool = false,
+    /// That of the server, for the judgement.
+    unproved_factor: u8 = 3,
     client_ctx: ?*const anyopaque = null,
     server_ctx: ?*const anyopaque = null,
     /// Replay with only these impairments (sorted keys of `net.Item`).
@@ -251,21 +255,12 @@ pub fn Rig(comptime C: type, comptime S: type) type {
         result: Result = .{},
         keys: ?api.TraceKeys = null,
         /// Octets the server got from, and sent to, each client address it has seen.
-        paths: std.ArrayList(Path) = .empty,
+        book: Book,
         progress: u64 = 0,
         progress_at: u64 = 0,
         closer_woken: bool = false,
         /// What `transmit` writes into; here and not on the stack, where every safe build fills it anew.
         out: [65536]u8 = undefined,
-
-        const Path = struct {
-            addr: api.Address,
-            received: u64 = 0,
-            sent: u64 = 0,
-            validated: bool = false,
-            /// A datagram from this host, at any port, came after it had received one.
-            host_proved: bool = false,
-        };
 
         /// What this rig can ask of both ends.
         pub const caps: api.Caps = blk: {
@@ -305,6 +300,7 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 .gpa = gpa,
                 .opts = opts,
                 .net = .init(gpa, opts.profile, opts.seed, opts.allow),
+                .book = .{ .gpa = gpa, .factor = opts.unproved_factor },
                 .count = .{ .{ .child = gpa }, .{ .child = gpa } },
                 .apps = .{ .{ .on = opts.client_app }, .{ .on = opts.server_app } },
             };
@@ -313,7 +309,7 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                     for (a.streams.items) |s| gpa.free(s.borrowed);
                     a.streams.deinit(gpa);
                 }
-                r.paths.deinit(gpa);
+                r.book.deinit();
                 r.net.deinit();
                 for (&r.count) |*c| c.deinit();
             }
@@ -426,10 +422,9 @@ pub fn Rig(comptime C: type, comptime S: type) type {
             h.update(&.{@intCast(node)});
             r.result.fingerprint = h.final();
             if (node == server_node) {
-                const p = try r.pathOf(got.remote);
-                p.received += got.bytes.len;
-                if (got.after_rx) p.validated = true;
-                if (got.host_rx) r.proveHost(got.remote);
+                const p = try r.pageOf(&got.remote);
+                p.received(got.bytes.len);
+                if (got.after_rx) p.proved = true;
             }
             // The subject may decrypt in place; a duplicate has its own copy.
             const dgram = .{ .local = got.local, .remote = got.remote, .ecn = got.ecn, .bytes = got.bytes };
@@ -442,18 +437,11 @@ pub fn Rig(comptime C: type, comptime S: type) type {
             }
         }
 
-        fn proveHost(r: *Self, addr: api.Address) void {
-            for (r.paths.items) |*p| {
-                var a = p.addr;
-                a.setPort(addr.getPort());
-                if (api.sameAddress(a, addr)) p.host_proved = true;
-            }
-        }
-
-        fn pathOf(r: *Self, addr: api.Address) !*Path {
-            for (r.paths.items) |*p| if (api.sameAddress(p.addr, addr)) return p;
-            try r.paths.append(r.gpa, .{ .addr = addr, .validated = r.opts.proved and r.paths.items.len == 0 });
-            return &r.paths.items[r.paths.items.len - 1];
+        fn pageOf(r: *Self, addr: *const api.Address) !*Page {
+            const first = r.book.pages.items.len == 0;
+            const p = try r.book.page(addr);
+            if (first and r.opts.proved) p.proved = true;
+            return p;
         }
 
         /// After any input: events, the application and `transmit` until none of them does
@@ -534,11 +522,9 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 ring.datagram(sim.timeNow(), @intCast(node), if (r.keys) |*k| k else null, bytes, note);
             }
             if (node == server_node) {
-                // RFC 9000 §8.1, judged from the wire: at most three times what came from there.
-                const p = try r.pathOf(remote);
-                // During the handshake the limit is one of hosts, not of ports.
-                if (!p.host_proved or r.apps[server_node].connected) p.sent += bytes.len;
-                if (!p.validated and p.sent > 3 * p.received) return error.Amplification;
+                // RFC 9000 §8.1, judged from the wire.
+                _ = try r.pageOf(&remote);
+                try r.book.sent(&remote, bytes.len);
             }
         }
 

@@ -14,7 +14,7 @@ const Dir = transport.Dir;
 pub const Carrier = struct {
     c: *Connection,
 
-    pub const caps: transport.Caps = .{ .borrowed_write = true, .priorities = true, .per_stream_backpressure = true, .wide_error_codes = true };
+    pub const caps: transport.Caps = .{ .borrowed_write = true, .priorities = true, .per_stream_backpressure = true, .wide_error_codes = true, .datagrams = true, .send_progress = true };
     comptime {
         transport.assertTransport(Carrier);
     }
@@ -62,6 +62,11 @@ pub const Carrier = struct {
         return t.c.writeBorrowed(id, bytes, .{ .ctx = r.ctx, .func = r.func });
     }
 
+    /// What the connection holds, without what runs over it.
+    pub fn held(t: *const Carrier) u64 {
+        return t.c.holds() - t.c.beside.octets;
+    }
+
     pub fn finish(t: *Carrier, id: StreamId) transport.FinishError!void {
         return t.c.finish(id);
     }
@@ -72,6 +77,11 @@ pub const Carrier = struct {
 
     pub fn stopSending(t: *Carrier, id: StreamId, c: u62) void {
         t.c.stopSending(id, c);
+    }
+
+    pub fn sendProgress(t: *const Carrier, id: StreamId) ?transport.SendProgress {
+        const p = t.c.sendProgress(id) orelse return null;
+        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .out_all = p.out_all, .waits = p.waits, .turns = p.turns };
     }
 
     pub fn setPriority(t: *Carrier, id: StreamId, p: transport.Priority) void {
@@ -86,6 +96,10 @@ pub const Carrier = struct {
         return t.c.alpn();
     }
 
+    pub fn info(t: *const Carrier) quic.connection.Info {
+        return t.c.info();
+    }
+
     pub fn peer(t: *const Carrier) ?transport.Address {
         return t.c.peer();
     }
@@ -96,5 +110,21 @@ pub const Carrier = struct {
 
     pub fn keepAlive(t: *Carrier, on: bool) void {
         t.c.keepAlive(on);
+    }
+
+    pub fn sendDatagram(t: *Carrier, bytes: []const u8) transport.DatagramError!void {
+        return t.c.sendDatagram(bytes);
+    }
+
+    pub fn maxDatagramPayload(t: *const Carrier) ?usize {
+        return t.c.maxDatagramPayload();
+    }
+
+    pub fn peekDatagram(t: *const Carrier) ?[]const u8 {
+        return (t.c.peekDatagram() orelse return null).bytes;
+    }
+
+    pub fn consumeDatagram(t: *Carrier) void {
+        t.c.consumeDatagram();
     }
 };

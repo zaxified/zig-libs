@@ -62,6 +62,7 @@ pub const messages = @import("messages.zig");
 pub const server = @import("server.zig");
 pub const Server = server.Server;
 pub const Config = server.Config;
+pub const KeyLog = server.KeyLog;
 pub const CertifiedKey = server.CertifiedKey;
 pub const Tickets = server.Tickets;
 pub const Ticketer = server.Ticketer;

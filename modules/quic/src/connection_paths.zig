@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-//! The addresses of a peer (RFC 9000 §8.2, §9). A connection sends on one path. A second one exists
-//! while a new address is proved, and lies in memory taken for that time.
+//! The paths of a connection (RFC 9000 §8.2, §9). It sends on one. A second one exists while a new
+//! address is proved, and lies in memory taken for that time.
 //!
 //! A server goes to a new address with the first packet that is authentic, has the highest number so
-//! far and says more than a probe does. It sends there at most three times what came from there, and
-//! asks with PATH_CHALLENGE. The answer ends that, and the path before is forgotten. Without an answer
+//! far and says more than a probe does. It sends there at most three times what came from there (or less:
+//! `Options.unproved_factor`), and asks with PATH_CHALLENGE. The answer ends that, and the path before is forgotten. Without an answer
 //! it goes back to the path before, or to nobody. A packet from the path before brings it back at once:
 //! so the peer wins against somebody who copies its packets and sends them from elsewhere (§9.3.3).
 //!
 //! What a peer can cause is a slot, never a queue: `max_paths` addresses, one answer for each, one
-//! validation. A client goes nowhere: its server has one address (§9).
+//! validation. A client never follows its server: that one has one address (§9). It moves by its own
+//! will (`migrate`): it takes the new path at once, proves it, and goes back if that fails.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -18,6 +19,7 @@ const recovery_path = @import("recovery_path.zig");
 const connection = @import("connection.zig");
 const mtu = @import("connection_mtu.zig");
 const burn = @import("burn.zig");
+const packet_number = @import("packet_number.zig");
 const Connection = connection.Connection;
 const Address = types.Address;
 const Instant = types.Instant;
@@ -33,20 +35,34 @@ pub const free_moves = 8;
 const initial_timeout = 999 * std.time.ns_per_ms;
 /// Datagrams that prove that the path carries QUIC (RFC 9000 §8.2.1).
 pub const full_size = 1200;
-/// The smallest datagram that asks: three times the smallest packet of a client pays for it.
+/// The smallest datagram that asks: three times the smallest packet of a client pays for it. With a smaller
+/// factor `askSize` counts the octets.
 pub const challenge_size = 72;
+/// RFC 9000 §8.1: no address gets more than so many times what came from it before it is proved.
+pub const max_factor = 3;
+/// A path is given up after so many probe timeouts. With a smaller factor a client that has little to say pays
+/// for the question with its second or third packet only, which come by its own probe timeout.
+const patience = 3;
+const patience_low = 6;
+const max_pn_len = 4;
 
 pub const Path = struct {
     /// Where its first datagram came to.
     local: Address,
     remote: Address,
     /// The peer has shown that it receives at `remote` (RFC 9000 §8.1). Until then a server sends at
-    /// most three times what it received.
+    /// most `factor` times what it received.
     validated: bool,
-    /// Its host has shown that, at another port, and the handshake is not over: no limit until it is.
+    /// `Options.unproved_factor`.
+    factor: u8 = max_factor,
+    /// What each datagram counts beside its payload. The RFC's limit is one of payloads; below it this is one of
+    /// octets on the wire, or many small datagrams would come back for a large one.
+    overhead: u8 = 0,
+    /// A client's: its server's address is the one it has had, so there is no limit before the proof either.
     trusted: bool = false,
     /// The connection began here, so its first Initial packets went here.
     began: bool = false,
+    /// Until the proof, `overhead` included.
     received: u64 = 0,
     sent: u64 = 0,
     /// The newest PATH_CHALLENGE that came here, not answered yet.
@@ -62,17 +78,62 @@ pub const Path = struct {
     /// there `Remote.current` says it.
     theirs: u62 = 0,
 
-    /// Octets that may leave now.
+    /// The payload of a datagram that may leave now.
     pub fn budget(p: *const Path) u64 {
         if (p.validated or p.trusted) return std.math.maxInt(u64);
-        return p.received *| 3 -| p.sent;
+        return p.received *| p.factor -| p.sent -| p.overhead;
     }
 
-    /// So many octets left. Those that were free of the limit do not count later either.
-    pub fn count(p: *Path, n: usize) void {
-        if (!p.trusted) p.sent +|= n;
+    /// A datagram of so many octets came from here.
+    pub fn heard(p: *Path, c: *Connection, n: usize) void {
+        if (p.validated or p.trusted) return;
+        p.received +|= n + p.overhead;
+        c.stats.unproved_octets_received += n + p.overhead;
+    }
+
+    /// One left.
+    pub fn count(p: *Path, c: *Connection, n: usize) void {
+        if (p.validated or p.trusted) return;
+        p.sent +|= n + p.overhead;
+        c.stats.unproved_octets_sent += n + p.overhead;
+    }
+
+    /// Where the peer is said to be since `d`.
+    fn fresh(c: *const Connection, d: *const connection.Datagram) Path {
+        const overhead = overheadOf(c.path.factor, &d.remote);
+        return .{ .local = d.local, .remote = d.remote, .validated = false, .factor = c.path.factor, .overhead = overhead, .received = d.bytes.len + overhead };
     }
 };
+
+pub fn overheadOf(factor: u8, remote: *const Address) u8 {
+    return if (factor == max_factor) 0 else types.headerOctets(remote);
+}
+
+/// The smallest datagram with a PATH_CHALLENGE or an answer to one that may go to `p`, under a connection ID of `dcid_len`
+/// octets.
+pub fn askSize(c: *Connection, p: *const Path, dcid_len: usize) usize {
+    if (p.factor == max_factor) return challenge_size;
+    const space: @import("recovery.zig").Space = .application;
+    const pn = c.recovery.nextPacketNumber(space) catch return challenge_size;
+    const pn_len: usize = packet_number.encodedLen(pn, c.recovery.largestAcked(space)) catch max_pn_len;
+    return askLen(dcid_len, pn_len);
+}
+
+/// The same for the path in use.
+pub fn askSizeHere(c: *Connection) usize {
+    return askSize(c, &c.path, c.remote_ids.slots[c.remote_ids.current].cid.len);
+}
+
+fn askLen(dcid_len: usize, pn_len: usize) usize {
+    return 1 + dcid_len + pn_len + 9 + 16;
+}
+
+/// What is kept for a later question on the path in use, headers included. Its packet number may need more octets by then than
+/// that of `askSize` now.
+pub fn askReserve(c: *const Connection) u64 {
+    const size = if (c.path.factor == max_factor or c.path.validated) challenge_size else askLen(c.remote_ids.slots[c.remote_ids.current].cid.len, max_pn_len);
+    return size + c.path.overhead;
+}
 
 /// What a connection has beside the path in use, while there is anything.
 pub const Side = struct {
@@ -118,7 +179,9 @@ pub const Validation = struct {
 pub fn admit(c: *Connection, d: *const connection.Datagram) bool {
     // RFC 9000 §9: a client drops what comes from an address its server does not have.
     if (c.side == .client or c.state == .closing) return false;
-    if (known(c, &d.remote)) |p| p.received +|= d.bytes.len;
+    // A server that wants no migration may drop what comes that way (§9). Another port is a NAT.
+    if (!c.config.migration and !sameHost(&c.path.remote, &d.remote)) return false;
+    if (known(c, &d.remote)) |p| p.heard(c, d.bytes.len) else c.stats.unproved_octets_received += d.bytes.len + overheadOf(c.path.factor, &d.remote);
     return true;
 }
 
@@ -151,23 +214,22 @@ pub fn resetSource(c: *Connection, before: bool) ?Source {
 }
 
 /// Server: a Handshake packet came, from the path in use or from `from`. Only who read our Initial can
-/// make it (RFC 9000 §8.1). While those went to one host, it proves that host, and while they went to one
-/// address, that address. A packet that somebody on the way copied proves nothing of the host it is sent
-/// from.
-///
-/// For the rest of the handshake a proved host is free of the limit at every port. The limit protects
-/// others from being flooded; what could be aimed at here is another port of who has proved itself, with
-/// what is left of one handshake. A token that names a host and no port allows the same (§8.1.3). After the
-/// handshake a new port is asked like a new host.
+/// make it (RFC 9000 §8.1). While those went to one address, it proves that address, and no other: not that
+/// of a packet that somebody on the way copied, and not another port of the same host, where somebody else
+/// may be. Those have the limit of any address until the handshake is over, and are asked then.
 pub fn onHandshakePacket(c: *Connection, from: ?*const connection.Datagram) void {
-    if (c.hello_spread) return;
+    // It may have been read at another address, and what comes from the first one now be a copy.
+    if (c.hello_moved) return;
     const first = origin(c) orelse return;
     const remote = if (from) |d| d.remote else c.path.remote;
-    if (!sameHost(&first.remote, &remote)) return;
-    // It may have been read at another port, and what comes from the first one now be a copy.
-    if (!c.hello_moved and first.remote.eql(&remote)) first.validated = true;
-    first.trusted = true;
-    if (sameHost(&c.path.remote, &remote)) c.path.trusted = true;
+    if (first.remote.eql(&remote)) proved(c, first);
+}
+
+/// The peer receives at `p`.
+fn proved(c: *Connection, p: *Path) void {
+    p.validated = true;
+    if (c.first_proof == null) c.first_proof = p.remote;
+    c.prove_by = null;
 }
 
 /// The path the connection began on. During the handshake it is the one in use, or the one to go back to.
@@ -178,29 +240,11 @@ pub fn origin(c: *Connection) ?*Path {
     return if (p.began) p else null;
 }
 
-/// An Initial packet that wants an answer went to another address than the first ones. Is there more than one
-/// host now that has our keys?
-pub fn helloSent(c: *Connection) void {
-    c.hello_moved = true;
-    const first = origin(c) orelse return;
-    if (!sameHost(&first.remote, &c.path.remote)) c.hello_spread = true;
-}
-
-/// The handshake is over, and with it the freedom of a host.
+/// The handshake is over, and a peer can answer. One that has proved no address at all has as long for the first proof as it had
+/// for the handshake, wherever it goes meanwhile: each change of address begins the time for that address anew.
 pub fn handshakeOver(c: *Connection) void {
-    c.path.trusted = false;
-    if (c.side_paths) |s| for (&s.slots) |*slot| if (slot.*) |*p| {
-        p.trusted = false;
-    };
+    if (c.first_proof == null and c.config.handshake_timeout_ms != 0) c.prove_by = c.now +| @as(u64, c.config.handshake_timeout_ms) * std.time.ns_per_ms;
     if (!c.path.validated) begin(c);
-}
-
-/// Is the handshake under way, and has the host of `remote` proved itself in it?
-fn hostProved(c: *Connection, remote: *const Address) bool {
-    if (c.state != .handshaking) return false;
-    if ((c.path.validated or c.path.trusted) and sameHost(&c.path.remote, remote)) return true;
-    const first = origin(c) orelse return false;
-    return (first.validated or first.trusted) and sameHost(&first.remote, remote);
 }
 
 /// A packet of the peer came from another address than the one in use, and all of it was processed.
@@ -223,7 +267,7 @@ pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
     if (asked(c, &c.path, data)) |i| {
         // It was asked beside another one, and the connection came back to it. A late answer proves nothing that is not known.
         if (c.validation.ends_at == null) return true;
-        c.path.validated = true;
+        proved(c, &c.path);
         if (c.validation.full >> @intCast(i) & 1 != 0) succeeded(c) else {
             // §8.2.1: the address is proved, but not that full datagrams arrive.
             begin(c);
@@ -233,7 +277,7 @@ pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
     const s = c.side_paths orelse return false;
     for (&s.slots) |*slot| if (slot.*) |*p| {
         if (asked(c, p, data) == null) continue;
-        p.validated = true;
+        proved(c, p);
         p.asked = 0;
         return true;
     };
@@ -281,9 +325,39 @@ pub fn idsChanged(c: *Connection, before: u62) void {
         } else if (c.remote_ids.spare()) |seq| {
             take(c, seq);
             p.theirs = seq;
-        } else remove(c, s, @intCast(i));
+        } else if (c.side == .server) remove(c, s, @intCast(i));
+        // A client keeps its way back, and `refill` gives it an ID when the server has sent one.
     };
     freeIfEmpty(c);
+    c.paths_changed +%= 1;
+}
+
+/// Client: a packet that came to `local`, addressed to `used` of ours. The path to return to, if it came on that
+/// one and not on the one in use. A client's two paths have the server's one address, so the local label
+/// tells them apart. A socket on a wildcard has one label for both: then the server does, which sends to each
+/// with another of our connection IDs (§9.5).
+pub fn older(c: *Connection, local: *const Address, used: ?u62) ?*Path {
+    if (c.side != .client) return null;
+    const s = c.side_paths orelse return null;
+    const p = &s.slots[s.fallback orelse return null].?;
+    if (!local.eql(&p.local)) return null;
+    if (!p.local.eql(&c.path.local)) return p;
+    // Without connection IDs of ours nothing tells them apart, and one socket serves both.
+    if (c.local_ids.len == 0) return null;
+    const seq = used orelse return null;
+    return if (p.ours == seq and c.path.ours != seq) p else null;
+}
+
+/// Client: the path to return to has lost its connection ID to the server's `retire_prior_to`. The next unused
+/// one is its.
+fn refill(c: *Connection) void {
+    if (c.side != .client) return;
+    const s = c.side_paths orelse return;
+    const p = &s.slots[s.fallback orelse return].?;
+    if (c.remote_ids.cidOf(p.theirs) != null) return;
+    const seq = c.remote_ids.spare() orelse return;
+    take(c, seq);
+    p.theirs = seq;
     c.paths_changed +%= 1;
 }
 
@@ -291,6 +365,7 @@ pub fn idsChanged(c: *Connection, before: u62) void {
 /// packet went to yet (§9.5), and gives its own up (`Remote.renewal`). Twice at most: one that came late may have a number
 /// below the one in use.
 pub fn renew(c: *Connection) void {
+    refill(c);
     if (c.state != .confirmed or !c.path.validated or c.validation.ends_at != null) return;
     for (0..2) |_| {
         const seq = c.remote_ids.renewal() orelse return;
@@ -303,6 +378,72 @@ pub fn renew(c: *Connection) void {
         giveUp(c, before);
         c.paths_changed +%= 1;
     }
+}
+
+// ── moving by our own will ──────────────────────────────────────────────────
+
+pub const MigrateError = error{
+    /// A server does not move.
+    NotClient,
+    /// The connection is closing or over.
+    Closed,
+    /// Before that a client may not move (RFC 9000 §9).
+    HandshakeNotConfirmed,
+    /// The server said `disable_active_migration`.
+    Disabled,
+    /// The server has given no connection ID that no packet went to yet, or takes none (§9.5). It
+    /// gives more after one is retired, a round trip later.
+    NoConnectionId,
+    OutOfMemory,
+};
+
+/// `Connection.migrate`.
+pub fn migrate(c: *Connection, local: Address) MigrateError!void {
+    if (c.side != .client) return error.NotClient;
+    if (c.isOver()) return error.Closed;
+    if (c.state != .confirmed) return error.HandshakeNotConfirmed;
+    if (c.peer_no_migration) return error.Disabled;
+    if (c.remote_ids.cid().len == 0) return error.NoConnectionId;
+    const seq = c.remote_ids.spare() orelse return error.NoConnectionId;
+    const s = sideOf(c) orelse return error.OutOfMemory;
+
+    var before = c.path;
+    before.theirs = inUse(c);
+    before.ask = false;
+    c.path = .{ .local = local, .remote = before.remote, .validated = false, .trusted = true, .factor = before.factor };
+    _ = c.remote_ids.use(seq);
+    // §9.4: whether our host is another one now cannot be seen from here, so everything begins anew.
+    // While a move is open there is a fallback, so an unproved path never becomes one.
+    if (s.fallback == null) {
+        c.recovery.leavePath(c.now, &s.recovery);
+        const i = freeSlot(c, s);
+        s.slots[i] = before;
+        s.fallback = i;
+        s.sent_since = c.recovery.numbers();
+    } else {
+        // Moved again before the proof: the path between is given up, the proved one stays.
+        c.recovery.replacePath(c.now);
+        giveUp(c, before.theirs);
+    }
+    // An ACK that went the old way may be lost with it.
+    c.recovery.acknowledgeAgain();
+    c.notices.migrated = false;
+    c.stats.paths_followed += 1;
+    changed(c, false);
+    begin(c);
+}
+
+/// `Connection.abandonMigration`.
+pub fn abandon(c: *Connection) bool {
+    if (c.side != .client or c.isOver()) return false;
+    const s = c.side_paths orelse return false;
+    const i = s.fallback orelse return false;
+    refill(c);
+    // Nothing may go there with an ID that the server has retired, or with that of another path.
+    if (c.remote_ids.cidOf(s.slots[i].?.theirs) == null) return false;
+    back(c);
+    c.notices.migrated = false;
+    return true;
 }
 
 // ── from path to path ───────────────────────────────────────────────────────
@@ -391,7 +532,8 @@ fn probed(c: *Connection, d: *const connection.Datagram, used: ?u62) ?*Path {
     const s = sideOf(c) orelse return null;
     const i = freeSlot(c, s);
     take(c, seq);
-    s.slots[i] = .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len, .theirs = seq };
+    s.slots[i] = Path.fresh(c, d);
+    s.slots[i].?.theirs = seq;
     c.paths_changed +%= 1;
     return &s.slots[i].?;
 }
@@ -416,13 +558,11 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
     }
     c.moves += 1;
 
-    const trusted = hostProved(c, &d.remote);
     var before = c.path;
     before.theirs = inUse(c);
-    c.path = if (found) |i| s.?.slots[i].? else .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len };
+    c.path = if (found) |i| s.?.slots[i].? else Path.fresh(c, d);
     if (found) |i| s.?.slots[i] = null;
     c.path.ours = used;
-    c.path.trusted = trusted;
     _ = c.remote_ids.use(seq.?);
 
     // Where the connection began is worth a return before it is proved: a copy of a packet may have
@@ -500,7 +640,7 @@ fn sameHost(a: *const Address, b: *const Address) bool {
 
 // ── the proof ───────────────────────────────────────────────────────────────
 
-// While an address is unproved, and the limit of three times leaves enough for a challenge, a timer runs that sends one:
+// While an address is unproved, and the limit leaves enough for a challenge, a timer runs that sends one:
 // the pause after the challenge before, or, for one that window or pacer hold back, the probe timeout. Its peer may wait
 // in silence, and then nothing else ever would. So the octets of the challenges to come are spent on nothing else, and
 // only the limit itself may stop the probe timeout, never what is kept back or a full window. `sim/proof.zig` holds
@@ -512,7 +652,7 @@ pub fn begin(c: *Connection) void {
     c.path.asked = 0;
     c.path.ask = c.state == .confirmed;
     if (!c.path.ask) return;
-    const long = 3 * @max(c.recovery.probeTimeout(), initial_timeout);
+    const long = @as(u64, if (c.path.factor == max_factor) patience else patience_low) * @max(c.recovery.probeTimeout(), initial_timeout);
     c.validation.ends_at = c.now +| long;
     c.validation.until = c.now +| 2 * long;
     urge(c);
@@ -576,14 +716,19 @@ fn succeeded(c: *Connection) void {
     c.validation = .{};
     c.path.asked = 0;
     c.stats.paths_validated += 1;
-    // Where the connection began is no other address, though the proof may have come only now.
-    if (!c.path.began) c.notices.path_changed = true;
+    if (c.side == .client) {
+        c.notices.migrated = true;
+        c.migration_proved = true;
+    } else if (!c.path.began) {
+        // Where the connection began is no other address, though the proof may have come only now.
+        c.notices.path_changed = true;
+    }
     if (c.side_paths) |s| {
-        if (s.fallback) |i| c.host_changed = !sameHost(&s.slots[i].?.remote, &c.path.remote);
+        if (s.fallback) |i| c.token_owed = c.token_owed or !sameHost(&s.slots[i].?.remote, &c.path.remote);
         for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));
         freeIfEmpty(c);
-        c.paths_changed +%= 1;
     }
+    c.paths_changed +%= 1;
     renew(c);
 }
 
@@ -591,6 +736,19 @@ fn succeeded(c: *Connection) void {
 fn failed(c: *Connection) void {
     c.validation = .{};
     c.stats.paths_failed += 1;
-    if (c.side_paths) |s| if (s.fallback != null) return back(c);
+    if (c.side_paths) |s| if (s.fallback) |i| {
+        if (c.side == .client) {
+            c.notices.migrated = true;
+            c.migration_proved = false;
+            refill(c);
+            const p = &s.slots[i].?;
+            // Nothing may go there with an ID that the server has retired, or with that of another path.
+            if (c.remote_ids.cidOf(p.theirs) == null) {
+                c.path.local = p.local;
+                return c.over(.path_lost);
+            }
+        }
+        return back(c);
+    };
     c.over(.path_lost);
 }

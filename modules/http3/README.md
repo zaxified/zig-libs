@@ -73,6 +73,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
   as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
+- **A change of network** (from Wi-Fi to a cable): `Client.move(null)` takes the HTTP/3 connections, and the requests under way on
+  them, to another socket. Nothing calls it by itself; word of the change has to come from the application.
   If it had not answered any request, the next ones go over TCP for a while. So they do after a 421.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
@@ -87,6 +89,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   apart: one where nobody answers over UDP costs its first request `fallback_ms`, goes over TCP for `broken_ms`, and takes HTTP/3
   from nobody else. A new such list each time costs `fallback_ms` each time.
 - `RequestOptions.interim` is told of 103 (Early Hints) and the like while the request waits, as over TCP.
+- `move(null)` after the machine's network has changed (it returns how many moved and stayed): HTTP/3 connections go on from a new socket, requests under way
+  with them. Nothing calls it by itself.
 - `learn` takes an `Alt-Svc` value that was kept from the last run; `stats` counts connections, fallbacks and repeats.
 
 ### Asking the DNS
@@ -215,15 +219,58 @@ fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.Detach
 }
 ```
 
+A push that said `error.WouldBlock` is answered by `.room` once there is room for as much again, so nothing has to be
+tried blindly. `flush` what was pushed before it: a refusal wakes nobody. A push that can never fit says `Overloaded`.
+
 **WebSockets** (RFC 9220) are off. With `.http = .{ .websocket = true, … }` the handler of HTTP/1.1 takes them here too
 (`websocket.accept` of the module `websocket`, whose README has one program for all three protocols), and
 `websocket.connect` opens one through an `http.Client` with this module's client in it. Each holds one of the threads
 above, of which a connection may have 8.
 
+**Other protocols of extended CONNECT** (RFC 9220) are named: `.http = .{ .connect_protocols = &.{"chat"}, … }`. The
+handler finds the name in `req.connect_protocol`, accepts with `try rw.upgrade("chat")` and has both directions of the
+stream from `req.upgraded(rw).?`; a protocol that is not named gets 501. A client asks by
+`.upgrade = .{ .protocol = "chat" }` of `http.Client`. Over HTTP/2 the server
+takes `websocket` only, so a client that falls back to TCP gets 501 for another name.
+
+**HTTP datagrams** (RFC 9297) of such a request are asked for on each side: `.http = .{ .datagrams = .{}, … }` in the
+server's options, `.datagrams = .{}` in the client's. A handler takes them with `server.datagrams(req)`, the caller of the
+client with `client.datagrams(&response)`; both give null when this side did not ask or the request has none:
+
+```zig
+const d = server.datagrams(req) orelse return; // after `rw.upgrade`
+var buf: [1500]u8 = undefined;
+while (true) {
+    const payload = (d.receive(&buf) catch |err| switch (err) {
+        error.BufferTooSmall => continue, // that one is gone, the next may fit
+        else => return err,
+    }) orelse break;
+    d.send(payload) catch |err| switch (err) {
+        error.QueueFull, error.TooLarge => {}, // lost, as a datagram may be
+        else => return err,
+    };
+}
+```
+
+A datagram is in one packet or not sent (`maxSize`), may be lost, and is dropped, oldest first, when the reader is slow;
+`send` says `Unsupported` when the peer takes none. Where there are none, the same payloads go over the request's stream
+in capsules (`http3.capsule.writeDatagram`, `nextDatagram`), which both ends have to agree on; `capsule-protocol: ?1`
+is the header that says so. WebSockets have no datagrams.
+
+What was sent before a side ended its part of the request arrives before the end, as far as the path keeps the order:
+UDP may not, and a datagram behind the end of its stream is dropped. After a reset what waits may be dropped. `receive`
+has no deadline: it ends with the peer's end, the connection, or a cancel of the task; the peer's end is seen only when
+the stream's octets have been read or fit the window. `send` saying `Unsupported` at a server may also mean that the
+client's SETTINGS are not there yet.
+
 **0-RTT** is off. With `.early_data = .{}` (and `tls.tickets`) a client that comes back may send requests in its first
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
+
+**With datagrams** one client can make the server hold, besides what follows, 1 MiB of datagrams nobody has read for
+each connection (`datagrams.connection_octets`; the oldest go), 4 of a request that waits for a handler. A client holds
+up to `datagrams.octets` (64 KiB) for each such request it has open.
 
 **What one client can make the server hold** of request bodies nobody has read: `connections.max_connection_window`
 (16 MiB) in the transport, plus `http.max_unread` (1 MiB), at once and for all its requests together. Each request
@@ -231,11 +278,137 @@ begins with an equal share of seven eighths of the first, divided by `http.limit
 256 KiB), so uploads that wait for a handler never keep out those that have one. For less memory for each connection
 lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
 
+**What all of them together can** is bounded only if you say so: `connections.max_memory`, octets for each worker. Under it large answers
+get slower first, then new clients are refused, and a client that has many requests wait gets the newest of them rejected with H3_REQUEST_REJECTED,
+which it may send again. Only when it is passed all the same are connections closed: those with most request octets that no handler has read.
+Give it tens of MiB: with 1 to 4 MiB also one honest client gets requests rejected. Many clients that send at once can pass it for a moment (SPEC, "What is not promised").
+
 A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
 needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
 
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
+
+`stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
+workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
+`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
+(lost to a socket buffer that was too small), and with `max_memory` `memory_held` (now, as each worker saw it in its last turn: a quiet one shows what a handler allocated since only when something wakes it), `memory_refused`, `memory_closed`. `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
+
+**Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:
+
+| `address_check` | A new client | An address that is not proved gets |
+|---|---|---|
+| `.{}` | is asked for a proof (Retry) from 1000 handshakes under way at its worker on | at most 3 times what came from it (RFC 9000) |
+| `.{ .retry_from = 0, .unproved_factor = 1 }` | is always asked: one round trip more | never more than came from it, also after a change of address |
+
+`server.setAddressCheck(…)` changes it while the server runs, from any thread. A high `retry_from` does not turn the question off: from 2000 on everybody is asked,
+and from 4000 on nobody new is answered. `stats().transport` shows `unproved_octets_received` and `unproved_octets_sent`, counted as the limit counts (with a factor below 3
+headers too), so the second is never more than the factor times the first, `retries` (asked) and `retry_handshakes` (came back).
+
+**Other switches of the transport:** `connections.migration = false` where something in front spreads datagrams by address (a client that goes to another network connects anew),
+`engine.user.gso = false` for a network driver that is bad at batches.
+
+**A connection without a request.** `connections.idle_timeout_ms` is silence of the transport, and a client that sends PINGs is not silent. `http.request_idle_timeout`
+(nanoseconds, 0: off) ends a connection that has had no request for so long whatever else comes, with the two GOAWAYs of a stop. An open event stream or WebSocket is a request.
+
+**A client that is slow on purpose.** By default one octet a minute keeps a body or an answer going. `http.limits.body_rate` and `http.write_rate` (octets a second, 0: off) make a
+window out of `http.limits.body_timeout` and `http.write_timeout`: a body that brought less than that while somebody waited for it, or an answer of which the client acknowledged less than that and not
+even what there was at first, loses its stream; the connection goes on. A client that takes all it is sent is never late. One that gives no credit for an answer is after two windows. One that
+acknowledges nothing of any answer while octets are out, also only a few, has its connection closed after one `http.write_timeout`, with a rate or without. An answer that only waits for its turn behind others of the same client is not late while the client takes the rate on all of them together; one the client gives no credit for is, whatever
+else it reads. Two things a client has to know: credit in pieces larger than the rate brings in a window comes too late, and bodies it sends one behind the other are each judged by themselves. Leave `body_rate` off, or `body_timeout` at 0, for a server with exchanges in both
+directions whose client may be quiet (gRPC streams); tunnels have no such limit.
+
+`host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
+restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
+the start. Whoever has it can end every connection. Give each address and port a secret of its own: with one for two servers, whoever sees a connection ID can end that connection by
+way of the other server.
+
+## In a loop of your own
+
+A framework with an event loop on each core (a ring, epoll, fibers) drives the workers itself. With `.driver = .loops` the server
+makes no thread, neither for connections nor for handlers:
+
+```zig
+try quick.init(gpa, io, .{
+    .http = .{ .handler = hello },
+    .tls = &tls,
+    .address = try .parse("0.0.0.0", 443),
+    .driver = .loops,
+    .workers = cores, // one for each loop; every one needs its loop
+});
+
+// On the thread of loop `i`, for as long as the server runs:
+try quick.attach(i, .{ .dispatcher = my_fibers.dispatcher() }); // an `http.mux.Dispatcher`, with `io` for fibers
+while (true) switch (quick.turn(i)) {
+    .again => my_loop.yield(), // more to do: others first, then again
+    .wait => |w| my_loop.waitFor(&w.fds, quick.timeLeft(&w)), // readiness by level, or so many nanoseconds (null: no end)
+    .left => break, // stopped: no connection and no handler of this worker is left
+};
+```
+
+`turn` never blocks and does a few milliseconds of work at the most, or less with `engine.user.share_ns`. It need not be told what ended the wait, and calling it too
+early does no harm. `w.until` is the same as a point in time, on the clock of `quick.now()`, which begins at `init`: a ring that is given it as
+CLOCK_MONOTONIC would never rest. A descriptor of -1 is nothing to wait for. One thread may drive several workers. From `attach` on call it until
+`.left`, also after `stop`: the workers leave together. `wait`, on another thread, returns when the server has stopped and every
+attached worker has left, and has the error, if one ended the server. Then, with the loops' threads joined, `deinit`.
+
+**Who gets a connection** is asked before there is anything of it, for threads and loops alike:
+
+```zig
+fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    // Anybody can write any address on a packet: count only those that have shown they receive there.
+    if (!client.proved) return .prove;
+    if (!gate.enter(client.address)) return .refuse;
+    const visit = gate.newVisit(client.address) catch { // holds the certificate of today
+        gate.leave(client.address); // `gone` is for accepted ones only
+        return .refuse;
+    };
+    return .{ .accept = .{ .tls = &visit.tls, .token = visit } };
+}
+fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void { … } // once for each accepted one, after its last handler
+// Options: .admission = .{ .ctx = &gate, .admit = admit, .gone = gone }
+```
+
+That costs every client a round trip. Without it, accept everybody and count when the address is proved: at the end of the handshake (`proved`), or in `admit`
+when the client has come back from a Retry. **Count in both**: the server sends a Retry without being told to when many handshakes are under way, or to everybody
+(`address_check`), and `proved` is not called for who has been through one.
+
+```zig
+fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    if (gate.banned(client.address)) return .ignore; // proved or not: no answer goes there
+    if (!client.proved) return .{ .accept = .{} }; // counted in `proved`
+    const ticket = gate.enter(client.address) orelse return .refuse;
+    return .{ .accept = .{ .token = ticket } };
+}
+// Once for each client that `admit` saw unproved. False: H3_EXCESSIVE_LOAD, and `gone` comes.
+fn proved(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client, token: *?*anyopaque) bool {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    token.* = gate.enter(client.address) orelse return false; // `gone` has null for who was never counted
+    return true;
+}
+```
+
+`proved` comes before a request is taken, but for early data, and but for a client whose address changed during its handshake: that one may ask
+until it has proved an address, which it has to within another `connections.handshake_timeout_ms`.
+
+A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
+client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.
+In a handler `server.peerOf(req)` has that token, the name the client asked for (SNI), its certificate and the cipher suite.
+
+And `server.connectionInfo(req)` has the figures of the request's connection, read by its worker during the call:
+
+```zig
+// In a handler, `server` from its context. Null: another protocol, or the connection is gone.
+if (try server.connectionInfo(req)) |info| if (info.rtt) |rtt| {
+    // Nanoseconds. A slow path gets the small picture.
+    if (rtt.smoothed > 200 * std.time.ns_per_ms) return sendSmall(rw);
+};
+```
+
+The handler waits one turn of the worker for it, and a handler that does not ask pays nothing. They are figures of
+the whole connection (the other requests on it count too) and hold numbers only.
 
 ## A server over your own transport
 
@@ -284,7 +457,7 @@ a session. The rules a transport follows are at the head of [`src/transport.zig`
 
 ## Not provided
 
-Server push, HTTP datagrams (and what needs them: WebTransport, CONNECT-UDP), several addresses for one `Server` (use
+Server push, WebTransport and CONNECT-UDP (the datagrams and capsules they are built on are there), several addresses for one `Server` (use
 several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
 
 ## Verification

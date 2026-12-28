@@ -7,11 +7,13 @@ const testing = std.testing;
 const testkit = @import("testkit");
 const quic = @import("root.zig");
 const real = @import("sim/real.zig");
+const tlsserver = @import("tlsserver");
 const rigmod = @import("sim/rig.zig");
 const profiles = @import("sim/profiles.zig");
 const netmod = @import("sim/net.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const duo = @import("sim/duo.zig");
+const streams_mod = @import("streams.zig");
 const packet = @import("packet.zig");
 const unit = @import("connection_unit_test.zig");
 const Duo = duo.Duo;
@@ -550,4 +552,152 @@ test "connection: a copier who is always faster stops nothing once the handshake
         seed += 1;
     };
     try testing.expect(w.paths.followed > 18 and w.paths.failed > 0);
+}
+
+test "connection: info gives nothing for the round trip before a sample, then what was measured" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w } });
+    defer d.deinit();
+    const c = d.client();
+    const before = c.info();
+    try testing.expectEqual(@as(?quic.connection.Info.Rtt, null), before.rtt);
+    try testing.expectEqual(@as(?u64, null), before.slow_start_threshold);
+    try testing.expectEqual(quic.congestion.initialWindow(1200), before.congestion_window);
+    try testing.expectEqual(@as(u64, 0), before.bytes_in_flight);
+    try testing.expectEqual(@as(u16, 1200), before.max_datagram);
+
+    try d.connect();
+    const after = c.info();
+    const rtt = after.rtt.?;
+    try testing.expectEqual(c.recovery.current.rtt.smoothed, rtt.smoothed);
+    try testing.expect(rtt.min != 0 and rtt.min <= rtt.smoothed and rtt.min <= rtt.latest);
+    try testing.expectEqual(c.stats, after.stats);
+    try testing.expect(after.stats.packets_sent != 0 and after.stats.packets_received != 0);
+
+    // A lost packet ends slow start, and then there is a threshold.
+    const id = try c.openStream(.bidi);
+    const chunk: [4000]u8 = @splat('i');
+    _ = try c.write(id, &chunk);
+    _ = try d.send(0);
+    d.lose(1);
+    try d.wait(5_000 * ms);
+    const lost = c.info();
+    try testing.expect(lost.stats.packets_lost != 0);
+    try testing.expect(lost.slow_start_threshold != null);
+    try testing.expectEqual(c.inspect().bytes_in_flight, lost.bytes_in_flight);
+}
+
+/// The lines of one end's key log, as the file would have them.
+const KeyLines = struct {
+    text: [2048]u8 = undefined,
+    len: usize = 0,
+    calls: usize = 0,
+
+    fn hook(k: *KeyLines) tlsserver.KeyLog {
+        return .{ .ctx = k, .log = add };
+    }
+
+    fn add(ctx: ?*anyopaque, label: tlsserver.KeyLog.Label, random: *const [32]u8, secret: []const u8) void {
+        const k: *KeyLines = @ptrCast(@alignCast(ctx.?));
+        k.calls += 1;
+        const line = tlsserver.KeyLog.formatLine(k.text[k.len..], label, random, secret) catch @panic("key log full");
+        k.len += line.len;
+    }
+
+    fn count(k: *const KeyLines, line: []const u8) usize {
+        var it = std.mem.splitScalar(u8, k.text[0..k.len], '\n');
+        var n: usize = 0;
+        while (it.next()) |l| n += @intFromBool(std.mem.eql(u8, l, line));
+        return n;
+    }
+};
+
+test "connection: the client's key log has the server's lines, each once, with and without 0-RTT" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var seed: u64 = 1;
+    // The first connection only gets the ticket; the second one has 0-RTT.
+    for ([_]usize{ 4, 5 }) |want| {
+        var client_log: KeyLines = .{};
+        var server_log: KeyLines = .{};
+        var client: Setup = .{ .world = w, .sessions = true, .early = true };
+        client.config.client_key_log = client_log.hook();
+        var server: Setup = .{ .world = w, .tickets = true, .early = true, .key_log = server_log.hook() };
+        // A server's connection does not read the client's hook.
+        var ignored: KeyLines = .{};
+        server.config.client_key_log = ignored.hook();
+        const d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(d);
+        try d.init(testing.allocator, .{ .seed = seed, .client = client, .server = server });
+        defer d.deinit();
+        try d.connect();
+        try d.settle();
+        try testing.expectEqual(want, client_log.calls);
+        try testing.expectEqual(@as(usize, 0), ignored.calls);
+        // All but the exporter secret, which the client's TLS does not give out.
+        try testing.expectEqual(want + 1, server_log.calls);
+        var it = std.mem.splitScalar(u8, client_log.text[0..client_log.len], '\n');
+        var lines: usize = 0;
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            lines += 1;
+            try testing.expectEqual(@as(usize, 1), client_log.count(line));
+            try testing.expectEqual(@as(usize, 1), server_log.count(line));
+        }
+        try testing.expectEqual(want, lines);
+        w.now_ms += 1000;
+        seed += 1;
+    }
+}
+
+test "conn: a writer under a pressed pool holds by the congestion window as it is now, not as the last datagram left it" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w } });
+    defer d.deinit();
+    try d.connect();
+    const c = d.client();
+    const id = try c.openStream(.bidi);
+    c.streams.pool.pressed = true;
+    // As after a loss that a timer declared: no datagram came since the window fell.
+    c.streams.windowIs(1 << 30);
+    const bytes: [200_000]u8 = @splat('w');
+    try testing.expectEqual(2 * c.recovery.path().congestion.window() + streams_mod.ahead, try c.write(id, &bytes));
+}
+
+test "conn: a writer that waits under a pressed pool is told when the congestion window grows, with nothing freed yet" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w } });
+    defer d.deinit();
+    try d.connect();
+    const c = d.client();
+    const id = try c.openStream(.bidi);
+    c.streams.pool.pressed = true;
+    const bytes: [200_000]u8 = @splat('w');
+    _ = try c.write(id, &bytes);
+    try testing.expectEqual(@as(usize, 0), try c.write(id, &bytes));
+    while (c.event()) |_| {}
+    try testing.expect(try d.send(0) > 3);
+    // The first is late; the two behind it are acknowledged, which frees none of what the stream holds.
+    const late = d.queue[1].orderedRemove(0);
+    defer d.gpa.free(late.bytes);
+    for (d.queue[1].items[2..]) |x| d.gpa.free(x.bytes);
+    d.queue[1].shrinkRetainingCapacity(2);
+    try d.deliver(1);
+    const held = c.streams.held;
+    const window = c.recovery.path().congestion.window();
+    _ = try d.send(1);
+    try d.deliver(0);
+    try testing.expect(c.streams.held == held and c.recovery.path().congestion.window() > window);
+    var told = false;
+    while (c.event()) |ev| told = told or ev == .writable;
+    try testing.expect(told);
 }

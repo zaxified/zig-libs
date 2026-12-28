@@ -37,6 +37,41 @@ test "signal: a ring before the sleep prevents it, one in the sleep ends it, one
     try testing.expectEqual(linux.E.AGAIN, linux.errno(linux.read(s.fd, std.mem.asBytes(&n), 8)));
 }
 
+fn readable(s: *const Signal) bool {
+    var fds = [1]linux.pollfd{.{ .fd = s.fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&fds, 1, 0) == 1;
+}
+
+test "signal: what is written to the eventfd is read by a turn that does not know what ended the sleep" {
+    var s: Signal = try .init();
+    defer s.deinit();
+    for (0..3) |_| {
+        try testing.expect(s.fallAsleep());
+        s.ring();
+        try testing.expect(readable(&s));
+        s.take();
+        try testing.expect(!readable(&s));
+    }
+    // A sleep that something else ended owes nothing.
+    try testing.expect(s.fallAsleep());
+    s.take();
+    try testing.expectEqual(@as(i64, 0), s.owed);
+    // The writer stands still between its two steps, over two turns and a sleep: 1, as `ring` has it.
+    try testing.expect(s.fallAsleep());
+    _ = s.word.fetchOr(1, .acq_rel);
+    s.take();
+    try testing.expect(s.fallAsleep());
+    s.take();
+    try testing.expect(s.fallAsleep());
+    const one: u64 = 1;
+    _ = linux.write(s.fd, std.mem.asBytes(&one), 8);
+    try testing.expect(readable(&s));
+    s.take();
+    // Or every sleep from here on would end at once.
+    try testing.expect(!readable(&s));
+    try testing.expectEqual(@as(i64, 0), s.owed);
+}
+
 test "marks: once for each slot until taken, and anew after that" {
     var m: Marks = try .init(testing.allocator, 4);
     defer m.deinit(testing.allocator);

@@ -75,7 +75,17 @@ pub const CreateError = error{ OutOfMemory, InvalidConfig };
 const fragment_room = 1024;
 
 const ClientEngine = struct { tls: QuicClient, options: tlsclient.quic.Options, in: []u8, out: []u8 };
-const ServerEngine = struct { tls: Server, joiner: []u8, out: []u8, peer: []u8, ech: []u8 };
+const ServerEngine = struct {
+    tls: Server,
+    joiner: []u8,
+    out: []u8,
+    peer: []u8,
+    ech: []u8,
+    /// `refuseEarly`: the caller's configuration, but for that.
+    own: ?*Own = null,
+
+    const Own = struct { config: tlsserver.Config, quic: tlsserver.server.Quic };
+};
 
 pub const Handshake = struct {
     gpa: Allocator,
@@ -86,6 +96,8 @@ pub const Handshake = struct {
     params_given: bool = false,
     early_reported: bool = false,
     failed: bool = false,
+    /// Client: `connection.Config.client_key_log`, set before `start`.
+    key_log: ?tlsserver.KeyLog = null,
     /// The longest message taken from the peer.
     longest: u32 = 0,
     params_len: u16,
@@ -150,6 +162,21 @@ pub const Handshake = struct {
         return h;
     }
 
+    /// Server, before anything was fed: no 0-RTT is taken, whatever the client's ticket allows.
+    pub fn refuseEarly(h: *Handshake) error{OutOfMemory}!void {
+        const e = h.engine.server;
+        const own = try h.gpa.create(ServerEngine.Own);
+        own.* = .{ .config = e.tls.config.*, .quic = e.tls.config.quic.?.* };
+        own.quic.accept_early = .{ .ctx = null, .accept = never };
+        own.config.quic = &own.quic;
+        e.tls.config = &own.config;
+        e.own = own;
+    }
+
+    fn never(_: ?*anyopaque, _: []const u8) bool {
+        return false;
+    }
+
     /// Wipes every secret and frees.
     pub fn destroy(h: *Handshake) void {
         const gpa = h.gpa;
@@ -166,6 +193,7 @@ pub const Handshake = struct {
                 gpa.free(e.out);
                 gpa.free(e.peer);
                 gpa.free(e.ech);
+                if (e.own) |own| gpa.destroy(own);
                 gpa.destroy(e);
             },
         }
@@ -317,6 +345,7 @@ pub const Handshake = struct {
                 const suite = Suite.fromTls(h.suiteOf(level) orelse continue) orelse continue;
                 try sink.installSecret(dir, level, suite, secret);
                 h.given[@backingInt(dir)] |= mark;
+                h.logSecret(dir, level, secret);
             }
         }
         switch (h.engine) {
@@ -329,6 +358,23 @@ pub const Handshake = struct {
                 e.tls.discardOutput(o.data.len);
             },
         }
+    }
+
+    /// A client's secret to `key_log`, once: `given` says it was not there before. A server logs
+    /// through `tlsserver.Config.key_log`, which has the exporter secret as well.
+    fn logSecret(h: *const Handshake, dir: Direction, level: Level, secret: []const u8) void {
+        const k = h.key_log orelse return;
+        const e = switch (h.engine) {
+            .client => |e| e,
+            .server => return,
+        };
+        const label: tlsserver.KeyLog.Label = switch (level) {
+            .initial => return, // its keys are public
+            .early => .CLIENT_EARLY_TRAFFIC_SECRET,
+            .handshake => if (dir == .write) .CLIENT_HANDSHAKE_TRAFFIC_SECRET else .SERVER_HANDSHAKE_TRAFFIC_SECRET,
+            .application => if (dir == .write) .CLIENT_TRAFFIC_SECRET_0 else .SERVER_TRAFFIC_SECRET_0,
+        };
+        k.log(k.ctx, label, e.tls.clientRandom(), secret);
     }
 
     fn secretOf(h: *const Handshake, dir: Direction, level: Level) ?[]const u8 {

@@ -884,6 +884,8 @@ pub const Connection = struct {
     /// closed-vs-idle can be told apart (§5.1). Bounded in practice by
     /// SETTINGS_MAX_CONCURRENT_STREAMS enforcement in the server layer.
     streams: std.AutoHashMapUnmanaged(u32, Stream) = .empty,
+    /// Entries removed from `streams` since it was last rehashed (`retire`).
+    streams_removed: u32 = 0,
     conn_send_window: i64 = default_initial_window_size,
     conn_recv_window: i64,
     /// `Stream.pad_owed` for the connection's window.
@@ -913,6 +915,9 @@ pub const Connection = struct {
     /// PINGs of ours without an answer.
     pings_out: u32 = 0,
     assembling: ?Assembly = null,
+    /// Header blocks (of requests, responses and trailers) that arrived to
+    /// their end. Wraps.
+    blocks: u32 = 0,
     /// last_stream_id from a received / sent GOAWAY.
     goaway_recv: ?u31 = null,
     goaway_sent: ?u31 = null,
@@ -1081,11 +1086,19 @@ pub const Connection = struct {
             id <= c.highest_remote_stream_id;
     }
 
-    /// Forget a stream that has reached `.closed`. Call only once every
-    /// `*Stream` taken for the current frame has been finished with — the
-    /// map rehashes and the pointer dies here.
+    /// Forget a stream. Call only once every `*Stream` taken for the current
+    /// frame has been finished with, of this stream or any other: the map may
+    /// be rehashed here, which moves the entries.
     fn retire(c: *Connection, id: u31) void {
-        _ = c.streams.remove(id);
+        if (!c.streams.remove(id)) return;
+        // std's map leaves a tombstone where an entry was removed and never
+        // rehashes by itself, so on a long connection the table would have no
+        // free slot left and every new stream and every miss would walk all of
+        // it. Rehash in place once an eighth of the capacity was removed.
+        c.streams_removed += 1;
+        if (c.streams_removed <= c.streams.capacity() / 8) return;
+        c.streams.rehash(std.hash_map.AutoContext(u32){});
+        c.streams_removed = 0;
     }
 
     /// Retire `id` if the table says it is closed. The lookup is what makes
@@ -1191,7 +1204,7 @@ pub const Connection = struct {
             .recv_window = c.local_settings.initial_window_size,
         });
         // The peer never hears of this id; it may be left out (§5.1.1).
-        errdefer _ = c.streams.remove(id);
+        errdefer c.retire(id);
         try c.sendHeaders(out, id, fields, end_stream);
         return id;
     }
@@ -1553,6 +1566,36 @@ pub const Connection = struct {
         }
     }
 
+    /// The peer has begun a header block and not ended it: a part of its first
+    /// frame is here, or CONTINUATION is to follow. Nothing else can come on the
+    /// connection until it ends (§4.3). A part too short to say what frame it
+    /// is does not count, a part of the client's preface does.
+    pub fn blockBegun(c: *const Connection) bool {
+        if (c.assembling != null) return true;
+        const rest = c.recv_buf.items[c.recv_pos..];
+        if (c.preface_pending) return rest.len != 0;
+        if (rest.len < 4) return false;
+        const t = rest[3];
+        return t == @backingInt(FrameType.headers) or t == @backingInt(FrameType.continuation);
+    }
+
+    /// The DATA frame that has begun and is not whole: its stream, and how many
+    /// octets of its data are here, padding not counted. Null: what is not whole
+    /// is another frame, or nothing.
+    pub fn dataBegun(c: *const Connection) ?struct { stream_id: u31, octets: usize } {
+        const rest = c.recv_buf.items[c.recv_pos..];
+        if (c.preface_pending or rest.len < frame_header_len) return null;
+        const h = FrameHeader.decode(rest[0..frame_header_len]);
+        if (h.frame_type != .data) return null;
+        var here = rest.len - frame_header_len;
+        var whole: usize = h.length;
+        if (h.flags & Flags.padded != 0) {
+            whole -|= 1 + @as(usize, if (here == 0) 0 else rest[frame_header_len]);
+            here -|= 1;
+        }
+        return .{ .stream_id = h.stream_id, .octets = @min(here, whole) };
+    }
+
     fn handleFrame(
         c: *Connection,
         h: FrameHeader,
@@ -1566,6 +1609,7 @@ pub const Connection = struct {
             if (h.frame_type != .continuation or h.stream_id != a.stream_id)
                 return c.fail(.connection, h.stream_id, error.ProtocolError);
         }
+        if ((h.frame_type == .headers or h.frame_type == .continuation) and h.flags & Flags.end_headers != 0) c.blocks +%= 1;
         // §3.4: the peer's first frame must be its SETTINGS.
         var handshake_settings = false;
         if (c.first_settings_pending) {
@@ -4443,6 +4487,28 @@ test "mutation run: a frame of the maximum 24-bit length encodes and decodes" {
     try testing.expect(back.length == max_allowed_frame_size);
 }
 
+test "dataBegun: the octets of a DATA frame that are here, padding not counted, and nothing of any other frame" {
+    const gpa = testing.allocator;
+    for ([_]struct { bytes: []const u8, here: []const ?usize }{
+        .{ .bytes = "\x00\x00\x04\x00\x00\x00\x00\x00\x01abcd", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 1, 2, 3 } },
+        // Its pad length, two octets, two of padding.
+        .{ .bytes = "\x00\x00\x05\x00\x08\x00\x00\x00\x01\x02ab\x00\x00", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 0, 1, 2, 2 } },
+        // More padding than frame.
+        .{ .bytes = "\x00\x00\x03\x00\x08\x00\x00\x00\x01\xffab", .here = &.{ null, null, null, null, null, null, null, null, null, 0, 0, 0 } },
+        .{ .bytes = "\x00\x00\x04\x01\x04\x00\x00\x00\x01abcd", .here = &@as([13]?usize, @splat(null)) },
+    }) |x| {
+        for (x.here, 0..) |here, n| {
+            var c: Connection = .init(gpa, .server, .{});
+            defer c.deinit();
+            c.preface_pending = false;
+            try c.recv_buf.appendSlice(gpa, x.bytes[0..n]);
+            const d = c.dataBegun();
+            try testing.expectEqual(here, if (d) |got| got.octets else null);
+            if (d) |got| try testing.expectEqual(1, got.stream_id);
+        }
+    }
+}
+
 test "mutation run: a padded DATA frame that is only its pad length byte is an empty DATA frame" {
     // Pad Length 0, no data, no padding: legal (§6.1), 1-byte payload.
     const f = try parseFrame(.{ .length = 1, .frame_type = .data, .flags = Flags.padded, .stream_id = 1 }, &.{0});
@@ -4987,4 +5053,148 @@ test "PING: the answers to our own are no flood, answers nobody asked for are" {
         conn.recv(wire.items, &out, &events) catch |err| break err;
     } else null;
     try testing.expect(flood.? == error.EnhanceYourCalm);
+}
+
+/// Slots of the stream table that a lookup cannot stop at: std's maps probe
+/// linearly until a slot that was never used, and a removed one does not count.
+fn streamSlotsInUse(c: *const Connection) usize {
+    var n: usize = 0;
+    for (0..c.streams.capacity()) |i| {
+        if (!c.streams.metadata.?[i].isFree()) n += 1;
+    }
+    return n;
+}
+
+test "a long connection leaves the stream table short to probe" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+
+    // 50 streams live at any time, 2000 served.
+    const live = 50;
+    var id: u31 = 1;
+    for (0..2000) |i| {
+        bytes.clearRetainingCapacity();
+        try encodeHeaders(gpa, &bytes, id, &.{0x82}, .{ .end_stream = true, .end_headers = true });
+        try conn.recv(bytes.items, &out, &events);
+        for (events.items) |*ev| ev.deinit(gpa);
+        events.clearRetainingCapacity();
+        if (i >= live) {
+            out.clearRetainingCapacity();
+            try conn.sendHeaders(&out, id - 2 * live, &.{.{ .name = ":status", .value = "200" }}, true);
+        }
+        id += 2;
+    }
+    try testing.expectEqual(@as(u32, live), conn.streams.count());
+    for (0..live) |k| try testing.expectEqual(StreamState.half_closed_remote, conn.stream(id - 2 - 2 * @as(u31, @intCast(k))).?.state);
+    // The live streams and the few removed since the last rehash, never the
+    // whole table: the other slots end a lookup.
+    try testing.expect(streamSlotsInUse(&conn) <= live + conn.streams.capacity() / 8);
+}
+
+test "a PING nobody asked for is charged also while an answer to ours is due" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    try conn.sendPing(&out, "are-you?".*);
+    try encodePing(gpa, &wire, "it-is-me".*, false);
+    try conn.recv(wire.items, &out, &events);
+    try testing.expectEqual(@as(u32, 1), conn.unproductive_frames);
+    try testing.expectEqual(@as(u32, 1), conn.pings_out);
+}
+
+test "frames of an unknown type are a flood like any other" {
+    const gpa = testing.allocator;
+    var conn = try testServerWith(.{ .max_unproductive_frames = 4 });
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    const unknown = [_]u8{ 0, 0, 0, 0x42, 0, 0, 0, 0, 0 };
+    var wire: [6 * unknown.len]u8 = undefined;
+    for (0..6) |i| @memcpy(wire[i * unknown.len ..][0..unknown.len], &unknown);
+    try testing.expectError(error.EnhanceYourCalm, conn.recv(&wire, &out, &events));
+}
+
+test "SETTINGS_NO_RFC7540_PRIORITIES: 0 or 1, kept; anything else ends the connection (RFC 9218 §2.1)" {
+    const gpa = testing.allocator;
+    for ([_]u8{ 1, 2 }) |value| {
+        var conn = try testServer();
+        defer conn.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var events: std.ArrayList(Event) = .empty;
+        defer freeEvents(&events);
+        const frame = [_]u8{ 0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, value };
+        if (value == 1) {
+            try conn.recv(&frame, &out, &events);
+            try testing.expect(conn.remote_settings.no_rfc7540_priorities);
+        } else try testing.expectError(error.ProtocolError, conn.recv(&frame, &out, &events));
+    }
+}
+
+test "blockBegun and dataBegun: what a part of a frame tells, and a part of the preface does not" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    // HEADERS, and a CONTINUATION nobody announced: the type is the 4th octet.
+    for ([_]u8{ 0x1, 0x9 }) |frame_type| {
+        var conn = try testServer();
+        defer conn.deinit();
+        try conn.recv(&.{ 0, 0, 1 }, &out, &events);
+        try testing.expect(!conn.blockBegun());
+        try conn.recv(&.{frame_type}, &out, &events);
+        try testing.expect(conn.blockBegun());
+    }
+    // Twelve octets that would be a DATA frame, in place of the preface.
+    var fresh: Connection = .init(gpa, .server, .{});
+    defer fresh.deinit();
+    try fresh.recv(&.{ 0, 0, 5, 0, 0, 0, 0, 0, 1, 'a', 'b', 'c' }, &out, &events);
+    try testing.expect(fresh.dataBegun() == null);
+}
+
+test "lendData: more frames than the list takes are refused, and it stays as it was" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    try encodeHeaders(gpa, &wire, 1, &.{ 0x82, 0x86, 0x84 }, .{ .end_stream = true, .end_headers = true });
+    try conn.recv(wire.items, &out, &events);
+    var lent: LentData = .{ .len = 4 };
+    try testing.expectError(error.FrameTooLarge, conn.lendData(&lent, 1, "x", false));
+    try testing.expectEqual(@as(usize, 4), lent.len);
+}
+
+test "a flood of PRIORITY_UPDATE frames is charged like any flood" {
+    const gpa = testing.allocator;
+    var conn = try testServerWith(.{ .max_unproductive_frames = 4, .priority_updates = true });
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    for (0..6) |_| try encodePriorityUpdate(gpa, &wire, 1, .{ .urgency = 1 });
+    try testing.expectError(error.EnhanceYourCalm, conn.recv(wire.items, &out, &events));
 }

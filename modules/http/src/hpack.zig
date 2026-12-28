@@ -664,6 +664,9 @@ const DynamicTable = struct {
     indexed: bool = false,
     name_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     pair_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Keys removed from each index since it was last rehashed (`forget`).
+    name_removed: u32 = 0,
+    pair_removed: u32 = 0,
 
     /// `name ++ value` in a single allocation, split at `name_len` — one
     /// alloc and one free per entry instead of two, and the compare the
@@ -728,14 +731,26 @@ const DynamicTable = struct {
         return @intCast(t.evicted + t.entries.items.len - seq);
     }
 
+    /// Drop `hash` from an index. std's map leaves a tombstone where an entry
+    /// was removed and never rehashes by itself, so under a long churn of
+    /// header values every miss would walk the whole index: rehash in place
+    /// once an eighth of the capacity was removed.
+    fn forget(map: *std.AutoHashMapUnmanaged(u64, u64), removed: *u32, hash: u64) void {
+        if (!map.remove(hash)) return;
+        removed.* += 1;
+        if (removed.* <= map.capacity() / 8) return;
+        map.rehash(std.hash_map.AutoContext(u64){});
+        removed.* = 0;
+    }
+
     fn evictOldest(t: *DynamicTable, gpa: Allocator) void {
         const e = t.entries.orderedRemove(0);
         if (t.indexed) {
             // The oldest entry can be the newest of its hash only when it is
             // the last one left with that hash; otherwise the map already
             // points at a newer entry and stays.
-            if (t.name_index.get(e.name_hash) == t.evicted) _ = t.name_index.remove(e.name_hash);
-            if (t.pair_index.get(e.pair_hash) == t.evicted) _ = t.pair_index.remove(e.pair_hash);
+            if (t.name_index.get(e.name_hash) == t.evicted) forget(&t.name_index, &t.name_removed, e.name_hash);
+            if (t.pair_index.get(e.pair_hash) == t.evicted) forget(&t.pair_index, &t.pair_removed, e.pair_hash);
         }
         t.evicted += 1;
         t.size -= e.buf.len + entry_overhead;
@@ -3025,4 +3040,42 @@ test "wipe: Encoder.deinit and eviction zero the values it indexed" {
     }
     enc.deinit();
     try testing.expectEqual(@as(usize, 0), w.dirty_frees);
+}
+
+/// Slots a lookup of an absent hash walks: std's maps probe linearly until a
+/// slot that was never used, and a removed one does not count.
+fn maxMissProbes(map: *const std.AutoHashMapUnmanaged(u64, u64)) usize {
+    const cap = map.capacity();
+    var most: usize = 0;
+    for (0..2000) |k| {
+        var i: usize = @intCast((std.hash_map.AutoContext(u64){}).hash(1_000_000 + k * 7919) & (cap - 1));
+        var n: usize = 0;
+        while (n < cap and !map.metadata.?[i].isFree()) : (n += 1) i = (i + 1) & (cap - 1);
+        most = @max(most, n);
+    }
+    return most;
+}
+
+test "a long header churn leaves the encoder's indices short to probe" {
+    const gpa = testing.allocator;
+    var enc: Encoder = .init(gpa, .{});
+    defer enc.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var name: [24]u8 = undefined;
+    var value: [24]u8 = undefined;
+    for (0..20_000) |i| {
+        out.clearRetainingCapacity();
+        try enc.encodeBlock(&.{.{
+            .name = try std.mem.print(&name, "x-churn-{d}", .{i}),
+            .value = try std.mem.print(&value, "v{d}", .{i}),
+        }}, &out);
+    }
+    try testing.expect(enc.table.count() > 8);
+    try testing.expect(maxMissProbes(&enc.table.name_index) < enc.table.name_index.capacity() / 2);
+    try testing.expect(maxMissProbes(&enc.table.pair_index) < enc.table.pair_index.capacity() / 2);
+    var i: usize = 1;
+    while (enc.table.get(i)) |te| : (i += 1) {
+        try testing.expect(enc.findField(.{ .name = te.name(), .value = te.value() }).exact != null);
+    }
 }

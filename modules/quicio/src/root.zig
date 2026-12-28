@@ -10,9 +10,19 @@ pub const Group = group.Group;
 pub const Options = group.Options;
 pub const StopOptions = group.StopOptions;
 pub const InitError = group.InitError;
+pub const InitSocketsError = group.InitSocketsError;
+pub const NonQuic = worker.NonQuic;
+pub const Move = worker.Move;
+pub const Moved = worker.Moved;
+pub const MoveError = worker.MoveError;
+pub const StayError = worker.StayError;
+pub const SendError = worker.SendError;
 pub const RunError = worker.RunError;
 pub const Decision = worker.Decision;
+pub const Accept = worker.Accept;
 pub const Turn = worker.Turn;
+pub const Next = worker.Next;
+pub const Wait = worker.Wait;
 pub const Link = worker.Link;
 pub const Stats = worker.Stats;
 
@@ -38,5 +48,11 @@ test {
     _ = @import("echo_test.zig");
     _ = @import("group_test.zig");
     _ = @import("stop_test.zig");
+    _ = @import("loop_test.zig");
+    _ = @import("socket_test.zig");
+    _ = @import("move_test.zig");
+    _ = @import("two_sockets_test.zig");
+    _ = @import("walk_test.zig");
     _ = @import("netns_test.zig");
+    _ = @import("sweep_test.zig");
 }

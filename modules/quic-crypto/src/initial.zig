@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const burn = @import("burn.zig");
+const sha2 = @import("sha2");
 const version = @import("version.zig");
 
 pub const Version = version.Version;
@@ -47,10 +48,10 @@ pub const InitialSecrets = struct {
 /// the client's FIRST Initial packet (0..20 bytes per RFC 9000 §7.2 — zero
 /// length is valid, e.g. after a Retry with a zero-length server SCID).
 ///
-/// **Implement via `std.crypto.tls.hkdfExpandLabel` DIRECTLY** —
-/// `std.crypto.kdf.hkdf.HkdfSha256.extract(&initial_salt_v1,
-/// client_dst_connection_id)` for `initial_secret`, then
-/// `std.crypto.tls.hkdfExpandLabel(HkdfSha256, initial_secret, "client in"/
+/// Implemented via `std.crypto.tls.hkdfExpandLabel` directly, over std's
+/// HKDF-SHA-256 with the sibling `sha2` as the hash:
+/// `Hkdf.extract(&initial_salt_v1, client_dst_connection_id)` for
+/// `initial_secret`, then `hkdfExpandLabel(Hkdf, initial_secret, "client in"/
 /// "server in", "", 32)`. This is the `tlsresume.psk` thin-wrapper pattern,
 /// NOT `dtls.keyschedule`'s forked-label-prefix pattern — RFC 9001 draws no
 /// prefix fork the way RFC 9147/DTLS 1.3 does (see root.zig's module doc,
@@ -68,7 +69,7 @@ pub fn deriveInitialSecretsFor(ver: Version, out: *InitialSecrets, client_dcid: 
 }
 
 fn deriveInitialSecretsBody(ver: Version, out: *InitialSecrets, client_dcid: []const u8) void {
-    const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+    const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.Hmac(sha2.Sha256));
     const initial_secret = Hkdf.extract(ver.initialSalt(), client_dcid);
     out.client_initial_secret = std.crypto.tls.hkdfExpandLabel(Hkdf, initial_secret, "client in", "", 32);
     out.server_initial_secret = std.crypto.tls.hkdfExpandLabel(Hkdf, initial_secret, "server in", "", 32);

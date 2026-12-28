@@ -624,11 +624,14 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   `on_error` keep the socket peer (the header is read after admission).
 - *h2 CONNECT:* `h2_server.Options.allow_connect` (`Server.Options.h2_allow_connect`; reference: Go hands CONNECT to
   the handler, RFC 9113 §8.5). Default off: 501 per stream. On: the handler runs at HEADERS with `method == .connect`,
-  `target` = `:authority`, empty `path` and the incremental request body; a 2xx status plus a flush opens the
-  tunnel, the client's DATA arrives through `req.reader()` until its END_STREAM, the handler's writes and flushes
+  `target` = `:authority`, empty `path` and the incremental request body; a 2xx head on the wire (`commitHead`, or a
+  flush behind an octet) opens the tunnel, the client's DATA arrives through `req.reader()` until its END_STREAM, the handler's writes and flushes
   are the other direction, returning ends the stream. `:scheme`/`:path` on a CONNECT, or no `:authority`, is a stream
   error. The handler runs the full duplex (with no `dispatcher` it owns the connection's task while the tunnel
-  lives: serve CONNECT from a dispatcher). Extended CONNECT is an option of its own, whichever way this one is set.
+  lives: serve CONNECT from a dispatcher). With that head the request becomes `Job.tunnel` (`mux.Framer.sendHead`) and has
+  the bounds of a tunnel, below; before it, and with another status, those of a body. h2o does the same for the body cap
+  and bounds a quiet tunnel in its connect handler; Go has no cap, and applies `ReadTimeout` to a CONNECT as to any request.
+  Extended CONNECT is an option of its own, whichever way this one is set.
 - *Extended CONNECT for WebSockets (RFC 8441; RFC 9220 over `http3`):* `websocket` in the options of `h2_server`
   (`Server.Options.h2_websocket`) and of `http3`'s server; the rules are in `mux`, once for both.
 
@@ -671,13 +674,22 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   is: h1 when a response head is written (a streamed one included), h2 at the top of the session loop (GOAWAY
   once, then the same `drained` test) and when a read ends. The module cannot end a blocked read on a transport it
   does not own, so `idle` tells the caller when it may: `jobs` and `detached` both empty, stored under the session
-  lock at the three places that change it while a read is or will be pending (the loop before it waits, the end of
-  `processEvents` so that a handler on the connection's own task is never reported idle, a worker retiring its
+  lock at the three places that change it while a read is or will be pending (the loop before it waits, after the
+  events and `clocks` of a batch so that a handler on the connection's own task is never reported idle, a worker retiring its
   stream). The caller polls: a worker may publish right after the caller looked. A caller that acts on a stale `true`
   loses no request already received (a receive-side shutdown leaves those readable on Linux), only an upload whose
   first frame arrived in that instant: it is reset with REFUSED_STREAM, so the client may repeat it. A connection
   error during the stop keeps its own GOAWAY as the last one. One GOAWAY, not the two-step form of §6.8 (2^31-1
   first), as with `ConnControl`.
+- *Whom an HTTP/2 connection waits for (`h2_server.Options.waits`):* `clocks` runs only with a batch of the peer's, so a
+  client that sends nothing meets no limit of the codec's; the caller has the timer and the transport, and needs to
+  know what is owed. Flags and not one state, because streams wait for different things at once. `head` holds up the
+  connection whatever else is open (§4.3), so it is asked of the frame layer. A collected body (`Session.collecting`,
+  counted in `clocks`) and a handler's read are both `body`; a body its handler does not read is not. `credit` is a
+  moment: a client that grants one octet at a time may be seen without it at every look, hence the counter `starved`. The
+  octets are of DATA payload, because one octet a frame is forty on the wire. Handlers' waits are counted under the
+  gate in `Mux.waitForPeer`, only when asked for (`wantsWaits`). A detached response has a flag of its own: what is to
+  be sent, only its owner knows. No limit is applied here: which of several streams is worth the connection is policy.
 - *Head hook:* `ResponseWriter.on_head` (`Server.HeadHook`) fires once, right after the response head is written
   (h1 text or h2 fields), with the final status readable; Go's `WriteHeader` moment (`metrics` builds its
   time-to-write-header histogram on it).
@@ -949,6 +961,10 @@ under *Anchoring*.
 - **Source re-pin 2026-12-16 (`433ac8ad507254e4` → `ff2eefe9cd8c6000`):** type annotation only, `const …: usize = @min(…)` on `subtagCount` `dashes` in `conneg.zig` (one-time `@min/@max` narrowing audit, owner 2026-12-16: the result was a narrow integer, the arithmetic after it stayed in range; no behaviour change, no new mutant).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it; the grade line names what still caps it.
+- **Delta mutation 2026-12-28 of the HTTP/3 branch, server side, without `h2_server.zig`** (`Server`, `h2`, `mux`, `tls_listener`, `priority`, `root`, `h1`, `hpack`, `held`, `multipart`; one mutant per guard and operator class; test binary Debug LLVM with the crypto primitives ReleaseSafe): 586 mutants, 534 killed (57 of them by time limit, each repeated; 49 by tests added then), 47 equivalent, 5 unobservable, 0 open. A kill by time limit counts only when it repeats: of the first 165 such kills 48 did not and were run again, and one test (the two-protocols test of `mux`) had a race of its own that had passed for a kill, since repaired. Found: with priorities on, a response waiting behind another spun the handler (`tookTurn` announced also when nothing was taken), since repaired. The card above is not this run's: the client side is not judged yet.
+- **Delta mutation 2026-12-28 of the HTTP/3 branch, `h2_server.zig`** (the same binary): 250 mutants, 230 killed, 19
+  equivalent, 1 open: whether a DATA piece is the small one while another task sends (`lendData`, `alone`), which is a
+  matter of how fairly the connection is shared. Five more went with the lines they stood in.
 - **Delta mutation 2026-12-23 of the HTTP/3 preparation** (`Request.stream_id`/`protocol`/`early_data`/`requireNoEarlyData`, `alt_svc` on both protocols and its refusal in `bind`, the 0-RTT refusal, the 62-bit ids of `Detached` and `StreamLiveness`, the streamed body of `Client.synthetic`): 57 mutants, 55 killed (one by hang: `takeClosed` answering null for ever, in the test "detach integration: a peer reset is reported through takeClosed"), 2 equivalent, 0 open. The first run left eleven survivors: eight test gaps (one hidden by a check made after the send window was used up), closed with new or corrected tests; one read of a never-set socket field, removed by giving it a value (with it `Response.upgraded()` of a synthetic 101, which handed out that socket); and `status != 421` on the two error answers of the server itself, equivalent because no path there produces 421 (every status is a literal or comes from parsing and path checks).
 - **Delta mutation 2026-12-23 of the review fixes** (early data and `Alt-Svc` across the proxy, the TLS listener's
   0-RTT switch, the framing, sticky failure and HEAD answer of a streamed synthetic response): 26 mutants, 25 killed,
@@ -1234,6 +1250,25 @@ in a read, so it looks at the clocks after each batch the peer sent: while nothi
 timeout runs, and it is the shorter one in `Server`. The clock is read only while a request is under one, so a request
 that comes whole costs no clock read.
 
+**A body's rate** (2026-12-26). `Limits.body_timeout` and `Limits.body_rate` are one clock with one rule, the same in every
+protocol that has them:
+
+- The clock of a request's body runs while somebody waits for its octets and the peer can send them: the server collects the
+  body, or (only with a rate) its handler is in a read and nothing is here; the connection is being read; there is room in the
+  stream's window and in the connection's. Otherwise it stands still, and goes on from there.
+- Counted are octets of the body as they arrive, those of a frame that is not whole included, padding not. How many of that
+  frame are counted already belongs to its stream (`Job.begun`): the end of a frame of a stream we reset makes no event.
+- With `body_rate` 0 every octet begins the window again, so a body is late when the clock has run for `body_timeout` without
+  one. With a rate the window is judged when the clock has run for `body_timeout`: fewer octets than `body_rate` times
+  `body_timeout` are too few, else the next window begins at nothing.
+- A body that is late: its stream is reset with CANCEL, a handler's read fails, the connection goes on. The end of the body
+  ends the clock. A tunnel has none.
+
+`h2_server` keeps it in `Job.arrived`, `base`, `waited`, `runs` and `reads`; `startClocks` and `stopClocks` stand around the
+read of the connection, `awaitsBody` around a handler's wait, `bodyIsLate` judges after each batch. It cannot judge while
+nothing comes at all (`Waits.heard` stands still): that is for the owner of the transport, as before. The clock is read only
+while a body is due. Responses have no rule of this kind here: how much of one is with the client only the transport knows.
+
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
@@ -1257,6 +1292,13 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
+  delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
+  `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.
+- **Credit for a client is lost when there is no memory for its frame, HTTP/2 server** (2026-12-28). `h2_server.Session.grant`
+  raises our window and forgets what is owed, and then the 13 octets of WINDOW_UPDATE find no memory: the client never hears of
+  it, and its upload stands until a clock ends the stream. The frame's room has to be reserved before anything is counted, and
+  somebody has to try again. Size: S.
 - **`ProxyHandler`: the end of an answer over HTTP/2 and HTTP/3 waits for the end of the upload** (2026-12-25). The body of
   an early answer is flushed at once; END_STREAM, and the trailers before it, leave when the handler has returned, and it
   joins the upload first: up to 20 s behind a backend that takes the body slowly and has windows larger than the socket's

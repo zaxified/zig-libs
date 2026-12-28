@@ -14,6 +14,9 @@
 //!     handshakes             whole connections, 64 at a time, each asks for one octet; X25519
 //!     memory                 octets of a worker with nothing to do, and of a connection with nothing to do
 //!     slow                   round trips of a connection whose worker also has an App call of 50 ms, ten times a second
+//!
+//! The rows `vs_*` run our server and a quic-go server as processes of their own and compare their
+//! CPU time: `bench_vs.zig` says how. `BENCH_ROUNDS` is 5 there unless set.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -22,6 +25,7 @@ const quic = @import("quic");
 const quicio = @import("quicio");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const vs = @import("bench_vs.zig");
 const Connection = quic.Connection;
 const Count = std.atomic.Value(u64);
 
@@ -442,6 +446,8 @@ const Counting = struct {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const env = init.environ_map;
+    if (args.len > 1 and std.mem.eql(u8, args[1], "serve-ours"))
+        return vs.serveOurs(init.io, std.heap.smp_allocator, args.len > 2);
     const b: Bench = .{
         .io = init.io,
         .gpa = std.heap.smp_allocator,
@@ -458,4 +464,16 @@ pub fn main(init: std.process.Init) !void {
     try b.handshakes();
     try b.memory();
     try b.slow();
+    var v: vs.Vs = .{
+        .io = init.io,
+        .gpa = std.heap.smp_allocator,
+        .arena = init.arena.allocator(),
+        .rounds = try std.fmt.parseInt(u32, env.get("BENCH_ROUNDS") orelse "5", 10),
+        .server_cpu = env.get("BENCH_SERVER_CPU") orelse "0",
+        .client_cpus = env.get("BENCH_CLIENT_CPUS") orelse "1,3,5,7",
+        .perf = env.get("BENCH_PERF"),
+        .environ = env,
+        .only = if (env.get("BENCH_SIDE")) |s| std.meta.stringToEnum(vs.Side, s) else null,
+    };
+    try v.all(args[1..]);
 }

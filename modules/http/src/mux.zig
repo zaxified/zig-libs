@@ -63,7 +63,8 @@ pub const Detached = struct {
     }
 
     /// How many body octets `push` could send on `id` right now, zero when
-    /// the stream is gone.
+    /// the stream is gone. Asking is all it does: a protocol that tells of room
+    /// does so after a refused `push`, not after a small answer here.
     pub fn writable(d: Detached, id: u62) usize {
         return d.vtable.writable(d.ptr, id);
     }
@@ -350,6 +351,10 @@ pub const Gate = struct {
     yielding: u32 = 0,
     /// Turns of incremental responses, counted.
     turns: u64 = 0,
+    /// Handlers that wait for the peer: for octets of their request's body, and
+    /// for credit. Counted only for a session that asks (`wantsWaits`).
+    awaiting_body: u32 = 0,
+    awaiting_credit: u32 = 0,
 
     pub fn init(dispatcher: ?Dispatcher) Gate {
         const d = dispatcher orelse return .{};
@@ -525,7 +530,8 @@ pub const Job = struct {
     /// handler an incremental body reader, replenish on consumption.
     streaming: bool = false,
     /// The request names a `:protocol`: its octets are no body but one direction
-    /// of a tunnel, once the handler accepts it. No trailers, no body cap.
+    /// of a tunnel, once the handler accepts it. No trailers, no body cap. Of a
+    /// CONNECT without one: its 2xx head is out (`Framer.sendHead`).
     tunnel: bool = false,
     /// `Server.Upgraded.shutdown`: the handler's reads end.
     cut: bool = false,
@@ -547,8 +553,20 @@ pub const Job = struct {
     /// alone.
     since: ?u64 = null,
     mark: u32 = 0,
-    /// Pieces of the body that arrived.
-    pieces: u32 = 0,
+    /// The clock of a body its session waits for (`h2_server.Limits.body_rate`),
+    /// the session's as well: octets that arrived, and how many of them had when
+    /// the window began; how long the clock has run in the window, and since when
+    /// it runs, null while it stands.
+    arrived: u64 = 0,
+    base: u64 = 0,
+    /// Of `arrived`, those of a frame of this stream that is not whole yet
+    /// (HTTP/2).
+    begun: usize = 0,
+    waited: u64 = 0,
+    runs: ?u64 = null,
+    /// Its handler waits for octets of the body. Set only for a session with
+    /// `awaitsBody`.
+    reads: bool = false,
     /// Octets a declared `content-length` still has to bring (§8.1.1), counted
     /// as they arrive. Null: none was declared, or the body is collected, whose
     /// total `checkHead` compares.
@@ -677,9 +695,12 @@ pub const CheckedHead = struct {
 /// request that is answered without a handler.
 pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     allow_connect: bool,
-    /// Take an extended CONNECT for `websocket`. False: `:protocol` is an
-    /// unknown pseudo-header.
+    /// Take an extended CONNECT for `websocket`.
     websocket: bool = false,
+    /// Further `:protocol` names to take, each as `websocket` is taken; one in neither is answered 501. Without
+    /// this and without `websocket`, `:protocol` is an unknown pseudo-header. Compared without regard to case,
+    /// as protocol names of `Upgrade` are (RFC 9110 §7.8, which RFC 8441 and RFC 9220 take them from).
+    connect_protocols: []const []const u8 = &.{},
     /// `Content-Encoding: gzip` is decoded here; false refuses it.
     decode_gzip: bool,
     /// Octets of the whole body; null while it is still arriving.
@@ -731,7 +752,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
                 &scheme
             else if (std.mem.eql(u8, f.name, ":authority"))
                 &authority
-            else if (opts.websocket and std.mem.eql(u8, f.name, ":protocol"))
+            else if ((opts.websocket or opts.connect_protocols.len != 0) and std.mem.eql(u8, f.name, ":protocol"))
                 &protocol
             else {
                 malformed = true; // unknown/response pseudo-header (§8.3)
@@ -813,7 +834,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         // RFC 8441 §4: with CONNECT only, and then `:scheme`, `:path` and the
         // authority say what they say for a GET.
         if (method != .connect or scheme == null or path_full == null or authority == null or authority.?.len == 0) return .malformed;
-        if (!std.ascii.eqlIgnoreCase(p, "websocket")) return .{ .status = 501 };
+        if (!takenProtocol(p, opts.websocket, opts.connect_protocols)) return .{ .status = 501 };
         method = .get;
         method_token = method.token();
     }
@@ -883,6 +904,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
         return .{ .status = 415 };
 
+    // What a tunnel carries is no content (RFC 9110 §9.3.6): it is not decoded. An extended CONNECT is a GET by now.
     return .{ .ok = .{
         .method_token = method_token,
         .method = method,
@@ -891,9 +913,15 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         .query = query,
         .authority = authority,
         .content_length = if (protocol == null) content_length else null,
-        .gzip = decode_gzip,
+        .gzip = decode_gzip and !is_connect and protocol == null,
         .connect_protocol = protocol,
     } };
+}
+
+fn takenProtocol(p: []const u8, websocket: bool, named: []const []const u8) bool {
+    if (websocket and std.ascii.eqlIgnoreCase(p, "websocket")) return true;
+    for (named) |n| if (std.ascii.eqlIgnoreCase(p, n)) return true;
+    return false;
 }
 
 /// RFC 9113 §8.2.1 for one regular (non-pseudo) field: the name is a
@@ -992,6 +1020,9 @@ pub const Options = struct {
     stream_request: ?StreamRequestFn = null,
     allow_connect: bool = false,
     websocket: bool = false,
+    /// `checkHead.connect_protocols`: extended CONNECT of these names too. Borrowed for the connection. A session
+    /// whose options have no such field takes none.
+    connect_protocols: []const []const u8 = &.{},
     dispatcher: ?Dispatcher = null,
 };
 
@@ -1011,8 +1042,11 @@ fn checkTransport(comptime S: type) void {
         .{ "req_index", u32 },
     }) |f| checkField(who, S, f[0], f[1]);
     if (!@hasField(S, "opts")) @compileError(who ++ " has no field `opts`");
-    for (@typeInfo(Options).@"struct".field_names) |n|
+    for (@typeInfo(Options).@"struct".field_names) |n| {
+        // One a session may leave out: it takes "websocket" at most then.
+        if (std.mem.eql(u8, n, "connect_protocols") and !@hasField(@FieldType(S, "opts"), n)) continue;
         checkField(who ++ ".opts", @FieldType(S, "opts"), n, @FieldType(Options, n));
+    }
     const Id = S.StreamId;
     for (.{
         .{ "sendFields", fn (*S, Id, []const hpack.Field, bool) Sent },
@@ -1170,7 +1204,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end. With an empty text (the answer to HEAD) the head carries the end itself (HTTP/2: END_STREAM on HEADERS, no DATA frame). With no room for all of it: `abort` |
 /// | `abort` | gives the stream up, with the code the protocol has for the reason. Octets taken before it and not sent yet may be lost. A stream whose response is complete and whose request still arrives has nothing to give up: the code, if one goes out, is `stopReading`'s. A closed stream gets nothing |
 /// | `stopReading` | the handler is done, the request still arrives: tell the peer to stop, without an error |
-/// | `tunnelOpened` | the handler accepted an extended CONNECT: the stream stays open for as long as the handler runs, and may be quiet or slow without harm to the others |
+/// | `tunnelOpened` | the handler accepted a CONNECT, extended or not: the stream stays open for as long as the handler runs, and may be quiet or slow without harm to the others |
 /// | `overCap` | the 413 for a body over the cap is out: end what must end, the connection or only the reading |
 /// | `credit` | the handler took so many octets of a stream; may be called for one that is gone |
 /// | `released` | octets nobody will read are thrown away; what is left to credit is the connection's |
@@ -1179,6 +1213,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `wakeOwner` | a handler ended the connection: the owner may sit in a read |
 /// | `countRequest` | a request gets its handler |
 /// | `publishIdle` | tell whoever drains the server whether anything is open |
+/// | `wantsWaits` | optional. True: `publishIdle` is called also when a handler begins to wait for its peer and when it stops, with `Gate.awaiting_body` and `awaiting_credit` counted; and `starves` first, when it is credit it waits for |
+/// | `awaitsBody` | optional, with `wantsWaits`: `awaitsBody(id, begins)`, the handler of this stream begins to wait for octets of its body, or stops. Before `publishIdle` |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
@@ -1219,12 +1255,32 @@ pub fn Mux(comptime Session: type) type {
     return struct {
         const StreamId = Session.StreamId;
 
+        fn connectProtocols(s: *const Session) []const []const u8 {
+            return if (@hasField(@TypeOf(s.opts), "connect_protocols")) s.opts.connect_protocols else &.{};
+        }
+
         /// A handler has nothing to do until its peer moves: wait for that
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
-        fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall) error{ Closed, Canceled, Stalled }!void {
+        fn waitForPeer(s: *Session, id: StreamId, seen: u32, stall: *Gate.Stall, what: Awaited) error{ Closed, Canceled, Stalled }!void {
+            const told = if (comptime @hasDecl(Session, "wantsWaits")) (what == .body or what == .credit) and s.wantsWaits() else false;
+            if (told) countWait(s, id, what, true);
+            defer if (told) countWait(s, id, what, false);
             if (Session.inline_handlers and !s.gate.threaded) return s.pump();
             return s.gate.wait(seen, stall);
+        }
+
+        /// `turn`: for another stream's response, not for the peer. `tunnel`: for octets the peer does not owe.
+        const Awaited = enum { body, credit, turn, tunnel };
+
+        fn countWait(s: *Session, id: StreamId, what: Awaited, begins: bool) void {
+            s.gate.lock();
+            defer s.gate.release();
+            const n = if (what == .body) &s.gate.awaiting_body else &s.gate.awaiting_credit;
+            if (begins) n.* += 1 else n.* -= 1;
+            if (begins and what == .credit) s.starves();
+            if (what == .body) if (comptime @hasDecl(Session, "awaitsBody")) s.awaitsBody(id, begins);
+            s.publishIdle();
         }
 
         /// The connection task leaves: no handler may still hold a `*Job` or the
@@ -1284,7 +1340,7 @@ pub fn Mux(comptime Session: type) type {
                 false) or (s.opts.allow_connect and isConnectFields(headers.fields)) or
                 // Also one that will be refused: its stream may never end.
                 namesProtocol(headers.fields);
-            const tunnel = s.opts.websocket and namesProtocol(headers.fields);
+            const tunnel = (s.opts.websocket or connectProtocols(s).len != 0) and namesProtocol(headers.fields);
             try s.jobs.put(s.gpa, id, .{
                 .id = id,
                 .headers = headers,
@@ -1459,7 +1515,9 @@ pub fn Mux(comptime Session: type) type {
                 s.gate.turns += 1;
                 job.turn = s.gate.turns;
             }
-            if (s.gate.yielding != 0) s.gate.announce();
+            // Without room nothing has changed for who waits for this one. It would be woken itself
+            // by its own word, and ask again without end.
+            if (taken != .none and s.gate.yielding != 0) s.gate.announce();
         }
 
         fn wantsNoMore(s: *Session, id: StreamId) void {
@@ -1780,6 +1838,7 @@ pub fn Mux(comptime Session: type) type {
             const rh = switch (checkHead(arena, req_headers.fields, .{
                 .allow_connect = s.opts.allow_connect,
                 .websocket = s.opts.websocket,
+                .connect_protocols = connectProtocols(s),
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
                 .body_len = if (streaming) null else buffered_body.len,
                 .needs_authority = Session.protocol == .h3,
@@ -1796,7 +1855,7 @@ pub fn Mux(comptime Session: type) type {
             const authority = rh.authority;
             const content_length = rh.content_length;
             const tunnel = rh.connect_protocol != null;
-            const decode_gzip = rh.gzip and !tunnel;
+            const decode_gzip = rh.gzip;
 
             // ── synthesize the h1-shaped request the handler expects ────────
             // `Request.header`/`iterateHeaders` read a raw header block, so one
@@ -1897,10 +1956,9 @@ pub fn Mux(comptime Session: type) type {
             cut += s.opts.response_buffer_size;
             const framer_buf = slab[cut..][0..framer_buf_len];
             var sb: StreamBody = .init(s, id, arena, .{
-                .budget = if (tunnel) null else s.opts.max_body_bytes,
+                .budget = s.opts.max_body_bytes,
                 .buffer = body_scratch,
                 .scratch = stream_scratch,
-                .bounded = !tunnel,
             });
             // A tunnel has no body, as over HTTP/1.1: its octets are `upgrade_in`'s, once the
             // handler has accepted it. Read as a body they would have no limit at all.
@@ -2013,6 +2071,7 @@ pub fn Mux(comptime Session: type) type {
                 .hold_cap = @max(s.opts.response_buffer_size, 1),
                 .buffer = framer_buf,
                 .asks_tunnel = tunnel,
+                .connects = rh.method == .connect,
             });
             // §8.1.2.1 wants the pseudo-header first and the sink sees the status
             // last, so its slot is reserved now and filled in `sinkHeadDone`.
@@ -2277,6 +2336,8 @@ pub fn Mux(comptime Session: type) type {
             /// The request is an extended CONNECT; `tunnel`: the handler took it.
             asks_tunnel: bool,
             tunnel: bool = false,
+            /// The request is a CONNECT without a `:protocol`.
+            connects: bool,
             /// It was answered with a 2xx and not taken: nothing of that is sent.
             unaccepted: bool = false,
             /// The staged trailer section, as h2 fields (§8.1).
@@ -2296,7 +2357,7 @@ pub fn Mux(comptime Session: type) type {
             disp: Disposition = .keep,
             interface: Writer,
 
-            const InitOptions = struct { hold_cap: usize, buffer: []u8, asks_tunnel: bool };
+            const InitOptions = struct { hold_cap: usize, buffer: []u8, asks_tunnel: bool, connects: bool };
 
             fn init(s: *Session, id: StreamId, arena: Allocator, opts: InitOptions) Framer {
                 return .{
@@ -2305,6 +2366,7 @@ pub fn Mux(comptime Session: type) type {
                     .arena = arena,
                     .hold_cap = opts.hold_cap,
                     .asks_tunnel = opts.asks_tunnel,
+                    .connects = opts.connects,
                     .interface = .{
                         .vtable = &.{ .drain = drainFn, .flush = flushFn },
                         .buffer = opts.buffer,
@@ -2476,6 +2538,16 @@ pub fn Mux(comptime Session: type) type {
                 return error.WriteFailed;
             }
 
+            /// The stream ends by our own word. No more of the request comes then, so a handler
+            /// that reads on is told, instead of waiting for it. With the gate held.
+            fn giveUp(f: *Framer, why: Abort) Writer.Error {
+                const disp = f.s.abort(f.id, why);
+                if (f.s.jobs.getPtr(f.id)) |job| job.kill();
+                // Another task of the handler may be the one that reads.
+                f.s.gate.announce();
+                return f.die(disp);
+            }
+
             /// Body octets only. The head never comes through here: the writer hands it
             /// over as fields (`sinkPut`/`sinkHeadDone`) before any body byte drains, so
             /// what arrives is either the body itself or, when the response is chunked,
@@ -2570,7 +2642,7 @@ pub fn Mux(comptime Session: type) type {
                 // The handler's affair: the other streams of the connection go on.
                 f.s.gate.lock();
                 defer f.s.gate.unlock();
-                return f.die(f.s.abort(f.id, .internal));
+                return f.giveUp(.internal);
             }
 
             /// Body octets, framing already stripped: everything above `hold_cap`
@@ -2610,6 +2682,13 @@ pub fn Mux(comptime Session: type) type {
                     .gone => return f.die(.keep),
                     .closed => return f.die(.close),
                 }
+                if (!f.connects or f.fields.items[0].value[0] != '2') return;
+                const job = f.s.jobs.getPtr(f.id) orelse return;
+                job.tunnel = true;
+                f.s.gate.tunnels += 1;
+                f.s.tunnelOpened(f.id);
+                // A task that waits for a body waits for a tunnel's octets now.
+                f.s.gate.announce();
             }
 
             /// Put `body` on the wire as DATA under §5.2 flow control: send what the
@@ -2661,7 +2740,7 @@ pub fn Mux(comptime Session: type) type {
                             off += n;
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
-                        .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
+                        .none => waitForPeer(s, f.id, seen, &stall, if (later) .turn else .credit) catch |err| switch (err) {
                             // (`yielding` stays: nobody looks at it any more.)
                             error.Closed => return f.die(.close),
                             // The handler was canceled waiting for credit, or the
@@ -2673,7 +2752,7 @@ pub fn Mux(comptime Session: type) type {
                                 defer s.gate.unlock();
                                 if (later) s.gate.yielding -= 1;
                                 if (s.gate.ordered) wantsNoMore(s, f.id);
-                                return f.die(s.abort(f.id, .canceled));
+                                return f.giveUp(.canceled);
                             },
                         },
                         .gone => return f.die(.keep),
@@ -2767,7 +2846,7 @@ pub fn Mux(comptime Session: type) type {
             /// `iterateTrailers` are the same surface on both protocols.
             req: ?*Server.Request = null,
             trailers_done: bool = false,
-            /// `max_body_bytes` still allowed; null = unlimited.
+            /// `max_body_bytes` still allowed; null = unlimited, as a tunnel is.
             budget: ?u64,
             /// The cap was crossed — `serveJob` answers 413 rather than 500.
             exceeded: bool = false,
@@ -2777,15 +2856,12 @@ pub fn Mux(comptime Session: type) type {
             /// body would not survive that: `onData` may append to — and therefore
             /// reallocate — the very buffer we would be copying out of.
             scratch: []u8,
-            /// `Gate.Stall.bounded`: a tunnel may be quiet for as long as it likes.
-            bounded: bool,
             reader: Reader,
 
             const InitOptions = struct {
                 budget: ?u64,
                 buffer: []u8,
                 scratch: []u8,
-                bounded: bool,
             };
 
             fn init(s: *Session, id: StreamId, arena: Allocator, opts: InitOptions) StreamBody {
@@ -2795,7 +2871,6 @@ pub fn Mux(comptime Session: type) type {
                     .arena = arena,
                     .budget = opts.budget,
                     .scratch = opts.scratch,
-                    .bounded = opts.bounded,
                     .reader = .{
                         .vtable = &.{ .stream = streamFn, .readVec = refillReadVec },
                         .buffer = opts.buffer,
@@ -2811,7 +2886,7 @@ pub fn Mux(comptime Session: type) type {
                 const b: *StreamBody = @alignCast(@fieldParentPtr("reader", r));
                 // Every call returns as soon as it copied something, so one call is
                 // one wait: its clock starts at the first `waitForPeer`.
-                var stall: Gate.Stall = .{ .bounded = b.bounded };
+                var stall: Gate.Stall = .{};
                 // Nobody reads the connection any more. What it brought last may
                 // have arrived together with its end: look once more.
                 var closed = false;
@@ -2828,6 +2903,11 @@ pub fn Mux(comptime Session: type) type {
                         seen = b.s.gate.ticket();
                         const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
                         if (job.cut) break :blk .fail;
+                        if (job.tunnel) {
+                            // It has no size, and may be quiet for as long as it likes.
+                            b.budget = null;
+                            stall.bounded = false;
+                        }
                         const src = limit.sliceConst(job.unread());
                         if (src.len != 0) {
                             n = @min(src.len, b.scratch.len);
@@ -2860,7 +2940,7 @@ pub fn Mux(comptime Session: type) type {
                         // Canceled and Stalled too: `Reader.Error` cannot carry them.
                         // The job's body is then unread, and `finishJob` resets the
                         // stream.
-                        .wait => waitForPeer(b.s, seen, &stall) catch |err| switch (err) {
+                        .wait => waitForPeer(b.s, b.id, seen, &stall, if (stall.bounded) .body else .tunnel) catch |err| switch (err) {
                             error.Closed => closed = true,
                             error.Canceled, error.Stalled => return error.ReadFailed,
                         },

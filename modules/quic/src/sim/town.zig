@@ -18,6 +18,7 @@ const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 const Row = @import("../endpoint_routes.zig").Row;
 const paths = @import("../connection_paths.zig");
+const Book = @import("book.zig").Book;
 const Endpoint = endpoint.Endpoint;
 const Connection = connection.Connection;
 const Address = quic.Address;
@@ -27,6 +28,41 @@ pub const ms = std.time.ns_per_ms;
 
 pub fn octet(id: StreamId, at: usize) u8 {
     return @truncate(at *% 31 +% at / 256 +% @as(usize, @intCast(@backingInt(id))) *% 7);
+}
+
+/// `octet` of all of `out`, by rows of 256 with one step between their octets.
+fn octets(out: []u8, id: StreamId, from: usize) void {
+    const V = @Vector(16, u8);
+    const steps: V = comptime blk: {
+        var x: [16]u8 = undefined;
+        for (&x, 0..) |*b, i| b.* = @truncate(i * 31);
+        break :blk x;
+    };
+    var i: usize = 0;
+    while (i < out.len) {
+        const at = from + i;
+        const first = octet(id, at);
+        if (out.len - i >= 16 and at % 256 <= 240) {
+            out[i..][0..16].* = steps +% @as(V, @splat(first));
+            i += 16;
+        } else {
+            out[i] = first;
+            i += 1;
+        }
+    }
+}
+
+/// Whether `bytes` are `octet` from `from` on. A run at once: most of what a town moves is read by this.
+fn holds(bytes: []const u8, id: StreamId, from: usize) bool {
+    var want: [1024]u8 = undefined;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = @min(want.len, bytes.len - i);
+        octets(want[0..n], id, from + i);
+        if (!std.mem.eql(u8, bytes[i..][0..n], want[0..n])) return false;
+        i += n;
+    }
+    return true;
 }
 
 /// What the workers of a town share, if a test gives them nothing else.
@@ -67,6 +103,11 @@ pub const Options = struct {
     keeps_batch: bool = false,
     /// It follows the timers of connections that are not held; or it sleeps until the socket is ready.
     minds_timers: bool = false,
+    /// The town keeps a book of what goes to addresses that proved nothing, by the factor of the server. Only where
+    /// every datagram for the server goes through `receive`.
+    book: bool = false,
+    /// The server's limit for such addresses is taken away: the book has to find it out.
+    unlimited: bool = false,
     allocators: [2]?std.mem.Allocator = .{ null, null },
 };
 
@@ -85,6 +126,15 @@ pub const Job = struct {
     token: bool = false,
     /// A key share that makes the ClientHello longer than one datagram.
     wide: bool = false,
+    /// Not 0: it takes so many octets a second of all it asked for, and no more, in one round.
+    rate: u32 = 0,
+    /// Once it has taken so many octets of its answers it takes no more, and so gives no more credit.
+    stops_after: ?u32 = null,
+    /// Once it has taken so many octets of its answers the network brings it nothing any more, and what it says still arrives: it
+    /// acknowledges nothing, and stays.
+    deaf_after: ?u32 = null,
+    /// Not that of the town.
+    config: ?*const connection.Config = null,
 };
 
 pub const End = enum { running, done, refused, bad_token, reset, idle, no_handshake, version, peer, local, no_memory };
@@ -94,6 +144,8 @@ pub const Story = struct {
     original: quic.Cid,
     /// Its key share is a post-quantum one.
     wide: bool,
+    /// By `Job.deaf_after`.
+    deaf: bool = false,
     /// Handshake datagrams the network lost, on the way from the client and to it.
     lost: [2]u16 = .{ 0, 0 },
     /// So many times, at moments of their own, all that the server said in 1-RTT went to an address the client had before.
@@ -106,7 +158,7 @@ pub const Story = struct {
     accepted: ?Address = null,
 };
 
-const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false };
+const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false, stuck: bool = false };
 
 /// The application at one end of a connection.
 pub const App = struct {
@@ -118,12 +170,17 @@ pub const App = struct {
     connected: bool = false,
     round: u8 = 0,
     again_at: ?u64 = null,
-    streams: [8]Stream = @splat(.{}),
+    streams: [100]Stream = @splat(.{}),
     count: u8 = 0,
+    /// By `Job.stops_after`.
+    stopped: bool = false,
+    /// With `Job.rate`.
+    sip_at: u64 = 0,
     held: ?*Held = null,
 
     /// When it wants a turn, for `rearm`.
     pub fn due(a: *const App, c: *const Connection) ?u64 {
+        if (a.job.rate != 0 and a.connected and !c.isOver()) return a.sip_at;
         const at = a.again_at orelse return null;
         return if (c.isOver() or at == std.math.maxInt(u64)) null else at;
     }
@@ -138,6 +195,8 @@ pub const Worker = struct {
     cfg: endpoint.Config,
     apps: []App,
     full_until: u64 = 0,
+    /// With `endpoint.Config.ceiling`: the most that was held after any call that may add to it.
+    peak: usize = 0,
     out: [12 * 1200]u8 = undefined,
     /// The batch the socket did not take.
     unsent: ?connection.Transmit = null,
@@ -182,6 +241,7 @@ pub const Worker = struct {
             else => return err,
         };
         w.apps[h.index] = .{ .used = true, .server = true, .handle = h, .number = number };
+        if (w.town.o.unlimited) w.e.slots[h.index].c.?.path.trusted = true;
         if (story) |s| s.accepted = from;
     }
 
@@ -205,8 +265,13 @@ pub const Worker = struct {
         if (w.e.nextTimeout()) |at| if (at <= t.now) return error.TimerNotInFuture;
     }
 
+    fn measure(w: *Worker) void {
+        if (w.cfg.ceiling != null) w.peak = @max(w.peak, w.e.inUse());
+    }
+
     fn turn(w: *Worker, h: endpoint.Handle) !void {
         const t = w.town;
+        defer w.measure();
         const c = w.e.get(h) orelse return error.TurnOfNobody;
         const a = &w.apps[h.index];
         if (!a.used or a.handle != h) return error.TurnOfNobody;
@@ -217,7 +282,7 @@ pub const Worker = struct {
                 @memcpy(w.host.token[0..x.len], x);
                 w.host.token_len = x.len;
             },
-            .handshake_confirmed, .path_changed => {},
+            .handshake_confirmed, .path_changed, .datagram_room, .migrated => {},
             .signature_needed => return error.Unexpected,
         };
         while (c.event()) |x| switch (x) {
@@ -225,6 +290,9 @@ pub const Worker = struct {
                 s.* = .{};
             },
             .closed => |y| try w.ended(a, y),
+            .writable => |id| for (&a.streams) |*s| {
+                if (s.open and s.id == id) s.stuck = false;
+            },
             else => {},
         };
         if (!c.isOver()) if (a.server) try serve(a, c) else try w.ask(a, c);
@@ -320,12 +388,17 @@ pub const Worker = struct {
                 if (s.asked == 4) c.consume(s.id, 0);
             }
             if (s.asked < 4) continue;
+            // It waits to be told: a wake-up that is lost ends the transfer.
+            if (s.stuck) continue;
             var buf: [1500]u8 = undefined;
             while (s.moved < s.want) {
                 const n = @min(buf.len, s.want - s.moved);
-                for (buf[0..n], s.moved..) |*b, i| b.* = octet(s.id, i);
-                const k = c.write(s.id, buf[0..n]) catch 0;
-                if (k == 0) break;
+                octets(buf[0..n], s.id, s.moved);
+                const k = c.write(s.id, buf[0..n]) catch break;
+                if (k == 0) {
+                    s.stuck = true;
+                    break;
+                }
                 s.moved += @intCast(k);
             }
             if (s.moved == s.want) {
@@ -345,7 +418,9 @@ pub const Worker = struct {
             rotate(c);
         }
         var over: u8 = 0;
+        var moved: u64 = 0;
         for (a.streams[0..a.job.streams]) |*s| {
+            defer moved += s.moved;
             if (!s.open) {
                 s.* = .{ .id = c.openStream(.bidi) catch continue, .open = true, .want = a.job.octets };
                 var want: [4]u8 = undefined;
@@ -357,9 +432,9 @@ pub const Worker = struct {
                 if (n != 4) return error.ShortWrite;
                 try c.finish(s.id);
             }
-            while (!s.over) {
+            while (!s.over and a.job.rate == 0 and !a.stopped) {
                 const r = c.peek(s.id) catch break;
-                for (r.bytes, s.moved..) |b, i| if (b != octet(s.id, i)) return error.WrongOctet;
+                if (!holds(r.bytes, s.id, s.moved)) return error.WrongOctet;
                 const n = r.bytes.len;
                 const fin = r.fin;
                 if (n == 0 and !fin) break;
@@ -371,6 +446,21 @@ pub const Worker = struct {
                 }
             }
             over += @intFromBool(s.over);
+        }
+        if (a.job.stops_after) |n| a.stopped = a.stopped or moved >= n;
+        if (a.job.deaf_after) |n| if (a.connected and moved >= n) {
+            t.stories.items[a.number].deaf = true;
+            t.some_deaf = true;
+        };
+        if (a.job.rate != 0 and t.now >= a.sip_at) {
+            a.sip_at = t.now + 1000 * ms;
+            var left: usize = a.job.rate;
+            for (a.streams[0..a.job.streams]) |*s| if (s.open and left != 0) {
+                const r = c.peek(s.id) catch continue;
+                const n = @min(left, r.bytes.len);
+                c.consume(s.id, n);
+                left -= n;
+            };
         }
         if (over < a.job.streams or !a.connected) return;
         a.round += 1;
@@ -410,6 +500,10 @@ const Flight = struct {
     from: Address,
     to: Address,
     ecn: quic.Ecn,
+    /// From a client that had heard the server at this address.
+    proves: bool = false,
+    /// The host it is of, wherever it seems to come from. With a book only.
+    by: ?u8 = null,
     bytes: []u8,
 
     fn order(_: void, a: Flight, b: Flight) std.math.Order {
@@ -463,6 +557,10 @@ pub const Town = struct {
     lost: usize = 0,
     /// Octets that went to an address nobody has.
     into_nothing: usize = 0,
+    /// With `Options.book`.
+    book: ?Book = null,
+    /// Some client is `Story.deaf`.
+    some_deaf: bool = false,
     /// Called for each datagram that leaves.
     tap: ?*const fn (t: *Town, from: Address, to: Address, bytes: []const u8) void = null,
 
@@ -474,6 +572,8 @@ pub const Town = struct {
         errdefer gpa.free(workers);
         t.* = .{ .gpa = gpa, .o = o, .world = world, .prng = .init(o.seed *% 0x9e3779b97f4a7c15), .random = undefined, .hosts = hosts, .workers = workers };
         t.random = t.prng.random();
+        if (o.book) t.book = .{ .gpa = gpa, .factor = if (o.server.address_check) |x| x.load(.monotonic).unproved_factor else o.server.unproved_factor };
+        errdefer if (t.book) |*b| b.deinit();
         if (o.rebind != 0) t.rebind_at = t.now + t.random.uintLessThan(u64, 2 * o.rebind);
         hosts[0] = .{ .address = api.address(1, 443), .outside = api.address(1, 443), .workers = workers[0..o.workers] };
         for (hosts[1..], 0..) |*h, i| {
@@ -515,6 +615,7 @@ pub const Town = struct {
         t.air.deinit(t.gpa);
         t.ends.deinit(t.gpa);
         t.stories.deinit(t.gpa);
+        if (t.book) |*b| b.deinit();
         t.gpa.free(t.workers);
         t.gpa.free(t.hosts);
     }
@@ -541,7 +642,12 @@ pub const Town = struct {
         while (at < bytes.len) : (at += x.segment_size) {
             const part = bytes[at..@min(bytes.len, at + x.segment_size)];
             if (t.tap) |f| f(t, from, x.remote, part);
+            if (t.book) |*b| if (from.eql(&t.hosts[0].address)) b.sent(&x.remote, part.len) catch |e| {
+                if (!t.o.unlimited) (try b.page(&x.remote)).print();
+                return e;
+            };
             if (part.len > t.o.mtu) continue;
+            if (t.some_deaf and from.eql(&t.hosts[0].address)) if (t.whoseShort(x.remote, part)) |k| if (t.stories.items[k].deaf) continue;
             const lost = t.chance(t.o.loss);
             if (t.o.loss != 0 or t.o.rebind != 0 or t.follow != null) if (t.clientOf(from, x.remote, part)) |k| {
                 const back = from.eql(&t.hosts[0].address);
@@ -604,7 +710,9 @@ pub const Town = struct {
         const own = try t.gpa.dupe(u8, bytes);
         errdefer t.gpa.free(own);
         t.seq += 1;
-        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .bytes = own });
+        const h = if (t.book != null) t.hostAt(from) else null;
+        const proves = if (h != null) (try t.book.?.page(&from)).heard else false;
+        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .proves = proves, .by = if (h) |x| @intCast(x - t.hosts.ptr) else null, .bytes = own });
     }
 
     fn hostAt(t: *Town, a: Address) ?*Host {
@@ -639,7 +747,11 @@ pub const Town = struct {
             const w = bytes[1] ^ h.workers[0].cfg.cid_mask;
             if (w < n) return &h.workers[w];
         }
-        return &h.workers[(from.ip4.bytes[3] +% from.ip4.port +% t.shift) % n];
+        const last = switch (from) {
+            .ip4 => |x| x.bytes[3],
+            .ip6 => |x| x.bytes[15],
+        };
+        return &h.workers[(last +% from.getPort() +% t.shift) % n];
     }
 
     /// What has arrived by now, in batches, then every worker's turns.
@@ -664,6 +776,7 @@ pub const Town = struct {
                 }
                 continue;
             };
+            try t.arrived(&first);
             var buf: [16 * 1500]u8 = undefined;
             var len = first.bytes.len;
             @memcpy(buf[0..len], first.bytes);
@@ -673,6 +786,7 @@ pub const Town = struct {
                 if (g.at > t.now or !g.from.eql(&first.from) or !g.to.eql(&first.to) or g.bytes.len > first.bytes.len or g.ecn != first.ecn or g.bytes.len == 0) break;
                 const x = t.air.pop().?;
                 defer t.gpa.free(x.bytes);
+                try t.arrived(&x);
                 if (!std.mem.eql(u8, x.bytes[0..@min(9, x.bytes.len)], first.bytes[0..@min(9, x.bytes.len)])) t.mixed_batches += 1;
                 @memcpy(buf[len..][0..x.bytes.len], x.bytes);
                 len += x.bytes.len;
@@ -688,9 +802,33 @@ pub const Town = struct {
         for (t.workers) |*w| try w.turns();
     }
 
+    /// For the book, who is known to be where by it.
+    fn arrived(t: *Town, f: *const Flight) !void {
+        const b = if (t.book) |*x| x else return;
+        if (f.to.eql(&t.hosts[0].address)) {
+            if (f.proves) (try b.page(&f.from)).proved = true;
+            if (f.by) |k| t.answered(k, f.seq);
+        } else if (f.from.eql(&t.hosts[0].address)) (try b.page(&f.to)).hears(t.seq);
+    }
+
+    /// Number `seq`, which host `k` sent, is there: it may answer whatever came to it before, at any address it had.
+    pub fn answered(t: *Town, k: u8, seq: u64) void {
+        if (k == 0) return;
+        for (t.book.?.pages.items) |*p| if (p.heard and p.heard_at < seq and t.hostOnce(p.addr) == &t.hosts[k]) {
+            p.proved = true;
+        };
+    }
+
     pub fn receive(t: *Town, w: *Worker, batch: *endpoint.Batch, handed: bool) anyerror!void {
         const whole = batch.*;
+        if (t.book) |*b| if (!handed and w.host == &t.hosts[0]) {
+            const p = try b.page(&whole.remote);
+            var at: usize = 0;
+            const each = if (whole.segment_size == 0) whole.bytes.len else whole.segment_size;
+            while (at < whole.bytes.len) : (at += each) p.received(@min(each, whole.bytes.len - at));
+        };
         const before = silent(w);
+        defer w.measure();
         defer if (silent(w) != before) {
             var at: usize = 0;
             const each = if (whole.segment_size == 0) whole.bytes.len else whole.segment_size;
@@ -784,6 +922,7 @@ pub const Town = struct {
             .local = h.address,
             .remote = t.hosts[0].address,
             .tls = &held.options,
+            .config = job.config,
             .version = job.version,
             .given_up = job.given_up,
             .token = if (job.token) h.token[0..h.token_len] else "",
@@ -849,6 +988,31 @@ pub fn audit(e: *Endpoint) !void {
             if (e.findReset(e.routes.ofReset(from.token, from.remote), from.token, from.remote) == null) return error.LostReset;
         }
     }
+    var going: u64 = 0;
+    for (e.slots) |*x| {
+        going += x.going;
+        if (x.going != 0 and (x.c == null or !x.c.?.isOver())) return error.GoingAndNotClosed;
+    }
+    if (going != e.going) return error.WrongGoing;
+    var aside: u64 = 0;
+    for (e.slots) |*x| {
+        aside += x.aside;
+        if (x.aside > endpoint.Ceiling.aside or (x.c == null and x.aside != 0)) return error.WrongAside;
+        var past: usize = 0;
+        var unsent: u64 = 0;
+        var beyond: u64 = 0;
+        var out: u64 = 0;
+        if (x.c) |c| for (c.streams.kinds) |k| for (k.list.items) |st| {
+            past += @intFromBool(st.flags.past);
+            unsent += st.send.end - st.send.sent;
+            out += st.send.sent - st.send.base;
+            beyond += st.send.end -| @max(st.send_max, st.send.sent);
+        };
+        if (x.c) |c| if (unsent != c.streams.unsent or beyond != c.streams.beyond or out != c.streams.out) return error.WrongUnsent;
+        if (x.c) |c| if (past != c.streams.past or past > quic.connection.Streams.past_most) return error.WrongPast;
+    }
+    if (aside != e.aside) return error.WrongAside;
+    if (e.cfg.ceiling == null and (e.crowded or aside != 0 or e.pool.pressed or e.pool.allowance != std.math.maxInt(u64))) return error.CeilingOfNobody;
     if (used != e.used or used != s.connections) return error.WrongUsed;
     var waiting: u32 = 0;
     for (e.waiting) |*w| waiting += @intFromBool(w.used);

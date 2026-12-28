@@ -10,6 +10,15 @@ pub const Instant = u64;
 /// Plain data: address and port.
 pub const Address = std.Io.net.IpAddress;
 
+/// Octets of the IP and UDP headers around a payload to or from `a`. A socket for both families writes IPv4 as
+/// ::ffff:a.b.c.d. Options and extension headers, which hardly anybody sends, are not known here.
+pub fn headerOctets(a: *const Address) u8 {
+    return switch (a.*) {
+        .ip4 => 20 + 8,
+        .ip6 => |x| if (std.mem.eql(u8, x.bytes[0..12], "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")) 20 + 8 else 40 + 8,
+    };
+}
+
 pub const Side = enum(u1) {
     client = 0,
     server = 1,

@@ -417,6 +417,23 @@ test "endpoint: a configuration nobody can work with is refused at the start" {
 
 // ── tokens ──────────────────────────────────────────────────────────────────
 
+test "endpoint: what a client sends with the token of a Retry is not counted as unproved, nor the refusal it hears" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    r.t.policy = wait;
+    const e = r.server();
+    _ = try r.t.connect(0, .{});
+    // Long enough for the client to send its second first datagram again.
+    try r.t.run(3 * second);
+    try testing.expectEqual(@as(u64, 1), e.stats().retries);
+    try testing.expectEqual(@as(u64, 1200), e.stats().unproved_octets_received);
+    const id: endpoint.WaitingId = .{ .index = 0, .generation = 0 };
+    try testing.expect(e.incoming(id).?.validated == .retry);
+    const sent = e.stats().unproved_octets_sent;
+    _ = e.refuse(r.t.now, id, &r.reply).?;
+    try testing.expectEqual(sent, e.stats().unproved_octets_sent);
+}
+
 test "endpoint: above the first limit a client comes in with a Retry only" {
     var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
     defer r.deinit();
@@ -431,6 +448,8 @@ test "endpoint: above the first limit a client comes in with a Retry only" {
     try r.t.run(second);
     try testing.expectEqual(End.done, r.t.ends.items[c]);
     try testing.expectEqual(@as(u64, 2), e.stats().retries);
+    // Unproved for good are the two datagrams that were answered with a Retry, and nothing of what came since.
+    try testing.expectEqual(@as(u64, 2400), e.stats().unproved_octets_received);
     // From another address that token says nothing.
     const sent = try r.initial(.{ .token = true });
     const o = r.hit(e, from(1), sent).?.reply;
@@ -496,6 +515,17 @@ test "endpoint: 0-RTT is found in a datagram as its connection reads it" {
         try testing.expectEqual(@as(u64, 1 + k), e.stats().dropped_early);
         try testing.expectEqual(@as(u64, 1 + k), c.stats.dropped_early);
     }
+}
+
+test "endpoint: a handshake is counted as established when it has come to its end, and only then" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    for (0..2) |_| _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    try testing.expectEqual(@as(u64, 2), e.stats().established);
+    _ = try e.accept(r.t.now, r.hit(e, from(1), try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 2), e.stats().established);
 }
 
 test "endpoint: a client is given a token that is like no other" {
@@ -696,7 +726,8 @@ test "endpoint: a server that lost its connections says so, and its clients beli
         c.keys.reset = &key;
         var r: Rig = try .init(.{ .server = c, .client_connection = .{ .idle_timeout_ms = 5000 } });
         defer r.deinit();
-        const n = try r.t.connect(0, .{ .rounds = 2, .pause = second });
+        // Of several streams: a packet no larger than a reset is not answered.
+        const n = try r.t.connect(0, .{ .streams = 4, .rounds = 2, .pause = second });
         try r.t.run(500 * ms);
         const w = r.t.server();
         w.close();
@@ -725,13 +756,11 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     // Too short to hold a connection ID, and too short to be answered.
     try testing.expect(r.hit(e, from(1), stray(&buf, "somebody")[0..8]) == null);
     try testing.expectEqual(@as(u64, 1), e.stats().dropped_malformed);
-    for ([_]usize{ 9, 21 }, 1..) |len, n| {
+    for ([_]usize{ 9, 21, 22, 42 }, 1..) |len, n| {
         try testing.expect(r.hit(e, from(1), stray(buf[0..len], "somebody")) == null);
         try testing.expectEqual(@as(u64, n), e.stats().dropped_unknown);
     }
-    var o = r.hit(e, from(1), stray(buf[0..22], "somebody")).?.reply;
-    try testing.expectEqual(@as(usize, 21), o.len);
-    o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
+    var o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
     try testing.expect(o.len < 43 and o.len >= 39);
     // What is in front of the token looks like nothing, and never twice the same.
     const noise = r.reply[1..23].*;
@@ -741,26 +770,80 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     var want: [16]u8 = undefined;
     token.reset(&want, &e.own_reset, "somebody");
     try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
-    // Without the fixed bit it is another protocol's.
+    // Without the fixed bit it is another protocol's, unless peers were told that they may clear it (RFC 9287): some do in all they send.
     const other = stray(buf[0..1200], "somebody");
     other[0] = 0x01;
+    const offered = r.t.server().cfg.connection;
+    var plain = offered.*;
+    plain.grease = false;
+    r.t.server().cfg.connection = &plain;
     try testing.expect(r.hit(e, from(1), other) == null);
-    try testing.expectEqual(@as(u64, 3), e.stats().dropped_unknown);
-    // Our own answer, sent back to us and so on: it comes to an end.
+    try testing.expectEqual(@as(u64, 5), e.stats().dropped_unknown);
+    r.t.server().cfg.connection = offered;
+    o = r.hit(e, from(1), other).?.reply;
+    try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
+    // Our own answer, sent back to us, is none.
+    r.t.now += second;
+    for (0..8) |_| {
+        o = r.hit(e, from(1), stray(buf[0..1200], "somebody")).?.reply;
+        var back: [endpoint.max_reply]u8 = r.reply;
+        try testing.expect(r.hit(e, from(1), back[0..o.len]) == null);
+    }
     r.t.now += second;
     var said: usize = 0;
-    while (true) : (said += 1) {
-        var back: [endpoint.max_reply]u8 = r.reply;
-        const x = r.hit(e, from(1), back[0..o.len]) orelse break;
-        try testing.expect(x.reply.len < o.len);
-        o = x.reply;
-        r.t.now += 10 * ms;
-    }
-    try testing.expect(said >= 18 and said <= 21);
-    r.t.now += second;
-    said = 0;
     for (0..100) |_| said += @intFromBool(r.hit(e, from(1), stray(buf[0..1200], "somebody")) != null);
     try testing.expectEqual(@as(usize, 10), said);
+}
+
+test "endpoint: a client that is through hears it when its server gave up before" {
+    // What it sends is lost until the time of the server's side is over. It sends nothing but Handshake packets then.
+    for ([_]u8{ 1, 2 }) |workers| {
+        var r: Rig = try .init(.{ .workers = workers });
+        defer r.deinit();
+        const n = try r.t.connect(0, .{});
+        const c = r.clientOf(n);
+        // Until the answer of the server is under way.
+        while (r.t.hosts[0].workers[0].e.stats().accepted + r.t.hosts[0].workers[workers - 1].e.stats().accepted == 0) try r.t.run(ms / 10);
+        r.t.o.loss = 1000;
+        try r.t.run(11 * second);
+        r.t.o.loss = 0;
+        try testing.expectEqual(End.running, r.t.ends.items[n]);
+        try testing.expect(c.state != .handshaking and !c.isOver());
+        const began = r.t.now;
+        while (r.t.ends.items[n] == .running) try r.t.run(100 * ms);
+        try testing.expectEqual(End.reset, r.t.ends.items[n]);
+        // With its next probe, not at the end of its idle timeout.
+        try testing.expect(r.t.now - began < 15 * second);
+    }
+}
+
+test "endpoint: a Handshake packet for nobody gets a reset, also when it was handed over, and no shorter one does" {
+    var r: Rig = try .init(.{ .workers = 2 });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    const name: [8]u8 = .{ w.cfg.cid_mask, 2, 3, 4, 5, 6, 7, 8 };
+    const Kind = enum { alone, handed, short, other_length, zero_rtt, handed_short, handed_other_length, at_client };
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("kind: {t}\n", .{kind});
+        const out = r.a[0..if (kind == .short or kind == .handed_short) 42 else 43];
+        @memset(out, 0);
+        const other = kind == .other_length or kind == .handed_other_length;
+        const x = try packet.writeLong(out, .{ .version = .v1, .type = if (kind == .zero_rtt) .zero_rtt else .handshake, .dcid = if (other) name[0..7] else &name, .scid = "", .pn = 0, .pn_len = 1 });
+        try packet.setLength(out, x, out.len - x.pn_offset - 1);
+        const handed = kind == .handed or kind == .handed_short or kind == .handed_other_length or kind == .at_client;
+        var b: endpoint.Batch = .{ .local = server_at, .remote = from(1), .bytes = out, .handed = handed };
+        // Only a server has given up on a client that is through.
+        const e = if (kind == .at_client) r.t.hosts[1].workers[0].e else w.e;
+        const o = e.receive(r.t.now, &b, &r.reply);
+        if (kind == .alone or kind == .handed) {
+            const said = o.?.reply;
+            try testing.expect(said.len < 43);
+            var want: [16]u8 = undefined;
+            token.reset(&want, w.e.resetKey(), &name);
+            try testing.expectEqualSlices(u8, &want, r.reply[said.len - 16 ..][0..16]);
+        } else try testing.expect(o == null);
+    }
+    try testing.expectEqual(@as(u64, 2), w.e.stats().resets);
 }
 
 test "endpoint: the reset of a peer finds its connection by token and address, before anything else" {
@@ -944,6 +1027,66 @@ test "endpoint: the token of a Retry is good at a worker that did not send it" {
     try testing.expectEqual(@as(u64, 1), one.retries + two.retries);
     try testing.expect(one.retries != one.accepted);
     try testing.expect(one.trials + two.trials >= 1);
+    // Handed over, it is counted once: by neither worker but for what was answered with the Retry.
+    try testing.expectEqual(@as(u64, 1200), one.unproved_octets_received + two.unproved_octets_received);
+}
+
+test "endpoint: copies of a first packet, some answered with a Retry and one accepted: the client gets in in every order" {
+    // A server that is slow finds the packet two or three times, and may stop asking for Retries in between. The copy it accepts
+    // then becomes a connection beside the client's own, which answers it as well.
+    for ([_]enum { copy_accepted, two_retries, second_retry_first, answer_overtakes_retry, copy_when_done }{ .copy_accepted, .two_retries, .second_retry_first, .answer_overtakes_retry, .copy_when_done }) |order| {
+        errdefer std.debug.print("order: {t}\n", .{order});
+        var check: endpoint.AddressCheck.Shared = .init(.{ .retry_from = 0 });
+        var config = base;
+        config.address_check = &check;
+        var r: Rig = try .init(.{ .server = config });
+        defer r.deinit();
+        const e = r.server();
+        const who = r.t.hosts[1].address;
+        const first: [1200]u8 = (try r.initial(.{ .octets = 5000 }))[0..1200].*;
+        const n = r.t.ends.items.len - 1;
+        var said: [2][endpoint.max_reply]u8 = undefined;
+        var retries: [2]quic.connection.Transmit = undefined;
+        for (&retries, &said) |*x, *bytes| {
+            x.* = r.hit(e, who, r.copy(&first)).?.reply;
+            bytes.* = r.reply;
+        }
+        const Send = struct {
+            fn retry(t: *Town, x: *const quic.connection.Transmit, bytes: []const u8) !void {
+                try t.send(x, bytes[0..x.len]);
+            }
+        };
+        switch (order) {
+            .copy_accepted => try Send.retry(r.t, &retries[0], &said[0]),
+            .two_retries => for (&retries, &said) |*x, *bytes| try Send.retry(r.t, x, bytes),
+            .second_retry_first => for ([_]usize{ 1, 0 }) |i| try Send.retry(r.t, &retries[i], &said[i]),
+            .answer_overtakes_retry => {},
+            .copy_when_done => {
+                try Send.retry(r.t, &retries[0], &said[0]);
+                try r.t.run(500 * ms);
+                try testing.expectEqual(End.done, r.t.ends.items[n]);
+            },
+        }
+        check.store(.{}, .monotonic);
+        try r.t.server().admit(r.hit(e, who, r.copy(&first)).?.incoming);
+        try r.t.server().turns();
+        if (order == .answer_overtakes_retry) {
+            try r.t.run(15 * ms);
+            try Send.retry(r.t, &retries[0], &said[0]);
+        }
+        try r.t.run(800 * ms);
+        // Before anybody had to send something twice.
+        try testing.expectEqual(End.done, r.t.ends.items[n]);
+        const overtook = order == .answer_overtakes_retry;
+        try testing.expectEqual(@as(u64, if (overtook) 1 else 2), e.stats().accepted);
+        try testing.expectEqual(@as(u64, @intFromBool(!overtook)), e.stats().retry_clients);
+        try testing.expectEqual(@as(u64, 1), e.stats().established);
+        try testing.expectEqual(@as(u32, @intFromBool(!overtook)), e.stats().half_open.handshakes);
+        // The other one never hears of anybody, and goes when its time is over.
+        try r.t.run(11 * second);
+        try testing.expectEqual(@as(u32, 0), e.stats().connections);
+        try testing.expectEqual(End.done, r.t.ends.items[n]);
+    }
 }
 
 test "endpoint: a new client is a new client, whatever worker its connection ID names" {
@@ -963,8 +1106,11 @@ test "endpoint: a new client is a new client, whatever worker its connection ID 
     try testing.expectEqual(@as(u64, 1), w.e.stats().trials);
     // One octet spoiled, and it is a packet of somebody the other worker may know.
     x[1100] ^= 1;
+    const counted = w.e.stats().unproved_octets_received;
     const o = r.hit(w.e, from(2), r.copy(&x)).?.other_worker;
     try testing.expectEqual(@as(u8, 1), o.worker);
+    // The other worker counts it, not this one too.
+    try testing.expectEqual(counted, w.e.stats().unproved_octets_received);
     try testing.expect(o.batch.handed and o.batch.bytes.len == 1200 and o.batch.at == 0);
     // As it came: the trial was made on a copy.
     try testing.expectEqualSlices(u8, &x, o.batch.bytes);
@@ -1083,13 +1229,34 @@ test "endpoint: how long an Initial may be that is tried, and one that is kept" 
         // The first is no packet: it has no Length. To the others nobody listens.
         try testing.expectEqual([2]u64{ @intFromBool(k == 0), @intFromBool(k != 0) }, [2]u64{ s.dropped_malformed - before.dropped_malformed, s.dropped_unknown - before.dropped_unknown });
     }
-    // A good Handshake packet for nobody.
+    // A good Handshake packet for nobody is answered, not dropped.
     @memset(&r.a, 0);
     const x = try packet.writeLong(&r.a, .{ .version = .v1, .type = .handshake, .dcid = names[1], .scid = "", .pn = 0, .pn_len = 1 });
     try packet.setLength(&r.a, x, 100);
     const known = e.stats().dropped_unknown;
-    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]) == null);
-    try testing.expectEqual(known + 1, e.stats().dropped_unknown);
+    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]).? == .reply);
+    try testing.expectEqual(known, e.stats().dropped_unknown);
+}
+
+test "endpoint: what is for a connection that is here or elsewhere is not counted as unproved" {
+    var r: Rig = try .init(.{ .workers = 2 });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    const e = w.e;
+    const other = r.t.hosts[0].workers[1].cfg.worker ^ w.cfg.cid_mask;
+    var name: [8]u8 = @splat(0x5a);
+    name[0] = other;
+    // A Handshake packet for a connection of the other worker.
+    @memset(&r.a, 0);
+    const x = try packet.writeLong(&r.a, .{ .version = .v1, .type = .handshake, .dcid = &name, .scid = "", .pn = 0, .pn_len = 1 });
+    try packet.setLength(&r.a, x, 100);
+    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]).? == .other_worker);
+    try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_received);
+    // A datagram too short to name any connection is counted.
+    @memset(r.a[0..5], 0x40);
+    try testing.expect(r.hit(e, from(1), r.a[0..5]) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_malformed);
+    try testing.expect(e.stats().unproved_octets_received > 0);
 }
 
 // ── connection IDs ──────────────────────────────────────────────────────────
@@ -1228,4 +1395,56 @@ test "endpoint: connect as long as there is room, and until the end" {
     try testing.expectEqual(@as(u32, 1), e.stats().connections);
     e.close(r.t.now, second, 0, "");
     try testing.expectError(error.Closing, r.t.connect(0, .{}));
+}
+
+test "endpoint: the octets of a first datagram that was junk stay in the figures" {
+    for ([_]u8{ 3, 1 }, [_]u64{ 1200, 1228 }) |factor, counted| {
+        var c = base;
+        c.unproved_factor = factor;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const e = r.server();
+        const bad = r.copy(try r.initial(.{}));
+        bad[600] ^= 1;
+        const id = r.hit(e, from(1), bad).?.incoming;
+        try testing.expectEqual(counted, e.stats().unproved_octets_received);
+        try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+        try testing.expectEqual(counted, e.stats().unproved_octets_received);
+        try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_sent);
+    }
+}
+
+test "endpoint: a factor that changes while a client waits leaves the figures right" {
+    var live: endpoint.AddressCheck.Shared = .init(.{ .unproved_factor = 1 });
+    var c = base;
+    c.address_check = &live;
+    var r: Rig = try .init(.{ .server = c });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const id = r.hit(e, from(1), r.copy(sent)).?.incoming;
+    live.store(.{}, .monotonic);
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    try testing.expectEqual(@as(u64, 1228 + 1200), e.stats().unproved_octets_received);
+    // The connection has the factor its client came in with.
+    const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expectEqual(@as(u64, 0), e.stats().unproved_octets_received);
+    try testing.expectEqual(@as(u64, 2 * 1228), e.get(h).?.stats.unproved_octets_received);
+}
+
+test "endpoint: no number of handshakes means that nobody is ever asked for a proof" {
+    // Half of those at which clients are not answered any more.
+    for ([_]u32{ 11, 10, 1 }, [_]usize{ 5, 5, 1 }) |drop, most| {
+        var c = base;
+        c.retry_from.handshakes = std.math.maxInt(u32);
+        c.drop_from.handshakes = drop;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const e = r.server();
+        const sent = try r.initial(.{});
+        for (0..most) |i| try testing.expect(r.hit(e, from(@intCast(i)), r.copy(sent)).? == .incoming);
+        const o = r.hit(e, from(100), r.copy(sent));
+        if (drop == 1) try testing.expect(o == null) else try testing.expect(o.? == .reply);
+        try testing.expectEqual(@as(u64, @intFromBool(drop != 1)), e.stats().retries);
+    }
 }

@@ -144,6 +144,8 @@ pub const Setup = struct {
     retry_hello: bool = false,
     /// Server: how many NEW_TOKEN frames, one after the handshake.
     new_token: bool = false,
+    /// Server: `tlsserver.Config.key_log`.
+    key_log: ?tlsserver.KeyLog = null,
     /// Server: `World.ck_away`.
     key_away: bool = false,
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
@@ -154,6 +156,10 @@ pub const Setup = struct {
     client_cid_len: u8 = 8,
     /// Client: stops the timer of RFC 9002 §6.2.2.1 as early as the RFC lets it, as others do.
     impatient: bool = false,
+    /// Server: `connection.Options.unproved_factor`.
+    unproved_factor: u8 = 3,
+    /// Server: the limit for addresses that proved nothing is taken away. A test has to find it out.
+    unlimited: bool = false,
     /// Server: the client comes back from our Retry.
     retry_scid: ?Cid = null,
     /// Server: a token has proved the address, as after a Retry.
@@ -240,6 +246,7 @@ pub const Subject = struct {
                 .alpn_protocols = &.{"sim"},
                 .random = w.csprng.random(),
                 .quic = &held.quic_cfg,
+                .key_log = setup.key_log,
                 .tickets = if (setup.tickets) &w.tickets else null,
                 .early_data = if (setup.early) &w.early else null,
                 .client_auth = if (setup.client_auth) &held.client_auth else null,
@@ -261,9 +268,11 @@ pub const Subject = struct {
             .original_dcid = original,
             .retry_scid = setup.retry_scid,
             .address_validated = setup.retry_scid != null or setup.proved,
+            .unproved_factor = setup.unproved_factor,
             .reset_token = if (s.side == .server) &token else null,
         });
         if (setup.impatient) c.recovery.patient = false;
+        if (setup.unlimited) c.path.trusted = true;
         return .{ .gpa = gpa, .c = c, .pool = pool, .held = held, .seed = s.seed, .begin = c.early == .offered };
     }
 
@@ -329,6 +338,8 @@ pub const Subject = struct {
             .signature_needed => return .signature_needed,
             .new_token => |t| return .{ .new_token = t },
             .path_changed => |a| return .{ .path_changed = a },
+            // The simulation's story does not send datagrams, and its clients are moved by a NAT only.
+            .datagram_room, .migrated => {},
         };
         return switch (s.c.event() orelse return null) {
             .early_data_rejected => .early_data_rejected,

@@ -220,6 +220,42 @@ test "an answer already finished is not taken back by the reset of the request b
     }
 }
 
+test "an answer handed over in pieces is the same on the wire as one in a piece" {
+    var body: [50_000]u8 = undefined;
+    for (&body, 0..) |*b, i| b.* = @truncate(i % 251);
+    const ends = [_]usize{ 1, 2012, 18_364, 34_716, 34_717, body.len };
+    inline for (both) |T| {
+        var config = quiet(T);
+        config.stream_buffer = 9000;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, .{}, config);
+        defer h.deinit();
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        var ids: [2]StreamId = undefined;
+        for (&ids, [_]bool{ false, true }) |*id, in_pieces| {
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            id.* = try rawRequest(T, &h, try message(&bytes, &get, null), true);
+            try s.sendHead(q, id.*, &ok, false, h.now);
+            var at: usize = 0;
+            var piece: usize = 0;
+            var calls: usize = 0;
+            while (at < body.len) : (calls += 1) {
+                if (calls == 1000) return error.PeerTakesNothing;
+                const to = if (in_pieces) ends[piece] else body.len;
+                at += try s.sendPart(q, id.*, body[at..to], body.len - to, to == body.len, h.now);
+                if (at == to) piece += 1 else try h.run();
+            }
+            try h.run();
+        }
+        const whole = h.raw(.client, ids[0]);
+        const pieces = h.raw(.client, ids[1]);
+        try testing.expect(whole.fin and pieces.fin and whole.octets.items.len > body.len);
+        try testing.expectEqualSlices(u8, whole.octets.items, pieces.octets.items);
+    }
+}
+
 test "one readBody takes the DATA frames that are there" {
     inline for (both) |T| {
         var config = quiet(T);
@@ -442,4 +478,187 @@ test "a PRIORITY_UPDATE of a request that was rejected is forgotten" {
         try testing.expectEqual(@as(?u62, code.request_rejected), h.raw(.client, id).reset);
         try testing.expectEqual(@as(usize, 0), h.ses(.server).updates.items.len);
     }
+}
+
+// ── HTTP datagrams (RFC 9297) ───────────────────────────────────────────────
+
+const chat_fields = [_]Field{ field(":method", "CONNECT"), field(":protocol", "chat"), field(":scheme", "https"), field(":authority", "a.example"), field(":path", "/c") };
+const datagram_limits: Limits = .{ .datagrams = true, .connect_protocol = true };
+
+/// A server with datagrams and a bare client whose SETTINGS are `settings`.
+fn datagramServer(h: *Harness(StreamsTransport), settings: []const u8) !void {
+    try h.init(gpa, .{ .client = null, .server = datagram_limits, .config = .{} });
+    errdefer h.deinit();
+    _ = try h.uni(.client, settings);
+    h.t(.server).datagram_max = 60;
+    try h.run();
+}
+
+/// SETTINGS_H3_DATAGRAM = 1, and none.
+const takes_datagrams = "\x00\x04\x02\x33\x01";
+const takes_none = "\x00\x04\x00";
+
+test "a datagram is bound to its request, and goes out behind the head of the response" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    // Quarter stream id 0: this request. 5: a stream that may yet be opened, so it is dropped.
+    q.datagrams_in = &.{ "\x00one", "\x05lost", "\x00", "\x00two" };
+    try h.run();
+    try testing.expectEqualStrings("one||two|", h.seen(.server, id).datagrams.items);
+    try testing.expectEqual(null, h.end(.server).closed);
+
+    try testing.expectError(error.InvalidMessage, s.sendDatagram(q, id, "early"));
+    try s.sendHead(q, id, &ok, false, h.now);
+    try testing.expectEqual(59, s.maxDatagramSize(q, id).?);
+    try s.sendDatagram(q, id, "pong");
+    try testing.expectEqualStrings("\x00pong", q.datagram_out[0..q.datagram_out_len]);
+    const long: [60]u8 = @splat('x');
+    try testing.expectError(error.TooLarge, s.sendDatagram(q, id, &long));
+    try testing.expectError(error.UnknownStream, s.sendDatagram(q, @fromBackingInt(16), "no"));
+}
+
+test "no datagram is sent to a peer that did not say it takes them" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_none);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try h.ses(.server).sendHead(h.t(.server), id, &ok, false, h.now);
+    try testing.expectError(error.Unsupported, h.ses(.server).sendDatagram(h.t(.server), id, "no"));
+    try testing.expectEqual(0, h.t(.server).datagrams_sent);
+}
+
+test "datagrams that break the rules: the connection or the request ends" {
+    for ([_]struct { datagram: []const u8, closes: u62 }{
+        // No room for the quarter stream id.
+        .{ .datagram = "", .closes = code.datagram_error },
+        // A quarter stream id of 100: more streams than the peer may open.
+        .{ .datagram = "\x40\x64", .closes = code.id_error },
+        // The largest quarter stream id there is, and the first number above it.
+        .{ .datagram = "\xcf\xff\xff\xff\xff\xff\xff\xff", .closes = code.id_error },
+        .{ .datagram = "\xd0\x00\x00\x00\x00\x00\x00\x00", .closes = code.datagram_error },
+        // The largest a varint holds is above the largest quarter stream id.
+        .{ .datagram = "\xff\xff\xff\xff\xff\xff\xff\xff", .closes = code.datagram_error },
+    }) |case| {
+        var h: Harness(StreamsTransport) = undefined;
+        try datagramServer(&h, takes_datagrams);
+        defer h.deinit();
+        const list: []const []const u8 = &.{case.datagram};
+        h.t(.server).datagrams_in = list;
+        try h.run();
+        try testing.expectEqual(case.closes, h.end(.server).code.?);
+    }
+    // A request with a method that gives a datagram no meaning.
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &post, null), false);
+    h.t(.server).datagrams_in = &.{"\x00stray"};
+    try h.run();
+    try testing.expectEqual(code.datagram_error, h.seen(.server, id).failed.?);
+    try testing.expectEqualStrings("", h.seen(.server, id).datagrams.items);
+    try testing.expectEqual(null, h.end(.server).closed);
+}
+
+test "a write that finds the peer's stop before its event tells it, also at the end of a stream" {
+    var h: Harness(StreamsTransport) = undefined;
+    try h.init(gpa, .{ .client = null, .server = .{}, .config = .{ .stream_buffer = 2048 } });
+    defer h.deinit();
+    _ = try h.uni(.client, takes_none);
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &get, null), true);
+    h.end(.client).deaf = true;
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    // More than there is credit for and the transport keeps: the rest waits in the session.
+    const long: [8000]u8 = @splat('x');
+    try s.sendHead(q, id, &(ok ++ .{field("x", &long)}), true, h.now);
+    try h.run();
+    h.t(.client).stopSending(id, code.request_cancelled);
+    for (0..20) |_| _ = h.pair.step();
+    // The stream is asked again, and what the transport says of the stop stays with it for now.
+    s.handle(q, .{ .writable = id }, h.now);
+    const event = s.next(q, h.now) orelse return error.NotTold;
+    try testing.expectEqual(id, event.stopped.id);
+    try testing.expectEqual(null, s.next(q, h.now));
+    // It comes to nothing then.
+    try h.run();
+    try testing.expectEqual(null, h.seen(.server, id).stopped);
+}
+
+test "no datagram goes out for a request that has none, is finished, was stopped or was refused" {
+    const refused = [_]Field{field(":status", "403")};
+    for ([_]enum { finished, stopped, no_connect, refused }{ .finished, .stopped, .no_connect, .refused }) |how| {
+        var h: Harness(StreamsTransport) = undefined;
+        try datagramServer(&h, takes_datagrams);
+        defer h.deinit();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try rawRequest(StreamsTransport, &h, try message(&bytes, if (how == .no_connect) &post else &chat_fields, null), false);
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        try s.sendHead(q, id, if (how == .refused) &refused else &ok, false, h.now);
+        switch (how) {
+            .finished => _ = try s.sendData(q, id, "", true, h.now),
+            .stopped => {
+                h.t(.client).stopSending(id, code.request_cancelled);
+                try h.run();
+            },
+            .no_connect, .refused => {},
+        }
+        const want: session.DatagramError = switch (how) {
+            .finished => error.Finished,
+            .stopped => error.Stopped,
+            .no_connect, .refused => error.InvalidMessage,
+        };
+        try testing.expectError(want, s.sendDatagram(q, id, "no"));
+        try testing.expectEqual(0, q.datagrams_sent);
+    }
+}
+
+test "a client sends no datagram for a CONNECT that was refused" {
+    for ([_][]const u8{ "200", "403" }) |status| {
+        var h: Harness(StreamsTransport) = undefined;
+        try h.init(gpa, .{ .client = datagram_limits, .server = datagram_limits, .config = .{} });
+        defer h.deinit();
+        h.t(.client).datagram_max = 60;
+        try h.run();
+        const s = h.ses(.client);
+        const id = try s.request(h.t(.client), &chat_fields, false, h.now);
+        try h.run();
+        try h.ses(.server).sendHead(h.t(.server), id, &.{field(":status", status)}, false, h.now);
+        try h.run();
+        if (status[0] == '2') try s.sendDatagram(h.t(.client), id, "yes") else try testing.expectError(error.InvalidMessage, s.sendDatagram(h.t(.client), id, "no"));
+    }
+}
+
+test "a datagram that is there before the head of its request is read is given to it, one after the request's end is not" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try h.open(.client, .bidi);
+    try h.write(.client, id, try message(&bytes, &chat_fields, null));
+    // The octets are at the server, and its session has not been asked yet.
+    for (0..20) |_| _ = h.pair.step();
+    h.t(.server).datagrams_in = &.{"\x00early"};
+    try h.run();
+    try testing.expectEqualStrings("early|", h.seen(.server, id).datagrams.items);
+    h.finish(.client, id);
+    try h.run();
+    try testing.expect(h.seen(.server, id).ended);
+    h.t(.server).datagrams_in = &.{"\x00late"};
+    try h.run();
+    try testing.expectEqualStrings("early|", h.seen(.server, id).datagrams.items);
 }

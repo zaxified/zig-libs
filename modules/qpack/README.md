@@ -4,12 +4,14 @@
 sans-I/O. std-only, no external dependencies.
 
 - **Decoder:** the static and dynamic table, the encoder stream in chunks of
-  any size, every field line representation, blocked streams with resume,
+  any size, a field section as its octets arrive (`sectionReader`), every
+  field line representation, blocked streams with resume,
   Section Acknowledgment, Stream Cancellation and Insert Count Increment.
 - **Encoder:** three policies (static table only; dynamic table without ever
   blocking a stream; dynamic table with blocking), Huffman coding when it is
   shorter, insertion and duplication, capacity changes, and it never evicts an
-  entry the decoder may still need.
+  entry the decoder may still need. `encodeSectionWith` keeps to the encoder
+  stream's flow-control credit and takes a per-field do-not-insert mark.
 - **Limits:** table capacity, blocked streams, decoded field section size
   (RFC 9114 4.2.2), octets held for blocked sections and queued for the decoder
   stream. Hostile input is an error, never a panic; errors map to the RFC's
@@ -29,12 +31,13 @@ The caller owns the QUIC streams. Each side of a connection has one `Encoder`
 |---|---|---|
 | your own SETTINGS to write | `Decoder.settings` | its two numbers, as SETTINGS |
 | the peer's SETTINGS | `Encoder.setPeerSettings` | the instructions, on your encoder stream |
-| header fields | `Encoder.encodeSection` | instructions on the encoder stream, the section in a HEADERS frame |
+| header fields | `Encoder.encodeSection` (or `encodeSectionWith`) | instructions on the encoder stream, the section in a HEADERS frame |
 | octets of the peer's encoder stream | `Decoder.feedEncoderStream`, then `try nextUnblocked` until null | — |
 | a HEADERS frame payload | `Decoder.decodeSection` (`.fields` or `.blocked`) | — |
+| a HEADERS frame in pieces | `Decoder.sectionReader(id, len)`, `feed` until `done`, `finish` | — |
 | after either of the two | `Decoder.writeDecoderStream` | its output, on your decoder stream |
 | octets of the peer's decoder stream | `Encoder.feedDecoderStream` | — |
-| a stream reset or abandoned | `Decoder.cancelStream` | (queued for `writeDecoderStream`) |
+| a stream reset or abandoned | `Decoder.cancelStream` (also cancels an open reader) | (queued for `writeDecoderStream`) |
 
 Advertise what `Decoder.settings` returns, not the values you passed: the
 options are clamped, and both ends count in the advertised capacity. With
@@ -49,15 +52,15 @@ A whole exchange, built by `zig build check-examples`:
 Against [ls-qpack](https://github.com/litespeedtech/ls-qpack) 2.7.1 (C) over
 the request and response sets of the
 [QPACK interop corpus](https://github.com/qpackers/qifs), `zig build
-bench-qpack`, user-mode cycles, ours / ls-qpack, three runs (2026-12-23,
+bench-qpack`, user-mode cycles, ours / ls-qpack, three runs (2026-12-27,
 i7-7920HQ):
 
 | | requests | responses |
 |---|--:|--:|
-| encode, static table only | 1.17× | 1.31× |
-| encode, 4 KiB table | 0.69× | 0.69× |
-| decode, static table only | 1.34× | 1.19× |
-| decode, 4 KiB table | 1.34× | 1.08× |
+| encode, static table only | 0.76× | 0.83× |
+| encode, 4 KiB table | 0.46× | 0.41× |
+| decode, static table only | 0.91× | 0.89× |
+| decode, 4 KiB table | 0.91× | 0.87× |
 
 Octets sent over names plus values, ours / ls-qpack: static 0.647 / 0.646 and
 0.616 / 0.616; with a 4 KiB table 0.231 / 0.232 and 0.162 / 0.152.

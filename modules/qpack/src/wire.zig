@@ -47,6 +47,11 @@ pub const max_int_len = 10;
 
 /// Encode `value` (<= `max_int`) with `flags` in the bits above the prefix.
 pub fn encodeInt(out: *[max_int_len]u8, flags: u8, prefix_bits: u4, value: u64) usize {
+    return writeInt(out, flags, prefix_bits, value);
+}
+
+/// `encodeInt` into a slice that has room for this value (`intLen`).
+fn writeInt(out: []u8, flags: u8, prefix_bits: u4, value: u64) usize {
     const mask: u64 = (@as(u64, 1) << @intCast(prefix_bits)) - 1;
     if (value < mask) {
         out[0] = flags | @as(u8, @intCast(value));
@@ -63,6 +68,16 @@ pub fn encodeInt(out: *[max_int_len]u8, flags: u8, prefix_bits: u4, value: u64) 
     return n + 1;
 }
 
+/// Octets `encodeInt` writes for `value`.
+fn intLen(prefix_bits: u4, value: u64) usize {
+    const mask: u64 = (@as(u64, 1) << @intCast(prefix_bits)) - 1;
+    if (value < mask) return 1;
+    var v = value - mask;
+    var n: usize = 2;
+    while (v >= 0x80) : (n += 1) v >>= 7;
+    return n;
+}
+
 pub fn appendInt(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -70,9 +85,8 @@ pub fn appendInt(
     prefix_bits: u4,
     value: u64,
 ) std.mem.Allocator.Error!void {
-    var tmp: [max_int_len]u8 = undefined;
-    const n = encodeInt(&tmp, flags, prefix_bits, value);
-    try out.appendSlice(gpa, tmp[0..n]);
+    try out.ensureUnusedCapacity(gpa, max_int_len);
+    out.items.len += encodeInt(out.unusedCapacitySlice()[0..max_int_len], flags, prefix_bits, value);
 }
 
 pub const HuffmanMode = enum {
@@ -94,18 +108,26 @@ pub fn appendString(
 ) std.mem.Allocator.Error!void {
     const h: u8 = @as(u8, 1) << @intCast(prefix_bits);
     if (mode == .auto) {
-        const hlen = huffman.encodedLen(s);
+        // The coded string goes behind a length of the size that the raw one
+        // would need, which is the largest it may have; a shorter length moves it.
+        const head = intLen(prefix_bits, s.len);
+        try out.ensureUnusedCapacity(gpa, head +| s.len +| huffman_slack);
+        const space = out.unusedCapacitySlice();
+        const hlen = huffman.encode(space[head..][0 .. s.len + huffman_slack], s) orelse std.math.maxInt(usize);
         if (hlen <= s.len) {
-            try appendInt(gpa, out, flags | h, prefix_bits, hlen);
-            try out.ensureUnusedCapacity(gpa, hlen);
-            huffman.encode(out.unusedCapacitySlice()[0..hlen], s);
-            out.items.len += hlen;
+            const actual = intLen(prefix_bits, hlen);
+            if (actual != head) std.mem.copyForwards(u8, space[actual..][0..hlen], space[head..][0..hlen]);
+            out.items.len += writeInt(space, flags | h, prefix_bits, hlen) + hlen;
             return;
         }
     }
     try appendInt(gpa, out, flags, prefix_bits, s.len);
     try out.appendSlice(gpa, s);
 }
+
+/// Octets past the longest coded string worth keeping that let the coder
+/// write whole words to its end.
+const huffman_slack = 8;
 
 /// A string literal's head, before its octets are touched.
 pub const StringHead = struct {
@@ -154,4 +176,29 @@ test "prefix integers: overflow is refused" {
     const long = [_]u8{0xff} ++ @as([9]u8, @splat(0x80)) ++ [_]u8{0x00};
     try testing.expectError(error.IntegerOverflow, decodeInt(&long, 8));
     try testing.expectError(error.IntegerOverflow, decodeInt(&([_]u8{0xff} ++ @as([9]u8, @splat(0xff))), 8));
+}
+
+test "a coded string whose length takes fewer octets than the raw one's" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var text: [400]u8 = undefined;
+    for (&text, 0..) |*c, i| c.* = "etaoinshr0123xyz"[i * 7 % 16];
+    var moved: usize = 0;
+    for ([_]u4{ 3, 5, 7 }) |prefix| for (0..text.len + 1) |len| {
+        // In front of the string something that must stay.
+        out.clearRetainingCapacity();
+        try out.append(gpa, 0x5a);
+        try appendString(gpa, &out, 0x00, prefix, text[0..len], .auto);
+        try testing.expectEqual(@as(u8, 0x5a), out.items[0]);
+        const head = try decodeStringHead(out.items[1..], prefix);
+        try testing.expect(head.huffman);
+        try testing.expectEqual(out.items.len - 1, head.head_len + head.len);
+        try testing.expectEqual(head.head_len, intLen(prefix, head.len)); // the shortest form
+        moved += @intFromBool(head.head_len != intLen(prefix, len));
+        var plain: [text.len]u8 = undefined;
+        const n = try huffman.decode(&plain, out.items[1 + head.head_len ..]);
+        try testing.expectEqualSlices(u8, text[0..len], plain[0..n]);
+    };
+    try testing.expect(moved != 0);
 }

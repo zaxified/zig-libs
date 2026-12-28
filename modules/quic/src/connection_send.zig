@@ -17,6 +17,8 @@ const recovery_mod = @import("recovery.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const mtu = @import("connection_mtu.zig");
+const varint = @import("varint.zig");
+const qlog = @import("qlog.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 
@@ -25,10 +27,10 @@ const tag_len = quic_crypto.Suite.tag_length;
 const min_padded = 1200;
 /// With less room no further packet is begun in a datagram.
 const min_room = 128;
-/// The smallest datagrams for an address that is not proved and has not paid for a full one: three
-/// times the smallest packet of a client pays for the first, a PATH_CHALLENGE fits into the second.
+/// The smallest datagram of a handshake for an address that is not proved and has not paid for a full one: three
+/// times the smallest packet of a client pays for it. After the handshake it is one that a PATH_CHALLENGE fits
+/// into, `paths.askSize`.
 const min_handshake = 100;
-const min_one_rtt = paths.challenge_size;
 /// So little missing from a full datagram is filled up when more is to come: the batch can go on.
 const small_rest = 64;
 /// So many packets with nothing but an ACK, then one with a PING: a pure receiver would never learn
@@ -36,6 +38,7 @@ const small_rest = 64;
 const silent_most = 16;
 
 pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Transmit {
+    if (c.isOver()) c.tlsOver();
     if (max_datagrams == 0) return null;
     switch (c.state) {
         .finished, .draining => return null,
@@ -54,6 +57,7 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
     // Less room makes smaller datagrams, never none while there is any for the smallest.
     const size: usize = @min(c.max_datagram, out.len);
     if (size < min_padded) return null;
+    c.transmit_room = @intCast(@min(out.len, std.math.maxInt(u16)));
     const ecn = c.recovery.ecnToSend();
     var len: usize = 0;
     var n: u16 = 0;
@@ -62,7 +66,7 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
         // A fault: what is in this datagram never leaves, as if it were lost.
         if (d == 0) break;
         // At once: the next one of the batch has only the rest of what an unproved address may get.
-        c.path.count(d);
+        c.path.count(c, d);
         len += d;
         n += 1;
         if (d != size) break;
@@ -126,6 +130,7 @@ const Builder = struct {
         }
         if (o.level != .application) packet.setLength(buf, o.head, o.payload + tag_len) catch return c.fail(.internal_error, null);
         const record = if (o.own.isEmpty()) o.own.stream else c.addOwn(o.own) catch return c.fail(.internal_error, null);
+        if (c.config.qlog) |*sink| tellSent(c, sink, o.level, o.pn, buf, o.head, o.payload);
         const n = c.keys.seal(o.level, buf, o.head, o.payload, o.pn) catch return c.fail(.internal_error, null);
         const space = o.level.space();
         c.recovery.packetSent(c.gpa, c.now, space, .{
@@ -152,17 +157,29 @@ const Builder = struct {
     }
 };
 
+/// Before the packet is protected, while its frames can be read.
+fn tellSent(c: *const Connection, sink: *const qlog.Sink, level: Level, pn: u62, buf: []const u8, head: packet.Written, payload: usize) void {
+    const kind: qlog.PacketType = switch (level) {
+        .initial => .initial,
+        .early => .zero_rtt,
+        .handshake => .handshake,
+        .application => .one_rtt,
+    };
+    qlog.tellPacket(sink, &c.qlogOrigin(), true, kind, pn, head.len + payload + tag_len, buf[head.len..][0..payload]);
+}
+
 /// Fills one datagram and returns its length, 0 when nothing goes out.
 fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
     const all = c.path.budget();
     // Where the connection began, a server's Initial packets have to be padded; after the handshake it is an address like any.
-    const least_budget: u64 = if (c.state != .handshaking) min_one_rtt else if (c.path.began) min_padded else min_handshake;
+    const ask_size: u64 = if (c.path.validated) paths.challenge_size else paths.askSizeHere(c);
+    const least_budget: u64 = if (c.state != .handshaking) ask_size else if (c.path.began) min_padded else min_handshake;
     // Too much is under way for the challenge that is due (`paths.urge`): it goes with the next probe.
     const permit: ?bool = if (c.path.ask and c.probes[@backingInt(recovery_mod.Space.application)] == 0) c.recovery.mayTransmit(c.now) == .octets else null;
     const withheld = permit != null and !permit.?;
     // What the next challenges need stays, or one lost datagram is the end of an address whose peer waits in silence.
     // So would an ACK be, sent before the first one: three times the smallest packet pays for little more than that.
-    const kept = min_one_rtt * (@as(u64, paths.challengesLeft(c)) + @intFromBool(withheld));
+    const kept = paths.askReserve(c) * (@as(u64, paths.challengesLeft(c)) + @intFromBool(withheld));
     const budget = if (c.path.ask and !withheld) @max(@min(all, least_budget), all -| kept) else all -| kept;
     if (budget < least_budget) {
         // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it. While there is enough for
@@ -193,10 +210,10 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
         if (o.level == .handshake) handshake_sent = true;
         // §14.1: a client's Initial always, a server's when it wants an ACK.
         if (o.level == .initial and (c.side == .client or o.eliciting)) b.pad = true;
-        if (o.level == .initial and o.eliciting and !c.path.began) paths.helloSent(c);
+        if (o.level == .initial and o.eliciting and !c.path.began) c.hello_moved = true;
     }
     const at = b.end();
-    const least: usize = if (b.pad) @min(min_padded, b.buf.len) else if (whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
+    const least: usize = if (b.pad) @min(min_padded, b.buf.len) else if (whole.len - at <= small_rest and b.buf.len == whole.len and (c.streams.wantsWrite() or c.datagram_out.len() != 0)) whole.len else 0;
     b.seal(least);
     if (c.isOver()) return 0;
     if (c.path.asked != asked) paths.challenged(c, b.pos);
@@ -242,7 +259,12 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
 
     if (reads and c.recovery.ackPending(space)) {
         // Something is left for a PING, and for what a small datagram was begun for.
-        const rest: usize = if (level == .application and (c.path.ask or c.path.answer != null)) 19 else 1;
+        var rest: usize = if (level == .application and (c.path.ask or c.path.answer != null)) 19 else 1;
+        // An ACK that is not due yet leaves the room of the datagram that waits, or with a peer that keeps
+        // sending one as large as the packet would never fit.
+        if (level == .application and !ack_due) if (c.datagram_out.front()) |d| {
+            rest = @max(rest, datagramFrameLen(d.bytes.len));
+        };
         if (c.recovery.writeAck(c.now, space, payload[0..payload.len -| rest])) |w| {
             o.payload = w.len;
             o.acked = w.largest;
@@ -254,10 +276,16 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         if (level != .early) crypto(c, &o, payload, space);
         if (level == .application) ownFrames(b, &o, payload);
         if (level == .application or level == .early) {
-            const w = try c.streams.writeFrames(payload[o.payload..], c.now, c.recovery.path().rtt.smoothed);
+            // When both wait they take turns, so that neither is left out for good.
+            const datagrams_first = c.datagram_out.len() != 0 and (!c.datagram_turn or !c.streams.wantsWrite());
+            if (datagrams_first) datagramFrames(c, &o, payload, level);
+            // Inline (only tests call it elsewhere): the result comes back in registers, not through memory just written.
+            const w = try @call(.always_inline, @TypeOf(c.streams).writeFrames, .{ &c.streams, payload[o.payload..], c.now, c.recovery.path().rtt.smoothed });
             o.payload += w.len;
             o.own.stream = w.record;
             if (w.len != 0) o.eliciting = true;
+            if (!datagrams_first) datagramFrames(c, &o, payload, level);
+            c.datagram_turn = datagrams_first;
         }
     }
     // A client's probe says always that it is where it comes from: what it repeats may be nothing but
@@ -288,7 +316,7 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
 /// Is there anything for a packet of this level but an ACK?
 fn hasData(c: *Connection, level: Level) bool {
     if (hasOwn(c, level)) return true;
-    return (level == .early or level == .application) and c.streams.wantsWrite();
+    return (level == .early or level == .application) and (c.streams.wantsWrite() or c.datagram_out.len() != 0);
 }
 
 /// The part of it that is not of the streams.
@@ -312,7 +340,7 @@ fn writeHeaderTo(c: *Connection, dcid: []const u8, buf: []u8, level: Level, pn: 
         .dcid = dcid,
         .pn = pn,
         .pn_len = pn_len,
-        .spin = c.spin,
+        .spin = spinOf(c, dcid),
         .key_phase = c.keys.write_phase != 0,
         .fixed_bit = fixed_bit,
     }) catch null;
@@ -331,6 +359,12 @@ fn writeHeaderTo(c: *Connection, dcid: []const u8, buf: []u8, level: Level, pn: 
         .pn_len = pn_len,
         .fixed_bit = fixed_bit,
     }) catch null;
+}
+
+/// The spin bit does not spin here. It is then a random value for each connection ID (RFC 9000 §17.4), or it
+/// would tell an observer that two IDs are one connection.
+pub fn spinOf(c: *const Connection, dcid: []const u8) bool {
+    return c.spin != (std.hash.Wyhash.hash(c.spin_salt, dcid) & 1 != 0);
 }
 
 fn crypto(c: *Connection, o: *Open, payload: []u8, space: recovery_mod.Space) void {
@@ -388,6 +422,55 @@ fn ownFrames(b: *Builder, o: *Open, payload: []u8) void {
     }
 }
 
+/// The octets a DATAGRAM frame with a Length field takes.
+fn datagramFrameLen(n: usize) usize {
+    return 1 + varint.len(@intCast(n)) + n;
+}
+
+/// The largest payload for a packet of `level` that has nothing else, on the path in use, for a peer that
+/// takes frames of `peer` octets.
+fn datagramRoom(c: *const Connection, level: Level) usize {
+    const dcid = c.remote_ids.slots[c.remote_ids.current].cid.len;
+    // First octet and the longest packet number; a long header also has a version, two connection IDs with
+    // their lengths, and two octets of Length.
+    const head: usize = if (level == .application) 1 + dcid + 4 else 1 + 4 + 1 + dcid + 1 + c.local_cid.len + 2 + 4;
+    const space = @as(usize, @min(c.max_datagram, c.transmit_room)) -| (head + tag_len);
+    const limit: usize = @intCast(@min(c.peer_datagram, space));
+    // The type, and the Length of what is left.
+    var n = limit -| 2;
+    while (n != 0 and datagramFrameLen(n) > limit) n -= 1;
+    return n;
+}
+
+pub fn maxDatagramPayload(c: *const Connection) usize {
+    return datagramRoom(c, if (c.keys.has(.write, .application)) .application else .early);
+}
+
+/// As many of the waiting datagrams as fit behind what the packet has. They are never sent again, so the
+/// packet's record does not know them.
+fn datagramFrames(c: *Connection, o: *Open, payload: []u8, level: Level) void {
+    while (c.datagram_out.front()) |item| {
+        const data = item.bytes;
+        const dropped = data.len > datagramRoom(c, level);
+        if (dropped) {
+            // The path or the caller's buffer has become smaller, or the peer's connection ID longer: it
+            // would wait for ever, and everything behind it.
+            _ = c.datagram_out.dropOldest(c.gpa);
+            c.stats.datagrams_dropped_send += 1;
+        } else {
+            if (datagramFrameLen(data.len) > payload.len - o.payload) return;
+            if (!put(o, payload, .{ .datagram = .{ .data = data } })) return;
+            _ = c.datagram_out.dropOldest(c.gpa);
+            c.stats.datagram_frames_sent += 1;
+        }
+        if (c.datagram_blocked and c.datagram_out.fits(c.config.datagrams.send, 0)) {
+            c.datagram_blocked = false;
+            c.notices.datagram_room = true;
+            if (dropped) c.datagram_room_unseen = true;
+        }
+    }
+}
+
 fn put(o: *Open, payload: []u8, f: frame.Frame) bool {
     const n = f.write(payload[o.payload..]) catch return false;
     o.payload += n;
@@ -401,7 +484,9 @@ fn put(o: *Open, payload: []u8, f: frame.Frame) bool {
 fn aside(c: *Connection, p: *paths.Path, out: []u8) ?connection.Transmit {
     if ((p.answer == null and !p.ask) or c.state != .confirmed) return null;
     const size: usize = @intCast(@min(min_padded, out.len, p.budget()));
-    if (size < min_one_rtt) return null;
+    const dcid = c.remote_ids.cidOf(p.theirs) orelse return null;
+    const least = paths.askSize(c, p, dcid.len);
+    if (size < least) return null;
     const space: recovery_mod.Space = .application;
     updateKeys(c);
     if (c.keys.writeUsedUp(.application)) {
@@ -409,19 +494,19 @@ fn aside(c: *Connection, p: *paths.Path, out: []u8) ?connection.Transmit {
         return null;
     }
     const pn = c.recovery.nextPacketNumber(space) catch return null;
-    const dcid = c.remote_ids.cidOf(p.theirs) orelse return null;
     const buf = out[0..size];
     const head = writeHeaderTo(c, dcid.slice(), buf, .application, pn, c.recovery.largestAcked(space)) orelse return null;
     const payload = buf[head.len .. size - tag_len];
     var n: usize = 0;
-    // Room for both: `min_one_rtt`.
+    // Room for one of them, the answer first; the other waits for more octets from there.
     if (p.answer) |data| n += (frame.Frame{ .path_response = data }).write(payload) catch return null;
-    if (p.ask) n += (frame.Frame{ .path_challenge = paths.nextChallenge(c, p) }).write(payload[n..]) catch return null;
+    if (p.ask and payload.len - n >= 9) n += (frame.Frame{ .path_challenge = paths.nextChallenge(c, p) }).write(payload[n..]) catch return null;
     @memset(payload[n..], 0);
+    if (c.config.qlog) |*sink| tellSent(c, sink, .application, pn, buf, head, payload.len);
     const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
     c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = false, .record = .empty }) catch return null;
     p.answer = null;
-    p.count(len);
+    p.count(c, len);
     c.stats.packets_sent += 1;
     return give(c, p, .not_ect, len, len, 1);
 }
@@ -438,10 +523,11 @@ fn search(c: *Connection, buf: []u8) ?connection.Transmit {
     const payload = buf[head.len .. buf.len - tag_len];
     @memset(payload, 0);
     _ = (@as(frame.Frame, .ping)).write(payload) catch return null;
+    if (c.config.qlog) |*sink| tellSent(c, sink, .application, pn, buf, head, payload.len);
     const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
     c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = true, .mtu_probe = true, .record = .empty }) catch return null;
     mtu.sent(c, @intCast(len), pn);
-    c.path.count(len);
+    c.path.count(c, len);
     c.stats.packets_sent += 1;
     return give(c, &c.path, .not_ect, len, len, 1);
 }
@@ -493,6 +579,7 @@ fn closing(c: *Connection, out: []u8) ?connection.Transmit {
         @memset(payload[n..][0..fill], 0);
         n += fill;
         if (level != .application) packet.setLength(buf, head, n + tag_len) catch continue;
+        if (c.config.qlog) |*sink| tellSent(c, sink, level, pn, buf, head, n);
         const len = c.keys.seal(level, buf, head, n, pn) catch continue;
         // Not followed: nobody answers it, and it must not need memory.
         c.recovery.packetSent(c.gpa, c.now, level.space(), .{
@@ -506,6 +593,6 @@ fn closing(c: *Connection, out: []u8) ?connection.Transmit {
     }
     if (pos == 0) return null;
     c.close_owed = false;
-    c.path.count(pos);
+    c.path.count(c, pos);
     return give(c, &c.path, .not_ect, pos, pos, 1);
 }

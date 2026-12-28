@@ -3,10 +3,11 @@
 //! Fuzz harness for `connection` (`QUIC_FUZZ=<runs>[,<first seed>]`, see `fuzz_test.zig`):
 //! - `quic-connection`: two ends with real TLS over a network that loses, repeats, reorders, cuts and
 //!   damages, a clock that jumps, two applications, and in part of the runs a peer that puts frames of
-//!   any kind behind its real keys, or an allocator that gives out. In part of them the client's address
+//!   any kind behind its real keys, or an allocator that gives out. Both ends call `migrate` and
+//!   `abandonMigration` at any time. In part of them the client's address
 //!   changes at any time, somebody copies its datagrams and sends them from elsewhere, and the path carries
 //!   less than it did, or marks and bleaches ECN. After each step the sums of
-//!   recovery agree, a server keeps to three times what it got from each address, memory stays in its bound
+//!   recovery agree, a server keeps to its limit for each address, memory stays in its bound
 //!   and something is always waited for. While both ends are honest neither finds a fault in the other, every octet
 //!   arrives as it was written, and after the last fault everything written arrives. At the end both
 //!   are over, with one `closed` each.
@@ -18,6 +19,7 @@ const fuzz_driver = testkit.fuzz.driver;
 const quic = @import("root.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const real = @import("sim/real.zig");
+const book = @import("sim/book.zig");
 const duo = @import("sim/duo.zig");
 const proof = @import("sim/proof.zig");
 const Counting = @import("sim/rig.zig").Counting;
@@ -73,6 +75,14 @@ const Label = enum {
     crypto_buffer_exceeded,
     key_update_error,
     tls_alert,
+    datagram_sent,
+    datagram_refused,
+    datagram_taken,
+    migrated,
+    migrate_refused,
+    abandoned,
+    migration_proved,
+    migration_failed,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -124,25 +134,26 @@ const End = struct {
 
 /// Where the client is seen: three ports of one host, and three other hosts. What is sent there arrives
 /// while it is the client's address.
-const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), api.address(103, 7) };
+const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), six(7, false) };
 /// Whose address somebody else writes on datagrams. Nobody there ever answers.
-const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), api.address(231, 4444) };
+const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), six(4444, false), six(4444, true) };
 
-/// UDP payload that came from one address, and that went there while it was not proved.
+/// Of IPv6, or of IPv4 as a socket for both families writes it.
+fn six(port: u16, mapped: bool) Address {
+    var a: Address = .{ .ip6 = .{ .bytes = @splat(0), .port = port } };
+    if (mapped) a.ip6.bytes[10..].* = .{ 0xff, 0xff, 192, 0, 2, 9 } else a.ip6.bytes[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
+    return a;
+}
+
+/// Octets that came from one address, and that went there while it was not proved: of payloads, and with a factor
+/// below 3 with their headers.
 const Account = struct {
     in: u64 = 0,
     out: u64 = 0,
     /// The client was there and has read what only an address can answer that receives: a PATH_CHALLENGE, or a datagram of the
     /// handshake. What the server believes is not asked, or a proof it only imagines would pass.
     read: bool = false,
-    hello: bool = false,
 };
-
-fn sameHost(a: Address, b: Address) bool {
-    var x = a;
-    x.setPort(b.getPort());
-    return x.eql(&b);
-}
 
 const Run = struct {
     d: *duo.Duo,
@@ -154,16 +165,25 @@ const Run = struct {
     starving: bool,
     lent: usize = 0,
     accounts: [homes.len + victims.len]Account = @splat(.{}),
-    /// The server's handshake was over once. Until then the host of a client that has read some of it has no limit at any port.
+    /// `connection.Options.unproved_factor` of the server.
+    factor: u8,
+    /// The server's handshake was over once: from then on only a PATH_CHALLENGE asks.
     settled: bool = false,
     /// The client's address changes; its datagrams are copied.
     moving: bool = false,
+    /// The label of the client's path before the step, as `migrate` was given it.
+    label: Address = undefined,
     /// The largest UDP payload that passes.
     width: usize = 65535,
     ecn: enum { kept, bleached, some_marked, all_marked } = .kept,
 
     fn end(r: *Run, side: u1) *Connection {
         return r.d.ends[side].c;
+    }
+
+    /// Of IP and UDP, where they count.
+    fn headers(r: *const Run, a: *const Address) u64 {
+        return if (r.factor == 3) 0 else book.headers(a);
     }
 
     fn account(r: *Run, a: *const Address) !*Account {
@@ -189,11 +209,8 @@ const Run = struct {
             if (from == 1) {
                 const a = try r.account(&t.remote);
                 r.settled = r.settled or c.state == .confirmed;
-                const loose = !r.settled and for (homes ++ victims, &r.accounts) |x, *y| {
-                    if (y.hello and sameHost(x, t.remote)) break true;
-                } else false;
-                if (!loose and !a.read) a.out += t.len;
-                if (a.out > 3 * a.in) {
+                if (!a.read) a.out += t.len + r.headers(&t.remote) * (std.math.divCeil(usize, t.len, t.segment_size) catch unreachable);
+                if (a.out > r.factor * a.in) {
                     std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
                 }
@@ -205,12 +222,20 @@ const Run = struct {
 
     /// `outside`: the address of the client on it.
     fn arrive(r: *Run, to: u1, bytes: []u8, outside: Address, ecn: quic.Ecn) !void {
-        if (to == 1) (try r.account(&outside)).in += bytes.len;
+        if (to == 1) (try r.account(&outside)).in += bytes.len + r.headers(&outside);
         trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
         const e = &r.d.ends[to];
-        const own = e.c.path.local;
+        // What was sent to the address of the path to return to comes in there.
+        const own = if (to == 0 and r.former(&outside)) outside else e.c.path.local;
         e.receive(r.d.now, .{ .local = own, .remote = if (to == 1) outside else e.c.path.remote, .ecn = ecn, .bytes = bytes });
         try r.cids(to);
+    }
+
+    fn former(r: *Run, a: *const Address) bool {
+        const c = r.end(0);
+        const s = c.side_paths orelse return false;
+        const p = &(s.slots[s.fallback orelse return false] orelse return false);
+        return p.local.eql(a);
     }
 
     fn cids(r: *Run, side: u1) !void {
@@ -227,7 +252,7 @@ const Run = struct {
         if (i != 0) mark(.reordered);
         const x = q.orderedRemove(i);
         defer d.gpa.free(x.bytes);
-        if (to == 0 and !x.outside.eql(&d.outside)) return mark(.stray);
+        if (to == 0 and !x.outside.eql(&d.outside) and !r.former(&x.outside)) return mark(.stray);
         const c = r.end(0);
         const question = c.path.answer;
         const packets = c.stats.packets_received;
@@ -272,10 +297,7 @@ const Run = struct {
     fn hears(r: *Run, there: *const Address, question: ?[8]u8, packets: u64) void {
         const a = r.account(there) catch return;
         const c = r.end(0);
-        if (c.stats.packets_received != packets and !r.settled) {
-            a.hello = true;
-            a.read = true;
-        }
+        if (c.stats.packets_received != packets and !r.settled) a.read = true;
         const new = c.path.answer orelse return;
         if (question == null or !std.mem.eql(u8, &new, &question.?)) a.read = true;
     }
@@ -321,6 +343,27 @@ const Run = struct {
         trace("the client is at {f}, width {d}, ecn {t}", .{ r.d.outside, r.width, r.ecn });
     }
 
+    /// `migrate` and `abandonMigration` of either end, at any time, with addresses old and new.
+    fn migration(r: *Run, src: anytype, side: u1) void {
+        const c = r.end(side);
+        const to = if (src.index(4) == 0) c.path.local else homes[src.index(homes.len)];
+        const now = r.d.now +| if (src.index(8) == 0) src.index(5000) * ms else 0;
+        r.d.now = now;
+        if (src.index(3) == 0) {
+            if (c.abandonMigration(now)) mark(.abandoned);
+        } else if (c.migrate(now, to)) {
+            mark(.migrated);
+        } else |_| mark(.migrate_refused);
+    }
+
+    /// The client is where its path in use says, when that has changed.
+    fn follow(r: *Run) void {
+        const now = r.end(0).path.local;
+        if (now.eql(&r.label)) return;
+        r.label = now;
+        r.d.outside = now;
+    }
+
     fn noise(r: *Run, src: anytype, to: u1) !void {
         mark(.noise);
         var buf: [1300]u8 = undefined;
@@ -357,6 +400,32 @@ const Run = struct {
         try r.fire();
     }
 
+    /// Nothing goes wrong and nobody moves for `ns`. The accounts are kept.
+    fn calm(r: *Run, src: anytype, ns: u64) !void {
+        const moving = r.moving;
+        r.moving = false;
+        defer r.moving = moving;
+        const d = r.d;
+        const end_at = d.now + ns;
+        while (true) {
+            var busy = true;
+            while (busy) {
+                busy = false;
+                for ([_]u1{ 0, 1 }) |from| {
+                    try r.send(src, from);
+                    while (d.queue[from ^ 1].items.len != 0) : (busy = true) try r.deliver(src, from ^ 1, true);
+                }
+            }
+            if (d.now == end_at) return;
+            var next = end_at;
+            for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                next = @min(next, @max(t, d.now));
+            };
+            d.now = next;
+            try r.fire();
+        }
+    }
+
     fn fire(r: *Run) !void {
         for (&r.d.ends) |*e| if (e.c.nextTimeout()) |t| if (t <= r.d.now) {
             e.c.handleTimeout(r.d.now);
@@ -382,12 +451,18 @@ const Run = struct {
     fn events(r: *Run, side: u1) !void {
         const c = r.end(side);
         const e = &r.ends[side];
+        while (c.peekDatagram()) |got| {
+            if (got.bytes.len > c.config.datagrams.max_frame_size) return error.DatagramTooLarge;
+            mark(.datagram_taken);
+            c.consumeDatagram();
+        }
         while (c.notice()) |n| switch (n) {
             .connected => |x| {
                 mark(.connected);
                 if (!std.mem.eql(u8, x.alpn, "sim")) return error.WrongProtocol;
                 if (x.early) mark(.early_accepted);
             },
+            .migrated => |x| if (x.proved) mark(.migration_proved) else mark(.migration_failed),
             else => {},
         };
         while (c.event()) |x| {
@@ -472,6 +547,12 @@ const Run = struct {
         const c = r.end(side);
         const e = &r.ends[side];
         if (e.closed) return;
+        if (src.index(5) == 0) {
+            var buf: [1500]u8 = @splat(@truncate(src.index(256)));
+            if (c.sendDatagram(buf[0..src.index(buf.len)])) {
+                mark(.datagram_sent);
+            } else |_| mark(.datagram_refused);
+        }
         if (e.n == 0 or src.index(6) == 0) {
             const id = c.openStream(if (src.index(3) == 0) .uni else .bidi) catch return;
             trace("{d} opens {d}", .{ side, @backingInt(id) });
@@ -528,7 +609,7 @@ const Run = struct {
         const id: StreamId = @fromBackingInt(small(src));
         const data = scratch[0..src.index(scratch.len)];
         src.bytes(data);
-        return switch (src.index(22)) {
+        return switch (src.index(23)) {
             0 => .ping,
             1, 2 => blk: {
                 const next = victim.recovery.spaces[2].next;
@@ -555,6 +636,7 @@ const Run = struct {
             18 => .{ .path_challenge = scratch[0..8].* },
             19 => .{ .path_response = scratch[0..8].* },
             20 => .handshake_done,
+            22 => .{ .datagram = .{ .data = data, .last = false } },
             else => if (src.index(4) != 0) .ping else if (src.value(bool))
                 .{ .connection_close = .{ .code = @fromBackingInt(small(src)), .reason = data } }
             else
@@ -607,14 +689,28 @@ const Run = struct {
         for (&r.d.ends, 0..) |*e, side| {
             const c = e.c;
             const sums = c.inspect();
+            const seen = c.info();
+            if (seen.max_datagram != c.max_datagram) return error.InfoDisagrees;
+            _ = c.provedAddress();
+            _ = c.holds();
+            const oversize: [70_000]u8 = @splat(0);
+            if (c.sendDatagram(&oversize)) |_| return error.DatagramTooLarge else |_| {}
+            if (c.maxDatagramPayload()) |n| if (n > c.config.datagrams.send.octets) return error.DatagramTooLarge;
+            for (r.ends[side].tracks[0..r.ends[side].n]) |*t| _ = c.sendProgress(t.id);
+            _ = c.sendProgress(@fromBackingInt(std.math.maxInt(u62)));
             if (sums.bytes_in_flight != sums.sent_sum) return error.InFlightDisagrees;
+            const d = &c.config.datagrams;
+            if (c.datagram_in.len() > d.recv.count or c.datagram_in.octets > d.recv.octets or
+                c.datagram_out.len() > d.send.count or c.datagram_out.octets > d.send.octets) return error.DatagramQueueOverBound;
             if (c.kept_count > connection.max_kept) return error.TooManyKept;
             if (c.nextTimeout() == null and !c.finished()) return error.NothingWaitedFor;
             if (r.count[side].live > max_live) return error.TooMuchMemory;
             if (c.own_live > c.own_rows.items.len) return error.RowsDisagree;
             if (c.max_datagram < 1200 or c.max_datagram > c.largest or c.recovery.current.max_datagram != c.max_datagram) return error.SizeDisagrees;
-            if (c.side_paths) |s| {
-                if (side == 0) return error.ClientFollows;
+            // A client's two paths have the server's one address.
+            if (side == 0) {
+                if (c.side_paths) |s| if (s.fallback) |i| if (s.slots[i] == null) return error.NoFallback;
+            } else if (c.side_paths) |s| {
                 var used: usize = 0;
                 for (&s.slots) |*slot| if (slot.*) |*p| {
                     used += 1;
@@ -682,12 +778,25 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             .glitch_burst = if (src.index(4) == 0) 5 else 10_000,
             .algorithm = if (src.value(bool)) .cubic else .new_reno,
             .max_datagram = ([_]u16{ 1200, 1452, 1472, 1900 })[src.index(4)],
+            .datagrams = .{
+                .max_frame_size = ([_]u16{ 0, 100, 1300, 65535 })[src.index(4)],
+                .send = .{ .octets = ([_]u32{ 200, 65536, 65536, 0 })[src.index(4)], .count = ([_]u16{ 8, 8, 8, 0 })[src.index(4)] },
+                .recv = .{ .octets = 65536, .count = ([_]u16{ 2, 64 })[src.index(2)] },
+            },
         },
     };
+    // qlog with a peer that says anything: the writer has to take it.
+    var scratch: [512]u8 = undefined;
+    var nowhere: std.Io.Writer.Discarding = .init(&scratch);
+    var writer: quic.qlog.Writer = .init(&nowhere.writer);
+    if (src.index(4) == 0) client.config.qlog = writer.sink();
     if (client.client_auth) mark(.client_auth);
     var server = client;
+    // `disable_active_migration`, so that `migrate` meets it.
+    server.config.migration = src.index(8) != 0;
     server.retry_hello = src.index(8) == 0;
     if (server.retry_hello) mark(.hello_retry);
+    server.unproved_factor = 1 + @as(u8, @intCast(src.index(3)));
     const seed = src.value(u32);
     if (src.index(3) == 0 and !server.retry_hello) {
         client.sessions = true;
@@ -714,6 +823,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .hostile = kind < 4,
         .starving = kind == 4,
         .moving = src.index(3) != 0,
+        .factor = server.unproved_factor,
     };
     if (src.index(3) == 0) r.width = 1200 + src.index(300);
     for (&r.count, &r.failing) |*c, *f| c.* = .{ .child = f.allocator() };
@@ -722,10 +832,9 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     var live = true;
     defer if (live) d.deinit();
 
+    r.label = d.client().path.local;
     // Most runs begin where the handshake ends.
-    if (src.index(4) != 0) try d.wait(100 * ms);
-    const heard = d.client().stats.packets_received != 0;
-    r.accounts[0] = .{ .in = d.server().path.received, .out = d.server().path.sent, .read = heard, .hello = heard };
+    if (src.index(4) != 0) try r.calm(src, 100 * ms);
     // What came of 0-RTT is heard before anything is asked of the streams.
     for ([_]u1{ 0, 1 }) |x| try r.events(x);
     // Few connections survive the first forged packet: some first come to have streams.
@@ -737,7 +846,8 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             const f = &r.failing[side];
             f.fail_index = f.alloc_index + src.index(3);
         }
-        switch (src.index(24)) {
+        switch (src.index(26)) {
+            24, 25 => r.migration(src, side),
             0...4 => {
                 try r.send(src, side);
             },
@@ -752,7 +862,9 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         }
         if (r.hostile and step >= peace and src.index(3) == 0) try r.attack(src, side);
         for (&r.failing) |*f| f.fail_index = std.math.maxInt(usize);
+        r.follow();
         for ([_]u1{ 0, 1 }) |x| try r.events(x);
+        r.follow();
         try r.check();
     }
     if (d.client().stats.key_updates != 0) mark(.key_update);
@@ -775,6 +887,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
                 quiet = 0;
             }
             try d.wait(200 * ms);
+            r.follow();
             quiet += 1;
             for ([_]u1{ 0, 1 }) |x| {
                 try r.events(x);

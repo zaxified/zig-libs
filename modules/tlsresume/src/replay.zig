@@ -96,6 +96,8 @@ pub const StrikeRegister = struct {
     /// Seen identifiers (keys are owned copies, freed on eviction/deinit)
     /// -> the `now_ms` at which each was first seen.
     seen: std.StringHashMapUnmanaged(i64) = .empty,
+    /// Entries removed from `seen` since it was last rehashed.
+    removed: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize, window_ms: i64) StrikeRegister {
         return .{ .allocator = allocator, .capacity = capacity, .window_ms = window_ms };
@@ -154,6 +156,16 @@ pub const StrikeRegister = struct {
         for (expired.items) |key| {
             const removed = self.seen.fetchRemove(key).?;
             self.allocator.free(removed.key);
+        }
+        // std's map leaves a tombstone where an entry was removed and never
+        // rehashes by itself, so after enough turnover a miss walks the whole
+        // table. Rehash in place once an eighth of the capacity was removed:
+        // the sweep above already walks everything, so this adds work of the
+        // same order, and only on some of the sweeps.
+        self.removed += expired.items.len;
+        if (self.removed > self.seen.capacity() / 8) {
+            self.seen.rehash(std.hash_map.StringContext{});
+            self.removed = 0;
         }
     }
 };
@@ -264,4 +276,61 @@ test "StrikeRegister: extreme clock values compare without overflow (panic sweep
     try testing.expect(try reg.checkAndMark("b", std.math.maxInt(i64))); // full: "a" evicted
     try testing.expect(!try reg.checkAndMark("b", std.math.minInt(i64))); // stepped back: still hot
     try testing.expect(!try reg.checkAndMark("a", std.math.maxInt(i64) - 20_000)); // full of live "b"
+}
+
+/// Slots a lookup of an absent key walks: std's map probes linearly until a
+/// slot that was never used, and a removed one does not count as that.
+fn missProbes(reg: *const StrikeRegister, id: []const u8) usize {
+    const cap = reg.seen.capacity();
+    var i: usize = @intCast(std.hash_map.hashString(id) & (cap - 1));
+    var n: usize = 0;
+    while (n < cap and !reg.seen.metadata.?[i].isFree()) : (n += 1) i = (i + 1) & (cap - 1);
+    return n;
+}
+
+test "StrikeRegister: a long turnover leaves a miss short to probe, and every live id still a replay" {
+    // One entry expires for each new one, so the register stays at capacity
+    // while its contents turn over 100 times.
+    var reg = StrikeRegister.init(testing.allocator, 100, 99);
+    defer reg.deinit();
+    var buf: [16]u8 = undefined;
+    for (0..10_000) |i| {
+        const id = try std.mem.print(&buf, "id{d}", .{i});
+        try testing.expect(try reg.checkAndMark(id, @intCast(i)));
+    }
+    for (10_000 - 100..10_000) |i| {
+        const id = try std.mem.print(&buf, "id{d}", .{i});
+        try testing.expect(!try reg.checkAndMark(id, 9_999));
+    }
+    var most: usize = 0;
+    for (0..2000) |i| most = @max(most, missProbes(&reg, try std.mem.print(&buf, "absent{d}", .{i})));
+    try testing.expect(most < reg.seen.capacity() / 2);
+}
+
+test "sweep: a strike register under any instant, window, identifier and failing allocation" {
+    for (0..300) |seed| {
+        errdefer std.debug.print("strike sweep seed {d}\n", .{seed});
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        const ends = [_]i64{ std.math.minInt(i64), -1, 0, 1, 99, std.math.maxInt(i64) };
+        var reg: StrikeRegister = .init(failing.allocator(), ([_]usize{ 0, 1, 2, 64, std.math.maxInt(usize) })[r.uintLessThan(usize, 5)], ends[r.uintLessThan(usize, ends.len)]);
+        defer reg.deinit();
+        var buf: [300]u8 = undefined;
+        for (0..500) |i| {
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = failing.alloc_index + r.uintLessThan(usize, 3);
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = std.math.maxInt(usize);
+            @memset(&buf, 0);
+            std.mem.writeInt(u32, buf[0..4], if (r.boolean()) r.uintLessThan(u32, 8) else @intCast(i), .little);
+            const id = buf[0..([_]usize{ 0, 4, 32, 300 })[r.uintLessThan(usize, 4)]];
+            const now = if (r.uintLessThan(u8, 8) == 0) ends[r.uintLessThan(usize, ends.len)] else @as(i64, @intCast(i));
+            // A failed call records nothing and loses nothing.
+            const before = reg.seen.count();
+            _ = reg.checkAndMark(id, now) catch {
+                try testing.expect(reg.seen.count() <= before);
+                continue;
+            };
+            try testing.expect(reg.seen.count() <= reg.capacity);
+        }
+    }
 }

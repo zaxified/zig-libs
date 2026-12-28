@@ -5,6 +5,87 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: the ceiling (not yet released) closes nobody because the worker is late. What is too much was taken for stuck after 10 ms of the clock, also when the worker had been busy or its thread had not run, and honest uploads were closed for octets that were on their way back.
+  Now all that waited for a turn have had it, and between two looks 1 ms counts at most. The 3 ms for what grows are for more than an eighth of the ceiling only (`Ceiling.waits_to`, new). While it waits `nextTimeout` is 1 ms ahead, before it was 10.
+- **2026-12-28** — **Fix**, `quic.Endpoint`: built for size (ReleaseSmall), `init` left the seed of its generator and the key that names connections on the stack below it. The clearing behind each draw is 3 KiB there, not 1, and that key is handed over by pointer. Other builds left nothing.
+- **2026-12-28** — **Performance:** a packet takes the record of its frames in registers, not from memory just written: up to 0.9 % fewer cycles.
+- **2026-12-28** — **Performance:** an ACK frame is written without reading the bits of its first range again, up to 128 words each time: about 3 % fewer cycles for requests with small answers.
+- **2026-12-28** — **Performance:** the flags of a stream are changed together where one change was read back at once: 0.8 to 1.4 % fewer cycles for requests with small answers.
+- **2026-12-28** — **Performance:** `recv_buffer.RecvBuffer` divides by the chunk size only when octets are not for its last chunk: 0.4 to 1.3 % fewer cycles for larger transfers.
+- **2026-12-28** — **CHANGED, Performance:** `send_buffer.SendBuffer.copyOut` takes a `*SendBuffer`, not a `*const` one: it begins to look at the piece it stopped at last. Up to 2.4 % fewer cycles with much data waiting.
+- **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time (`quic-crypto` too): 1.4 to 2.9 % fewer cycles. As much is cleared as before, in the same place, in each optimized mode: `burn_test.zig` looks, on a stack of its own.
+- **2026-12-28** — **Performance:** varints and packet numbers are written and read with one access of their width, not octet by octet through a buffer: a transfer costs 1.5 to 2.8 % fewer cycles. The octets are the same.
+- **2026-12-28** — **BEHAVIOURAL**, `quic.Endpoint`: `Config.retries_per_second` is 100,000 by default (was 10,000), more than one worker gets done. In a flood of first packets every new client shares that number with the flood: with a
+  server of two workers, always asking for a Retry, and 71,000 datagrams a second one of five honest clients ran out of its 5 s and others waited for up to 3 s; without the limit all five were served in 100 ms at 85,000 a second.
+- **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: where `Config.connection.grease` is on (the default), a packet with a short header for a connection that is no more is answered with a stateless reset also when its
+  fixed bit is clear, within the same limits. A peer that makes use of `grease_quic_bit` in all it sends, as ngtcp2 does on half of its connections, waited for its idle timeout after a restart of the server.
+- **2026-12-28** — **Fix**, `quic.Connection`: the closing and the draining period last 10 s at most (`quic.connection.closing_most`). They were three probe timeouts whatever those were, and a client that announced a `max_ack_delay` of 16,383 ms and closed kept its state and its place in `max_connections` for 49 s. RFC 9000 §10.2 says SHOULD; SPEC names the departure.
+- **2026-12-28** — **Fix**, `quic.Connection`: one that was over before its handshake was confirmed kept its TLS object, 17 KB of a server, until `deinit`, three probe timeouts later, and it counted against a `Config.ceiling`. It goes with the next `transmit` now. What `signatureRequest` gave out stays until `deinit`; `alpn` is empty then if the handshake was not done.
+- **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: a server answers a Handshake packet for a connection it does not have with a stateless reset, as it does a packet with a short header: from 43 octets on, within
+  `answers_per_second`, counted in `Stats.resets`. Before, a client that was through while its server had given up the handshake (`handshake_timeout_ms`) heard nothing and stood still until its idle timeout.
+- **2026-12-28** — **Fix**, `quic.Connection.close`: after `Event.closed` was taken it did nothing, so what a peer that had closed left unread stayed until `deinit`, three probe timeouts later, and against a `Config.ceiling` other connections were closed for it. It now frees streams, borrowed pieces and received datagrams, without a packet or an event.
+- **2026-12-27** — Tests only: the simulation counted octets to an address as too many when the answer that proved it had come from another one. The endpoint was right (RFC 9000 §8.2.3).
+- **2026-12-27** — **The ceiling (not yet released) closes nobody for less than a 32nd of it (`Ceiling.closes_from`), nor while what is too much goes down by itself.** Before, uploads were closed for octets that were on their way back. The first closing comes 3 to 10 ms after the ceiling was passed; `nextTimeout` names that moment.
+- **2026-12-27** — **ADDED (the ceiling, not yet released): `Ceiling.Shared.soon`,** octets an owner will need and does not hold yet. They make the allowance smaller, ask nobody and close nobody. And nobody is closed any more when all that is unread together would not bring the endpoint below its ceiling.
+- **2026-12-27** — **ADDED: what an owner lets wait counts against the ceiling.** `Connection.Beside.waiting` (it takes at most half of the 16 KiB laid aside, and the peer gets less credit for it: `Streams.waits`) and `Beside.spare`, what the owner can give back: above the ceiling (`Ceiling.Shared.over`) it has a turn for that before anybody is closed.
+  A writer past its allowance is woken by credit of its stream also without pressure; before it could sleep for good.
+- **2026-12-27** — **ADDED: a ceiling on the memory of all connections together,** `quic.endpoint.Config.ceiling` (`quic.endpoint.Ceiling`; null, the default, is none). A connection may hold an eighth of what is free; from half of the
+  ceiling on it holds no more octets to send than two congestion windows, or what the peer gives credit for, and 16 KiB. With an allowance of 64 KiB new clients get CONNECTION_REFUSED; above the ceiling the owners of connections are asked for what they can give back
+  (`Connection.Beside.spare`), then connections are closed for received octets nobody read, those with the most first. `Stats.memory_held`, `memory_refused`, `memory_closed`; `quic.Connection.beside` (`Connection.Beside`), `Connection.holds` and `Ceiling.shared` (`octets`, `allowance`, `pressed`, `over`) for an owner that holds memory for connections itself.
+  `quic.streams.Config.within`. The tables of an endpoint take 8 octets more for each of `max_connections`.
+- **2026-12-27** — **ADDED:** `quic.Connection.sendProgress(id)` (`quic.connection.SendProgress`; the same of `quic.streams.Streams`): octets of a stream written and acknowledged, those acknowledged and those out on all streams, and whether the rest
+  waits for its turn (priority, congestion window, the connection's credit) or for the peer.
+- **2026-12-27** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake ended without a proof of any address, because its address changed on the way, has `handshake_timeout_ms` for the first
+  proof, then the connection is over (`path_lost`). Before, one that went back and forth between two addresses and answered no question was kept for as long as it liked.
+- **2026-12-27** — **BEHAVIOURAL**, `quic.Endpoint`: clients that proved nothing are sent a Retry at the latest from half of `drop_from.handshakes` on. A `retry_from` above `drop_from` asked nobody.
+- **2026-12-27** — **Fix**, `quic.Endpoint`: a client whose address was proved only after the handshake got no NEW_TOKEN token when just its port had changed, or when it was back at its first one.
+- **2026-12-27** — **Fix**, `quic.Connection`: with an `unproved_factor` below 3 the octets kept for later questions fell short when the packet number needed one more.
+- **2026-12-27** — The figures `unproved_octets_received` and `unproved_octets_sent` (not yet released) count headers where the limit does, and have what an `accept` that ended in `Junk` had taken off them.
+- **2026-12-26** — **ADDED:** `quic.connection.Config.migration`; false: a server tells clients not to move (`disable_active_migration`) and drops what comes from another IP address.
+- **2026-12-26** — **ADDED:** how much goes to an address before it is proved: `quic.endpoint.Config.unproved_factor` and `quic.connection.Options.unproved_factor`, 1 to
+  3 times what came from there (3, the default, is RFC 9000 §8.1 as before; below it the IP and UDP headers count). `quic.endpoint.AddressCheck` and `Config.address_check`: this and
+  the number of handshakes from which a Retry is sent, as one value that may change while endpoints run. `retry_from.handshakes` 0 asks every new client.
+- **2026-12-26** — **ADDED:** `quic.Connection.provedAddress`: from the end of the handshake on, the first address the peer has shown to receive at.
+- **2026-12-26** — **ADDED:** `Stats.unproved_octets_received` and `unproved_octets_sent` of a connection and of an endpoint, `quic.endpoint.Stats.retry_clients`.
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the simulated networks and the fuzz harness keep a book of their own of what went to addresses that proved nothing.
+- **2026-12-26** — **Fix**, `quic.Connection`: during the handshake another port of a host that had proved itself had no limit. It has
+  the one of any address that is not proved (three times what came from it, RFC 9000 §8.1) and is asked after the handshake.
+  The price: with long certificates a client that stops its timer as early as RFC 9002 lets it, and whose NAT changes its port during
+  the handshake, may not finish it (85 of 200 such runs, as after a change of host; SPEC, "Paths").
+- **2026-12-26** — **Fix**, `quic.Endpoint`: a NEW_TOKEN token names an address only when it is proved. A copy of the client's last handshake
+  packet, sent from elsewhere, got one for that address before; now the token waits for the proof.
+- **2026-12-26** — **BEHAVIOURAL**, `quic.Endpoint`: a datagram of fewer than 43 octets gets no stateless reset. Before, one of 22 or more
+  got one that was an octet shorter. A client that sends only such small packets learns by its idle timer that its connection is gone.
+- **2026-12-26** — **ADDED:** `Connection.abandonMigration` gives up a `migrate` that is not proved yet: the path before is
+  in use again, and the connection IDs of the attempt are retired.
+- **2026-12-26** — **Changed:** the spin bit, which does not spin, is now another random value for each connection ID of the peer
+  (RFC 9000 §17.4), so that it does not link a connection across `migrate`.
+- **2026-12-26** — **ADDED:** a client moves by its own will. `quic.Connection.migrate` takes the time and a new local address: a new
+  connection ID, congestion and round trip anew, PATH_CHALLENGE, and back to the path before when nobody answers.
+  `Stats.paths_followed`, `paths_validated` and `paths_failed` count a client's moves too.
+  **BREAKING:** `quic.connection.Notice` has a member `migrated` (a `switch` over it needs the arm).
+- **2026-12-26** — **ADDED:** connection IDs of the caller's layout, for a balancer that routes by them:
+  `quic.endpoint.Config.cid_generator` (`quic.endpoint.CidGenerator`), `quic.endpoint.cid_tries`, `Stats.cid_fallbacks`.
+  Null by default: connection IDs are as before.
+- **2026-12-26** — **ADDED:** `quic.endpoint.Stats.established` (handshakes of a server that came to an end) and `token_clients`
+  (accepted with the address proved by a NEW_TOKEN token).
+- **2026-12-26** — **ADDED:** a client's key log. `quic.connection.Config.client_key_log` takes a `tlsserver.KeyLog` and is given each
+  traffic secret of a client's connection (RFC 9850; not the exporter secret). Whoever reads them reads the traffic. Null by default.
+- **2026-12-26** — **ADDED:** `quic.Connection.info`, the figures of a live connection (`quic.connection.Info`): round trip (null until
+  measured), congestion window, octets in flight, slow-start threshold, datagram size in use, and the counters of `Stats`.
+- **2026-12-26** — `peekDatagram` returns `ReceivedDatagram` (`bytes`, `early` for 0-RTT). A datagram that can never
+  be sent is `TooLarge`, not queued; unsent ones are dropped when the connection closes or idles out. Metrics are told
+  once per received packet, and every qlog record names its connection (`group_id`).
+- **2026-12-26** — **ADDED:** qlog. `quic.connection.Config.qlog` takes a `quic.qlog.Sink`, told of each packet sent, received and lost, the
+  transport parameters, state changes, recovery metrics and the close, without any key, token or content; `quic.qlog.Writer` writes a
+  file that qvis reads (`qlog_version` 0.3, JSON-SEQ). Off by default.
+- **2026-12-26** — **ADDED:** DATAGRAM frames (RFC 9221). Off by default: `quic.connection.Config.datagrams.max_frame_size`
+  says what is taken, the peer's parameter what may be sent. A received datagram says whether it came in 0-RTT (`early`). New: `Connection.sendDatagram`, `maxDatagramPayload`, `peekDatagram`,
+  `consumeDatagram`, `Notice.datagram_room`, `Stats.datagram_frames_received`, `datagram_frames_sent`,
+  `datagrams_dropped_receive`, `datagrams_dropped_send`, `transport_params.Parameters.max_datagram_frame_size`.
+  **BREAKING:** `quic.frame.Kind` and `Frame` have a member `datagram`, `Notice` a member `datagram_room` (a `switch` over them
+  needs the arm), and `frame.Error.DatagramRefused` is gone: the codec reads the frame, the connection refuses it.
+  **BEHAVIOURAL:** a session ticket carries the datagram limit, so tickets issued before are taken without their 0-RTT.
 - **2026-12-26** — **Fix**, `quic.Connection` (before the first release; found by the stack probe in a build for x86-64-v3): the first
   16 octets of a connection's seed, the key of the packet numbers it skips, stayed on the stack after `init`. That stack is overwritten now.
 - **2026-12-25** — **ADDED:** `quic.connection.Config.streams.say_blocked` (default true, as before): off, the connection does not

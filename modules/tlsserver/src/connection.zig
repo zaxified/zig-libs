@@ -1099,7 +1099,8 @@ test "every send happens with the guard held, from every entry point" {
     // Where a parked writer and the reader could meet is a send: each one
     // goes through an output that counts the sends made without the guard.
     // One thread, no timing: the handshake, `writeAll`, `writer()` turning
-    // records over (`renew`) and its `flush`, `keyUpdate`, a `read` that
+    // records over (`renew`) and its `flush`, `append` (small pieces stay in
+    // one record, sealed by the `flush`), `keyUpdate`, a `read` that
     // queues nothing and `close`.
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1108,7 +1109,8 @@ test "every send happens with the guard held, from every entry point" {
     const a = try gpa.alloc(u8, 40 * 1024);
     defer gpa.free(a);
     for (a, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
-    const got = try gpa.alloc(u8, 2 * a.len);
+    const small = "abcdefefefghijij";
+    const got = try gpa.alloc(u8, 3 * a.len + small.len);
     defer gpa.free(got);
 
     var peer: GuardRig.Peer = .{ .rig = g, .mode = .read_then_send, .got = got };
@@ -1121,6 +1123,16 @@ test "every send happens with the guard held, from every entry point" {
     const w = g.conn.writer();
     try w.writeAll(a);
     try w.flush();
+    const records = g.conn.server.out.tx.seq;
+    try g.conn.append(&.{ "ab", "cd" }, 1);
+    try g.conn.append(&.{"ef"}, 3);
+    // Only the last slice repeats.
+    try g.conn.append(&.{ "gh", "ij" }, 2);
+    try testing.expectEqual(records, g.conn.server.out.tx.seq);
+    try g.conn.flush();
+    try testing.expectEqual(records + 1, g.conn.server.out.tx.seq);
+    try g.conn.append(&.{a}, 1);
+    try g.conn.flush();
     try g.conn.keyUpdate(.update_not_requested);
     try testing.expectEqualStrings("a", (try g.conn.read()).?);
     try g.conn.close();
@@ -1128,7 +1140,9 @@ test "every send happens with the guard held, from every entry point" {
     peer_thread.join();
     try testing.expectEqual(null, peer.err);
     try testing.expectEqualSlices(u8, a, got[0..a.len]);
-    try testing.expectEqualSlices(u8, a, got[a.len..]);
+    try testing.expectEqualSlices(u8, a, got[a.len..][0..a.len]);
+    try testing.expectEqualStrings(small, got[2 * a.len ..][0..small.len]);
+    try testing.expectEqualSlices(u8, a, got[2 * a.len + small.len ..]);
     try testing.expectEqual(@as(usize, 0), g.unguarded_sends);
 }
 

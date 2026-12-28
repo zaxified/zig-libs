@@ -19,16 +19,15 @@ pub const max_len = 7 + 2 * 255 + 4 * (max_versions + 1);
 const max_versions = @import("connection.zig").max_versions;
 
 /// A reset looks like a packet with one or two octets of payload under a connection ID of ours
-/// (RFC 9000 §10.3), and is always shorter than what it answers: two endpoints that send these to
-/// each other come to an end after `reset_most` of them. For a cause under 43 octets that makes it
-/// shorter than any real packet, and somebody who watches can tell; but a peer that only sends a few
-/// octets now and then would never hear that its connection is gone.
-pub const reset_cause = 22;
+/// (RFC 9000 §10.3), and is always shorter than what it answers: so none is answered with another,
+/// and nobody gets more than somebody sent in his name. A datagram no larger than a reset has none:
+/// a peer that only sends a few octets now and then hears by its own timer that its connection is gone.
+pub const reset_cause = reset_most + 1;
 const reset_least = 39;
 pub const reset_most = reset_least + 3;
 
 comptime {
-    std.debug.assert(reset_cause - 1 == 5 + 16 and max_len * 3 < 2 * 1200 and max_len < 1200);
+    std.debug.assert(reset_least >= 5 + 16 and max_len * 3 < 2 * 1200 and max_len < 1200);
 }
 
 /// Swaps the connection IDs of a packet of a version that is not ours. `random` for the bits that say
@@ -73,10 +72,9 @@ pub fn close(out: *[max_len]u8, version: Version, dcid: *const Cid, scid: *const
     return out[0..total];
 }
 
-/// For a datagram of `cause` octets, `reset_cause` or more. `noise` is random; its last octet picks the
-/// length where there is a choice.
-pub fn reset(out: *[max_len]u8, cause: usize, token: *const [16]u8, noise: *const [reset_most]u8) []u8 {
-    const len: usize = @min(cause - 1, reset_least + @as(usize, noise[reset_most - 1] & 3));
+/// For a datagram of `reset_cause` octets or more. `noise` is random; its last octet picks the length.
+pub fn reset(out: *[max_len]u8, token: *const [16]u8, noise: *const [reset_most]u8) []u8 {
+    const len: usize = reset_least + @as(usize, noise[reset_most - 1] & 3);
     @memcpy(out[0..len], noise[0..len]);
     // A short header; everything else in it is protected or random.
     out[0] = out[0] & 0x3f | 0x40;

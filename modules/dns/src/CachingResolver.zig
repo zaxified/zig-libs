@@ -75,6 +75,7 @@
 //!    allocation failure while storing returns the answer uncached.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const builtin = @import("builtin");
 const testkit = @import("testkit");
 const netaddr = @import("netaddr");
@@ -99,7 +100,12 @@ free: ?*Slot = null,
 all: ?*Slot = null,
 created: u16 = 0,
 pool_waiters: u32 = 0,
-map: std.StringHashMapUnmanaged(*Entry) = .empty,
+/// An array hash map: names are evicted for as long as the cache lives, and
+/// `swapRemove` leaves no tombstone (`std.HashMap`'s fill the table until
+/// every uncached name walks all of it under `mutex`).
+/// Hashed under a secret key (`Options.hash_key`): strangers choose the names.
+/// The keys are lower-cased before they reach the map.
+map: keyedhash.StringArrayMap(*Entry) = .empty,
 /// Most / least recently used end of the intrusive list.
 head: ?*Entry = null,
 tail: ?*Entry = null,
@@ -114,7 +120,7 @@ budget_refused: u64 = 0,
 coalesced: u64 = 0,
 prefetches: u64 = 0,
 /// Keys with a network lookup in flight (request coalescing), under `mutex`.
-inflight: std.StringHashMapUnmanaged(*Flight) = .empty,
+inflight: keyedhash.StringArrayMap(*Flight) = .empty,
 /// Misses parked behind an in-flight lookup of their key (a test observable).
 flight_waiters: u32 = 0,
 
@@ -139,6 +145,10 @@ pub const Clock = struct {
 pub const Budget = struct { per_s: u32, burst: u32 };
 
 pub const Options = struct {
+    /// The key of the SipHash (`keyedhash`) of both name tables: names looked
+    /// up for strangers must not be able to collide on purpose. Null = drawn
+    /// from the cache's `Io` (`keyedhash.Key.random`).
+    hash_key: ?keyedhash.Key = null,
     /// Table bound; at capacity expired entries go first, then the least
     /// recently used one.
     max_entries: u32 = 4096,
@@ -337,6 +347,9 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, resolver_options: Resolver.Optio
     if (o.max_concurrent_lookups == 0) return error.InvalidOptions;
     if (o.prefetch_pct > 99) return error.InvalidOptions;
     var c: CachingResolver = .{ .gpa = gpa, .io = io, .resolver_options = resolver_options, .options = o };
+    const hash_key = o.hash_key orelse keyedhash.Key.random(io);
+    c.map = .initKey(hash_key);
+    c.inflight = .initKey(hash_key);
     if (o.max_network_lookups) |b| c.tokens = b.burst;
     c.refill_s = c.now();
     return c;
@@ -863,7 +876,7 @@ fn startFlight(c: *CachingResolver, k: []const u8) ?*Flight {
 
 /// The leader's outcome is in the table: wake the waiters. Called with `mutex` held.
 fn endFlight(c: *CachingResolver, f: *Flight) void {
-    _ = c.inflight.remove(f.key);
+    _ = c.inflight.swapRemove(f.key);
     f.done = true;
     if (f.waiters == 0) {
         c.destroyFlight(f);
@@ -1181,7 +1194,7 @@ fn dropPayload(e: *Entry) void {
 
 fn removeEntry(c: *CachingResolver, e: *Entry) void {
     c.unlink(e);
-    _ = c.map.remove(e.key);
+    _ = c.map.swapRemove(e.key);
     if (e.payload) |*p| p.deinit();
     c.gpa.free(e.key);
     c.gpa.destroy(e);
@@ -4072,4 +4085,83 @@ test "waiters of a cancelled lead ask the network themselves, and a newcomer is 
     defer f4.cancel(h.io);
     try waitForQueries(&h, 4); // an uncoalesced lookup is no flight to park behind
     try testing.expectEqual(@as(u32, 0), c.flight_waiters);
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "cache: names that come and go leave no dead slot in the table" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var c = try CachingResolver.init(testing.allocator, threaded.io(), .{}, .{ .max_entries = 100 });
+    defer c.deinit();
+    var buf: [32]u8 = undefined;
+    for (0..10_000) |i| _ = try c.insertEntry(try std.mem.print(&buf, "h{d}.example", .{i}));
+    try testing.expectEqual(@as(usize, 100), c.map.count());
+    try testing.expectEqual(@as(usize, 100), try slotsInUse(&c.map.map));
+    try testing.expect(c.map.get("h9999.example") != null);
+}
+
+test "cache: the name tables hash under a key of their own, and case still does not matter" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ka: keyedhash.Key = .{ .bytes = @splat(0x5a) };
+    const kb: keyedhash.Key = .{ .bytes = @splat(0xa5) };
+    var a = try CachingResolver.init(testing.allocator, io, .{}, .{ .hash_key = ka });
+    defer a.deinit();
+    var b = try CachingResolver.init(testing.allocator, io, .{}, .{ .hash_key = kb });
+    defer b.deinit();
+    var buf: [key_buf_len]u8 = undefined;
+    const lower = nameKey(&buf, .ip, "a.example.com").?;
+    for ([_]*CachingResolver{ &a, &b }, [_]keyedhash.Key{ ka, kb }) |c, key| {
+        try testing.expectEqualSlices(u8, &key.bytes, &c.map.key.bytes);
+        try testing.expectEqualSlices(u8, &key.bytes, &c.inflight.key.bytes);
+    }
+    const hashOf = struct {
+        fn f(c: *const CachingResolver, k: []const u8) u32 {
+            return (keyedhash.StringArrayContext{ .key = c.map.key }).hash(k);
+        }
+    }.f;
+    try testing.expect(hashOf(&a, lower) != hashOf(&b, lower));
+    const e = try a.insertEntry(lower);
+    var upper: [key_buf_len]u8 = undefined;
+    try testing.expectEqual(e, a.map.get(nameKey(&upper, .ip, "A.Example.COM").?).?);
+    // Without a key given, every cache draws its own.
+    var x = try CachingResolver.init(testing.allocator, io, .{}, .{});
+    defer x.deinit();
+    var y = try CachingResolver.init(testing.allocator, io, .{}, .{});
+    defer y.deinit();
+    try testing.expect(!std.mem.eql(u8, &x.map.key.bytes, &y.map.key.bytes));
+}
+
+test "cache: a localhost name is answered past the cache, with no lookup counted" {
+    var c = try CachingResolver.init(testing.allocator, testing.io, .{ .use_hosts = false }, .{});
+    defer c.deinit();
+    var found = try c.lookupIp("db.localhost");
+    defer found.deinit();
+    try testing.expect(found.lookup.items.len > 0);
+    const s = c.stats();
+    try testing.expectEqual(@as(u64, 0), s.misses);
+    try testing.expectEqual(@as(u64, 0), s.network_lookups);
+    try testing.expectEqual(@as(usize, 0), s.entries);
 }

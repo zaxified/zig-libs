@@ -4,8 +4,8 @@ QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), 9001, 9002), client an
 with many connections behind one UDP socket. Datagrams and time go in, datagrams, one deadline and events come out. Version 1
 and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)). Its parts, one connection and down to the wire codecs, can be used alone.
 
-**Status:** a server follows a client whose address changes, and proves the new one (RFC 9000 §8.2, §9). A client here does not
-move by its own will. A client behind a NAT that forgets it early needs `Config.keep_alive_ms`: until it speaks, a server
+**Status:** a server follows a client whose address changes, and proves the new one (RFC 9000 §8.2, §9). A client moves by its
+own will with `Connection.migrate` ("Migration" below). A client behind a NAT that forgets it early needs `Config.keep_alive_ms`: until it speaks, a server
 cannot reach it at its new address. A connection finds out how large datagrams may be, from 1200 octets up to `Config.max_datagram`
 (1452): **the socket must not fragment** (`IP_MTU_DISCOVER`; `udpio` does it by default), or set that to 1200. The socket itself is
 the caller's, or that of a driver.
@@ -21,6 +21,8 @@ the caller's, or that of a driver.
 | `quic.transport_params` | the TLS extension of §18, with `version_information` and `grease_quic_bit` |
 | `quic.varint`, `quic.packet_number` | §16, §17.1 and appendix A |
 | `quic.streams` | the streams of one connection: states, reassembly, send buffer, flow control, limits, priorities (RFC 9218), events |
+| `quic.Connection.sendDatagram`, `peekDatagram` | unreliable datagrams (RFC 9221), off by default |
+| `quic.qlog` | what a connection does, as events for a sink or a qlog file |
 | `quic.recv_buffer`, `quic.send_buffer`, `quic.flow`, `quic.pool` | the parts of the stream layer; `recv_buffer` also serves CRYPTO data |
 | `quic.recovery` | loss detection, probe timeouts, congestion control, pacing and ECN validation of a connection (RFC 9002), without I/O or a clock |
 | `quic.congestion` | the controllers it uses: NewReno, CUBIC with HyStart++ |
@@ -71,12 +73,40 @@ while (e.next(now)) |h| {
 
 - **Many clients at once.** Up to 1,000 handshakes come in at once, or half of the places in `max_connections` that finished ones leave; then a
   client proves its address with a Retry first; from 4,000 on nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
+- **Forged addresses.** Before a client has shown that it receives at its address, at most three times what came from there goes there (RFC 9000). For less set
+  `unproved_factor` to 2 or 1, and `retry_from.handshakes` to 0 to have every new client prove its address first, for a round trip. Both can be changed while endpoints run:
+
+  ```zig
+  var check: quic.endpoint.AddressCheck.Shared = .init(.{}); // Config: .address_check = &check
+  check.store(.{ .retry_from = 0, .unproved_factor = 1 }, .monotonic); // any thread; for clients that come from now on
+  ```
+- **Memory of all connections.** Each is bounded, by some megabytes; for all together set `Config.ceiling = .{ .octets = … }`. A connection may then hold an eighth of what is free, and
+  from half of the ceiling on no more octets to send than can go soon; with next to nothing free new clients are refused. Closed is only who sent octets that nobody reads. `Stats.memory_held` says where it stands. An idle connection needs its state
+  and 16 KiB laid aside: see SPEC, "The ceiling", for how many have a place, what is not counted and what is not promised.
+- **Clients that move** to another IP address are followed; `connection.Config.migration = false` tells them not to, and does not hear them there.
 - **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
   host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a
   connection reaches its own host.
 - **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first
   octet of every connection ID names its worker, for a socket filter to steer by; what comes to the wrong one all
   the same is handed over once, also in the middle of a handshake, so workers may come and go.
+- **Behind a balancer** that routes by connection ID (QUIC-LB, draft-ietf-quic-load-balancers), make the IDs yourself. The
+  first octet has the configuration in its top three bits (`0b111`: not routable) and here the length below; then the server,
+  which the draft has you encrypt (not shown: in the clear, IDs of one connection can be linked):
+
+  ```zig
+  const config_id = 1; // 0 to 6
+  fn make(_: ?*anyopaque, out: []u8, r: quic.endpoint.CidGenerator.Request) void {
+      @memcpy(out, r.random); // never the same ID twice
+      out[0] = config_id << 5 | @as(u8, @intCast(out.len - 1));
+      out[1] = my_server_id;
+      out[2] = r.worker;
+  }
+  fn workerOf(_: ?*anyopaque, cid: []const u8) ?u8 { // any octets may come here
+      return if (cid.len < 3 or cid[0] >> 5 != config_id) null else cid[2];
+  }
+  // .cid_generator = .{ .make = make, .workerOf = workerOf },
+  ```
 - **Several connections of one client** in a day: keep the token of `Notice.new_token` and give it to the next `connect`.
 - Bounds, the order of calls with reasons, and what one connection costs: [`SPEC.md`](SPEC.md) § Endpoint. The last part of
   `example/main.zig` is a server and its clients.
@@ -105,18 +135,83 @@ c.receive(now, .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = d
 // then always the same four:
 while (c.transmit(now, &buf, 16)) |t| send(t.remote, buf[0..t.len], t.segment_size, t.ecn); // GSO: one size, last shorter
 const deadline = c.nextTimeout(); // call `handleTimeout` then
-while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed
+while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed, migrated
 while (c.event()) |e| ...         // streams, then `closed`, the last one
 ```
 
 - Nothing a peer does is an error of a call. It closes the connection, and `event` says why.
 - `openStream`, `write`, `writeBorrowed` (not copied), `finish`, `peek` and `consume` (not copied), `reset`,
-  `stopSending`, `setPriority`, `close`. Take every stream of a `stream_opened` with `acceptStream` until null.
+  `stopSending`, `setPriority`, `close`. `sendProgress` says how much the peer has of what was written, and whether
+  the rest waits for its turn or for the peer. Take every stream of a `stream_opened` with `acceptStream` until null.
 - **0-RTT is off** unless the TLS configuration of both sides asks for it. A server sets
   `Quic.accept_early = config.acceptEarly()`. What `earlyData()` says to be early may be a replay; after
   `early_data_rejected` every stream is gone and the request has to be sent again.
 - Bounds on what a peer can cost, the closing rules and the memory of a connection: [`SPEC.md`](SPEC.md)
   § Connection. The third part of `example/main.zig` is a whole program with both sides.
+
+## Migration
+
+A client whose network changed says so; the server follows, and if nobody answers there the client goes back:
+
+```zig
+c.migrate(now, new_local_address) catch |err| switch (err) {
+    error.HandshakeNotConfirmed, error.NoConnectionId => {}, // later
+    error.NotClient, error.Closed, error.Disabled, error.OutOfMemory => return err,
+};
+// `transmit` as always, from the new address. `Notice.migrated`: `proved`, or back at the one before (or over).
+// Keep the old socket until then, and give what comes to it to `receive` with its own local address.
+```
+
+With an `Endpoint`: `e.get(h).?.migrate(now, address)`, then `e.wake(h)`. → [`SPEC.md`](SPEC.md) § Moving by our own will.
+
+## Datagrams
+
+```zig
+var config: quic.connection.Config = .{};
+config.datagrams.max_frame_size = 65535; // we take them; 0, the default: none
+
+// After `Notice.connected`:
+if (c.maxDatagramPayload()) |max| { // null: the peer takes none
+    c.sendDatagram(payload[0..@min(payload.len, max)]) catch |err| switch (err) {
+        error.QueueFull => {}, // drop it, or wait for `Notice.datagram_room`
+        error.Closed, error.Unsupported, error.TooLarge, error.OutOfMemory => return err,
+    };
+}
+// After `receive`:
+while (c.peekDatagram()) |d| : (c.consumeDatagram()) handle(d.bytes, d.early); // early: may be a replay
+```
+
+A datagram is sent once: not repeated when it is lost, delivered in any order or not at all, and held back like stream
+data by the congestion window, the pacer and the amplification limit. Both queues hold 64 KiB and 64 datagrams
+(`Config.datagrams`); a full send queue refuses, a full receive queue drops its oldest. During 0-RTT what was sent may be
+replayed. Behind an `Endpoint`, `wake` the connection after sending, as after a write.
+
+## qlog
+
+```zig
+var writer: quic.qlog.Writer = .init(&file_writer.interface); // one per connection; flush it yourself
+var config: quic.connection.Config = .{ .qlog = writer.sink() };
+```
+
+The file is `qlog_version` 0.3 as JSON text sequences, which [qvis](https://qvis.quictools.info) reads. A sink of your own gets
+`quic.qlog.Event`s with `Origin.odcid`, which tells the connections of a shared configuration apart (an `Endpoint` has one for all).
+No event holds a key, a token, a reset token or an octet of a stream, CRYPTO or datagram. Frames are told up to 32 a packet.
+The sink is called from inside the connection and must not call it back. Off (null) costs a branch.
+
+## Statistics of a connection
+
+```zig
+const i = connection.info(); // a copy; call it where you drive the connection
+if (i.rtt) |rtt| log.info("srtt {d} us, cwnd {d}, lost {d}", .{ rtt.smoothed / 1000, i.congestion_window, i.stats.packets_lost });
+```
+
+Times are nanoseconds, sizes octets, all of the path in use.
+
+## Key log
+
+To decrypt a capture, a client sets `Config.client_key_log`, a server `tlsserver.Config.key_log`; both are a
+`tlsserver.KeyLog` whose `formatLine` makes the line of an `SSLKEYLOGFILE`. **It hands out the keys of the
+connections**: nothing turns it on but the caller.
 
 ## Errors, and what closes a connection
 
