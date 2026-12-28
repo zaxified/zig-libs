@@ -15732,6 +15732,10 @@ const ProxyRig = struct {
         back: Client.Options = .{},
         modify_response: ?http.proxy.ModifyResponse = null,
         error_handler: ?http.proxy.ErrorHandler = null,
+        /// Off: the front server serves HTTP/2 without a dispatcher.
+        front_dispatch: bool = true,
+        /// On: the front server's handler runs at HEADERS and reads the body.
+        front_stream: bool = false,
     };
 
     fn start(rig: *ProxyRig, setup: Setup) !void {
@@ -15769,7 +15773,8 @@ const ProxyRig = struct {
             .context = &rig.ph,
             .enable_h2c = true,
             .h2_websocket = true,
-            .h2_dispatcher = rig.td.iface(),
+            .h2_dispatcher = if (setup.front_dispatch) rig.td.iface() else null,
+            .h2_stream_request = if (setup.front_stream) everyRequestStreams else null,
         });
         errdefer rig.front.deinit();
         rig.front.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
@@ -16084,4 +16089,53 @@ test "proxy: the total timeout of an upload ends with the head of its answer" {
     // Both parts, and the end of the chunked body.
     try testing.expect(std.mem.find(u8, out.buffered(), "two") != null);
     try testing.expect(std.mem.endsWith(u8, out.buffered(), "0\r\n\r\n"));
+}
+
+fn everyRequestStreams(_: ?*anyopaque, _: Server.H2RequestPreview) bool {
+    return true;
+}
+
+var early_answer: std.Io.Event = .unset;
+
+fn earlyOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writeAll("ok");
+    try rw.flush();
+    _ = try req.reader().discardRemaining();
+}
+
+fn earlyHook(ctx: ?*anyopaque, _: *http.proxy.ProxyResponse) anyerror!void {
+    const io: *const std.Io = @ptrCast(@alignCast(ctx.?));
+    early_answer.set(io.*);
+}
+
+test "proxy: an HTTP/2 upload takes a second task only where the server has a dispatcher" {
+    for ([_]bool{ false, true }) |dispatch| {
+        var io: std.Io = undefined;
+        var rig: ProxyRig = undefined;
+        early_answer.reset();
+        try rig.start(.{ .origin = earlyOrigin, .h2 = false, .front_dispatch = dispatch, .front_stream = true, .modify_response = .{ .ctx = &io, .func = earlyHook } });
+        defer rig.stop();
+        io = rig.threaded.io();
+        const stream = try rig.front.boundAddress().connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [512]u8 = undefined;
+        var out = stream.writer(io, &wbuf);
+        const w = &out.interface;
+        // Preface, SETTINGS, the HEADERS of `POST http://t/` and half the body.
+        try w.writeAll("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++ "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+            "\x00\x00\x06\x01\x04\x00\x00\x00\x01" ++ "\x83\x86\x84\x41\x01t" ++
+            "\x00\x00\x02\x00\x00\x00\x00\x00\x01" ++ "he");
+        try w.flush();
+        // The origin has answered. With one task the proxy reads that answer
+        // only after the body, so no wait of any length sees it before.
+        const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(if (dispatch) 20 else 2), .clock = .awake } };
+        const early = if (early_answer.waitTimeout(io, wait)) |_| true else |err| switch (err) {
+            error.Timeout => false,
+            else => return err,
+        };
+        try testing.expectEqual(dispatch, early);
+        try w.writeAll("\x00\x00\x02\x00\x01\x00\x00\x00\x01" ++ "lo");
+        try w.flush();
+        try early_answer.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
+    }
 }
