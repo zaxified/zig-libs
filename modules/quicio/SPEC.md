@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-28 (570/592, 22 eq) · src 10e9ae8c6bc5e94f
+**Audit:** review 2026-12-25 · mutation 2026-12-28 (581/607, 26 eq) · src 00900083f3c1d326
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -422,6 +422,10 @@ Conditions of the two test seams are not counted. The first build left 77 of 332
 that: see the CHANGELOG.
 
 **Mutation 2026-12-27** (delta: the arm of `receiveFailed` for ICMP reports, Debug): 1 mutant, killed.
+
+**Mutation 2026-12-28, delta of the last changes (15 mutants: the share of a turn, the reset key of a worker with a
+port of its own):** 11 killed, 4 equivalent or unobservable, 0 open. Equivalent: without a caller's key each worker
+draws its own random key either way. Unobservable: three wipes of key material.
 
 **Mutation 2026-12-28** (what changed since the 25th: each function touched, as a whole; 277 mutants, most of them over the
 worker with two sockets): 259 killed, 18 equivalent, none open. ReleaseSafe. The first tests left 118 undecided, and reading those lines

@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-28 (2926/3039, 113 eq) · src 6266f1562cdd5e16
+**Audit:** review 2026-12-23 · mutation 2026-12-28 (2947/3061, 114 eq) · src 44f617706c44f89e
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1331,6 +1331,11 @@ of keys is judged in ReleaseFast, by the probes and by a search of the memory an
 
 **Mutation 2026-12-24, the lines changed after the review (51 mutants of `endpoint`, `connection_receive`, `connection_send` and `recovery`):** 51 killed, 0 open. A
 first pass left two, and each has a test now: the octets of `retry_from` as the reason for a Retry, and what the handshake of a client that waited holds already when its 0-RTT is weighed.
+
+**Mutation 2026-12-28, delta of the last changes (22 mutants: the closing period and the early freeing of TLS, the
+stateless reset for a Handshake packet, a cleared fixed bit):** 21 killed, 1 equivalent, 0 open. Equivalent: a
+zero-length connection ID means a client, and only a server looks whether a packet names one of its own. The number
+of `retries_per_second` is a policy and has no mutant.
 
 **Mutation 2026-12-28, delta of the arrival time of tickets and `resumed` (15 mutants):** 13 killed, 2 equivalent, 0
 open. Equivalent: the time passed to TLS at every level and not at the application's alone (no ticket comes there, and a

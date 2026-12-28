@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-28 (1666/1738, 71 eq) · src a9359d0a1a202945
+**Audit:** review 2026-12-25 · mutation 2026-12-28 (1701/1784, 82 eq) · src 886266f8362f20c9
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1117,6 +1117,11 @@ over a kernel's QUIC sockets has to answer these.
   map capacity, a flag left set, datagrams of an ended stream freed later, a head not taken off a turn's budget, a look
   for unread octets when none are held back); unobservable: the wipe of octets freed at once (it needs an allocator that
   looks at freed blocks in the fast mode).
+- **Mutation 2026-12-28, delta of the last changes (46 mutants: the buffer of a body and what a lost request gives
+  back under `max_memory`, the close of a session and of the streams transport, a client whose engine has ended):**
+  35 killed, 11 equivalent or unobservable, 0 open. Equivalent: cost only (a look more, the capacity of a buffer: five
+  places), and conditions that another one covers (four). Unobservable: a race of a request with `deinit`, and a wipe
+  that safe builds overwrite anyway.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
