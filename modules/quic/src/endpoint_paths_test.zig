@@ -635,3 +635,27 @@ test "endpoint: a client whose address is proved only after the handshake gets i
         try auditAll(&r);
     }
 }
+
+test "endpoint: no token for an address while it is not known that full datagrams arrive there" {
+    // With a factor of 1 the question after the handshake is in a small datagram, and a second one follows its answer.
+    var r: Rig = try .init(.{ .client_connection = patient, .server = .{ .connection = undefined, .server = true, .unix_at_zero = 0, .unproved_factor = 1 } });
+    defer r.deinit();
+    const c = try unprovedAtTheEnd(&r, true);
+    const e = r.server();
+    const handle: endpoint.Handle = for (e.slots, 0..) |*x, i| {
+        if (x.c == c) break .{ .index = @intCast(i), .generation = x.generation };
+    } else unreachable;
+    var halfway: usize = 0;
+    for (0..5000) |_| {
+        try r.t.run(ms);
+        if (!c.path.validated or c.validation.ends_at == null) continue;
+        halfway += 1;
+        // Something about its paths changes, as with a probe from elsewhere, so the endpoint looks at them again.
+        c.paths_changed +%= 1;
+        e.wake(handle);
+        try r.t.run(ms);
+        if (c.validation.ends_at != null) try testing.expect(c.token.len == 0 and !c.new_token_owed);
+    }
+    try testing.expect(halfway != 0);
+    try testing.expect(c.stats.paths_validated == 1 and r.t.hosts[1].token_len != 0);
+}
