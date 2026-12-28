@@ -681,8 +681,8 @@ pub const Endpoint = struct {
         }
         if (!handed) if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
         e.counters.unproved_octets_received += e.weight(d);
-        // Without the fixed bit it may be another protocol on this port.
-        if (n == 0 or d.bytes.len < answers.reset_cause or d.bytes[0] & 0x40 == 0) {
+        // Without the fixed bit it may be another protocol on this port, but not where peers were told that they may clear it.
+        if (n == 0 or d.bytes.len < answers.reset_cause or (d.bytes[0] & 0x40 == 0 and !e.cfg.connection.grease)) {
             e.counters.dropped_unknown += 1;
             return null;
         }

@@ -770,11 +770,18 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     var want: [16]u8 = undefined;
     token.reset(&want, &e.own_reset, "somebody");
     try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
-    // Without the fixed bit it is another protocol's.
+    // Without the fixed bit it is another protocol's, unless peers were told that they may clear it (RFC 9287): some do in all they send.
     const other = stray(buf[0..1200], "somebody");
     other[0] = 0x01;
+    const offered = r.t.server().cfg.connection;
+    var plain = offered.*;
+    plain.grease = false;
+    r.t.server().cfg.connection = &plain;
     try testing.expect(r.hit(e, from(1), other) == null);
     try testing.expectEqual(@as(u64, 5), e.stats().dropped_unknown);
+    r.t.server().cfg.connection = offered;
+    o = r.hit(e, from(1), other).?.reply;
+    try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
     // Our own answer, sent back to us, is none.
     r.t.now += second;
     for (0..8) |_| {
