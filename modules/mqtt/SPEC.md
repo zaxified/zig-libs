@@ -6,7 +6,7 @@
 
 **Scope:** parity — Eclipse Mosquitto 2.1.2 broker + client libraries (paho, autopaho, rumqttc, mochi-mqtt): MQTT 3.1.1 and 5.0, QoS 0–2 both ways, sessions, extended AUTH, `$SYS`, bridging, persistence seam, ACL/password files, reconnect + in-flight resume, operator limits (surveyed 2026-09-30, re-surveyed 2026-10-16, gaps closed 2026-10-17)
 
-**Audit:** review 2026-10-01 · mutation 2026-12-23 (232/253, 21 eq) · src a32fc2916bf59ba6
+**Audit:** review 2026-10-01 · mutation 2026-12-28 (290/318, 28 eq) · src 1e483bea671ffd54
 
 **Hardening:** fuzz 2026-10-17 (200,000-run budget per harness clean, MQTT_FUZZ: decode ×4, acl-parse, broker-session) · fuzz 2026-10-19 (100,000 runs, new MQTT_FUZZ harness broker-multi: shared client ids, 3.1.1 + 5.0, persistent sessions, delayed Wills, failing subscriber transports) · ct 2026-10-17 (ctgrind: CONNECT password + auth data tainted, `encode` + `decode`, 0 in-file; `acl.Passwords.verify` password tainted, 0 in acl.zig) · panic 2026-10-29 (sweep of every pub entry point, wire + session, + blind review: clock overflows, per-packet compaction and fanout linear; a non-reading subscriber is cut after `TcpServer.write_timeout_ms` (10 s) instead of blocking publishers; `Config.max_subscription_nodes` 1 Mi)
 
@@ -494,6 +494,16 @@ of a node's children is not observable.
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 9 mutants, 9 killed, 0 equivalent, 0 open. Source `60de1fc64d763084` → `c7bc77c678aac3f4`.
 
 **Delta mutation 2026-12-23** (the key drawing of `TcpServer.init`), ReleaseSafe: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `c7bc77c678aac3f4` → `a32fc2916bf59ba6`.
+
+**Delta mutation 2026-12-28** (the filter tries and the shared-group table as array hash maps, their pruning and
+`dropShared`, `TcpServer.serve` and its accept loop, `Client`'s SUBSCRIBE/UNSUBSCRIBE and their acknowledgements),
+ReleaseSafe, schemata: 65 mutants, 58 killed (5 of them hangs), 7 equivalent or unobservable, 0 open. Equivalent: the
+accept backoff cap (cost only), the two empty-list guards of subscribe and unsubscribe (the encoder refuses with the
+same error and the id is freed). Unobservable: `stopping` on a canceled serve and in the read loop, the early exit of
+the drain (they differ only when a connection's write uses up its cancel request and the connection survives it),
+and the `group.await` after the count is zero. 19 mutants had survived the suite; tests were added for pruning under
+`+` and `#`, the group key left by an allocation failure, serving again after a cancel, a connection for which no
+task starts, refused subscribes and acknowledgements of the wrong kind.
 
 ## Performance
 

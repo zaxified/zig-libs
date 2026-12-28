@@ -4153,3 +4153,15 @@ test "cache: the name tables hash under a key of their own, and case still does 
     defer y.deinit();
     try testing.expect(!std.mem.eql(u8, &x.map.key.bytes, &y.map.key.bytes));
 }
+
+test "cache: a localhost name is answered past the cache, with no lookup counted" {
+    var c = try CachingResolver.init(testing.allocator, testing.io, .{ .use_hosts = false }, .{});
+    defer c.deinit();
+    var found = try c.lookupIp("db.localhost");
+    defer found.deinit();
+    try testing.expect(found.lookup.items.len > 0);
+    const s = c.stats();
+    try testing.expectEqual(@as(u64, 0), s.misses);
+    try testing.expectEqual(@as(u64, 0), s.network_lookups);
+    try testing.expectEqual(@as(usize, 0), s.entries);
+}

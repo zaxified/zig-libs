@@ -12430,6 +12430,8 @@ test "a shared subscription that runs out of memory leaves no group name behind"
         saw_induced = true;
         failing.fail_index = std.math.maxInt(usize);
         try testing.expectEqual(@as(?usize, null), b.findShared("$share/g/job/a"));
+        // Not `findShared` alone: a key left behind points at freed memory.
+        try testing.expectEqual(@as(usize, 0), b.shared_by_full.count());
         try b.indexAdd("$share/g/job/a", ref);
     }
     try testing.expect(saw_induced);
@@ -12483,4 +12485,105 @@ test "subscriptions that come and go leave no dead slot in the filter tries or t
     try testing.expectEqual(@as(usize, 50), try slotsInUse(&b.shared_index.root.children));
     try testing.expectEqual(@as(usize, 50), try slotsInUse(&b.shared_by_full));
     for (&kept, lens) |*f, n| try testing.expect(b.indexRef(f[0][0..n[0]], ref.owner) != null);
+}
+
+test "removing the last filter under '+', or a group's '#' filter, leaves no node behind" {
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var session: Session = undefined;
+    const ref: SubRef = .{ .owner = .{ .session = &session }, .qos = .at_most_once };
+    for ([_][]const u8{ "a/+", "$share/g/a/#" }) |f| {
+        try b.indexAdd(f, ref);
+        b.indexRemove(f, ref.owner);
+    }
+    try testing.expectEqual(@as(usize, 0), b.index.root.children.count());
+    try testing.expectEqual(@as(usize, 0), b.shared_index.root.children.count());
+}
+
+/// Connects, sends CONNECT and reads the CONNACK.
+fn connectAndAck(io: std.Io, srv: *TcpServer) !void {
+    const stream = try srv.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var w = stream.writer(io, &.{});
+    try w.interface.writeAll(try packet.encodeConnect(&buf, .{ .client_id = "again", .keep_alive_s = 30 }));
+    var rbuf: [8]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    _ = try r.interface.takeArray(4);
+}
+
+fn serveResult(s: *TcpServer) anyerror!void {
+    return s.serve();
+}
+
+/// So that a connection that is never answered fails the test, not hangs it.
+fn shutdownAfter(io: std.Io, done: *std.Io.Event, srv: *TcpServer, serving: *std.Io.Future(anyerror!void)) void {
+    done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {
+        serving.cancel(io) catch {};
+        srv.shutdown();
+    };
+}
+
+test "a TcpServer whose serve was canceled serves connections again" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = TcpServer.init(io, &b);
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+
+    var first = try io.concurrent(serveResult, .{&srv});
+    connectAndAck(io, &srv) catch |err| {
+        first.cancel(io) catch {};
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    try testing.expectError(error.Canceled, first.cancel(io));
+
+    var second = try io.concurrent(serveResult, .{&srv});
+    var done: std.Io.Event = .unset;
+    var guard = try io.concurrent(shutdownAfter, .{ io, &done, &srv, &second });
+    const result = connectAndAck(io, &srv);
+    done.set(io);
+    guard.await(io);
+    second.cancel(io) catch {};
+    try result;
+}
+
+test "a connection for which no task starts is closed and not waited for" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const NoGroupTask = struct {
+        fn refuse(_: ?*anyopaque, _: *std.Io.Group, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque) void) std.Io.ConcurrentError!void {
+            return error.ConcurrencyUnavailable;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.groupConcurrent = NoGroupTask.refuse;
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = TcpServer.init(.{ .userdata = io.userdata, .vtable = &vtable }, &b);
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+
+    var serving = try io.concurrent(serveResult, .{&srv});
+    const stream = srv.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        serving.cancel(io) catch {};
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [8]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var done: std.Io.Event = .unset;
+    var guard = try io.concurrent(shutdownAfter, .{ io, &done, &srv, &serving });
+    // Closed by the server, with nothing on it.
+    const got = r.interface.takeByte();
+    srv.shutdown();
+    const served = serving.await(io);
+    done.set(io);
+    guard.await(io);
+    try testing.expectError(error.EndOfStream, got);
+    try served;
 }
