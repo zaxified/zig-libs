@@ -1158,6 +1158,8 @@ records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
+- **The limit of a ticket looks at the leaf alone (2026-12-28).** A ticket for a client certificate ends with the `notAfter` of the leaf; an
+  intermediate of that chain that ends sooner is not looked at, so a resumption can outlive it, by the lifetime of a ticket at most.
 ## Open
 
 - The KeyUpdate path holds only pointers in its own frames (HKDF and record setup burn their own) and is not in the stack probe.
