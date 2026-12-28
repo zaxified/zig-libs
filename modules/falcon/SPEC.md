@@ -133,7 +133,7 @@ status).
   and 131 on baseline x86-64 (`sign` 222: no basis FFTs per signature); the
   pins are in `scripts/checks/ctgrind-expected.tsv`. Whether the `fpr` branches
   are a real leak or an artifact of how LLVM lowers the masking selects is open
-  (see *Open*), and no dudect/binsec run exists: an out-of-toolchain dudect run
+  (see *Open*), and no dudect or BINSEC run of signing exists (`scripts/checks/binsec.sh` covers the NTT and `mulq` only): an out-of-toolchain dudect run
   before production signing is the honest ask. Keygen (`ntru.zig`) preserves
   the reference's structure and shares the integer `fpr`; it runs once per key,
   so its exposure is far smaller than the signer's.
