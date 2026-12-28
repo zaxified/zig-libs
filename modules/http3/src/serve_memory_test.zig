@@ -50,10 +50,11 @@ fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
     }
 }
 
-/// More than a connection that asked for little holds, and far less than one with bodies nobody has read.
-const connection_kept = 50_000;
-/// A handler that stands, of a request with a body.
-const handler_kept = 10_000;
+/// More than a connection that is over holds beside its handlers, and far less than one with bodies nobody has read.
+const connection_kept = 16_000;
+/// More than a handler that stands holds, of a request with a body: what it has for itself (`server.handlerOwn`), 4 KiB of the body
+/// that it may be reading, and the record of the request.
+const handler_kept = 36_000;
 
 /// Its credit for all answers is a drop, so what was written stays with the server.
 const stingy: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 } };
@@ -469,14 +470,16 @@ fn closedClients(comptime at_once: bool) !void {
         v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
     };
     defer for (&visits) |*wave| for (wave) |*v| v.deinit();
-    const Held = struct { s: *serve.Server, bound: u64 };
-    for (&visits) |*wave| {
+    const Held = struct { s: *serve.Server, bound: u64, running: usize = 0 };
+    for (&visits, 1..) |*wave, n| {
         const empty = s.stats().transport.memory_held;
         for (wave) |*v| try c.send(v);
-        // Until much of what they send is held.
-        try h.wait(Held{ .s = &s, .bound = empty + crowd * 150_000 }, struct {
+        // Until much of what they send is held, and both handlers of each stand: the second request begins when the first has no
+        // credit left, and with fewer handlers the bound below would say less.
+        try h.wait(Held{ .s = &s, .bound = empty + crowd * 150_000, .running = 1 + n * crowd * 2 }, struct {
             fn f(x: Held) bool {
-                return x.s.stats().transport.memory_held >= x.bound;
+                const now = x.s.stats();
+                return now.running == x.running and now.transport.memory_held >= x.bound;
             }
         }.f);
         for (wave) |*v| c.quit(v);
