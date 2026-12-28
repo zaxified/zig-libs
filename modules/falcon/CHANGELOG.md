@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-28** — **SECURITY:** multiplication modulo q no longer divides. In a ReleaseSmall build it was a `div`
+- **2026-12-28** — **SECURITY:** multiplication and inversion modulo q no longer divide. In a ReleaseSmall build it was a `div`
   instruction on values derived from the secret `f` and `g`, whose time depends on them (the KyberSlash class), when
   the public key is computed: at key generation and when a secret key is decoded. ReleaseFast already compiled to a
   multiplication. No result changes.

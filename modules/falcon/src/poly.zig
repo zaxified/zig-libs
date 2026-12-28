@@ -52,9 +52,10 @@ test "mulq reduces exactly on both sides of every multiple of q" {
     }
 }
 
+/// `base` below `q`, as in `mulq`.
 fn powq(base: u32, exp: u32) u32 {
     var result: u32 = 1;
-    var b = base % q;
+    var b = base;
     var e = exp;
     while (e != 0) : (e >>= 1) {
         if (e & 1 != 0) result = mulq(result, b);
