@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **BEHAVIOURAL, Fix (server, `Options.allow_connect`; by `http.mux`): a CONNECT that was answered with a 2xx is a tunnel, and no limit of a request's body holds for it any more,** as for one with `:protocol`: not `max_body_bytes`, 1 MiB by default,
+  and no clock of `body_rate`. The transport is asked to keep its connection. **Nothing else of ours bounds a quiet one: a handler that wants a bound has to set it itself.** Until the 2xx is out it is a request with a body as before.
 - **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
   window, closed and came again made the ceiling close others. The server now tells the transport in the turn it hears of the end that it reads no more. For a transport of your own: `close` may come after `closed`.
 - **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
