@@ -5,6 +5,23 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix** (in `Worker.move`, not yet released): what came together with the peer's close, and the App had not
+  read yet, was thrown away if the socket went in the same turn. After a move out of `App.stayed` a connection that did move
+  was still told that it had stayed.
+- **2026-12-27** — **Fix** (in `Worker.move`, not yet released): after a connection had come back to the socket before, a
+  worker that takes clients could end by an overflow, and one that does not could close a good connection. One that is
+  only asking at a socket that goes, and is proved at another, goes back there and is not closed. A socket of the
+  caller's given back does not add its old drops to `Stats.kernel_drops` again; `ip6_only` holds for one of the caller's
+  too; a client taken by an `App.incoming` that moves does not keep its place at a socket that has gone.
+- **2026-12-27** — **Fix** (in `Worker.move`, not yet released): an IPv6 worker asked to move to an IPv4 address was bound to
+  another one, or to all; a connection that a client had opened at the socket of a move was left without one when that
+  socket went, and is now closed and told; at a worker that takes clients a listener that had broken was not noticed
+  while the other socket went on hearing; `NonQuic.local` was a wildcard at a client on two sockets, and a client that
+  had moved to a wildcard answered from the kernel's choice of address, as did a worker on `::ffff:0.0.0.0`;
+  `sendNonQuic` refused an address that only the socket before can reach; `Stats.kernel_drops` could go back; `ip6_only`
+  was forgotten by a move from one address to all, or from IPv4; the close of a connection that the App had done with
+  was lost if its socket went before it left. A socket on the port of a wildcard one, or a wildcard on the port of
+  one that is there, is `InvalidSocket`: the two could not be told apart.
 - **2026-12-27** — a receive error that carries an ICMP report (new names in `udpio`) is counted and otherwise
   ignored, as `ConnectionRefused` is.
 - **2026-12-27** — **ADDED:** `Options.share_ns`, how long a turn is at each kind of its work while there is more: 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidConfig`. Less is for a loop that

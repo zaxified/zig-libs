@@ -96,6 +96,10 @@ pub const Peer = struct {
     /// Called before the decision, and in each turn.
     trap: ?*const fn (*Peer) void = null,
     drive_trap: ?*const fn (*Peer) void = null,
+    /// At the end of `open`; in `gone`.
+    open_trap: ?*const fn (*Peer) void = null,
+    gone_trap: ?*const fn (*Peer) void = null,
+    stayed_trap: ?*const fn (*Peer) void = null,
     /// Has finished with each connection as soon as the handshake is done.
     quits: bool = false,
     fail_open: bool = false,
@@ -167,6 +171,7 @@ pub const Peer = struct {
 
     pub fn stayed(p: *Peer, s: *Conn, _: *Connection, why: root.StayError) void {
         if (s.job) |j| j.stayed = why else p.stayed_here = why;
+        if (p.stayed_trap) |f| f(p);
     }
 
     pub fn incoming(p: *Peer, in: *const quic.endpoint.Incoming) root.Decision {
@@ -194,6 +199,7 @@ pub const Peer = struct {
         p.shown = c.path.remote;
         p.shown_local = c.path.local;
         _ = p.opened.fetchAdd(1, .release);
+        if (p.open_trap) |f| f(p);
     }
 
     pub fn drive(p: *Peer, s: *Conn, c: *Connection, now: quic.Instant) root.Turn {
@@ -232,6 +238,7 @@ pub const Peer = struct {
 
     pub fn gone(p: *Peer, s: *Conn) void {
         _ = p.gone_count.fetchAdd(1, .monotonic);
+        if (p.gone_trap) |f| f(p);
         if (s.job) |j| if (j.state.load(.monotonic) != .wrong) j.state.store(.over, .release);
     }
 

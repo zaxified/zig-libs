@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-27 (311/315, 4 eq) · src d1b818d10eb25f0a
+**Audit:** review 2026-12-25 · mutation 2026-12-28 (570/592, 22 eq) · src 10e9ae8c6bc5e94f
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice)
 
@@ -131,11 +131,22 @@ after a failed proof, needs nothing else. At most two sockets: the current one (
 which is closed when no client connection is proved only there. A server worker keeps its listener for good. With two
 sockets the thread waits on an `epoll` instance, so that `Wait` keeps its two descriptors; a worker that never moves has
 none. A GSO batch, the datagram kept after a full socket and ECN belong to the socket they were built for. quinn's
-`Endpoint::rebind` drops the old socket at once; keeping it is what lets a failed move go back. Before a newest socket is replaced, a connection with an
-unproved attempt on it gives it up (`Connection.abandonMigration`), so that several moves in a row do not cost it its
-path; one that falls back to a socket given up since moves on to an open one or is closed, and nothing leaves by a socket
-its label does not name (RFC 9000 section 9.5). At a wildcard a socket is told by its port. Datagrams received and not yet
-looked at are dropped at a move, and a handshake under way stays until the next one.
+`Endpoint::rebind` drops the old socket at once; keeping it is what lets a failed move go back. Datagrams received and not
+yet looked at are dropped at a move, and a handshake under way stays until the next one.
+
+**When a socket goes**, each connection whose path is there, in this order: a client's moves to the new socket; one that is
+only asking there returns to where it was proved, if that is at another socket of ours (a client's at once,
+`Connection.abandonMigration`; a server's when `quic` hears no answer or its peer sends there); any other is closed and says so
+from the socket that goes. So a connection that a client opened at the socket of a move ends with that socket: it knows no other
+address of ours (RFC 9000 section 9.6 is not used). One that falls back later to a socket that has gone moves on to an open one or is closed.
+Nothing leaves by a socket its label does not name (RFC 9000 section 9.5): without one it does not leave, as if lost.
+
+Whether the socket before is needed is asked of the connections when one has been proved elsewhere or has gone, not counted:
+a count has to be right at each way a connection comes to a socket and leaves it, and was not.
+
+At a wildcard a socket is told by its port, so a move to a socket on the port of a wildcard one is `InvalidSocket`. With port 0
+that can happen by itself once in about 28,000 moves from all IPv4 addresses to an IPv6 one, whose ports are drawn
+apart: call `move` again.
 
 ## What is not QUIC
 
@@ -393,6 +404,16 @@ Conditions of the two test seams are not counted. The first build left 77 of 332
 that: see the CHANGELOG.
 
 **Mutation 2026-12-27** (delta: the arm of `receiveFailed` for ICMP reports, Debug): 1 mutant, killed.
+
+**Mutation 2026-12-28** (what changed since the 25th: each function touched, as a whole; 277 mutants, most of them over the
+worker with two sockets): 259 killed, 18 equivalent, none open. ReleaseSafe. The first tests left 118 undecided, and reading those lines
+showed nine defects in what `Worker.move` leaves behind; a review of the repairs showed more: see the CHANGELOG. The
+equivalent ones: a system call, a turn or a question more with the same answer (seven), a value written again before it is
+read (four), an option of several workers where there is one (two), a check where nothing is there to tell apart (four), and
+a connection ID that a stranger would have to guess (one). The card adds these to the 315 before, so a function that changed is
+counted in both. Two tests carry most of it: `two_sockets_test.zig` stands between two turns of a worker, and `walk_test.zig`
+moves at random and asks after each turn whether every connection is at a socket that is there (280 walks at its first
+run, 8 in each lane; `QUICIO_WALKS`). A test that failed once without a mutant had read the App's count before the App had counted.
 
 ## Anchoring
 

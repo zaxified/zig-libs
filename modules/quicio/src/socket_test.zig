@@ -28,6 +28,23 @@ fn socket(port: u16, reuse: bool) !linux.fd_t {
     return fd;
 }
 
+/// Two on one address by `SO_REUSEADDR`.
+fn reused(port: u16) ![2]linux.fd_t {
+    var fds: [2]linux.fd_t = undefined;
+    var name: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    for (&fds, 0..) |*fd, i| {
+        fd.* = @intCast(linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0));
+        const on: u32 = 1;
+        _ = linux.setsockopt(fd.*, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&on), 4);
+        if (linux.errno(linux.bind(fd.*, @ptrCast(&name), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+            for (fds[0 .. i + 1]) |x| close(x);
+            return testkit.loopbackSkip("no such loopback here", .{});
+        }
+        name.port = std.mem.nativeToBig(u16, portOf(fd.*));
+    }
+    return fds;
+}
+
 fn close(fd: linux.fd_t) void {
     _ = linux.close(fd);
 }
@@ -132,8 +149,22 @@ test "sockets that cannot be served on are refused, and left open" {
     try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{one}, o));
     // The same socket twice, under two descriptors.
     try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{ shared, twin }, o));
-    // Two ports for a group that shares one.
+    // Two ports for a group that shares one, also if either could be shared.
     try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{ one, other }, o));
+    const elsewhere = try socket(0, true);
+    defer close(elsewhere);
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{ shared, elsewhere }, o));
+    // One port for a group in which each has its own.
+    const same = try socket(portOf(shared), true);
+    defer close(same);
+    var apart = o;
+    apart.shared_port = false;
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{ shared, same }, apart));
+    // One port by an option that does not share it among them: the last one bound gets everything.
+    const last = try reused(0);
+    defer close(last[0]);
+    defer close(last[1]);
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &last, o));
     var bad = o;
     bad.address = app.any4;
     try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..1], &.{one}, bad));
@@ -161,6 +192,10 @@ const Other = struct {
     /// What `sendNonQuic` said last.
     failed: ?root.SendError = null,
     greasing_accept: bool = false,
+    /// Moves its worker before it answers, once.
+    moves: ?root.Move = null,
+    /// What it holds for its connections.
+    held: quic.endpoint.Ceiling.Shared = .{},
 
     pub const Conn = Peer.Conn;
     const Server = root.Group(Other);
@@ -195,7 +230,15 @@ const Other = struct {
         _ = a.peer.unopened_count.fetchAdd(1, .release);
     }
 
+    pub fn ceiling(a: *Other) *quic.endpoint.Ceiling.Shared {
+        return &a.held;
+    }
+
     pub fn nonQuic(a: *Other, w: *Server.Worker, d: *const root.NonQuic) void {
+        if (a.moves) |to| {
+            a.moves = null;
+            _ = w.move(to) catch unreachable;
+        }
         _ = a.octets.fetchAdd(d.data.len, .monotonic);
         var buf: [256]u8 = undefined;
         const answer = std.mem.print(&buf, "re:{s}", .{d.data[0..@min(d.data.len, 200)]}) catch unreachable;
@@ -256,6 +299,8 @@ test "what is not QUIC goes to the App, which answers from the port, and QUIC go
         try testing.expectEqualStrings("re:", back[0..3]);
         try testing.expectEqualStrings(x, back[3..]);
     }
+    // The answer is here before the App has counted.
+    try app.until(&.{}, Reached{ .a = &other.seen, .n = theirs.len }, reached);
     try testing.expectEqual(@as(u32, theirs.len), other.seen.load(.acquire));
     try testing.expectEqual(@as(u64, theirs.len), server.stats(0).non_quic);
 
@@ -416,13 +461,14 @@ test "after a worker has left, its endpoint's counts are those of the end" {
     try testing.expectEqual(@as(u64, 1), x.server.workers[0].endpointStats().accepted);
 }
 
-test "after a worker has left, connect says Closing, also if nobody had said stop" {
+test "after a worker has left, connect and move say Closing, also if nobody had said stop" {
     var x: Spent = .{};
     try x.init();
     defer x.deinit();
     // As after `end` of a worker alone: nothing but the phase speaks.
     x.client.shared.stop_at.store(std.math.maxInt(u64), .release);
     try testing.expectError(error.Closing, x.client.workers[0].connect(.{ .remote = x.server.address(), .tls = &app.client_tls }, null));
+    try testing.expectError(error.Closing, x.client.workers[0].move(.{ .address = app.any4 }));
 }
 
 test "waking through no Link does nothing" {
@@ -575,4 +621,222 @@ test "a mixed worker that has moved to a wildcard answers from the port it was a
     for (0..10) |_| _ = try g.turn(0);
     const reply = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try testing.expectEqual(new, reply[0].from.getPort());
+}
+
+/// `g`'s answer to a datagram that is not QUIC, sent to `to`: where it comes from, or null.
+fn asked(g: *Other.Server, to: quic.Address) !?quic.Address {
+    var tx = udpio.Socket.bind(io, if (to == .ip4) .{ .ip4 = .unspecified(0) } else .{ .ip6 = .unspecified(0) }, .{}) catch return testkit.loopbackSkip("no loopback here", .{});
+    defer tx.close(io);
+    try tx.send(io, .{ .to = &to, .data = "\x00\x01stun" });
+    var datagrams: [1]udpio.Datagram = undefined;
+    var controls: [1]udpio.Batch.Control = undefined;
+    var buffer: [2048]u8 = undefined;
+    for (0..500) |_| {
+        _ = try g.turn(0);
+        const got = try tx.tryReceive(.init(&datagrams, &controls, &buffer));
+        if (got.len != 0) return got[0].from;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return null;
+}
+
+test "an answer to what is not QUIC leaves from the address and port that were asked, wherever the worker has moved" {
+    const Address = quic.Address;
+    const second: Address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = 0 } };
+    const six: Address = .{ .ip6 = .loopback(0) };
+    const every4: Address = .{ .ip4 = .unspecified(0) };
+    const every6: Address = .{ .ip6 = .unspecified(0) };
+    const mapped4: Address = .{ .ip6 = .fromAny(every4) };
+    const Case = struct {
+        name: []const u8,
+        takes: bool = true,
+        at: Address,
+        to: ?root.Move = null,
+        /// A connection that stays on the socket before, and so keeps it.
+        stays: bool = false,
+        /// Where the socket in use is asked, and the one before.
+        ask: Address = second,
+        ask_before: ?Address = null,
+    };
+    for ([_]Case{
+        .{ .name = "a wildcard", .at = every4 },
+        .{ .name = "a server's wildcards", .at = every4, .to = .{ .address = null }, .ask_before = second },
+        .{ .name = "a client's wildcard", .takes = false, .at = every4, .to = .{ .address = null } },
+        .{ .name = "a client's two wildcards", .takes = false, .at = every4, .to = .{ .address = null }, .stays = true, .ask_before = second },
+        .{ .name = "every IPv4 address, on IPv6", .at = mapped4 },
+        .{ .name = "from every address to every IPv4 address", .at = every6, .to = .{ .address = every4 }, .ask_before = second },
+        .{ .name = "from IPv4 to IPv6", .at = app.any4, .to = .{ .address = six }, .ask = six, .ask_before = app.any4 },
+        .{ .name = "from one address to a wildcard", .at = app.any4, .to = .{ .address = every4 }, .ask_before = app.any4 },
+        .{ .name = "from a wildcard to one address", .at = every4, .to = .{ .address = app.any4 }, .ask = app.any4, .ask_before = second },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.name});
+        var other: Other = .{ .peer = undefined };
+        try other.peer.init();
+        var o = Other.options();
+        o.address = c.at;
+        o.endpoint.server = c.takes;
+        var g: Other.Server = undefined;
+        g.init(testing.allocator, io, (&other)[0..1], o) catch |err| return switch (err) {
+            error.AddressUnavailable, error.AddressFamilyUnsupported => testkit.loopbackSkip("no such loopback here", .{}),
+            else => err,
+        };
+        defer g.deinit();
+        const w = &g.workers[0];
+        var silent = try udp();
+        defer silent.close(io);
+        if (c.stays) try w.connect(.{ .remote = silent.address(), .tls = &app.client_tls, .config = &Other.plain }, null);
+        const before = w.socket.address().getPort();
+        if (c.to) |to| _ = try w.move(to);
+        try testing.expectEqual(c.ask_before != null, w.prior != null);
+        var to = c.ask;
+        to.setPort(w.socket.address().getPort());
+        try testing.expectEqual(@as(?Address, to), try asked(&g, to));
+        if (c.ask_before) |a| {
+            to = a;
+            to.setPort(before);
+            try testing.expectEqual(@as(?Address, to), try asked(&g, to));
+        }
+    }
+}
+
+test "sendNonQuic that names no address leaves from where the worker is reached" {
+    for ([_]bool{ true, false }) |takes| {
+        errdefer std.debug.print("takes clients: {}\n", .{takes});
+        var other: Other = .{ .peer = undefined };
+        try other.peer.init();
+        var o = Other.options();
+        o.endpoint.server = takes;
+        var g: Other.Server = undefined;
+        g.init(testing.allocator, io, (&other)[0..1], o) catch |err| return switch (err) {
+            error.AddressUnavailable, error.AddressFamilyUnsupported => testkit.loopbackSkip("no loopback here", .{}),
+            else => err,
+        };
+        defer g.deinit();
+        const w = &g.workers[0];
+        var sock = try udp();
+        defer sock.close(io);
+        // This one keeps the socket before.
+        try w.connect(.{ .remote = sock.address(), .tls = &app.client_tls, .config = &Other.plain }, null);
+        _ = try w.move(.{ .address = app.any4 });
+        try testing.expect(w.prior != null);
+        // Nor does one whose socket has gone: at the peer's port there is none of ours.
+        for ([_]?quic.Address{ null, sock.address() }) |from| {
+            try w.sendNonQuic(sock.address(), from, "hello");
+            var datagrams: [1]udpio.Datagram = undefined;
+            var controls: [1]udpio.Batch.Control = undefined;
+            var buffer: [2048]u8 = undefined;
+            const got = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+            try testing.expectEqualStrings("hello", got[0].data);
+            try testing.expectEqual(w.address().getPort(), got[0].from.getPort());
+        }
+    }
+    // Nor does one that names all of them, whatever the family of the peer.
+    for ([_]quic.Address{ .{ .ip4 = .unspecified(0) }, .{ .ip6 = .unspecified(0) } }) |every| {
+        errdefer std.debug.print("at {any}\n", .{every});
+        var other: Other = .{ .peer = undefined };
+        try other.peer.init();
+        var o = Other.options();
+        o.address = every;
+        if (every == .ip6) o.ip6_only = false;
+        var g: Other.Server = undefined;
+        g.init(testing.allocator, io, (&other)[0..1], o) catch |err| return switch (err) {
+            error.AddressUnavailable, error.AddressFamilyUnsupported => testkit.loopbackSkip("no IPv6 here", .{}),
+            else => err,
+        };
+        defer g.deinit();
+        var sock = try udp();
+        defer sock.close(io);
+        var buffer: [2048]u8 = undefined;
+        try g.workers[0].sendNonQuic(sock.address(), g.workers[0].address(), "hello");
+        try testing.expectEqualStrings("hello", try next(&sock, &buffer));
+    }
+}
+
+/// Runs of `size` octets each, as the kernel would have given them.
+fn arrive(w: *Other.Server.Worker, from: []const quic.Address, data: []u8, size: u16) void {
+    for (w.slots[0..from.len], from) |*d, a| d.* = .{ .from = a, .data = data, .meta = .{ .segment_size = size }, .truncated = false, .control_truncated = false };
+    w.got = w.slots[0..from.len];
+}
+
+test "a run of which one datagram is not QUIC: the App has that one, the endpoint the others" {
+    var other: Other = .{ .peer = undefined };
+    try other.peer.init();
+    var g: Other.Server = undefined;
+    try g.init(testing.allocator, io, (&other)[0..1], Other.options());
+    defer g.deinit();
+    const w = &g.workers[0];
+    var sock = try udp();
+    defer sock.close(io);
+    var data: [2400]u8 = @splat('.');
+    data[0..2].* = "\x00\x01".*;
+    // A version nobody knows, which is answered.
+    data[1200..1215].* = .{ 0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
+    arrive(w, &.{sock.address()}, &data, 1200);
+    _ = try g.turn(0);
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqualStrings("re:\x00\x01.", (try next(&sock, &buffer))[0..6]);
+    const versions = try next(&sock, &buffer);
+    try testing.expectEqual(@as(u8, 0x80), versions[0] & 0x80);
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, versions[1..5], .big));
+    // Nothing can be sent to port 0, so nobody is asked.
+    arrive(w, &.{.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }}, &data, 1200);
+    _ = try g.turn(0);
+    try testing.expectEqual(@as(u64, 1), g.stats(0).non_quic);
+    try testing.expectEqual(@as(u32, 1), other.seen.load(.acquire));
+}
+
+test "an App that moves out of nonQuic: what was received before and not looked at is lost" {
+    var other: Other = .{ .peer = undefined, .moves = .{ .address = app.any4 } };
+    try other.peer.init();
+    var g: Other.Server = undefined;
+    try g.init(testing.allocator, io, (&other)[0..1], Other.options());
+    defer g.deinit();
+    var sock = try udp();
+    defer sock.close(io);
+    var data = "\x00stun".*;
+    const a = sock.address();
+    arrive(&g.workers[0], &.{ a, a, a }, &data, 0);
+    for (0..3) |_| _ = try g.turn(0);
+    try testing.expectEqual(@as(u32, 1), other.seen.load(.acquire));
+}
+
+test "what is not QUIC, by its first octets" {
+    const isNonQuic = @import("worker.zig").isNonQuic;
+    for ([_][]const u8{ "\x00", "\x3f\xff", "\x01\x00\x00\x00\x00", "\x80\x00\x00\x00", "\x80\x00\x00\x00\x01", "\xbf\x01\x00\x00\x00\x00" }) |x| try testing.expect(isNonQuic(x));
+    // Version Negotiation, of the least octets it is told by.
+    for ([_][]const u8{ "", "\x40", "\xc0\x00\x00\x00\x01", "\x80\x00\x00\x00\x00", "\xbf\x00\x00\x00\x00\x08" }) |x| try testing.expect(!isNonQuic(x));
+}
+
+test "a ceiling: what the App holds counts, by its own hook and not by the options" {
+    var other: Other = .{ .peer = undefined };
+    try other.peer.init();
+    var o = Other.options();
+    o.endpoint.ceiling = .{ .octets = 1 << 20 };
+    var g: Other.Server = undefined;
+    try g.init(testing.allocator, io, (&other)[0..1], o);
+    other.held.octets.store(300_000, .release);
+    _ = try g.turn(0);
+    try testing.expect(g.stats(0).memory_held >= 300_000);
+    other.held.octets.store(0, .release);
+    g.deinit();
+    o.endpoint.ceiling.?.shared = &other.held;
+    try testing.expectError(error.InvalidConfig, g.init(testing.allocator, io, (&other)[0..1], o));
+}
+
+test "a worker with a thread of its own is not driven by anybody else" {
+    if (!testkit.child.supported) return testkit.skip("no child here", .{});
+    var x: Peer = undefined;
+    try x.init();
+    var g: Group = undefined;
+    try app.make(&g, testing.allocator, (&x)[0..1], serverOptions2());
+    defer g.deinit();
+    const S = struct {
+        fn turns(y: *Group) u8 {
+            _ = y.turn(0) catch {};
+            return 0;
+        }
+    };
+    try testing.expectEqual(testkit.child.Outcome{ .exited = 0 }, try testkit.child.run(S.turns, .{&g}, .{ .limit_ms = 5000 }));
+    try g.start();
+    try testing.expect(try testkit.child.run(S.turns, .{&g}, .{ .limit_ms = 5000 }) == .signaled);
 }
