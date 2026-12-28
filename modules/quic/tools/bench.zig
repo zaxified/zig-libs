@@ -3,7 +3,7 @@
 //! Benchmark of the codecs per packet: header plus frames read, and header plus frames written; these
 //! rows compare nothing foreign, the numbers say what the codecs add to a packet, beside an AEAD that
 //! costs several hundred nanoseconds at 1200 octets. The `cmp_*` rows compare whole connections with
-//! quinn-proto (`bench_compare.zig`, `tools/peers.sh`); `BENCH_STAT=1` adds datagrams and memory.
+//! quinn-proto and ngtcp2 (`bench_compare.zig`, `tools/peers.sh`); `BENCH_STAT=1` adds datagrams and memory.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-quic` runs it (always ReleaseFast); `zig build
 //! check-interop` compiles it. Only the `cmp_*` rows need something outside this repository. Arguments filter workloads
