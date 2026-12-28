@@ -25,9 +25,14 @@
 # the ones a human has to decide about. Then a grand total of each class.
 set -uo pipefail
 
-# Names the Zig toolchain owns inside `.zig-cache`. Everything else is a guest,
-# whoever put it there.
-COMPILER_OWNED=" o h z tmp p b "
+# Names the Zig toolchain owns inside `.zig-cache` (`c` is the cached build
+# configuration of 0.17). Everything else is a guest, whoever put it there --
+# except a guest that is itself a compiler cache directory: `--cache-dir
+# .zig-cache/fast` is where the development compiler writes, and a directory
+# holding both `o/` and `h/` is one whatever its name. Counted as a guest it was
+# the largest "not rebuildable" entry of every cache (2026-12-28: 18 GB in this
+# repository and its worktrees), so the script never offered it.
+COMPILER_OWNED=" o h z tmp p b c "
 
 human() { awk -v b="${1:-0}" 'BEGIN{
   split("B KB MB GB TB", u, " "); i=1;
@@ -60,7 +65,7 @@ while IFS= read -r cache; do
   n_caches=$((n_caches + 1))
   nested=0
   case "${cache%/.zig-cache}" in *"/.zig-cache/"*) nested=1; n_nested=$((n_nested + 1)) ;; esac
-  owned=0 guest=0 entries=""
+  owned=0 guest=0 entries="" cache_dirs=""
   for e in "$cache"/*; do
     [ -e "$e" ] || continue
     name="$(basename "$e")"
@@ -68,6 +73,9 @@ while IFS= read -r cache; do
     [ -n "$size" ] || continue
     if [[ "$COMPILER_OWNED" == *" $name "* ]]; then
       owned=$((owned + size))
+    elif [ -d "$e/o" ] && [ -d "$e/h" ]; then
+      owned=$((owned + size))
+      cache_dirs="${cache_dirs}${size}\t${name}\n"
     else
       guest=$((guest + size))
       entries="${entries}${size}\t${name}\n"
@@ -78,7 +86,12 @@ while IFS= read -r cache; do
   else
     printf '%s\n' "$cache"
   fi
-  printf '    rebuildable (o h z tmp p b): %s\n' "$(human "$owned")"
+  printf '    rebuildable (o h z tmp p b c): %s\n' "$(human "$owned")"
+  if [ -n "$cache_dirs" ]; then
+    printf '%b' "$cache_dirs" | sort -rn | while IFS=$'\t' read -r s n; do
+      [ -n "$n" ] && printf '        %10s  of it in %s/ (a compiler cache directory of its own)\n' "$(human "$s")" "$n"
+    done
+  fi
   printf '    NOT rebuildable:             %s\n' "$(human "$guest")"
   if [ -n "$entries" ]; then
     printf '%b' "$entries" | sort -rn | while IFS=$'\t' read -r s n; do
@@ -108,10 +121,11 @@ fi
 if [ "$total_owned" -gt 0 ]; then
   cat <<'EOF'
 
-To reclaim only the rebuildable part, per cache directory C, deleting file by
-file (never `rm -rf`, and never `o` without `h`):
+To reclaim only the rebuildable part, per cache directory C (a `.zig-cache`, or
+a compiler cache directory inside one such as `.zig-cache/fast`), deleting file
+by file (never `rm -rf`, and never `o` without `h`):
 
-    for sub in o h z tmp p b; do
+    for sub in o h z tmp p b c; do
       [ -d "$C/$sub" ] || continue
       find "$C/$sub" -type f -delete
       find "$C/$sub" -depth -type d -empty -delete
