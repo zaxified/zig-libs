@@ -21,6 +21,7 @@ const std = @import("std");
 const aesgcm = @import("aesgcm");
 const chachapoly = @import("chachapoly");
 const burn = @import("burn.zig");
+const sha2 = @import("sha2");
 const headerprot = @import("headerprot.zig");
 const keyschedule = @import("keyschedule.zig");
 const protection = @import("protection.zig");
@@ -29,8 +30,9 @@ const version = @import("version.zig");
 const HeaderKey = headerprot.HeaderKey;
 const ProtectionError = protection.ProtectionError;
 const Version = version.Version;
-const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
-const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+// std's HKDF and HMAC over the sibling `sha2`: the same octets, its block functions.
+const HkdfSha256 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.Hmac(sha2.Sha256));
+const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.Hmac(sha2.Sha384));
 
 pub const SuiteError = error{
     /// The traffic secret is not as long as the hash of the suite.

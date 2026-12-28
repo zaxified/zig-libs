@@ -607,6 +607,12 @@ pub const Config = struct {
     /// handshake is the inner one's (its SNI, ALPN, tickets); a declined
     /// offer gets `retry_configs`. Needs `Server.setEchBuffer`.
     ech: ?*const ech.Ech = null,
+    /// HANDS OUT THE CONNECTION'S KEYS: every traffic and exporter secret,
+    /// for an SSLKEYLOGFILE (RFC 9850) that lets the server's operator
+    /// decrypt a capture — see `KeyLog`. For TLS records and `quic` alike.
+    /// Null (the default): no secret leaves the module this way. Only the
+    /// caller sets it; the module reads no environment variable.
+    key_log: ?KeyLog = null,
 
     pub const CheckError = CertifiedKey.CheckError || ech.Ech.CheckError || error{
         /// `cipher_suites` is empty (rustls's provider check: "no usable
@@ -669,6 +675,70 @@ pub const Config = struct {
             .select => {},
         }
         if (self.ech) |e| try e.check();
+    }
+};
+
+/// Whoever holds what this is given can decrypt the connection, recorded
+/// traffic included, and on a live one forge records (RFC 9850 §3; its §1.1
+/// keeps the format to systems whose data may be read). `log` is called once
+/// per secret as the schedule derives it, inside the handshake step
+/// (`feed`, `quicFeed`, `provideSignature`), so it must not call back into
+/// the `Server`. The module does no I/O and allocates nothing for it;
+/// `formatLine` makes the file's line.
+///
+/// `secret` points into the server's own memory: it is valid during the call
+/// only, and `log` must not keep the slice. What `log` copies (a line, a
+/// write buffer) is the caller's to wipe.
+///
+/// Not logged: the generations after a KeyUpdate (the format names none;
+/// readers derive them from `_0`), an early exporter (the server has none),
+/// RFC 9850 §2.3's ECH secrets, and nothing from `deserialize` (the handshake
+/// logged them).
+pub const KeyLog = struct {
+    ctx: ?*anyopaque = null,
+    /// `client_random` is the file's key for the connection: the Random of
+    /// the ClientHello the handshake is made with (RFC 9850 §2.1: the inner
+    /// one with ECH accepted, the outer one otherwise).
+    log: *const fn (ctx: ?*anyopaque, label: Label, client_random: *const [32]u8, secret: []const u8) void,
+
+    /// The labels of RFC 9850 §2.1, spelled as in the file (`@tagName`).
+    pub const Label = enum {
+        /// 0-RTT taken only.
+        CLIENT_EARLY_TRAFFIC_SECRET,
+        CLIENT_HANDSHAKE_TRAFFIC_SECRET,
+        SERVER_HANDSHAKE_TRAFFIC_SECRET,
+        CLIENT_TRAFFIC_SECRET_0,
+        SERVER_TRAFFIC_SECRET_0,
+        EXPORTER_SECRET,
+    };
+
+    /// The longest line `formatLine` writes: label, random, a SHA-384
+    /// secret, two spaces and the newline.
+    pub const max_line_len = "CLIENT_HANDSHAKE_TRAFFIC_SECRET".len + 1 + 2 * 32 + 1 + 2 * 48 + 1;
+
+    /// `LABEL <client_random> <secret>\n` in `out` (RFC 9850 §2; lower-case
+    /// hex), the part of `out` written. `max_line_len` octets always suffice
+    /// for what `log` is given. The line holds the secret: wipe `out`.
+    /// secret-api-ok: writes hex into the caller's buffer, no copy and no table indexed by the secret.
+    pub fn formatLine(out: []u8, label: Label, client_random: *const [32]u8, secret: []const u8) error{NoSpaceLeft}![]u8 {
+        const name = @tagName(label);
+        const len = name.len + 1 + 2 * client_random.len + 1 + 2 * secret.len + 1;
+        if (out.len < len) return error.NoSpaceLeft;
+        @memcpy(out[0..name.len], name);
+        out[name.len] = ' ';
+        const at = name.len + 1;
+        hexInto(out[at..], client_random);
+        out[at + 64] = ' ';
+        hexInto(out[at + 65 ..], secret);
+        out[len - 1] = '\n';
+        return out[0..len];
+    }
+
+    /// Two lower-case hex digits per octet, by arithmetic.
+    fn hexInto(out: []u8, bytes: []const u8) void {
+        for (bytes, 0..) |b, i| {
+            for ([2]u8{ b >> 4, b & 15 }, 0..) |n, j| out[2 * i + j] = '0' + n + ((9 -% n) >> 7) * ('a' - '0' - 10);
+        }
     }
 };
 
@@ -1543,6 +1613,9 @@ pub const Server = struct {
     /// RFC 8446 §7.5's base, kept for the connection's life
     /// (`exportKeyingMaterial`).
     exporter_master_secret: [48]u8 = @splat(0),
+    /// The Random of the ClientHello the handshake is made with (the inner
+    /// one with ECH accepted): `Config.key_log`'s key for the connection.
+    client_random: [32]u8 = @splat(0),
     /// The negotiated ALPN protocol (one of `config.alpn_protocols`).
     alpn: ?[]const u8 = null,
     /// The negotiated key-exchange group (0: not chosen yet).
@@ -3537,6 +3610,7 @@ pub const Server = struct {
         const cfg = self.config;
         const t = H.transcript(&self.transcript);
         t.append(client_hello_raw[0], client_hello_raw[4..]);
+        self.client_random = ch.random.*;
         // RFC 8446 §7.1: client_early_traffic_secret over the ClientHello.
         const ch_hash = if (early) t.currentHash() else undefined;
 
@@ -3586,7 +3660,12 @@ pub const Server = struct {
         // its handshake secret.
         var client_early: [L]u8 = undefined;
         defer std.crypto.secureZero(u8, &client_early);
-        if (early) ks.deriveSecret(H.Hkdf, &client_early, &early_secret, "c e traffic", &ch_hash);
+        if (early) {
+            ks.deriveSecret(H.Hkdf, &client_early, &early_secret, "c e traffic", &ch_hash);
+            self.logSecret(.CLIENT_EARLY_TRAFFIC_SECRET, &client_early);
+        }
+        self.logSecret(.CLIENT_HANDSHAKE_TRAFFIC_SECRET, self.client_handshake_secret[0..L]);
+        self.logSecret(.SERVER_HANDSHAKE_TRAFFIC_SECRET, &server_hs);
         if (self.config.quic != null) {
             @memcpy(self.quic_server_hs[0..L], &server_hs);
             if (early) @memcpy(self.quic_client_early[0..L], &client_early);
@@ -3725,6 +3804,15 @@ pub const Server = struct {
         th = t.currentHash();
         ks.deriveApplicationSecrets(H.Hkdf, self.client_application_secret[0..L], self.server_application_secret[0..L], self.exporter_master_secret[0..L], ms, &th);
         self.out.installTx(self.suite, self.server_application_secret[0..L]) catch return error.InternalError;
+        self.logSecret(.CLIENT_TRAFFIC_SECRET_0, self.client_application_secret[0..L]);
+        self.logSecret(.SERVER_TRAFFIC_SECRET_0, self.server_application_secret[0..L]);
+        self.logSecret(.EXPORTER_SECRET, self.exporter_master_secret[0..L]);
+    }
+
+    /// `secret` to `Config.key_log`, where there is one: the schedule's own
+    /// octets, not a copy.
+    fn logSecret(self: *const Server, label: KeyLog.Label, secret: []const u8) void {
+        if (self.config.key_log) |k| k.log(k.ctx, label, &self.client_random, secret);
     }
 
     fn appendTranscript(self: *Server, m: inbound.HandshakeMessage) void {
@@ -6053,6 +6141,11 @@ fn testTicketFields(buf: []u8, f: TicketFields) []u8 {
     return g.writeAround(buf, TicketFields.head_max);
 }
 
+test "ticket fields: a leaf whose validity cannot be read is long past" {
+    // A verifier of the caller's may take a leaf whose dates we cannot; its tickets then resume nothing.
+    try testing.expectEqual(@as(i64, 0), notAfterSeconds(&.{ 0x30, 0x00 }));
+}
+
 test "ticket fields: round trip, and what a ClientHello may resume" {
     const cap = 8192;
     var buf: [TicketFields.head_max + cap + 1 + TicketFields.tail_len]u8 = undefined;
@@ -6068,6 +6161,8 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
         // QUIC (formats 5, 6): with the stack's resumption data, empty or not.
         .{ .sni = "x", .alpn = "h3", .peer = null, .quic = true, .app = "TP", .suite = 0x1301 },
         .{ .sni = null, .alpn = "h3", .peer = "SPKI", .peer_raw = true, .quic = true, .suite = 0x1302 },
+        // QUIC with an X.509 leaf (format 8).
+        .{ .sni = null, .alpn = "h3", .peer = "LEAF", .quic = true, .app = "TP", .peer_not_after = 9, .suite = 0x1301 },
         .{ .sni = &long_sni, .alpn = &long_alpn, .peer = &long_peer, .peer_scheme = 0x0403, .peer_auth_ms = -2, .peer_not_after = -3, .max_early_data = 0xfedc_ba98, .suite = 0x1303 },
     }) |f| {
         const w = testTicketFields(&buf, f);
@@ -6093,6 +6188,10 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
         w[0] ^= 1;
         try testing.expect(TicketFields.parse(w, cap) == null);
     }
+    // A format after the last one is another's, however like ours the rest reads.
+    const later = testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .suite = 0x1301 });
+    later[0] = TicketFields.format_quic_leaf + 1;
+    try testing.expect(TicketFields.parse(later, cap) == null);
     // A peer longer than the cap is not this server's.
     const too_long: [cap + 1]u8 = @splat('d');
     try testing.expect(TicketFields.parse(testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = &too_long, .suite = 0x1301 }), cap) == null);

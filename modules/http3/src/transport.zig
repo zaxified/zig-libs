@@ -22,6 +22,11 @@
 //! peer(*const T) ?Address
 //! earlyData(*const T) bool
 //! keepAlive(*T, bool) void
+//! sendDatagram(*T, []const u8) DatagramError!void                     // only with caps.datagrams
+//! maxDatagramPayload(*const T) ?usize                                 // only with caps.datagrams
+//! peekDatagram(*const T) ?[]const u8                                  // only with caps.datagrams
+//! consumeDatagram(*T) void                                            // only with caps.datagrams
+//! sendProgress(*const T, StreamId) ?SendProgress                      // only with caps.send_progress
 //! ```
 //!
 //! **Who calls.** One owner; no second thread, and not from inside a `Release`. Nothing blocks. After
@@ -57,7 +62,8 @@
 //! `consume` give what had arrived, so that an answer that came whole together with the close is not
 //! lost. An empty `peek` without `fin` then means that the rest never comes. After the session's own
 //! `close` this does not hold: the streams are gone at once, and the next and last event is
-//! `closed.local`.
+//! `closed.local`. A `close` that comes only after `closed` says that nothing more will be read: no event
+//! follows, the peer hears nothing of it, and what the streams still hold may be freed at once.
 //!
 //! **Each function**, and what it does on a stream that is gone or was never there:
 //! - `openStream`: `Closed` after a close. `StreamLimit` also until the peer's limits are known, which
@@ -92,6 +98,20 @@
 //!   still there must not count as `lost` for its silence; the transport asks it for a sign of life in
 //!   time. One that is gone is `lost` as ever. False: back to what it did before. A hint; a transport that has
 //!   no such limit does nothing.
+//!
+//! **Datagrams** (RFC 9221), with `caps.datagrams`: unreliable, not ordered with streams or each other, and
+//! announced by no event: after input the owner asks, a session in `next`.
+//! - `sendDatagram`: copies, sends once or not at all. `Unsupported`: the peer takes none, or has not said yet.
+//!   `QueueFull`: try again after input, or drop it, which is as good.
+//! - `maxDatagramPayload`: the most `sendDatagram` takes now, a hint; null when none can be sent.
+//! - `peekDatagram`: the oldest not consumed, valid until the next call; null when there is none. What came before a
+//!   close is given after it. `consumeDatagram` takes it.
+//!
+//! **Who holds an answer up**, with `caps.send_progress`. `sendProgress` says how much of what was written to a stream the
+//! peer has, and which of two things the rest waits for. `waits`: for its turn (streams of a higher priority, the
+//! congestion window, the credit of the connection). Then the stream says nothing about the peer, `acked_all` does.
+//! Otherwise for the peer: it has not acknowledged what it was sent, or gives this stream no credit for more, and the
+//! stream is judged by itself. Null for a stream that is gone or was reset. Nothing changes by asking.
 //!
 //! **A stream id is dead** once reading ended (FIN consumed, `stream_reset` taken, `stopSending`) and
 //! writing ended (`stream_done` or `stop_sending` taken, `reset`). Calls on it are harmless.
@@ -131,6 +151,12 @@ pub const Caps = struct {
     /// gives it with `fitCode`; a received code that did not fit may read as any other, so a session
     /// uses codes for its choice of answer and never relies on them.
     wide_error_codes: bool,
+    /// The four functions for datagrams exist. False, the default: a session neither offers nor sends HTTP
+    /// datagrams over it.
+    datagrams: bool = false,
+    /// `sendProgress` exists. False, the default: what the transport took counts as taken by the peer, and no answer
+    /// that is held up by another one of the same peer can be told from one the peer does not take.
+    send_progress: bool = false,
 };
 
 /// RFC 9218. A hint.
@@ -147,6 +173,24 @@ pub const Readable = struct {
 pub const Release = struct {
     ctx: ?*anyopaque = null,
     func: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
+};
+
+/// See "Who holds an answer up". Every number but `turns` only grows while the stream lives.
+pub const SendProgress = struct {
+    /// Octets written, the FIN counting as one, and how many of them the peer acknowledged, from the first one on
+    /// without a gap.
+    given: u64,
+    acked: u64,
+    /// Octets the peer acknowledged on all streams of the connection.
+    acked_all: u64,
+    /// Octets sent on all streams of the connection that are not acknowledged, without those of streams that were reset. A
+    /// transport that leaves it 0 has no client closed for its silence (`server.Options.write_timeout`), only its answers reset.
+    out_all: u64 = 0,
+    /// Octets of the stream could go by the credit the peer gave this stream, and wait for their turn.
+    waits: bool,
+    /// Counts, and wraps: how often none was left that could go, and how often lost ones went again. The same number
+    /// at two looks that both say `waits`: in between it was not for the peer to act on this stream.
+    turns: u32,
 };
 
 pub const StreamCode = struct { id: StreamId, code: u62 };
@@ -184,6 +228,7 @@ pub const ReadError = error{ UnknownStream, Reset };
 /// `Finished`: after our `finish` or `reset`. `Stopped`: the peer asked for it.
 pub const WriteError = error{ UnknownStream, Finished, Stopped, OutOfMemory };
 pub const FinishError = error{ UnknownStream, Finished, Stopped };
+pub const DatagramError = error{ Closed, Unsupported, TooLarge, QueueFull, OutOfMemory };
 
 /// H3_NO_ERROR.
 const no_error: u62 = 0x100;
@@ -215,6 +260,13 @@ const required = [_]Need{
     .{ .name = "keepAlive", .args = &.{bool}, .result = void },
 };
 const borrowed: Need = .{ .name = "writeBorrowed", .args = &.{ StreamId, []const u8, Release }, .result = WriteError!usize };
+const send_progress: Need = .{ .name = "sendProgress", .args = &.{StreamId}, .result = ?SendProgress };
+const datagram_functions = [_]Need{
+    .{ .name = "sendDatagram", .args = &.{[]const u8}, .result = DatagramError!void },
+    .{ .name = "maxDatagramPayload", .result = ?usize },
+    .{ .name = "peekDatagram", .result = ?[]const u8 },
+    .{ .name = "consumeDatagram", .result = void },
+};
 
 /// A compile error that names what is missing or wrong, unless `T` meets the contract.
 pub fn assertTransport(comptime T: type) void {
@@ -230,6 +282,8 @@ pub fn contractError(comptime T: type) ?[]const u8 {
         if (@TypeOf(T.caps) != Caps) return name ++ ".caps is not a `Caps`";
         for (required) |need| if (functionError(T, need)) |message| return message;
         if (T.caps.borrowed_write) if (functionError(T, borrowed)) |message| return message;
+        if (T.caps.send_progress) if (functionError(T, send_progress)) |message| return message;
+        if (T.caps.datagrams) for (datagram_functions) |need| if (functionError(T, need)) |message| return message;
         return null;
     }
 }

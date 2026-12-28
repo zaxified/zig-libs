@@ -8,6 +8,7 @@ const testing = std.testing;
 const exchange = @import("client_exchange.zig");
 const pool = @import("client_pool.zig");
 const SocketModel = @import("socket_model.zig").SocketModel;
+const StreamsTransport = @import("streams_transport.zig").StreamsTransport;
 const Exchange = exchange.Exchange;
 
 const gpa = testing.allocator;
@@ -91,7 +92,7 @@ const Engine = struct {
 };
 
 /// The caller has looked up the name: an address for each port.
-fn located(p: *Pool, x: *Exchange, ports: []const u16) !void {
+fn located(p: anytype, x: *Exchange, ports: []const u16) !void {
     try testing.expect(x.wants_addresses);
     x.acquire();
     x.wants_addresses = false;
@@ -410,4 +411,87 @@ test "an address on trial has no ticket, and those behind it have" {
         try testing.expectEqual(trial, e.places[0].no_ticket);
         try testing.expect(!e.places[1].no_ticket);
     }
+}
+
+/// One connection over a transport that has datagrams.
+const Lone = struct {
+    pair: StreamsTransport.Pair = undefined,
+    place: *Wide.Place = undefined,
+
+    const Wide = pool.Pool(Lone);
+    pub const Carrier = StreamsTransport;
+    pub const Link = Engine.Link;
+
+    pub fn connect(e: *Lone, place: *Wide.Place, _: exchange.Address) pool.ConnectError!void {
+        place.carrier = e.pair.client;
+        place.carrier.datagram_max = 100;
+        place.link = .{};
+        e.place = place;
+    }
+
+    pub fn now(_: *Lone) u64 {
+        return 1;
+    }
+
+    /// Moves what is on its way between the two ends.
+    fn cross(e: *Lone) void {
+        e.pair.client = e.place.carrier;
+        while (e.pair.step()) {}
+        e.place.carrier = e.pair.client;
+    }
+};
+
+test "datagrams the transport has no room for go in the next turn, in their order" {
+    var e: Lone = .{};
+    try e.pair.init(gpa, 0, .{});
+    defer e.pair.deinit();
+    var p: Lone.Wide = .init(gpa, testing.io, &e, .{ .connections = 1, .idle = 1 << 40, .limits = .{ .datagrams = true } }, nothing, &e, deaf, &e);
+    defer p.finish();
+    const fields = try gpa.dupe(@typeInfo(@FieldType(Exchange, "fields")).pointer.child, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "chat" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "a" },
+        .{ .name = ":path", .value = "/" },
+    });
+    const x = try gpa.create(Exchange);
+    x.* = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .route = .{ .key = "a:443>a:443", .name_len = 1, .name_port = 443, .port = 443 },
+        .fields = fields,
+        .early_ok = false,
+        .tunnel = true,
+        .has_body = true,
+        .datagrams = .{},
+    };
+    try testing.expect(x.submit(&p.mailbox));
+    p.look();
+    try located(&p, x, &.{443});
+    defer {
+        e.pair.client = e.place.carrier;
+        p.gone(e.place);
+    }
+    defer x.drop();
+    p.connected(e.place, false, false);
+    // The server takes extended CONNECT and datagrams.
+    const control = try e.pair.server.openStream(.uni);
+    _ = try e.pair.server.write(control, "\x00\x04\x04\x08\x01\x33\x01");
+    e.cross();
+    _ = p.drive(e.place, 1);
+    try testing.expectEqual(.sent, x.stage);
+
+    const d = x.datagramHandle().?;
+    const q = &e.place.carrier;
+    q.datagram_room = 1;
+    for ([_][]const u8{ "1st", "2nd", "3rd" }) |m| try d.send(m);
+    p.look();
+    for (1..4) |n| {
+        _ = p.drive(e.place, 1);
+        try testing.expectEqual(n, q.datagrams_sent);
+        try testing.expectEqualStrings(([_][]const u8{ "\x001st", "\x002nd", "\x003rd" })[n - 1], q.datagram_out[0..q.datagram_out_len]);
+        q.datagram_room = 1;
+    }
+    _ = p.drive(e.place, 1);
+    try testing.expectEqual(3, q.datagrams_sent);
 }

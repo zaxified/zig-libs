@@ -11,6 +11,7 @@
 //! the next one is tried after a quarter of a second, or at once when one has failed. In which order: `client_addresses.zig`.
 
 const std = @import("std");
+const datagram = @import("datagram.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
 const code = @import("error_code.zig");
@@ -688,6 +689,14 @@ pub fn Pool(comptime E: type) type {
         fn took(p: *Self, pl: *Place, event: H3.Event) void {
             switch (event) {
                 .settings, .delivered, .head_too_large => {},
+                .datagram => |d| if (find(pl, d.id)) |x| {
+                    x.acquire();
+                    defer x.release();
+                    if (x.datagrams) |o| {
+                        x.datagrams_in.pushDropping(p.gpa, o, d.payload, 0);
+                        x.ring();
+                    }
+                },
                 .can_request => pl.full = false,
                 .goaway => p.leave(pl, error.ConnectionClosed),
                 .early_data_rejected => p.takeBack(pl, .leave),
@@ -779,8 +788,10 @@ pub fn Pool(comptime E: type) type {
                 // Before the caller has it: a 421 is his to judge, and that word is the last.
                 p.sign(p.sign_ctx, &pl.origin.route, .answered);
             }
+            const most = if (x.datagrams != null) pl.h3.maxDatagramSize(&pl.carrier, id) else null;
             x.acquire();
             defer x.release();
+            x.datagram_max = most;
             x.down.buf = buf;
             x.status = status;
             x.head = fields;
@@ -832,6 +843,19 @@ pub fn Pool(comptime E: type) type {
                 pl.h3.abort(q, x.id, code.request_cancelled);
                 p.detach(pl, x);
                 return true;
+            }
+            // In front of what ends the request: nothing may follow that.
+            if (x.datagrams != null) {
+                x.datagram_max = pl.h3.maxDatagramSize(q, x.id);
+                while (x.datagrams_out.take()) |item| {
+                    pl.h3.sendDatagram(q, x.id, item) catch |err| if (err == error.QueueFull) {
+                        x.datagrams_out.putBack(p.gpa, item);
+                        // Looked at again in the next turn.
+                        x.dirty = true;
+                        break;
+                    };
+                    datagram.Queue.free(p.gpa, item);
+                }
             }
             while (!x.up_done) {
                 const part = x.up.readable();

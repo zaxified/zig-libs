@@ -17,12 +17,22 @@ pub const connectionOf = server.connectionOf;
 /// A server with sockets and threads: `Server` listens at a UDP port and runs the handlers of `http` over HTTP/3.
 pub const serve = @import("serve.zig");
 pub const Server = serve.Server;
+pub const Admission = serve.Admission;
+pub const AddressCheck = serve.AddressCheck;
 pub const altSvc = serve.altSvc;
 pub const alt_svc_len = serve.alt_svc_len;
 /// A client behind `http.Client`: `Client.roundTripper`, over HTTP/3 where the server has it and over TCP where not.
 pub const client = @import("client.zig");
 pub const Client = client.Client;
+pub const MoveError = client.MoveError;
+pub const Moved = client.Moved;
 pub const error_code = @import("error_code.zig");
+/// HTTP datagrams (RFC 9297), and the capsules that carry the same over the stream of a request.
+pub const datagram = @import("datagram.zig");
+pub const Datagrams = datagram.Datagrams;
+/// What `Server.connectionInfo` answers: the figures of one QUIC connection.
+pub const ConnectionInfo = @import("quic").connection.Info;
+pub const capsule = @import("capsule.zig");
 
 pub const meta = .{
     .doc = "HTTP/3 (RFC 9114): a client behind http.Client with TCP as the way back, a server for the handlers of http, and a session for either side over any QUIC transport that meets a compile-time contract.",
@@ -40,18 +50,29 @@ test {
     _ = @import("transport_test.zig");
     _ = session;
     _ = error_code;
+    _ = datagram;
+    _ = capsule;
     _ = server;
     _ = @import("server_test.zig");
     _ = @import("server_state_test.zig");
+    _ = @import("server_info_test.zig");
     _ = @import("server_scenarios_test.zig");
+    _ = @import("server_clients_test.zig");
     _ = @import("server_bounds_test.zig");
+    _ = @import("server_ceiling_test.zig");
+    _ = @import("server_clock_test.zig");
     _ = @import("server_fuzz_test.zig");
     _ = @import("server_stress_test.zig");
     _ = @import("server_bench_test.zig");
     _ = serve;
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
+    _ = @import("serve_memory_test.zig");
+    _ = @import("serve_memory_crowd_test.zig");
     _ = @import("serve_uni_test.zig");
+    _ = @import("serve_storm_test.zig");
+    _ = @import("serve_loop_test.zig");
+    _ = @import("serve_loop_life_test.zig");
     _ = client;
     _ = @import("carrier.zig");
     _ = @import("client_exchange.zig");
@@ -62,15 +83,20 @@ test {
     _ = @import("client_test.zig");
     _ = @import("client_life_test.zig");
     _ = @import("client_find_test.zig");
+    _ = @import("client_datagram_test.zig");
+    _ = @import("datagram_bounds_test.zig");
     _ = @import("client_dns_test.zig");
     _ = @import("client_pool_test.zig");
     _ = @import("client_trailer_test.zig");
     _ = @import("client_uni_test.zig");
+    _ = @import("client_info_test.zig");
     _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
+    _ = @import("blocks.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");
     _ = @import("message.zig");
+    _ = @import("message_model_test.zig");
     _ = @import("streams_transport.zig");
     _ = @import("socket_model.zig");
     _ = @import("socket_model_test.zig");

@@ -31,6 +31,8 @@ const inbound = @import("connection_receive.zig");
 const outbound = @import("connection_send.zig");
 const burn = @import("burn.zig");
 const paths = @import("connection_paths.zig");
+const datagram = @import("datagram.zig");
+const qlog = @import("qlog.zig");
 const mtu = @import("connection_mtu.zig");
 const Pool = @import("pool.zig").Pool;
 const SendBuffer = @import("send_buffer.zig").SendBuffer;
@@ -50,6 +52,7 @@ pub const Streams = streams_mod.Streams;
 pub const Readable = streams_mod.Readable;
 pub const Release = streams_mod.Release;
 pub const Priority = streams_mod.Priority;
+pub const SendProgress = streams_mod.SendProgress;
 pub const Level = keys_mod.Level;
 pub const Path = paths.Path;
 pub const Recovery = recovery_mod.Recovery(streams_mod.Record);
@@ -71,17 +74,25 @@ pub const max_kept = 4;
 /// handshake as many as TLS takes in one message, if that is more; then the second number.
 pub const crypto_window = 16 * 1024;
 pub const crypto_window_after = 4 * 1024;
+/// The longest closing or draining period. RFC 9000 §10.2 says that three probe timeouts SHOULD pass, but the peer has a say in those:
+/// by its `max_ack_delay`, up to 16.4 s, and by how late it acknowledges. All that time it has our state and a place among the
+/// connections, for nothing. Who sends after it gets a stateless reset.
+pub const closing_most: u64 = 10_000 * std.time.ns_per_ms;
 /// Session tickets a client takes without a word; more cost a glitch each.
 pub const free_tickets = 8;
 /// Connection IDs the peer may retire in one round trip without a word.
 pub const free_retirements = 16;
+
+/// A DATAGRAM frame with a Length field and no data.
+const min_datagram_frame = 2;
 
 /// The same for many connections, borrowed by each until its `deinit`.
 pub const Config = struct {
     streams: streams_mod.Config = .{},
     /// Milliseconds, 0 is none. The smaller of the two ends' counts (RFC 9000 §10.1).
     idle_timeout_ms: u32 = 30_000,
-    /// From `init` until the peer is authenticated; 0 is no limit.
+    /// From `init` until the peer is authenticated; 0 is no limit. A client whose handshake is over before any address of it is
+    /// proved, because it changed on the way, has as long again for the first proof.
     handshake_timeout_ms: u32 = 10_000,
     /// A PING after so much silence of the peer, for a connection that has to stay; 0: none.
     keep_alive_ms: u32 = 0,
@@ -100,7 +111,40 @@ pub const Config = struct {
     /// A reserved transport parameter, the fixed bit at random where the peer allows it
     /// (RFC 9000 §18.1, RFC 9287), so that nothing on the way learns to rely on their absence.
     grease: bool = true,
+    /// Server: a client may go on from another IP address (RFC 9000 §9), as a phone does that leaves the Wi-Fi. False:
+    /// clients are told not to (`disable_active_migration`), and what comes from another host all the same is dropped
+    /// without a word, so that such a connection ends by its idle timeout. For a server behind something that spreads
+    /// datagrams by address. Another port of the same host is followed either way, and asked for a proof as ever: that
+    /// is a NAT that forgot, and nothing the client did (§9). A client always tells its server not to move.
+    migration: bool = true,
     handshake: handshake.Limits = .{},
+    /// Unreliable datagrams (RFC 9221).
+    datagrams: Datagrams = .{},
+    /// Told what each connection does (`quic.qlog`); null, the default: nothing is told. One sink
+    /// serves all connections: `qlog.Origin.odcid` says which.
+    qlog: ?qlog.Sink = null,
+
+    /// Hands the secrets of this end's connections, as a client, to the caller: whoever reads them
+    /// reads the traffic (RFC 9850, SSLKEYLOGFILE; its §1.1 says not in production). Null, the
+    /// default: nothing is handed out, and no environment variable turns it on. Called on the
+    /// thread that drives the connection, each secret once, when its keys are installed; the slice
+    /// is the TLS object's own and must not be kept. `tlsserver.KeyLog.formatLine` makes the
+    /// file's line. The exporter secret is not among them. A server ignores this: it logs through
+    /// `tlsserver.Config.key_log`.
+    client_key_log: ?tlsserver.KeyLog = null,
+    /// DATAGRAM frames. Sending needs only that the peer takes them; receiving needs
+    /// `max_frame_size`.
+    pub const Datagrams = struct {
+        /// The largest DATAGRAM frame we take, type and length included, as the transport parameter
+        /// says it. 0, the default: none, and one that comes closes the connection. Else it has to
+        /// fit into `recv`.
+        max_frame_size: u16 = 0,
+        /// What waits to be taken by `peekDatagram`. When it is full the oldest is dropped: there
+        /// is no flow control for datagrams.
+        recv: datagram.Limits = .{ .octets = 64 * 1024, .count = 64 },
+        /// What waits to be sent. When it is full `sendDatagram` refuses.
+        send: datagram.Limits = .{ .octets = 64 * 1024, .count = 64 },
+    };
 
     /// `Connection.init` refuses what no connection can work with, and what no transport parameter can
     /// say. An endpoint asks at its start, before the first client comes.
@@ -113,6 +157,9 @@ pub const Config = struct {
             // Nothing could ever be written.
             s.send_stream_cap == 0 or (s.send_conn_cap == 0 and s.send_stream_share == 0) or
             !c.handshake.valid()) return error.InvalidConfig;
+        const d = &c.datagrams;
+        // A frame we say we take has to fit in the queue, or it would always be dropped.
+        if (d.max_frame_size != 0 and (d.recv.count == 0 or d.recv.octets < d.max_frame_size)) return error.InvalidConfig;
     }
 
     /// For `tlsserver.server.Quic.accept_early`: a ticket's 0-RTT is taken only if none of the limits
@@ -134,16 +181,16 @@ pub const Config = struct {
         return true;
     }
 
-    /// The limits as a ticket carries them: a format octet and six numbers.
+    /// The limits as a ticket carries them: a format octet and seven numbers.
     fn resumption(c: *const Config, out: *[resumption_len]u8) void {
         const s = &c.streams;
-        out[0] = 1;
-        const limits = [6]u64{ s.max_data, s.stream_data_bidi_local, s.stream_data_bidi_remote, s.stream_data_uni, s.max_streams_bidi, s.max_streams_uni };
+        out[0] = 2;
+        const limits = [7]u64{ s.max_data, s.stream_data_bidi_local, s.stream_data_bidi_remote, s.stream_data_uni, s.max_streams_bidi, s.max_streams_uni, c.datagrams.max_frame_size };
         for (limits, 0..) |v, i| std.mem.writeInt(u64, out[1 + 8 * i ..][0..8], v, .big);
     }
 };
 
-const resumption_len = 1 + 6 * 8;
+const resumption_len = 1 + 7 * 8;
 
 pub const Options = struct {
     now: Instant,
@@ -176,8 +223,17 @@ pub const Options = struct {
     token: []const u8 = "",
     /// Server: a token has proved the client's address (RFC 9000 §8.1).
     address_validated: bool = false,
+    /// Server: how many times what came from an address may go there before the peer has proved that it is there, 1 to
+    /// 3, at the start and after each change of its address. 3 is the limit of RFC 9000 §8.1. With 1, or 2, the headers
+    /// of IP and UDP count too, so with 1 nobody gets more octets than were sent in his name. The price: a handshake
+    /// with more than a datagram of certificates takes one more round trip (none after a Retry), and a client that
+    /// moves waits longer for its data.
+    unproved_factor: u8 = paths.max_factor,
     /// Server: the reset token of `local_cid` (RFC 9000 §10.3).
     reset_token: ?*const [16]u8 = null,
+    /// Server: the client is told first windows for no more octets than that, all smaller by one factor if `Config.streams`
+    /// has more. Then no 0-RTT is taken: the client would send it by the windows it remembers.
+    unread_most: u64 = std.math.maxInt(u64),
 };
 
 /// One UDP payload. `bytes` is decrypted in place, and used during the call only.
@@ -200,7 +256,8 @@ pub const Closed = union(enum) {
     idle_timeout,
     handshake_timeout,
     /// The peer's address changed, nobody answered at the new one, and there was none to go back to
-    /// (RFC 9000 §9.3.2).
+    /// (RFC 9000 §9.3.2). Or, at a server, the peer has proved none of its addresses in `Config.handshake_timeout_ms`
+    /// after its handshake.
     path_lost,
     /// The peer does not know this connection any more.
     stateless_reset,
@@ -240,6 +297,12 @@ pub const Notice = union(enum) {
     /// Server: the peer is at another address now, and has proved it. `peer` says it before that. An address that was the
     /// peer's before is told again only when another one was in between.
     path_changed: Address,
+    /// `sendDatagram` said `QueueFull` and there is room again.
+    datagram_room,
+    /// Client: what became of the latest `migrate`. `proved`: the server answered at the new path. Else the
+    /// connection is back on the path it had before, or, when the server has left it no connection ID
+    /// for that one, over (`Closed.path_lost` follows). `local` is the label of that path.
+    migrated: struct { local: Address, proved: bool },
 };
 
 pub const Stats = struct {
@@ -247,6 +310,11 @@ pub const Stats = struct {
     datagrams_sent: u64 = 0,
     octets_received: u64 = 0,
     octets_sent: u64 = 0,
+    /// Among them, at a server: from and to addresses that were not proved at that moment, counted as the limit of
+    /// `Options.unproved_factor` counts them: with a factor below 3 the headers of IP and UDP too. So the second is never
+    /// more than so many times the first.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     packets_received: u64 = 0,
     packets_sent: u64 = 0,
     /// Packets that were lost, by the verdict of recovery.
@@ -267,7 +335,8 @@ pub const Stats = struct {
     glitches: u64 = 0,
     /// Each update once, whoever began it.
     key_updates: u64 = 0,
-    /// Server: new addresses the connection went to, those that answered, those that did not.
+    /// New paths the connection went to (server: the peer's new addresses; client: `migrate`), those
+    /// that answered, those that did not.
     paths_followed: u64 = 0,
     paths_validated: u64 = 0,
     paths_failed: u64 = 0,
@@ -278,6 +347,40 @@ pub const Stats = struct {
     mtu_probes: u64 = 0,
     mtu_probes_lost: u64 = 0,
     mtu_black_holes: u64 = 0,
+    /// DATAGRAM frames: taken in, sent, dropped because the receive queue was full (or there was no
+    /// memory), and dropped from the send queue because the path no longer carries them.
+    datagram_frames_received: u64 = 0,
+    datagram_frames_sent: u64 = 0,
+    datagrams_dropped_receive: u64 = 0,
+    datagrams_dropped_send: u64 = 0,
+};
+
+/// What an operator watches of one connection, as `Connection.info` gives it: a copy, of the path
+/// in use. After the connection moved to another host, everything but `stats` begins anew; when only the
+/// peer's port changed, round trip and window stay (RFC 9000 section 9.4), and after a move that failed
+/// the figures of the path before are back.
+pub const Info = struct {
+    /// Null until the first sample of this path: nothing was measured yet.
+    rtt: ?Rtt,
+    /// Octets the congestion controller allows in flight.
+    congestion_window: u64,
+    /// Octets sent and neither acknowledged nor given up.
+    bytes_in_flight: u64,
+    /// In octets; null while there is none, which is before the first congestion.
+    slow_start_threshold: ?u64,
+    /// The largest UDP payload sent on this path now (RFC 9000 §14).
+    max_datagram: u16,
+    /// The counters of the whole connection, all paths.
+    stats: Stats,
+
+    /// Nanoseconds (RFC 9002 §5).
+    pub const Rtt = struct {
+        latest: u64,
+        min: u64,
+        smoothed: u64,
+        /// The mean deviation, RFC 9002's rttvar.
+        variance: u64,
+    };
 };
 
 pub const State = enum { handshaking, connected, confirmed, closing, draining, finished };
@@ -382,15 +485,22 @@ pub const Connection = struct {
     /// New addresses followed since `moves_from`.
     moves: u8 = 0,
     moves_from: Instant,
-    /// Server: Initial packets went to another host than the first, so whoever makes a Handshake packet
-    /// may have read them there.
-    hello_spread: bool = false,
-    /// Server: they went to another address than the first, if only to another port of its host.
+    /// Server: Initial packets went to another address than the first, if only to another port of its host, so
+    /// whoever makes a Handshake packet may have read them there.
     hello_moved: bool = false,
-    /// The peer has proved that it is at another host now. The endpoint takes it back.
-    host_changed: bool = false,
+    /// The peer has proved that it is at another host now, or its handshake was over before it had proved where it is: the
+    /// endpoint owes it a token for the address it proves. Only the endpoint takes it back.
+    token_owed: bool = false,
+    /// The first address the peer has shown to receive at.
+    first_proof: ?Address,
+    /// Server: then the connection is over, unless there is a `first_proof`.
+    prove_by: ?Instant = null,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,
+    /// Client: the server said `disable_active_migration`.
+    peer_no_migration: bool = false,
+    /// Client: what `Notice.migrated` says.
+    migration_proved: bool = false,
     /// The size in use, what `Config` and the peer allow, and the search between the two.
     max_datagram: u16 = mtu.least,
     largest: u16,
@@ -432,6 +542,9 @@ pub const Connection = struct {
     /// Set by an owner that has no memory for 0-RTT now: `receive` drops such packets, and those that
     /// wait for their keys. Their client sends the data again.
     refuse_early: bool = false,
+    /// Octets that whoever runs over the connection holds for it now. The owner's to set, at the end of each turn, if there is
+    /// an `endpoint.Config.ceiling`.
+    beside: Beside = .{},
 
     /// When the idle timer started: the last packet received, or the first one sent after it.
     idle_from: Instant,
@@ -446,7 +559,21 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, _: u3 = 0 } = .{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, _: u1 = 0 } = .{},
+    /// DATAGRAM payloads that wait to be sent and to be taken.
+    datagram_out: datagram.Queue = .{},
+    datagram_in: datagram.Queue = .{},
+    /// The peer's `max_datagram_frame_size`, or the remembered one while 0-RTT is offered; 0: it takes none.
+    peer_datagram: u62 = 0,
+    /// `sendDatagram` refused for lack of room.
+    datagram_blocked: bool = false,
+    /// `Notice.datagram_room` was raised without anything being sent: `nextTimeout` is now, so that
+    /// an owner that takes notices before `transmit` comes back for it.
+    datagram_room_unseen: bool = false,
+    /// The size of the last buffer `transmit` could use: a datagram it cannot carry would block the rest.
+    transmit_room: u16 = std.math.maxInt(u16),
+    /// Streams and datagrams both wait: whose turn it is to go first.
+    datagram_turn: bool = false,
     events: packed struct(u8) { early_rejected: bool = false, bidi_available: bool = false, uni_available: bool = false, closed: bool = false, closed_taken: bool = false, _: u3 = 0 } = .{},
 
     glitch: Bucket,
@@ -463,10 +590,30 @@ pub const Connection = struct {
     over_at: ?Instant = null,
 
     spin: bool,
+    /// Makes the spin bit another one for each connection ID of the peer.
+    spin_salt: u64,
     random_state: u64,
     stats: Stats = .{},
 
     pub const InitError = error{ OutOfMemory, InvalidConfig };
+
+    pub const Beside = struct {
+        /// All of it.
+        octets: u64 = 0,
+        /// In it: what the peer sent and nobody read, and what waits to be written.
+        unread: u64 = 0,
+        unsent: u64 = 0,
+        /// In it, and in neither of the two: what waits to be worked on.
+        waiting: u32 = 0,
+        /// What the owner gives back by itself in a turn it is given above the ceiling (`Ceiling.Shared.over`). It is asked for
+        /// that before any connection is closed.
+        spare: u32 = 0,
+    };
+
+    /// About what goes with the connection: itself, what streams hold, `beside`. Unread octets count with their gaps.
+    pub fn holds(c: *const Connection) u64 {
+        return @sizeOf(Connection) + c.beside.octets + c.streams.holds();
+    }
 
     /// Makes the connection in place: it holds keys and is never moved. A client's first `transmit`
     /// then gives its Initial; a server is given the client's by `receive`. After an error nothing is
@@ -475,12 +622,18 @@ pub const Connection = struct {
         const side: Side = o.tls;
         const cfg = o.config;
         if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
-        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions) return error.InvalidConfig;
+        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions or
+            o.unproved_factor == 0 or o.unproved_factor > paths.max_factor) return error.InvalidConfig;
         try cfg.check();
         burn.run(burn.init_burn, void, begin, .{ c, &o });
         errdefer c.release();
         c.token = try c.gpa.dupe(u8, o.token);
 
+        if (cfg.qlog) |*s| c.tell(s, .{ .connection_started = .{
+            .version = c.version.wire(),
+            .local_cid = c.local_cid,
+            .remote_cid = c.remote_ids.slots[c.remote_ids.current].cid,
+        } });
         var buf: [handshake.Handshake.max_parameters]u8 = undefined;
         const n = try c.encodeParameters(&buf, &o);
         var ticket: [resumption_len]u8 = undefined;
@@ -489,6 +642,8 @@ pub const Connection = struct {
         first.* = @splat(.{});
         c.first_crypto = first;
         c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
+        c.tls.?.key_log = cfg.client_key_log;
+        if (side == .server and cfg.streams.within(o.unread_most) != null) try c.tls.?.refuseEarly();
         try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
         const sink: inbound.Sink = .{ .c = c };
         try c.tls.?.start(&sink);
@@ -517,9 +672,10 @@ pub const Connection = struct {
                 .max_ack_delay = max_ack_delay,
                 .patient = true,
             }),
-            .streams = .init(o.pool, side, cfg.streams),
+            .streams = .init(o.pool, side, if (side == .server) cfg.streams.within(o.unread_most) orelse cfg.streams else cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
-            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .began = true },
+            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .factor = o.unproved_factor, .overhead = paths.overheadOf(o.unproved_factor, &o.remote), .began = true },
+            .first_proof = if (side == .client or o.address_validated) o.remote else null,
             .challenge_key = undefined,
             .moves_from = o.now,
             .largest = cfg.max_datagram,
@@ -535,9 +691,11 @@ pub const Connection = struct {
             .glitch = .{ .at = o.now },
             .retirements_from = o.now,
             .spin = o.seed[16] & 1 != 0,
+            .spin_salt = std.mem.readInt(u64, o.seed[16..24], .little),
             .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
         };
         paths.makeKey(&c.challenge_key, o.seed);
+        c.streams.windowIs(c.recovery.path().congestion.window());
     }
 
     fn encodeParameters(c: *Connection, buf: []u8, o: *const Options) error{InvalidConfig}!usize {
@@ -551,7 +709,7 @@ pub const Connection = struct {
             // What fits into a chunk: a packet that comes before its keys has to be kept.
             .max_udp_payload_size = std.math.clamp(c.pool.chunk_size, mtu.least, 65527),
             // A server follows its client. A client has nobody to follow: its server has one address.
-            .disable_active_migration = c.side == .client,
+            .disable_active_migration = c.side == .client or !cfg.migration,
         };
         c.streams.transportParameters(&p);
         // A client that could not follow a change of version offers no other (RFC 9368 §2.3).
@@ -572,6 +730,13 @@ pub const Connection = struct {
             p.retry_source_connection_id = o.retry_scid;
             if (o.reset_token) |t| p.stateless_reset_token = t.*;
         }
+        p.max_datagram_frame_size = cfg.datagrams.max_frame_size;
+        if (cfg.qlog) |*sink| {
+            var told = p;
+            told.stateless_reset_token = null;
+            told.preferred_address = null;
+            c.tell(sink, .{ .parameters_set = .{ .local = true, .parameters = &told } });
+        }
         const r = c.random();
         const grease: ?transport_params.Grease = if (cfg.grease) .{ .n = @truncate(r), .value = std.mem.asBytes(&r)[4..][0..@as(usize, @intCast(r >> 61 & 3))] } else null;
         return transport_params.write(buf, &p, c.side, grease) catch error.InvalidConfig;
@@ -589,8 +754,63 @@ pub const Connection = struct {
     /// asked before or not.
     pub fn applyLimits(c: *Connection, p: *const transport_params.Parameters) void {
         c.streams.setPeerLimits(p);
+        c.peer_datagram = p.max_datagram_frame_size;
         c.events.bidi_available = c.events.bidi_available or p.initial_max_streams_bidi != 0;
         c.events.uni_available = c.events.uni_available or p.initial_max_streams_uni != 0;
+    }
+
+    // ── qlog ────────────────────────────────────────────────────────────────
+
+    /// Only where a sink is set.
+    pub fn qlogOrigin(c: *const Connection) qlog.Origin {
+        return .{ .odcid = c.original_dcid, .side = c.side, .now = c.now };
+    }
+
+    pub fn tell(c: *const Connection, sink: *const qlog.Sink, ev: qlog.Event) void {
+        sink.event(sink.ctx, &c.qlogOrigin(), &ev);
+    }
+
+    /// The round trip and the window of the path in use.
+    pub fn tellMetrics(c: *Connection) void {
+        const sink = &(c.config.qlog orelse return);
+        const p = c.recovery.path();
+        c.tell(sink, .{ .metrics_updated = .{
+            .min_rtt = p.rtt.min,
+            .smoothed_rtt = p.rtt.smoothed,
+            .latest_rtt = p.rtt.latest,
+            .rtt_variance = p.rtt.variance,
+            .congestion_window = p.congestion.window(),
+            .bytes_in_flight = p.in_flight,
+            .pto_count = c.recovery.probe_count,
+        } });
+    }
+
+    /// The state, told when it changes.
+    pub fn moveTo(c: *Connection, state: State) void {
+        if (c.state == state) return;
+        c.state = state;
+        if (c.config.qlog) |*sink| c.tell(sink, .{ .state_updated = switch (state) {
+            inline else => |s| @field(qlog.State, @tagName(s)),
+        } });
+    }
+
+    /// `closed` as it was just set.
+    fn tellClosed(c: *const Connection) void {
+        const sink = &(c.config.qlog orelse return);
+        const of = struct {
+            fn close(who: @TypeOf(@as(qlog.Closing, undefined).initiator), x: Close) qlog.Closing {
+                return .{ .initiator = who, .space = if (x.space == .transport) .transport else .application, .code = x.code, .reason = x.reason };
+            }
+        };
+        c.tell(sink, .{ .connection_closed = switch (c.closed) {
+            .local => |x| of.close(.local, x),
+            .peer => |x| of.close(.remote, x),
+            .idle_timeout => .{ .initiator = null, .trigger = .idle_timeout },
+            .handshake_timeout => .{ .initiator = null, .trigger = .handshake_timeout },
+            .path_lost => .{ .initiator = null, .trigger = .path_lost },
+            .stateless_reset => .{ .initiator = .remote, .trigger = .stateless_reset },
+            .version_mismatch => .{ .initiator = .remote, .trigger = .version_mismatch },
+        } });
     }
 
     /// Wipes every key and gives everything back; borrowed pieces are released.
@@ -602,6 +822,8 @@ pub const Connection = struct {
     fn release(c: *Connection) void {
         std.crypto.secureZero(u8, &c.challenge_key);
         c.streams.deinit();
+        c.datagram_out.deinit(c.gpa);
+        c.datagram_in.deinit(c.gpa);
         c.releaseTls();
         if (c.peer_params) |p| c.gpa.destroy(p);
         c.crypto.deinit(c.pool);
@@ -634,6 +856,14 @@ pub const Connection = struct {
         c.tls = null;
     }
 
+    /// The connection is over, and what its handshake would still need is not wanted for the three probe timeouts that it stays: of a
+    /// server with a small certificate 17 KB. Not in the calls that end it, for TLS may be on the stack there. While somebody may
+    /// still read what he is to sign (`signatureRequest`) it stays, until `deinit`.
+    pub fn tlsOver(c: *Connection) void {
+        const t = c.tls orelse return;
+        if (t.signatureRequest() == null) c.releaseTls();
+    }
+
     /// Copies what is asked for after the TLS object has gone.
     pub fn takeFacts(c: *Connection, t: *const handshake.Handshake) error{OutOfMemory}!void {
         const parts = [3][]const u8{ t.alpn() orelse "", t.serverName() orelse "", t.peerCertificate() orelse "" };
@@ -661,6 +891,7 @@ pub const Connection = struct {
     pub fn receive(c: *Connection, now: Instant, dgram: Datagram) void {
         c.advance(now);
         inbound.receive(c, &dgram);
+        c.streams.windowIs(c.recovery.path().congestion.window());
     }
 
     /// The next datagrams for the peer, all of one size but the last, at most `max_datagrams`. Give
@@ -674,16 +905,21 @@ pub const Connection = struct {
     /// Whatever is due by `now`.
     pub fn handleTimeout(c: *Connection, now: Instant) void {
         c.advance(now);
+        c.datagram_room_unseen = false;
         switch (c.state) {
             .finished => return,
             .closing, .draining => {
                 c.closingClock();
-                if (c.over_at.? <= c.now) c.state = .finished;
+                if (c.over_at.? <= c.now) c.moveTo(.finished);
                 return;
             },
             .handshaking, .connected, .confirmed => {},
         }
         if (c.handshakeDeadline()) |t| if (t <= c.now) return c.over(.handshake_timeout);
+        if (c.prove_by) |t| if (t <= c.now) {
+            c.stats.paths_failed += 1;
+            return c.over(.path_lost);
+        };
         if (c.idleDeadline()) |t| if (t <= c.now) return c.over(.idle_timeout);
         c.keys.tick(c.now);
         if (c.early_until) |t| if (t <= c.now) {
@@ -699,6 +935,7 @@ pub const Connection = struct {
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
         mtu.settle(c, if (due.probes[2] != 0) c.recovery.probe_count else 0);
+        c.tellMetrics();
         if (c.side == .client and due.probes[0] | due.probes[1] != 0 and c.keys.has(.write, .application)) {
             // RFC 9002 §6.2.4: another space is probed with it. The server may be done with the handshake
             // and have no keys for this probe. Then only a 1-RTT packet tells it that the client is at
@@ -716,8 +953,9 @@ pub const Connection = struct {
             .closing, .draining => return c.over_at orelse c.now,
             .handshaking, .connected, .confirmed => {},
         }
+        if (c.datagram_room_unseen) return c.now;
         var t = c.recovery.nextTimeout();
-        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, paths.deadline(c) }) |x| {
+        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, c.prove_by, paths.deadline(c) }) |x| {
             if (x) |at| t = @min(at, t orelse at);
         }
         return t;
@@ -772,10 +1010,16 @@ pub const Connection = struct {
     /// Ends the connection with a code of the application. Every stream is gone at once, with what it
     /// had not yet delivered, and borrowed pieces are released (a `Release` runs inside this call and
     /// must not call back). The next event is `closed`, the last one: with the peer's reason if it was
-    /// faster, though its `closed` had not been taken yet. After `closed` this does nothing.
+    /// faster, though its `closed` had not been taken yet.
+    ///
+    /// After `closed` it sends nothing, raises no event and changes no state, but gives back what was
+    /// received and not read, and what waited to be sent: call it when done with a connection the peer
+    /// has closed, or that memory is held for until `deinit`. Calling it again finds nothing.
     pub fn close(c: *Connection, code: u62, reason: []const u8) void {
-        if (c.events.closed_taken) return;
         c.streams.rejectEarlyData(&.{});
+        c.datagram_out.clear(c.gpa);
+        c.datagram_in.clear(c.gpa);
+        if (c.events.closed_taken) return;
         c.events = .{ .closed = c.events.closed };
         if (!c.isOver()) c.beginClosing(.{ .space = .application, .code = code, .reason = c.keepReason(reason) });
     }
@@ -793,17 +1037,26 @@ pub const Connection = struct {
     }
 
     fn beginClosing(c: *Connection, why: Close) void {
-        c.state = .closing;
+        c.moveTo(.closing);
         c.closed = .{ .local = why };
+        c.tellClosed();
         c.events.closed = true;
         c.close_owed = true;
         c.dropKept();
+        c.dropUnsent();
     }
 
-    /// The closing or draining period: three PTO (RFC 9000 §10.2) from the first call that has a
-    /// time, whether a close could be sent then or not.
+    /// What waits to be sent never will be: wiped now, not at `deinit`. What was received stays to
+    /// be read, as stream data does.
+    fn dropUnsent(c: *Connection) void {
+        c.datagram_out.clear(c.gpa);
+        c.datagram_blocked = false;
+    }
+
+    /// The closing or draining period: three PTO (RFC 9000 §10.2), `closing_most` at most, from the first
+    /// call that has a time, whether a close could be sent then or not.
     pub fn closingClock(c: *Connection) void {
-        if (c.over_at == null) c.over_at = c.now +| 3 * c.recovery.probeTimeout();
+        if (c.over_at == null) c.over_at = c.now +| @min(3 *| c.recovery.probeTimeout(), closing_most);
     }
 
     /// The peer has closed, or lost its state: nothing is sent any more. `why` is null when we had
@@ -813,8 +1066,10 @@ pub const Connection = struct {
             c.closed = w;
             c.events.closed = true;
             c.dropKept();
+            c.dropUnsent();
+            c.tellClosed();
         }
-        c.state = .draining;
+        c.moveTo(.draining);
         c.closingClock();
     }
 
@@ -822,8 +1077,10 @@ pub const Connection = struct {
     pub fn over(c: *Connection, why: Closed) void {
         c.closed = why;
         c.events.closed = true;
-        c.state = .finished;
+        c.tellClosed();
+        c.moveTo(.finished);
         c.dropKept();
+        c.dropUnsent();
     }
 
     /// `n` useless frames.
@@ -838,7 +1095,7 @@ pub const Connection = struct {
     /// The handshake is confirmed (RFC 9001 §4.1.2).
     pub fn confirm(c: *Connection) void {
         if (c.state != .connected) return;
-        c.state = .confirmed;
+        c.moveTo(.confirmed);
         c.notices.confirmed = true;
         c.recovery.handshakeConfirmed(c.now);
         c.discard(.initial);
@@ -880,6 +1137,15 @@ pub const Connection = struct {
         if (c.notices.new_token) {
             c.notices.new_token = false;
             return .{ .new_token = c.received_token };
+        }
+        if (c.notices.datagram_room) {
+            c.notices.datagram_room = false;
+            c.datagram_room_unseen = false;
+            return .datagram_room;
+        }
+        if (c.notices.migrated) {
+            c.notices.migrated = false;
+            return .{ .migrated = .{ .local = c.path.local, .proved = c.migration_proved } };
         }
         // The next address may be there before the last one was told, and is not proved yet.
         if (c.notices.path_changed and c.path.validated) {
@@ -947,6 +1213,7 @@ pub const Connection = struct {
     /// Copies what the send buffer takes and says how much; `writable` follows a short write.
     pub fn write(c: *Connection, id: StreamId, bytes: []const u8) WriteError!usize {
         if (c.isOver()) return error.UnknownStream;
+        c.streams.windowIs(c.recovery.path().congestion.window());
         return c.streams.write(id, bytes);
     }
 
@@ -971,13 +1238,109 @@ pub const Connection = struct {
         c.streams.stopSending(id, code);
     }
 
+    /// How much of what was written the peer has, and whether the rest waits for its turn or for the peer. Null for a
+    /// stream that is gone or was reset.
+    pub fn sendProgress(c: *const Connection, id: StreamId) ?SendProgress {
+        return c.streams.sendProgress(id);
+    }
+
     pub fn setPriority(c: *Connection, id: StreamId, p: Priority) void {
         c.streams.setPriority(id, p);
     }
 
+    // ── datagrams (RFC 9221) ────────────────────────────────────────────────
+
+    pub const DatagramError = error{
+        /// The connection is closing or over.
+        Closed,
+        /// The peer takes no DATAGRAM frames, or has not said yet (before the handshake is done,
+        /// without 0-RTT).
+        Unsupported,
+        /// More than `maxDatagramPayload` now, or more than the send queue could ever hold.
+        TooLarge,
+        /// The send queue is full (`Config.datagrams.send`); `Notice.datagram_room` follows.
+        QueueFull,
+        OutOfMemory,
+    };
+
+    /// The most octets `sendDatagram` takes now: what the peer's limit, one packet of the path in use (or
+    /// of the last buffer given to `transmit`) and the send queue allow. Null: datagrams cannot be sent,
+    /// also when the peer's limit is under 2 octets: only frames with a Length field are written. It changes with the path's
+    /// size, so it is a hint, not a promise.
+    pub fn maxDatagramPayload(c: *const Connection) ?usize {
+        if (c.isOver() or c.peer_datagram < min_datagram_frame or c.config.datagrams.send.count == 0) return null;
+        return @min(outbound.maxDatagramPayload(c), c.config.datagrams.send.octets);
+    }
+
+    /// One datagram, sent once, in one packet: not repeated when it is lost, and delivered in any order
+    /// or not at all. Copied. It is held back like stream data by the congestion window, the pacer and,
+    /// on an address that is not proved, the amplification limit. While 0-RTT is offered it may go early
+    /// and be replayed, and is dropped if the server refuses 0-RTT.
+    pub fn sendDatagram(c: *Connection, bytes: []const u8) DatagramError!void {
+        if (c.isOver()) return error.Closed;
+        if (c.peer_datagram < min_datagram_frame) return error.Unsupported;
+        const limits = c.config.datagrams.send;
+        // What could never leave is refused now: no `datagram_room` would come for it.
+        if (bytes.len > outbound.maxDatagramPayload(c) or bytes.len > limits.octets or limits.count == 0) return error.TooLarge;
+        c.datagram_out.push(c.gpa, limits, bytes, false) catch |err| switch (err) {
+            error.Full => {
+                c.datagram_blocked = true;
+                return error.QueueFull;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    pub const ReceivedDatagram = struct {
+        bytes: []const u8,
+        /// It came in a 0-RTT packet and may be a replay (RFC 8470), however late it is read.
+        early: bool,
+    };
+
+    /// The oldest datagram received and not yet consumed, without a copy; null when there is none. Valid
+    /// until the next `receive`, `consumeDatagram` or `close`.
+    pub fn peekDatagram(c: *const Connection) ?ReceivedDatagram {
+        const item = c.datagram_in.front() orelse return null;
+        return .{ .bytes = item.bytes, .early = item.early };
+    }
+
+    /// Takes what `peekDatagram` gave away.
+    pub fn consumeDatagram(c: *Connection) void {
+        _ = c.datagram_in.dropOldest(c.gpa);
+    }
+
+    // ── paths ───────────────────────────────────────────────────────────────
+
+    pub const MigrateError = paths.MigrateError;
+
+    /// Client: from now on it sends from another local address (RFC 9000 §9). `local` is a label of the
+    /// caller, which `Transmit.local` gives back; it may be the one before, for a socket whose address
+    /// the client does not know. The path is used at once, with a connection ID of the server's that no
+    /// packet went to yet, and with congestion and round trip begun anew; PATH_CHALLENGE asks the server
+    /// there. Call `transmit` after it. After an error nothing has changed.
+    ///
+    /// Datagrams are 1200 octets again until a larger size is found (§9.4): DATAGRAMs waiting for the
+    /// larger one are dropped. `Notice.migrated` says what came of it, once for the latest move: a
+    /// move replaced by another before its proof says nothing, and an outcome not taken before the next
+    /// `migrate` is gone. So do not count notices; `local` in one is the path in use then.
+    pub fn migrate(c: *Connection, now: Instant, local: Address) MigrateError!void {
+        // The proof is timed from now, not from the last datagram of a connection that was waiting.
+        c.advance(now);
+        return paths.migrate(c, local);
+    }
+
+    /// Gives up a `migrate` that is not proved yet: the path before is in use again, at once and without a
+    /// `Notice`, and the connection IDs of the attempt are retired, never to be used from another address
+    /// (RFC 9000 section 9.5). False: there was nothing to give up, or the server has left no ID for the
+    /// path before. For an owner whose new way is about to go.
+    pub fn abandonMigration(c: *Connection, now: Instant) bool {
+        c.advance(now);
+        return paths.abandon(c);
+    }
+
     // ── facts ───────────────────────────────────────────────────────────────
 
-    /// The application protocol; empty until known. At a client with 0-RTT that of the session it
+    /// The application protocol; empty until known, and when the connection was over before `connected`. At a client with 0-RTT that of the session it
     /// resumes, until `connected`; the server may have chosen another, and refused the 0-RTT. The slice
     /// is valid until the next call; from `connected` on, until `deinit`.
     pub fn alpn(c: *const Connection) []const u8 {
@@ -995,6 +1358,13 @@ pub const Connection = struct {
     /// a replay (RFC 8470).
     pub fn earlyData(c: *const Connection) bool {
         return c.state == .handshaking and (c.early == .accepted or c.early == .offered);
+    }
+
+    /// The first address the peer has shown to receive at, from the end of the handshake on: a server may count it as a client
+    /// of that address. It stays the same when the peer goes elsewhere (`peer`). Null: it has shown that nowhere yet, because
+    /// its address changed during the handshake; that ends with a proof or the connection (`Config.handshake_timeout_ms`).
+    pub fn provedAddress(c: *const Connection) ?Address {
+        return if (c.state == .handshaking) null else c.first_proof;
     }
 
     /// Server: the name the client asked for, from the end of the handshake on.
@@ -1132,6 +1502,11 @@ pub const Connection = struct {
         pub fn onLost(h: *const Settled, space: recovery_mod.Space, p: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
             const c = h.c;
             c.stats.packets_lost += 1;
+            if (c.config.qlog) |*sink| c.tell(sink, .{ .packet_lost = .{ .number = p.pn, .type = switch (space) {
+                .initial => .initial,
+                .handshake => .handshake,
+                .application => if (p.zero_rtt) .zero_rtt else .one_rtt,
+            } } });
             if (space == .application) mtu.onLost(c, p);
             return h.again(space, record);
         }
@@ -1150,6 +1525,26 @@ pub const Connection = struct {
             if (!own.stream.isEmpty()) try c.streams.onLost(own.stream);
         }
     };
+
+    /// Round trip, window and counters as they are now. Reads the connection and nothing else: no
+    /// allocation, and a connection nobody asks pays nothing for it.
+    pub fn info(c: *const Connection) Info {
+        const p = &c.recovery.current;
+        const threshold = p.congestion.threshold();
+        return .{
+            .rtt = if (p.rtt.first_sample == null) null else .{
+                .latest = p.rtt.latest,
+                .min = p.rtt.min,
+                .smoothed = p.rtt.smoothed,
+                .variance = p.rtt.variance,
+            },
+            .congestion_window = p.congestion.window(),
+            .bytes_in_flight = p.in_flight,
+            .slow_start_threshold = if (threshold == congestion.no_threshold) null else threshold,
+            .max_datagram = c.max_datagram,
+            .stats = c.stats,
+        };
+    }
 
     /// Totals a test compares.
     pub fn inspect(c: *const Connection) struct { bytes_in_flight: u64, sent_sum: u64 } {

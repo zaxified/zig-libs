@@ -77,7 +77,100 @@ For any thread:
 | `Link.wake()` | the connection gets a turn. No lock, no allocation; a system call only if the worker sleeps. Copy the `Link` in `open`; it may be used until `Group.deinit`, also when its connection is no more |
 | `quicio.Link.wakeOpaque` | the same as a callback with a context |
 | `Group.post(worker, task)` | runs a function on a worker's thread; false: not taken, and yours to free |
+| `Group.setAddressCheck(check)`, `addressCheck()` | for clients that come from now on: from how many handshakes under way a Retry is sent, and how much goes to an address before it is proved (`quic.endpoint.AddressCheck`) |
 | `Group.stop`, `draining`, `now`, `stats`, `address` | |
+
+A worker number that is not below `apps.len` is a mistake of the program and
+panics, in every build mode; so does `run` or `turn` of a worker that has a
+thread of `start`.
+
+## In a loop of your own
+
+If your threads have a loop already (a ring, an epoll instance, fibers), it can
+drive the workers instead of `start`. `turn` never blocks, does a bounded share
+of what there is (`Options.share_ns`: 1 ms of each kind of work, less if the
+loop's other work cannot wait so long), and says what to wait for:
+
+```zig
+while (true) switch (try g.turn(worker)) {
+    .again => others.run(), // more to do: let others have their turn, then again
+    .wait => |w| _ = try std.posix.poll(&w.fds, …until w.until, on the clock of g.now()…),
+    .left => break, // the group has stopped
+};
+```
+
+- Wait for both descriptors by level; -1 means there is nothing to wait for. Both
+  numbers stay the same, unless you `move`; the events of the first one change. Then call `turn`: it
+  need not know what happened, and to call it too early does no harm.
+- One thread may drive several workers, but a worker always has the same thread.
+- After its first turn a worker is driven until `.left` or an error. The others
+  leave together with it. If your loop cannot go on: `stop`, and then `turn`
+  without waiting. If nobody is there any more: `deinit` ends the worker.
+- Every worker needs a loop: the kernel spreads clients over all of them.
+
+## A socket you made yourself
+
+For socket activation, another network namespace, `SO_MARK` or
+`SO_BINDTODEVICE`, or a port bound before you gave a privilege up:
+
+```zig
+try g.initSockets(gpa, io, &apps, &fds, .{ .endpoint = endpoint }); // `address` stays null
+```
+
+One socket for each worker; several workers on one port need several sockets
+bound to it with `SO_REUSEPORT`, in the order of the workers. Each is UDP, bound
+and not connected. quicio sets on them what QUIC needs (local address and ECN of
+each datagram, no fragments, GRO, GSO, buffers) and clears what would get in the
+way; other options stay, the DSCP included, and a buffer you made larger is not
+shrunk. You close them, after `deinit` and also after an error. With several
+workers on one port `steering = .auto` attaches quicio's filter in place of one of
+yours: **the sockets you give must then be the whole `SO_REUSEPORT` group**, in the
+order you bound them; where another process shares the port, say `.off`.
+
+## What is not QUIC on the same port
+
+STUN, DTLS or RTP beside HTTP/3: give the App a hook, and turn `grease` off in
+every `quic.connection.Config` (RFC 9443; `init` says `InvalidConfig` if not).
+
+```zig
+pub fn nonQuic(a: *App, w: *quicio.Group(App).Worker, d: *const quicio.NonQuic) void {
+    // `d.data` is borrowed. Answer from the same port:
+    w.sendNonQuic(d.remote, d.local, reply) catch {};
+}
+```
+
+It gets datagrams whose first octet is 0x00 to 0x3f, or 0x80 to 0xbf unless the
+four after it are zero (that is a Version Negotiation of QUIC's). TURN channel
+data (0x40 to 0x4f) cannot be told from QUIC and is not handed over. With
+several workers a datagram may come to any of them. **The source is not proved**:
+do not send more to an address than it has sent, until your protocol has shown
+that the address receives. `sendNonQuic` works from any call of the App and from
+a `Task`, never waits, and says `WouldBlock` when the socket is full; nothing
+tells when there is room, so try again later by a timer or a task. A server that
+greased before should turn `grease` off seven days before it adds the hook: until
+then a client with a token may clear the fixed bit in its first packets (RFC 9287
+section 3.1).
+
+## When the client's network changes
+
+```zig
+// On the worker's thread: in a `Task` or a call of the App, as `connect`.
+const done = try w.move(.{ .address = null }); // or a local address, or `.{ .socket = fd }`
+```
+
+Each client connection of the worker moves to the new socket, with what it has under way. `done.stayed` of them could
+not (handshake not confirmed, migration forbidden by the server, no spare connection ID, a server's connection); they
+stay where they are, and an App with `stayed(a, conn, c, why)` is told. Nothing moves by itself: the program has to
+know that its address changed. A new way that does not answer is given up and the connection goes back
+(`Notice.migrated` with `proved` false), while connections made meanwhile are on the new socket until you move again.
+The old socket is read until no connection needs it, then closed (one of yours is only let go). A move while two
+sockets are open drops one of them: the current one if nothing was proved on it, else the older one, whose
+connections that cannot leave are closed. That is also the end of a connection that a client of yours opened at the socket
+that goes: it knows no other address. A group with several workers on one port refuses (`SharedPort`), and a socket on every
+address may not have the port of another one here (`InvalidSocket`).
+
+After the first move `Wait.fds[0]` is another descriptor (an `epoll` instance that holds the sockets): a loop of your
+own takes it from each turn's answer.
 
 ## The end
 
@@ -149,13 +242,19 @@ that thread call `stop`: then there is only that thread to wait for.
 - **`recv_buffer`** asks for 4 MiB, and the kernel gives what
   `net.core.rmem_max` allows, on many systems 208 KiB: about a hundred
   datagrams. Look at `Stats.kernel_drops`.
-- **`stop` takes as long as `grace_ns + close_ns`**, and what `gone` takes: an
+- **Clients that forge addresses.** `Stats.unproved_octets_sent` to
+  `unproved_octets_received` is what the server is worth to them: at most 3 to 1
+  as it is, at most 1 to 1 with `unproved_factor = 1`. Below 3 both figures
+  have the headers of IP and UDP in them, as the limit has.
+- **`stop` takes as long as `grace_ns + close_ns`** at the most (less when no
+  peer is there any more, SPEC "Start and stop"), and what `gone` takes: an
   App that waits in `gone` holds the thread, and nothing here can end it.
 - **A fatal error of one worker stops the group.** Its socket would go on
   getting its share of all new clients, and nobody would answer them. `wait`
   returns the error.
 
-A framework with an event loop of its own takes `quic.Endpoint` alone.
+A framework with an event loop of its own drives the workers with `Group.turn`
+(above), or takes `quic.Endpoint` alone and brings the sockets itself.
 
 Provenance: written from `socket(7)`, `udp(7)`, `ip(7)`, `ipv6(7)` and the
 kernel's documentation of socket filters; the protocol is `quic`'s. quic-go

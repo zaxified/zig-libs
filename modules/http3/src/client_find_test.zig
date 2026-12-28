@@ -134,6 +134,25 @@ const hasty: client.Options = blk: {
     break :blk o;
 };
 
+test "a socket that breaks: the client goes on over TCP, and does not wait for HTTP/3 first" {
+    var script: Script = undefined;
+    try script.init(overH3);
+    defer script.deinit();
+    var o: Origin = undefined;
+    // Only a word of the client's own ends the wait for HTTP/3.
+    var options = patient;
+    options.discovery.fallback_ms = 3_600_000;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    defer o.deinit();
+    o.says("h3=\":{d}\"", .{script.port()});
+    try o.expect("h1  -");
+    try o.expect("over h3");
+    ch.breakSocket(&o.h3);
+    try ch.workersLeft(&o.h3);
+    for (0..2) |_| try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
 test "the first answer comes over TCP and says where HTTP/3 is; the next one comes from there, until it is taken back" {
     for ([_]?http.Client.Http2{ null, .alpn() }) |http2| {
         var o: Origin = undefined;
@@ -341,6 +360,51 @@ test "a WebSocket goes over HTTP/3 to a server that takes it there, and over HTT
         try o.expect(o.overH3(&buf, port));
         try testing.expectEqual(1, o.h3.stats().connections_opened);
     }
+}
+
+fn chat(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    const name = req.connect_protocol orelse return Origin.answer(req, rw);
+    try rw.upgrade(name);
+    const up = req.upgraded(rw).?;
+    try up.writer.print("{s} ", .{name});
+    try up.writer.flush();
+    while (true) {
+        _ = up.reader.stream(up.writer, .unlimited) catch return;
+        try up.writer.flush();
+    }
+}
+
+test "extended CONNECT of a protocol the server named: the handler sees it, one not named gets 501" {
+    var o: Origin = undefined;
+    try o.init(patient, .{ .http2 = .alpn() }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    var options = h.plain(chat, &o);
+    options.http.connect_protocols = &.{ "connect-udp", "Chat" };
+    try h.begin(&s, gpa, options);
+    defer s.deinit();
+    const port = s.address().getPort();
+    o.says("h3=\":{d}\"", .{port});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+    {
+        var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "chat" } });
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        var up = res.upgraded().?;
+        try testing.expectEqualStrings("chat ", try up.reader().take(5));
+        try up.writer().writeAll("octets");
+        try up.flush();
+        try testing.expectEqualStrings("octets", try up.reader().take(6));
+        try testing.expect(up.finish(10_000));
+    }
+    for ([_][]const u8{ "other", "websocket" }) |name| {
+        var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = name } });
+        defer res.deinit();
+        try testing.expectEqual(501, res.status);
+    }
+    try testing.expectEqual(1, o.h3.stats().connections_opened);
 }
 
 test "an alternative that cannot show to be the origin gets no request" {

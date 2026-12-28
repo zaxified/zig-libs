@@ -1,0 +1,26 @@
+[package]
+name = "rust_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Rust side of `tools/bench.zig` (modules/quic-crypto): rustls' `quic` module
+# (Apache-2.0 OR ISC OR MIT), the reference the SPEC names, with both of its
+# providers in one program. aws-lc-rs is rustls' default provider and the row
+# that counts; ring is the second one.
+[dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs", "ring"] }
+# The provider primitives, for the Retry tag (rustls has no API for it).
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+ring = "0.17"
+# A throw-away certificate for the in-memory handshake that yields `Secrets`
+# (the only way to reach rustls' key update).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Not part of any enclosing Cargo workspace.
+[workspace]

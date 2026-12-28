@@ -2,6 +2,9 @@
 
 //! The error codes of HTTP/3 (RFC 9114 section 8.1). QPACK's three are with `qpack.ErrorCode`.
 
+/// RFC 9297 section 5.2: a datagram or the capsule protocol could not be read, or a datagram came for a request that
+/// has none.
+pub const datagram_error: u62 = 0x33;
 pub const no_error: u62 = 0x100;
 pub const general_protocol_error: u62 = 0x101;
 pub const internal_error: u62 = 0x102;

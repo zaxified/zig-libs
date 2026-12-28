@@ -243,6 +243,26 @@ pub fn reached(word: anytype, n: anytype) !void {
     }.f);
 }
 
+/// The socket of the client's first worker is none any more.
+pub fn breakSocket(h3: *client.Client) void {
+    const linux = std.os.linux;
+    const other: linux.fd_t = @intCast(linux.eventfd(1, linux.EFD.CLOEXEC));
+    defer _ = linux.close(other);
+    const w = &h3.engine.user.group.workers[0];
+    _ = linux.dup2(other, w.socket.net.handle);
+    w.signal.ring();
+}
+
+/// Until none of the client's workers runs any more.
+pub fn workersLeft(h3: *client.Client) !void {
+    try h.wait(h3, struct {
+        fn f(c: *client.Client) bool {
+            for (c.engine.user.group.workers) |*w| if (@atomicLoad(@TypeOf(w.phase), &w.phase, .acquire) != .left) return false;
+            return true;
+        }
+    }.f);
+}
+
 /// The body is as `octet` has it, `n` of them.
 pub fn expectOctets(r: *std.Io.Reader, n: usize) !void {
     var i: usize = 0;

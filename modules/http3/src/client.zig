@@ -15,6 +15,7 @@ const qpack = @import("qpack");
 const tlsclient = @import("tlsclient");
 const deadline = @import("deadline");
 const session = @import("session.zig");
+const datagram = @import("datagram.zig");
 const alt_svc = @import("alt_svc.zig");
 const exchange = @import("client_exchange.zig");
 const addresses = @import("client_addresses.zig");
@@ -44,6 +45,10 @@ pub const Options = struct {
     discovery: Discovery = .{},
     /// What the server may cost. `stuck_reader` is not read here: how long a body lies unread is the caller's affair.
     limits: session.Limits = .{},
+    /// HTTP datagrams (RFC 9297) for requests that upgrade (`RequestOptions.upgrade`, over HTTP/3, WebSocket
+    /// excepted): the server is told that we take them, and `Client.datagrams` gives them of a response. Null: none,
+    /// nothing is said of them.
+    datagrams: ?datagram.Options = null,
     /// Threads that drive connections, 1 to 256. One is enough for most.
     workers: u16 = 1,
     engine: Engine = .{ .user = .{} },
@@ -138,6 +143,28 @@ pub const Options = struct {
 /// What `HttpsRecords.ask` fills in.
 pub const HttpsAnswer = https_records.Answer;
 
+/// What `Client.move` can say.
+pub const MoveError = error{
+    /// The client is being deinitialised, or an error of its socket has ended a worker.
+    Closing,
+    AccessDenied,
+    AddressInUse,
+    AddressUnavailable,
+    AddressFamilyUnsupported,
+    SystemResources,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    Unexpected,
+};
+
+/// What a `Client.move` did, over all workers.
+pub const Moved = struct {
+    /// Connections that are on their way to the new socket.
+    moved: u32 = 0,
+    /// Connections that stayed where they were, or were closed because they could not.
+    stayed: u32 = 0,
+};
+
 pub const InitError = error{
     /// What contradicts itself, or is out of range.
     InvalidOptions,
@@ -151,6 +178,20 @@ pub const InitError = error{
     ProcessFdQuotaExceeded,
     SystemFdQuotaExceeded,
     Unexpected,
+};
+
+/// Figures of the transport, summed over the workers and all their connections, closed ones too; they only
+/// grow. A worker writes them at its turns, so a sum read meanwhile may be a turn behind in some of them.
+/// No round trip time: it is one connection's (RFC 9002), and a sum or a mean of them says nothing.
+pub const Traffic = struct {
+    /// Packets, and their octets of UDP payload. `lost` is by loss recovery's verdict.
+    sent: u64 = 0,
+    received: u64 = 0,
+    lost: u64 = 0,
+    octets_sent: u64 = 0,
+    octets_received: u64 = 0,
+    /// Datagrams lost before they were read, because a socket's buffer was full.
+    kernel_drops: u64 = 0,
 };
 
 /// Counts since the start; `connections` and `waiting` are how it stands now.
@@ -167,6 +208,7 @@ pub const Stats = struct {
     fallbacks: u64 = 0,
     /// Sent once more: the server had not begun with it, or wanted it after the handshake (425).
     repeated: u64 = 0,
+    transport: Traffic = .{},
 };
 
 /// What an engine is given. Everything in it outlives the engine.
@@ -229,6 +271,7 @@ pub const Client = struct {
         c.sessions = .init(tickets, .{ .io = io, .mutex = &c.tickets_lock });
         var limits = options.limits;
         limits.stuck_reader = 0;
+        limits.datagrams = options.datagrams != null;
         try c.engine.user.init(gpa, io, &.{
             .options = &c.options,
             .ca = switch (options.tls.trust) {
@@ -249,7 +292,20 @@ pub const Client = struct {
         try c.engine.user.start();
     }
 
+    /// The datagrams of the request behind `res`: an upgrade over HTTP/3, with `Options.datagrams`, that the server
+    /// accepted. Null otherwise (over TCP there are none: a capsule on the stream is the way, `capsule`). Good until
+    /// `res.deinit`.
+    pub fn datagrams(c: *const Client, res: *const http.Client.Response) ?datagram.Datagrams {
+        if (c.options.datagrams == null) return null;
+        const tunnel = res.conn.synthetic_tunnel orelse return null;
+        // A tunnel of this module, and not of another protocol's.
+        if (tunnel.end != &exchange.Exchange.endUpload) return null;
+        const x: *exchange.Exchange = @ptrCast(@alignCast(tunnel.ctx.?));
+        return x.datagramHandle();
+    }
+
     fn check(o: *const Options) error{InvalidOptions}!void {
+        if (o.datagrams) |d| if (d.queue == 0) return error.InvalidOptions;
         const n = &o.connections;
         if (o.workers == 0 or o.workers > 256 or o.buffer == 0 or n.max == 0 or n.max_stream_window == 0 or
             n.max_connection_window == 0) return error.InvalidOptions;
@@ -289,6 +345,19 @@ pub const Client = struct {
     /// For `http.Client.Options.round_tripper`. Any number of clients may have it.
     pub fn roundTripper(c: *Client) http.Client.RoundTripper {
         return .{ .ctx = c, .round_trip = roundTrip, .takes_addresses = true };
+    }
+
+    /// For a client whose network has changed: its HTTP/3 connections go on from another socket, bound to
+    /// `address`, or where the system chooses (null), and requests under way go on with them. Give a port of 0 where
+    /// `workers` is more than one. Nothing calls this by itself. A connection that may not move (handshake not yet
+    /// confirmed, the server has forbidden it, or it has no connection ID left for it) stays where it is, and one
+    /// whose new way does not answer goes back. Connections made from now on use the new socket. Connections over
+    /// TCP are not touched. Any thread but the client's own; it waits until its workers have done it. An error is
+    /// that of the first worker that could not; others may have moved. See `quicio.Worker.move`.
+    pub fn move(c: *Client, address: ?std.Io.net.IpAddress) MoveError!Moved {
+        if (!c.enter()) return error.Closing;
+        defer c.leave();
+        return c.engine.user.move(address);
     }
 
     /// What an origin says in `alt-svc`, for a caller that knows it from elsewhere, or remembers it from the last time.
@@ -579,8 +648,9 @@ const Trip = struct {
         errdefer x.unref();
         const length: ?u64 = if (req.stream) |s| s.length else if (req.body) |b| b.len else null;
         x.has_body = req.stream != null and length != 0 or req.body != null and req.body.?.len != 0;
-        if (req.upgrade != null) {
+        if (req.upgrade) |up| {
             x.tunnel = true;
+            if (!std.ascii.eqlIgnoreCase(up.protocol, "websocket")) x.datagrams = c.options.datagrams;
             x.has_body = true;
             // Not one of a body: a tunnel may be silent for as long as it likes.
             x.read_timeout_ms = 0;
@@ -694,7 +764,12 @@ const Trip = struct {
         {
             defer _ = c.waiting.fetchSub(1, .monotonic);
             _ = x.refs.fetchAdd(1, .monotonic);
-            if (!x.submit(c.engine.user.mailbox(x.route.key))) return error.ConnectionClosed;
+            if (!x.submit(c.engine.user.mailbox(x.route.key))) {
+                if (c.closing.load(.seq_cst)) return error.ConnectionClosed;
+                // An error has ended the client's workers: there is no HTTP/3 any more.
+                if (c.options.mode == .discover) t.broke(x, .failed);
+                return .{ .elsewhere = error.ConnectionClosed };
+            }
             if (try t.toBeSent(x)) |a| return a;
         }
         if (x.has_body and !x.tunnel) try t.feed(x);

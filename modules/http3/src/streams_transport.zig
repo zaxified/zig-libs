@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Test only: a transport over our own stream layer without a connection. Two `quic.streams.Streams`
-//! hand each other their frames; there are no packets, keys, losses or timers. It has every
-//! capability, and its answers are those of the engine.
+//! hand each other their frames; there are no packets, keys or timers, and losses and a limit for what
+//! the server sends only where a test asks for them. It has every capability, and its answers are those of the engine.
 //!
 //! `Pair` is the same as `socket_model.Pair`: `init`, `client`, `server`, `step` until it says
 //! false, `deinit`.
@@ -47,6 +47,31 @@ pub const StreamsTransport = struct {
     rejected: bool = false,
     close_code: ?u62 = null,
 
+    /// Datagrams are what a test says: nothing of them crosses the pair.
+    datagram_max: ?usize = null,
+    datagrams_in: []const []const u8 = &.{},
+    /// How many more it takes before it says that its queue is full.
+    datagram_room: u32 = std.math.maxInt(u32),
+    /// The last one that was sent, and how many were.
+    datagram_out: [64]u8 = undefined,
+    datagram_out_len: usize = 0,
+    datagrams_sent: u32 = 0,
+    /// What `info` says: a test writes it.
+    figures: quic.connection.Info = .{ .rtt = null, .congestion_window = 0, .bytes_in_flight = 0, .slow_start_threshold = null, .max_datagram = 1200, .stats = .{} },
+
+    /// What `held` says: a test writes it.
+    octets_held: u64 = 0,
+    /// What `sendProgress` says of every stream, if a test writes it.
+    says: ?transport.SendProgress = null,
+
+    pub fn held(t: *const StreamsTransport) u64 {
+        return t.octets_held;
+    }
+
+    pub fn info(t: *const StreamsTransport) quic.connection.Info {
+        return t.figures;
+    }
+
     pub const Pair = PairOf;
     pub const Config = Options;
     pub const caps: transport.Caps = .{
@@ -54,7 +79,31 @@ pub const StreamsTransport = struct {
         .priorities = true,
         .per_stream_backpressure = true,
         .wide_error_codes = true,
+        .datagrams = true,
+        .send_progress = true,
     };
+
+    pub fn sendDatagram(t: *StreamsTransport, bytes: []const u8) transport.DatagramError!void {
+        const most = t.datagram_max orelse return error.Unsupported;
+        if (bytes.len > most or bytes.len > t.datagram_out.len) return error.TooLarge;
+        if (t.datagram_room == 0) return error.QueueFull;
+        t.datagram_room -= 1;
+        @memcpy(t.datagram_out[0..bytes.len], bytes);
+        t.datagram_out_len = bytes.len;
+        t.datagrams_sent += 1;
+    }
+
+    pub fn maxDatagramPayload(t: *const StreamsTransport) ?usize {
+        return t.datagram_max;
+    }
+
+    pub fn peekDatagram(t: *const StreamsTransport) ?[]const u8 {
+        return if (t.datagrams_in.len == 0) null else t.datagrams_in[0];
+    }
+
+    pub fn consumeDatagram(t: *StreamsTransport) void {
+        t.datagrams_in = t.datagrams_in[1..];
+    }
 
     pub fn event(t: *StreamsTransport) ?transport.Event {
         t.calls = 0;
@@ -127,13 +176,22 @@ pub const StreamsTransport = struct {
         if (t.close_code == null) t.streams.stopSending(id, transport.fitCode(caps, code));
     }
 
+    pub fn sendProgress(t: *const StreamsTransport, id: StreamId) ?transport.SendProgress {
+        if (t.close_code != null) return null;
+        if (t.says) |p| return p;
+        const p = t.streams.sendProgress(id) orelse return null;
+        return .{ .given = p.given, .acked = p.acked, .acked_all = p.acked_all, .out_all = p.out_all, .waits = p.waits, .turns = p.turns };
+    }
+
     pub fn setPriority(t: *StreamsTransport, id: StreamId, p: transport.Priority) void {
         if (t.closed == null) t.streams.setPriority(id, .{ .urgency = p.urgency, .incremental = p.incremental });
     }
 
     pub fn close(t: *StreamsTransport, code: u62, reason: []const u8) void {
         _ = reason;
-        if (t.told or t.close_code != null) return;
+        if (t.close_code != null) return;
+        // Nobody reads any more: as `quic.Connection` has it.
+        if (t.told) return t.streams.rejectEarlyData(&.{});
         t.close_code = transport.fitCode(caps, code);
         t.closed = .local;
     }
@@ -175,6 +233,14 @@ const PairOf = struct {
     now: u64 = 0,
     early: EarlyData,
     limits_at_handshake: bool,
+    /// What a congestion window would do to the server: octets of packets it may still send.
+    room: u64 = std.math.maxInt(u64),
+    /// One packet of the server in so many gets lost. 0: none.
+    loss: u32 = 0,
+    /// The client has what it was sent, and acknowledges it when `acknowledge` says so.
+    withholds: bool = false,
+    withheld: [256]streams.Record = undefined,
+    withheld_len: usize = 0,
     params: quic.transport_params.Parameters = .{},
 
     pub fn init(p: *PairOf, gpa: std.mem.Allocator, seed: u64, options: Options) error{OutOfMemory}!void {
@@ -255,20 +321,42 @@ const PairOf = struct {
         return moved;
     }
 
+    /// The oldest packet the client has not acknowledged.
+    pub fn acknowledge(p: *PairOf) !void {
+        try p.server.streams.onAcked(p.withheld[0]);
+        p.withheld_len -= 1;
+        @memmove(p.withheld[0..p.withheld_len], p.withheld[1..][0..p.withheld_len]);
+    }
+
     fn transfer(p: *PairOf, from: *StreamsTransport, to: *StreamsTransport) !bool {
         var moved = false;
         while (true) {
             var buf: [1200]u8 = undefined;
-            const size = p.prng.random().intRangeAtMost(usize, 64, buf.len);
+            var size = p.prng.random().intRangeAtMost(usize, 64, buf.len);
+            if (from == &p.server and p.room != std.math.maxInt(u64)) {
+                size = @min(size, p.room);
+                // Below that there may be no room for a frame.
+                if (size < 64) return moved;
+            }
             p.now += 1;
             const w = try from.streams.writeFrames(buf[0..size], p.now, 0);
             if (w.len == 0) return moved;
             moved = true;
+            if (from == &p.server) {
+                if (p.room != std.math.maxInt(u64)) p.room -= w.len;
+                if (p.loss != 0 and p.prng.random().uintLessThan(u32, p.loss) == 0) {
+                    try from.streams.onLost(w.record);
+                    continue;
+                }
+            }
             var frames = quic.frame.Iterator.init(buf[0..w.len]);
             while (try frames.next()) |f| {
                 if (try to.streams.onFrame(f, frames.frameType())) |_| return error.Fault;
             }
-            try from.streams.onAcked(w.record);
+            if (from == &p.server and p.withholds) {
+                p.withheld[p.withheld_len] = w.record;
+                p.withheld_len += 1;
+            } else try from.streams.onAcked(w.record);
             // The rest is still on its way, a close may come before it.
             if (p.prng.random().uintLessThan(u8, 8) == 0) return true;
         }

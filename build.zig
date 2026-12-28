@@ -29,6 +29,10 @@ comptime {
 pub const Module = struct {
     name: []const u8,
     deps: []const []const u8 = &.{},
+    /// How many parts `-Dsplit-tests` runs this module's test binary in, side
+    /// by side (`scripts/split_test_runner.zig`): for a suite that takes too
+    /// long one test after another. Each part is a process of its own.
+    test_parts: u8 = 1,
     /// Modules this one imports ONLY from its tests (in practice: `testkit`).
     ///
     /// These are wired into the test binary and NOT into the module a
@@ -176,7 +180,7 @@ pub const module_list = [_]Module{
     // wire a real `workerpool.WorkerPool` into that seam because the five
     // concurrency invariants can only be exercised by real threads.
     // `zig build check-testonly` proves the published module never needs it.
-    .{ .name = "http", .libs = &.{ "web", "crypto", "format", "net" }, .deps = &.{ "netaddr", "datefmt", "tlsclient", "crc32", "b64ct", "proxyproto", "tlsserver", "deadline" }, .test_deps = &.{ "testkit", "workerpool" }, .loopback = true },
+    .{ .name = "http", .libs = &.{ "web", "crypto", "format", "net" }, .deps = &.{ "netaddr", "datefmt", "tlsclient", "crc32", "b64ct", "proxyproto", "tlsserver", "deadline" }, .test_deps = &.{ "testkit", "workerpool" }, .loopback = true, .test_parts = 4 },
     .{ .name = "websocket", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{ "testkit", "tlsserver", "workerpool", "http3" }, .loopback = true }, // tests only: http3: the same handler and client over HTTP/3 (`over_http_test.zig`); workerpool: the handlers of its h2 server; tlsserver: the certificate
     .{ .name = "qpack", .libs = &.{ "web", "format" }, .test_deps = &.{"testkit"} }, // RFC 9204; sans-I/O, no dependency on `http`
     .{ .name = "accesslog", .libs = &.{"web"}, .deps = &.{ "http", "router", "datefmt", "jsontext" }, .test_deps = &.{"testkit"} },
@@ -186,11 +190,11 @@ pub const module_list = [_]Module{
     .{ .name = "lzma", .libs = &.{"format"}, .deps = &.{"crc64"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "lz4", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "zstd", .libs = &.{ "format", "storage", "web" }, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "b64ct", "unitext", "deadline" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
+    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "b64ct", "unitext", "deadline", "keyedhash" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
     .{ .name = "ramcache", .libs = &.{ "storage", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "router", .libs = &.{"web"}, .deps = &.{ "http", "regex" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
-    .{ .name = "abuseguard", .libs = &.{"web"}, .deps = &.{ "http", "netaddr", "ratelimit", "router", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "abuseguard", .libs = &.{"web"}, .deps = &.{ "http", "netaddr", "ratelimit", "router", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "throttle", .libs = &.{"web"}, .deps = &.{ "router", "http", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     // Importable as @import("security-headers") — module names are plain
     // strings, the hyphen is fine (cf. the community's "known-folders").
@@ -417,9 +421,9 @@ pub const module_list = [_]Module{
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
-    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient", "keyedhash", "chachapoly" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" } }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); keyedhash: the routing table of an endpoint, whose keys peers choose; chachapoly: its tokens; tlsresume (tests): the keys of session tickets
-    .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline", "netaddr" }, .test_deps = &.{ "testkit", "dns" }, .loopback = true }, // RFC 9114; session and connection sans-I/O; `http` for the handlers and in front of the client, never the other way round; quicio: `user_engine.zig` and `client_engine.zig` alone; workerpool: the handlers' threads; tlsserver: the identity `Server` takes; tlsresume: its replay register; tlsclient: the trust `Client` takes; deadline: its lookups of names; netaddr: the order of what they find (RFC 6724); dns (tests): the README's hook for HTTPS records
-    .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
+    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient", "keyedhash", "chachapoly" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" }, .test_parts = 4 }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); keyedhash: the routing table of an endpoint, whose keys peers choose; chachapoly: its tokens; tlsresume (tests): the keys of session tickets
+    .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline", "netaddr" }, .test_deps = &.{ "testkit", "dns" }, .loopback = true, .test_parts = 4 }, // RFC 9114; session and connection sans-I/O; `http` for the handlers and in front of the client, never the other way round; quicio: `user_engine.zig` and `client_engine.zig` alone; workerpool: the handlers' threads; tlsserver: the identity `Server` takes; tlsresume: its replay register; tlsclient: the trust `Client` takes; deadline: its lookups of names; netaddr: the order of what they find (RFC 6724); dns (tests): the README's hook for HTTPS records
+    .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct", "sha2" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend); sha2: HKDF's hash (AVX2 / SHA-NI)
     .{ .name = "sandbox", .libs = &.{"os"} },
     .{ .name = "bip340", .libs = &.{"crypto"}, .deps = &.{"k256"}, .test_deps = &.{"testkit"} },
     .{ .name = "taproot", .libs = &.{"crypto"}, .deps = &.{ "bip340", "k256", "bitcointx" }, .test_deps = &.{"testkit"} },
@@ -589,6 +593,15 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Only build tests whose name contains this substring (repeatable)",
     ) orelse &.{};
+
+    // `-Dsplit-tests` — run the suite of a module that declares `test_parts`
+    // as that many processes side by side. `scripts/modtest` asks for it; CI
+    // and everything else keep the default runner and one process.
+    const split_tests = b.option(
+        bool,
+        "split-tests",
+        "Run the tests of modules that declare test_parts in parallel parts",
+    ) orelse false;
 
     // `-Dtest-runner=<path>` — build the module tests against a SIMPLE-mode
     // runner instead of Zig's default. For the mutation kit
@@ -847,16 +860,30 @@ pub fn build(b: *std.Build) void {
         // `--summary`. Naming them after the module is what makes a build or a
         // hang self-identifying — without it no amount of log plumbing can say
         // WHICH module is the slow one.
+        // A runner given by hand wins over the split.
+        const parts: u8 = if (split_tests and test_runner_path == null) m.test_parts else 1;
         const unit_tests = b.addTest(.{
             .name = m.name,
             .root_module = test_root,
             .use_llvm = use_llvm,
             .filters = test_filters,
-            .test_runner = if (test_runner_path) |p| .{ .path = b.path(p), .mode = .simple } else null,
+            .test_runner = if (test_runner_path) |p|
+                .{ .path = b.path(p), .mode = .simple }
+            else if (parts > 1)
+                .{ .path = b.path("scripts/split_test_runner.zig"), .mode = .server }
+            else
+                null,
         });
-        const run = b.addRunArtifact(unit_tests);
-        run.has_side_effects = fresh_run;
-        test_step.dependOn(&run.step);
+        // One run of the binary, or one per part; `test_step` and whatever
+        // else waits for the run waits for every part.
+        const runs = b.allocator.alloc(*std.Build.Step.Run, parts) catch @panic("OOM");
+        for (runs, 0..) |*slot, k| {
+            const run = b.addRunArtifact(unit_tests);
+            slot.* = run;
+            if (parts > 1) run.addArg(b.fmt("--part={d}/{d}", .{ k, parts }));
+            run.has_side_effects = fresh_run;
+            test_step.dependOn(&run.step);
+        }
 
         // ⭐ `zig build` COMPILES every module's tests and runs none of them.
         //
@@ -880,7 +907,7 @@ pub fn build(b: *std.Build) void {
 
         // Per-module test step: `zig build test-<name>`.
         const one = b.step(b.fmt("test-{s}", .{m.name}), b.fmt("Test the {s} module", .{m.name}));
-        one.dependOn(&run.step);
+        for (runs) |run| one.dependOn(&run.step);
 
         // ⭐ INTEROP PROGRAMS LIVE OUTSIDE THE MODULE, AND OUTSIDE ITS TESTS.
         //

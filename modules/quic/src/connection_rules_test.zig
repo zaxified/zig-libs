@@ -150,6 +150,7 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
         var x = plain;
         x.version = version;
         x.config.grease = grease;
+        x.config.migration = grease;
         var b: Bench = try .init(x, null);
         defer b.deinit();
         for (&b.d.ends, [_]quic.Side{ .client, .server }) |*e, side| {
@@ -157,8 +158,8 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
             const bytes = h.params[0..h.params_len];
             try testing.expectEqual(grease, try hasReserved(bytes));
             const p = try transport_params.parse(bytes, side);
-            // The client may move, and its server follows. A client follows nobody.
-            try testing.expectEqual(side == .client, p.disable_active_migration);
+            // The client may move if its server follows. A client follows nobody.
+            try testing.expectEqual(side == .client or !x.config.migration, p.disable_active_migration);
             try testing.expectEqual(@as(u62, 2048), p.max_udp_payload_size);
             const v = p.version_information.?;
             try testing.expectEqual(version.wire(), v.chosen);
@@ -181,15 +182,15 @@ test "conn: a ticket's limits: no longer, no shorter, of the same form, none abo
     const h = b.d.server().tls.?;
     var data = h.resumption;
     const n = h.resumption_len;
-    try testing.expectEqual(@as(u8, 1), data[0]);
+    try testing.expectEqual(@as(u8, 2), data[0]);
     try testing.expect(check.accept(check.ctx, data[0..n]));
     try testing.expect(!check.accept(check.ctx, data[0 .. n - 1]));
     try testing.expect(!check.accept(check.ctx, data[0 .. n + 1]));
     try testing.expect(!check.accept(check.ctx, ""));
-    data[0] = 2;
-    try testing.expect(!check.accept(check.ctx, data[0..n]));
     data[0] = 1;
-    // Any of the six numbers by one.
+    try testing.expect(!check.accept(check.ctx, data[0..n]));
+    data[0] = 2;
+    // Any of the seven numbers by one.
     var at: usize = 8;
     while (at < n) : (at += 8) {
         data[at] +%= 1;
@@ -682,8 +683,10 @@ test "conn: both ends count the same datagrams, octets and packets" {
         try testing.expectEqual(ours.datagrams_sent, theirs.datagrams_received);
         try testing.expectEqual(ours.octets_sent, theirs.octets_received);
         try testing.expectEqual(ours.packets_sent, theirs.packets_received);
-        try testing.expectEqual(ours.octets_sent, d.ends[i].c.path.sent);
     }
+    // For the limit only what went before the proof is counted, and at a client nothing is.
+    try testing.expect(d.server().path.sent != 0 and d.server().path.sent < d.server().stats.octets_sent);
+    try testing.expectEqual(@as(u64, 0), d.client().path.sent);
 }
 
 test "conn: a single datagram is a segment of its own length" {
@@ -1160,7 +1163,8 @@ test "conn: every number of Config at its ends is refused or works" {
                 const at = &@field(field, name);
                 const I = switch (@typeInfo(F)) {
                     .int => F,
-                    .optional => |o| o.child,
+                    // An optional of anything but a number is left alone.
+                    .optional => |o| if (@typeInfo(o.child) == .int) o.child else continue,
                     .@"struct" => {
                         try all(F, base, at, cfg, count);
                         continue;
@@ -1269,11 +1273,11 @@ test "conn: a close goes out under every key there is, in one datagram" {
     defer x.deinit();
     const c = x.d.client();
     c.close(1, "");
-    const sent = c.path.sent;
+    const sent = c.stats.octets_sent;
     const packets = c.stats.packets_sent;
     const t = c.transmit(x.d.now, &x.d.out, 1).?;
     try testing.expectEqual(@as(usize, 1200), t.len);
-    try testing.expectEqual(sent + 1200, c.path.sent);
+    try testing.expectEqual(sent + 1200, c.stats.octets_sent);
     // Initial, Handshake and 1-RTT.
     try testing.expectEqual(packets + 3, c.stats.packets_sent);
     const got = x.d.server().stats.packets_received;
@@ -1457,8 +1461,53 @@ test "conn: TLS that goes on while the connection closes changes nothing" {
     const t = x.server();
     const signature = try w.sign(t.signatureRequest().?.message);
     t.close(1, "");
+    // Whoever signs may still read what he was asked for.
+    _ = try x.send(1);
     t.provideSignature(&signature);
     try testing.expect(t.signatureRequest() != null and !t.keys.has(.write, .application));
+}
+
+test "conn: a handshake that ends early keeps nothing of TLS for the time after the close" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expect(s.state == .handshaking and s.tls != null and c.tls != null);
+    s.close(1, "");
+    try testing.expect(try d.send(1) != 0);
+    try testing.expect(s.state == .closing and s.tls == null);
+    // The same of the side that is told.
+    try d.deliver(0);
+    try testing.expect(c.state == .draining);
+    try testing.expectEqual(@as(usize, 0), try d.send(0));
+    try testing.expect(c.tls == null);
+    try d.wait(10_000 * ms);
+    try testing.expect(s.finished() and c.finished());
+}
+
+test "conn: a peer that acknowledges late by its own word does not make its closed connection stay for it" {
+    var late = plain;
+    late.config.max_ack_delay_ms = 16_383;
+    for ([_]u1{ 0, 1 }) |closes| {
+        var b: Bench = try .connected(late, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        try testing.expect(3 * s.recovery.probeTimeout() > 49_000 * ms);
+        d.ends[closes].c.close(1, "");
+        _ = try d.send(closes);
+        if (closes == 0) try d.deliver(1);
+        try testing.expect(if (closes == 0) s.state == .draining else s.state == .closing);
+        const end = s.nextTimeout().?;
+        try testing.expectEqual(d.now + connection.closing_most, end);
+        s.handleTimeout(end - 1);
+        try testing.expect(!s.finished());
+        s.handleTimeout(end);
+        try testing.expect(s.finished());
+    }
 }
 
 // ── glitches ────────────────────────────────────────────────────────────────
@@ -1620,4 +1669,42 @@ test "conn: whoever has seen the first Initial can end a handshake, at either en
         try d.attack(victim ^ 1, &.{.{ .connection_close = .{ .code = .no_error } }}, .{ .level = .initial, .pad_to = 1200 });
         try testing.expect(c.isOver());
     }
+}
+
+test "conn: a close after the peer's close was heard gives back what nobody will read" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    const id = try request(d, 20_000);
+    try d.wait(100 * ms);
+    var released: usize = 0;
+    const count = struct {
+        fn release(ctx: ?*anyopaque, _: []const u8) void {
+            const n: *usize = @ptrCast(@alignCast(ctx.?));
+            n.* += 1;
+        }
+    };
+    const borrowed: [3000]u8 = @splat('b');
+    try testing.expectEqual(borrowed.len, try s.writeBorrowed(id, &borrowed, .{ .ctx = &released, .func = count.release }));
+    const answer: [9000]u8 = @splat('a');
+    _ = try s.write(id, &answer);
+    c.close(9, "bye");
+    _ = try d.send(0);
+    try d.deliver(1);
+    while (s.event()) |ev| if (ev == .closed) break;
+    // Still there for whoever wants it, and held for it.
+    try testing.expectEqual(@as(usize, 20_000), s.streams.unread());
+    try testing.expect(s.holds() >= @sizeOf(Connection) + 20_000 + answer.len);
+    try testing.expectEqual(@as(usize, 0), released);
+    for (0..2) |_| {
+        s.close(0, "");
+        try testing.expectEqual(@as(u64, @sizeOf(Connection)), s.holds());
+        try testing.expectEqual(@as(usize, 1), released);
+        try testing.expectError(error.UnknownStream, s.peek(id));
+        try testing.expect(s.event() == null and s.state == .draining);
+        try testing.expectEqual(@as(usize, 0), try d.send(1));
+    }
+    try testing.expectEqual(@as(u62, 9), s.closed.peer.code);
 }

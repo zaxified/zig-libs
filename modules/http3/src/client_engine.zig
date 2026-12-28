@@ -107,7 +107,14 @@ const App = struct {
         a.pool.gone(conn.*);
     }
 
-    /// `Mailbox.nudge`. Any thread. When the worker has left, `Pool.finish` sees to it.
+    /// The worker leaves, also because of an error, and nobody looks into the mailbox any more: so it takes nothing from
+    /// here on, and whoever is in it, or waits for a connection, is told.
+    pub fn idle(a: *App) bool {
+        a.pool.finish();
+        return true;
+    }
+
+    /// `Mailbox.nudge`. Any thread. When the worker leaves, `idle` sees to it.
     fn nudge(ctx: *anyopaque) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         if (!a.asked.swap(true, .acq_rel)) _ = a.driver.engine.group.post(a.driver.index, &a.looker);
@@ -168,6 +175,7 @@ pub const Engine = struct {
         s.stream_data_bidi_local = @min(s.stream_data_bidi_local, n.max_stream_window);
         s.max_data_window = n.max_connection_window;
         s.max_data = @min(s.max_data, n.max_connection_window);
+        if (o.datagrams != null) e.config.datagrams.max_frame_size = std.math.maxInt(u16);
 
         for (e.apps, 0..) |*a, i| {
             a.* = .{ .driver = .{ .engine = e, .index = @intCast(i) }, .pool = undefined };
@@ -224,12 +232,48 @@ pub const Engine = struct {
         return &e.apps[@intCast(i)].pool.mailbox;
     }
 
+    /// `Client.move`, one worker after the other.
+    pub fn move(e: *Engine, to: ?Address) client.MoveError!client.Moved {
+        var result: client.MoveError!void = {};
+        var sum: client.Moved = .{};
+        for (0..e.apps.len) |i| {
+            var m: Mover = .{ .io = e.io, .to = to };
+            if (!e.group.post(i, &m.task)) return error.Closing;
+            // A task that was taken is run.
+            m.done.waitUncancelable(e.io);
+            sum.moved += m.moved.moved;
+            sum.stayed += m.moved.stayed;
+            m.result catch |err| {
+                result = switch (err) {
+                    error.OptionUnsupported, error.NotUdpSocket, error.NotBound, error.Connected, error.InvalidSocket, error.SharedPort => error.Unexpected,
+                    else => |x| x,
+                };
+            };
+        }
+        try result;
+        return sum;
+    }
+
+    const Mover = struct {
+        task: Group.Task = .{ .func = run },
+        io: Io,
+        to: ?Address,
+        result: quicio.MoveError!void = {},
+        moved: quicio.Moved = .{},
+        done: Io.Event = .unset,
+
+        fn run(task: *Group.Task, w: *Group.Worker) void {
+            const m: *Mover = @fieldParentPtr("task", task);
+            if (w.move(.{ .address = m.to })) |x| m.moved = x else |err| m.result = err;
+            m.done.set(m.io);
+        }
+    };
+
     /// Everything under way ends, and nothing begins any more. When it returns, no exchange is the engine's.
     pub fn finish(e: *Engine) void {
         e.group.stop(.{});
-        // Its error is that of each request, too.
+        // Its error is that of each request, too. Each worker has finished its pool; one that never ran has nothing in it.
         e.group.wait() catch {};
-        for (e.apps) |*a| a.pool.finish();
     }
 
     /// After `finish`, when no thread is in `Mailbox.put` any more.
@@ -247,6 +291,16 @@ pub const Engine = struct {
             s.connections_opened += c.opened.load(.monotonic);
             s.resumed += c.resumed.load(.monotonic);
             s.early += c.early.load(.monotonic);
+        }
+        for (0..e.apps.len) |i| {
+            const w = e.group.stats(i);
+            const t = &s.transport;
+            t.sent += w.packets_sent;
+            t.received += w.packets_received;
+            t.lost += w.packets_lost;
+            t.octets_sent += w.octets_sent;
+            t.octets_received += w.octets_received;
+            t.kernel_drops += w.kernel_drops;
         }
         return s;
     }

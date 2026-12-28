@@ -369,3 +369,132 @@ test "a request body streamed over HTTP/3 goes through ProxyHandler, its length 
     }
     try r.expect("/", "GET none ");
 }
+
+test "move: a download under way and the next request go on from another socket, on the same connection" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    {
+        var res = try r.http.request(.get, r.url("/big"), .{});
+        defer res.deinit();
+        const body = res.reader();
+        try body.discardAll(1000);
+        try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+        try testing.expectEqual(Site.big - 1000, try body.discardRemaining());
+    }
+    // A second move, with nothing under way.
+    _ = try r.h3.move(null);
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+// ── moves ───────────────────────────────────────────────────────────────────
+
+test "move: a body on its way up goes on across two moves, whole and in order" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    const Up = struct {
+        r: *Rig,
+        got: [40]u8 = undefined,
+        len: usize = 0,
+        err: ?anyerror = null,
+        fn main(x: *@This()) void {
+            x.go() catch |err| {
+                x.err = err;
+            };
+        }
+        fn go(x: *@This()) !void {
+            var source: Octets = .{ .left = 20 << 20 };
+            var res = try x.r.http.request(.post, x.r.url("/count"), .{ .body_stream = .{ .reader = &source.reader, .length = 20 << 20 } });
+            defer res.deinit();
+            const body = try res.readAllAlloc(gpa, 40);
+            defer gpa.free(body);
+            @memcpy(x.got[0..body.len], body);
+            x.len = body.len;
+        }
+    };
+    var up: Up = .{ .r = &r };
+    const t = try std.Thread.spawn(.{}, Up.main, .{&up});
+    {
+        defer t.join();
+        for ([_]usize{ 1 << 20, 6 << 20 }) |n| {
+            try h.wait(@as(struct { *Rig, usize }, .{ &r, n }), struct {
+                fn f(x: struct { *Rig, usize }) bool {
+                    return x[0].site.read.load(.acquire) > x[1];
+                }
+            }.f);
+            _ = try r.h3.move(null);
+        }
+    }
+    if (up.err) |err| return err;
+    try testing.expectEqualStrings("20971520 true", up.got[0..up.len]);
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "move: a download survives several moves in a row, as events of one network change bring them" {
+    for (1..7) |n| {
+        var r: Rig = undefined;
+        try r.init(ch.plain, .{}, null);
+        defer r.deinit();
+        var res = try r.http.request(.get, r.url("/big"), .{});
+        defer res.deinit();
+        const body = res.reader();
+        try body.discardAll(1000);
+        // Every connection ID of the server's is here.
+        try io.sleep(.fromMilliseconds(100), .awake);
+        for (0..n) |_| _ = try r.h3.move(null);
+        const rest = try body.discardRemaining();
+        try testing.expectEqual(Site.big - 1000, rest);
+    }
+}
+
+test "move: any address, with and without a connection, is an answer or an error" {
+    for ([_]u16{ 1, 3 }) |workers| {
+        var r: Rig = undefined;
+        try r.init(ch.plain, .{}, null);
+        defer r.deinit();
+        var h3: client.Client = undefined;
+        var options = ch.plain;
+        options.workers = workers;
+        try h3.init(gpa, ch.v4(), options);
+        defer h3.deinit();
+        var http_client: http.Client = .init(io, gpa, Rig.with(.{}, &h3));
+        defer http_client.deinit();
+        const seed: u64 = 0x6d6f7665;
+        errdefer std.debug.print("move sweep seed {d}, {d} workers\n", .{ seed, workers });
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        for (0..3) |state| {
+            // No connection yet, one that is open, and one whose server is gone.
+            if (state == 1) {
+                var res = try http_client.request(.get, r.url("/hello"), .{});
+                defer res.deinit();
+                try testing.expectEqual(200, res.status);
+                _ = try res.reader().discardRemaining();
+            }
+            if (state == 2) r.server.stop(.{});
+            for (0..60) |_| {
+                var address: ?std.Io.net.IpAddress = switch (random.uintLessThan(u8, 8)) {
+                    0 => null,
+                    1 => .{ .ip4 = .loopback(0) },
+                    2 => .{ .ip4 = .loopback(r.server.address().getPort()) },
+                    3 => .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0 } },
+                    4 => .{ .ip6 = .loopback(0) },
+                    5 => .{ .ip4 = .{ .bytes = @splat(random.int(u8)), .port = random.int(u16) } },
+                    else => .{ .ip6 = .loopback(0) },
+                };
+                if (random.boolean()) if (address) |*a| switch (a.*) {
+                    .ip4 => |*x| random.bytes(&x.bytes),
+                    .ip6 => |*x| {
+                        random.bytes(&x.bytes);
+                        x.port = random.int(u16);
+                        x.flow = random.int(u32);
+                        x.interface = .{ .index = random.int(u32) };
+                    },
+                };
+                _ = h3.move(address) catch {};
+            }
+        }
+    }
+}

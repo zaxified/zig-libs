@@ -11,6 +11,7 @@
 //! does not count as sent until its connection is up: whoever sends one has agreed that it may arrive twice.
 
 const std = @import("std");
+const datagram = @import("datagram.zig");
 const http = @import("http");
 const qpack = @import("qpack");
 const transport = @import("transport.zig");
@@ -173,6 +174,8 @@ pub const Exchange = struct {
     /// `upload`.
     tunnel: bool = false,
     tunnel_buf: []u8 = &.{},
+    /// The bounds of its datagrams; null: it has none.
+    datagrams: ?datagram.Options = null,
     /// It may be sent before the handshake is done, where anybody who records it can send it again.
     early_ok: bool = false,
     /// What went through its memory is zeroed.
@@ -204,6 +207,11 @@ pub const Exchange = struct {
     up_closed: bool = false,
     status: u16 = 0,
     head: ?HeaderList = null,
+    /// The most a datagram of it takes now; null: none can be sent.
+    datagram_max: ?usize = null,
+    /// Received and not taken, and to be sent.
+    datagrams_in: datagram.Queue = .{},
+    datagrams_out: datagram.Queue = .{},
     /// Those the caller has not taken yet. All of them came before `head`.
     interims: std.ArrayList(HeaderList) = .empty,
     down: Ring = .{},
@@ -265,6 +273,8 @@ pub const Exchange = struct {
         gpa.free(x.fields);
         if (x.head) |*h| h.deinit(gpa);
         for (x.interims.items) |*h| h.deinit(gpa);
+        x.datagrams_in.deinit(gpa);
+        x.datagrams_out.deinit(gpa);
         x.interims.deinit(gpa);
         if (x.trailers) |*t| t.deinit(gpa);
         gpa.destroy(x);
@@ -285,7 +295,8 @@ pub const Exchange = struct {
         if (!x.parked) return;
         x.parked = false;
         _ = x.bell.fetchAdd(1, .release);
-        x.io.futexWake(u32, &x.bell.raw, 2);
+        // The readers and writers of a tunnel and of its datagrams may all be asleep.
+        x.io.futexWake(u32, &x.bell.raw, std.math.maxInt(u32));
     }
 
     /// Under the lock. The first one counts, and none after the end.
@@ -421,6 +432,48 @@ pub const Exchange = struct {
         x.acquire();
         defer x.release();
         return x.failure;
+    }
+
+    // ── datagrams, for the caller ───────────────────────────────────────
+
+    pub fn datagramHandle(x: *Exchange) ?datagram.Datagrams {
+        if (x.datagrams == null) return null;
+        return .{ .ctx = x, .id = 0, .table = &datagram_table };
+    }
+
+    const datagram_table: datagram.Datagrams.Table = .{ .maxSize = datagramSize, .send = datagramSend, .receive = datagramReceive };
+
+    fn datagramSize(ctx: *anyopaque, _: u62) ?usize {
+        const x: *Exchange = @ptrCast(@alignCast(ctx));
+        x.acquire();
+        defer x.release();
+        return if (x.datagram_max) |most| @min(most, x.datagrams.?.octets) else null;
+    }
+
+    fn datagramSend(ctx: *anyopaque, _: u62, bytes: []const u8) datagram.SendError!void {
+        const x: *Exchange = @ptrCast(@alignCast(ctx));
+        x.acquire();
+        defer x.release();
+        if (x.failure != null or x.box == null or x.quit or x.up_end or x.up_closed) return error.Closed;
+        const most = x.datagram_max orelse return error.Unsupported;
+        if (bytes.len > most or bytes.len > x.datagrams.?.octets) return error.TooLarge;
+        x.datagrams_out.push(x.gpa, x.datagrams.?, bytes) catch |err| return switch (err) {
+            error.Full => error.QueueFull,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+        x.poke();
+    }
+
+    fn datagramReceive(ctx: *anyopaque, _: u62, buf: []u8, wait: bool) datagram.ReceiveError!?[]u8 {
+        const x: *Exchange = @ptrCast(@alignCast(ctx));
+        x.acquire();
+        defer x.release();
+        while (true) {
+            if (try x.datagrams_in.read(x.gpa, buf)) |bytes| return bytes;
+            if (x.failure != null) return error.Closed;
+            if (x.down_end or !wait) return null;
+            try x.park(null);
+        }
     }
 
     /// For `http.Client.synthetic`, beside `body`: the server has accepted.
@@ -589,4 +642,35 @@ test "interim responses nobody took go with the exchange" {
     x.* = .{ .gpa = gpa, .io = std.testing.io, .refs = .init(1) };
     for (0..2) |_| try x.interims.append(gpa, .{ .fields = try gpa.alloc(Field, 1), .storage = try gpa.alloc(u8, 3) });
     x.unref();
+}
+
+test "datagrams go until the request has its end, and what came before the end of the response is still read" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var box: Mailbox = .{ .io = testing.io, .ctx = undefined, .nudge = struct {
+        fn nothing(_: *anyopaque) void {}
+    }.nothing };
+    const x = try gpa.create(Exchange);
+    x.* = .{ .gpa = gpa, .io = testing.io, .refs = .init(1), .box = &box, .datagrams = .{}, .datagram_max = 100 };
+    defer x.unref();
+    const d = x.datagramHandle().?;
+    try d.send("goes");
+    try testing.expectEqual(1, x.datagrams_out.len());
+    // The caller has left, has ended what he sends, or the server wants no more of it.
+    inline for (.{ "quit", "up_end", "up_closed" }) |over| {
+        @field(x, over) = true;
+        try testing.expectError(error.Closed, d.send("late"));
+        @field(x, over) = false;
+    }
+    try testing.expectEqual(1, x.datagrams_out.len());
+
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(null, try d.tryReceive(&buf));
+    x.datagrams_in.pushDropping(gpa, x.datagrams.?, "came", 0);
+    x.down_end = true;
+    try testing.expectEqualStrings("came", (try d.receive(&buf)).?);
+    // No more will come, so nobody waits for it.
+    try testing.expectEqual(null, try d.receive(&buf));
+    x.box = null;
+    try testing.expectError(error.Closed, d.send("late"));
 }

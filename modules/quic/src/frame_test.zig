@@ -25,13 +25,13 @@ test "refusals, and the transport error each closes with" {
     try refuses(error.UnknownFrame, &.{0x2f});
     try refuses(error.UnknownFrame, &.{0x32});
     try refuses(error.UnknownFrame, &.{0x3f});
-    try refuses(error.DatagramRefused, &.{0x30});
-    try refuses(error.DatagramRefused, &.{ 0x31, 0 });
+    // A DATAGRAM whose length runs past the payload.
+    try refuses(error.Truncated, &.{ 0x31, 2, 1 });
+    try refuses(error.Truncated, &.{0x31});
     try testing.expectEqual(.frame_encoding_error, frame.code(error.Truncated));
     try testing.expectEqual(.frame_encoding_error, frame.code(error.UnknownFrame));
     try testing.expectEqual(.frame_encoding_error, frame.code(error.FrameEncoding));
     try testing.expectEqual(.protocol_violation, frame.code(error.NonMinimalType));
-    try testing.expectEqual(.protocol_violation, frame.code(error.DatagramRefused));
     try testing.expectEqual(.protocol_violation, frame.code(error.NoFrames));
 }
 
@@ -258,6 +258,21 @@ test "the iterator says which frame type it met, and each kind has its lowest" {
         try testing.expectError(c.err, bad.next());
         try testing.expectEqual(c.t, bad.frameType());
     }
-    const lowest = [_]u62{ 0, 1, 2, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e };
+    const lowest = [_]u62{ 0, 1, 2, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x30 };
     for (std.enums.values(frame.Kind), lowest) |k, want| try testing.expectEqual(want, k.wireType());
+}
+
+test "DATAGRAM of RFC 9221 in both forms, parsed and written again" {
+    // With a length, the frame ends where it says; without, at the end of the payload.
+    const with = try frame.parse(&.{ 0x31, 2, 'a', 'b', 0x01 });
+    try testing.expectEqual(@as(usize, 4), with.len);
+    try testing.expectEqualStrings("ab", with.frame.datagram.data);
+    try testing.expect(!with.frame.datagram.last);
+    const rest = try frame.parse(&.{ 0x30, 'a', 'b', 0x01 });
+    try testing.expectEqual(@as(usize, 4), rest.len);
+    try testing.expectEqualSlices(u8, &.{ 'a', 'b', 0x01 }, rest.frame.datagram.data);
+    try testing.expect(rest.frame.datagram.last);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 0x31, 0 }, buf[0..try (frame.Frame{ .datagram = .{ .data = "" } }).write(&buf)]);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 'x' }, buf[0..try (frame.Frame{ .datagram = .{ .data = "x", .last = true } }).write(&buf)]);
 }

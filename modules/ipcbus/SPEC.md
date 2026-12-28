@@ -166,6 +166,10 @@ dropped an entry). Delta mutation of the changed lines: 9 of 9 killed.
   NNG, ZeroMQ and D-Bus users expect notifications. Effort: medium-large (needs persistent
   connections and an event loop). Fits CONVENTIONS §2. Size: persistent connections, an event loop and a wire-protocol extension, weeks.
 
+## Backlog / deferred
+
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). `Bus.map` (`src/root.zig:1007`): local clients choose the keys, up to the comptime `max_keys`, evicting one for each new key when full; only a large bus would notice.
+
 ## Anchoring
 
 **Anchor grade:** class C · oracle n/a

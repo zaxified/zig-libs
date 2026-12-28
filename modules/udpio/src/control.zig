@@ -73,6 +73,9 @@ pub const Queued = union(enum) {
     sent: TxTimestamp,
 };
 
+/// The DSCP for each family.
+pub const Dscp = struct { ip4: u6 = 0, ip6: u6 = 0 };
+
 /// One datagram (or, with `segment_size`, one run of equal datagrams) to send.
 pub const Outgoing = struct {
     to: *const IpAddress,
@@ -87,6 +90,10 @@ pub const Outgoing = struct {
     /// The interface to send through; 0 leaves it to routing.
     ifindex: u32 = 0,
     ecn: Ecn = .not_ect,
+    /// The DSCP (the upper six bits of `IP_TOS` / `IPV6_TCLASS`) to send beside `ecn`: a control message
+    /// for `ecn` replaces the whole octet of the socket. Of use only with an `ecn` other than `not_ect`; a
+    /// `Socket` made by `adopt` fills in what it found on the socket.
+    dscp: Dscp = .{},
     /// Not null: queue a transmit timestamp of this message. A socket without
     /// `Options.tx_timestamps` refuses it (`error.Rejected`).
     tx_timestamp: ?TxRequest = null,
@@ -230,7 +237,8 @@ pub fn encodeControl(out: *align(alignment) SendControl, m: Outgoing) EncodeErro
     }
     if (m.ecn != .not_ect) {
         var tos: [4]u8 = undefined;
-        std.mem.writeInt(i32, &tos, @backingInt(m.ecn), .native);
+        const dscp: u8 = if (dest_v4 != null) m.dscp.ip4 else m.dscp.ip6;
+        std.mem.writeInt(i32, &tos, @as(i32, dscp) << 2 | @backingInt(m.ecn), .native);
         if (dest_v4 != null) {
             w.put(linux.SOL.IP, linux.IP.TOS, &tos);
         } else {

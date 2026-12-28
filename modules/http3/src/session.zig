@@ -88,10 +88,26 @@ pub const Limits = struct {
     /// Server: say that a CONNECT with `:protocol` is welcome (RFC 9220), and take one. Without it one is
     /// a malformed request.
     connect_protocol: bool = false,
+    /// HTTP datagrams (RFC 9297): say that we take them (SETTINGS_H3_DATAGRAM) and give and take those of requests
+    /// that are an extended CONNECT, WebSocket excepted. Needs a transport with `caps.datagrams`, set up to take
+    /// DATAGRAM frames; without it nothing of this happens.
+    datagrams: bool = false,
     /// Server: from the stream's appearance to its complete head, blocked sections included. 0: none.
     head_timeout: u64 = 10 * second,
     /// Server: how long an unfinished request may bring nothing, waiting trailers included. 0: none.
     body_timeout: u64 = 60 * second,
+    /// `ServerConnection` alone keeps it; a `Session` by itself does not know whether somebody waits, and does not look at
+    /// it. The least a body has to bring, in octets a second over a `body_timeout`: one octet now and then is not
+    /// enough any more. 0: it is.
+    ///
+    /// With a rate `body_timeout` is a window that is judged at its end: a body that brought less than `body_rate`
+    /// times its length is late, else the next one begins. It holds as well for a body that a handler reads, whose
+    /// clock runs only while the handler waits for octets and none are here (looked at 16 times in a window), and
+    /// for none while octets of any request are held back here, which can shut the window they share. Counted are
+    /// octets of the body as they arrive, those of a DATA frame that is not whole included. Never for a tunnel. A
+    /// long exchange in both directions whose client is quiet for a while (gRPC) is a late body by this rule: hence
+    /// no rate unless one is set.
+    body_rate: u32 = 0,
     /// Server: requests lost before they are answered by what the peer did: its reset or stop, or a
     /// message of its that the server has to give up.
     resets: Rate = .{ .burst = 100, .per_second = 10 },
@@ -132,11 +148,35 @@ pub const RequestError = error{
 
 pub const ReadError = error{ UnknownStream, Closed };
 
+/// Of `Session.sendDatagram`. `InvalidMessage`: the request is no extended CONNECT that has datagrams, or, at a server,
+/// no 2xx went out yet or one that was no 2xx did.
+pub const DatagramError = error{ UnknownStream, Stopped, Finished, InvalidMessage } || transport.DatagramError;
+
+/// What a request is to datagrams.
+const Datagrams = enum {
+    /// Server: the head is not read yet. One that comes is dropped.
+    undecided,
+    /// Not an extended CONNECT, or a WebSocket: they have none, and one that comes ends the request.
+    none,
+    open,
+    /// The CONNECT was refused: what comes is dropped.
+    refused,
+};
+
+fn datagramsOf(protocol: ?[]const u8) Datagrams {
+    const name = protocol orelse return .none;
+    return if (std.ascii.eqlIgnoreCase(name, "websocket")) .none else .open;
+}
+
+/// The largest quarter stream id there is (RFC 9297 section 2.1).
+const max_quarter = (1 << 60) - 1;
+
 pub fn Session(comptime T: type) type {
     comptime transport.assertTransport(T);
     return struct {
         const Self = @This();
 
+        /// Tags may be added: a `switch` over it in a program wants an `else`.
         pub const Event = union(enum) {
             /// The peer's SETTINGS.
             settings: PeerSettings,
@@ -165,6 +205,10 @@ pub fn Session(comptime T: type) type {
             read_abandoned: transport.StreamCode,
             /// The session ended the stream: the peer broke a rule, or time ran out.
             failed: transport.StreamCode,
+            /// An HTTP datagram of the request `id`, once. What arrived before the end of the peer's side is told before
+            /// `.end`; after a `.reset` what was not told yet may be dropped. `payload` is valid until the next `next`. Comes behind the
+            /// events of the streams, so at a server after the `.head`; at a client it may come before it.
+            datagram: struct { id: StreamId, payload: []const u8 },
             /// Client: another request may be possible.
             can_request,
             /// Client: the server takes no request with this id or a higher one. Server: the client's.
@@ -208,6 +252,7 @@ pub fn Session(comptime T: type) type {
             declared: u64 = 0,
             content_length: ?u64 = null,
             no_content: bool = false,
+            datagrams: Datagrams = .undecided,
             /// The request was HEAD, or CONNECT.
             head_request: bool = false,
             connect: bool = false,
@@ -233,7 +278,7 @@ pub fn Session(comptime T: type) type {
             fail_code: ?u62 = null,
             delivered: bool = false,
 
-            fn held(st: *const Stream) usize {
+            fn heldLen(st: *const Stream) usize {
                 return st.taken.items.len - st.taken_at;
             }
         };
@@ -281,6 +326,8 @@ pub fn Session(comptime T: type) type {
         streams: std.ArrayList(*Stream) = .empty,
         turns: u64 = 0,
         held: usize = 0,
+        /// The datagram of the event `next` gave last.
+        datagram_in: std.ArrayList(u8) = .empty,
 
         own: [3]Out = @splat(.{}),
         peer_control: In = .{},
@@ -339,6 +386,7 @@ pub fn Session(comptime T: type) type {
             for (&s.own) |*o| o.buf.deinit(s.gpa);
             s.unknown.deinit(s.gpa);
             s.control_payload.deinit(s.gpa);
+            s.datagram_in.deinit(s.gpa);
             s.updates.deinit(s.gpa);
             s.dropDecoder();
             s.dropEncoder();
@@ -377,7 +425,7 @@ pub fn Session(comptime T: type) type {
         fn destroy(s: *Self, st: *Stream) void {
             // A priority kept for a head that was never read.
             _ = s.takeUpdate(st.id);
-            s.held -= st.held();
+            s.held -= st.heldLen();
             st.payload.deinit(s.gpa);
             st.taken.deinit(s.gpa);
             st.out.deinit(s.gpa);
@@ -662,13 +710,28 @@ pub fn Session(comptime T: type) type {
                 s.can_request_due = false;
                 return .can_request;
             }
-            while (s.pick()) |i| {
-                const st = s.streams.items[i];
-                if (s.advance(q, st)) |event| return event;
-                st.queued = false;
-                if (st.read_over and st.write_over) {
-                    _ = s.streams.orderedRemove(i);
-                    s.destroy(st);
+            while (true) {
+                // In front of the streams what is for a request already known: it is told before what its stream
+                // says next, which may be its end.
+                switch (s.takeDatagram(q, .known)) {
+                    .event => |event| return event,
+                    .again, .none => {},
+                }
+                while (s.pick()) |i| {
+                    const st = s.streams.items[i];
+                    if (s.advance(q, st)) |event| return event;
+                    st.queued = false;
+                    if (st.read_over and st.write_over) {
+                        _ = s.streams.orderedRemove(i);
+                        s.destroy(st);
+                    }
+                }
+                // Behind the streams, so that the head of a request is read before its datagrams.
+                switch (s.takeDatagram(q, .all)) {
+                    .event => |event| return event,
+                    // A request was ended by it, and its `.failed` is to be told.
+                    .again => {},
+                    .none => break,
                 }
             }
             // Sections that were unblocked and instructions written on the way.
@@ -680,7 +743,60 @@ pub fn Session(comptime T: type) type {
         fn closedEvent(s: *Self) ?Event {
             if (s.close_told) return null;
             s.close_told = true;
+            // Of a connection we closed nothing is told or read any more, and it may be kept long after: for a handler that has not
+            // returned. (Where the peer closed, the streams ended one by one.)
+            if (s.dead()) for (s.streams.items) |st| {
+                s.held -= st.heldLen();
+                st.payload.clearAndFree(s.gpa);
+                st.taken.clearAndFree(s.gpa);
+                st.taken_at = 0;
+            };
             return .{ .closed = .{ .cause = s.closed.?, .code = s.sent_code } };
+        }
+
+        const Taken = union(enum) { event: Event, again, none };
+
+        /// Datagrams of the transport until one is for a request that takes it (RFC 9297 section 2.1).
+        /// `.known` stops at a datagram of a request that does not take it (yet), and leaves it.
+        fn takeDatagram(s: *Self, q: *T, which: enum { known, all }) Taken {
+            if (comptime !T.caps.datagrams) return .none;
+            if (!s.limits.datagrams or s.closed != null) return .none;
+            while (q.peekDatagram()) |bytes| {
+                const r = varint.read(bytes) catch {
+                    s.fatal(q, code.datagram_error);
+                    return .none;
+                };
+                if (r.value > max_quarter) {
+                    s.fatal(q, code.datagram_error);
+                    return .none;
+                }
+                // A stream that could not have been opened.
+                if (s.side == .server and r.value >= @as(u64, s.accepted) + s.limits.max_streams_bidi) {
+                    s.fatal(q, code.id_error);
+                    return .none;
+                }
+                const id: StreamId = @fromBackingInt(@as(u62, @intCast(r.value)) * 4);
+                const st = s.find(id);
+                const kind: Datagrams = if (st) |x| (if (x.read_over) .refused else x.datagrams) else .refused;
+                if (which == .known and kind != .open) return .none;
+                switch (kind) {
+                    .open => {
+                        s.datagram_in.clearRetainingCapacity();
+                        // Without memory it is lost, as a datagram may be.
+                        const kept = if (s.datagram_in.appendSlice(s.gpa, bytes[r.len..])) true else |_| false;
+                        q.consumeDatagram();
+                        if (kept) return .{ .event = .{ .datagram = .{ .id = id, .payload = s.datagram_in.items } } };
+                    },
+                    .none => {
+                        q.consumeDatagram();
+                        // A cancellation of the peer's making, and counted as every such one.
+                        s.refuse(q, st.?, code.datagram_error);
+                        return if (s.closed != null) .none else .again;
+                    },
+                    .undecided, .refused => q.consumeDatagram(),
+                }
+            }
+            return .none;
         }
 
         fn advance(s: *Self, q: *T, st: *Stream) ?Event {
@@ -699,6 +815,8 @@ pub fn Session(comptime T: type) type {
                     return .{ .stopped = .{ .id = id, .code = c } };
                 }
                 s.flush(q, st);
+                // A write may have found the peer's stop: it is told now, and no event comes for it.
+                if (st.stop_code != null) continue;
                 s.takeAside(q, st);
                 if (st.abandon_code) |c| {
                     st.abandon_code = null;
@@ -727,7 +845,7 @@ pub fn Session(comptime T: type) type {
         /// What is to be read next: the octets taken aside, else the transport's.
         fn source(s: *Self, q: *T, st: *Stream) Source {
             _ = s;
-            if (st.held() != 0) return .{ .bytes = st.taken.items[st.taken_at..], .fin = st.fin_seen };
+            if (st.heldLen() != 0) return .{ .bytes = st.taken.items[st.taken_at..], .fin = st.fin_seen };
             if (st.fin_seen) return .{ .bytes = "", .fin = true };
             const nothing: Source = .{ .bytes = "", .fin = false };
             if (!st.readable) return nothing;
@@ -749,10 +867,10 @@ pub fn Session(comptime T: type) type {
 
         /// Gives back `n` octets of what `source` returned, with no call of the transport in between.
         fn used(s: *Self, q: *T, st: *Stream, from: Source, n: usize) void {
-            if (st.held() != 0) {
+            if (st.heldLen() != 0) {
                 st.taken_at += n;
                 s.held -= n;
-                if (st.held() == 0) {
+                if (st.heldLen() == 0) {
                     st.taken.clearAndFree(s.gpa);
                     st.taken_at = 0;
                 }
@@ -778,7 +896,7 @@ pub fn Session(comptime T: type) type {
                     st.readable = false;
                     return;
                 }
-                const room = @min(@as(usize, s.limits.max_held_stream) -| st.held(), @as(usize, s.limits.max_held) -| s.held);
+                const room = @min(@as(usize, s.limits.max_held_stream) -| st.heldLen(), @as(usize, s.limits.max_held) -| s.held);
                 if (got.bytes.len > room and !T.caps.per_stream_backpressure)
                     return s.abandonReading(q, st, code.excessive_load);
                 const n = @min(got.bytes.len, room);
@@ -985,6 +1103,7 @@ pub fn Session(comptime T: type) type {
                 .request => {
                     st.phase = .body;
                     st.connect = m.method == .connect;
+                    st.datagrams = datagramsOf(m.protocol);
                     if (!st.connect) st.content_length = m.content_length;
                     // The frame wins over the field, whichever was read first (RFC 9218 section 7). A
                     // frame kept from before the stream is older than one that found it.
@@ -995,6 +1114,7 @@ pub fn Session(comptime T: type) type {
                     st.phase = .body;
                     // A CONNECT that was refused is an ordinary answer (RFC 9114 section 4.4).
                     st.connect = st.connect and m.status < 300;
+                    if (m.status >= 300 and st.datagrams == .open) st.datagrams = .refused;
                     st.no_content = st.head_request or m.status == 204 or m.status == 304;
                     if (!st.no_content and !st.connect) st.content_length = m.content_length;
                 },
@@ -1046,7 +1166,7 @@ pub fn Session(comptime T: type) type {
         fn endReading(s: *Self, q: *T, st: *Stream, clean: bool) void {
             st.read_over = true;
             st.payload.clearAndFree(s.gpa);
-            s.held -= st.held();
+            s.held -= st.heldLen();
             st.taken.clearAndFree(s.gpa);
             st.taken_at = 0;
             if (!clean and s.closed == null and s.limits.qpack_max_table_capacity != 0) {
@@ -1210,6 +1330,7 @@ pub fn Session(comptime T: type) type {
                         .qpack_max_table_capacity = ours.max_table_capacity,
                         .qpack_blocked_streams = ours.max_blocked_streams,
                         .enable_connect_protocol = s.side == .server and s.limits.connect_protocol,
+                        .h3_datagram = T.caps.datagrams and s.limits.datagrams,
                     });
                     var header: [frame.max_header_len]u8 = undefined;
                     for ([_][]const u8{ frame.writeHeader(&header, frame.settings, written.len), written }) |part| {
@@ -1573,15 +1694,8 @@ pub fn Session(comptime T: type) type {
         fn flush(s: *Self, q: *T, st: *Stream) void {
             if (st.write_over or st.waiting or s.closed != null) return;
             if (st.out.items.len != 0) {
-                const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| switch (err) {
-                    error.OutOfMemory => return s.outOfMemory(q),
-                    error.Stopped, error.UnknownStream => return s.stoppedByWrite(q, st),
-                    else => return wait(st),
-                };
-                st.out_at += n;
-                if (st.out_at < st.out.items.len) return wait(st);
+                if (!s.writeOut(q, st)) return;
                 st.out.clearAndFree(s.gpa);
-                st.out_at = 0;
             }
             if (st.fin_wanted and !st.fin_sent and st.data_left == 0) {
                 q.finish(st.id) catch |err| switch (err) {
@@ -1590,6 +1704,26 @@ pub fn Session(comptime T: type) type {
                 };
                 st.fin_sent = true;
             }
+        }
+
+        /// Writes `st.out`. True: all of it; the block stays, for another frame header.
+        fn writeOut(s: *Self, q: *T, st: *Stream) bool {
+            const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| {
+                switch (err) {
+                    error.OutOfMemory => s.outOfMemory(q),
+                    error.Stopped, error.UnknownStream => s.stoppedByWrite(q, st),
+                    else => wait(st),
+                }
+                return false;
+            };
+            st.out_at += n;
+            if (st.out_at < st.out.items.len) {
+                wait(st);
+                return false;
+            }
+            st.out.clearRetainingCapacity();
+            st.out_at = 0;
+            return true;
         }
 
         /// The transport refused our octets: the peer stopped them, or the stream is gone already.
@@ -1651,6 +1785,7 @@ pub fn Session(comptime T: type) type {
             st.fin_wanted = end;
             st.head_request = m.method == .head;
             st.connect = m.method == .connect;
+            st.datagrams = datagramsOf(m.protocol);
             s.setPriority(q, st, m.priority orelse .{});
             s.flushOwn(q);
             s.flush(q, st);
@@ -1666,6 +1801,7 @@ pub fn Session(comptime T: type) type {
             if (end and m.status < 200) return error.InvalidMessage;
             try s.encode(st, fields);
             st.head_sent = m.status >= 200;
+            if (m.status >= 300 and st.datagrams == .open) st.datagrams = .refused;
             st.fin_wanted = end;
             s.flushOwn(q);
             s.flush(q, st);
@@ -1695,15 +1831,23 @@ pub fn Session(comptime T: type) type {
         /// (memory, a stopped stream) is not an error: the call returns how many, and the rest is
         /// for later. `.writable` follows a lack of memory; a stopped stream is told by `.stopped`.
         pub fn sendData(s: *Self, q: *T, id: StreamId, bytes: []const u8, end: bool, now: u64) SendError!usize {
+            return s.sendPart(q, id, bytes, 0, end, now);
+        }
+
+        /// `sendData` for a caller whose octets lie in pieces: `follow` more are behind `bytes`, and come with the next
+        /// call whatever happens. DATA frames are cut as if it were one piece.
+        pub fn sendPart(s: *Self, q: *T, id: StreamId, bytes: []const u8, follow: usize, end: bool, now: u64) SendError!usize {
             s.now = now;
             const st = try s.writing(id);
             if (!st.head_sent) return error.InvalidMessage;
             if (end and bytes.len < st.data_left) return error.FrameOwed;
             s.flush(q, st);
+            // One block for all frame headers of the call.
+            defer if (st.out.items.len == 0) st.out.clearAndFree(s.gpa);
             var done: usize = 0;
             while (done < bytes.len and st.out.items.len == 0 and !st.write_over) {
                 if (st.data_left == 0) {
-                    const n = @min(bytes.len - done, data_frame);
+                    const n = @min(bytes.len - done + follow, data_frame);
                     var header: [frame.max_header_len]u8 = undefined;
                     st.out.appendSlice(s.gpa, frame.writeHeader(&header, frame.data, n)) catch |err| {
                         if (done == 0) return err;
@@ -1711,7 +1855,7 @@ pub fn Session(comptime T: type) type {
                         break;
                     };
                     st.data_left = n;
-                    s.flush(q, st);
+                    if (!st.waiting and s.closed == null) _ = s.writeOut(q, st);
                     continue;
                 }
                 const want: usize = @intCast(@min(bytes.len - done, st.data_left));
@@ -1744,6 +1888,44 @@ pub fn Session(comptime T: type) type {
                 if (st.write_over and done == 0) return error.Stopped;
             }
             return done;
+        }
+
+        /// The most octets `sendDatagram` of `id` takes now; null when none can be sent: the transport or the peer
+        /// takes none, the peer has not said yet, or the request has none (now).
+        pub fn maxDatagramSize(s: *const Self, q: *const T, id: StreamId) ?usize {
+            if (comptime !T.caps.datagrams) return null;
+            const st = s.datagramStream(id) catch return null;
+            const most = q.maxDatagramPayload() orelse return null;
+            return most -| varint.len(@backingInt(st.id) / 4);
+        }
+
+        fn datagramStream(s: *const Self, id: StreamId) DatagramError!*Stream {
+            if (s.closed != null) return error.Closed;
+            // Not before the peer's SETTINGS say it (section 2.1.1).
+            if (!s.limits.datagrams or !(s.peer orelse return error.Unsupported).h3_datagram) return error.Unsupported;
+            const st = s.find(id) orelse return error.UnknownStream;
+            if (st.fin_wanted) return error.Finished;
+            if (st.write_over) return error.Stopped;
+            if (st.datagrams != .open or !st.head_sent) return error.InvalidMessage;
+            return st;
+        }
+
+        /// An HTTP datagram of the request `id` (RFC 9297), once, in one QUIC packet: it may not arrive, and not in
+        /// order. The caller's octets are copied.
+        pub fn sendDatagram(s: *Self, q: *T, id: StreamId, bytes: []const u8) DatagramError!void {
+            if (comptime !T.caps.datagrams) return error.Unsupported;
+            const st = try s.datagramStream(id);
+            const quarter = @backingInt(st.id) / 4;
+            const most = q.maxDatagramPayload() orelse return error.Unsupported;
+            const prefix = varint.len(quarter);
+            if (bytes.len > most -| prefix) return error.TooLarge;
+            var fixed: [2048]u8 = undefined;
+            const total = prefix + bytes.len;
+            const out = if (total <= fixed.len) fixed[0..total] else try s.gpa.alloc(u8, total);
+            defer if (total > fixed.len) s.gpa.free(out);
+            const n = varint.write(out, quarter) catch unreachable; // `out` was measured for it
+            @memcpy(out[n..], bytes);
+            try q.sendDatagram(out);
         }
 
         /// Gives up both directions of a request. Nothing of it is reported after this.
@@ -1825,6 +2007,16 @@ pub fn Session(comptime T: type) type {
             for (s.streams.items) |st| {
                 if (st.phase == .head) st.head_since = @max(st.head_since, @min(now, st.created +| most));
             }
+        }
+
+        /// What a stream costs without what it holds.
+        pub const stream_size = @sizeOf(Stream) + @sizeOf(*Stream);
+
+        /// The stream at `i` below `live()`, the oldest first. `head`: what is held of a head that is not whole.
+        pub fn nth(s: *const Self, i: usize) struct { id: StreamId, head: ?usize } {
+            const st = s.streams.items[i];
+            const whole = st.phase != .head or st.read_over;
+            return .{ .id = st.id, .head = if (whole) null else st.payload.capacity + st.taken.capacity };
         }
 
         /// Request streams the session holds state for.

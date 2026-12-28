@@ -210,10 +210,13 @@ fn monoNs() u64 {
 pub const Sessions = struct {
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    map: std.StringHashMapUnmanaged(*Session) = .empty,
+    /// Array hash maps (this and `by_tag`): clients open and end sessions for
+    /// as long as the server runs, and `swapRemove` leaves no tombstone
+    /// (`std.HashMap`'s fill the table until every miss walks all of it).
+    map: std.StringArrayHashMapUnmanaged(*Session) = .empty,
     /// Peer handle -> session, so `pushTag`/`hasTag` (once per notified peer)
     /// are O(1) instead of a scan of the whole table (sweep HS-5).
-    by_tag: std.AutoHashMapUnmanaged(u64, *Session) = .empty,
+    by_tag: std.AutoArrayHashMapUnmanaged(u64, *Session) = .empty,
     seq: u64 = 0,
     /// Ends of the touch-order list threaded through `Session.older`/`newer`.
     lru_oldest: ?*Session = null,
@@ -267,8 +270,7 @@ pub const Sessions = struct {
 
     pub fn deinit(self: *Sessions) void {
         lockSpin(&self.lock);
-        var it = self.map.valueIterator();
-        while (it.next()) |sp| self.freeSession(sp.*);
+        for (self.map.values()) |s| self.freeSession(s);
         self.map.deinit(self.gpa);
         self.by_tag.deinit(self.gpa);
         self.lock.unlock();
@@ -278,7 +280,7 @@ pub const Sessions = struct {
     fn freeSession(self: *Sessions, s: *Session) void {
         // A held `GET` ends (its owner finds the session gone and writes no more).
         if (s.held) |h| h.finish();
-        _ = self.by_tag.remove(s.tag);
+        _ = self.by_tag.swapRemove(s.tag);
         self.lruUnlink(s);
         for (s.events.items) |e| self.gpa.free(e.data);
         s.events.deinit(self.gpa);
@@ -407,7 +409,7 @@ pub const Sessions = struct {
         if (!self.canEvictIdle()) return null;
         const oldest = self.lru_oldest.?;
         const key = oldest.id;
-        const kv = self.map.fetchRemove(key) orelse return null;
+        const kv = self.map.fetchSwapRemove(key) orelse return null;
         const tag = kv.value.tag;
         self.freeSession(kv.value);
         return tag;
@@ -433,7 +435,7 @@ pub const Sessions = struct {
     fn destroy(self: *Sessions, id: []const u8) ?u64 {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        const kv = self.map.fetchRemove(id) orelse return null;
+        const kv = self.map.fetchSwapRemove(id) orelse return null;
         const tag = kv.value.tag;
         self.freeSession(kv.value);
         return tag;
@@ -605,7 +607,9 @@ fn privatePeer() u64 {
 pub const Listens = struct {
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    map: std.AutoHashMapUnmanaged(u64, *Held) = .empty,
+    /// An array hash map: streams open and close for as long as the server
+    /// runs, and `swapRemove` leaves no tombstone.
+    map: std.AutoArrayHashMapUnmanaged(u64, *Held) = .empty,
     /// The sink's writer and its routing state: used only inside
     /// `mcp.Server.notify*`, which run under `Transport.lock`.
     feed: std.Io.Writer = .{ .vtable = &.{ .drain = feedDrain }, .buffer = &.{} },
@@ -638,8 +642,7 @@ pub const Listens = struct {
     pub fn finishAll(self: *Listens) void {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        var it = self.map.valueIterator();
-        while (it.next()) |h| h.*.finish();
+        for (self.map.values()) |h| h.finish();
     }
 
     fn add(self: *Listens, peer: u64, held: *Held) error{OutOfMemory}!void {
@@ -651,7 +654,7 @@ pub const Listens = struct {
     fn remove(self: *Listens, peer: u64) void {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        _ = self.map.remove(peer);
+        _ = self.map.swapRemove(peer);
     }
 
     fn heldOf(self: *Listens, peer: u64) ?*Held {
@@ -7368,4 +7371,738 @@ test "events: a stream ended while its client is behind still says why, after wh
     }
     try testing.expectEqual(1, countOf(text, "\"id\":7,\"result\""));
     try waitFor(io, &listens, noListen);
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "Sessions: sessions that come and go leave no dead slot in the registry" {
+    var s = Sessions.init(testing.allocator);
+    defer s.deinit();
+    var ids: [50][32]u8 = undefined;
+    for (0..2000) |i| {
+        const at = i % ids.len;
+        if (i >= ids.len) _ = s.destroy(&ids[at]).?;
+        const made = try s.create();
+        ids[at] = made.id[0..32].*;
+    }
+    try testing.expectEqual(@as(usize, 50), s.map.count());
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&s.map));
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&s.by_tag));
+    for (&ids) |*id| try testing.expect(s.exists(id));
+}
+
+test "Listens: streams that open and close leave no dead slot in the registry" {
+    var l = Listens.init(testing.allocator);
+    defer l.deinit();
+    var held: Held = undefined; // only its address is stored
+    for (0..2000) |i| {
+        if (i >= 50) l.remove(i - 50);
+        try l.add(i, &held);
+    }
+    try testing.expectEqual(@as(usize, 50), l.count());
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&l.map));
+    try testing.expect(l.heldOf(1999) != null);
+    try testing.expect(l.heldOf(1949) == null);
+}
+
+// ── delta mutation 2026-12-28: the events work ──────────────────────────────
+
+/// An `out` for `serveStream` that keeps every byte offered to it, the writes
+/// (one per flush, `segment_ends`) and can fail the writes that hold `fail_on`.
+const Tap = struct {
+    writer: Writer,
+    buffer: [8192]u8 = undefined,
+    all: std.ArrayList(u8) = .empty,
+    segment_ends: std.ArrayList(usize) = .empty,
+    fail_on: []const u8 = "",
+    failures_left: usize = 0,
+    ctx: ?*anyopaque = null,
+    on_write: ?*const fn (ctx: ?*anyopaque, segment: []const u8) void = null,
+
+    fn setUp(tap: *Tap) void {
+        tap.* = .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = undefined } };
+        tap.writer.buffer = &tap.buffer;
+    }
+
+    fn deinit(tap: *Tap) void {
+        tap.all.deinit(testing.allocator);
+        tap.segment_ends.deinit(testing.allocator);
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const tap: *Tap = @alignCast(@fieldParentPtr("writer", w));
+        const gpa = testing.allocator;
+        const from = tap.all.items.len;
+        tap.all.appendSlice(gpa, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            tap.all.appendSlice(gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        for (0..splat) |_| tap.all.appendSlice(gpa, data[data.len - 1]) catch return error.WriteFailed;
+        n += data[data.len - 1].len * splat;
+        tap.segment_ends.append(gpa, tap.all.items.len) catch return error.WriteFailed;
+        const segment = tap.all.items[from..];
+        const fail = tap.failures_left != 0 and std.mem.find(u8, segment, tap.fail_on) != null;
+        if (fail) tap.failures_left -= 1;
+        if (tap.on_write) |f| f(tap.ctx, segment);
+        return if (fail) error.WriteFailed else n;
+    }
+
+    /// The write that holds `part`.
+    fn segmentWith(tap: *const Tap, part: []const u8) ?[]const u8 {
+        var from: usize = 0;
+        for (tap.segment_ends.items) |end| {
+            if (std.mem.find(u8, tap.all.items[from..end], part) != null) return tap.all.items[from..end];
+            from = end;
+        }
+        return null;
+    }
+};
+
+/// One request, without a socket.
+fn serveOnce(handler: http.Server.Handler, context: ?*anyopaque, wire: []const u8, out: *Writer) void {
+    var in: Reader = .fixed(wire);
+    var head_buf: [2048]u8 = undefined;
+    var request_body_buf: [2048]u8 = undefined;
+    var response_body_buf: [4096]u8 = undefined;
+    var chunk_buf: [256]u8 = undefined;
+    http.Server.serveStream(.{ .handler = handler, .context = context, .server_name = null }, &in, out, .{
+        .head = &head_buf,
+        .request_body = &request_body_buf,
+        .response_body = &response_body_buf,
+        .chunk = &chunk_buf,
+    });
+}
+
+const plain_get = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+const progress_line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}";
+const note_line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}";
+const answer_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+
+test "mutation 2026-12-28: an adapter skips blank lines, keeps a trailing part line and gives its buffer back" {
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    try adapter.writer.writeAll("\n\r\n");
+    try adapter.writer.flush();
+    try testing.expectEqual(0, adapter.queue.items.len);
+    try testing.expect(!adapter.started);
+    try adapter.writer.writeAll("no newline");
+    adapter.finish();
+    try testing.expectEqualStrings("data: no newline\n\n", adapter.queue.items);
+    try testing.expectEqual(0, adapter.pending.capacity);
+    // A client that is gone takes nothing more.
+    adapter.failed = true;
+    try testing.expectError(error.WriteFailed, adapter.emitLine(note_line));
+    try testing.expectEqualStrings("data: no newline\n\n", adapter.queue.items);
+}
+
+test "mutation 2026-12-28: past the bound only the newest progress waits, a line of exactly the bound does not" {
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    adapter.progress_limit = progress_line.len;
+    try adapter.emitLine(progress_line);
+    try testing.expectEqual(0, adapter.late.items.len);
+    try testing.expect(std.mem.find(u8, adapter.queue.items, progress_line) != null);
+
+    // A long one waits; a shorter one, which would fit, takes its place.
+    adapter.queue.clearRetainingCapacity();
+    const long = progress_line[0 .. progress_line.len - 1] ++ ",\"more\":\"xxxxxxxx\"}";
+    try adapter.emitLine(long);
+    try testing.expectEqualStrings(long, adapter.late.items);
+    try adapter.emitLine(progress_line);
+    try testing.expectEqualStrings(progress_line, adapter.late.items);
+    try testing.expectEqual(0, adapter.queue.items.len);
+}
+
+test "mutation 2026-12-28: a held response that is not alone after all is streamed before what follows" {
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    adapter.hold_lone_response = true;
+    try adapter.emitLine(answer_line);
+    try testing.expect(adapter.held != null);
+    try adapter.emitLine(note_line);
+    try testing.expectEqual(null, adapter.held);
+    try testing.expectEqualStrings("data: " ++ answer_line ++ "\n\ndata: " ++ note_line ++ "\n\n", adapter.queue.items);
+}
+
+/// Allocates as `testing.allocator` does, and commits the stream meanwhile, as
+/// a comment of the feeder would while `emitLine` is still parsing its line.
+const CommitsMeanwhile = struct {
+    adapter: *SseAdapter,
+
+    fn allocator(self: *CommitsMeanwhile) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CommitsMeanwhile = @ptrCast(@alignCast(ctx));
+        self.adapter.started = true;
+        return testing.allocator.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, a, len, ra);
+    }
+    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, a, len, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};
+
+test "mutation 2026-12-28: a response is not held back once a comment has committed the stream meanwhile" {
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    var commits: CommitsMeanwhile = .{ .adapter = &adapter };
+    adapter.gpa = commits.allocator();
+    defer adapter.deinit();
+    adapter.hold_lone_response = true;
+    try adapter.emitLine(answer_line);
+    try testing.expectEqual(null, adapter.held);
+    try testing.expectEqualStrings("data: " ++ answer_line ++ "\n\n", adapter.queue.items);
+}
+
+test "mutation 2026-12-28: an event that finds no memory leaves no part of itself in the queue" {
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(failing.allocator(), undefined, &buf);
+    defer adapter.deinit();
+    try adapter.enqueue("a");
+    // Room for the start of the next event (`data: `), not for all of it.
+    adapter.queue.shrinkAndFree(failing.allocator(), adapter.queue.items.len);
+    try adapter.queue.ensureTotalCapacityPrecise(failing.allocator(), adapter.queue.items.len + 8);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.WriteFailed, adapter.enqueue(&@as([100]u8, @splat('x'))));
+    try testing.expectEqualStrings("data: a\n\n", adapter.queue.items);
+}
+
+test "mutation 2026-12-28: the feeder writes a late progress, and nothing once the client is gone" {
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    var feeder: Feeder = .{ .adapter = &adapter, .io = null };
+    try testing.expectEqual(.wait, feeder.next());
+    try adapter.late.appendSlice(testing.allocator, progress_line);
+    try testing.expectEqual(.write, feeder.next());
+    try adapter.enqueue(note_line);
+    adapter.failed = true;
+    try testing.expectEqual(.wait, feeder.next());
+}
+
+test "mutation 2026-12-28: a queued response starts no feeder task, a notification does" {
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    // An `Io` that can start nothing: an attempt shows as `io` set to null.
+    var feeder: Feeder = .{ .adapter = &adapter, .io = std.Io.failing };
+    adapter.feeder = &feeder;
+    try adapter.emitLine(answer_line);
+    try testing.expect(feeder.io != null);
+    try adapter.emitLine(note_line);
+    try testing.expectEqual(null, feeder.io);
+}
+
+test "mutation 2026-12-28: a line without the response prefix is no answer, however short or whatever it holds" {
+    try testing.expect(!SseAdapter.isAnswer("{}"));
+    try testing.expect(!SseAdapter.isAnswer("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\",\"params\":{\"a\":1,\"result\":2}}"));
+}
+
+test "mutation 2026-12-28: the feeder takes stream_io, then the keep-alive's Io, then the request's where it can block" {
+    var server = try buildServer(testing.allocator);
+    defer server.deinit();
+    var live: std.meta.Child(std.meta.Child(@FieldType(http.Server.Request, "h2_live"))) = undefined;
+    var req: http.Server.Request = undefined;
+    req.io = std.Io.failing;
+    req.h2_live = null;
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    var transport: Transport = .{ .gpa = testing.allocator, .server = &server };
+    transport.post_keepalive = .{ .io = testing.io, .interval_ms = 1000 };
+    try testing.expectEqual(testing.io.userdata, Feeder.init(&transport, &req, &adapter).io.?.userdata);
+    transport.post_keepalive = null;
+    transport.stream_io = testing.io;
+    try testing.expectEqual(testing.io.userdata, Feeder.init(&transport, &req, &adapter).io.?.userdata);
+    transport.stream_io = null;
+    try testing.expectEqual(std.Io.failing.vtable, Feeder.init(&transport, &req, &adapter).io.?.vtable);
+    // HTTP/2 handlers as fibers of one thread: a task would not run.
+    live.can_block = false;
+    req.h2_live = &live;
+    try testing.expectEqual(null, Feeder.serverIo(&req));
+}
+
+const AdapterProbe = struct {
+    case: enum { gone_queue, late, gone_comment, failing_comment },
+    ok: bool = false,
+
+    fn handler(req: *http.Server.Request, res: *http.Server.ResponseWriter) anyerror!void {
+        const probe: *AdapterProbe = @ptrCast(@alignCast(req.context.?));
+        var buf: [64]u8 = undefined;
+        var adapter = SseAdapter.init(testing.allocator, res, &buf);
+        defer adapter.deinit();
+        switch (probe.case) {
+            .gone_queue => {
+                try adapter.enqueue(note_line);
+                adapter.failed = true;
+                adapter.writeOut();
+                probe.ok = true;
+            },
+            .late => {
+                adapter.progress_limit = 0;
+                try adapter.emitLine(progress_line);
+                probe.ok = adapter.late.items.len != 0;
+                adapter.writeOut();
+            },
+            .gone_comment => {
+                adapter.failed = true;
+                probe.ok = !adapter.comment() and !adapter.started;
+            },
+            .failing_comment => probe.ok = !adapter.comment() and adapter.failed,
+        }
+    }
+};
+
+test "mutation 2026-12-28: what an adapter writes, and what it does not once the client is gone" {
+    const cases = [_]struct { @FieldType(AdapterProbe, "case"), []const u8, bool }{
+        .{ .gone_queue, note_line, false },
+        .{ .late, progress_line, true },
+        .{ .gone_comment, ": keep-alive", false },
+        .{ .failing_comment, ": keep-alive", true },
+    };
+    for (cases) |c| {
+        var tap: Tap = undefined;
+        tap.setUp();
+        defer tap.deinit();
+        if (c[0] == .failing_comment) {
+            tap.fail_on = "keep-alive";
+            tap.failures_left = 1;
+        }
+        var probe: AdapterProbe = .{ .case = c[0] };
+        serveOnce(AdapterProbe.handler, &probe, plain_get, &tap.writer);
+        try testing.expect(probe.ok);
+        try testing.expectEqual(c[2], std.mem.find(u8, tap.all.items, c[1]) != null);
+    }
+}
+
+/// Keeps what the transport's middleware returned.
+const Returned = struct {
+    var last: ?anyerror = null;
+
+    fn middleware(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+        next.run(ctx) catch |err| {
+            last = err;
+            return err;
+        };
+    }
+};
+
+test "mutation 2026-12-28: an initialize answer the client did not take releases its session and is an error" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(.{ .run = Returned.middleware });
+    try r.use(transport.middleware());
+    var tap: Tap = undefined;
+    tap.setUp();
+    defer tap.deinit();
+    tap.fail_on = "\"result\"";
+    tap.failures_left = 1;
+    Returned.last = null;
+    serveOnce(r.handler(), &r, postAccept("text/event-stream", init_body), &tap.writer);
+    try testing.expectEqual(0, tap.failures_left);
+    try testing.expectEqual(0, sessions.map.count());
+    try testing.expectEqual(@as(?anyerror, error.WriteFailed), Returned.last);
+}
+
+test "mutation 2026-12-28: the last event of a modern stream leaves in the write that ends the response" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var tap: Tap = undefined;
+    tap.setUp();
+    defer tap.deinit();
+    serveOnce(r.handler(), &r, work_wire, &tap.writer);
+    const last = tap.segmentWith("\"id\":7,\"result\"") orelse return error.NoResponse;
+    try testing.expect(std.mem.endsWith(u8, last, "0\r\n\r\n"));
+}
+
+test "mutation 2026-12-28: a stream the client left is no error, a response lost for want of memory is one" {
+    var server = try buildServer(testing.allocator);
+    defer server.deinit();
+    const transport: Transport = .{ .gpa = testing.allocator, .server = &server };
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
+    defer adapter.deinit();
+    adapter.started = true;
+    // Neither path reaches the context.
+    try testing.expectError(error.WriteFailed, modernStreamTail(&transport, undefined, &adapter, error.WriteFailed));
+    try testing.expectError(error.OutOfMemory, modernStreamTail(&transport, undefined, &adapter, error.OutOfMemory));
+    adapter.failed = true;
+    try modernStreamTail(&transport, undefined, &adapter, error.WriteFailed);
+}
+
+test "mutation 2026-12-28: a blank line reaches no listen, a session push that finds no memory fails the write" {
+    var listens = Listens.init(testing.allocator);
+    defer listens.deinit();
+    var held: Held = .{ .gpa = testing.allocator, .limit = 64, .on_full = .end_stream };
+    defer held.deinit();
+    try listens.add(7, &held);
+    listens.cur_peer = 7;
+    try listens.feed.writeAll("\n");
+    try testing.expectEqual(0, held.early.items.len);
+
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var sessions = Sessions.init(failing.allocator());
+    defer sessions.deinit();
+    const made = try sessions.create();
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    listens.cur_peer = made.tag;
+    listens.cur_sessions = &sessions;
+    try testing.expectError(error.WriteFailed, listens.feed.writeAll(note_line ++ "\n"));
+}
+
+test "mutation 2026-12-28: before the response is committed a message of exactly the queue's size fits, and only end_stream ends on overflow" {
+    var held: Held = .{ .gpa = testing.allocator, .limit = 8, .on_full = .end_stream };
+    defer held.deinit();
+    try held.send("12345678");
+    var kept: Held = .{ .gpa = testing.allocator, .limit = 8, .on_full = .reject };
+    defer kept.deinit();
+    try testing.expectError(error.Full, kept.send("123456789"));
+    try kept.send("1");
+}
+
+test "mutation 2026-12-28: the first close handed to a held stream is the one it sends" {
+    var server = try buildServer(testing.allocator);
+    defer server.deinit();
+    var listens = Listens.init(testing.allocator);
+    defer listens.deinit();
+    const transport: Transport = .{ .gpa = testing.allocator, .server = &server, .listens = &listens };
+    var held: Held = .{ .gpa = testing.allocator, .limit = 8, .on_full = .reject };
+    defer held.deinit();
+    try listens.add(7, &held);
+    const sink = transport.pushSink();
+    sink.end.?(sink.ctx, 7, "first");
+    sink.end.?(sink.ctx, 7, "second");
+    try testing.expectEqualStrings("first", held.last);
+}
+
+/// Counts the takes of the transport lock; `enough` is set at the fiftieth.
+const CountingLock = struct {
+    takes: std.atomic.Value(u32) = .init(0),
+    enough: std.Io.Event = .unset,
+
+    fn lock(ctx: ?*anyopaque) void {
+        const self: *CountingLock = @ptrCast(@alignCast(ctx.?));
+        if (self.takes.fetchAdd(1, .acq_rel) == 49) self.enough.set(testing.io);
+    }
+    fn unlock(_: ?*anyopaque) void {}
+    fn allow(_: ?*anyopaque, _: *const mcp.events.Subscriber) @typeInfo(@typeInfo(mcp.events.AuthorizeFn).pointer.child).@"fn".return_type.? {
+        return null;
+    }
+};
+
+test "mutation 2026-12-28: runEvents leaves the lock alone for a moment, even with work due at once" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    // Asked again at every tick: the stream is always due.
+    var ev: mcp.events.Events = try .init(gpa, testing.io, .{ .clock = .{ .now = events_clock.now }, .reauthorize_ms = 0 });
+    defer ev.deinit();
+    try ev.addType(.{ .name = "x", .description = "d", .input_schema = "{\"type\":\"object\"}", .authorize = CountingLock.allow });
+    try ev.attach(&server);
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var held: Held = .{ .gpa = gpa, .limit = 64 * 1024, .on_full = .reject };
+    defer held.deinit();
+    try listens.add(7, &held);
+    var ack: std.Io.Writer.Allocating = .init(gpa);
+    defer ack.deinit();
+    try server.handleMessageFrom("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"events/stream\",\"params\":{\"name\":\"x\"," ++ modern_meta ++ "}}", &ack.writer, 7);
+    try testing.expectEqual(1, ev.subscriptionCount());
+    var counting: CountingLock = .{};
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .listens = &listens, .lock = .{ .ctx = &counting, .lockFn = CountingLock.lock, .unlockFn = CountingLock.unlock } };
+    const started = std.Io.Clock.awake.now(testing.io);
+    var task = try testing.io.concurrent(runEventsWrap, .{ &transport, testing.io });
+    defer task.cancel(testing.io);
+    try counting.enough.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    // 49 waits of at least a millisecond lie between the first take and the fiftieth.
+    try testing.expect(started.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() >= 49);
+}
+
+test "mutation 2026-12-28: a modern listen answered as JSON leaves the shared peer's state alone" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var transport = Transport{ .gpa = gpa, .server = &server };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var buf: [8192]u8 = undefined;
+    _ = runWire(&r, post("/mcp", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), &buf);
+    try testing.expectEqual(1, server.peers.items.len);
+    const got = runWire(&r, listen_wire_json, &buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+    try testing.expectEqual(1, server.peers.items.len);
+}
+
+test "mutation 2026-12-28: without the events extension events/stream is an unknown method, listens or not" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var buf: [8192]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, runWire(&r, stream_wire, &buf), "HTTP/1.1 404"));
+}
+
+test "mutation 2026-12-28: a subscriptions/listen sent as a notification is 202 and nothing is held" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    // The idle bound only keeps a regression from hanging.
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .listen_hold = .{ .idle_timeout_ms = 20 } };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var buf: [8192]u8 = undefined;
+    const wire = postHeaders(sse_accept ++ "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n", "{\"jsonrpc\":\"2.0\",\"method\":\"subscriptions/listen\",\"params\":{" ++ modern_meta ++ ",\"notifications\":{\"toolsListChanged\":true}}}");
+    const got = runWire(&r, wire, &buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 202"));
+}
+
+/// The one listen is held: its response is committed and the hold began.
+fn listenOpen(l: *Listens) bool {
+    lockSpin(&l.lock);
+    defer l.lock.unlock();
+    if (l.map.count() != 1) return false;
+    const h = l.map.values()[0];
+    lockSpin(&h.lock);
+    defer h.lock.unlock();
+    return h.open;
+}
+
+test "mutation 2026-12-28: a listen with a queue allowance of 0 is held, and a client that stops sending gets no close" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 0 };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    const stream = try live.connect();
+    defer stream.close(io);
+    try sendAll(io, stream, listen_wire);
+    try waitFor(io, &listens, listenOpen);
+    // The client's close is its cancellation; half of it still reads.
+    try stream.shutdown(io, .send);
+    var buf: [8192]u8 = undefined;
+    const got = readToEnd(io, stream, &buf);
+    try testing.expect(std.mem.find(u8, got, "notifications/subscriptions/acknowledged") != null);
+    try testing.expect(std.mem.find(u8, got, "\"id\":\"listen-1\",\"result\"") == null);
+    try waitFor(io, &listens, noListen);
+}
+
+/// A transport lock that only notifies: once, right after the call that
+/// registered the listen released it, before its acknowledgment is written.
+const NotifyAfterRegister = struct {
+    server: *mcp.Server,
+    listens: *Listens,
+    transport: *Transport = undefined,
+    done: bool = false,
+
+    fn lock(_: ?*anyopaque) void {}
+    fn unlock(ctx: ?*anyopaque) void {
+        const self: *NotifyAfterRegister = @ptrCast(@alignCast(ctx.?));
+        if (self.done or self.listens.count() != 1) return;
+        self.done = true;
+        _ = self.server.notifyListChanged(self.transport.pushSink(), .tools);
+    }
+};
+
+test "mutation 2026-12-28: a listen that cannot be held delivers what arrived meanwhile and then the graceful close" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var hook: NotifyAfterRegister = .{ .server = &server, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = .{ .ctx = &hook, .lockFn = NotifyAfterRegister.lock, .unlockFn = NotifyAfterRegister.unlock } };
+    hook.transport = &transport;
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    live.server.options.max_held_responses = 0;
+    const stream = try live.connect();
+    defer stream.close(io);
+    try sendAll(io, stream, listen_wire);
+    var buf: [8192]u8 = undefined;
+    const got = readToEnd(io, stream, &buf);
+    const ack = std.mem.find(u8, got, "notifications/subscriptions/acknowledged") orelse return error.NoAck;
+    const changed = std.mem.findPos(u8, got, ack, "notifications/tools/list_changed") orelse return error.Lost;
+    try testing.expect(std.mem.findPos(u8, got, changed, "\"id\":\"listen-1\",\"result\"") != null);
+}
+
+test "mutation 2026-12-28: nothing more is written to a listen whose acknowledgment could not be written" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var tap: Tap = undefined;
+    tap.setUp();
+    defer tap.deinit();
+    const Notify = struct {
+        server: *mcp.Server,
+        transport: *Transport,
+        sent: usize = 0,
+
+        // Lands in the listen's early queue: the response is not committed.
+        fn onWrite(ctx: ?*anyopaque, segment: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.find(u8, segment, "acknowledged") == null or self.sent != 0) return;
+            self.sent = self.server.notifyListChanged(self.transport.pushSink(), .tools);
+        }
+    };
+    var notify: Notify = .{ .server = &server, .transport = &transport };
+    tap.ctx = &notify;
+    tap.on_write = Notify.onWrite;
+    tap.fail_on = "acknowledged";
+    tap.failures_left = 1;
+    serveOnce(r.handler(), &r, listen_wire, &tap.writer);
+    try testing.expectEqual(1, notify.sent);
+    try testing.expectEqual(null, std.mem.find(u8, tap.all.items, "list_changed"));
+}
+
+/// A tool whose progress must reach the client while it is still running.
+const Stepwise = struct {
+    var first_seen: std.Io.Event = .unset;
+    var next_seen: std.Io.Event = .unset;
+    var wait_first_ms: u32 = 0;
+    var second_step: bool = false;
+    var arrived: bool = false;
+    var first_at: ?std.Io.Timestamp = null;
+    var comment_at: ?std.Io.Timestamp = null;
+
+    fn tool(_: ?*anyopaque, call: *mcp.ToolCall) bool {
+        const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+        sleepMs(testing.io, wait_first_ms);
+        call.reportProgress(1, 2, "step one");
+        first_seen.waitTimeout(testing.io, limit) catch {};
+        if (second_step) {
+            sleepMs(testing.io, 50); // the feeder is back in its wait
+            call.reportProgress(2, 2, "step two");
+        }
+        arrived = if (next_seen.waitTimeout(testing.io, limit)) |_| true else |_| false;
+        call.write("{}");
+        return false;
+    }
+
+    fn onWrite(_: ?*anyopaque, segment: []const u8) void {
+        if (std.mem.find(u8, segment, "step one") != null) {
+            first_at = std.Io.Clock.awake.now(testing.io);
+            first_seen.set(testing.io);
+        }
+        if (second_step and std.mem.find(u8, segment, "step two") != null) next_seen.set(testing.io);
+        if (!second_step and first_at != null and comment_at == null and std.mem.find(u8, segment, ": keep-alive") != null) {
+            comment_at = std.Io.Clock.awake.now(testing.io);
+            next_seen.set(testing.io);
+        }
+    }
+
+    fn run(second: bool, delay_ms: u32, keepalive_ms: ?u32) !void {
+        const gpa = testing.allocator;
+        first_seen = .unset;
+        next_seen = .unset;
+        second_step = second;
+        wait_first_ms = delay_ms;
+        arrived = false;
+        first_at = null;
+        comment_at = null;
+        var server = try buildServer(gpa);
+        defer server.deinit();
+        try server.addTool(.{ .name = "steps", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = tool });
+        var transport = Transport{ .gpa = gpa, .server = &server, .stream_io = testing.io };
+        if (keepalive_ms) |ms| transport.post_keepalive = .{ .io = testing.io, .interval_ms = ms };
+        var r = router.Router.init(gpa);
+        defer r.deinit();
+        try r.use(transport.middleware());
+        var tap: Tap = undefined;
+        tap.setUp();
+        defer tap.deinit();
+        tap.on_write = onWrite;
+        const wire = postHeaders(sse_accept ++ "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: steps\r\n", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"steps\",\"arguments\":{},\"_meta\":{\"progressToken\":1," ++ modern_meta["\"_meta\":{".len..] ++ "}}");
+        serveOnce(r.handler(), &r, wire, &tap.writer);
+        try testing.expect(arrived);
+    }
+};
+
+test "mutation 2026-12-28: a second progress wakes the feeder that wrote the first" {
+    try Stepwise.run(true, 0, null);
+}
+
+test "mutation 2026-12-28: the keep-alive interval counts from the last write" {
+    try Stepwise.run(false, 300, 500);
+    try testing.expect(Stepwise.first_at.?.durationTo(Stepwise.comment_at.?).toMilliseconds() >= 500);
 }

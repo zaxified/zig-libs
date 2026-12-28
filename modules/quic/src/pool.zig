@@ -20,6 +20,12 @@ pub const Pool = struct {
     /// Small blocks kept for reuse, one list per size; a list takes the size of the first block
     /// given to it.
     small: [small_classes]Small = @splat(.{}),
+    /// How much each connection that allocates from it may hold now (`endpoint.Ceiling`): the streams keep to it. Without a
+    /// bound for all together it is one of no meaning.
+    allowance: u64 = std.math.maxInt(u64),
+    /// More than half of the bound is used: a connection holds no octets to send either that cannot go soon
+    /// (`streams.Streams.reach`).
+    pressed: bool = false,
 
     /// Blocks up to this size are kept.
     pub const small_max = 256;

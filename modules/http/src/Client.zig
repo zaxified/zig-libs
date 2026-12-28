@@ -1950,8 +1950,9 @@ pub const Response = struct {
     /// (`Upgraded.finish`), leaving its connection in the pool.
     pub fn upgraded(res: *Response) ?Upgraded {
         if (res.conn.tunnel) return .{ .conn = res.conn };
-        // A synthetic 101 has no connection to hand over.
-        if (res.status != 101 or res.conn.synthetic) return null;
+        // A synthetic 101 has no connection to hand over, and an exchange that
+        // shares its connection must not: other exchanges are on it.
+        if (res.status != 101 or res.conn.synthetic or res.conn.parent != null) return null;
         return .{ .conn = res.conn };
     }
 
@@ -4264,7 +4265,9 @@ const h2glue = struct {
         h.shared.sync.lock();
         defer unlock(h.shared);
         h.shared.session.sendData(h.sid.?, bytes, false) catch |err| {
-            if (!h.beside) h.failure.set(mapError(h.shared.conn, err));
+            // What ended the stream stays: after it the session only says that
+            // it does not know the stream.
+            if (!h.beside and h.failure.get() == null) h.failure.set(mapError(h.shared.conn, err));
             return error.WriteFailed;
         };
     }
@@ -14018,4 +14021,1693 @@ test "upgrade: a request that cannot be one is refused before anything is dialed
         .{ .o = .{ .upgrade = ws, .body = "x" }, .err = error.BodyNotAllowed },
     }) |case| try testing.expectError(case.err, client.request(case.method, "http://127.0.0.1:1/", case.o));
     try testing.expectEqual(@as(usize, 0), client.dialCount());
+}
+
+// ── mutation delta 2026-12-28 (client) ──────────────────────────────────────
+
+fn mdRefusingTrip(_: ?*anyopaque, c: *Client, _: RoundTripRequest) Error!Response {
+    return c.synthetic(.{ .status = 307, .headers = &.{.{ .name = "Location", .value = "/elsewhere" }} });
+}
+
+test "upgrade and whole_server: every entry point refuses what it cannot send" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const url = "http://127.0.0.1:1/";
+    const ws: Upgrade = .{ .protocol = "websocket" };
+    var client = Client.init(io, testing.allocator, .{});
+    defer client.deinit();
+    var src: std.Io.Reader = .fixed("");
+    try testing.expectError(error.BodyNotAllowed, client.request(.get, url, .{ .upgrade = ws, .body_stream = .{ .reader = &src, .length = 0 } }));
+    try testing.expectError(error.InvalidHeader, client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket", .h1_headers = &.{.{ .name = "x", .value = "a\r\nb" }} } }));
+    try testing.expectError(error.InvalidHeader, client.request(.get, url, .{ .upgrade = ws, .headers = &.{.{ .name = "Connection", .value = "close" }} }));
+    try testing.expectError(error.InvalidHeader, client.requestPlain(.post, url, .{ .upgrade = ws }));
+    try testing.expectError(error.BadUrl, client.requestPlain(.options, "http://127.0.0.1:1/x", .{ .whole_server = true }));
+    try testing.expectError(error.BadUrl, client.requestStreamingPlain(.options, "http://127.0.0.1:1/x", .{ .whole_server = true }, 0));
+    try testing.expectError(error.BadUrl, client.requestStreaming(.options, "http://127.0.0.1:1/x", .{ .whole_server = true }, 0));
+    try testing.expectError(error.InvalidHeader, client.requestStreaming(.get, url, .{ .upgrade = ws }, 0));
+    try testing.expectError(error.InvalidHeader, client.requestStreamingPlain(.get, url, .{ .upgrade = ws }, 0));
+    try testing.expectError(error.InvalidHeader, client.putFile(url, std.Io.Dir.cwd(), "build.zig", .{ .upgrade = ws }));
+    try testing.expectError(error.BodyNotAllowed, client.putFile(url, std.Io.Dir.cwd(), "build.zig", .{ .body = "x" }));
+    try testing.expectEqual(@as(usize, 0), client.dialCount());
+
+    var via = Client.init(io, testing.allocator, .{ .round_tripper = .{ .round_trip = mdRefusingTrip } });
+    defer via.deinit();
+    try testing.expectError(error.InvalidHeader, via.request(.post, url, .{ .upgrade = ws }));
+    try testing.expectError(error.BadUrl, via.request(.options, "http://127.0.0.1:1/x", .{ .whole_server = true }));
+    // A redirect of an `OPTIONS *` is returned, not followed.
+    var res = try via.request(.options, "http://127.0.0.1:1", .{ .whole_server = true });
+    defer res.deinit();
+    try testing.expectEqual(@as(u16, 307), res.status);
+
+    var proxied = Client.init(io, testing.allocator, .{
+        .round_tripper = .{ .round_trip = mdRefusingTrip, .takes_addresses = true },
+        .proxy = .{ .http = "127.0.0.1:1" },
+    });
+    defer proxied.deinit();
+    const to = [_]net.IpAddress{.{ .ip4 = .loopback(1) }};
+    try testing.expectError(error.InvalidOptions, proxied.request(.get, "http://origin.test/", .{ .addresses = &to }));
+}
+
+test "upload: putFile checks the client's options and keeps the round tripper's scheme" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var client = Client.init(io, testing.allocator, .{ .pool = .{ .max_idle_total = std.math.maxInt(u16) } });
+    defer client.deinit();
+    try testing.expectError(error.InvalidOptions, client.putFile("http://127.0.0.1:1/", std.Io.Dir.cwd(), "build.zig", .{}));
+    var via = Client.init(io, testing.allocator, .{ .round_tripper = .{ .round_trip = mdRefusingTrip } });
+    defer via.deinit();
+    try testing.expectEqual(@as(u16, 307), try via.putFile("https://origin.test/", std.Io.Dir.cwd(), "build.zig", .{}));
+    try testing.expectError(error.BodyNotAllowed, via.putFile("http://origin.test/", std.Io.Dir.cwd(), "build.zig", .{ .body = "x" }));
+    try testing.expectError(error.InvalidHeader, via.putFile("http://origin.test/", std.Io.Dir.cwd(), "build.zig", .{ .upgrade = .{ .protocol = "websocket" } }));
+}
+
+test "redirectMethod: only the QUERY of an extension method is kept" {
+    try testing.expectEqual(@as(?http.Method, .get), redirectMethod(301, .post, "QUERY"));
+    try testing.expectEqual(@as(?http.Method, .other), redirectMethod(301, .other, "QUERY"));
+}
+
+test "addresses: a pooled connection to a link-local peer serves only the same link" {
+    var peer: net.IpAddress = try net.IpAddress.parse("fe80::1", 80);
+    peer.ip6.interface.index = 2;
+    var to = peer;
+    try testing.expect(peerAllowed(peer, &.{to}, 80));
+    to.ip6.interface.index = 3;
+    try testing.expect(!peerAllowed(peer, &.{to}, 80));
+}
+
+test "round tripper: the jar's cookies join the first Cookie field of a hop, the others stay" {
+    var rec: HopRecorder = .{ .text = .init(testing.allocator) };
+    defer rec.text.deinit();
+    var jar: HostJar = .{};
+    var client = Client.init(testing.io, testing.allocator, .{
+        .round_tripper = .{ .ctx = &rec, .round_trip = HopRecorder.trip },
+        .cookie_jar = .{ .ctx = &jar, .write_cookies = HostJar.write, .store = HostJar.store },
+    });
+    defer client.deinit();
+    var res = try client.request(.get, "https://first.example/a", .{
+        .headers = &.{ .{ .name = "Cookie", .value = "a=1" }, .{ .name = "Cookie", .value = "b=2" } },
+        .redirect_filter = .{ .allow = HopRecorder.allow },
+    });
+    res.deinit();
+    try testing.expect(std.mem.startsWith(u8, rec.text.written(), "Cookie=a=1; host=first.example;Cookie=b=2;\n"));
+}
+
+test "upgrade: the request does not ask for gzip, over request or requestPlain" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const refused = "HTTP/1.1 403 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var peer: KeepAlivePeer = .{ .io = io, .listener = &listener, .answers = &.{ refused, refused } };
+    const thread = try std.Thread.spawn(.{}, KeepAlivePeer.run, .{&peer});
+    defer {
+        peer.release(port);
+        thread.join();
+    }
+    var client = Client.init(io, testing.allocator, .{ .decompress = .gzip(1024), .total_timeout_ms = 3000 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    for ([_]bool{ false, true }) |plain| {
+        const send = if (plain) &Client.requestPlain else &Client.request;
+        var res = try send(&client, .get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+        res.deinit();
+    }
+    for (0..2) |i| try testing.expect(std.mem.find(u8, peer.head(i), "gzip") == null);
+}
+
+/// Answers once and resets the connection; the next connection gets an interim
+/// response before its answer.
+fn mdInterimAfterReset(io: std.Io, listener: *net.Server, reset: *std.atomic.Value(bool), pooled: bool) void {
+    if (pooled) {
+        staleConnRstNoRedialOrigin(io, listener, reset);
+    }
+    const s = listener.accept(io) catch return;
+    defer s.close(io);
+    var rbuf: [1024]u8 = undefined;
+    var wbuf: [256]u8 = undefined;
+    var sr = s.reader(io, &rbuf);
+    var sw = s.writer(io, &wbuf);
+    var head_buf: [1024]u8 = undefined;
+    _ = h1.readHead(&sr.interface, &head_buf) catch return;
+    sw.interface.writeAll("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch return;
+    sw.interface.flush() catch return;
+}
+
+fn mdCountInterim(ctx: ?*anyopaque, _: *const h1.ResponseHead) void {
+    const n: *usize = @ptrCast(@alignCast(ctx.?));
+    n.* += 1;
+}
+
+test "interim: the hook is there on a first connection and on the redialed one" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
+    for ([_]bool{ false, true }) |pooled| for (0..4) |how| {
+        errdefer std.debug.print("pooled {} how {d}\n", .{ pooled, how });
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        defer listener.deinit(io);
+        var reset: std.atomic.Value(bool) = .init(false);
+        const thread = try std.Thread.spawn(.{}, mdInterimAfterReset, .{ io, &listener, &reset, pooled });
+        defer thread.join();
+        var client = Client.init(io, testing.allocator, .{ .write_buffer_size = 8, .total_timeout_ms = 3000 });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+        if (pooled) {
+            var first = try client.request(.get, url, .{});
+            drainAndDeinit(&first);
+            while (!reset.load(.acquire)) std.atomic.spinLoopHint();
+        }
+        var n: usize = 0;
+        const opts: RequestOptions = .{ .interim = .{ .ctx = &n, .received = mdCountInterim } };
+        var res = switch (how) {
+            0 => try client.request(.get, url, opts),
+            1 => try client.requestPlain(.get, url, opts),
+            else => res: {
+                var up = if (how == 2)
+                    try client.requestStreaming(.put, url, opts, 0)
+                else
+                    try client.requestStreamingPlain(.put, url, opts, 0);
+                break :res try up.finish();
+            },
+        };
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        try testing.expectEqual(@as(usize, 1), n);
+    };
+}
+
+test "upload: a declared length holds for vectors of slices and for a file sent" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "abcdef" });
+    for (0..3) |how| {
+        errdefer std.debug.print("how {d}\n", .{how});
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        defer listener.deinit(io);
+        const port = listener.socket.address.getPort();
+        const ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        var peer: KeepAlivePeer = .{ .io = io, .listener = &listener, .answers = &.{ ok, ok } };
+        const thread = try std.Thread.spawn(.{}, KeepAlivePeer.run, .{&peer});
+        defer {
+            peer.release(port);
+            thread.join();
+        }
+        var client = Client.init(io, testing.allocator, .{ .total_timeout_ms = 3000 });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+        const big: [20_000]u8 = @splat('q');
+        var up = try client.requestStreaming(.post, url, .{}, switch (how) {
+            0 => 3 * big.len,
+            1 => 2 * big.len + 1,
+            else => 9,
+        });
+        const w = up.writer();
+        switch (how) {
+            0 => {
+                var parts = [_][]const u8{ &big, &big, &big };
+                try w.writeVecAll(&parts);
+                var res = try up.finish();
+                res.deinit();
+                // Exactly the declared octets went out: the peer finds the
+                // next request where the body ended.
+                var next = try client.request(.get, url, .{});
+                next.deinit();
+                try testing.expectEqual(@as(usize, 1), client.dialCount());
+                try testing.expect(std.mem.startsWith(u8, peer.head(1), "GET "));
+            },
+            // One octet too many, and it sits in a middle slice.
+            1 => {
+                var parts = [_][]const u8{ &big, &big, &big };
+                const wrote = w.writeVecAll(&parts);
+                try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
+                up.abort();
+            },
+            // Six of nine from the file, then three: nothing left.
+            else => {
+                var file = try tmp.dir.openFile(io, "f", .{});
+                defer file.close(io);
+                var rbuf: [16]u8 = undefined;
+                var fr = file.reader(io, &rbuf);
+                _ = try w.sendFileAll(&fr, .unlimited);
+                try w.writeAll("ghi");
+                var res = try up.finish();
+                res.deinit();
+            },
+        }
+    }
+}
+
+test "upload beside: answer stores the response's cookies" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var peer: KeepAlivePeer = .{ .io = io, .listener = &listener, .answers = &.{"HTTP/1.1 200 OK\r\nSet-Cookie: s=1\r\nContent-Length: 0\r\n\r\n"} };
+    const thread = try std.Thread.spawn(.{}, KeepAlivePeer.run, .{&peer});
+    defer {
+        peer.release(port);
+        thread.join();
+    }
+    var jar: HostJar = .{};
+    var client = Client.init(io, testing.allocator, .{ .cookie_jar = .{ .ctx = &jar, .write_cookies = HostJar.write, .store = HostJar.store } });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    var up = try client.requestStreaming(.post, url, .{}, 2);
+    var body_buf: [16]u8 = undefined;
+    up.beside(&body_buf);
+    try up.writer().writeAll("ab");
+    try up.end();
+    var res = try up.answer();
+    defer res.deinit();
+    try testing.expectEqual(@as(usize, 1), jar.stored);
+}
+
+const MdUpgraded = struct {
+    io: std.Io,
+    listener: *net.Server,
+    chatty: bool,
+    endless: bool = false,
+
+    fn run(p: *MdUpgraded) void {
+        const s = p.listener.accept(p.io) catch return;
+        defer s.close(p.io);
+        var rbuf: [1024]u8 = undefined;
+        var wbuf: [1024]u8 = undefined;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        var head_buf: [1024]u8 = undefined;
+        _ = h1.readHead(&sr.interface, &head_buf) catch return;
+        sw.interface.writeAll("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") catch return;
+        if (p.chatty) sw.interface.splatByteAll('x', 64 * 1024) catch return;
+        sw.interface.flush() catch return;
+        if (p.endless) while (true) {
+            sw.interface.splatByteAll('x', 1024) catch return;
+            sw.interface.flush() catch return;
+        };
+        if (p.chatty) return;
+        std.Io.sleep(p.io, .fromMilliseconds(100), .awake) catch return;
+        sw.interface.writeAll("y") catch return;
+        sw.interface.flush() catch return;
+        // Silent until the client has gone.
+        _ = sr.interface.discardRemaining() catch return;
+        std.Io.sleep(p.io, .fromMilliseconds(1500), .awake) catch return;
+    }
+};
+
+test "upgraded: finish drains a talkative peer and gives up on a silent one in time" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ true, false }) |chatty| {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        defer listener.deinit(io);
+        var peer: MdUpgraded = .{ .io = io, .listener = &listener, .chatty = chatty };
+        const thread = try std.Thread.spawn(.{}, MdUpgraded.run, .{&peer});
+        defer thread.join();
+        var client = Client.init(io, testing.allocator, .{});
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+        var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+        defer res.deinit();
+        const up = res.upgraded().?;
+        if (chatty) {
+            try testing.expect(up.finish(5000));
+        } else {
+            // No limit again after one: a byte that comes late is still read.
+            up.setReadTimeout(5000);
+            up.setReadTimeout(0);
+            try testing.expectEqual('y', try up.reader().takeByte());
+            const t0 = std.Io.Clock.awake.now(io);
+            try testing.expect(!up.finish(100));
+            try testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1200);
+        }
+    }
+}
+
+const MdTunnel = struct {
+    limit: ?u32 = null,
+    ended: usize = 0,
+    shut_down: usize = 0,
+
+    fn set(ctx: ?*anyopaque, ms: u32) void {
+        const t: *MdTunnel = @ptrCast(@alignCast(ctx.?));
+        t.limit = ms;
+    }
+    fn end(ctx: ?*anyopaque) void {
+        const t: *MdTunnel = @ptrCast(@alignCast(ctx.?));
+        t.ended += 1;
+    }
+    fn shut(ctx: ?*anyopaque) void {
+        const t: *MdTunnel = @ptrCast(@alignCast(ctx.?));
+        t.shut_down += 1;
+    }
+};
+
+test "synthetic tunnel: the upgraded response reads, writes, limits and ends through the callbacks" {
+    var client = Client.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var in: std.Io.Reader = .fixed("from the far end");
+    var out_buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var nothing: std.Io.Reader = .fixed("");
+    var t: MdTunnel = .{};
+    var res = try client.synthetic(.{
+        .status = 200,
+        .stream = .{ .reader = &nothing, .length = 3, .failure = mdWhy },
+        .tunnel = .{ .reader = &in, .writer = &out, .ctx = &t, .set_read_timeout = MdTunnel.set, .end = MdTunnel.end, .shutdown = MdTunnel.shut },
+    });
+    defer res.deinit();
+    try testing.expect(res.header("content-length") == null);
+    try testing.expectEqual(error.Timeout, res.readFailure());
+    const up = res.upgraded().?;
+    try testing.expectEqual(&in, up.reader());
+    try testing.expectEqual(&out, up.writer());
+    up.setReadTimeout(7);
+    try testing.expectEqual(@as(?u32, 7), t.limit);
+    try testing.expect(up.finish(1000));
+    try testing.expectEqual(@as(usize, 1), t.ended);
+    up.shutdown();
+    try testing.expectEqual(@as(usize, 1), t.shut_down);
+}
+
+fn mdWhy(_: ?*anyopaque) ?Error {
+    return error.Timeout;
+}
+
+test "upgrade: a shared connection that takes no extended CONNECT is left as it was, and HTTP/1.1 is dialed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.start(io);
+    defer lb.finish();
+    var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+    defer client.deinit();
+    try primeH2c(&client, lb.url("/"));
+    var res = try client.request(.get, lb.url("/hello"), .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expectEqual(Proto.http1_1, res.proto());
+    try testing.expectEqual(@as(usize, 2), client.dialCount());
+}
+
+test "upgraded: finish gives up on a peer that never stops sending" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    var peer: MdUpgraded = .{ .io = io, .listener = &listener, .chatty = false, .endless = true };
+    const thread = try std.Thread.spawn(.{}, MdUpgraded.run, .{&peer});
+    defer thread.join();
+    var client = Client.init(io, testing.allocator, .{});
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expect(!res.upgraded().?.finish(200));
+}
+
+// ── a scripted HTTP/2 server ────────────────────────────────────────────────
+
+/// One step of `ScriptH2`. Frames queued by the sending steps leave in one
+/// write, at the next step that waits.
+const H2Step = union(enum) {
+    /// Wait for the next request's HEADERS.
+    request,
+    /// Wait for this many DATA octets on the current request.
+    data: usize,
+    /// Wait for the client's END_STREAM on the current request.
+    ended,
+    /// Wait for the client's RST_STREAM with this code on the current request.
+    reset_by_client: h2.ErrorCode,
+    /// Wait until the client has closed the connection.
+    eof,
+    /// Wait for the client's GOAWAY.
+    goaway_by_client,
+    /// Make request `n` of the connection (0 is the first) the current one.
+    on: u8,
+    /// Response HEADERS with this status.
+    head: struct { status: []const u8 = "200", end: bool = false },
+    body: struct { bytes: []const u8 = "", end: bool = false },
+    trailers,
+    reset: h2.ErrorCode,
+    /// Tell the test that the script came this far.
+    say,
+    close,
+};
+
+const ScriptH2 = struct {
+    io: std.Io,
+    listener: *net.Server,
+    steps: []const H2Step,
+    stop: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
+    said: std.atomic.Value(u32) = .init(0),
+    goaway_seen: bool = false,
+    /// The DATA received, in order of arrival.
+    got: [64]u8 = undefined,
+    got_len: usize = 0,
+
+    const Seen = struct { sid: u31 = 0, data: usize = 0, ended: bool = false, reset: ?h2.ErrorCode = null };
+
+    const Wire = struct {
+        peer: *ScriptH2,
+        conn: h2.Connection,
+        out: std.ArrayList(u8) = .empty,
+        seen: [8]Seen = @splat(.{}),
+        requests: usize = 0,
+        r: *std.Io.Reader,
+        w: *std.Io.Writer,
+
+        fn flush(c: *Wire) !void {
+            if (c.out.items.len == 0) return;
+            try c.w.writeAll(c.out.items);
+            try c.w.flush();
+            c.out.clearRetainingCapacity();
+        }
+
+        /// Read what has arrived and note it.
+        fn pump(c: *Wire) !void {
+            const gpa = testing.allocator;
+            try c.flush();
+            _ = try c.r.peekGreedy(1);
+            const bytes = c.r.buffered();
+            var events: std.ArrayList(h2.Event) = .empty;
+            defer {
+                for (events.items) |*ev| ev.deinit(gpa);
+                events.deinit(gpa);
+            }
+            try c.conn.recv(bytes, &c.out, &events);
+            c.r.toss(bytes.len);
+            for (events.items) |ev| switch (ev) {
+                .headers => |h| {
+                    if (c.of(h.stream_id)) |s| {
+                        if (h.end_stream) s.ended = true;
+                    } else {
+                        c.seen[c.requests] = .{ .sid = h.stream_id, .ended = h.end_stream };
+                        c.requests += 1;
+                    }
+                },
+                .data => |d| if (c.of(d.stream_id)) |s| {
+                    s.data += d.data.len;
+                    if (d.end_stream) s.ended = true;
+                    const n = @min(d.data.len, c.peer.got.len - c.peer.got_len);
+                    @memcpy(c.peer.got[c.peer.got_len..][0..n], d.data[0..n]);
+                    c.peer.got_len += n;
+                },
+                .stream_reset => |x| if (c.of(x.stream_id)) |s| {
+                    s.reset = x.code;
+                },
+                .goaway => c.peer.goaway_seen = true,
+                else => {},
+            };
+            try c.flush();
+        }
+
+        fn of(c: *Wire, sid: u31) ?*Seen {
+            for (c.seen[0..c.requests]) |*s| if (s.sid == sid) return s;
+            return null;
+        }
+    };
+
+    fn run(p: *ScriptH2) void {
+        p.serve() catch {};
+    }
+
+    fn release(p: *ScriptH2, port: u16) void {
+        releaseCancelPeer(p.io, &p.stop, &p.accepted, port);
+    }
+
+    fn serve(p: *ScriptH2) !void {
+        const gpa = testing.allocator;
+        const sock = try p.listener.accept(p.io);
+        p.accepted.store(1, .release);
+        defer sock.close(p.io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = sock.reader(p.io, &rbuf);
+        var sw = sock.writer(p.io, &wbuf);
+        var c: Wire = .{ .peer = p, .conn = .init(gpa, .server, .{ .settings = .{ .enable_connect_protocol = true } }), .r = &sr.interface, .w = &sw.interface };
+        defer c.conn.deinit();
+        defer c.out.deinit(gpa);
+        try c.conn.sendPreface(&c.out);
+        try c.flush();
+        var cur: usize = 0;
+        var waited: usize = 0;
+        for (p.steps) |step| switch (step) {
+            .request => {
+                while (c.requests <= waited) try c.pump();
+                cur = waited;
+                waited += 1;
+            },
+            .data => |n| while (c.seen[cur].data < n) try c.pump(),
+            .ended => while (!c.seen[cur].ended) try c.pump(),
+            .reset_by_client => |code| {
+                while (c.seen[cur].reset == null) try c.pump();
+                if (c.seen[cur].reset.? != code) return;
+            },
+            .eof => {
+                while (true) c.pump() catch break;
+                // What was queued for a client that has gone is not sent.
+                c.out.clearRetainingCapacity();
+            },
+            .goaway_by_client => while (!p.goaway_seen) try c.pump(),
+            .on => |n| cur = n,
+            .head => |h| try c.conn.sendHeaders(&c.out, c.seen[cur].sid, &.{.{ .name = ":status", .value = h.status }}, h.end),
+            .body => |b| try c.conn.sendData(&c.out, c.seen[cur].sid, b.bytes, b.end),
+            .trailers => try c.conn.sendHeaders(&c.out, c.seen[cur].sid, &.{.{ .name = "x-t", .value = "1" }}, true),
+            .reset => |code| try c.conn.sendRstStream(&c.out, c.seen[cur].sid, code),
+            .say => {
+                try c.flush();
+                p.said.store(1, .release);
+            },
+            .close => {
+                try c.flush();
+                // Only the send side: closing the socket with something unread
+                // resets the connection and may destroy what was just sent.
+                try sock.shutdown(p.io, .send);
+                while (c.r.peekGreedy(1)) |bytes| c.r.toss(bytes.len) else |_| return;
+            },
+        };
+        while (true) try c.pump();
+    }
+};
+
+/// A `ScriptH2` on loopback and a client that has its HTTP/2 connection.
+const ScriptRig = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    peer: ScriptH2,
+    thread: std.Thread,
+    client: Client,
+    url_buf: [64]u8,
+    url: []const u8,
+
+    fn start(rig: *ScriptRig, steps: []const H2Step) !void {
+        rig.threaded = .init(testing.allocator, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        rig.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer rig.listener.deinit(io);
+        rig.peer = .{ .io = io, .listener = &rig.listener, .steps = steps };
+        rig.thread = try std.Thread.spawn(.{}, ScriptH2.run, .{&rig.peer});
+        rig.client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+        rig.url = try wave4Url(&rig.url_buf, rig.listener.socket.address.getPort());
+        try primeH2c(&rig.client, rig.url);
+    }
+
+    fn stop(rig: *ScriptRig) void {
+        const io = rig.threaded.io();
+        rig.client.deinit();
+        rig.peer.release(rig.listener.socket.address.getPort());
+        rig.thread.join();
+        rig.listener.deinit(io);
+        rig.threaded.deinit();
+    }
+
+    fn heard(rig: *ScriptRig) !void {
+        try testing.expect(awaitPeerFlag(rig.threaded.io(), &rig.peer.said, 10_000));
+    }
+
+    fn tunnel(rig: *ScriptRig) !Response {
+        return rig.client.request(.get, rig.url, .{ .upgrade = .{ .protocol = "websocket" } });
+    }
+};
+
+fn expectBody(res: *Response, want: []const u8) !void {
+    const got = try res.readAllAlloc(testing.allocator, 64);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "http2 hooks: a canceled write is told from a broken one and resumed; a failed one ends the transport" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .eof, .say });
+    defer rig.stop();
+    const conn = rig.client.pool.idle.items[0].conn;
+    const sync = &conn.h2.?.sync;
+    try testing.expect(!sync.write_canceled.?.func(sync.write_canceled.?.ctx));
+    conn.sw.err = error.Canceled;
+    try testing.expect(sync.write_canceled.?.func(sync.write_canceled.?.ctx));
+    try testing.expect(sync.resume_write.?.func(sync.resume_write.?.ctx));
+    try testing.expect(conn.sw.err == null);
+    sync.write_failed.?.func(sync.write_failed.?.ctx);
+    try rig.heard();
+}
+
+fn mdCount(ctx: ?*anyopaque, _: *const h1.ResponseHead) void {
+    const n: *usize = @ptrCast(@alignCast(ctx.?));
+    n.* += 1;
+}
+
+test "http2 tunnel refused: the interim is delivered and the stream is ended" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{ .status = "103" } }, .{ .head = .{ .status = "403" } }, .ended, .say });
+    defer rig.stop();
+    var n: usize = 0;
+    var res = try rig.client.request(.get, rig.url, .{ .upgrade = .{ .protocol = "websocket" }, .interim = .{ .ctx = &n, .received = mdCount } });
+    defer res.deinit();
+    try testing.expectEqual(403, res.status);
+    try testing.expectEqual(1, n);
+    try rig.heard();
+}
+
+test "http2 tunnel refused: a reset right behind the answer leaves the answer" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{ .status = "403" } }, .{ .reset = .no_error }, .say });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    try testing.expectEqual(403, res.status);
+}
+
+test "http2: a 101, and any interim response that ends the stream, is malformed and hands out no connection" {
+    const heads = [_]struct { status: []const u8, end: bool }{
+        .{ .status = "101", .end = true },
+        .{ .status = "101", .end = false },
+        .{ .status = "103", .end = true },
+    };
+    for (heads) |x| for ([_]bool{ true, false }) |tunnel| {
+        var rig: ScriptRig = undefined;
+        try rig.start(&.{ .request, .{ .head = .{ .status = x.status, .end = x.end } }, .{ .reset_by_client = .protocol_error }, .say });
+        defer rig.stop();
+        const got = if (tunnel) rig.tunnel() else rig.client.request(.get, rig.url, .{});
+        if (got) |res| {
+            var open = res;
+            defer open.deinit();
+            try testing.expect(open.upgraded() == null);
+            return error.AcceptedAsResponse;
+        } else |err| try testing.expectEqual(error.MalformedResponse, err);
+        try rig.heard();
+    };
+}
+
+test "http2 tunnel: a write after the reader met the server's reset reports the reset" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .reset = .cancel }, .say });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    try testing.expectError(error.ReadFailed, up.reader().takeByte());
+    try up.writer().writeAll("late");
+    try testing.expectError(error.StreamReset, up.flush());
+}
+
+test "http2 tunnel: ended once by hand, finish still succeeds" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .ended, .{ .body = .{ .end = true } }, .say });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    try rig.client.options.http2.?.vt.end_tunnel(up.conn);
+    try testing.expect(up.finish(5000));
+}
+
+test "http2 tunnel: given up unfinished, the stream is reset" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .reset_by_client = .cancel }, .say });
+    defer rig.stop();
+    {
+        var res = try rig.tunnel();
+        res.deinit();
+    }
+    try rig.heard();
+}
+
+fn mdTakeByte(r: *std.Io.Reader, done: *std.atomic.Value(u32)) anyerror!u8 {
+    defer done.store(1, .release);
+    return r.takeByte();
+}
+
+test "http2 tunnel: shutdown resets the stream and wakes the task that reads" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .reset_by_client = .cancel }, .say });
+    defer rig.stop();
+    const io = rig.threaded.io();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    var done: std.atomic.Value(u32) = .init(0);
+    var read = try io.concurrent(mdTakeByte, .{ up.reader(), &done });
+    defer _ = read.cancel(io) catch {};
+    const sync = &up.conn.h2.?.sync;
+    while (true) {
+        sync.lock();
+        const reading = sync.reading;
+        sync.unlock();
+        if (reading) break;
+        std.Thread.yield() catch {};
+    }
+    up.shutdown();
+    try rig.heard();
+    try testing.expect(awaitPeerFlag(io, &done, 10_000));
+    if (read.await(io)) |_| return error.ReadAfterShutdown else |_| {}
+}
+
+test "http2: a response given up with its body unfinished resets the stream" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .reset_by_client = .cancel }, .say });
+    defer rig.stop();
+    {
+        var res = try rig.client.request(.get, rig.url, .{});
+        res.deinit();
+    }
+    try rig.heard();
+}
+
+test "http2 upload: a whole response to an unfinished upload, given up, resets the stream" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{ .end = true } }, .{ .reset_by_client = .cancel }, .say });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    {
+        var res = try up.answer();
+        res.deinit();
+    }
+    try rig.heard();
+}
+
+test "http2 upload: finish returns the early answer of a stream the server reset, for a declared length too" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .data = 1 }, .{ .head = .{ .end = true } }, .{ .reset = .no_error }, .say });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 100_001);
+    // One octet of the declared body is never written.
+    const much: [100_000]u8 = @splat('m');
+    const w = up.writer();
+    const wrote = w.writeAll(&much);
+    try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
+    var res = try up.finish();
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+}
+
+test "http2 upload: a reset that another exchange read is met by finish, buffered octets or not" {
+    for ([_][]const u8{ "ab", "" }) |buffered| {
+        var rig: ScriptRig = undefined;
+        try rig.start(&.{
+            .request,                                     .request,
+            .{ .on = 0 },                                 .{ .head = .{} },
+            .{ .body = .{ .bytes = "hi", .end = true } }, .{ .reset = .no_error },
+            .{ .on = 1 },                                 .{ .head = .{ .end = true } },
+        });
+        defer rig.stop();
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+        try up.writer().writeAll(buffered);
+        var other = try rig.client.request(.get, rig.url, .{});
+        other.deinit();
+        var res = try up.finish();
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        try expectBody(&res, "hi");
+    }
+}
+
+test "http2 upload: an answer that came before the connection closed is the result of finish" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .request, .{ .on = 0 }, .{ .head = .{ .end = true } }, .close });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    try testing.expectError(error.RequestLost, rig.client.request(.post, rig.url, .{}));
+    var res = try up.finish();
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+}
+
+test "http2 upload beside: the response read does not overwrite what waits to be sent, and end sends it" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .body = .{ .bytes = "xyz" } }, .{ .data = 2 }, .ended, .say });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    try up.writer().writeAll("AB");
+    var res = try up.answer();
+    defer res.deinit();
+    try testing.expectEqualStrings("xyz", try res.reader().takeArray(3));
+    try up.end();
+    // Nothing is left to send.
+    try up.flush();
+    try rig.heard();
+    try testing.expectEqualStrings("AB", rig.peer.got[0..rig.peer.got_len]);
+}
+
+test "http2 upload beside: a write the server reset leaves the response readable" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .body = .{ .bytes = "xyz", .end = true } }, .{ .reset = .no_error } });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    var res = try up.answer();
+    defer res.deinit();
+    const much: [100_000]u8 = @splat('m');
+    const w = up.writer();
+    const wrote = w.writeAll(&much);
+    try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
+    try expectBody(&res, "xyz");
+}
+
+test "http2 upload beside: end refuses a body short of its declared length" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{.request});
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 5);
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    defer up.abort();
+    try up.writer().writeAll("AB");
+    try testing.expectError(error.WriteFailed, up.end());
+}
+
+test "http2 trailers: none before the body is read to its end" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{
+        .request,                       .{ .head = .{} },
+        .request,                       .{ .on = 0 },
+        .{ .body = .{ .bytes = "d" } }, .trailers,
+        .{ .on = 1 },                   .{ .head = .{ .end = true } },
+    });
+    defer rig.stop();
+    var res = try rig.client.request(.get, rig.url, .{});
+    defer res.deinit();
+    // The second exchange reads the first one's frames off the connection.
+    var other = try rig.client.request(.get, rig.url, .{});
+    other.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(0, (try res.trailersAlloc(arena.allocator())).len);
+    try expectBody(&res, "d");
+    try testing.expectEqual(1, (try res.trailersAlloc(arena.allocator())).len);
+}
+
+test "http2 trailers: of a stream that was reset after its end they are no longer to be had" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .body = .{ .bytes = "d" } }, .trailers });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    var res = try up.answer();
+    defer res.deinit();
+    try expectBody(&res, "d");
+    up.shutdown();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.ConnectionClosed, res.trailersAlloc(arena.allocator()));
+}
+
+test "http2: a reset that refuses nothing is no refusal: the request is not made again" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .reset = .cancel } });
+    defer rig.stop();
+    try testing.expectError(error.StreamReset, rig.client.request(.post, rig.url, .{}));
+    try testing.expectEqual(1, rig.client.dialCount());
+}
+
+test "http2: an earlier stream's refusal does not count for a request lost later" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .reset = .refused_stream }, .request, .{ .head = .{ .end = true } }, .request, .close });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    var other = try rig.client.request(.get, rig.url, .{});
+    other.deinit();
+    const w = up.writer();
+    const wrote = w.writeAll("x");
+    try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
+    up.abort();
+    try testing.expectError(error.RequestLost, rig.client.request(.post, rig.url, .{}));
+}
+
+test "http2 tunnel: each direction has a buffer as large as an HTTP/1.1 connection's" {
+    const sent: [6000]u8 = @splat('b');
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .{ .body = .{ .bytes = &sent } } });
+    defer rig.stop();
+    rig.client.options.write_buffer_size = 8192;
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    try testing.expectEqualStrings(&sent, try up.reader().peek(sent.len));
+    try testing.expectEqual(8192, (try up.writer().writableSlice(8192)).len);
+}
+
+test "http2 upload: a write side that fails at the end of the body is reported, not waited out" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .eof });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    try up.conn.stream.shutdown(rig.threaded.io(), .send);
+    try testing.expectError(error.WriteFailed, up.finish());
+}
+
+/// An HTTP/1.1 peer for one connection: reads a request head, sends `answer`,
+/// then reads `want` octets of body and sends `then`.
+const MdH1 = struct {
+    io: std.Io,
+    listener: *net.Server,
+    answer: []const u8 = "",
+    want: usize = 0,
+    then: []const u8 = "",
+    stop: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
+    said: std.atomic.Value(u32) = .init(0),
+    got: [16]u8 = @splat(0),
+
+    fn run(p: *MdH1) void {
+        p.serve() catch {};
+    }
+
+    fn serve(p: *MdH1) !void {
+        const s = try p.listener.accept(p.io);
+        p.accepted.store(1, .release);
+        defer s.close(p.io);
+        var rbuf: [1024]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        var head_buf: [1024]u8 = undefined;
+        _ = try h1.readHead(&sr.interface, &head_buf);
+        try sw.interface.writeAll(p.answer);
+        try sw.interface.flush();
+        try sr.interface.readSliceAll(p.got[0..p.want]);
+        p.said.store(1, .release);
+        try sw.interface.writeAll(p.then);
+        try sw.interface.flush();
+        _ = try sr.interface.discardRemaining();
+    }
+};
+
+const MdH1Rig = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    peer: MdH1,
+    thread: std.Thread,
+    client: Client,
+    url_buf: [64]u8,
+    url: []const u8,
+
+    fn start(rig: *MdH1Rig, answer: []const u8, want: usize, then: []const u8) !void {
+        rig.threaded = .init(testing.allocator, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        rig.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer rig.listener.deinit(io);
+        rig.peer = .{ .io = io, .listener = &rig.listener, .answer = answer, .want = want, .then = then };
+        rig.thread = try std.Thread.spawn(.{}, MdH1.run, .{&rig.peer});
+        rig.client = Client.init(io, testing.allocator, .{ .total_timeout_ms = 5000 });
+        rig.url = try wave4Url(&rig.url_buf, rig.listener.socket.address.getPort());
+    }
+
+    fn stop(rig: *MdH1Rig) void {
+        const io = rig.threaded.io();
+        rig.client.deinit();
+        releaseCancelPeer(io, &rig.peer.stop, &rig.peer.accepted, rig.listener.socket.address.getPort());
+        rig.thread.join();
+        rig.listener.deinit(io);
+        rig.threaded.deinit();
+    }
+};
+
+const md_ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+test "upgraded over HTTP/1.1: a flush that fails is a failed write" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", 0, "");
+    defer rig.stop();
+    var res = try rig.client.request(.get, rig.url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    const up = res.upgraded().?;
+    try up.conn.stream.shutdown(rig.threaded.io(), .send);
+    try up.writer().writeAll("x");
+    try testing.expectError(error.WriteFailed, up.flush());
+}
+
+test "http2 tunnel: a flush after the server's reset says that it was reset" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .request, .{ .on = 0 }, .{ .reset = .cancel }, .{ .on = 1 }, .{ .head = .{ .end = true } } });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    // The second exchange reads the reset off the connection.
+    var other = try rig.client.request(.get, rig.url, .{});
+    other.deinit();
+    try up.writer().writeAll("x");
+    try testing.expectError(error.StreamReset, up.flush());
+}
+
+test "http2 tunnel: the client's body read limit is not set on it" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} } });
+    defer rig.stop();
+    rig.client.options.body_read_timeout_ms = 50;
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const st = res.conn.h2_stream.?;
+    st.shared.sync.lock();
+    defer st.shared.sync.unlock();
+    try testing.expectEqual(0, st.shared.session.streams.getPtr(st.sid.?).?.stall_ms);
+}
+
+test "http2 upload beside: a flush to a reset stream is a failed write" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .reset = .cancel } });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    defer up.abort();
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    try testing.expectError(error.StreamReset, up.answer());
+    try up.writer().writeAll("x");
+    try testing.expectError(error.WriteFailed, up.flush());
+}
+
+test "upload: a flush of the writer of a declared length reaches the server" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("", 3, md_ok);
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 6);
+    errdefer up.abort();
+    try up.writer().writeAll("abc");
+    try up.writer().flush();
+    try testing.expect(awaitPeerFlag(rig.threaded.io(), &rig.peer.said, 10_000));
+    try up.writer().writeAll("def");
+    var res = try up.finish();
+    res.deinit();
+}
+
+test "upload: what was written before a file is sent ahead of it, and no more than declared" {
+    for ([_]u64{ 4, 3 }) |declared| {
+        var rig: MdH1Rig = undefined;
+        try rig.start("", @intCast(declared), md_ok);
+        defer rig.stop();
+        const io = rig.threaded.io();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "cdefgh" });
+        var file = try tmp.dir.openFile(io, "f", .{});
+        defer file.close(io);
+        var rbuf: [16]u8 = undefined;
+        var fr = file.reader(io, &rbuf);
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, declared);
+        const w = up.writer();
+        try w.writeAll("ab");
+        // The file is longer than what is left: it fails, at the latest at the flush.
+        const sent = w.sendFileAll(&fr, .unlimited);
+        try testing.expectError(error.WriteFailed, if (sent) |_| w.flush() else |e| e);
+        up.abort();
+    }
+}
+
+test "upload: a file sent after written octets keeps the order" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("", 4, md_ok);
+    defer rig.stop();
+    const io = rig.threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "cd" });
+    var file = try tmp.dir.openFile(io, "f", .{});
+    defer file.close(io);
+    var rbuf: [16]u8 = undefined;
+    var fr = file.reader(io, &rbuf);
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 4);
+    errdefer up.abort();
+    try up.writer().writeAll("ab");
+    _ = try up.writer().sendFileAll(&fr, .unlimited);
+    var res = try up.finish();
+    res.deinit();
+    try testing.expectEqualStrings("abcd", rig.peer.got[0..4]);
+}
+
+test "upload: a canceled write of the body is not completed by finish" {
+    var rig: MdH1Rig = undefined;
+    try rig.start(md_ok, 0, "");
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 0);
+    try up.flush();
+    up.conn.sw.err = error.Canceled;
+    try testing.expectError(error.Canceled, up.finish());
+}
+
+test "upload beside: the buffer given is the writer's, framed and declared" {
+    for ([_]?u64{ null, 5 }) |length| {
+        var rig: MdH1Rig = undefined;
+        try rig.start("", 0, "");
+        defer rig.stop();
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, length);
+        defer up.abort();
+        var buf: [32]u8 = undefined;
+        up.beside(&buf);
+        try testing.expectEqual(@as([*]u8, &buf), up.writer().buffer.ptr);
+    }
+}
+
+fn mdEnded(ctx: *anyopaque) void {
+    const n: *usize = @ptrCast(@alignCast(ctx));
+    n.* += 1;
+}
+
+test "H2Session: a failed write ends a caller's transport through its hook" {
+    var n: usize = 0;
+    var hs: H2Session = .{ .gpa = testing.allocator, .owned = null, .session = undefined, .authority = &.{}, .end_transport = .{ .ctx = &n, .func = mdEnded } };
+    H2Session.writeFailed(&hs);
+    try testing.expectEqual(1, n);
+}
+
+/// A `ScriptH2` and a `connectH2c` session to it.
+const SessionRig = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    peer: ScriptH2,
+    thread: std.Thread,
+    client: Client,
+    session: ?*H2Session,
+
+    fn start(rig: *SessionRig, steps: []const H2Step) !void {
+        rig.threaded = .init(testing.allocator, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        rig.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer rig.listener.deinit(io);
+        rig.peer = .{ .io = io, .listener = &rig.listener, .steps = steps };
+        rig.thread = try std.Thread.spawn(.{}, ScriptH2.run, .{&rig.peer});
+        rig.client = Client.init(io, testing.allocator, .{});
+        rig.session = try connectH2c(&rig.client, "127.0.0.1", rig.listener.socket.address.getPort(), .{});
+    }
+
+    /// Close the session and wait for the peer to have seen the end of it.
+    fn join(rig: *SessionRig) void {
+        if (rig.session) |hs| hs.close();
+        rig.session = null;
+        rig.peer.release(rig.listener.socket.address.getPort());
+        rig.thread.join();
+    }
+
+    fn deinit(rig: *SessionRig) void {
+        rig.client.deinit();
+        rig.listener.deinit(rig.threaded.io());
+        rig.threaded.deinit();
+    }
+};
+
+test "H2Session over its own socket: a canceled read or write is told from a broken one" {
+    var rig: SessionRig = undefined;
+    try rig.start(&.{});
+    defer rig.deinit();
+    defer rig.join();
+    const hs = rig.session.?;
+    try testing.expect(!H2Session.resumeWrite(hs));
+    hs.owned.?.sw.err = error.Canceled;
+    try testing.expect(H2Session.resumeWrite(hs));
+    try testing.expect(hs.owned.?.sw.err == null);
+    hs.owned.?.sr.err = error.Canceled;
+    try testing.expect(H2Session.readCanceled(hs));
+    try testing.expect(hs.owned.?.sr.err == null);
+    if (@import("builtin").os.tag == .linux) try testing.expect(H2Session.unsentOctets(hs) != null);
+}
+
+test "H2Session over its own socket: a failed write shuts the socket down" {
+    var rig: SessionRig = undefined;
+    try rig.start(&.{ .eof, .say });
+    defer rig.deinit();
+    defer rig.join();
+    H2Session.writeFailed(rig.session.?);
+    try testing.expect(awaitPeerFlag(rig.threaded.io(), &rig.peer.said, 10_000));
+}
+
+test "H2Session.close: the server is told with GOAWAY" {
+    var rig: SessionRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{ .end = true } }, .goaway_by_client });
+    defer rig.deinit();
+    {
+        defer rig.join();
+        // An answer read: nothing of the server's is left unread at the close,
+        // which would reset the connection and may destroy the GOAWAY.
+        const hs = rig.session.?;
+        const sid = try hs.openStream(.get, "/", .{});
+        _ = try hs.session.awaitHead(sid);
+    }
+    try testing.expect(rig.peer.goaway_seen);
+}
+
+/// A writer into a fixed buffer that takes a file itself. No writer of std
+/// under a connection does yet (`netWriteFile` is unimplemented).
+fn mdSendFile(w: *std.Io.Writer, file: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+    const n = try file.interface.readSliceShort(limit.slice(w.buffer[w.end..]));
+    if (n == 0) return error.EndOfStream;
+    w.end += n;
+    return n;
+}
+
+test "upload: a declared length holds, and the order, over a writer that takes a file itself" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = "cdefgh" });
+    var file = try tmp.dir.openFile(testing.io, "f", .{});
+    defer file.close(testing.io);
+    var rbuf: [16]u8 = undefined;
+    var fr = file.reader(testing.io, &rbuf);
+
+    var wire: [32]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&wire);
+    out.vtable = &.{ .drain = std.Io.Writer.fixedDrain, .sendFile = mdSendFile };
+    var buf: [16]u8 = undefined;
+    var d: Upload.Declared = .{ .out = &out, .left = 4, .interface = .{ .vtable = &Upload.Declared.vtable, .buffer = &buf } };
+    const w = &d.interface;
+    try w.writeAll("ab");
+    const sent = w.sendFileAll(&fr, .unlimited);
+    try testing.expectError(error.WriteFailed, if (sent) |_| w.flush() else |e| e);
+    try testing.expectEqualStrings("abcd", out.buffered());
+}
+
+test "upload: a write that fails at the end of the body still hands over the answer, but no 101" {
+    for ([_]bool{ false, true }) |switching| {
+        var rig: MdH1Rig = undefined;
+        try rig.start(if (switching) "HTTP/1.1 101 Switching Protocols\r\n\r\n" else md_ok, 0, "");
+        defer rig.stop();
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, 3);
+        // The head leaves; the body stays in the buffer until the end of it.
+        try up.flush();
+        try up.writer().writeAll("abc");
+        try up.conn.stream.shutdown(rig.threaded.io(), .send);
+        if (switching) {
+            try testing.expectError(error.WriteFailed, up.finish());
+            continue;
+        }
+        var res = try up.finish();
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        // The limit of the read ahead is not left on the connection.
+        try testing.expect(res.conn.sr_vtable == null);
+    }
+}
+
+test "http2 tunnel: a read limit set on it ends a read that gets nothing" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} } });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    up.setReadTimeout(50);
+    {
+        const st = res.conn.h2_stream.?;
+        st.shared.sync.lock();
+        defer st.shared.sync.unlock();
+        try testing.expectEqual(50, st.shared.session.streams.getPtr(st.sid.?).?.stall_ms);
+    }
+    try testing.expectError(error.ReadFailed, up.reader().takeByte());
+    try testing.expectEqual(error.Timeout, res.readFailure());
+}
+
+/// A listener that never accepts: the kernel takes the connections, and
+/// nothing ever comes back.
+const MdMute = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    client: Client,
+    url_buf: [64]u8,
+    url: []const u8,
+
+    /// An HTTP/2 connection to it in the pool, whose SETTINGS never come.
+    fn start(m: *MdMute, options: Options) !void {
+        m.threaded = .init(testing.allocator, .{});
+        errdefer m.threaded.deinit();
+        const io = m.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        m.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer m.listener.deinit(io);
+        m.client = Client.init(io, testing.allocator, options);
+        m.url = try wave4Url(&m.url_buf, m.listener.socket.address.getPort());
+        try primeH2c(&m.client, m.url);
+    }
+
+    fn stop(m: *MdMute) void {
+        m.client.deinit();
+        m.listener.deinit(m.threaded.io());
+        m.threaded.deinit();
+    }
+
+    fn upgrade(m: *MdMute) !Response {
+        return m.client.request(.get, m.url, .{ .upgrade = .{ .protocol = "websocket" } });
+    }
+};
+
+test "upgrade: the wait for a server's SETTINGS ends at the nearer deadline, without the Io's help too" {
+    const Case = struct { connect: u32, total: u32, inline_blocking: bool };
+    for ([_]Case{
+        .{ .connect = 100, .total = 0, .inline_blocking = false },
+        .{ .connect = 0, .total = 100, .inline_blocking = true },
+        .{ .connect = 100_000, .total = 100, .inline_blocking = true },
+    }) |case| {
+        var m: MdMute = undefined;
+        try m.start(.{ .http2 = .alpn(), .connect_timeout_ms = case.connect, .total_timeout_ms = case.total, .inline_blocking = case.inline_blocking });
+        defer m.stop();
+        const dials = m.client.dialCount();
+        try testing.expectError(error.Timeout, m.upgrade());
+        // A connection that is silent is not a dead one: none other is dialed.
+        try testing.expectEqual(dials, m.client.dialCount());
+    }
+}
+
+/// Three connections in turn: a kept-alive HTTP/1.1 one, one that is closed
+/// at once, and one that switches protocols.
+const MdThree = struct {
+    io: std.Io,
+    listener: *net.Server,
+    stop: std.atomic.Value(u32) = .init(0),
+
+    fn run(p: *MdThree) void {
+        p.serve() catch {};
+    }
+
+    fn serve(p: *MdThree) !void {
+        const first = try p.listener.accept(p.io);
+        defer first.close(p.io);
+        var rbuf: [1024]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var head_buf: [1024]u8 = undefined;
+        var sr = first.reader(p.io, &rbuf);
+        var sw = first.writer(p.io, &wbuf);
+        _ = try h1.readHead(&sr.interface, &head_buf);
+        try sw.interface.writeAll(md_ok);
+        try sw.interface.flush();
+
+        const second = try p.listener.accept(p.io);
+        second.close(p.io);
+
+        const third = try p.listener.accept(p.io);
+        defer third.close(p.io);
+        if (p.stop.load(.acquire) != 0) return;
+        var rbuf3: [1024]u8 = undefined;
+        var sr3 = third.reader(p.io, &rbuf3);
+        var sw3 = third.writer(p.io, &wbuf);
+        _ = try h1.readHead(&sr3.interface, &head_buf);
+        try sw3.interface.writeAll("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+        try sw3.interface.flush();
+        _ = try sr3.interface.discardRemaining();
+    }
+};
+
+test "upgrade: after a pooled HTTP/2 connection found dead, a new one is dialed, not an idle one taken" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var peer: MdThree = .{ .io = io, .listener = &listener };
+    const thread = try std.Thread.spawn(.{}, MdThree.run, .{&peer});
+    var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 2000 });
+    defer {
+        client.deinit();
+        peer.stop.store(1, .release);
+        // One connection is enough to end a peer that waits for its third.
+        if (addr_connect(io, port)) |s| s.close(io);
+        thread.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try wave4Url(&url_buf, port);
+    {
+        var res = try client.request(.get, url, .{});
+        res.deinit();
+    }
+    try primeH2c(&client, url);
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expectEqual(101, res.status);
+}
+
+fn addr_connect(io: std.Io, port: u16) ?net.Stream {
+    const to = net.IpAddress.parse("127.0.0.1", port) catch return null;
+    return to.connect(io, .{ .mode = .stream }) catch null;
+}
+
+test "requestPlain: whole_server returns a redirect" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n", 0, "");
+    defer rig.stop();
+    const url = rig.url[0..std.mem.findScalarLast(u8, rig.url, '/').?];
+    var res = try rig.client.requestPlain(.options, url, .{ .whole_server = true });
+    defer res.deinit();
+    try testing.expectEqual(307, res.status);
+}
+
+test "readFailure: the failure hook of a synthetic body is asked only once the body has failed" {
+    var client = Client.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var body: std.Io.Reader = .fixed("abc");
+    var res = try client.synthetic(.{ .status = 200, .stream = .{ .reader = &body, .length = 3, .failure = mdWhy } });
+    defer res.deinit();
+    try testing.expectEqual(error.ReadFailed, res.readFailure());
+}
+
+/// A `MdH1` that reads one more request on its connection and answers it.
+const MdAgain = struct {
+    io: std.Io,
+    listener: *net.Server,
+    /// The answer to the second request.
+    second: []const u8,
+    /// Send `second` when the client has ended its half instead.
+    after_eof: bool = false,
+    stop: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
+    got: [32]u8 = @splat(0),
+
+    fn run(p: *MdAgain) void {
+        p.serve() catch {};
+    }
+
+    fn serve(p: *MdAgain) !void {
+        var head_buf: [32 * 1024]u8 = undefined;
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        {
+            const s = try p.listener.accept(p.io);
+            p.accepted.store(1, .release);
+            defer s.close(p.io);
+            var sr = s.reader(p.io, &rbuf);
+            var sw = s.writer(p.io, &wbuf);
+            _ = try h1.readHead(&sr.interface, &head_buf);
+            try sw.interface.writeAll(md_ok);
+            try sw.interface.flush();
+            var asked = true;
+            _ = h1.readHead(&sr.interface, &head_buf) catch {
+                asked = false;
+            };
+            if (asked != p.after_eof) {
+                try sw.interface.writeAll(p.second);
+                try sw.interface.flush();
+                if (asked) _ = sr.interface.discardRemaining() catch {};
+                return;
+            }
+        }
+        // The request made again.
+        if (p.stop.load(.acquire) != 0) return;
+        const s = try p.listener.accept(p.io);
+        defer s.close(p.io);
+        if (p.stop.load(.acquire) != 0) return;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        _ = try h1.readHead(&sr.interface, &head_buf);
+        try sw.interface.writeAll("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+        try sw.interface.flush();
+    }
+};
+
+const MdAgainRig = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    peer: MdAgain,
+    thread: std.Thread,
+    client: Client,
+    url_buf: [64]u8,
+    url: []const u8,
+
+    /// A client with one pooled connection to the peer.
+    fn start(rig: *MdAgainRig, second: []const u8, after_eof: bool) !void {
+        rig.threaded = .init(testing.allocator, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        rig.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer rig.listener.deinit(io);
+        rig.peer = .{ .io = io, .listener = &rig.listener, .second = second, .after_eof = after_eof };
+        rig.thread = try std.Thread.spawn(.{}, MdAgain.run, .{&rig.peer});
+        rig.client = Client.init(io, testing.allocator, .{ .total_timeout_ms = 3000 });
+        rig.url = try wave4Url(&rig.url_buf, rig.listener.socket.address.getPort());
+        var res = try rig.client.request(.get, rig.url, .{});
+        res.deinit();
+    }
+
+    fn stop(rig: *MdAgainRig) void {
+        const io = rig.threaded.io();
+        rig.client.deinit();
+        rig.peer.stop.store(1, .release);
+        if (addr_connect(io, rig.listener.socket.address.getPort())) |s| s.close(io);
+        rig.thread.join();
+        rig.listener.deinit(io);
+        rig.threaded.deinit();
+    }
+};
+
+const md_408 = "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+test "pooled connection: a 408 to a request that was sent whole is its answer" {
+    var rig: MdAgainRig = undefined;
+    try rig.start(md_408, false);
+    defer rig.stop();
+    var res = try rig.client.request(.get, rig.url, .{});
+    defer res.deinit();
+    try testing.expectEqual(408, res.status);
+}
+
+test "pooled connection: an answer to a request of which nothing left is not its answer" {
+    var rig: MdAgainRig = undefined;
+    try rig.start(md_408, true);
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 3);
+    try up.writer().writeAll("abc");
+    try up.conn.stream.shutdown(rig.threaded.io(), .send);
+    try testing.expectError(error.WriteFailed, up.finish());
+}
+
+/// A jar that ends its connection's sending half while the head is written,
+/// and has a cookie too long to stay in the write buffer.
+const MdCutJar = struct {
+    conn: ?*Client.Conn = null,
+    io: std.Io,
+
+    fn write(ctx: *anyopaque, _: http.Url, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!bool {
+        const j: *MdCutJar = @ptrCast(@alignCast(ctx));
+        const conn = j.conn orelse return false;
+        j.conn = null;
+        conn.stream.shutdown(j.io, .send) catch return error.WriteFailed;
+        try w.writeAll(prefix);
+        try w.splatByteAll('c', 8 * 1024);
+        return true;
+    }
+
+    fn store(_: *anyopaque, _: http.Url, _: *const h1.ResponseHead) void {}
+};
+
+test "pooled connection: a streamed request whose head did not leave is made again" {
+    var rig: MdAgainRig = undefined;
+    try rig.start("", false);
+    defer rig.stop();
+    var jar: MdCutJar = .{ .conn = rig.client.pool.idle.items[0].conn, .io = rig.threaded.io() };
+    rig.client.options.cookie_jar = .{ .ctx = &jar, .write_cookies = MdCutJar.write, .store = MdCutJar.store };
+    var body: std.Io.Reader = .fixed("abc");
+    var res = try rig.client.request(.put, rig.url, .{ .body_stream = .{ .reader = &body, .length = 3 } });
+    defer res.deinit();
+    try testing.expectEqual(201, res.status);
+}
+
+/// A body that ends its connection's sending half when it is first asked for.
+const MdCut = struct {
+    conn: *Client.Conn,
+    io: std.Io,
+    interface: std.Io.Reader,
+    cut: bool = false,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const c: *MdCut = @alignCast(@fieldParentPtr("interface", r));
+        if (!c.cut) {
+            // The head is out; nothing after it will be.
+            c.conn.sw.interface.flush() catch return error.ReadFailed;
+            c.conn.stream.shutdown(c.io, .send) catch return error.ReadFailed;
+            c.cut = true;
+        }
+        var part: [512]u8 = @splat('b');
+        return w.write(limit.slice(&part));
+    }
+};
+
+test "pooled connection: a 408 that comes while a streamed body is sent is its answer" {
+    var rig: MdAgainRig = undefined;
+    try rig.start(md_408, false);
+    defer rig.stop();
+    var buf: [16]u8 = undefined;
+    var body: MdCut = .{ .conn = rig.client.pool.idle.items[0].conn, .io = rig.threaded.io(), .interface = .{ .vtable = &.{ .stream = MdCut.stream }, .buffer = &buf, .seek = 0, .end = 0 } };
+    var res = try rig.client.request(.put, rig.url, .{ .body_stream = .{ .reader = &body.interface, .length = 100_000 } });
+    defer res.deinit();
+    try testing.expectEqual(408, res.status);
+}
+
+test "upload: splat octets are counted against the declared length, and all written" {
+    var wire: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&wire);
+    var buf: [8]u8 = undefined;
+    var d: Upload.Declared = .{ .out = &out, .left = 40, .interface = .{ .vtable = &Upload.Declared.vtable, .buffer = &buf } };
+    const w = &d.interface;
+    try w.splatByteAll('x', 30);
+    try w.flush();
+    try testing.expectEqual(30, out.buffered().len);
+    try testing.expectEqual(10, d.left);
+    const more = w.splatByteAll('y', 20);
+    try testing.expectError(error.WriteFailed, if (more) |_| w.flush() else |e| e);
+    try testing.expect(out.buffered().len <= 40);
+}
+
+test "a response given up with its body still to come is not pooled" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 0, "");
+    defer rig.stop();
+    var res = try rig.client.request(.get, rig.url, .{});
+    res.deinit();
+    try testing.expectEqual(0, rig.client.pool.idle.items.len);
+}
+
+test "addresses: without concurrency the connect runs on the calling thread" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    var peer: MdH1 = .{ .io = io, .listener = &listener, .answer = md_ok };
+    const thread = try std.Thread.spawn(.{}, MdH1.run, .{&peer});
+    var client = Client.init(io, testing.allocator, .{ .connect_timeout_ms = 5000 });
+    defer {
+        client.deinit();
+        releaseCancelPeer(io, &peer.stop, &peer.accepted, listener.socket.address.getPort());
+        thread.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try wave4Url(&url_buf, listener.socket.address.getPort());
+    var res = try client.request(.get, url, .{ .addresses = &.{.{ .ip4 = .loopback(0) }} });
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
 }

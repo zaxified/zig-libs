@@ -114,6 +114,20 @@ pub const BindError = error{
     Unexpected,
 };
 
+/// What `adopt` can say.
+pub const AdoptError = error{
+    /// No socket, or not one of UDP over IPv4 or IPv6.
+    NotUdpSocket,
+    /// It has no port yet: `bind` it first.
+    NotBound,
+    /// It has a peer (`connect(2)`), so it reaches nobody else.
+    Connected,
+    /// The kernel refused one of the options.
+    OptionUnsupported,
+    SystemResources,
+    Unexpected,
+};
+
 pub const SendError = error{
     AccessDenied,
     AddressFamilyMismatch,
@@ -128,6 +142,8 @@ pub const SendError = error{
     /// A connected socket only: the peer answered an earlier datagram with
     /// ICMP port unreachable.
     ConnectionRefused,
+    /// A connected socket only: ICMP protocol unreachable or parameter problem.
+    ProtocolError,
     /// Destination port 0, or EINVAL or EIO from the kernel to a plain message.
     Rejected,
     Unexpected,
@@ -141,9 +157,15 @@ pub const TrySendError = SendError || error{
 };
 
 pub const ReceiveError = net.Socket.ReceiveTimeoutError || error{
-    /// A socket that was connected when wrapped, as in `SendError`. One
-    /// connected afterwards reports it as `Unexpected`.
+    /// A socket that was connected when wrapped, as in `SendError`: what an
+    /// ICMP message said about an earlier datagram, once. So are the three
+    /// below, `MessageOversize` (the path's MTU) and `NetworkDown`. A socket
+    /// connected after `wrap` reports them as `Unexpected`.
     ConnectionRefused,
+    AccessDenied,
+    HostUnreachable,
+    NetworkUnreachable,
+    ProtocolError,
 };
 
 /// What `tryReceive` can say: one that waits for nothing cannot time out or be
@@ -156,8 +178,13 @@ pub const TryReceiveError = DrainError || error{
 const DrainError = error{
     SystemResources,
     NetworkDown,
-    /// As in `ReceiveError`.
+    /// These are as in `ReceiveError`.
     ConnectionRefused,
+    AccessDenied,
+    HostUnreachable,
+    NetworkUnreachable,
+    MessageOversize,
+    ProtocolError,
     Unexpected,
 };
 
@@ -169,6 +196,10 @@ pub const TakeErrorsError = error{
     SystemResources,
     Unexpected,
 };
+
+/// Test seam (`Socket.receive_fault`): after `after` receive system calls, the
+/// next `count` answer `errno` without being made.
+pub const ReceiveFault = struct { errno: linux.E, after: u8 = 0, count: u16 = 1 };
 
 /// What `sendMany` and `trySendMany` did.
 pub const Sent = struct {
@@ -259,10 +290,14 @@ pub const Socket = struct {
     errors: bool = false,
     /// `Options.tx_timestamps`.
     stamps: bool = false,
+    /// What `adopt` found in `IP_TOS` and `IPV6_TCLASS`; sent beside each ECN mark.
+    dscp: control.Dscp = .{},
     /// Test seam: the errno the next `report_faults` send calls answer, as a
     /// pending ICMP report does.
     report_fault: if (builtin.is_test) linux.E else void = if (builtin.is_test) .CONNREFUSED else {},
     report_faults: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
+    /// Test seam: for `recvmmsg` and the `recvmsg` of the error queue.
+    receive_fault: if (builtin.is_test) ?*ReceiveFault else void = if (builtin.is_test) null else {},
     /// Test seam: the errno every GSO `sendmsg` answers instead of sending.
     gso_fault: if (builtin.is_test) ?linux.E else void = if (builtin.is_test) null else {},
     /// Test seam: how many `sendmsg` calls answer EAGAIN first.
@@ -277,6 +312,18 @@ pub const Socket = struct {
 
     fn controlRoom(s: *const Socket) usize {
         return if (builtin.is_test) s.control_cap else control.receive_control_len;
+    }
+
+    fn injected(s: *const Socket) ?linux.E {
+        if (builtin.is_test) if (s.receive_fault) |f| {
+            if (f.after != 0) {
+                f.after -= 1;
+            } else if (f.count != 0) {
+                f.count -= 1;
+                return f.errno;
+            }
+        };
+        return null;
     }
 
     /// The bound address, with the port the kernel chose when 0 was asked.
@@ -330,8 +377,36 @@ pub const Socket = struct {
         if (opts.reuse_port) try setOption(fd, linux.SOL.SOCKET, linux.SO.REUSEPORT, 1);
         const v6 = family == linux.AF.INET6;
         if (v6) if (opts.ip6_only) |only| try setOption(fd, linux.SOL.IPV6, linux.IPV6.V6ONLY, @intFromBool(only));
-        // The IPv4 options go on an IPv6 socket too: they govern the v4-mapped
-        // half of a dual stack.
+        const extras = try configure(fd, v6, opts);
+
+        var storage: SockAddr = undefined;
+        var len = storage.set(addr);
+        switch (linux.errno(linux.bind(fd, &storage.any, len))) {
+            .SUCCESS => {},
+            .ACCES, .PERM => return error.AccessDenied,
+            .ADDRINUSE => return error.AddressInUse,
+            .ADDRNOTAVAIL, .NODEV => return error.AddressUnavailable,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        len = @sizeOf(SockAddr);
+        if (linux.errno(linux.getsockname(fd, &storage.any, &len)) != .SUCCESS) return error.Unexpected;
+        return .{
+            .net = .{ .handle = fd, .address = storage.get() },
+            .gso = opts.gso and hasSegment(fd),
+            .gro = extras.gro,
+            .drop_counter = extras.drop_counter,
+            .syscalls = true,
+            // `std.Io.Threaded` has no name for an ICMP refusal.
+            .own_wait = opts.recv_errors or opts.tx_timestamps,
+            .errors = opts.recv_errors,
+            .stamps = opts.tx_timestamps,
+        };
+    }
+
+    /// The options of `opts` that do not have to precede `bind`. `v6`: the socket is of family IPv6.
+    fn configure(fd: linux.fd_t, v6: bool, opts: Options) error{OptionUnsupported}!struct { drop_counter: bool, gro: bool } {
         if (opts.pktinfo) {
             try setOption(fd, linux.SOL.IP, linux.IP.PKTINFO, 1);
             if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVPKTINFO, 1);
@@ -363,31 +438,84 @@ pub const Socket = struct {
         // A kernel without GRO just receives one datagram at a time.
         var gro = false;
         if (opts.gro) gro = if (setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 1)) |_| true else |_| false;
+        return .{ .drop_counter = drop_counter, .gro = gro };
+    }
 
+    /// A UDP socket somebody else made and bound (socket activation, another network namespace, options
+    /// that need a privilege the program has given up), made ready as `bind` would have: `opts` are set on it,
+    /// but for `reuse_port` and `ip6_only`, which only `bind` time can set and which are ignored. Also cleared, when
+    /// `opts` does not ask for them: the error queue, the kernel's timestamps and `UDP_SEGMENT`, and `UDP_GRO`
+    /// without `gro`. Other options stay (`SO_MARK`, `SO_BINDTODEVICE`, filters); one that adds control messages
+    /// to what is received can truncate them. The DSCP in `IP_TOS` / `IPV6_TCLASS` is read once, here, and kept
+    /// on what is sent with an ECN mark. A receive or send buffer that is larger than `opts` would make it
+    /// stays as it is. The socket stays the caller's to close, also after an error,
+    /// by which time some options may be set. To change nothing: `wrap`.
+    pub fn adopt(fd: linux.fd_t, opts: Options) AdoptError!Socket {
+        const type_ = getOption(fd, linux.SOL.SOCKET, linux.SO.TYPE) orelse return error.NotUdpSocket;
+        const family = getOption(fd, linux.SOL.SOCKET, linux.SO.DOMAIN) orelse return error.NotUdpSocket;
+        const protocol = getOption(fd, linux.SOL.SOCKET, linux.SO.PROTOCOL) orelse return error.NotUdpSocket;
+        if (type_ != linux.SOCK.DGRAM or protocol != linux.IPPROTO.UDP or
+            (family != linux.AF.INET and family != linux.AF.INET6)) return error.NotUdpSocket;
         var storage: SockAddr = undefined;
-        var len = storage.set(addr);
-        switch (linux.errno(linux.bind(fd, &storage.any, len))) {
-            .SUCCESS => {},
-            .ACCES, .PERM => return error.AccessDenied,
-            .ADDRINUSE => return error.AddressInUse,
-            .ADDRNOTAVAIL, .NODEV => return error.AddressUnavailable,
-            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
-            .NOMEM => return error.SystemResources,
+        var len: linux.socklen_t = @sizeOf(SockAddr);
+        switch (linux.errno(linux.getpeername(fd, &storage.any, &len))) {
+            .SUCCESS => return error.Connected,
+            .NOTCONN => {},
+            .NOBUFS, .NOMEM => return error.SystemResources,
             else => return error.Unexpected,
         }
         len = @sizeOf(SockAddr);
         if (linux.errno(linux.getsockname(fd, &storage.any, &len)) != .SUCCESS) return error.Unexpected;
+        const address_ = storage.get();
+        if (address_.getPort() == 0) return error.NotBound;
+        const v6 = family == linux.AF.INET6;
+        // Before `configure`, which turns on what is asked for.
+        if (!opts.recv_errors) {
+            try setOption(fd, linux.SOL.IP, linux.IP.RECVERR, 0);
+            if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVERR, 0);
+        }
+        if (!opts.tx_timestamps and !opts.rx_hardware_timestamps)
+            try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, 0);
+        if (!opts.timestamps) try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, 0);
+        // A kernel without them has nothing to clear.
+        _ = setOption(fd, linux.IPPROTO.UDP, linux.UDP.SEGMENT, 0) catch {};
+        if (!opts.gro) _ = setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 0) catch {};
+        var rest = opts;
+        rest.recv_buffer = null;
+        rest.send_buffer = null;
+        const extras = try configure(fd, v6, rest);
+        if (opts.recv_buffer) |n| try growBuffer(fd, v6, linux.SO.RCVBUF, n);
+        if (opts.send_buffer) |n| try growBuffer(fd, v6, linux.SO.SNDBUF, n);
         return .{
-            .net = .{ .handle = fd, .address = storage.get() },
+            .dscp = .{
+                .ip4 = @truncate((getOption(fd, linux.SOL.IP, linux.IP.TOS) orelse 0) >> 2),
+                .ip6 = if (v6) @truncate((getOption(fd, linux.SOL.IPV6, linux.IPV6.TCLASS) orelse 0) >> 2) else 0,
+            },
+            .net = .{ .handle = fd, .address = address_ },
             .gso = opts.gso and hasSegment(fd),
-            .gro = gro,
-            .drop_counter = drop_counter,
+            .gro = extras.gro,
+            .drop_counter = extras.drop_counter,
             .syscalls = true,
-            // `std.Io.Threaded` has no name for an ICMP refusal.
-            .own_wait = opts.recv_errors or opts.tx_timestamps,
+            .own_wait = opts.recv_errors or opts.tx_timestamps or needsOwnWait(fd),
             .errors = opts.recv_errors,
             .stamps = opts.tx_timestamps,
         };
+    }
+
+    /// Sets a buffer size unless the socket has more already: the kernel caps what is asked at
+    /// `rmem_max` / `wmem_max`, which would shrink a buffer that was forced past it with privilege. What
+    /// would be granted is asked of a socket made for the question.
+    fn growBuffer(fd: linux.fd_t, v6: bool, name: u32, n: u32) error{OptionUnsupported}!void {
+        const rc = linux.socket(if (v6) linux.AF.INET6 else linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) == .SUCCESS) {
+            const probe: linux.fd_t = @intCast(rc);
+            defer _ = linux.close(probe);
+            try setOption(probe, linux.SOL.SOCKET, name, n);
+            const granted = getOption(probe, linux.SOL.SOCKET, name);
+            const has = getOption(fd, linux.SOL.SOCKET, name);
+            if (granted != null and has != null and has.? >= granted.?) return;
+        }
+        try setOption(fd, linux.SOL.SOCKET, name, n);
     }
 
     pub fn close(s: *const Socket, io: Io) void {
@@ -449,14 +577,17 @@ pub const Socket = struct {
     /// Takes what the error queue holds, oldest first, into the start of `out`,
     /// without waiting; empty when nothing is queued: error reports
     /// (`recv_errors`) and transmit timestamps (`tx_timestamps`). Call again
-    /// while `out` comes back full.
+    /// while `out` comes back full. A failure after entries were taken returns
+    /// them, not the error: as after a partial `trySendMany`, the next call
+    /// meets the cause if it is still there.
     pub fn takeQueued(s: *const Socket, out: []Queued) TakeErrorsError![]Queued {
         if (!s.syscalls) return error.OptionUnsupported;
         var n: usize = 0;
         // Bounded: an entry that is neither takes a turn and no slot.
         var turns: usize = out.len +| 8;
         while (n < out.len and turns != 0) : (turns -= 1) {
-            switch (try s.dequeue()) {
+            const next = s.dequeue() catch |err| if (n != 0) break else return err;
+            switch (next) {
                 .empty => break,
                 .skipped => {},
                 .entry => |entry| {
@@ -475,7 +606,8 @@ pub const Socket = struct {
         var n: usize = 0;
         var turns: usize = out.len +| batch_max;
         while (n < out.len and turns != 0) : (turns -= 1) {
-            switch (try s.dequeue()) {
+            const next = s.dequeue() catch |err| if (n != 0) break else return err;
+            switch (next) {
                 .empty => break,
                 .skipped => {},
                 .entry => |entry| switch (entry) {
@@ -502,8 +634,9 @@ pub const Socket = struct {
             .controllen = ancillary.len,
             .flags = 0,
         };
-        const rc = linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
-        switch (linux.errno(rc)) {
+        const e = s.injected() orelse
+            linux.errno(linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT));
+        switch (e) {
             .SUCCESS => {},
             .INTR => return .skipped,
             .AGAIN => return .empty,
@@ -590,8 +723,9 @@ pub const Socket = struct {
         // `recv_errors`: an ICMP report fails one receive and is in the queue.
         var reports: u8 = 8;
         while (true) {
-            const rc = linux.recvmmsg(s.net.handle, &headers, @intCast(count), linux.MSG.DONTWAIT, null);
-            const e = linux.errno(rc);
+            const forced = s.injected();
+            const rc = if (forced == null) linux.recvmmsg(s.net.handle, &headers, @intCast(count), linux.MSG.DONTWAIT, null) else 0;
+            const e = forced orelse linux.errno(rc);
             if (s.errors and reportedErrno(e)) {
                 if (reports == 0) return 0;
                 reports -= 1;
@@ -613,7 +747,14 @@ pub const Socket = struct {
                 },
                 .INTR => continue,
                 .AGAIN => return 0,
+                // Without `recv_errors` a connected socket meets an ICMP report
+                // here (ip(7), udp(7)).
                 .CONNREFUSED => return error.ConnectionRefused,
+                .ACCES => return error.AccessDenied,
+                .HOSTUNREACH, .HOSTDOWN => return error.HostUnreachable,
+                .NETUNREACH, .NONET => return error.NetworkUnreachable,
+                .MSGSIZE => return error.MessageOversize,
+                .NOPROTOOPT, .PROTO => return error.ProtocolError,
                 .NOBUFS, .NOMEM => return error.SystemResources,
                 .NETDOWN => return error.NetworkDown,
                 else => return error.Unexpected,
@@ -775,7 +916,7 @@ pub const Socket = struct {
                     break;
                 };
                 // A control buffer is a multiple of the alignment long.
-                const ancillary = control.encodeControl(@alignCast(&buffers[n]), m) catch |err| {
+                const ancillary = control.encodeControl(@alignCast(&buffers[n]), s.marked(m)) catch |err| {
                     refused = err;
                     break;
                 };
@@ -837,6 +978,13 @@ pub const Socket = struct {
         return .{ .count = done };
     }
 
+    /// `m` with the socket's DSCP, where it names none.
+    fn marked(s: *const Socket, m: Outgoing) Outgoing {
+        var out = m;
+        if (out.dscp.ip4 == 0 and out.dscp.ip6 == 0) out.dscp = s.dscp;
+        return out;
+    }
+
     /// Whether `m` is one `sendmsg`: no segments, or segments GSO takes.
     fn whole(s: *const Socket, m: Outgoing) bool {
         const size: usize = m.segment_size;
@@ -848,7 +996,7 @@ pub const Socket = struct {
     /// One `sendmsg`; the errno, never EINTR.
     fn sendOne(s: *Socket, m: Outgoing) control.EncodeError!linux.E {
         var buffer: control.SendControl align(linux.cmsg_align) = undefined;
-        const ancillary = try control.encodeControl(&buffer, m);
+        const ancillary = try control.encodeControl(&buffer, s.marked(m));
         const segmented = m.segment_size != 0 and m.data.len > m.segment_size;
         var name: SockAddr = undefined;
         var vector: std.posix.iovec_const = .{ .base = m.data.ptr, .len = m.data.len };
@@ -885,7 +1033,7 @@ pub const Socket = struct {
         var one = m;
         one.segment_size = 0;
         var buffer: control.SendControl align(linux.cmsg_align) = undefined;
-        const ancillary = try control.encodeControl(&buffer, one);
+        const ancillary = try control.encodeControl(&buffer, s.marked(one));
         var name: SockAddr = undefined;
         const name_len = name.set(m.to.*);
         var headers: [batch_max]linux.mmsghdr = undefined;
@@ -1092,6 +1240,7 @@ fn sendErrno(e: linux.E) SendError {
         .NETUNREACH, .NONET, .NODEV => error.NetworkUnreachable,
         .HOSTUNREACH, .HOSTDOWN => error.HostUnreachable,
         .CONNREFUSED => error.ConnectionRefused,
+        .NOPROTOOPT, .PROTO => error.ProtocolError,
         .NOBUFS, .NOMEM => error.SystemResources,
         .INVAL, .IO => error.Rejected,
         else => error.Unexpected,

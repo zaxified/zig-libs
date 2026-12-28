@@ -127,6 +127,10 @@ pub const Call = struct {
     trailers: []const Field = &.{},
     /// Not sent before this is true.
     go: bool = true,
+    /// Not the request, but so many octets of a head of 15,800, and nothing more.
+    half: usize = 0,
+    /// Datagrams of 1000 octets, once the head of the answer is there.
+    datagrams: usize = 0,
     /// The end of the request is held back.
     hold_end: bool = false,
     /// How many octets of the answer it takes; the rest stays where it is.
@@ -168,14 +172,19 @@ pub const Visit = struct {
     tls: *const tlsclient.quic.Options = &client_tls,
     config: ?*const quic.connection.Config = null,
     limits: session.Limits = .{},
+    /// Of NEW_TOKEN from an earlier connection (`Client.token`).
+    token: []const u8 = "",
     /// Stays when all calls are over, until `Client.leave`.
     stay: bool = false,
+    /// Closes the connection now, whatever is open. Under the lock.
+    quits: bool = false,
     /// Unidirectional streams of a reserved type to open once the first call is over, as many as the server
     /// gives credit for at a time.
     grease: u32 = 0,
     /// `.ends`: type, a few octets and the FIN. `.goes_on`: the same without the FIN. `.no_type`: the first octet
-    /// of a type of eight, so that the server waits for the rest and can refuse nothing.
-    grease_kind: enum { ends, goes_on, no_type } = .ends,
+    /// of a type of eight, so that the server waits for the rest and can refuse nothing. `.second_control`: not of a reserved
+    /// type, but another control stream, for which the server closes (RFC 9114 section 6.2.1).
+    grease_kind: enum { ends, goes_on, no_type, second_control } = .ends,
     /// How many are open or were. Under the lock.
     greased: u32 = 0,
     /// Octets of all streams that are out, at its last turn. Under the lock.
@@ -196,7 +205,7 @@ pub const Visit = struct {
 
     fn start(t: *Group.Task, w: *Group.Worker) void {
         const v: *Visit = @fieldParentPtr("task", t);
-        w.connect(.{ .remote = v.remote, .tls = v.tls, .config = v.config }, v) catch v.state.store(.refused, .release);
+        w.connect(.{ .remote = v.remote, .tls = v.tls, .config = v.config, .token = v.token }, v) catch v.state.store(.refused, .release);
     }
 
     pub fn over(v: *const Visit) bool {
@@ -230,6 +239,10 @@ const App = struct {
     }
 
     pub fn notice(a: *App, s: *Conn, _: *quic.Connection, n: quic.connection.Notice) void {
+        if (n == .new_token) {
+            @memcpy(a.client.token[0..n.new_token.len], n.new_token);
+            a.client.token_len.store(@intCast(n.new_token.len), .release);
+        }
         if (n != .connected) return;
         a.client.lock.lockUncancelable(io);
         defer a.client.lock.unlock(io);
@@ -247,6 +260,7 @@ const App = struct {
     }
 
     pub fn drive(a: *App, s: *Conn, _: *quic.Connection, now: quic.Instant) quicio.Turn {
+        if (a.client.frozen.load(.acquire)) _ = a.client.stood.fetchAdd(1, .release);
         while (a.client.frozen.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
         a.client.lock.lockUncancelable(io);
         defer a.client.lock.unlock(io);
@@ -270,6 +284,10 @@ const App = struct {
         const done = for (v.calls) |*c| {
             if (c.end == .open) break false;
         } else true;
+        if (v.quits) {
+            s.h3.close(&s.carrier, code.no_error);
+            return .again;
+        }
         if (done and !v.stay) if (v.kept == null or v.kept.?.ticket_len != 0) {
             s.h3.close(&s.carrier, code.no_error);
             return .again;
@@ -339,7 +357,11 @@ const App = struct {
         if (v.greased == v.grease or v.calls[0].end == .open) return false;
         const id = s.carrier.openStream(.uni) catch return false;
         // 0x21 is the first reserved type (RFC 9114 section 6.2.3).
-        const octets = if (v.grease_kind == .no_type) "\xc0" else "\x21grease";
+        const octets: []const u8 = switch (v.grease_kind) {
+            .no_type => "\xc0",
+            .second_control => "\x00",
+            .ends, .goes_on => "\x21grease",
+        };
         const n = s.carrier.write(id, octets) catch |err| std.debug.panic("client: {t}", .{err});
         std.debug.assert(n == octets.len);
         if (v.grease_kind == .ends) s.carrier.finish(id) catch |err| std.debug.panic("client: {t}", .{err});
@@ -357,6 +379,15 @@ const App = struct {
             if (!c.go or c.end != .open) return false;
             // A tunnel is asked for when the server has said that it has them.
             if (std.mem.eql(u8, c.fields[1].name, ":protocol") and s.h3.offersConnect() == null) return false;
+            if (c.half != 0) {
+                const id = q.openStream(.bidi) catch return false;
+                // HEADERS, and its length.
+                const head = "\x01\x7d\xb8" ++ comptime &@as([15_800:0]u8, @splat(0));
+                _ = q.write(id, head[0..c.half]) catch |err| std.debug.panic("client: {t}", .{err});
+                c.id = id;
+                c.sent_end = true;
+                return true;
+            }
             c.early = q.earlyData();
             c.id = s.h3.request(q, c.fields, bare, now) catch |err| switch (err) {
                 error.StreamLimit => return false,
@@ -384,6 +415,11 @@ const App = struct {
             c.end = .reset;
             c.sent_end = true;
             return true;
+        }
+        while (c.datagrams != 0 and c.text.items.len != 0) {
+            s.h3.sendDatagram(q, id, &@as([1000]u8, @splat('d'))) catch break;
+            c.datagrams -= 1;
+            any = true;
         }
         while (!c.sent_end) {
             var buf: [8192]u8 = undefined;
@@ -418,6 +454,11 @@ pub const Client = struct {
     lock: Io.Mutex = .init,
     /// Its worker stands still: nothing is sent and nothing read.
     frozen: std.atomic.Value(bool) = .init(false),
+    /// How often it has come to a stand.
+    stood: std.atomic.Value(u32) = .init(0),
+    /// The last one a server gave for the next visit. Once: nobody reads it while another comes.
+    token: [128]u8 = undefined,
+    token_len: std.atomic.Value(u32) = .init(0),
     apps: [1]App = undefined,
     group: Group = undefined,
 
@@ -460,6 +501,14 @@ pub const Client = struct {
         c.change(v, {}, struct {
             fn f(_: void, x: *Visit) void {
                 x.stay = false;
+            }
+        }.f);
+    }
+
+    pub fn quit(c: *Client, v: *Visit) void {
+        c.change(v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                x.quits = true;
             }
         }.f);
     }

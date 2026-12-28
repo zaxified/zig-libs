@@ -323,3 +323,41 @@ pub const Session = struct {
         s.conn.close() catch {};
     }
 };
+
+/// A session with no connection behind it: what `destroy` and the relay need.
+fn bareSession(gpa: std.mem.Allocator, io: std.Io) !*Session {
+    const s = try gpa.create(Session);
+    s.* = .{
+        .gpa = gpa,
+        .io = io,
+        .cfg = undefined,
+        .csprng = std.Random.DefaultCsprng.init(@splat(0)),
+        .in_buf = try gpa.alloc(u8, 1),
+        .out_buf = try gpa.alloc(u8, 1),
+        .joiner = try gpa.alloc(u8, 1),
+    };
+    return s;
+}
+
+test "TLS session: what the reader adds while a send waits has a limit" {
+    const s = try bareSession(std.testing.allocator, std.testing.io);
+    defer s.destroy();
+    s.writing = true;
+    var one: [1]u8 = undefined;
+    s.relay = .{ .vtable = &.{ .drain = Session.relayDrain, .flush = Session.relayFlush }, .buffer = &one };
+    try s.queue.appendNTimes(s.gpa, 0, Session.queue_max);
+    // At the limit a record is still taken, over it none.
+    try s.relay.writeByte(1);
+    try s.relay.flush();
+    try std.testing.expectEqual(Session.queue_max + 1, s.queue.items.len);
+    try s.relay.writeByte(2);
+    try std.testing.expectError(error.WriteFailed, s.relay.flush());
+    try std.testing.expectEqual(Session.queue_max + 1, s.queue.items.len);
+}
+
+test "TLS session: the list of a send that failed is freed with the connection" {
+    const s = try bareSession(std.testing.allocator, std.testing.io);
+    errdefer s.destroy();
+    try s.batch.ensureTotalCapacity(s.gpa, 100);
+    s.destroy(); // the testing allocator sees what stays
+}

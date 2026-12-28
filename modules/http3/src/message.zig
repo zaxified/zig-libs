@@ -37,45 +37,46 @@ pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
     for (fields) |f| {
         if (f.name.len == 0) return error.Malformed;
         if (!validValue(f.value)) return error.Malformed;
+        const known: Known = .of(f.name);
         if (f.name[0] == ':') {
             // Pseudo-header fields come first, and trailers have none.
             if (regular or kind == .trailers) return error.Malformed;
             const slot: *?[]const u8 = if (kind == .response)
-                if (eql(f.name, ":status")) &status else return error.Malformed
-            else if (eql(f.name, ":method"))
-                &method
-            else if (eql(f.name, ":scheme"))
-                &scheme
-            else if (eql(f.name, ":path"))
-                &path
-            else if (eql(f.name, ":authority"))
-                &authority
-            else if (eql(f.name, ":protocol"))
-                &protocol
-            else
-                return error.Malformed;
+                if (known == .status) &status else return error.Malformed
+            else switch (known) {
+                .method => &method,
+                .scheme => &scheme,
+                .path => &path,
+                .authority => &authority,
+                .protocol => &protocol,
+                else => return error.Malformed,
+            };
             if (slot.* != null) return error.Malformed;
             slot.* = f.value;
             continue;
         }
         regular = true;
-        if (!validName(f.name) or connectionSpecific(f.name)) return error.Malformed;
-        if (eql(f.name, "te") and !(kind == .request and eql(f.value, "trailers"))) return error.Malformed;
-        if (kind == .trailers) {
+        switch (known) {
+            .none => if (!validName(f.name)) return error.Malformed,
+            .connection_specific => return error.Malformed,
+            .te => if (!(kind == .request and eql(f.value, "trailers"))) return error.Malformed,
             // Fields that frame a message or name its target have no place behind it (RFC 9110
             // section 6.5.1).
-            if (eql(f.name, "content-length") or eql(f.name, "host")) return error.Malformed;
-            continue;
-        }
-        if (eql(f.name, "content-length")) {
-            const n = decimal(f.value) orelse return error.Malformed;
-            if (m.content_length) |prev| if (prev != n) return error.Malformed;
-            m.content_length = n;
-        } else if (eql(f.name, "host")) {
-            if (host != null) return error.Malformed;
-            host = f.value;
-        } else if (eql(f.name, "priority")) {
-            if (priority.parse(f.value)) |p| m.priority = p;
+            .content_length => {
+                if (kind == .trailers) return error.Malformed;
+                const n = decimal(f.value) orelse return error.Malformed;
+                if (m.content_length) |prev| if (prev != n) return error.Malformed;
+                m.content_length = n;
+            },
+            .host => {
+                if (kind == .trailers or host != null) return error.Malformed;
+                host = f.value;
+            },
+            .priority => if (kind != .trailers) {
+                if (priority.parse(f.value)) |p| m.priority = p;
+            },
+            // They begin with a colon.
+            .status, .method, .scheme, .path, .authority, .protocol => unreachable,
         }
     }
     switch (kind) {
@@ -110,7 +111,7 @@ pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
             if (web and authority == null and host == null) return error.Malformed;
             if (p.len == 0) return error.Malformed;
             // No fragment either, as `http.h1.isValidRequestTarget` has it.
-            for (p) |c| if (c <= 0x20 or c >= 0x7f or c == '#') return error.Malformed;
+            if (any(outsidePath, p)) return error.Malformed;
             if (web and p[0] != '/' and !(m.method == .options and eql(p, "*"))) return error.Malformed;
         },
     }
@@ -121,42 +122,111 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn tokenChar(c: u8) bool {
-    return switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
-        else => false,
-    };
-}
+/// The names that mean something here.
+const Known = enum {
+    none,
+    status,
+    method,
+    scheme,
+    path,
+    authority,
+    protocol,
+    te,
+    host,
+    priority,
+    content_length,
+    connection_specific,
+
+    /// By the length first, so that a name is compared with four others at most.
+    fn of(name: []const u8) Known {
+        return switch (name.len) {
+            2 => if (is(name, "te")) .te else .none,
+            4 => if (is(name, "host")) .host else .none,
+            5 => if (is(name, ":path")) .path else .none,
+            7 => if (is(name, ":status")) .status else if (is(name, ":method")) .method else if (is(name, ":scheme")) .scheme else if (is(name, "upgrade")) .connection_specific else .none,
+            8 => if (is(name, "priority")) .priority else .none,
+            9 => if (is(name, ":protocol")) .protocol else .none,
+            10 => if (is(name, ":authority")) .authority else if (is(name, "connection") or is(name, "keep-alive")) .connection_specific else .none,
+            14 => if (is(name, "content-length")) .content_length else .none,
+            16 => if (is(name, "proxy-connection")) .connection_specific else .none,
+            17 => if (is(name, "transfer-encoding")) .connection_specific else .none,
+            else => .none,
+        };
+    }
+
+    /// `name` has the length of `known` already. Words of it, the last of which may overlap the one before.
+    inline fn is(name: []const u8, comptime known: []const u8) bool {
+        const Word = if (known.len >= 8) u64 else if (known.len >= 4) u32 else u16;
+        const n = @sizeOf(Word);
+        var differ: Word = 0;
+        comptime var at: usize = 0;
+        inline while (at < known.len) : (at += n) {
+            const from = comptime @min(at, known.len - n);
+            differ |= std.mem.readInt(Word, name[from..][0..n], .little) ^ comptime std.mem.readInt(Word, known[from..][0..n], .little);
+        }
+        return differ == 0;
+    }
+};
+
+/// What an octet may be part of.
+const Class = packed struct(u8) { token: bool, name: bool, unused: u6 = 0 };
+
+const classes: [256]Class = blk: {
+    var t: [256]Class = @splat(.{ .token = false, .name = false });
+    for ('0'..'9' + 1) |c| t[c] = .{ .token = true, .name = true };
+    for ('a'..'z' + 1) |c| t[c] = .{ .token = true, .name = true };
+    for ('A'..'Z' + 1) |c| t[c] = .{ .token = true, .name = false };
+    for ("!#$%&'*+-.^_`|~") |c| t[c] = .{ .token = true, .name = true };
+    break :blk t;
+};
 
 fn token(s: []const u8) bool {
     if (s.len == 0) return false;
-    for (s) |c| if (!tokenChar(c)) return false;
+    for (s) |c| if (!classes[c].token) return false;
     return true;
 }
 
 fn validName(s: []const u8) bool {
-    for (s) |c| if (!tokenChar(c) or std.ascii.isUpper(c)) return false;
+    for (s) |c| if (!classes[c].name) return false;
     return true;
+}
+
+/// Whether an octet of `s` is one `bad` finds. It looks at every octet, some of them twice.
+inline fn any(comptime bad: anytype, s: []const u8) bool {
+    inline for (.{ 16, 8, 4 }) |n| if (s.len >= n) {
+        var at: usize = 0;
+        while (at + n < s.len) : (at += n) if (bad(n, s[at..][0..n].*)) return true;
+        return bad(n, s[s.len - n ..][0..n].*);
+    };
+    for (s) |c| if (bad(1, [1]u8{c})) return true;
+    return false;
+}
+
+inline fn outsideValue(comptime n: usize, octets: @Vector(n, u8)) bool {
+    const V = @Vector(n, u8);
+    const control = (octets < @as(V, @splat(0x20))) & (octets != @as(V, @splat('\t')));
+    return @reduce(.Or, control | (octets == @as(V, @splat(0x7f))));
+}
+
+inline fn outsidePath(comptime n: usize, octets: @Vector(n, u8)) bool {
+    const V = @Vector(n, u8);
+    return @reduce(.Or, (octets <= @as(V, @splat(0x20))) | (octets >= @as(V, @splat(0x7f))) | (octets == @as(V, @splat('#'))));
+}
+
+inline fn outsideAuthority(comptime n: usize, octets: @Vector(n, u8)) bool {
+    const V = @Vector(n, u8);
+    const delimiter = (octets == @as(V, @splat('@'))) | (octets == @as(V, @splat('/'))) | (octets == @as(V, @splat('?')));
+    return outsidePath(n, octets) or @reduce(.Or, delimiter);
 }
 
 fn validValue(s: []const u8) bool {
-    for (s) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
     if (s.len == 0) return true;
     for ([_]u8{ s[0], s[s.len - 1] }) |c| if (c == ' ' or c == '\t') return false;
-    return true;
+    return !any(outsideValue, s);
 }
 
 fn validAuthority(s: []const u8) bool {
-    if (s.len == 0) return false;
-    for (s) |c| if (c <= 0x20 or c >= 0x7f or c == '@' or c == '/' or c == '?' or c == '#') return false;
-    return true;
-}
-
-fn connectionSpecific(name: []const u8) bool {
-    for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" }) |n| {
-        if (eql(name, n)) return true;
-    }
-    return false;
+    return s.len != 0 and !any(outsideAuthority, s);
 }
 
 fn decimal(s: []const u8) ?u64 {

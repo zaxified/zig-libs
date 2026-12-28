@@ -5,6 +5,81 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (security):** with `shared_port = false` and several workers, whoever saw a connection ID could end that connection. All workers
+  had one key for stateless resets, so a packet with the ID, sent to the port of another worker, was answered with the token that ends it. Each has a key of its own now,
+  derived by its index where the caller gives `endpoint.keys.reset`. Servers on one port, `http3.Server` among them, were not affected.
+- **2026-12-28** — **Fix:** connections have the whole of their share of a turn (`Options.share_ns`), also while datagrams keep arriving. It was
+  counted from the start of the turn, so a worker busy with new clients let one connection answer for each client it took in: under
+  load clients that had been accepted waited for seconds, and some gave up (`handshake_timeout`) without having heard anything.
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of any options and sockets of the caller, and of calls in any order
+  from the test and from the App's hooks (`sweep_test.zig`, `QUICIO_OPTIONS_FUZZ`, `QUICIO_CALLS_FUZZ`).
+- **2026-12-28** — **Fix** (in `Worker.move`, not yet released): what came together with the peer's close, and the App had not
+  read yet, was thrown away if the socket went in the same turn. After a move out of `App.stayed` a connection that did move
+  was still told that it had stayed.
+- **2026-12-27** — **Fix** (in `Worker.move`, not yet released): after a connection had come back to the socket before, a
+  worker that takes clients could end by an overflow, and one that does not could close a good connection. One that is
+  only asking at a socket that goes, and is proved at another, goes back there and is not closed. A socket of the
+  caller's given back does not add its old drops to `Stats.kernel_drops` again; `ip6_only` holds for one of the caller's
+  too; a client taken by an `App.incoming` that moves does not keep its place at a socket that has gone.
+- **2026-12-27** — **Fix** (in `Worker.move`, not yet released): an IPv6 worker asked to move to an IPv4 address was bound to
+  another one, or to all; a connection that a client had opened at the socket of a move was left without one when that
+  socket went, and is now closed and told; at a worker that takes clients a listener that had broken was not noticed
+  while the other socket went on hearing; `NonQuic.local` was a wildcard at a client on two sockets, and a client that
+  had moved to a wildcard answered from the kernel's choice of address, as did a worker on `::ffff:0.0.0.0`;
+  `sendNonQuic` refused an address that only the socket before can reach; `Stats.kernel_drops` could go back; `ip6_only`
+  was forgotten by a move from one address to all, or from IPv4; the close of a connection that the App had done with
+  was lost if its socket went before it left. A socket on the port of a wildcard one, or a wildcard on the port of
+  one that is there, is `InvalidSocket`: the two could not be told apart.
+- **2026-12-27** — a receive error that carries an ICMP report (new names in `udpio`) is counted and otherwise
+  ignored, as `ConnectionRefused` is.
+- **2026-12-27** — **ADDED:** `Options.share_ns`, how long a turn is at each kind of its work while there is more: 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidConfig`. Less is for a loop that
+  drives workers beside other work.
+- **2026-12-27** — **ADDED:** `Options.endpoint.ceiling`, for each worker: the most its connections may hold together (`quic.endpoint.Ceiling`). An App with a `pub fn ceiling(*App) *quic.endpoint.Ceiling.Shared` adds what it
+  holds for them itself; a `shared` in the options is `InvalidConfig`. `Stats.memory_held` (of now), `memory_refused`, `memory_closed`.
+
+- **2026-12-27** — `Stats.unproved_octets_received` and `unproved_octets_sent` (not yet released) count the headers of IP and UDP with an `unproved_factor` below 3, as the limit does.
+- **2026-12-26** — **ADDED:** `Group.setAddressCheck` and `Group.addressCheck`, from any thread while the group runs: when new clients have to prove their address, and how much goes there before. It begins
+  with `Options.endpoint.retry_from.handshakes` and `unproved_factor`; an `address_check` of the caller's in `Options.endpoint` is `InvalidConfig`.
+- **2026-12-26** — **ADDED:** `Stats.unproved_octets_received`, `unproved_octets_sent` and `retry_clients`.
+- **2026-12-26** — **Fix** (in `Worker.move`, not yet released): several moves in a row closed a connection that had a good
+  path; a failed move could leave one on a socket already closed, or send from another address than the App was told; a
+  worker that takes clients and had moved to a wildcard answered from the listener; a kept batch and the close of a
+  connection left from the wrong socket; a broken socket of a move ended a worker that takes clients; `App.stayed` could
+  be given a connection that was not open yet.
+- **2026-12-26** — **Fix:** one worker on a socket of the caller's with `SO_REUSEPORT` attached the steering filter to a port
+  it did not own, and connections of others stalled. It is attached only for several workers that share the port.
+- **2026-12-26** — **Fix:** packets of a worker's last turn were missing in `Stats`; one call of `stats` could show
+  `established` above `accepted`.
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the classifier of what is not QUIC is file-public for its fuzz
+  harness (`QUICIO_FUZZ`), and a private method was renamed for `check-hasdecl-pub`.
+- **2026-12-26** — **ADDED:** `Worker.move` with `Move`, `Moved` and `MoveError`: a client's connections go on from another
+  socket (a new local address, the kernel's choice, or one of the caller's); `App.stayed` with `StayError` hears of those
+  that could not.
+- **2026-12-26** — **BEHAVIOURAL** (only after `move`): `Wait.fds[0]` of `advance` and `Group.turn` is an `epoll` instance
+  over the sockets, no longer the socket.
+- **2026-12-26** — **ADDED:** `Group.initSockets` with `InitSocketsError`, over sockets the caller made and closes;
+  `App.nonQuic` with `NonQuic`, `Worker.sendNonQuic`, `SendError` and `Stats.non_quic` for datagrams on the port that are
+  not QUIC (RFC 9443; `Config.grease` has to be false then).
+- **2026-12-26** — **BREAKING** (only for code that reads `Options.address` as an `Address`): it is `?Address` and may be
+  left out; `init` without one is `InvalidConfig`. A literal compiles as before.
+- **2026-12-26** — **Fix:** calls that ended the program or read freed memory: `Worker.endpointStats` and `Worker.connect`
+  after the worker has left (now the last counts, and `Closing`), `Link.wakeOpaque(null)` (does nothing). `init` checks
+  the endpoint's configuration before it allocates by it (`max_connections` of 2^32-1 asked for 32 GB).
+- **2026-12-26** — **BEHAVIOURAL:** `start` after a `turn` is `AlreadyStarted`; `run`, `turn`, `post` and `stats` with a
+  worker that is not there, and `run` or `turn` beside a thread of `start`, panic with a message in every build mode.
+- **2026-12-26** — **ADDED:** `Stats` has `packets_sent`, `packets_received`, `packets_lost`, `octets_sent`, `octets_received`
+  (sums over all connections, closed ones too) and the endpoint's `accepted`, `established`, `token_clients`, `refusals`,
+  `retries`, `resets`, `bad_tokens`, `dropped_full`, readable from any thread.
+- **2026-12-26** — **BEHAVIOURAL:** the end of a group no longer waits for peers that have closed themselves, nor for connections whose
+  handshake is not done: those are told once. One client that had begun and gone away could hold a stop for all of `close_ns`.
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** tests of `Group.turn` with loops of the caller's, and README and SPEC about it
+  ("In a loop of your own", "In somebody else's loop"); the declarations are those of the test's App.
+- **2026-12-26** — **BREAKING** (only for code that names `quic.endpoint.Accept` as the type in `Decision`: it is `quicio.Accept` now) and **ADDED: `Group.turn`**, one turn of a worker that never blocks and says what to wait for (`Next`, `Wait`), for a loop
+  of the caller's that has other things to do as well; `Group.run` and the threads of `start` are built on it. `Group.end`. `Accept`
+  takes the place of `quic.endpoint.Accept` in `Decision` and has an `arg` for `App.open`; an App may declare `unopened`
+  (an accepted client got no connection) and `idle` (what it still waits for before its worker may leave). A literal
+  `.{ .accept = .{ .tls = … } }` compiles as before.
+- **2026-12-26** — **BEHAVIOURAL:** when a group ends, a worker calls `App.gone` for what is left before it runs the last tasks, not after.
 - **2026-12-25** — BEHAVIOURAL, by `quic`: a `Config.max_datagram` above the MTU does not fail the connection any more, the
   probes of that size are lost and it goes on with smaller ones. Tests with an MTU of 1500, 1228 and 1227 octets;
   `zig build interop-quicio` has a case in which the port of the client changes again and again.

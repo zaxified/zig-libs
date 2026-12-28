@@ -41,6 +41,7 @@ pub const recovery = @import("recovery.zig");
 pub const congestion = @import("congestion.zig");
 pub const ack_tracker = @import("ack_tracker.zig");
 pub const keys = @import("keys.zig");
+pub const qlog = @import("qlog.zig");
 pub const handshake = @import("handshake.zig");
 pub const connection = @import("connection.zig");
 pub const Connection = connection.Connection;
@@ -62,7 +63,7 @@ pub const Version = quic_crypto.Version;
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "QUIC (RFC 9000, 9001, 9002, 9369), client and server, without I/O — an endpoint for many connections with Retry, tokens, Version Negotiation and stateless resets; a connection with TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; no path migration yet.",
+    .doc = "QUIC (RFC 9000, 9001, 9002, 9369), client and server, without I/O — an endpoint for many connections with Retry, tokens, Version Negotiation and stateless resets; a connection with TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; the server follows a peer that moves, a client migrates on request; connection IDs of the caller's layout.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -107,6 +108,7 @@ test {
     _ = @import("params_test.zig");
     _ = @import("vectors_test.zig");
     _ = @import("buffers_test.zig");
+    _ = @import("burn_test.zig");
     _ = @import("streams_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("streams_fuzz_test.zig");
@@ -115,6 +117,9 @@ test {
     _ = handshake;
     _ = connection;
     _ = @import("connection_ids.zig");
+    _ = @import("datagram.zig");
+    _ = @import("qlog_test.zig");
+    _ = @import("connection_datagram_test.zig");
     _ = @import("handshake_test.zig");
     _ = @import("connection_test.zig");
     _ = @import("connection_unit_test.zig");
@@ -130,11 +135,14 @@ test {
     _ = @import("endpoint_parts_test.zig");
     _ = @import("endpoint_rules_test.zig");
     _ = @import("endpoint_paths_test.zig");
+    _ = @import("endpoint_ceiling_test.zig");
     _ = @import("endpoint_load_test.zig");
     _ = @import("endpoint_attack_test.zig");
     _ = @import("endpoint_fuzz_test.zig");
     _ = @import("endpoint_stackprobe_test.zig");
     _ = @import("sim/toy.zig");
+    _ = @import("sim/book.zig");
+    _ = @import("amplification_test.zig");
     _ = @import("sim/run_test.zig");
     _ = @import("sim/net_test.zig");
     _ = @import("sim/scripts_test.zig");

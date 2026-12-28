@@ -28,11 +28,22 @@ pub const Read = struct { value: u62, len: usize };
 /// Reads one integer from the start of `buf`.
 pub fn read(buf: []const u8) Error!Read {
     if (buf.len == 0) return error.Truncated;
-    const n = @as(usize, 1) << @intCast(buf[0] >> 6);
-    if (buf.len < n) return error.Truncated;
-    var v: u64 = buf[0] & 0x3f;
-    for (buf[1..n]) |b| v = v << 8 | b;
-    return .{ .value = @intCast(v), .len = n };
+    // One load for each width: this is run several times for every packet.
+    switch (@as(u2, @intCast(buf[0] >> 6))) {
+        0 => return .{ .value = buf[0], .len = 1 },
+        1 => {
+            if (buf.len < 2) return error.Truncated;
+            return .{ .value = std.mem.readInt(u16, buf[0..2], .big) & 0x3fff, .len = 2 };
+        },
+        2 => {
+            if (buf.len < 4) return error.Truncated;
+            return .{ .value = std.mem.readInt(u32, buf[0..4], .big) & 0x3fff_ffff, .len = 4 };
+        },
+        3 => {
+            if (buf.len < 8) return error.Truncated;
+            return .{ .value = @truncate(std.mem.readInt(u64, buf[0..8], .big)), .len = 8 };
+        },
+    }
 }
 
 /// Writes the shortest form of `v`; returns its length.
@@ -59,14 +70,13 @@ pub fn writeWidth(out: []u8, v: u62, width: usize) (WriteError || error{Unencoda
 
 /// `out.len` is 1, 2, 4 or 8 and `v` fits.
 fn put(out: []u8, v: u62) void {
-    var rest: u64 = v;
-    var i = out.len;
-    while (i > 0) {
-        i -= 1;
-        out[i] = @truncate(rest);
-        rest >>= 8;
+    switch (out.len) {
+        1 => out[0] = @intCast(v),
+        2 => std.mem.writeInt(u16, out[0..2], 0x4000 | @as(u16, @intCast(v)), .big),
+        4 => std.mem.writeInt(u32, out[0..4], 0x8000_0000 | @as(u32, @intCast(v)), .big),
+        8 => std.mem.writeInt(u64, out[0..8], 0xc000_0000_0000_0000 | @as(u64, v), .big),
+        else => unreachable, // unreachable: `write` and `writeWidth` pass no other width
     }
-    out[0] |= @as(u8, @intCast(std.math.log2_int(usize, out.len))) << 6;
 }
 
 const testing = std.testing;

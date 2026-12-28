@@ -305,3 +305,14 @@ test "decode: hardware receive time, and a transmit timestamp of either source" 
     n = put(&b, 0, linux.SOL.IP, linux.IP.RECVERR, &ee);
     try testing.expectEqual(null, control.decodeQueued(b[0..n]));
 }
+
+test "encode: a hardware transmit time is asked of the card too" {
+    if (builtin.cpu.arch.endian() != .little or @bitSizeOf(usize) != 64) return error.SkipZigTest;
+    var out: control.SendControl align(linux.cmsg_align) = undefined;
+    const to = ip4(.{ 10, 0, 0, 1 });
+    for ([_]bool{ false, true }) |hardware| {
+        const got = try control.encodeControl(&out, .{ .to = &to, .data = "x", .tx_timestamp = .{ .hardware = hardware } });
+        const want = control.sof.tx_software | if (hardware) control.sof.tx_hardware else 0;
+        try testing.expectEqual(want, std.mem.readInt(u32, got[16..][0..4], .little));
+    }
+}

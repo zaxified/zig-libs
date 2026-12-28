@@ -424,8 +424,10 @@ test "a client that asks and asks and reads nothing is not read any more, and lo
     var mine: std.ArrayList(u8) = .empty; // `wire` belongs to the other thread now
     defer mine.deinit(testing.allocator);
     std.mem.swap(std.ArrayList(u8), &mine, &r.wire);
-    const s = r.receiveUntilEnd(long);
-    asking.join();
-    try testing.expect((try s).right);
+    // The writer is waited for last: it stands while the server does, and the server
+    // may stand until its acks are read.
+    defer asking.join();
+    errdefer r.to_server.end(.cut);
+    try testing.expect((try r.receiveUntilEnd(long)).right);
     while (r.acks != asked) try r.receive();
 }

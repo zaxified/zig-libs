@@ -320,6 +320,11 @@ pub const Options = struct {
     /// stream may finish right after the first look, and then nothing but the
     /// next one ends the wait.
     idle: ?*std.atomic.Value(bool) = null,
+    /// Published by the connection: what it waits for, and how much of the
+    /// bodies has gone by. For a caller that bounds how long a client may take
+    /// and owns the clock and the transport, as `idle` is for one that stops
+    /// them. One per connection.
+    waits: ?*Waits = null,
     /// DoS-hardening limits; the defaults are safe for exposure.
     limits: Limits = .{},
     /// Per-request opt-in to the **incremental request body** (see the
@@ -341,11 +346,18 @@ pub const Options = struct {
     /// runs at HEADERS, whatever `stream_request` says): `req.reader()` yields
     /// the client's DATA as it arrives and ends at the client's END_STREAM
     /// (its half-close). The handler answers by setting the status (a 2xx
-    /// opens the tunnel; anything else refuses it) and flushing, then writes
+    /// opens the tunnel; anything else refuses it) and `ResponseWriter.commitHead`
+    /// (a `flush` with nothing written sends no head), then writes
     /// and flushes the tunnel's other direction; returning ends the stream
     /// (extended CONNECT is `websocket`, whatever this says). Full duplex is the
     /// handler's to run: with no `dispatcher` it owns the connection's task
     /// while the tunnel lives, so serve CONNECT from a dispatcher.
+    ///
+    /// Until the 2xx is out it is a request with a body, under every limit of one.
+    /// From then on none holds, as for a WebSocket: not `max_body_bytes`, no clock
+    /// of `Limits`, not `Dispatcher.stall_timeout_ms` for its reads. Nothing but the
+    /// PING after a read timeout (`Server.Options.read_timeout_ms`) bounds a quiet
+    /// one, so the handler has to, if it wants a bound.
     allow_connect: bool = false,
     /// Take WebSockets (RFC 8441): announce SETTINGS_ENABLE_CONNECT_PROTOCOL and
     /// hand a CONNECT with `:protocol: websocket` to the handler, at HEADERS, as
@@ -396,6 +408,56 @@ pub const Options = struct {
     /// Passed to `on_detached_idle`. Separate from `context`, which belongs
     /// to the handler.
     on_detached_idle_ctx: ?*anyopaque = null,
+};
+
+/// What a connection waits for (`Options.waits`). Written by the connection
+/// under its lock, with no order against anything else; to be read from any
+/// thread, at any time, by whoever measures how long a state has lasted. It is
+/// up to date whenever the connection waits for its client.
+pub const Waits = struct {
+    state: std.atomic.Value(State) = .init(.{}),
+    /// How often octets of the client were taken in. Wraps. While this stands
+    /// still nothing of what is above the transport came, not a frame's first
+    /// octet, and `Limits.body_timeout` cannot be judged.
+    heard: std.atomic.Value(u32) = .init(0),
+    /// Octets of request bodies that arrived (as they do, not frame by frame),
+    /// and of response bodies that went out within the client's credit, over all streams and without framing.
+    /// Both wrap. A client that has a response one octet at a time costs the
+    /// wire forty times as much, and shows here as what it is.
+    received: std.atomic.Value(usize) = .init(0),
+    sent: std.atomic.Value(usize) = .init(0),
+    /// How often a handler began to wait for credit. Wraps. A client that
+    /// grants a little at a time is met without `State.credit` as often as with
+    /// it; that this has changed since the last look says what goes on.
+    starved: std.atomic.Value(u32) = .init(0),
+
+    /// Several may be true at once, for different streams. `open` alone: a
+    /// handler works, or a request waits for one, and the client owes nothing.
+    /// None: the connection is idle.
+    pub const State = packed struct(u32) {
+        /// A stream is open.
+        open: bool = false,
+        /// A request's head has begun and is not whole, which holds up every
+        /// other stream as well (`h2.Connection.blockBegun`).
+        head: bool = false,
+        /// The body of a request has to go on arriving: a handler reads it, or it
+        /// is collected before the handler starts. Not a body whose handler does
+        /// something else, nor while our own window holds the client back.
+        body: bool = false,
+        /// A handler has octets to send and no credit for them.
+        credit: bool = false,
+        /// A response was left open (`ResponseWriter.detach`). What it waits
+        /// for, only its owner knows: it is in none of the above.
+        detached: bool = false,
+        /// The connection's task reads, or waits to. False while it sends, runs a
+        /// handler (without a dispatcher) or `Options.on_detached_idle`: what the
+        /// states above miss may then have arrived already.
+        reading: bool = false,
+        _: u2 = 0,
+        /// Changes when a head has become whole: a `head` seen twice with the
+        /// same number is the same head. Wraps.
+        heads: u24 = 0,
+    };
 };
 
 pub const Detached = mux.Detached;
@@ -462,14 +524,33 @@ pub const Limits = struct {
     max_unproductive_frames: u32 = 1024,
     /// How long a request whose body the server collects may bring no octet of
     /// it and not its end, waiting trailers included. Then its stream is reset
-    /// (CANCEL). The clock of `http3`'s `Limits.body_timeout`: a body that a
-    /// handler reads waits by the dispatcher's rules (`stall_timeout_ms`, or
-    /// the embedder's cancelation) instead. 0: for ever. In nanoseconds.
+    /// (CANCEL), and the connection goes on. The clock of `http3`'s
+    /// `Limits.body_timeout`: a body that a handler reads waits by the
+    /// dispatcher's rules (`stall_timeout_ms`, or the embedder's cancelation)
+    /// instead, unless there is a `body_rate`. 0: for ever, and no rate either.
+    /// In nanoseconds.
+    ///
+    /// The clock runs only while the peer is to blame: while the connection is
+    /// being read, and there is room for the body in the stream's window and in
+    /// the connection's. Without a dispatcher a handler keeps the connection
+    /// from being read, and the clocks of the others stand still meanwhile.
     ///
     /// This one and `unread_timeout` are looked at when the connection brings
     /// something. One that brings nothing at all is ended by the read timeout
     /// of its transport (`Server.Options.read_timeout_ms`), not by them.
     body_timeout: u64 = 60 * std.time.ns_per_s,
+    /// The least a body has to bring, in octets a second over a `body_timeout`:
+    /// one octet now and then is not enough any more. 0: it is.
+    ///
+    /// With a rate `body_timeout` is a window that is judged at its end: a body
+    /// that brought less than `body_rate` times its length is late, else the next
+    /// one begins. It holds as well for a body that a handler reads, whose clock
+    /// runs only while the handler waits for octets and none are here. Counted
+    /// are octets of the body as they arrive, those of a DATA frame that is not
+    /// whole included, padding not. Never for a tunnel. A long exchange in both
+    /// directions whose client is quiet for a while (gRPC) is a late body by this
+    /// rule: hence no rate unless one is set.
+    body_rate: u32 = 0,
     /// Octets of the bodies that handlers read, arrived and not taken yet, of
     /// all requests together, above which the client gets no more room on the
     /// connection. Null: no limit but the streams' own windows, so at most
@@ -494,6 +575,9 @@ pub const Limits = struct {
     /// `Options.unread_timeout`. 0: for ever. In nanoseconds.
     unread_timeout: u64 = 60 * std.time.ns_per_s,
 };
+
+/// Tests only: the clock of a connection without a dispatcher.
+pub var test_clock: ?std.Io = null;
 
 /// Serve HTTP/2 requests from `in`, responding on `out`, until the peer
 /// hangs up, sends GOAWAY (and all its streams finish), or a connection
@@ -656,6 +740,7 @@ const h2_detached = struct {
             error.WindowExhausted => return error.WouldBlock,
             else => return error.StreamGone,
         };
+        s.countSent(bytes.len);
         s.stageWire() catch return error.Overloaded;
     }
 
@@ -713,6 +798,11 @@ const Session = struct {
     conn_unsent: usize = 0,
     /// How often the connection's receive window was opened.
     opened: u32 = 0,
+    /// Requests that are collected before their handler starts and are not whole,
+    /// as `clocks` last counted them.
+    collecting: u32 = 0,
+    /// The connection's task is in a read, or about to be.
+    reading: bool = false,
     /// Request streams in flight, in arrival order (served in that order).
     ///
     /// A job STAYS here while its handler runs — the streaming surfaces need
@@ -796,12 +886,52 @@ const Session = struct {
         return if (s.opts.draining) |d| d.load(.monotonic) else false;
     }
 
-    /// Bring `Options.idle` up to date. **Caller holds the lock.** Called
-    /// wherever the set of open streams may have changed and the connection
-    /// task may be about to wait, or already waiting.
+    /// Bring `Options.idle` and `Options.waits` up to date. **Caller holds the
+    /// lock.** Called wherever the set of open streams, or what one of them waits
+    /// for, may have changed and the connection task may be about to wait, or
+    /// already waiting.
     pub fn publishIdle(s: *Session) void {
-        const flag = s.opts.idle orelse return;
-        flag.store(s.jobs.count() == 0 and s.detached.items.len == 0, .monotonic);
+        const none = s.jobs.count() == 0 and s.detached.items.len == 0;
+        if (s.opts.idle) |flag| flag.store(none, .monotonic);
+        const w = s.opts.waits orelse return;
+        w.state.store(.{
+            .open = !none,
+            .head = s.conn.blockBegun(),
+            .body = s.gate.awaiting_body + s.collecting != 0 and s.conn.conn_recv_window > 0,
+            .credit = s.gate.awaiting_credit != 0,
+            .detached = s.detached.items.len != 0,
+            .reading = s.reading,
+            .heads = @truncate(s.conn.blocks),
+        }, .monotonic);
+    }
+
+    /// `mux`: whether a handler's wait is to be published, or timed.
+    pub fn wantsWaits(s: *const Session) bool {
+        return s.opts.waits != null or s.opts.limits.body_rate != 0;
+    }
+
+    /// `mux`: the handler of `id` begins to wait for octets of its body, or
+    /// stops. **Caller holds the lock.**
+    pub fn awaitsBody(s: *Session, id: u31, begins: bool) void {
+        const job = s.jobs.getPtr(id) orelse return;
+        job.reads = begins;
+        if (begins) {
+            if (s.reading and job.runs == null and s.bodyIsDue(job)) job.runs = s.awake();
+        } else if (job.runs) |from| {
+            job.waited +|= s.awake() -| from;
+            job.runs = null;
+        }
+    }
+
+    /// `mux`: a handler begins to wait for credit. **Caller holds the lock.**
+    pub fn starves(s: *Session) void {
+        const w = s.opts.waits orelse return;
+        w.starved.store(w.starved.raw +% 1, .monotonic);
+    }
+
+    /// Octets of a response's body went out. **Caller holds the lock.**
+    fn countSent(s: *Session, n: usize) void {
+        if (s.opts.waits) |w| w.sent.store(w.sent.raw +% n, .monotonic);
     }
 
     fn run(s: *Session) void {
@@ -1227,6 +1357,7 @@ const Session = struct {
             s.gate.lock();
             defer s.unlockOwner();
             s.flushWire() catch return error.Closed;
+            s.startClocks();
         }
         _ = s.in.peekGreedy(1) catch return error.Closed; // EOF/timeout/reset
         s.gate.lock();
@@ -1234,6 +1365,8 @@ const Session = struct {
         // Runs before the unlock: whatever this batch carried (credit, DATA,
         // a reset) is visible to a woken worker the moment it holds the lock.
         defer s.gate.announce();
+        s.stopClocks();
+        if (s.opts.waits) |w| w.heard.store(w.heard.raw +% 1, .monotonic);
         const bytes = s.in.buffered();
         var chunk: []const u8 = bytes;
         s.in.toss(bytes.len);
@@ -1241,7 +1374,12 @@ const Session = struct {
             const res = s.conn.recv(chunk, &s.wire, &s.events);
             chunk = ""; // continuation rounds only drain the internal buffer
             s.processEvents();
+            s.countPartial();
             s.clocks();
+            // Before the handler of a stream that just arrived runs: with no
+            // dispatcher it runs on this task, and the loop's own publish is
+            // behind it.
+            s.publishIdle();
             // The octets of whatever was given up in this batch, by the peer or by
             // us, are room again (`aboveUnread`).
             _ = s.offerConn();
@@ -1282,10 +1420,6 @@ const Session = struct {
         };
         s.events.clearRetainingCapacity();
         s.checkCredit();
-        // Before the handler of a stream that just arrived runs: with no
-        // dispatcher it runs on this task, and the loop's own publish is
-        // behind it.
-        s.publishIdle();
     }
 
     fn onHeaders(s: *Session, hd: *@FieldType(h2.Event, "headers")) void {
@@ -1352,8 +1486,10 @@ const Session = struct {
     fn setPriority(s: *Session, job: *Job, p: rfc9218.Priority) void {
         s.gate.ordered = true;
         job.priority = p;
-        if (p.incremental) s.gate.turns += 1;
-        job.turn = if (p.incremental) s.gate.turns else job.id;
+        job.turn = job.id;
+        if (!p.incremental) return;
+        s.gate.turns += 1;
+        job.turn = s.gate.turns;
     }
 
     /// `mux`: whether the peer has room for DATA of `id` alone.
@@ -1410,21 +1546,39 @@ const Session = struct {
         const job = s.jobs.getPtr(d.stream_id) orelse {
             // Not ours to hold — a stream we reset, refused or already
             // finished. §6.9.1: account for it now or the shared window
-            // shrinks by that much for the rest of the connection.
-            const staged = s.dropRest(d);
+            // shrinks by that much for the rest of the connection. `pump`
+            // flushes what this stages.
+            s.dropRest(d);
             s.conn_unsent += d.data.len;
-            if (s.offerConn() or staged) s.flushWire() catch {};
+            _ = s.offerConn();
             return;
         };
+        s.countBody(job, d.data.len - job.begun);
+        job.begun = 0;
         s.conn_unsent += d.data.len;
         job.owed += d.data.len;
-        job.pieces +%= @intFromBool(d.data.len != 0);
         const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
         if (!whole) return s.malformed(d.stream_id);
         // Streaming is consumption-driven: `StreamBody` returns the stream's
         // credit when the handler actually takes the octets. Buffered is
         // arrival-driven (see above). Padding octets are the layer's own business.
         if (!job.streaming) s.credit(d.stream_id, d.data.len) else _ = s.offerConn();
+    }
+
+    fn countBody(s: *Session, job: *Job, n: usize) void {
+        job.arrived += n;
+        if (s.opts.waits) |w| w.received.store(w.received.raw +% n, .monotonic);
+    }
+
+    /// What is here of a DATA frame that is not whole: a large one of a slow
+    /// client takes longer than any clock. Its stream keeps the number: the codec
+    /// shows nothing of the frame's end once we have reset that stream, and the
+    /// next frame is another's.
+    fn countPartial(s: *Session) void {
+        const d = s.conn.dataBegun() orelse return;
+        const job = s.jobs.getPtr(d.stream_id) orelse return;
+        s.countBody(job, d.octets - job.begun);
+        job.begun = d.octets;
     }
 
     /// The request breaks the rules after its head: a stream error (§8.1.1). A
@@ -1443,15 +1597,13 @@ const Session = struct {
     /// Octets of a request whose response was left open: nobody reads them, and
     /// the stream's window is given back up to the body cap. (RST_STREAM, the
     /// only way to say that no more is wanted, ends the response as well.)
-    /// Returns whether a frame was staged.
-    fn dropRest(s: *Session, d: @FieldType(h2.Event, "data")) bool {
-        const open = s.openResponse(d.stream_id) orelse return false;
-        if (!s.restCounted(open, d.data.len, d.end_stream)) return true;
+    fn dropRest(s: *Session, d: @FieldType(h2.Event, "data")) void {
+        const open = s.openResponse(d.stream_id) orelse return;
+        if (!s.restCounted(open, d.data.len, d.end_stream)) return;
         const n = @min(d.data.len, open.allowed);
         open.allowed -= n;
         open.unsent += n;
-        if (!open.incomplete) return false;
-        return s.grantRest(open);
+        if (open.incomplete) _ = s.grantRest(open);
     }
 
     /// Holds what still comes to the declared length, as `mux` does while a
@@ -1471,7 +1623,6 @@ const Session = struct {
     fn resetOpen(s: *Session, open: *OpenResponse) void {
         const id = open.id;
         s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
-        s.stageWire() catch {};
         s.detachedReset(id);
     }
 
@@ -1609,22 +1760,29 @@ const Session = struct {
     fn clocks(s: *Session) void {
         var now: ?u64 = null;
         var i: usize = 0;
+        s.collecting = 0;
+        defer for (s.jobs.values()) |*job| {
+            if (s.opts.waits == null) break;
+            s.collecting += @intFromBool(!job.streaming and !job.complete and !job.over_cap and !job.rst);
+        };
         while (i < s.jobs.count()) {
             const job = &s.jobs.values()[i];
-            const clock = s.clockOf(job) orelse {
-                job.since = null;
-                i += 1;
-                continue;
-            };
-            const t = now orelse @as(u64, @intCast(std.Io.Clock.awake.now(s.gate.io orelse Gate.futexIo()).nanoseconds));
-            now = t;
-            if (job.since == null or job.mark != clock.mark) {
-                job.since = t;
-                job.mark = clock.mark;
-            }
-            if (t - job.since.? < clock.limit) {
-                i += 1;
-                continue;
+            if (!s.bodyIsLate(job)) {
+                const clock = s.clockOf(job) orelse {
+                    job.since = null;
+                    i += 1;
+                    continue;
+                };
+                const t = now orelse s.awake();
+                now = t;
+                if (job.since == null or job.mark != clock.mark) {
+                    job.since = t;
+                    job.mark = clock.mark;
+                }
+                if (t - job.since.? < clock.limit) {
+                    i += 1;
+                    continue;
+                }
             }
             // Either way this one has no clock any more, or is gone: `i` stays.
             const id: u31 = @intCast(job.id);
@@ -1640,18 +1798,74 @@ const Session = struct {
         }
     }
 
+    fn awake(s: *const Session) u64 {
+        const own = if (@import("builtin").is_test) test_clock orelse Gate.futexIo() else Gate.futexIo();
+        return @intCast(std.Io.Clock.awake.now(s.gate.io orelse own).nanoseconds);
+    }
+
+    /// Somebody waits for octets of this body and the peer can send them.
+    fn bodyIsDue(s: *Session, job: *const Job) bool {
+        const l = &s.opts.limits;
+        if (l.body_timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
+        if (job.streaming and (l.body_rate == 0 or !job.reads)) return false;
+        const st = s.conn.stream(@intCast(job.id)) orelse return false;
+        return st.recv_window > 0 and s.conn.conn_recv_window > 0;
+    }
+
+    /// The clocks of `Limits.body_timeout` run while the connection is read, and
+    /// for no longer: `pump` around its wait. **Caller holds the lock.** The time
+    /// is asked for only when a body is due.
+    fn startClocks(s: *Session) void {
+        s.reading = true;
+        s.publishIdle();
+        var now: ?u64 = null;
+        for (s.jobs.values()) |*job| {
+            // It runs already after a read that failed: nobody stopped it.
+            if (job.runs != null or !s.bodyIsDue(job)) continue;
+            if (now == null) now = s.awake();
+            job.runs = now;
+        }
+    }
+
+    fn stopClocks(s: *Session) void {
+        s.reading = false;
+        var now: ?u64 = null;
+        for (s.jobs.values()) |*job| {
+            const from = job.runs orelse continue;
+            if (now == null) now = s.awake();
+            job.waited +|= now.? -| from;
+            job.runs = null;
+        }
+    }
+
+    /// Whether this body's window is over and too little of it came
+    /// (`Limits.body_rate`). One that brought enough gets the next window.
+    fn bodyIsLate(s: *const Session, job: *Job) bool {
+        const l = &s.opts.limits;
+        if (l.body_timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
+        const came = job.arrived - job.base;
+        const over = job.waited >= l.body_timeout;
+        if (over) {
+            const least = @as(u128, l.body_rate) * l.body_timeout / std.time.ns_per_s;
+            if (came < @max(1, least)) return true;
+        }
+        // Without a rate every octet begins the window again.
+        if (over or (l.body_rate == 0 and came != 0)) {
+            job.waited = 0;
+            job.base = job.arrived;
+        }
+        return false;
+    }
+
     const Clock = struct { limit: u64, mark: u32 };
 
-    /// The clock `job` is under: how long it may run, and a number that is
-    /// another one as soon as it starts again.
+    /// The clock of `unread_timeout` for `job`, if it is under it: how long it may
+    /// run, and a number that is another one as soon as it starts again.
     fn clockOf(s: *const Session, job: *const Job) ?Clock {
         const l = &s.opts.limits;
-        if (job.rst or job.over_cap) return null;
-        if (!job.streaming) {
-            if (job.complete or l.body_timeout == 0) return null;
-            return .{ .limit = l.body_timeout, .mark = job.pieces };
-        }
-        // A tunnel holds up nobody (`aboveUnread`).
+        if (job.rst) return null;
+        // Of a collected body nothing is owed (`onData`), and a tunnel holds up
+        // nobody (`aboveUnread`).
         if (job.owed == 0 or job.tunnel or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
         return .{ .limit = l.unread_timeout, .mark = s.opened +% @intFromBool(job.dispatched) };
     }
@@ -1709,6 +1923,7 @@ const Session = struct {
         var n = @min(bytes.len, @as(usize, @intCast(win)));
         const end = end_stream and n == bytes.len;
         if (s.gate.threaded) n = s.lendData(id, bytes[0..n], end) catch |err| return refusedData(err) else s.sendDataFrames(id, bytes[0..n], end) catch |err| return refusedData(err);
+        s.countSent(n);
         s.stageWire() catch return .closed;
         return .{ .some = n };
     }
@@ -1792,8 +2007,10 @@ const Session = struct {
     }
 
     /// What a tunnel leaves unread lies in its stream's window and holds up
-    /// nobody (`offerConn`): there is nothing to do.
-    pub fn tunnelOpened(_: *Session, _: u31) void {}
+    /// nobody (`aboveUnread`), also what came of a CONNECT before its 2xx.
+    pub fn tunnelOpened(s: *Session, _: u31) void {
+        if (s.offerConn()) s.stageWire() catch {};
+    }
 
     /// The connection task may sit in a blocking read the peer will not end
     /// (Go closes the connection after GOAWAY instead of waiting on the peer).
@@ -7508,6 +7725,286 @@ test "draining: a worker that finishes the last stream reports idle to a connect
     try testing.expectEqual(@as(?u31, sid), peer.conn.goaway_recv);
 }
 
+/// `Options.waits` as its owner sees it: each step is what the connection has to
+/// say while it waits for the client, and what the client sends then.
+const WaitsReader = struct {
+    io: std.Io,
+    waits: Waits = .{},
+    steps: []const Step,
+    next: usize = 0,
+    failed: ?usize = null,
+    reader: Reader,
+
+    const Step = struct {
+        state: Waits.State = .{},
+        /// Null: not looked at.
+        received: ?usize = null,
+        sent: ?usize = null,
+        starved: ?u32 = null,
+        heard: ?u32 = null,
+        /// Set once all of that was seen.
+        seen: ?*std.atomic.Value(bool) = null,
+        bytes: []const u8 = "",
+    };
+
+    fn init(io: std.Io, steps: []const Step, buffer: []u8) WaitsReader {
+        return .{
+            .io = io,
+            .steps = steps,
+            .reader = .{ .vtable = &.{ .stream = streamFn }, .buffer = buffer, .seek = 0, .end = 0 },
+        };
+    }
+
+    fn holds(wr: *const WaitsReader, st: Step) bool {
+        const w = &wr.waits;
+        // Asked from within the connection's read.
+        var state = st.state;
+        state.reading = true;
+        if (w.state.load(.monotonic) != state) return false;
+        if (st.received) |n| if (w.received.load(.monotonic) != n) return false;
+        if (st.sent) |n| if (w.sent.load(.monotonic) != n) return false;
+        if (st.starved) |n| if (w.starved.load(.monotonic) != n) return false;
+        if (st.heard) |n| if (w.heard.load(.monotonic) != n) return false;
+        return true;
+    }
+
+    fn streamFn(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const wr: *WaitsReader = @alignCast(@fieldParentPtr("reader", r));
+        if (wr.next == wr.steps.len) return error.EndOfStream;
+        const st = wr.steps[wr.next];
+        const deadline = nowNs(wr.io) + 5 * std.time.ns_per_s;
+        while (!wr.holds(st)) {
+            if (nowNs(wr.io) < deadline) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+                continue;
+            }
+            std.debug.print("step {d}: {any}, {any}\n", .{ wr.next, st, wr.waits });
+            wr.failed = wr.next;
+            return error.ReadFailed;
+        }
+        if (st.seen) |flag| flag.store(true, .release);
+        wr.next += 1;
+        if (st.bytes.len == 0) return error.EndOfStream;
+        std.debug.assert(st.bytes.len <= limit.toInt() orelse st.bytes.len);
+        try w.writeAll(st.bytes);
+        return st.bytes.len;
+    }
+
+    fn expectAll(wr: *const WaitsReader) !void {
+        try testing.expectEqual(null, wr.failed);
+        try testing.expectEqual(wr.steps.len, wr.next);
+    }
+};
+
+/// What a client sends, in pieces that live as long as the arena.
+const Script = struct {
+    peer: *TestPeer,
+    arena: Allocator,
+
+    fn take(sc: Script) ![]const u8 {
+        defer sc.peer.wire.clearRetainingCapacity();
+        return sc.arena.dupe(u8, sc.peer.wire.items);
+    }
+    fn open(sc: Script, method: []const u8, path: []const u8, end: bool) ![]const u8 {
+        _ = try sc.peer.conn.startStream(&sc.peer.wire, &fieldsFor(method, path), end);
+        return sc.take();
+    }
+    fn data(sc: Script, id: u31, bytes: []const u8, end: bool) ![]const u8 {
+        try sc.peer.conn.sendData(&sc.peer.wire, id, bytes, end);
+        return sc.take();
+    }
+    fn ping(sc: Script) ![]const u8 {
+        try sc.peer.conn.sendPing(&sc.peer.wire, "01234567".*);
+        return sc.take();
+    }
+    fn grant(sc: Script, id: u31, n: u31) ![]const u8 {
+        try sc.peer.conn.sendWindowUpdate(&sc.peer.wire, id, n);
+        return sc.take();
+    }
+};
+
+test "waits: without a dispatcher, a head, a body, credit, and nothing" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = 64 });
+    defer peer.deinit();
+    const c: Script = .{ .peer = &peer, .arena = arena_state.allocator() };
+
+    try peer.conn.sendPreface(&peer.wire);
+    const hello = try c.take();
+    const big = try c.open("GET", "/big", true); // 1
+    const one = try c.grant(1, 1);
+    const rest = try c.grant(1, 1000);
+    const echo = try c.open("POST", "/echo", false); // 3
+    const echo_a = try c.data(3, "0123456789", false);
+    const echo_b = try c.data(3, "ab", true);
+    const count = try c.open("POST", "/stream-count", false); // 5
+    const count_a = try c.data(5, "xyz", false);
+    const count_b = try c.data(5, "", true);
+    // A head in two frames.
+    const whole = try c.open("GET", "/hello", true); // 7
+    try h2.encodeHeaders(gpa, &peer.wire, 7, whole[9..][0..3], .{ .end_stream = true, .end_headers = false });
+    const split_a = try c.take();
+    try h2.encodeContinuation(gpa, &peer.wire, 7, whole[12..], true);
+    const split_b = try c.take();
+
+    const body: Waits.State = .{ .open = true, .body = true };
+    const credit: Waits.State = .{ .open = true, .credit = true, .heads = 1 };
+    const steps = [_]WaitsReader.Step{
+        .{ .bytes = hello[0..10] },
+        .{ .state = .{ .head = true }, .bytes = hello[10..] },
+        // Too little to say what it is, then the head of a frame, then nearly all.
+        .{ .heard = 2, .bytes = big[0..3] },
+        .{ .heard = 3, .bytes = big[3..9] },
+        .{ .state = .{ .head = true }, .bytes = big[9 .. big.len - 1] },
+        .{ .state = .{ .head = true }, .sent = 0, .starved = 0, .bytes = big[big.len - 1 ..] },
+        .{ .state = credit, .sent = 64, .starved = 1, .bytes = one },
+        .{ .state = credit, .sent = 65, .starved = 2, .bytes = rest },
+        .{ .state = .{ .heads = 1 }, .sent = big_body.len, .starved = 2, .bytes = echo },
+        .{ .state = with(body, 2), .received = 0, .bytes = echo_a },
+        .{ .state = with(body, 2), .received = 10, .bytes = echo_b },
+        .{ .state = .{ .heads = 2 }, .received = 12, .bytes = count },
+        // An octet counts when it is here, not when its frame is whole.
+        .{ .state = with(body, 3), .bytes = count_a[0..10] },
+        .{ .state = with(body, 3), .received = 13, .bytes = count_a[10..11] },
+        .{ .state = with(body, 3), .received = 14, .bytes = count_a[11..] },
+        .{ .state = with(body, 3), .received = 15, .bytes = count_b },
+        .{ .state = .{ .heads = 3 }, .bytes = split_a },
+        .{ .state = .{ .head = true, .heads = 3 }, .bytes = split_b },
+        .{ .state = .{ .heads = 4 } },
+    };
+    var rbuf: [4096]u8 = undefined;
+    var wr: WaitsReader = .init(threaded.io(), &steps, &rbuf);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var opts = streamOpts();
+    opts.waits = &wr.waits;
+    serve(gpa, opts, &wr.reader, &out);
+    try wr.expectAll();
+    try peer.feed(out.buffered());
+    try testing.expectEqualStrings(big_body, peer.resp(1).body.items);
+    try testing.expectEqualStrings("0123456789ab", peer.resp(3).body.items);
+    try testing.expectEqualStrings("hello", peer.resp(7).body.items);
+}
+
+fn with(state: Waits.State, heads: u24) Waits.State {
+    var st = state;
+    st.heads = heads;
+    return st;
+}
+
+test "waits: with a dispatcher, a handler that works owes its client an answer and not the other way round" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Ctx = struct {
+        io: std.Io,
+        looked: [2]std.atomic.Value(bool) = @splat(.init(false)),
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(req.context.?));
+            // Beside another stream's body, and alone.
+            const i: usize = @intFromBool(std.mem.eql(u8, req.path, "/stream-alone"));
+            try awaitFlag(c.io, &c.looked[i]);
+            var buf: [64]u8 = undefined;
+            const n = try req.reader().readSliceShort(&buf);
+            try rw.writer().print("{d}", .{n});
+            try rw.writeAll(big_body);
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = 64 });
+    defer peer.deinit();
+    const c: Script = .{ .peer = &peer, .arena = arena_state.allocator() };
+    try peer.conn.sendPreface(&peer.wire);
+    const hello = try c.take();
+    const alone = try c.open("POST", "/stream-alone", false); // 1
+    const alone_body = try c.data(1, "abc", true);
+    const alone_rest = try c.grant(1, 1000);
+    const work = try c.open("GET", "/work", true); // 3
+    const collected = try c.open("POST", "/collected", false); // 5
+    const reset = blk: {
+        try peer.conn.sendRstStream(&peer.wire, 5, .cancel);
+        break :blk try c.take();
+    };
+    const work_rest = try c.grant(3, 1000);
+
+    var ctx: Ctx = .{ .io = io };
+    const total = big_body.len + 1;
+    const all = [_]WaitsReader.Step{
+        .{ .bytes = hello },
+        .{ .bytes = alone },
+        // The handler works and does not read: its client owes nothing yet.
+        .{ .state = .{ .open = true, .heads = 1 }, .seen = &ctx.looked[1], .bytes = try c.ping() },
+        .{ .state = .{ .open = true, .body = true, .heads = 1 }, .bytes = alone_body },
+        .{ .state = .{ .open = true, .credit = true, .heads = 1 }, .received = 3, .sent = 64, .starved = 1, .bytes = alone_rest },
+        .{ .state = .{ .heads = 1 }, .sent = total, .bytes = work },
+        .{ .state = .{ .open = true, .heads = 2 }, .bytes = collected },
+        .{ .state = .{ .open = true, .body = true, .heads = 3 }, .bytes = reset },
+        .{ .state = .{ .open = true, .heads = 3 }, .seen = &ctx.looked[0], .bytes = try c.ping() },
+        .{ .state = .{ .open = true, .credit = true, .heads = 3 }, .starved = 2, .bytes = work_rest },
+        .{ .state = .{ .heads = 3 }, .sent = 2 * total },
+    };
+    var rbuf: [4096]u8 = undefined;
+    var wr: WaitsReader = .init(io, &all, &rbuf);
+    var pd = try PoolDispatcher.init(gpa, io, 2, 8);
+    defer pd.deinit();
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{
+        .handler = Ctx.handler,
+        .context = &ctx,
+        .stream_request = streamRoutes,
+        .dispatcher = pd.iface(8),
+        .waits = &wr.waits,
+    }, &wr.reader, &out);
+    try wr.expectAll();
+}
+
+test "waits: a detached response says so, and asks nothing of its client" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const T = struct {
+        fn handler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try rw.commitHead();
+            rw.detach();
+        }
+        fn idle(_: ?*anyopaque, d: Detached) IdleVerdict {
+            if (d.writable(1) == 3) d.push(1, "abc") catch return .close;
+            d.flush() catch return .close;
+            return .proceed;
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = 3 });
+    defer peer.deinit();
+    const c: Script = .{ .peer = &peer, .arena = arena_state.allocator() };
+    try peer.conn.sendPreface(&peer.wire);
+    const hello = try c.take();
+    const get = try c.open("GET", "/events", true);
+    try peer.conn.sendRstStream(&peer.wire, 1, .cancel);
+    const reset = try c.take();
+    const steps = [_]WaitsReader.Step{
+        .{ .bytes = hello },
+        .{ .bytes = get },
+        .{ .state = .{ .open = true, .detached = true, .heads = 1 }, .sent = 3, .starved = 0, .bytes = reset },
+        .{ .state = .{ .heads = 1 } },
+    };
+    var rbuf: [4096]u8 = undefined;
+    var wr: WaitsReader = .init(threaded.io(), &steps, &rbuf);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{ .handler = T.handler, .on_detached_idle = T.idle, .waits = &wr.waits }, &wr.reader, &out);
+    try wr.expectAll();
+}
+
 test "draining: with a dispatcher, an upload in progress is read to its end and answered, a newer stream REFUSED" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
@@ -10468,6 +10965,8 @@ const SendBeside = struct {
     out: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
     s: *Session = undefined,
     got: std.ArrayList(u8) = .empty,
+    /// Of the frames they stage.
+    gpa: Allocator = testing.allocator,
     /// Handlers that give credit back while a write is under way, one each.
     credits: usize = 0,
 
@@ -10488,7 +10987,7 @@ const SendBeside = struct {
             b.s.gate.lock();
             defer b.s.gate.unlock();
             // It owes no answer, so it does not wait.
-            h2.encodeWindowUpdate(testing.allocator, &b.s.wire, 0, 7) catch return error.WriteFailed;
+            h2.encodeWindowUpdate(b.gpa, &b.s.wire, 0, 7) catch return error.WriteFailed;
         }
         return Writer.countSplat(data, splat);
     }
@@ -10606,6 +11105,7 @@ test "beside a send: tasks that stage and leave in any order leave nothing behin
 const SendDebt = struct {
     s: Session,
     out: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    /// Octets each of their sections stages. 0: there are no handlers.
     handlers: usize,
     owner: usize,
     rounds: usize,
@@ -10633,9 +11133,11 @@ const SendDebt = struct {
 
     fn run(d: *SendDebt) void {
         for (0..d.rounds) |_| {
-            d.s.gate.lock();
-            d.s.wire.appendNTimes(testing.allocator, 'h', d.handlers) catch unreachable;
-            d.s.gate.unlock();
+            if (d.handlers != 0) {
+                d.s.gate.lock();
+                d.s.wire.appendNTimes(testing.allocator, 'h', d.handlers) catch unreachable;
+                d.s.gate.unlock();
+            }
             d.s.gate.lock();
             d.s.wire.appendNTimes(testing.allocator, 'o', d.owner) catch unreachable;
             d.s.unlockOwner();
@@ -10646,13 +11148,15 @@ const SendDebt = struct {
 
 test "beside a send: the owner waits for its own debt, not for what handlers staged" {
     const kib = 1024;
-    for ([_]struct { handlers: usize, owner: usize, rounds: usize, waits: bool }{
+    for ([_]struct { first: usize = 1, handlers: usize, owner: usize, rounds: usize, waits: bool }{
         .{ .handlers = 0, .owner = 17, .rounds = 6, .waits = false },
         .{ .handlers = 16 * kib, .owner = 17, .rounds = 12, .waits = false },
         .{ .handlers = 80 * kib, .owner = 0, .rounds = 1, .waits = false },
         // Exactly what it may owe, and an octet more in the last section.
         .{ .handlers = 16 * kib, .owner = 16 * kib, .rounds = 4, .waits = false },
         .{ .handlers = 0, .owner = 16 * kib + 1, .rounds = 4, .waits = true },
+        // Also behind a first batch of any size: those octets are on their way.
+        .{ .first = 60 * kib, .handlers = 0, .owner = 16 * kib + 1, .rounds = 4, .waits = true },
         .{ .handlers = 16 * kib, .owner = 16 * kib + 1, .rounds = 4, .waits = true },
     }) |c| {
         errdefer std.debug.print("{any}\n", .{c});
@@ -10664,12 +11168,184 @@ test "beside a send: the owner waits for its own debt, not for what handlers sta
         d.s.gate.threaded = true;
         d.s.gate.leave = Session.leaveHandler;
         d.s.gate.lock();
-        try d.s.wire.append(testing.allocator, 'f');
+        try d.s.wire.appendNTimes(testing.allocator, 'f', c.first);
         d.s.owes = true;
         d.s.gate.unlock();
         d.thread.?.join();
         try testing.expectEqual(c.waits, d.waited);
         try testing.expectEqual(@as(usize, 0), d.s.wire.items.len);
-        try testing.expectEqual(1 + c.rounds * (c.handlers + c.owner), d.octets);
+        try testing.expectEqual(c.first + c.rounds * (c.handlers + c.owner), d.octets);
     }
+}
+
+test "beside a send: a task on its way to send takes what others stage, and they do not send in its place" {
+    for ([_]bool{ true, false }) |owner| {
+        var b: SendBeside = .{};
+        defer b.got.deinit(testing.allocator);
+        var in: Reader = .failing;
+        var s = b.session(&in);
+        defer s.deinit();
+        s.gate.lock();
+        // It was woken and has not got the gate yet (`awaitTurn`).
+        s.waiting = 1;
+        try h2.encodePing(testing.allocator, &s.wire, @splat('p'), true);
+        if (owner) s.unlockOwner() else s.gate.unlock();
+        try testing.expectEqual(@as(usize, 0), b.got.items.len);
+        try testing.expectEqual(@as(usize, 17), s.wire.items.len);
+        s.waiting = 0;
+    }
+}
+
+test "beside a send: two lists take turns, one is kept, and nobody is woken who does not wait" {
+    var counted: testing.FailingAllocator = .init(testing.allocator, .{});
+    const gpa = counted.allocator();
+    var b: SendBeside = .{ .credits = 100, .gpa = gpa };
+    defer b.got.deinit(testing.allocator);
+    var in: Reader = .failing;
+    var s = b.session(&in);
+    defer s.deinit();
+    b.s = &s;
+    s.gate.lock();
+    s.gpa = gpa;
+    try h2.encodePing(gpa, &s.wire, @splat('p'), true);
+    s.owes = true;
+    s.gate.unlock();
+    try testing.expectEqual(17 + 100 * 13, b.got.items.len);
+    try testing.expectEqual(@as(usize, 2), counted.allocations);
+    try testing.expectEqual(@as(usize, 0), s.spare.capacity);
+    // The one that stays is good for all that follow.
+    for (0..3) |_| {
+        s.gate.lock();
+        try h2.encodePing(gpa, &s.wire, @splat('p'), true);
+        s.owes = true;
+        s.gate.unlock();
+    }
+    try testing.expectEqual(@as(usize, 2), counted.allocations);
+    try testing.expectEqual(@as(u32, 0), s.turns.raw);
+}
+
+/// During a write a handler makes one call of the seam and leaves: does it wait
+/// for that write?
+const SendOwed = struct {
+    s: Session = undefined,
+    out: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    act: *const fn (s: *Session, id: u31) void,
+    id: u31,
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    waited: bool = false,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const o: *SendOwed = @alignCast(@fieldParentPtr("out", w));
+        if (o.thread != null) return Writer.countSplat(data, splat);
+        o.thread = std.Thread.spawn(.{}, run, .{o}) catch return error.WriteFailed;
+        while (!o.done.load(.acquire) and !o.waited) {
+            o.s.gate.lock();
+            o.waited = o.s.waiting != 0;
+            o.s.gate.release();
+            std.Thread.yield() catch {};
+        }
+        return Writer.countSplat(data, splat);
+    }
+
+    fn run(o: *SendOwed) void {
+        o.s.gate.lock();
+        o.act(&o.s, o.id);
+        o.s.gate.unlock();
+        o.done.store(true, .release);
+    }
+
+    const ok = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
+    fn head(s: *Session, id: u31) void {
+        _ = s.sendFields(id, &ok, false);
+    }
+    fn end(s: *Session, id: u31) void {
+        _ = s.sendEnd(id);
+    }
+    fn answer(s: *Session, id: u31) void {
+        _ = s.sendAnswer(id, &ok, "no");
+    }
+    fn body(s: *Session, id: u31) void {
+        _ = s.sendData(id, "octets", false);
+    }
+    fn reset(s: *Session, id: u31) void {
+        _ = s.abort(id, .canceled);
+    }
+};
+
+test "beside a send: whoever staged a part of a response waits until it is sent, so that no more than one for each is held" {
+    const gpa = testing.allocator;
+    for ([_]struct { act: *const fn (s: *Session, id: u31) void, waits: bool }{
+        .{ .act = SendOwed.head, .waits = true },
+        .{ .act = SendOwed.end, .waits = true },
+        .{ .act = SendOwed.answer, .waits = true },
+        .{ .act = SendOwed.body, .waits = true },
+        .{ .act = SendOwed.reset, .waits = false },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("call {d}\n", .{i});
+        var peer: TestPeer = .init(gpa, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        var o: SendOwed = .{ .act = c.act, .id = try stageGet(&peer, "/") };
+        var in: Reader = .failing;
+        const opts: Options = .{ .handler = undefined };
+        o.s = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &o.out, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+        defer o.s.deinit();
+        try o.s.conn.recv(peer.wire.items, &o.s.wire, &o.s.events);
+        o.s.processEvents();
+        o.s.gate.threaded = true;
+        o.s.gate.leave = Session.leaveHandler;
+        o.s.gate.lock();
+        o.s.owes = true;
+        o.s.gate.unlock();
+        o.thread.?.join();
+        try testing.expectEqual(c.waits, o.waited);
+        try testing.expectEqual(@as(usize, 0), o.s.wire.items.len);
+    }
+}
+
+test "beside a send: a write that fails wakes the owner, and nothing is counted as sent after it" {
+    const gpa = testing.allocator;
+    const Shut = struct {
+        var times: usize = 0;
+        fn shutdown(_: ?*anyopaque, _: std.Io.net.Socket.Handle, how: std.Io.net.ShutdownHow) std.Io.net.ShutdownError!void {
+            times += @intFromBool(how == .recv);
+        }
+    };
+    Shut.times = 0;
+    var vtable = testing.io.vtable.*;
+    vtable.netShutdown = Shut.shutdown;
+    var srv: Server = .init(.{ .userdata = testing.io.userdata, .vtable = &vtable }, gpa, .{ .handler = undefined });
+    defer srv.deinit();
+    var control: Server.ConnControl = .{ .server = &srv, .stream = undefined };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const id = try stageGet(&peer, "/");
+    var in: Reader = .failing;
+    var out: Writer = .failing;
+    var waits: Waits = .{};
+    const opts: Options = .{ .handler = undefined, .control = &control, .waits = &waits };
+    var s: Session = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &out, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+    defer s.deinit();
+    try s.conn.recv(peer.wire.items, &s.wire, &s.events);
+    s.processEvents();
+    s.gate.threaded = true;
+    s.gate.leave = Session.leaveHandler;
+    // The last frame of a response: its handler is done and says nothing more.
+    s.gate.lock();
+    try testing.expectEqual(Sent.ok, s.sendFields(id, &.{.{ .name = ":status", .value = "200" }}, false));
+    try testing.expectEqual(@as(usize, 0), Shut.times);
+    s.gate.unlock();
+    try testing.expect(s.gate.closing);
+    try testing.expectEqual(@as(usize, 1), Shut.times);
+
+    const room = s.conn.conn_send_window;
+    const octets: [4096]u8 = @splat('x');
+    s.gate.lock();
+    try testing.expectEqual(Taken.closed, s.sendData(id, &octets, false));
+    try testing.expectEqual(@as(usize, 0), s.lent.len);
+    s.gate.unlock();
+    try testing.expectEqual(room, s.conn.conn_send_window);
+    try testing.expectEqual(@as(usize, 0), waits.sent.load(.monotonic));
 }

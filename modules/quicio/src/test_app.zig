@@ -71,6 +71,11 @@ pub const Job = struct {
     /// The peer's address as the App sees it.
     shown: ?quic.Address = null,
     config_seen: ?struct { quic.Version, ?quic.Version } = null,
+    /// What `Notice.migrated` last said, how often one came with each outcome, and why a move left it.
+    migrated: ?quic.Address = null,
+    proofs: std.atomic.Value(u32) = .init(0),
+    failures: std.atomic.Value(u32) = .init(0),
+    stayed: ?root.StayError = null,
 
     pub const State = enum(u8) { waiting, open, settled, over, wrong, refused };
 
@@ -91,6 +96,10 @@ pub const Peer = struct {
     /// Called before the decision, and in each turn.
     trap: ?*const fn (*Peer) void = null,
     drive_trap: ?*const fn (*Peer) void = null,
+    /// At the end of `open`; in `gone`.
+    open_trap: ?*const fn (*Peer) void = null,
+    gone_trap: ?*const fn (*Peer) void = null,
+    stayed_trap: ?*const fn (*Peer) void = null,
     /// Has finished with each connection as soon as the handshake is done.
     quits: bool = false,
     fail_open: bool = false,
@@ -103,6 +112,8 @@ pub const Peer = struct {
     early: tlsserver.server.EarlyData = undefined,
     /// Does not say that it has finished with a connection.
     clings: bool = false,
+    /// Why a connection without a job did not move.
+    stayed_here: ?root.StayError = null,
     /// Every connection opened, and every `gone`.
     opened: std.atomic.Value(u32) = .init(0),
     /// The address of the last one that was opened.
@@ -112,6 +123,11 @@ pub const Peer = struct {
     restless: bool = false,
     turns: std.atomic.Value(u32) = .init(0),
     gone_count: std.atomic.Value(u32) = .init(0),
+    /// Accepted clients that got no connection.
+    unopened_count: std.atomic.Value(u32) = .init(0),
+    /// It still waits for something, and its worker must not leave.
+    busy: std.atomic.Value(bool) = .init(false),
+    asked: std.atomic.Value(u32) = .init(0),
     /// Of the connections that are over: packets that came twice, and paths on which ECN works.
     duplicates: std.atomic.Value(u64) = .init(0),
     ecn_capable: std.atomic.Value(u32) = .init(0),
@@ -147,6 +163,15 @@ pub const Peer = struct {
             j.resumed = n.connected.resumed;
             j.early = n.connected.early;
         };
+        if (n == .migrated) if (s.job) |j| {
+            j.migrated = n.migrated.local;
+            _ = (if (n.migrated.proved) &j.proofs else &j.failures).fetchAdd(1, .release);
+        };
+    }
+
+    pub fn stayed(p: *Peer, s: *Conn, _: *Connection, why: root.StayError) void {
+        if (s.job) |j| j.stayed = why else p.stayed_here = why;
+        if (p.stayed_trap) |f| f(p);
     }
 
     pub fn incoming(p: *Peer, in: *const quic.endpoint.Incoming) root.Decision {
@@ -157,7 +182,7 @@ pub const Peer = struct {
             .retry => if (in.validated == .no) .retry else .{ .accept = .{ .tls = &p.tls } },
             .accept_broken => blk: {
                 p.tls.quic = null;
-                break :blk .{ .accept = .{ .tls = &p.tls } };
+                break :blk .{ .accept = .{ .tls = &p.tls, .arg = p } };
             },
             .ignore => .ignore,
         };
@@ -174,6 +199,7 @@ pub const Peer = struct {
         p.shown = c.path.remote;
         p.shown_local = c.path.local;
         _ = p.opened.fetchAdd(1, .release);
+        if (p.open_trap) |f| f(p);
     }
 
     pub fn drive(p: *Peer, s: *Conn, c: *Connection, now: quic.Instant) root.Turn {
@@ -192,6 +218,7 @@ pub const Peer = struct {
                 s.* = .{ .job = j, .link = s.link };
             },
             .closed => |why| {
+                if (s.job) |j| j.retried = c.retry_scid != null;
                 _ = p.duplicates.fetchAdd(c.stats.dropped_duplicate, .release);
                 _ = p.ecn_capable.fetchAdd(@intFromBool(c.recovery.path().ecn.state == .capable), .release);
                 if (s.job) |j| {
@@ -212,7 +239,18 @@ pub const Peer = struct {
 
     pub fn gone(p: *Peer, s: *Conn) void {
         _ = p.gone_count.fetchAdd(1, .monotonic);
+        if (p.gone_trap) |f| f(p);
         if (s.job) |j| if (j.state.load(.monotonic) != .wrong) j.state.store(.over, .release);
+    }
+
+    pub fn unopened(p: *Peer, arg: ?*anyopaque) void {
+        std.debug.assert(arg == null or arg.? == @as(*anyopaque, p));
+        _ = p.unopened_count.fetchAdd(1, .release);
+    }
+
+    pub fn idle(p: *Peer) bool {
+        _ = p.asked.fetchAdd(1, .release);
+        return !p.busy.load(.acquire);
     }
 
     /// When it wants its next turn.
@@ -473,6 +511,81 @@ pub const Pair = struct {
 
     pub fn goneAt(p: *const Pair, worker: usize) u32 {
         return p.apps[worker].gone_count.load(.acquire);
+    }
+};
+
+/// A thread with one loop that drives all workers of a group in turn, as somebody would who has other things to
+/// do as well. Its waits have no other end than those the workers name.
+pub const Loop = struct {
+    group: *Group,
+    how: How,
+    /// It gives up its workers after so many rounds.
+    rounds: usize = std.math.maxInt(usize),
+    waits: std.atomic.Value(u32) = .init(0),
+    ended: std.atomic.Value(bool) = .init(false),
+    err: ?root.RunError = null,
+
+    pub const How = enum {
+        poll,
+        /// Its descriptors stay in one epoll instance, by level.
+        epoll,
+        /// It never waits.
+        busy,
+    };
+    const most = 4;
+
+    pub fn main(l: *Loop) void {
+        defer l.ended.store(true, .release);
+        l.drive() catch |err| {
+            l.err = err;
+        };
+    }
+
+    pub fn over(l: *Loop) bool {
+        return l.ended.load(.acquire);
+    }
+
+    fn drive(l: *Loop) root.RunError!void {
+        const n = l.group.workers.len;
+        const ep: linux.fd_t = @intCast(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+        defer _ = linux.close(ep);
+        var watched: [most * 2]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+        var left: [most]bool = @splat(false);
+        for (0..l.rounds) |_| {
+            var fds: [most * 2]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+            var before: ?quic.Instant = null;
+            var again = false;
+            var some = false;
+            for (0..n) |i| if (!left[i]) switch (try l.group.turn(i)) {
+                .again => {
+                    again = true;
+                    some = true;
+                },
+                .wait => |w| {
+                    some = true;
+                    fds[i * 2 ..][0..2].* = w.fds;
+                    if (w.until) |t| before = @min(before orelse t, t);
+                },
+                .left => left[i] = true,
+            };
+            if (!some) return;
+            if (again or l.how == .busy) continue;
+            _ = l.waits.fetchAdd(1, .release);
+            const ms: i32 = if (before) |t| @intCast(@min(std.math.maxInt(i32), (t -| l.group.now() + std.time.ns_per_ms - 1) / std.time.ns_per_ms)) else -1;
+            if (l.how == .poll) {
+                _ = linux.poll(&fds, fds.len, ms);
+                continue;
+            }
+            for (&watched, &fds) |*old, new| {
+                if (old.fd == new.fd and old.events == new.events) continue;
+                var e: linux.epoll_event = .{ .events = @intCast(new.events), .data = .{ .u64 = 0 } };
+                if (old.fd != -1) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, old.fd, null);
+                if (new.fd != -1) std.debug.assert(linux.errno(linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, new.fd, &e)) == .SUCCESS);
+                old.* = new;
+            }
+            var events: [1]linux.epoll_event = undefined;
+            _ = linux.epoll_wait(ep, &events, 1, ms);
+        }
     }
 };
 

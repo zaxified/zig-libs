@@ -8,7 +8,7 @@ handshake flight, no packet-number reconstruction) — it transforms
 caller-supplied bytes into key material / protected-or-opened bytes and back.
 This is the same split the sibling `dtls` module ships (`dtls.keyschedule` +
 `dtls.aead` as a pure crypto core with the flight engine left out); QUIC's
-transport engine is a much larger separate concern, so here there is no
+transport engine is a separate concern, the sibling `quic`, so here there is no
 connection type at all.
 
 **Status: implemented — all crypto bodies are real and KAT-validated against
@@ -136,8 +136,9 @@ module reuses TLS 1.3's HKDF-Expand-Label UNCHANGED via
 prefix as-is — the defining contrast with `dtls`, which forks it to
 `"dtls13"`). The AEAD-nonce and header-mask constructions are shared in shape
 with this repo's `dtls` module and are cited there as a design reference; no
-`dtls` code is imported or copied (deps: the `chachapoly` sibling, for
-the re-exported `ChaCha20Poly1305`, and the `aesgcm` sibling for the AES-GCM AEADs; everything else is std). RFC 9001 Appendix
+`dtls` code is imported or copied (deps: the siblings `chachapoly`, for
+the re-exported `ChaCha20Poly1305`, `aesgcm` for the AES-GCM AEADs, `aesct` for the AES key schedule of header
+protection, and `sha2` for HKDF's hash; everything else is std). RFC 9001 Appendix
 A known-answer vectors were cross-checked against a from-scratch Python
 `hmac`/`hashlib` HKDF and the `cryptography` package before commit. See
 `NOTICE`.

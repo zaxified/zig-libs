@@ -5,6 +5,94 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): the buffer of a request body doubled whatever was free,** so one piece of an upload could add 512 KiB at once, and the ceiling was passed by up to 20 % by clients that uploaded near `max_body_bytes`. It grows by a quarter of the
+  allowance now, and by an eighth of itself at least. Without `max_memory` it doubles as before.
+- **2026-12-28** — Tests: a storm (`serve_storm_test`, `HTTP3_STORM=<ms>`), clients that do everything at once against a ceiling. SPEC says how far they pass it, and why.
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a connection that is over kept two more things as long as a handler of it ran:** heads of requests that were not whole, where the server had closed it, and
+  datagrams nobody had read, whoever had. The heads go now, and of the datagrams all but the newest, up to 4 KiB a request: a handler that reads on after the end may miss the older ones. Without `max_memory` all stay.
+- **2026-12-28** — **BEHAVIOURAL, Fix (server, `Options.allow_connect`; by `http.mux`): a CONNECT that was answered with a 2xx is a tunnel, and no limit of a request's body holds for it any more,** as for one with `:protocol`: not `max_body_bytes`, 1 MiB by default,
+  and no clock of `body_rate`. The transport is asked to keep its connection. **Nothing else of ours bounds a quiet one: a handler that wants a bound has to set it itself.** Until the 2xx is out it is a request with a body as before.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
+  window, closed and came again made the ceiling close others. The server now tells the transport in the turn it hears of the end that it reads no more. For a transport of your own: `close` may come after `closed`.
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
+  its answer, and what a handler had of a request that was reset did not count. Now it holds up the next until its handler has returned or its first second is over, and what it has counts until it returns.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): where answers waited at `max_staged`, more handlers began at once than there was memory for.** Each may leave 4 KiB more past that, which the short way in `begin` did not count.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): what the client had acknowledged before a handler began by the short way was taken for room made since,** so one more began past the allowance.
+- **2026-12-28** — **Fix (server, `session.Limits.body_rate`, not yet released): a handler that answered first and read on had no clock for the body,** so a client that sent nothing more kept its thread for ever. Its read fails now and the client gets STOP_SENDING; the answer stays.
+- **2026-12-28** — **Fix (server): such a handler was also not seen as one that waits when requests without a handler had filled the shared window,** and with `unread_timeout` they did not give way to it. With `body_rate` only: without it nobody tells the server whether a
+  handler that has answered still reads, and they stay.
+- **2026-12-28** — **Fix (server, `connections.max_memory`): when an answer that held up the next request was given up, or its last octets went to a transport without `Caps.send_progress`, the next one did not begin** before something came from the client.
+- **2026-12-27** — **Fix (`Client`): requests after an error of the client's own socket.** The error ends the client's worker, and nobody told those who asked later, or whose
+  name was being looked up then: they waited for their time limit, or for ever without one. Now they get `ConnectionClosed` at once, and in the mode `.discover` they go over TCP.
+- **2026-12-27** — **ADDED (`Server`): `engine.user.share_ns`,** how long a turn is at each kind of its work while there is more (`quicio.Options.share_ns`): 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidOptions`.
+- **2026-12-27** — Under `connections.max_memory` (not yet released) an upload is closed no more for octets that are on their way back, nor for less than a 32nd of the ceiling (by `quic`).
+- **2026-12-27** — **Under `connections.max_memory` (not yet released) handlers that wait for a thread count for all connections:** 900 clients with 32 threads held 131.8 of 64 MiB, now at most 58.1 MB. And a download the client paused does not hold up its next request, as long as handlers and their answers are within half of the allowance.
+  **ADDED:** `server.Soon` and `server.Options.soon`, for a caller that drives `ServerConnection` itself with a `ceiling`.
+- **2026-12-27** — **ADDED (`Server`): `connections.max_memory`,** the most all connections of a worker may hold together, 0 (none) by default. A connection may hold an eighth of what is free; past that its requests begin one at a time. Those that wait for a handler may hold a quarter of it, and four small ones in any case; the newest past that get H3_REQUEST_REJECTED, and their client may send them again. Datagrams nobody has read go first, and a lost request gives back at once what its handler has not read. From half
+  of it on nothing is kept ready that cannot go soon, with next to nothing free new clients are refused, above it connections are closed with H3_EXCESSIVE_LOAD for request octets nobody has read, those with the most first. `Stats.transport.memory_held`, `memory_refused`, `memory_closed`.
+  `server.Options.ceiling` and `own`, `rejected` (requests rejected for memory; `Stats.rejected` of `Server` has them too), `ServerConnection.queued` (`Queued`), `server.waiting_aside`, `server.handlerOwn`, `Session.stream_size` and `Session.nth`: for a caller that drives `ServerConnection` itself. An idle connection needs its state and 16 KiB: see `max_memory` for how many have a place.
+
+- **2026-12-27** — **ADDED: figures of a connection.** `Server.connectionInfo(req)` gives a handler round trip, window and counters of its connection
+  (`http3.ConnectionInfo`, which is `quic.connection.Info`), read by the worker during the call; `ServerConnection(T).infoOf(req)` and `awaitInfo`, `askInfo`, `takeInfo` for a caller that drives the connection itself. A transport offers it by a `pub fn info`.
+  `Client.stats().transport` (`client.Traffic`): packets and octets both ways, losses, datagrams the kernel dropped.
+- **2026-12-27** — SPEC has a section "Performance": the server side measured against nghttp3 1.20.0, 0.20 to 1.09 times its time in `Session`.
+- **2026-12-27** — One block for the headers of all DATA frames a `sendData` writes, not one for each: an answer of 64 KiB in `Session` takes about 4 % less time.
+- **2026-12-27** — **Faster large answers (server):** what a handler wrote waits in blocks of at most 16 KiB instead of one that grows, so no memory is mapped and unmapped for each answer. An answer of 64 KiB takes a ninth of
+  the time it took; the octets sent are the same, and what was written is still zeroed before a block goes back. A stream with nothing to send keeps no block any more. **ADDED: `Session.sendPart`,** `sendData` for octets that lie in pieces.
+- **2026-12-27** — **Faster check of a field section** (`message.check`, what is read and what is sent), with the same verdict on every section: values are scanned 16 octets at a time, names looked at
+  by their length and a table. A request and its answer in `Session` take about a quarter less time.
+- **2026-12-27** — **BEHAVIOURAL (server): a client that acknowledges no octet of any answer for a `write_timeout`, while some are out, has its connection closed** with H3_EXCESSIVE_LOAD. Before, one answer was reset after `write_timeout`, or after `delivery_timeout` if the transport had it whole, and the next one
+  began and was held as long. With and without `max_memory`; `write_timeout = 0` turns it off. A client that withholds only credit loses the answer, as before. `transport.SendProgress.out_all` (0 by default) says what is out: a transport of your own that leaves it 0 keeps the old behaviour.
+- **2026-12-27** — **BEHAVIOURAL (server): `write_timeout` and `delivery_timeout` count only time in which the client holds the answer up.** An answer that waits for its turn behind another one of the same client was
+  reset after `write_timeout` though the client read as fast as it could; now all answers of the connection are judged together while one waits. An answer the client gives no credit for is late as before.
+- **2026-12-27** — **ADDED: `transport.Caps.send_progress`** (false by default) and with it `sendProgress(StreamId) ?transport.SendProgress`: what the peer acknowledged of a stream, and whether the rest waits for its turn or for
+  the peer. A transport without it works as before, and there every answer is judged by itself.
+- **2026-12-27** — **ADDED (server): `session.Limits.body_rate` and `server.Options.write_rate`,** octets a second, 0 (off) by default. With them `body_timeout` and `write_timeout` are windows, and one octet
+  now and then does not renew them: a body has to bring the rate while somebody waits for it, also one that a handler reads as it comes, which had no limit here; an answer is late when the client acknowledged less than
+  the rate and less than what there was when the window began, also when the transport has all of it (`delivery_timeout` is not used then). The stream is reset, the connection goes on. `body_rate` is the rule of `http.h2_server.Limits.body_rate`; a `Session` used without the server does not look at it. While octets of another request are held back here a body is not judged, for `unread_timeout` at most in a window: one that brings less than the rate only because those fill the shared window is ended after that and one window. A handler that begins to wait while the owner is at work has its clock as well: the owner comes back for it.
+- **2026-12-27** — **`Admission.proved` (not yet released):** it names the first address the client proved. A client whose address changed during the handshake and that proves none is ended after another `handshake_timeout_ms`.
+  Documented: a client that came back from any Retry, also one the server sent by itself, has `Client.proved` in `admit` and is counted there; the gate of the README counts in both places.
+- **2026-12-27** — `AddressCheck.retry_from`, not yet released: from 2000 handshakes under way on every new client is asked, whatever it says. `stats().transport.unproved_octets_*` count headers where the limit does.
+- **2026-12-26** — **ADDED (`Server`): `Options.address_check`** (`http3.AddressCheck`: `retry_from`, `unproved_factor`) and `Server.setAddressCheck`, which changes it while the server runs: from how many handshakes
+  under way new clients prove their address first, or always, and whether an address gets 3, 2 or 1 times what came from it before. The defaults are as before.
+- **2026-12-26** — **ADDED (`Server`): `Admission.proved`,** told once when a client that was accepted with an unproved address has proved it; false ends the connection. Limits by address no longer need the round trip of `.prove`.
+- **2026-12-26** — **ADDED (server): `server.Options.request_idle_timeout`:** a connection without a request for so long is drained, whatever PINGs come. 0, off, by default.
+- **2026-12-26** — **ADDED (`Server`):** `Options.Connections.migration` and `Options.engine.user.gso`, both on as before; `stats().transport` has `retry_handshakes`, `unproved_octets_received`, `unproved_octets_sent`.
+- **2026-12-26** — **BEHAVIOURAL**, by `quic`: another port of a client's address has the ordinary limit during the handshake, a datagram of fewer than 43 octets gets no stateless reset, and a token for later visits is given only for a proved address.
+- **2026-12-26** — **ADDED (`Client.move`, not yet released):** it returns `Moved`, how many connections moved and stayed.
+- **2026-12-26** — **ADDED (`Client`): `move`** with `MoveError`: after a change of network the HTTP/3 connections and the
+  requests under way go on from another socket.
+- **2026-12-26** — **BREAKING** for an exhaustive `switch` in `server.Options.on_detached`: `server.DetachedEvent` has
+  the new tag `room`, told after a `Detached.push` said `WouldBlock`, when the response has room for that push again.
+- **2026-12-26** — **ADDED: HTTP datagrams** (RFC 9297) for requests of extended CONNECT: `server.Options.datagrams` with
+  `Server.datagrams(req)`, `client.Options.datagrams` with `Client.datagrams(&response)`, `http3.capsule` for the same over
+  the stream, `error_code.datagram_error`. Off by default. **BREAKING** for who drives `session.Session` or writes a
+  transport: the event union has the new tag `datagram` (with `session.Limits.datagrams`), `transport.Caps` has
+  `datagrams`, false by default, and with it four functions to implement. A server holds at most
+  `datagram.Options.connection_octets` unread for a connection.
+- **2026-12-26** — **Fix:** a `STOP_SENDING` that a write inside `Session.next` found first was never told, and a
+  detached response stayed until `write_timeout`. A `Detached.push` that can never fit (`max_staged` below
+  `max_staged_stream`) says `Overloaded` instead of `WouldBlock`.
+- **2026-12-26** — **ADDED (server): extended CONNECT of any protocol the server names** (RFC 9220): `server.Options.connect_protocols`.
+  A handler sees `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways; a protocol not named
+  gets 501. Empty by default. The client could ask for any name already (`RequestOptions.upgrade`).
+- **2026-12-26** — **ADDED (`Server`): `Options.host_key`,** one secret from which the keys of stateless resets and address
+  tokens are derived, so that after a restart old clients are reset at their next request and their tokens taken. Null (as before): drawn.
+- **2026-12-26** — **ADDED (`Server`): figures of the transport in `stats`:** `transport.sent`, `received`, `lost` (packets),
+  `octets_sent`, `octets_received`, `handshakes`, `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `bad_tokens`,
+  `token_handshakes`, `kernel_drops`, `no_room`. Sums over the workers that keep what closed connections did.
+- **2026-12-26** — **BEHAVIOURAL** (none of it in a release yet)**:** `Admission.Client.proved` is true only for a client that has just come back from a
+  `.prove`, not for one with a token of an earlier visit, which others can send too. With `Driver.loops`, `wait` returns only after a stop or
+  an error, also when no loop has attached yet; after it `attach` gives the new error `Stopped`. `turn` for a worker that is not
+  attached panics in every mode. A stop is faster when nobody is there any more (`quicio`).
+- **2026-12-26** — **ADDED (`Server`): `timeLeft`**, what is left of the `until` of a turn, for loops with relative timeouts.
+- **2026-12-26** — **ADDED (`Server`): a loop of the caller's can drive the workers.** `serve.Options.driver = .loops`, then `attach`, `turn` and
+  `now` in place of `start`: a turn never blocks and says what to wait for. Each worker may have a dispatcher of its own, whose
+  handlers may be fibers of the loop's thread. The server makes no thread then.
+- **2026-12-26** — **ADDED (`Server`): `serve.Options.admission`** is asked about each new client before it costs anything: accept (with a TLS
+  configuration and a token of its own), refuse, let it prove its address, ignore; and is told when nothing of an accepted
+  one is left. `Server.peerOf` tells a handler the name its client asked for, its certificate, cipher suite and that token.
+- **2026-12-26** — **BREAKING:** `serve.StartError` has `InvalidOptions`, for a server whose `driver` is `.loops`.
 - **2026-12-25** — **ADDED (`Server`):** a dispatcher of the caller hears of the end of each handler (`http.mux.Dispatcher.finished`).
 - **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, server):** a `:path` with a `#` in it is malformed (H3_MESSAGE_ERROR), as in
   `http`; `%23` is data.

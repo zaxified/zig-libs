@@ -119,6 +119,15 @@ test "writeBorrowed is asked for only with its cap" {
     try testing.expectEqual(@as(?[]const u8, null), comptime contractError(With(no_caps, "writeBorrowed", NotAFunction)));
 }
 
+test "sendProgress is asked for with its cap" {
+    const caps = comptime blk: {
+        var c = all_caps;
+        c.send_progress = true;
+        break :blk c;
+    };
+    try expectError(With(caps, "", NotAFunction), ".sendProgress");
+}
+
 test "missing declarations, and types that are no transport" {
     try expectError(u32, "u32 is not a struct");
     try expectError(struct {}, " has no `pub const caps: Caps`");
@@ -213,9 +222,15 @@ test "an error code that does not fit in 32 bits becomes H3_NO_ERROR" {
 
 test "no name of the contract speaks of how octets travel" {
     const banned = [_][]const u8{ "datagram", "packet", "timer", "timeout", "socket", "endpoint", "udp" };
+    // HTTP datagrams (RFC 9297) are part of the contract: these names and no other.
+    const allowed = [_][]const u8{ "datagrams", "DatagramError" };
     const Names = struct {
         fn check(comptime list: []const [:0]const u8) !void {
             inline for (list) |name| for (banned) |word| {
+                const known = comptime for (allowed) |a| {
+                    if (std.mem.eql(u8, name, a)) break true;
+                } else false;
+                if (known) continue;
                 if (std.ascii.findIgnoreCase(name, word) != null) {
                     std.debug.print("{s}\n", .{name});
                     return error.NameOfTheLayerBelow;

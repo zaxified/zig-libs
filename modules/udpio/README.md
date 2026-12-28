@@ -67,6 +67,11 @@ workers (`zig build run-example-udpio`).
   non-blocking, with `SO_RCVTIMEO` or connected, which it polls itself (the
   thread blocks). `wrap` looks once: do not set these on `net.handle` later.
   **`tryReceive` never waits**: it returns what has arrived, possibly nothing.
+- **A connected socket** (only through `wrap`) hears of ICMP once, by name,
+  from the next send or receive: `ConnectionRefused`, `HostUnreachable`,
+  `NetworkUnreachable`, `AccessDenied`, `MessageOversize`, `ProtocolError`.
+- **A socket of the caller's**: `Socket.adopt(fd, options)` sets them on it, but for `reuse_port` and `ip6_only`,
+  checks that it is UDP, bound and not connected, and leaves it to the caller to close. `wrap` sets nothing.
 - **`recv_errors`** (off by default, `IP_RECVERR`): without it an unconnected
   socket hears of no ICMP error. With it `send` does not report an earlier
   datagram's error as its own (8 tries; a datagram above the MTU may be queued

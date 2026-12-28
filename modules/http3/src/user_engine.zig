@@ -17,10 +17,12 @@
 //! the memory is gone already), and at worst somebody else's futex there wakes for nothing.
 
 const std = @import("std");
+const http = @import("http");
 const quic = @import("quic");
 const quicio = @import("quicio");
 const tlsserver = @import("tlsserver");
 const serve = @import("serve.zig");
+const datagram = @import("datagram.zig");
 const server = @import("server.zig");
 const Carrier = @import("carrier.zig").Carrier;
 const code = @import("error_code.zig");
@@ -34,12 +36,109 @@ const Group = quicio.Group(App);
 /// What one connection needs, and its handlers. Not in `App.Conn`, which goes with the connection.
 const Peer = struct {
     app: *App,
-    carrier: Carrier,
-    link: quicio.Link,
+    carrier: Carrier = undefined,
+    link: quicio.Link = undefined,
     /// The connection is gone, and `link` is somebody else's.
     orphan: std.atomic.Value(bool) = .init(false),
     next: ?*Peer = null,
-    h3: server.ServerConnection(Carrier),
+    /// Of `Admission.Accept`: the token, and the configuration if the client has one of its own.
+    /// `Admission.proved` changes it on the worker while a handler of early data may look.
+    token: std.atomic.Value(?*anyopaque) = .init(null),
+    tls: tlsserver.Config = undefined,
+    /// `Admission.proved` waits for the proof of its address. The worker's.
+    unproved: bool = false,
+    /// For handlers. Not there before the end of the handshake, and from then on it stays: one that began
+    /// with early data may look while the worker brings it.
+    facts: std.atomic.Value(?*const Facts) = .init(null),
+    h3: server.ServerConnection(Carrier) = undefined,
+    /// With `Connections.max_memory`: what is allocated for `h3`, on any thread.
+    held: Held = undefined,
+
+    /// Adds what goes through it to a number of its own and to one of the worker.
+    const Held = struct {
+        child: Allocator,
+        all: *std.atomic.Value(usize),
+        own: std.atomic.Value(usize) = .init(0),
+        /// Its `running` is written on any thread, the rest with the gate held.
+        soon: server.Soon,
+
+        fn allocator(x: *Held) Allocator {
+            return .{ .ptr = x, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+
+        fn add(x: *Held, n: usize) void {
+            _ = x.own.fetchAdd(n, .monotonic);
+            _ = x.all.fetchAdd(n, .monotonic);
+            x.soon.take(n);
+        }
+
+        fn sub(x: *Held, n: usize) void {
+            _ = x.own.fetchSub(n, .monotonic);
+            _ = x.all.fetchSub(n, .monotonic);
+        }
+
+        fn change(x: *Held, from: usize, to: usize) void {
+            if (to > from) x.add(to - from) else if (to < from) x.sub(from - to);
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            const p = x.child.rawAlloc(len, a, ra) orelse return null;
+            x.add(len);
+            return p;
+        }
+
+        fn resize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            if (!x.child.rawResize(mem, a, len, ra)) return false;
+            x.change(mem.len, len);
+            return true;
+        }
+
+        fn remap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            const p = x.child.rawRemap(mem, a, len, ra) orelse return null;
+            x.change(mem.len, len);
+            return p;
+        }
+
+        fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+            const x: *Held = @ptrCast(@alignCast(ctx));
+            x.child.rawFree(mem, a, ra);
+            x.sub(mem.len);
+        }
+    };
+
+    /// A copy: the connection goes before the last handler. The octets lie behind it in the same block.
+    const Facts = struct {
+        name_len: usize,
+        certificate_len: usize,
+        suite: tlsserver.record.CipherSuite,
+
+        fn take(gpa: Allocator, c: *const Connection) error{OutOfMemory}!*const Facts {
+            const name = c.serverName();
+            const leaf = c.peerCertificate() orelse "";
+            const block = try gpa.alignedAlloc(u8, .of(Facts), @sizeOf(Facts) + name.len + leaf.len);
+            const f: *Facts = @ptrCast(block.ptr);
+            f.* = .{ .name_len = name.len, .certificate_len = leaf.len, .suite = @fromBackingInt(@backingInt(c.keys.suite)) };
+            @memcpy(block[@sizeOf(Facts)..][0..name.len], name);
+            @memcpy(block[@sizeOf(Facts) + name.len ..], leaf);
+            return f;
+        }
+
+        fn bytes(f: *const Facts) []align(@alignOf(Facts)) const u8 {
+            const p: [*]align(@alignOf(Facts)) const u8 = @ptrCast(f);
+            return p[0 .. @sizeOf(Facts) + f.name_len + f.certificate_len];
+        }
+
+        fn serverName(f: *const Facts) ?[]const u8 {
+            return if (f.name_len == 0) null else f.bytes()[@sizeOf(Facts)..][0..f.name_len];
+        }
+
+        fn certificate(f: *const Facts) ?[]const u8 {
+            return if (f.certificate_len == 0) null else f.bytes()[@sizeOf(Facts) + f.name_len ..];
+        }
+    };
 
     /// `server.Options.wake`: on a handler's thread, with the gate held.
     fn wake(ctx: ?*anyopaque) void {
@@ -53,7 +152,11 @@ const App = struct {
     group: *Group,
     index: u16,
     http: *const server.Options,
+    /// That of `http`, or what `attach` brought.
+    dispatcher: ?http.mux.Dispatcher,
+    admission: ?serve.Admission,
     random: std.Random.DefaultCsprng,
+    /// What every connection has of the engine, with the certificate of `Options.tls`.
     tls: tlsserver.Config,
     /// Their connections are gone, their handlers are not. The worker's, and whoever joined it.
     leaving: ?*Peer = null,
@@ -62,32 +165,124 @@ const App = struct {
     asked: std.atomic.Value(bool) = .init(false),
     opened: std.atomic.Value(u64) = .init(0),
     closed: std.atomic.Value(u64) = .init(0),
+    /// With `Driver.loops`: its loop has it, and has not been told that it has left.
+    attached: bool = false,
+    /// `Connections.max_memory` is set: `shared` is kept, and connections look at it.
+    counts: bool = false,
+    /// Handlers write to it on their threads, so it has a cache line of its own.
+    shared: quic.endpoint.Ceiling.Shared align(std.atomic.cache_line) = .{},
 
     pub const Conn = *Peer;
 
-    pub fn incoming(a: *App, _: *const quic.endpoint.Incoming) quicio.Decision {
-        return .{ .accept = .{ .tls = &a.tls } };
+    pub fn ceiling(a: *App) *quic.endpoint.Ceiling.Shared {
+        return &a.shared;
     }
 
-    pub fn open(a: *App, conn: *Conn, c: *Connection, link: *quicio.Link, _: ?*anyopaque) error{ OutOfMemory, DispatcherRequired }!void {
-        const p = try a.gpa.create(Peer);
-        errdefer a.gpa.destroy(p);
-        p.* = .{ .app = a, .carrier = .{ .c = c }, .link = link.*, .h3 = undefined };
+    pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
+        var how: serve.Admission.Accept = .{};
+        var tell = false;
+        if (a.admission) |x| {
+            // Not `.new_token`: whoever saw that token can send it for a day, with the address on the packet that it is for.
+            const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated == .retry };
+            switch (x.admit(x.ctx, a.index, &client)) {
+                .accept => |y| {
+                    how = y;
+                    tell = x.proved != null and !client.proved;
+                },
+                .refuse => return .refuse,
+                .prove => return .retry,
+                .ignore => return .ignore,
+            }
+        }
+        // Here and not in `open`: the client's configuration has to be somewhere before that.
+        const p = a.gpa.create(Peer) catch {
+            a.giveBack(how.token);
+            return .refuse;
+        };
+        if (a.counts) _ = a.shared.octets.fetchAdd(@sizeOf(Peer), .monotonic);
+        p.* = .{ .app = a, .token = .init(how.token), .unproved = tell };
+        if (how.tls) |own| p.tls = a.configure(own);
+        return .{ .accept = .{ .tls = if (how.tls != null) &p.tls else &a.tls, .arg = p } };
+    }
+
+    /// `own` with what is the engine's in it.
+    fn configure(a: *const App, own: *const tlsserver.Config) tlsserver.Config {
+        var tls = own.*;
+        tls.alpn_protocols = a.tls.alpn_protocols;
+        tls.quic = a.tls.quic;
+        tls.random = a.tls.random;
+        // Early data comes by a ticket.
+        tls.early_data = if (tls.tickets == null) null else a.tls.early_data;
+        return tls;
+    }
+
+    /// The client got no connection.
+    pub fn unopened(a: *App, arg: ?*anyopaque) void {
+        a.discard(@ptrCast(@alignCast(arg.?)));
+    }
+
+    pub fn open(a: *App, conn: *Conn, c: *Connection, link: *quicio.Link, arg: ?*anyopaque) error{DispatcherRequired}!void {
+        const p: *Peer = @ptrCast(@alignCast(arg.?));
+        errdefer a.discard(p);
+        p.carrier = .{ .c = c };
+        p.link = link.*;
         var o = a.http.*;
+        o.dispatcher = a.dispatcher;
         o.wake = Peer.wake;
         o.wake_ctx = p;
-        try p.h3.init(a.gpa, o);
+        if (a.counts) {
+            p.held = .{ .child = a.gpa, .all = &a.shared.octets, .soon = .{ .all = &a.shared.soon } };
+            o.ceiling = &a.shared;
+            o.own = &p.held.own;
+            o.soon = &p.held.soon;
+        }
+        try p.h3.init(if (a.counts) p.held.allocator() else a.gpa, o);
         conn.* = p;
         _ = a.opened.fetchAdd(1, .release);
     }
 
-    pub fn drive(_: *App, conn: *Conn, _: *Connection, now: quic.Instant) quicio.Turn {
+    pub fn notice(a: *App, conn: *Conn, c: *Connection, n: quic.connection.Notice) void {
+        if (n != .connected) return;
+        // Not without them: a handler could not tell a client without a certificate from one it was not told of.
+        const facts = Peer.Facts.take(a.gpa, c) catch return c.fail(.internal_error, null);
+        if (a.counts) _ = a.shared.octets.fetchAdd(facts.bytes().len, .monotonic);
+        conn.*.facts.store(facts, .release);
+    }
+
+    /// Connections are gone; a handler that still runs needs `reap` on this thread.
+    pub fn idle(a: *App) bool {
+        return a.leaving == null;
+    }
+
+    pub fn drive(a: *App, conn: *Conn, c: *Connection, now: quic.Instant) quicio.Turn {
         const h3 = &conn.*.h3;
-        return switch (h3.drive(&conn.*.carrier, now)) {
+        if (conn.*.unproved and !c.isOver()) if (c.provedAddress()) |address| {
+            conn.*.unproved = false;
+            if (!a.tellProved(conn.*, address)) h3.close(&conn.*.carrier, code.excessive_load);
+        };
+        const turn = h3.drive(&conn.*.carrier, now);
+        // What a handler still has after `.done` is no longer the connection's to give back.
+        comptime std.debug.assert(server.waiting_aside == quic.endpoint.Ceiling.aside);
+        if (a.counts) c.beside = if (turn == .done) .{} else beside(@sizeOf(Peer) + conn.*.held.own.load(.monotonic), h3.queued());
+        return switch (turn) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },
             .done => .done,
         };
+    }
+
+    fn beside(octets: u64, x: server.ServerConnection(Carrier).Queued) Connection.Beside {
+        return .{ .octets = octets, .unread = x.unread, .unsent = x.unsent, .waiting = std.math.lossyCast(u32, x.waiting), .spare = std.math.lossyCast(u32, x.spare) };
+    }
+
+    /// Before `h3` takes a request of it.
+    fn tellProved(a: *App, p: *Peer, address: Io.net.IpAddress) bool {
+        const x = a.admission.?;
+        const client: serve.Admission.Client = .{ .address = address, .proved = true };
+        var token = p.token.raw;
+        const stays = x.proved.?(x.ctx, a.index, &client, &token);
+        p.token.store(token, .release);
+        return stays;
     }
 
     pub fn gone(a: *App, conn: *Conn) void {
@@ -112,7 +307,25 @@ const App = struct {
 
     fn free(a: *App, p: *Peer) void {
         p.h3.deinit();
+        a.discard(p);
+    }
+
+    /// `p` without its `h3`.
+    fn discard(a: *App, p: *Peer) void {
+        var size: usize = @sizeOf(Peer);
+        if (p.facts.load(.monotonic)) |f| {
+            size += f.bytes().len;
+            a.gpa.free(f.bytes());
+        }
+        const token = p.token.raw;
         a.gpa.destroy(p);
+        if (a.counts) _ = a.shared.octets.fetchSub(size, .monotonic);
+        a.giveBack(token);
+    }
+
+    fn giveBack(a: *App, token: ?*anyopaque) void {
+        const x = a.admission orelse return;
+        if (x.gone) |f| f(x.ctx, a.index, token);
     }
 
     /// Any thread: one of `leaving` may be finished. When the worker has left, `Engine.wait` sees to it.
@@ -121,7 +334,7 @@ const App = struct {
     }
 
     fn reap(task: *Group.Task, _: *Group.Worker) void {
-        const a: *App = @fieldParentPtr("reaper", task);
+        const a: *App = @alignCast(@fieldParentPtr("reaper", task));
         // Before the list is looked at: who ends behind this look asks for another one. And who found the
         // flag set has the gate until it is done, so this look waits for it there.
         _ = a.asked.swap(false, .acq_rel);
@@ -162,7 +375,17 @@ pub const Engine = struct {
     config: quic.connection.Config,
     quic_tls: tlsserver.server.Quic,
     early: tlsserver.server.EarlyData,
+    loops: bool,
+    /// Derived from `Options.host_key`, where there is one; the endpoints borrow them.
+    keys: struct { token: [32]u8, reset: [32]u8 } = undefined,
+    /// With `Driver.loops`: how many workers loops have, and the two marks. `wait` sleeps on it.
+    attached: std.atomic.Value(u32) = .init(0),
     group: Group,
+
+    /// In `attached`. The group stops, by `stop` or by an error.
+    const stopping: u32 = 1 << 31;
+    /// `wait` has returned, or is about to: nobody attaches any more.
+    const over: u32 = 1 << 30;
 
     /// In place.
     pub fn init(e: *Engine, gpa: Allocator, io: Io, setup: *const serve.Setup) serve.InitError!void {
@@ -176,11 +399,21 @@ pub const Engine = struct {
                 .idle_timeout_ms = n.idle_timeout_ms,
                 .handshake_timeout_ms = n.handshake_timeout_ms,
                 .keep_alive_ms = n.keep_alive_ms,
+                .migration = n.migration,
             },
             .quic_tls = .{ .transport_parameters = "" },
             .early = undefined,
+            .loops = o.driver == .loops,
             .group = undefined,
         };
+        errdefer std.crypto.secureZero(u8, std.mem.asBytes(&e.keys));
+        if (o.host_key) |secret| {
+            const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+            var prk = Hkdf.extract("zig-libs http3 host key", secret);
+            defer std.crypto.secureZero(u8, &prk);
+            Hkdf.expand(&e.keys.token, "address token", prk);
+            Hkdf.expand(&e.keys.reset, "stateless reset", prk);
+        }
         errdefer gpa.free(e.apps);
         const s = &e.config.streams;
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
@@ -189,6 +422,7 @@ pub const Engine = struct {
         s.stream_data_bidi_remote = first.stream;
         s.max_data_window = n.max_connection_window;
         s.max_data = first.connection;
+        if (o.http.datagrams != null) e.config.datagrams.max_frame_size = std.math.maxInt(u16);
 
         // Asked now, not when the first client comes.
         var tls = o.tls.*;
@@ -207,7 +441,17 @@ pub const Engine = struct {
             var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
             defer std.crypto.secureZero(u8, &seed);
             io.randomSecure(&seed) catch return error.EntropyUnavailable;
-            a.* = .{ .gpa = gpa, .group = &e.group, .index = @intCast(i), .http = setup.http, .random = .init(seed), .tls = tls };
+            a.* = .{
+                .gpa = gpa,
+                .group = &e.group,
+                .index = @intCast(i),
+                .http = setup.http,
+                .dispatcher = setup.http.dispatcher,
+                .admission = o.admission,
+                .counts = n.max_memory != 0,
+                .random = .init(seed),
+                .tls = tls,
+            };
             made += 1;
             a.tls.random = a.random.random();
         }
@@ -215,9 +459,25 @@ pub const Engine = struct {
 
         e.group.init(gpa, io, e.apps, .{
             .address = o.address,
-            .endpoint = .{ .connection = &e.config, .server = true, .max_connections = n.max, .unix_at_zero = 0 },
+            .endpoint = .{
+                .connection = &e.config,
+                .server = true,
+                .max_connections = n.max,
+                .unix_at_zero = 0,
+                .retry_from = retry_from: {
+                    var load = (quic.endpoint.Config{ .connection = &e.config, .server = true, .unix_at_zero = 0 }).retry_from;
+                    load.handshakes = o.address_check.retry_from;
+                    break :retry_from load;
+                },
+                .unproved_factor = o.address_check.unproved_factor,
+                .ceiling = if (n.max_memory == 0) null else .{ .octets = n.max_memory, .close_code = code.excessive_load },
+                // What is null the group draws.
+                .keys = if (o.host_key == null) .{} else .{ .token = &e.keys.token, .reset = &e.keys.reset },
+            },
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,
+            .gso = o.engine.user.gso,
+            .share_ns = o.engine.user.share_ns,
             .ip6_only = o.ip6_only,
             .close_code = code.no_error,
         }) catch |err| return switch (err) {
@@ -229,8 +489,11 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.group.deinit();
+        std.crypto.secureZero(u8, std.mem.asBytes(&e.keys));
         for (e.apps) |*a| {
             std.debug.assert(a.leaving == null);
+            // Every handler that was handed over has taken what was laid aside for it, or it was given back.
+            std.debug.assert(a.shared.soon.load(.monotonic) == 0);
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
         }
         e.gpa.free(e.apps);
@@ -246,17 +509,97 @@ pub const Engine = struct {
         };
     }
 
+    /// Before the worker's first turn.
+    pub fn attach(e: *Engine, worker: usize, d: http.mux.Dispatcher) error{Stopped}!void {
+        var n = e.attached.load(.acquire);
+        while (true) {
+            if (n & over != 0) return error.Stopped;
+            n = e.attached.cmpxchgWeak(n, n + 1, .acq_rel, .acquire) orelse break;
+        }
+        e.apps[worker].dispatcher = d;
+        e.apps[worker].attached = true;
+    }
+
+    pub fn turn(e: *Engine, worker: usize) serve.Turn {
+        // `wait` has the error.
+        switch (e.group.turn(worker) catch .left) {
+            .again => return .again,
+            .wait => |x| return .{ .wait = .{ .fds = x.fds, .until = x.until } },
+            .left => {
+                e.release(&e.apps[worker]);
+                return .left;
+            },
+        }
+    }
+
+    /// Whoever waits may free the engine at once, so the count is the last thing touched here. The wake takes its
+    /// address and does not look there.
+    fn release(e: *Engine, a: *App) void {
+        if (!a.attached) return;
+        a.attached = false;
+        const word = &e.attached.raw;
+        // A worker leaves only then. After an error nobody has said so yet.
+        _ = e.attached.fetchOr(stopping, .acq_rel);
+        _ = e.attached.fetchSub(1, .acq_rel);
+        wakeAll(word);
+    }
+
+    /// The system's futex and no `Io` of the caller's: `stop` may be called by a signal handler.
+    fn wakeAll(word: *const u32) void {
+        http.mux.Gate.futexIo().futexWake(u32, word, std.math.maxInt(u32));
+    }
+
+    /// Ends the workers that loops have left alone.
+    pub fn dismiss(e: *Engine) void {
+        e.group.end();
+        for (e.apps) |*a| e.release(a);
+    }
+
+    pub fn setAddressCheck(e: *Engine, check: serve.AddressCheck) void {
+        e.group.setAddressCheck(.{ .retry_from = check.retry_from, .unproved_factor = check.unproved_factor });
+    }
+
+    pub fn now(e: *const Engine) u64 {
+        return e.group.now();
+    }
+
+    /// The datagrams of a request of this engine, or null.
+    pub fn datagramsOf(_: *const Engine, req: *const http.Server.Request) ?datagram.Datagrams {
+        return server.ServerConnection(Carrier).datagramsOf(req);
+    }
+
+    /// The figures of the connection of a request of this engine.
+    pub fn infoOf(_: *const Engine, req: *const http.Server.Request) error{Canceled}!?quic.connection.Info {
+        return server.ServerConnection(Carrier).infoOf(req);
+    }
+
+    /// `connection` is what `server.connectionOf` gives for a request of this engine.
+    pub fn peerOf(_: *const Engine, connection: *anyopaque) serve.Peer {
+        const p: *const Peer = @fieldParentPtr("h3", @as(*server.ServerConnection(Carrier), @ptrCast(@alignCast(connection))));
+        const f = p.facts.load(.acquire) orelse
+            return .{ .token = p.token.load(.acquire), .server_name = null, .certificate = null, .cipher_suite = null, .handshake = false };
+        return .{ .token = p.token.load(.acquire), .server_name = f.serverName(), .certificate = f.certificate(), .cipher_suite = f.suite, .handshake = true };
+    }
+
     pub fn address(e: *const Engine) Io.net.IpAddress {
         return e.group.address();
     }
 
     pub fn stop(e: *Engine, grace_ns: u64) void {
         e.group.stop(.{ .grace_ns = grace_ns });
+        if (e.loops and e.attached.fetchOr(stopping, .acq_rel) & stopping == 0) wakeAll(&e.attached.raw);
     }
 
     pub fn wait(e: *Engine) error{NetworkFailed}!void {
+        // Loops that have not come yet are not told from loops that will not, so it takes a stop to end this.
+        if (e.loops) while (true) {
+            const n = e.attached.load(.acquire);
+            if (n & ~over == stopping) {
+                if (e.attached.cmpxchgWeak(n, n | over, .acq_rel, .acquire) == null) break;
+            } else http.mux.Gate.futexIo().futexWaitUncancelable(u32, &e.attached.raw, n);
+        };
         const ended = e.group.wait();
-        // No worker is left to do it, and none that reads the lists.
+        // Only of workers that `dismiss` ended: the others stay until the last handler is out.
         for (e.apps) |*a| while (a.leaving) |p| {
             a.leaving = p.next;
             // Waits for its handlers.
@@ -265,11 +608,33 @@ pub const Engine = struct {
         ended catch return error.NetworkFailed;
     }
 
-    pub const Counts = struct { open: u64, opened: u64 };
+    pub const Counts = struct { open: u64, opened: u64, transport: serve.Traffic };
 
     pub fn counts(e: *const Engine) Counts {
-        var c: Counts = .{ .open = 0, .opened = 0 };
-        for (e.apps) |*a| {
+        var c: Counts = .{ .open = 0, .opened = 0, .transport = .{} };
+        for (e.apps, 0..) |*a, i| {
+            const w = e.group.stats(i);
+            const t = &c.transport;
+            t.sent += w.packets_sent;
+            t.received += w.packets_received;
+            t.lost += w.packets_lost;
+            t.octets_sent += w.octets_sent;
+            t.octets_received += w.octets_received;
+            t.handshakes += w.accepted;
+            t.handshakes_done += w.established;
+            t.handshakes_refused += w.refusals;
+            t.retries += w.retries;
+            t.resets += w.resets;
+            t.bad_tokens += w.bad_tokens;
+            t.token_handshakes += w.token_clients;
+            t.retry_handshakes += w.retry_clients;
+            t.unproved_octets_received += w.unproved_octets_received;
+            t.unproved_octets_sent += w.unproved_octets_sent;
+            t.kernel_drops += w.kernel_drops;
+            t.no_room += w.dropped_full;
+            t.memory_held += w.memory_held;
+            t.memory_refused += w.memory_refused;
+            t.memory_closed += w.memory_closed;
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);
@@ -279,3 +644,76 @@ pub const Engine = struct {
         return c;
     }
 };
+
+test "what goes through a connection's allocator counts for it and for all, and comes off what was laid aside" {
+    var all: std.atomic.Value(usize) = .init(5);
+    var aside: std.atomic.Value(usize) = .init(1000);
+    var x: Peer.Held = .{ .child = std.testing.allocator, .all = &all, .soon = .{ .all = &aside } };
+    x.soon.running.store(1000, .monotonic);
+    const memory = try x.allocator().alloc(u8, 100);
+    try std.testing.expectEqual(@as(usize, 100), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 105), all.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 900), aside.load(.monotonic));
+    // Grown and shrunk in place: by the difference.
+    x.change(100, 300);
+    try std.testing.expectEqual(@as(usize, 300), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
+    x.change(300, 100);
+    try std.testing.expectEqual(@as(usize, 100), x.own.load(.monotonic));
+    x.allocator().free(memory);
+    try std.testing.expectEqual(@as(usize, 0), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 5), all.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
+}
+
+test "the endpoint is told what a connection holds, and each part of it by its name" {
+    const b = App.beside(1000, .{ .unread = 100, .unsent = 20, .waiting = 3, .spare = 1 << 40 });
+    try std.testing.expectEqual(Connection.Beside{ .octets = 1000, .unread = 100, .unsent = 20, .waiting = 3, .spare = std.math.maxInt(u32) }, b);
+}
+
+test "a client there is no memory for is refused, and `Admission.gone` has its token back" {
+    const Door = struct {
+        given: u32 = 0,
+        back: ?*anyopaque = null,
+
+        fn admit(ctx: ?*anyopaque, _: usize, _: *const serve.Admission.Client) serve.Admission.Verdict {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            d.given += 1;
+            return .{ .accept = .{ .token = d } };
+        }
+
+        fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(worker == 7 and d.back == null);
+            d.back = token;
+        }
+    };
+    var door: Door = .{};
+    var a: App = undefined;
+    a.gpa = std.testing.failing_allocator;
+    a.index = 7;
+    a.counts = false;
+    a.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
+    var in: quic.endpoint.Incoming = undefined;
+    in.remote = .{ .ip4 = .loopback(443) };
+    in.validated = .no;
+    try std.testing.expect(a.incoming(&in) == .refuse);
+    try std.testing.expectEqual(1, door.given);
+    try std.testing.expectEqual(@as(?*anyopaque, &door), door.back);
+}
+
+test "a configuration of a connection has early data only with tickets of its own" {
+    var a: App = undefined;
+    const early: tlsserver.server.EarlyData = undefined;
+    const tickets: tlsserver.Tickets = undefined;
+    a.tls.early_data = &early;
+    a.tls.alpn_protocols = &.{"h3"};
+    a.tls.quic = null;
+    var own: tlsserver.Config = undefined;
+    own.tickets = null;
+    // Not read here: whoever gives it gives it for TCP too.
+    own.early_data = &early;
+    try std.testing.expectEqual(null, a.configure(&own).early_data);
+    own.tickets = &tickets;
+    try std.testing.expectEqual(@as(@TypeOf(own.early_data), &early), a.configure(&own).early_data);
+}

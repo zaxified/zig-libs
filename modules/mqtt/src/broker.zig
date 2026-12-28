@@ -929,8 +929,12 @@ const DelayedWill = struct {
     due_ms: i64,
 };
 
+/// Every map keyed by a client's topic levels or filters here is an array hash
+/// map: they are subscribed and unsubscribed for as long as the broker runs,
+/// and `swapRemove` leaves no tombstone, where `std.HashMap`'s fill the table
+/// until every miss walks all of it.
 const Node = struct {
-    children: keyedhash.StringHashMap(*Node) = .empty,
+    children: std.ArrayHashMapUnmanaged([]const u8, *Node, keyedhash.StringArrayContext, true) = .empty,
     plus: ?*Node = null,
     /// Filters that terminate exactly here (no trailing '#').
     subs: std.ArrayListUnmanaged(SubRef) = .empty,
@@ -947,7 +951,7 @@ const Index = struct {
     root: Node = .{},
     /// Key of every node's `children`: clients choose the level names. The
     /// owner sets it before the first `add`.
-    ctx: keyedhash.StringContext = .{ .key = .{ .bytes = @splat(0) } },
+    ctx: keyedhash.StringArrayContext = .{ .key = .{ .bytes = @splat(0) } },
     /// Live non-root trie nodes (`Config.max_subscription_nodes`).
     nodes: usize = 0,
 
@@ -973,10 +977,9 @@ const Index = struct {
     }
 
     fn freeNode(alloc: std.mem.Allocator, node: *Node, is_root: bool) void {
-        var it = node.children.iterator();
-        while (it.next()) |e| {
-            freeNode(alloc, e.value_ptr.*, false);
-            alloc.free(e.key_ptr.*);
+        for (node.children.keys(), node.children.values()) |key, child| {
+            freeNode(alloc, child, false);
+            alloc.free(key);
         }
         node.children.deinit(alloc);
         if (node.plus) |p| freeNode(alloc, p, false);
@@ -1082,7 +1085,7 @@ const Index = struct {
     }
 
     /// Returns whether `node` became empty (and was pruned by the caller).
-    fn removeRec(alloc: std.mem.Allocator, ctx: keyedhash.StringContext, nodes: *usize, node: *Node, levels: [][]const u8, owner: Owner) bool {
+    fn removeRec(alloc: std.mem.Allocator, ctx: keyedhash.StringArrayContext, nodes: *usize, node: *Node, levels: [][]const u8, owner: Owner) bool {
         if (levels.len == 0) {
             removeRefFrom(&node.subs, owner);
             return node.isEmpty();
@@ -1107,7 +1110,7 @@ const Index = struct {
             const key = e.key_ptr.*;
             if (removeRec(alloc, ctx, nodes, child, levels[1..], owner)) {
                 nodes.* -= 1; // pruned only when empty: exactly this node
-                _ = node.children.removeContext(head, ctx);
+                _ = node.children.swapRemoveContext(head, ctx);
                 alloc.free(key);
                 freeNode(alloc, child, false);
             }
@@ -1130,7 +1133,7 @@ const Index = struct {
 
     fn collectRec(
         alloc: std.mem.Allocator,
-        ctx: keyedhash.StringContext,
+        ctx: keyedhash.StringArrayContext,
         node: *Node,
         rest: ?[]const u8,
         is_root: bool,
@@ -1183,7 +1186,7 @@ const Index = struct {
 /// and no leading wildcard against a `$` topic. Caller holds `mutex`.
 const GroupIndex = struct {
     const GNode = struct {
-        children: keyedhash.StringHashMap(*GNode) = .empty,
+        children: std.ArrayHashMapUnmanaged([]const u8, *GNode, keyedhash.StringArrayContext, true) = .empty,
         plus: ?*GNode = null,
         groups: std.ArrayListUnmanaged(*Shared) = .empty,
         hash_groups: std.ArrayListUnmanaged(*Shared) = .empty,
@@ -1196,17 +1199,16 @@ const GroupIndex = struct {
     root: GNode = .{},
     /// Key of every node's `children`: clients choose the level names. The
     /// owner sets it before the first `add`.
-    ctx: keyedhash.StringContext = .{ .key = .{ .bytes = @splat(0) } },
+    ctx: keyedhash.StringArrayContext = .{ .key = .{ .bytes = @splat(0) } },
 
     fn deinit(idx: *GroupIndex, alloc: std.mem.Allocator) void {
         freeNode(alloc, &idx.root, true);
     }
 
     fn freeNode(alloc: std.mem.Allocator, node: *GNode, is_root: bool) void {
-        var it = node.children.iterator();
-        while (it.next()) |e| {
-            freeNode(alloc, e.value_ptr.*, false);
-            alloc.free(e.key_ptr.*);
+        for (node.children.keys(), node.children.values()) |key, child| {
+            freeNode(alloc, child, false);
+            alloc.free(key);
         }
         node.children.deinit(alloc);
         if (node.plus) |p| freeNode(alloc, p, false);
@@ -1259,7 +1261,7 @@ const GroupIndex = struct {
     }
 
     /// Whether `node` became empty (the caller prunes it).
-    fn removeRec(alloc: std.mem.Allocator, ctx: keyedhash.StringContext, node: *GNode, levels: [][]const u8, g: *Shared) bool {
+    fn removeRec(alloc: std.mem.Allocator, ctx: keyedhash.StringArrayContext, node: *GNode, levels: [][]const u8, g: *Shared) bool {
         if (levels.len == 0) {
             removeFrom(&node.groups, g);
             return node.isEmpty();
@@ -1282,7 +1284,7 @@ const GroupIndex = struct {
             const child = e.value_ptr.*;
             const key = e.key_ptr.*;
             if (removeRec(alloc, ctx, child, levels[1..], g)) {
-                _ = node.children.removeContext(head, ctx);
+                _ = node.children.swapRemoveContext(head, ctx);
                 alloc.free(key);
                 freeNode(alloc, child, false);
             }
@@ -1308,7 +1310,7 @@ const GroupIndex = struct {
         }
     }
 
-    fn collectRec(alloc: std.mem.Allocator, ctx: keyedhash.StringContext, node: *GNode, rest: ?[]const u8, is_root: bool, dollar: bool, out: *std.ArrayListUnmanaged(*Shared), max: usize, capped: *bool) Error!void {
+    fn collectRec(alloc: std.mem.Allocator, ctx: keyedhash.StringArrayContext, node: *GNode, rest: ?[]const u8, is_root: bool, dollar: bool, out: *std.ArrayListUnmanaged(*Shared), max: usize, capped: *bool) Error!void {
         if (out.items.len >= max) {
             capped.* = true;
             return;
@@ -1923,7 +1925,7 @@ pub const Broker = struct {
     /// for 3.1.1 clients too). Guarded by `mutex`.
     shared: std.ArrayList(*Shared) = .empty,
     /// The groups by `Shared.full`, and by `{filter}` in a trie (R-MQ-7).
-    shared_by_full: keyedhash.StringHashMap(*Shared) = .empty,
+    shared_by_full: std.ArrayHashMapUnmanaged([]const u8, *Shared, keyedhash.StringArrayContext, true) = .empty,
     shared_index: GroupIndex = .{},
     /// 5.0 Wills waiting out their Will Delay Interval. Guarded by `mutex`.
     delayed_wills: std.ArrayList(DelayedWill) = .empty,
@@ -2592,7 +2594,7 @@ pub const Broker = struct {
             try b.shared.append(b.allocator, g);
             errdefer _ = b.shared.pop();
             try b.shared_by_full.putContext(b.allocator, g.full, g, b.shared_index.ctx);
-            errdefer _ = b.shared_by_full.removeContext(g.full, b.shared_index.ctx);
+            errdefer _ = b.shared_by_full.swapRemoveContext(g.full, b.shared_index.ctx);
             try b.shared_index.add(b.allocator, g.filter, g);
             break :blk g;
         };
@@ -2629,7 +2631,7 @@ pub const Broker = struct {
 
     fn dropShared(b: *Broker, g: *Shared) void {
         b.shared_index.remove(b.allocator, g.filter, g);
-        _ = b.shared_by_full.removeContext(g.full, b.shared_index.ctx);
+        _ = b.shared_by_full.swapRemoveContext(g.full, b.shared_index.ctx);
         _ = b.shared.swapRemove(g.pos);
         if (g.pos < b.shared.items.len) b.shared.items[g.pos].pos = g.pos;
         g.members.deinit(b.allocator);
@@ -12428,7 +12430,160 @@ test "a shared subscription that runs out of memory leaves no group name behind"
         saw_induced = true;
         failing.fail_index = std.math.maxInt(usize);
         try testing.expectEqual(@as(?usize, null), b.findShared("$share/g/job/a"));
+        // Not `findShared` alone: a key left behind points at freed memory.
+        try testing.expectEqual(@as(usize, 0), b.shared_by_full.count());
         try b.indexAdd("$share/g/job/a", ref);
     }
     try testing.expect(saw_induced);
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "subscriptions that come and go leave no dead slot in the filter tries or the group table" {
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var session: Session = undefined;
+    const ref: SubRef = .{ .owner = .{ .session = &session }, .qos = .at_most_once };
+    var names: [2][48]u8 = undefined;
+    var lens: [50][2]usize = undefined;
+    var kept: [50][2][48]u8 = undefined;
+    for (0..2000) |i| {
+        const at = i % kept.len;
+        if (i >= kept.len) {
+            for (0..2) |k| b.indexRemove(kept[at][k][0..lens[at][k]], ref.owner);
+        }
+        const plain = try std.mem.print(&names[0], "t{d}", .{i});
+        const shared = try std.mem.print(&names[1], "$share/g/s{d}", .{i});
+        for ([_][]const u8{ plain, shared }, 0..) |f, k| {
+            try b.indexAdd(f, ref);
+            @memcpy(kept[at][k][0..f.len], f);
+            lens[at][k] = f.len;
+        }
+    }
+    try testing.expectEqual(@as(usize, 50), b.index.root.children.count());
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&b.index.root.children));
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&b.shared_index.root.children));
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&b.shared_by_full));
+    for (&kept, lens) |*f, n| try testing.expect(b.indexRef(f[0][0..n[0]], ref.owner) != null);
+}
+
+test "removing the last filter under '+', or a group's '#' filter, leaves no node behind" {
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var session: Session = undefined;
+    const ref: SubRef = .{ .owner = .{ .session = &session }, .qos = .at_most_once };
+    for ([_][]const u8{ "a/+", "$share/g/a/#" }) |f| {
+        try b.indexAdd(f, ref);
+        b.indexRemove(f, ref.owner);
+    }
+    try testing.expectEqual(@as(usize, 0), b.index.root.children.count());
+    try testing.expectEqual(@as(usize, 0), b.shared_index.root.children.count());
+}
+
+/// Connects, sends CONNECT and reads the CONNACK.
+fn connectAndAck(io: std.Io, srv: *TcpServer) !void {
+    const stream = try srv.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var w = stream.writer(io, &.{});
+    try w.interface.writeAll(try packet.encodeConnect(&buf, .{ .client_id = "again", .keep_alive_s = 30 }));
+    var rbuf: [8]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    _ = try r.interface.takeArray(4);
+}
+
+fn serveResult(s: *TcpServer) anyerror!void {
+    return s.serve();
+}
+
+/// So that a connection that is never answered fails the test, not hangs it.
+fn shutdownAfter(io: std.Io, done: *std.Io.Event, srv: *TcpServer, serving: *std.Io.Future(anyerror!void)) void {
+    done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {
+        serving.cancel(io) catch {};
+        srv.shutdown();
+    };
+}
+
+test "a TcpServer whose serve was canceled serves connections again" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = TcpServer.init(io, &b);
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+
+    var first = try io.concurrent(serveResult, .{&srv});
+    connectAndAck(io, &srv) catch |err| {
+        first.cancel(io) catch {};
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    try testing.expectError(error.Canceled, first.cancel(io));
+
+    var second = try io.concurrent(serveResult, .{&srv});
+    var done: std.Io.Event = .unset;
+    var guard = try io.concurrent(shutdownAfter, .{ io, &done, &srv, &second });
+    const result = connectAndAck(io, &srv);
+    done.set(io);
+    guard.await(io);
+    second.cancel(io) catch {};
+    try result;
+}
+
+test "a connection for which no task starts is closed and not waited for" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const NoGroupTask = struct {
+        fn refuse(_: ?*anyopaque, _: *std.Io.Group, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque) void) std.Io.ConcurrentError!void {
+            return error.ConcurrencyUnavailable;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.groupConcurrent = NoGroupTask.refuse;
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = TcpServer.init(.{ .userdata = io.userdata, .vtable = &vtable }, &b);
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+
+    var serving = try io.concurrent(serveResult, .{&srv});
+    const stream = srv.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        serving.cancel(io) catch {};
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [8]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var done: std.Io.Event = .unset;
+    var guard = try io.concurrent(shutdownAfter, .{ io, &done, &srv, &serving });
+    // Closed by the server, with nothing on it.
+    const got = r.interface.takeByte();
+    srv.shutdown();
+    const served = serving.await(io);
+    done.set(io);
+    guard.await(io);
+    try testing.expectError(error.EndOfStream, got);
+    try served;
 }
