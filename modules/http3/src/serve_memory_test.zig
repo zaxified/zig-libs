@@ -872,7 +872,9 @@ fn untilRefused(top: u64, call: Call) !void {
     }
     for (0..500) |i| {
         Look.at(&s, top, &most, &above, &under);
-        if (i >= 100 and s.stats().transport.memory_held <= top) break;
+        const x = s.stats().transport;
+        // On a slow machine the last of them are still on their way.
+        if (i >= 100 and x.memory_refused != 0 and x.memory_held <= top) break;
         try h.io.sleep(.fromMilliseconds(10), .awake);
     }
     const t = s.stats();
