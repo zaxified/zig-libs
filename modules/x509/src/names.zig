@@ -136,6 +136,18 @@ pub fn matchDns(name: []const u8, constraint: []const u8) Match {
     return matchDomain(name, constraint);
 }
 
+/// Whether the wildcard dNSName `name` (`*.example.com`) stands for the host a
+/// dNSName constraint names (`bar.example.com`), although the wildcard itself
+/// lies outside it. An excluded subtree must refuse such a name: a peer that
+/// presents it is accepted as the excluded host. The wildcard covers exactly
+/// one label (RFC 9525 §6.3), so a deeper constraint, and one with a leading
+/// dot, is not reached. Go: CVE-2025-61727.
+pub fn wildcardCovers(name: []const u8, constraint: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, "*.")) return false;
+    const dot = std.mem.findScalar(u8, constraint, '.') orelse return false;
+    return dot != 0 and std.ascii.eqlIgnoreCase(constraint[dot..], name[1..]);
+}
+
 /// The shared domain rule (module doc). `unsupported` when either side is
 /// not a well-formed domain: an empty label (leading, trailing or doubled
 /// dot — a trailing-dot name is the same DNS name to a resolver, so it must
@@ -746,4 +758,17 @@ test "GeneralNameIterator: SAN with dNSName, rfc822Name, iPAddress" {
     try testing.expectError(error.CertificateFieldHasWrongDataType, tag9.next());
     // Bytes after the GeneralNames SEQUENCE.
     try testing.expectError(error.CertificateFieldHasInvalidLength, GeneralNameIterator.init(&.{ 0x30, 0x03, 0x82, 0x01, 'a', 0x00 }));
+}
+
+test "wildcardCovers: one label, the host named by the constraint, nothing else" {
+    const t = std.testing;
+    try t.expect(wildcardCovers("*.example.com", "bar.example.com"));
+    try t.expect(wildcardCovers("*.Example.com", "BAR.example.COM"));
+    try t.expect(!wildcardCovers("*.example.com", "a.b.example.com"));
+    try t.expect(!wildcardCovers("*.example.com", ".example.com"));
+    try t.expect(!wildcardCovers("*.example.com", "example.com"));
+    try t.expect(!wildcardCovers("*.example.com", "bar.example.org"));
+    try t.expect(!wildcardCovers("*.example.com", "com"));
+    try t.expect(!wildcardCovers("*.example.com", ""));
+    try t.expect(!wildcardCovers("foo.example.com", "bar.example.com"));
 }

@@ -221,6 +221,17 @@ for other than `any` the chain fails `ExtendedKeyUsageMismatch`; Go reads it as 
 Kept, as a `stricter` row. With no usage asked (`usages_any_of` empty, no `required_eku`) there is
 no EKU check and the empty extension passes, as every other EKU does.
 
+## x509-limbo
+
+[C2SP x509-limbo](https://github.com/C2SP/x509-limbo) is a suite of certificate chains with the verdict a validator
+should reach; most of it is the bettertls matrix (name constraints and path building).
+`zig build interop-x509 -- --limbo PATH` runs all of it (`tools/limbo.zig`; the header says which commit and how to
+fetch it, 40 MB), with Go's verdict beside every surprise. `limbo_test.zig` replays the 220 small cases committed in
+`src/data/limbo/corpus.bin` in `test-x509`. A case that comes out other than the suite expects is listed with its
+reason in `src/data/limbo/deviations.tsv`; both runs fail on an unlisted difference and on a listed one that is
+gone. The listed ones are rules of the CA/Browser Forum profile or of RFC 5280's issuing side which this module, like
+Go, does not enforce on the verifying side, and two places where it is stricter than the suite.
+
 ## `safe.zig` — the shared certificate-DER safety guard
 
 `safe.zig` is the canonical home for guarding `std.crypto.Certificate.parse`
@@ -533,6 +544,7 @@ does not look at the serial. CRL entries keep their by-value match (redundant ze
 
 - **Run:** `scripts/modtest x509`; `zig build interop-x509 [-- --seed N] [--write]` runs the live Go oracle (needs `go`, stdlib only); the benches are `zig build bench-x509` (`tools/bench.zig`, with the `tools/go_bench`, `tools/c_bench` and `tools/rust_fast_bench` foreign sides).
 - **Chains:** `chain_test.zig` over an OpenSSL 3.5-generated hierarchy per supported signature algorithm (RSA PKCS#1 v1.5, RSASSA-PSS, ECDSA P-256, P-384 and P-521 (`p521_test.zig`, fixtures from `tools/gen_p521_fixtures.py`, `openssl verify` agreeing on every verdict), Ed25519, ML-DSA-44/65/87, SLH-DSA in both hash families, plus one self-signed certificate per SLH-DSA parameter set) and dedicated rejection hierarchies (expired / not-yet-valid, name-constraint violation, non-CA issuer, pathLenConstraint exceeded, self-issued not counted, tampered signature, EKU mismatch, unknown anchor).
+- **x509-limbo:** `limbo_test.zig` over `src/data/limbo/`, the whole suite through `tools/limbo.zig` (§ x509-limbo).
 - **Go parity:** `s2_oracle_test.zig` replays the committed Go corpus and `src/data/s2/leads.bin`; `tools/interop.zig` judges the corpus again with the Go on PATH plus generated families (name constraints, hostnames, validity boundaries, EKU/pathLen, directoryName, empty EKU) (§ "Live Go oracle").
 - **Extensions, names, policy, readers:** `extensions.zig` against real certificates from `rsa.selfSignedCert` and hand-built DER fixtures for shapes that generator does not emit; `readers_test.zig`; `names` and hostname fixtures from `tools/gen_names_fixtures.py`; `certgen_test.zig`, `fixtures_test.zig`.
 - **CRL:** `crl_test.zig` and `chain_crl_test.zig` over fixtures from `tools/gen_crl_fixtures.py` and `tools/gen_crl_chain_fixtures.py`, whose verdicts the generators check against `openssl verify -crl_check` / `-crl_check_all` (OpenSSL does not backtrack, so the chain cases are asked one intermediate at a time).
@@ -582,7 +594,7 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 
 - **Certificate / CSR / CRL construction.** This module is the verifier; signing needs private keys of every algorithm, and the one consumer, ACME, owns its CSR in `acme/src/x509.zig`.
 - **Every-valid-path enumeration.** `verifyChainPath` returns the first path, which is what consumers use.
-- **Go's per-certificate error detail** (`CertificateInvalidError`): the flat error set maps its reasons. Where path building stops, the opt-in `Options.diagnostics` (`Diagnostics`: depth, subject, rejected issuer candidate, cause) names the link even when several same-subject candidates collapse the returned error into `NoTrustedPath` (OpenSSL reports an error depth and the failing certificate the same way; Go has no equivalent for the collapsed case). Post-build checks (name constraints, policy, EKU, hostname) already return their own specific error and are not recorded.
+- **Go's per-certificate error detail** (`CertificateInvalidError`): the flat error set maps its reasons. Where path building stops, the opt-in `Options.diagnostics` (`Diagnostics`: depth, subject, rejected issuer candidate, cause) names the link even when several same-subject candidates collapse the returned error into `NoTrustedPath` (OpenSSL reports an error depth and the failing certificate the same way; Go has no equivalent for the collapsed case). A complete path refused as a whole (pathLen, name constraints, policy, EKU) is recorded at its last link and also keeps its own error; the checks of the leaf alone (hygiene, hostname) return theirs and are not recorded.
 - **`SystemRoots`.** No I/O (`meta.role = .util`).
 - **otherName / x400Address / ediPartyName / registeredID name constraints.** No RFC rule; they fail closed (§ Threat model).
 - **Subject-DN `emailAddress` as an rfc822Name constraint target.** Go does not either (OpenSSL does).

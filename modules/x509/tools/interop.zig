@@ -12,6 +12,7 @@
 //!   zig build interop-x509                 # judge and compare; exit 1 on any surprise
 //!   zig build interop-x509 -- --seed N     # another draw of the generated families
 //!   zig build interop-x509 -- --write      # also rewrite src/data/s2/leads.bin
+//!   zig build interop-x509 -- --limbo P    # C2SP x509-limbo instead: see limbo.zig
 //!
 //! Two sources of cases:
 //!
@@ -41,12 +42,13 @@
 const std = @import("std");
 const x509 = @import("x509");
 const bench = @import("benchkit");
+const limbo = @import("limbo.zig");
 
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Allocator = std.mem.Allocator;
 
-const work_dir = ".zig-cache/interop-x509";
-const go_dir = "modules/x509/tools/go_oracle";
+pub const work_dir = ".zig-cache/interop-x509";
+pub const go_dir = "modules/x509/tools/go_oracle";
 const corpus_path = "modules/x509/src/data/s2/corpus.bin";
 const leads_path = "modules/x509/src/data/s2/leads.bin";
 
@@ -68,7 +70,7 @@ const Expect = enum {
 
 const Mode = enum { verify, hostname };
 
-const Case = struct {
+pub const Case = struct {
     id: []const u8,
     family: []const u8,
     mode: Mode = .verify,
@@ -791,7 +793,7 @@ fn dotted(w: *std.Io.Writer, content: []const u8) !void {
 }
 
 /// One line of `tools/go_oracle` input.
-fn writeGoCase(w: *std.Io.Writer, c: Case) !void {
+pub fn writeGoCase(w: *std.Io.Writer, c: Case) !void {
     try w.writeAll("{\"id\":");
     try writeJsonString(w, c.id);
     try w.writeAll(",\"roots\":[");
@@ -833,7 +835,7 @@ fn writeGoCase(w: *std.Io.Writer, c: Case) !void {
     try w.writeAll("]}\n");
 }
 
-const GoResult = struct {
+pub const GoResult = struct {
     id: []const u8,
     ok: bool,
     err_type: []const u8 = "",
@@ -847,6 +849,7 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(arena);
     var seed: u64 = 0x5809_2026_1026;
     var write = false;
+    var limbo_path: ?[]const u8 = null;
     var i_arg: usize = 1;
     while (i_arg < args.len) : (i_arg += 1) {
         if (std.mem.eql(u8, args[i_arg], "--write")) {
@@ -857,11 +860,16 @@ pub fn main(init: std.process.Init) !u8 {
                 std.debug.print("interop-x509: bad --seed {s}\n", .{args[i_arg]});
                 return 2;
             };
+        } else if (std.mem.eql(u8, args[i_arg], "--limbo") and i_arg + 1 < args.len) {
+            i_arg += 1;
+            limbo_path = args[i_arg];
         } else {
-            std.debug.print("usage: zig build interop-x509 [-- --seed N] [--write]\n", .{});
+            std.debug.print("usage: zig build interop-x509 [-- --seed N] [--write] [--limbo limbo.json]\n", .{});
             return 2;
         }
     }
+
+    if (limbo_path) |path| return limbo.run(gpa, arena, io, init.environ_map, path, write);
 
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, work_dir);

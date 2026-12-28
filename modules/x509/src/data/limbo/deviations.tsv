@@ -1,0 +1,51 @@
+pathlen::max-chain-depth-1-self-issued	`max_intermediates` is a work limit and counts every intermediate, self-issued ones too
+rfc5280::aki::cross-signed-root-missing-aki	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+rfc5280::aki::intermediate-missing-aki	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+rfc5280::aki::leaf-missing-aki	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+rfc5280::ca-empty-subject	an empty CA subject is not refused; it is matched like any other name. As Go
+rfc5280::crl::crlnumber-critical	cRLNumber is not used: only full CRLs are read, a delta CRL is refused
+rfc5280::crl::crlnumber-missing	cRLNumber is not used: only full CRLs are read, a delta CRL is refused
+rfc5280::leaf-ku-keycertsign	a certificate with CA attributes is accepted as a leaf (rfc5280::ca-as-leaf expects that). As Go
+rfc5280::nc::invalid-dnsname-leading-period	`.example.com` as a dNSName constraint means subdomains only. As Go
+rfc5280::nc::nc-permits-email-domain-rejects-subdomain	a bare rfc822/URI domain constraint covers subdomains too (names.zig module doc). As Go
+rfc5280::nc::nc-permits-uri-host-rejects-subdomain	a bare rfc822/URI domain constraint covers subdomains too (names.zig module doc). As Go
+rfc5280::nc::not-allowed-in-ee-critical	nameConstraints in an end-entity certificate constrains nothing. As Go
+rfc5280::nc::not-allowed-in-ee-noncritical	nameConstraints in an end-entity certificate constrains nothing. As Go
+rfc5280::nc::permitted-dns-match-noncritical	a nameConstraints not marked critical is enforced all the same; the Web PKI allows it (webpki::nc:: has the opposite expectation). As Go
+rfc5280::nc::permitted-self-issued	name constraints also apply to self-issued intermediates (RFC 5280 6.1.3 (b) exempts them); stricter, as Go
+rfc5280::pc::ica-noncritical-pc	policyConstraints not marked critical is enforced all the same. As Go
+rfc5280::root-non-critical-basic-constraints	criticality of basicConstraints is not checked. As Go
+rfc5280::san::noncritical-with-empty-subject	criticality of subjectAltName is not checked against the subject. As Go
+rfc5280::san::underscore-dns	an underscore in a dNSName matches byte for byte. As Go
+rfc5280::serial::too-long	a zero or long serialNumber is not refused, a negative one is. As Go
+rfc5280::serial::zero	a zero or long serialNumber is not refused, a negative one is. As Go
+rfc5280::ski::intermediate-missing-ski	a missing subjectKeyIdentifier is not refused. As Go
+rfc5280::ski::root-missing-ski	a missing subjectKeyIdentifier is not refused. As Go
+rfc9881::ml-dsa-44-key-agreement	the keyUsage bits RFC 9881 5 rules out for ML-DSA are not refused
+rfc9881::ml-dsa-44-key-encipherment	the keyUsage bits RFC 9881 5 rules out for ML-DSA are not refused
+webpki::aki::root-with-aki-all-fields	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+webpki::aki::root-with-aki-authoritycertissuer	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+webpki::aki::root-with-aki-authoritycertserialnumber	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+webpki::aki::root-with-aki-missing-keyidentifier	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+webpki::aki::root-with-aki-ski-mismatch	the profile rule that an issuer writes authorityKeyIdentifier in a given form is not enforced; a path needs its signature. As Go
+webpki::ca-as-leaf	a certificate with CA attributes is accepted as a leaf (rfc5280::ca-as-leaf expects that). As Go
+webpki::cn::case-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::ipv4-hex-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::ipv4-leading-zeros-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::ipv6-non-rfc5952-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::ipv6-uncompressed-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::ipv6-uppercase-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::not-in-san	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::punycode-not-in-san	the commonName is never read, so its form is not checked either. As Go
+webpki::cn::utf8-vs-punycode-mismatch	the commonName is never read, so its form is not checked either. As Go
+webpki::crl::crl-duplicate-revoked-serial	a serial listed twice gives the same verdict: revoked if listed at all
+webpki::ee-basicconstraints-ca	a certificate with CA attributes is accepted as a leaf (rfc5280::ca-as-leaf expects that). As Go
+webpki::eku::ee-anyeku	CA/Browser Forum profile of extKeyUsage; not enforced. As Go
+webpki::eku::ee-critical-eku	CA/Browser Forum profile of extKeyUsage; not enforced. As Go
+webpki::eku::ee-without-eku	CA/Browser Forum profile of extKeyUsage; not enforced. As Go
+webpki::eku::root-has-eku	CA/Browser Forum profile of extKeyUsage; not enforced. As Go
+webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf	the CA/Browser Forum minimum key size is the caller's policy; the signature math has its own floor. As Go
+webpki::forbidden-weak-rsa-in-leaf	the CA/Browser Forum minimum key size is the caller's policy; the signature math has its own floor. As Go
+webpki::forbidden-weak-rsa-key-in-root	the CA/Browser Forum minimum key size is the caller's policy; the signature math has its own floor. As Go
+webpki::san::public-suffix-multi-label-wildcard-san	needs the Public Suffix List, which this module does not carry. As Go
+webpki::san::san-critical-with-nonempty-subject	CA/Browser Forum profile; criticality of subjectAltName is not checked. As Go
