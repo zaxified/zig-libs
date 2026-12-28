@@ -40,7 +40,7 @@ structure, including the documented BerExp lazy-break + norm-bound
 rejection retry as secret-structured branches. **Remaining gate**: the in-repo ctgrind
 harness (`src/ctgrind_harness.zig`, `scripts/checks/ctgrind.sh falcon`) still
 reports secret-dependent branches in `fpr` and the sampler (SPEC.md's Threat
-model has the measurement), and no dudect/binsec run exists, so treat signing as
+model has the measurement), and no dudect or BINSEC run of signing exists, so treat signing as
 not yet side-channel-verified before production use (see `gaussian.zig`'s
 module doc).
 

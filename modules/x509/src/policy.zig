@@ -114,9 +114,19 @@ const CertPolicies = struct {
     self_issued: bool,
 };
 
+/// What `max_graph_edges` and `max_steps` have been spent on so far.
+pub const Work = struct { edges: u32 = 0, steps: u64 = 0 };
+
 /// Validates the policies of `path`, top-down: `path[0]` is the certificate
 /// the trust anchor issued, `path[path.len - 1]` the leaf.
 pub fn check(gpa: std.mem.Allocator, path: []const []const u8, opts: Options) Error!void {
+    var work: Work = .{};
+    return checkWithin(gpa, path, opts, &work);
+}
+
+/// `check` that goes on spending the budget `work` has already spent from:
+/// `opts`' two caps then hold for all the paths checked with one `work`.
+pub fn checkWithin(gpa: std.mem.Allocator, path: []const []const u8, opts: Options, work: *Work) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -125,8 +135,8 @@ pub fn check(gpa: std.mem.Allocator, path: []const []const u8, opts: Options) Er
     var explicit_policy: u64 = if (opts.require_explicit) 0 else n + 1;
     var policy_mapping: u64 = if (opts.inhibit_mapping) 0 else n + 1;
     var inhibit_any: u64 = if (opts.inhibit_any) 0 else n + 1;
-    var edges: u32 = 0;
-    var steps: u64 = 0;
+    const edges = &work.edges;
+    const steps = &work.steps;
 
     // §6.1.2 (a): one anyPolicy node. `prev` is the level of certificate i-1.
     var prev: Level = .{};
@@ -146,16 +156,16 @@ pub fn check(gpa: std.mem.Allocator, path: []const []const u8, opts: Options) Er
                 // (d)(1)(i): children of every node expecting `p` ...
                 var matched = false;
                 for (prev.nodes.items, 0..) |pn, pi| {
-                    try spend(&steps, 1 + pn.expected.len, opts);
+                    try spend(steps, 1 + pn.expected.len, opts);
                     if (!alive(pn) or !contains(pn.expected, p)) continue;
                     matched = true;
-                    try link(a, &cur, p, @intCast(pi), &edges, &steps, opts);
+                    try link(a, &cur, p, @intCast(pi), edges, steps, opts);
                 }
                 // (d)(1)(ii): ... else of the anyPolicy node.
                 if (!matched) for (prev.nodes.items, 0..) |pn, pi| {
-                    try spend(&steps, 1, opts);
+                    try spend(steps, 1, opts);
                     if (!alive(pn) or !isAny(pn.policy)) continue;
-                    try link(a, &cur, p, @intCast(pi), &edges, &steps, opts);
+                    try link(a, &cur, p, @intCast(pi), edges, steps, opts);
                 };
             }
             // (d)(2): anyPolicy stands in for every expected policy of a
@@ -163,11 +173,11 @@ pub fn check(gpa: std.mem.Allocator, path: []const []const u8, opts: Options) Er
             if (cp.has_any and (inhibit_any > 0 or (i < n and cp.self_issued))) {
                 const from_d1 = cur.nodes.items.len;
                 for (prev.nodes.items, 0..) |pn, pi| {
-                    try spend(&steps, 1 + pn.expected.len, opts);
+                    try spend(steps, 1 + pn.expected.len, opts);
                     if (!alive(pn)) continue;
                     for (pn.expected) |e| {
                         if (cur.find(e)) |ci| if (ci < from_d1) continue;
-                        try link(a, &cur, e, @intCast(pi), &edges, &steps, opts);
+                        try link(a, &cur, e, @intCast(pi), edges, steps, opts);
                     }
                 }
             }
@@ -193,11 +203,11 @@ pub fn check(gpa: std.mem.Allocator, path: []const []const u8, opts: Options) Er
             if (policy_mapping > 0) {
                 // One rewrite per issuer-domain policy: a later mapping from
                 // the same one was folded into `mapped` already.
-                try spend(&steps, mi, opts);
+                try spend(steps, mi, opts);
                 if (for (cp.mappings[0..mi]) |e| {
                     if (std.mem.eql(u8, e[0], m[0])) break true;
                 } else false) continue;
-                const mapped = try mappedSet(a, cp.mappings, m[0], &steps, opts);
+                const mapped = try mappedSet(a, cp.mappings, m[0], steps, opts);
                 if (prev.find(m[0])) |ni| {
                     prev.nodes.items[ni].expected = mapped;
                 } else if (prev.find(&oid_any_policy)) |ai| {
@@ -207,7 +217,7 @@ pub fn check(gpa: std.mem.Allocator, path: []const []const u8, opts: Options) Er
                     const ni = try prev.add(a, m[0], mapped);
                     const node = &prev.nodes.items[ni];
                     for (parents) |pp| {
-                        try charge(&edges, opts);
+                        try charge(edges, opts);
                         try node.parents.append(a, pp);
                     }
                     node.authorized = contains(opts.acceptable, m[0]);

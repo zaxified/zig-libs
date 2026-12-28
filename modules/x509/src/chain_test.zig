@@ -1223,6 +1223,87 @@ fn testChain(g: *certgen.Gen, o: struct {
     return c;
 }
 
+/// Two intermediates of one name and key, so that a leaf has two paths.
+const TwoPaths = struct {
+    g: *certgen.Gen,
+    k_root: certgen.Ecdsa.KeyPair,
+    k_inter: certgen.Ecdsa.KeyPair,
+    k_mid: certgen.Ecdsa.KeyPair,
+    k_leaf: certgen.Ecdsa.KeyPair,
+
+    fn init(g: *certgen.Gen) TwoPaths {
+        return .{ .g = g, .k_root = certgen.key(0x61), .k_inter = certgen.key(0x62), .k_mid = certgen.key(0x63), .k_leaf = certgen.key(0x65) };
+    }
+    fn root(t: *TwoPaths) ![]const u8 {
+        return t.g.cert(.{ .subject = try t.g.name("Root"), .issuer = try t.g.name("Root"), .key = &t.k_root, .signer = &t.k_root, .exts = &.{ try t.g.extCa(null), try t.g.extKuCa() } });
+    }
+    fn inter(t: *TwoPaths, under_mid: bool, extra: []const []const u8) ![]const u8 {
+        const exts = try std.mem.concat(t.g.a, []const u8, &.{ &.{ try t.g.extCa(null), try t.g.extKuCa() }, extra });
+        return t.g.cert(.{ .subject = try t.g.name("Inter"), .issuer = try t.g.name(if (under_mid) "Mid" else "Root"), .key = &t.k_inter, .signer = if (under_mid) &t.k_mid else &t.k_root, .exts = exts });
+    }
+    fn leaf(t: *TwoPaths, extra: []const []const u8) ![]const u8 {
+        const exts = try std.mem.concat(t.g.a, []const u8, &.{ &.{ try t.g.extSanDns("example.com"), try t.g.extKuLeaf() }, extra });
+        return t.g.cert(.{ .subject = try t.g.name("leaf"), .issuer = try t.g.name("Inter"), .key = &t.k_leaf, .signer = &t.k_inter, .exts = exts });
+    }
+};
+
+test "a path refused as a whole is backtracked over, and the accepted one is returned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const refused = try t.inter(false, &.{try g.extNcExcludedDns("example.com")});
+    const good = try t.inter(false, &.{});
+    const roots = [_][]const u8{try t.root()};
+    const v = try chain_mod.verifyChainPath(testing.allocator, &.{ try t.leaf(&.{}), refused, good }, &roots, .{ .now_sec = certgen.t_now });
+    defer testing.allocator.free(v.certs);
+    try testing.expectEqual(@as(usize, 3), v.certs.len);
+    try testing.expectEqualSlices(u8, good, v.certs[1]);
+}
+
+test "with every path refused, the error and the diagnostics are those of the first one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const excluded = try t.inter(false, &.{try g.extNcExcludedDns("example.com")});
+    // The second path is longer, and refused for another reason.
+    const mid = try g.cert(.{ .subject = try g.name("Mid"), .issuer = try g.name("Root"), .key = &t.k_mid, .signer = &t.k_root, .exts = &.{ try g.extCa(0), try g.extKuCa() } });
+    const long = try t.inter(true, &.{});
+    const roots = [_][]const u8{try t.root()};
+    var diag: chain_mod.Diagnostics = .{};
+    try testing.expectError(error.PathLenConstraintExceeded, chain_mod.verifyChain(testing.allocator, &.{ try t.leaf(&.{}), long, mid }, &roots, .{ .now_sec = certgen.t_now }));
+    try testing.expectError(error.NameConstraintViolated, chain_mod.verifyChain(testing.allocator, &.{ try t.leaf(&.{}), excluded, long, mid }, &roots, .{ .now_sec = certgen.t_now, .diagnostics = &diag }));
+    try testing.expectEqual(error.NameConstraintViolated, diag.cause.?);
+    try testing.expectEqual(@as(u32, 1), diag.depth);
+    try testing.expectEqualSlices(u8, excluded, diag.subject.?);
+    // The leaf's own critical extension comes before what the path is refused for.
+    const odd = try t.leaf(&.{try g.extension(&.{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x7f }, true, &.{ 0x05, 0x00 })});
+    try testing.expectError(error.UnhandledCriticalExtension, chain_mod.verifyChain(testing.allocator, &.{ odd, excluded }, &roots, .{ .now_sec = certgen.t_now }));
+}
+
+test "the policy budget holds for all the paths of one call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const p = try g.tlv(0x06, &.{&.{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x01 }});
+    const policies = try g.extension(&.{ 0x55, 0x1d, 0x20 }, false, try g.seq(&.{try g.seq(&.{p})}));
+    // clientAuth only: refused by EKU, which is judged after the policies.
+    const eku = try g.extension(&.{ 0x55, 0x1d, 0x25 }, false, try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }})}));
+    const refused = try t.inter(false, &.{ policies, eku });
+    const good = try t.inter(false, &.{policies});
+    const leaf = try t.leaf(&.{policies});
+    const roots = [_][]const u8{try t.root()};
+    var work: policy_mod.Work = .{};
+    try policy_mod.checkWithin(testing.allocator, &.{ good, leaf }, .{}, &work);
+    try testing.expect(work.steps > 0);
+    for ([_]u64{ 1, 2 }) |paths| {
+        const r = chain_mod.verifyChain(testing.allocator, &.{ leaf, refused, good }, &roots, .{ .now_sec = certgen.t_now, .required_eku = .server_auth, .policy = .{ .max_steps = paths * work.steps } });
+        if (paths == 2) _ = try r else try testing.expectError(error.ExtendedKeyUsageMismatch, r);
+    }
+}
+
 test "audit 2026-10-26: a trust anchor's own nameConstraints apply to the path" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

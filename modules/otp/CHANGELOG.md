@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **SECURITY:** `hotp` / `totp` and `fmtCode` no longer divide. The reduction modulo `10^digits` was a
+  `div` instruction on a value of the MAC, in every optimize mode when `digits` is not a compile-time constant, and the
+  digits of the code in ReleaseSmall. The time of a `div` depends on its operands on many CPUs. The key itself was not
+  an operand. No result changes.
 - **2026-12-23** — Fix: the doc comments of `hotp`, `timeStep`, `totp` and `totpVerify` say what a broken argument contract or a large `skew_steps` costs.
 - **2026-12-22** — **BEHAVIOURAL + BREAKING (no-panic sweep):** (1) `totpVerify` no longer overflows `step + i` near the top of the step range (a panic in Debug / ReleaseSafe, a wrong candidate in ReleaseFast); a step past `maxInt(u64)` is skipped. (2) `totpVerify` returns `false` for `digits` outside 1..9, `period == 0` or `unix_time < t0` instead of asserting. (3) `fmtCode` returns `error.InvalidDigits` for `digits` outside 1..9 and `error.CodeTooLarge` for `code >= 10^digits` (both were asserts; the second silently dropped high digits in ReleaseFast); `hotpFmt` and `totpFmt` return `InvalidDigits`, and `totpFmt` also `InvalidPeriod` and `TimeBeforeT0`. New `FmtCodeError` members: BREAKING for an exhaustive `switch` over it. (4) `KeyUri.totpCode` / `hotpCode` return the new `KeyUri.CodeError` (`WrongKind`, `InvalidDigits`, `InvalidPeriod`) for a hand-built `KeyUri`: BREAKING for a caller that names the old `WrongKind!u32` type. Tests: `root.test.sweep: ...` (three) and `otpauth.test.sweep: ...`. Delta mutation: see SPEC.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — `hotpVerify` and `hotpResync` (`src/stackprobe2_test.zig`). Clean. Test only.

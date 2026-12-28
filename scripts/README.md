@@ -57,6 +57,8 @@ debug it, not how the gate is run.
 | File | What it is |
 |------|------------|
 | `ctgrind.sh`, `ctgrind-expected.tsv` | Constant-time verification and the per-module expectations it is judged against. Needs valgrind, so the measurement is deliberately NOT in the gate; its source-pin half (`ctgrind.sh --verify-digests`, hashing only, ~5 s) runs in `checks-fast`, because a stale pin was the cause of every code-caused red ctgrind lane 11-07..11-11 (six full runs). |
+| `binsec.sh`, `binsec_harness.zig` | Constant-time check of small functions in the optimized binary with BINSEC (symbolic execution, in podman). It sees what ctgrind cannot: a division by or of a secret. On demand, in no lane; see § "Constant-time harnesses". |
+| `ct-divisions.py` | Lists the source lines of a constant-time module that compile to a division in ReleaseSmall, to be read by a person: which operand is secret? On demand, for a new or changed crypto module; see § "Constant-time harnesses". |
 | `check-build-options.py` | Consumer build options (CONVENTIONS.md §4.2): every module importing `zl_options` has a `## Build options` SPEC section naming each of its `<module>-<knob>` options, a `tools/sizeprobe.zig` and a floor row in `small-size-expected.tsv`; every knob and floor row belongs to such a module. Sub-second, in `checks-fast`. |
 | `small-sizes.sh`, `small-size-expected.tsv` | The size half of the `small` lane (`test.sh small`): builds every `modules/<m>/tools/sizeprobe.zig` at ReleaseSmall under `-Dprofile=default` and `-Dprofile=small` and holds each gain to its floor (about half the gain measured when the knob landed, so toolchain drift does not trip it and a knob that stopped saving does). `--measure` prints the table only. |
 | `check-http-sizeprobe.sh` | Probes the `http` module's size-limit behaviour from outside, as a consumer would. Runs on every gate — it was in the driver but missing from this table until an audit compared the two. |
@@ -843,6 +845,26 @@ both affected rows and exited 1.
 `ctgrind-expected.tsv`, so prose and expectation can still drift apart if
 someone edits one and not the other; and `--check` needs valgrind and a human
 (or a lane that has it) to run it — it is not in the gate, by design.
+
+### BINSEC — the division ctgrind cannot see
+
+`scripts/checks/binsec.sh [target ...]` (about 40 s, needs podman) runs BINSEC's
+`-checkct` over the functions exported by `scripts/checks/binsec_harness.zig`,
+built ReleaseFast and ReleaseSmall for baseline x86-64. Two differences from
+ctgrind:
+
+- **It reports a division with a secret operand.** `div` takes a time that
+  depends on its operands on many CPUs, and memcheck says nothing about it. The
+  ones found so far (2026-12-28: falcon's `mulq` and `powq`, `base58.encodeSecret`,
+  `otp`) were a `%` by a constant, a multiplication in ReleaseFast and a `div` in
+  ReleaseSmall. `scripts/checks/ct-divisions.py <module>` lists the candidates.
+- **Its verdict holds for every value of the secret** at the harness's lengths,
+  not for the one input that was run.
+
+It does not replace ctgrind: it holds only small functions (X25519 ran out of
+3 GB) and does not model AES-NI, `pclmulqdq` or CPUID, so only the portable paths
+are covered. Three `neg_` targets leak on purpose and must be found insecure.
+Run it after changing a function it covers, or the compiler version.
 
 ## Standards citations
 

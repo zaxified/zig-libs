@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **API addition:** `policy.checkWithin(gpa, path, opts, work)` with `policy.Work`: `policy.check` whose
+  two caps hold over several calls that share one `work`.
+- **2026-12-28** — **SECURITY:** a wildcard dNSName that covers an excluded host is refused with
+  `NameConstraintViolated`. Before, a CA barred from `bar.example.com` could issue `*.example.com`, and `verifyChain`
+  accepted that certificate for `bar.example.com` (the same defect as Go's CVE-2025-61727). Applies to
+  `checkNameConstraints` too. New `names.wildcardCovers`. Found with C2SP x509-limbo.
+- **2026-12-28** — **BEHAVIOURAL:** `verifyChain` / `verifyChainPath` backtrack over a complete path that fails
+  pathLenConstraint, name constraints, policies or EKU, and accept another path that passes, as Go does. Before, the
+  first path decided, so a chain with a cross-signed intermediate could be refused. When no path passes, the error is
+  that of the first one refused, and `Options.diagnostics` describes that path. `Options.max_constraint_comparisons` and
+  the two caps of `policy.Options` now bound one call over all paths tried, and a certificate sent twice is tried once
+  per link. `buildPath` still returns the first path found.
 - **2026-12-25** — Fix: chain verification used several hundred KiB of the caller's stack for every chain, ML-DSA or not
   (ReleaseFast, x86_64: a two-link ECDSA chain 360 KB, now 33 KB; ML-DSA-87 571 KB, now 329 KB), because std's ML-DSA
   locals were inlined into the path builder's frame. The check of each parameter set is now a function of its own. No

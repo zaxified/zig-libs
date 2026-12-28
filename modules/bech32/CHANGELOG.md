@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **SECURITY:** `base58.encodeSecret` / `checkEncodeSecret` (WIF, `xprv`) no longer divide by 58. In a
+  ReleaseSmall build that was a `div` instruction on the private key, whose time depends on its operands on many CPUs.
+  ReleaseFast already compiled to a multiplication. No result changes.
 - **2026-12-13** — **Delta mutation of `base58.decodeSecret` / `decodeSecretInto`: 19/21 killed, 2 equivalent (the overflow flag), 0 open**; no test needed. No code change.
 - **2026-12-12** — **API addition:** `base58.decodeSecret`, the constant-time `decode` for a secret string without a checksum (a Matrix recovery key). `checkDecodeSecret` now shares its arithmetic and answers as before.
 - **2026-12-04** — **FIX (no-panic sweep, every public entry point):** `base58.maxEncodedLenFor` multiplied `n * 1_365_658_238` in `usize` and overflowed (a safe-mode panic, silent wrap in ReleaseFast) for `n` > ~1.3e10 on 64-bit and for every `n` >= 4 on a 32-bit target, which broke `encodeSecret`/`checkEncodeSecret` there; it now computes in `u128` and saturates. `quintetsToBytesLen`/`bytesToQuintetsLen` and `quintetsToBytes`'s `.minimal` residue test formed `n * 5` / `n * 8` and overflowed likewise for a huge `n`; they are now total (split by 8 / by 5, saturating). `bytesToQuintets` and `hrpExpandInto` checked a too-short `out` with `std.debug.assert` / a bare index (undefined behaviour in ReleaseFast); both now `@panic` with a message in every build mode and document it. Everything else swept clean: see SPEC "No-panic sweep". Tests in `segwit.zig`, `bech32.zig`, `base58.zig`.
