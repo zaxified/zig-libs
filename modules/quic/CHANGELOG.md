@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **BEHAVIOURAL**, `quic.Endpoint`: `Config.retries_per_second` is 100,000 by default (was 10,000), more than one worker gets done. In a flood of first packets every new client shares that number with the flood: with a
+  server of two workers, always asking for a Retry, and 71,000 datagrams a second one of five honest clients ran out of its 5 s and others waited for up to 3 s; without the limit all five were served in 100 ms at 85,000 a second.
 - **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: where `Config.connection.grease` is on (the default), a packet with a short header for a connection that is no more is answered with a stateless reset also when its
   fixed bit is clear, within the same limits. A peer that makes use of `grease_quic_bit` in all it sends, as ngtcp2 does on half of its connections, waited for its idle timeout after a restart of the server.
 - **2026-12-28** — **Fix**, `quic.Connection`: the closing and the draining period last 10 s at most (`quic.connection.closing_most`). They were three probe timeouts whatever those were, and a client that announced a `max_ack_delay` of 16,383 ms and closed kept its state and its place in `max_connections` for 49 s. RFC 9000 §10.2 says SHOULD; SPEC names the departure.

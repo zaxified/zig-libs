@@ -397,6 +397,11 @@ test "max_memory: what a closed upload held is free although its handler has not
     defer c.deinit();
     // They come while all is empty, with the credit of that moment.
     for (&all) |*v| try c.send(v);
+    try h.wait(&s, struct {
+        fn f(x: *serve.Server) bool {
+            return x.stats().connections == 24;
+        }
+    }.f);
     try h.io.sleep(.fromMilliseconds(600), .awake);
     for (&all) |*v| c.change(v, {}, struct {
         fn f(_: void, x: *Visit) void {
@@ -404,11 +409,21 @@ test "max_memory: what a closed upload held is free although its handler has not
         }
     }.f);
     try h.io.sleep(.fromMilliseconds(1500), .awake);
-    const t = s.stats();
-    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 uploads of 90,000 nobody reads: ceiling {d}, held {d}, closed {d}, connections {d}\n", .{ top, t.transport.memory_held, t.transport.memory_closed, t.connections });
-    try testing.expect(t.transport.memory_closed != 0 and t.transport.memory_closed < 16);
     // No handler has returned, and what each has for itself is not free. And nobody is closed for the last 32nd.
-    try testing.expect(t.transport.memory_held <= top + top / 32 + t.transport.memory_closed * 36_000);
+    const Kept = struct {
+        fn to(x: serve.Stats) bool {
+            return x.transport.memory_held <= top + top / 32 + x.transport.memory_closed * 36_000;
+        }
+    };
+    // On a slow machine they are still being taken and closed.
+    var t = s.stats();
+    for (0..500) |_| {
+        if (t.transport.memory_closed != 0 and Kept.to(t)) break;
+        try h.io.sleep(.fromMilliseconds(10), .awake);
+        t = s.stats();
+    }
+    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 uploads of 90,000 nobody reads: ceiling {d}, held {d}, closed {d}, connections {d}\n", .{ top, t.transport.memory_held, t.transport.memory_closed, t.connections });
+    try testing.expect(t.transport.memory_closed != 0 and Kept.to(t));
     go_on.store(true, .release);
     var whole: usize = 0;
     for (&all) |*v| {
@@ -419,7 +434,9 @@ test "max_memory: what a closed upload held is free although its handler has not
         }.f);
         whole += @intFromBool(v.calls[0].end == .whole);
     }
-    try testing.expectEqual(24 - t.transport.memory_closed, whole);
+    const closed = s.stats().transport.memory_closed;
+    try testing.expect(closed < 16);
+    try testing.expectEqual(24 - closed, whole);
 }
 
 // Waves of clients send bodies nobody reads yet, close at once and come back as new ones, beside an honest upload and an

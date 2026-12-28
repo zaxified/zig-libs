@@ -214,8 +214,10 @@ pub const Config = struct {
     /// Version Negotiation, stateless resets and refusals, so many of each in a second; the next
     /// ones stay unsaid. 0: none.
     answers_per_second: u32 = 100,
-    /// Retries. More, because a client that gets none has no other way in.
-    retries_per_second: u32 = 10_000,
+    /// Retries. Far more, because a client that gets none has no other way in, and in a flood of first packets it shares
+    /// this number with them. The default is above what one worker gets done (some 50,000 a second), so its time is the
+    /// bound; a Retry is never longer than what it answers. Lower it where that time is needed for something else.
+    retries_per_second: u32 = 100_000,
     /// With several workers: Initials of unknown clients that are tried with the keys of a new one,
     /// because their connection ID names another worker, so many in a second. The next ones count as
     /// new clients untried. 0: none is tried, and a handshake whose packets begin to arrive at another
