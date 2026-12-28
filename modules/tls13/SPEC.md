@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 libssl (observable TLS 1.3 handshake building blocks; key schedule as its public `EVP_KDF` TLS13-KDF), against Go 1.26 `crypto/tls` and rustls (surveyed 2026-10-31; new releases re-read 2026-12-25; gap closed 2026-10-31: SecP256r1MLKEM768 and SecP384r1MLKEM1024; gap closed 2026-11-01: secp521r1 and the pure MLKEM512/768 groups; gap closed 2026-11-01 (owner: full parity with OpenSSL): FFDHE ffdhe2048..ffdhe8192, RFC 7919)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-25 (218/244, 26 eq) · src f23fb16d508a5b0a
+**Audit:** review 2026-11-01 · mutation 2026-12-28 (219/245, 26 eq) · src 11ce4676c30fa834
 
 
 **Hardening:** fuzz 2026-10-31 (`certverify.verify` 320,000 runs 2026-10-20; `kex` over all 10 groups incl. secp521r1, MLKEM512/768 and the NIST hybrids, 20,000 runs clean 2026-11-01, TLS13_FUZZ; planted mutants caught) · ct 2026-10-31 (own ctgrind harness: key schedule SHA-256/384, kex shared/server per group, CertificateVerify signers; re-pinned 2026-11-01 after the switch to the `mlkem` module: the ML-KEM rows went from 17–65 in-file contexts (std's rejection sampling over public rho and its FO `ctneq`) to 0; nonzero contexts attributed — the NIST rejection-sampling verdict on a discarded draw (P-256 rows), FFDHE's zero-exponent rejection (ffdhe*_shared 1, ffdhe*_server 2: reveals only x == 0, p ≤ 2^-225), sibling modules' own rows) · panic 2026-10-28 (independent sweep of every pub entry point: `HkdfLabel` bounds checked in every mode, exporter bounds are errors, u24 transcript length checked; hybrids 2026-10-31 reviewed blind, 0 findings in kex)
@@ -400,6 +400,10 @@ benchmark `zig build bench-tls13` (see *Performance*), the example `zig build ru
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 - **Delta mutation 2026-12-25** (`prf12.prf` under a clearing in arm64 ReleaseFast, `burn.prf_burn`): 4 mutants, 4 killed, 0 open. Without the
   clearing the dead-stack probe is red in that build; an output not written, the label and the last part of the seed left out fail the vectors.
+- **Delta mutation 2026-12-28** (`burn.kex_hybrid_burn`, 160 to 56 KiB on x86_64): 1 mutant, 32 KiB, rebuilt: 1
+  killed, 0 open. The ReleaseFast stack probe is red with it (residue of `sharedSecret` 36,591 octets deep) and green
+  with 56 KiB (157 passed, 2 skipped). `scripts/modtest tls13`: 146 passed, 13 skipped (the probe runs in ReleaseFast
+  and ReleaseSmall only).
 
 ## What is deliberately not done
 

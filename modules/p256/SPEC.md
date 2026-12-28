@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 (surveyed 2026-10-13; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-07-21 · mutation 2026-12-11 (334/422, 88 eq) · src 0bbf51c558c832f6
+**Audit:** review 2026-07-21 · mutation 2026-12-28 (338/426, 88 eq) · src 54a73c0c351738a7
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, P256_FUZZ) · ct 2026-09-28 (ctgrind) · panic 2026-10-30 (sweep + blind review: own Signature type with a total toDer (std's indexes an empty slice for r/s = 0), explicit identity-key reject; delta audit 11/12 + 1 eq)
 
@@ -459,6 +459,11 @@ A 1.2 M-input probe per modulus (random, sparse, dense, small, 2^k neighbourhood
 step (a multiply skipped or its operand wrong, one squaring less in a run of each of the six lengths, the last run one
 longer, the residue check of `sqrt` dropped), 11 killed, 0 equivalent, 0 open; the existing chain-versus-`powConst`
 test and the non-residue tests kill every one, no new test needed.
+
+**Delta mutation 2026-12-28** (`Ecdsa(Hash)` maps std's SHA-2 types to `sha2`): the map is resolved at compile time, so
+one rebuild each: every SHA-2 entry and the pass-through entry sent to a wrong hash. 4 mutants, 4 killed, 0 open (the
+byte-for-byte comparison with std and the CAVP rows). Two wrong hashes of another digest length do not compile and are
+not counted. `scripts/modtest p256`: 102 passed, 9 skipped.
 
 ## Performance
 

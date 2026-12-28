@@ -5642,6 +5642,15 @@ test "HelloRetryRequest: second-hello refusals (rustls)" {
     var regrouped = x25519_share_first;
     regrouped.groups = &.{ 0x001d, 0x0017 };
     try testing.expectEqual(error.IllegalParameter, (try retry(x25519_share_first, "", regrouped)).err.?);
+    // A share for a hybrid the client lists, not for the group asked for:
+    // `prefer_hybrid` looks at the shares, the second hello must not.
+    var prng = std.Random.DefaultPrng.init(1);
+    var kp: kex.KeyPair = undefined;
+    try kex.generate(kex.x25519_mlkem768_group, prng.random(), &kp);
+    const listed: []const u16 = &.{ kex.x25519_group, kex.x25519_mlkem768_group };
+    const unshared: Hello = .{ .groups = listed, .shares = &.{} };
+    const other: Hello = .{ .groups = listed, .shares = &.{.{ kex.x25519_mlkem768_group, kp.public[0..kp.public_len] }} };
+    try testing.expectEqual(error.IllegalParameter, (try retry(unshared, "", other)).err.?);
     // Reordered suites: not the same hello (RFC 8446 §4.1.2, Go).
     var reordered = p256_only;
     reordered.suites = &.{ 0x1303, 0x1301 };
