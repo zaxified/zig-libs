@@ -32,6 +32,8 @@ pub const Probe = struct {
     status: std.atomic.Value(u16) = .init(0),
     /// How a wait of the handler ended.
     failed: std.atomic.Value(bool) = .init(false),
+    /// The request is still being handed over: `ignores` does not answer yet.
+    handing_over: std.atomic.Value(bool) = .init(false),
     /// The test lets a handler go on.
     go: std.atomic.Value(u32) = .init(0),
     /// The response a handler left open. Whoever may push to it ends it.
@@ -233,7 +235,10 @@ pub const handlers = struct {
     }
 
     /// Answers without reading.
-    pub fn ignores(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    pub fn ignores(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        // On a thread of its own it could answer whole before the request ended
+        // and was found malformed.
+        while (Probe.of(req).handing_over.load(.acquire)) std.Thread.yield() catch {};
         try rw.writeAll("enough");
     }
 

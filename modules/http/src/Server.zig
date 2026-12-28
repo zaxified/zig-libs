@@ -16223,3 +16223,278 @@ test "integration: an upgraded connection is exempt from the write stall timeout
     }
     try testing.expect(total > 8 * 1024 * 1024);
 }
+
+// ── a response that lost something, and what it keeps (mutation 2026-12-28) ──
+
+/// A transport that takes what it is given until `broken`, unbuffered.
+const Switchable = struct {
+    broken: bool = false,
+    got: [4096]u8 = undefined,
+    len: usize = 0,
+    interface: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const s: *Switchable = @alignCast(@fieldParentPtr("interface", w));
+        if (s.broken) return error.WriteFailed;
+        var n: usize = 0;
+        for (data, 1..) |bytes, i| for (0..if (i == data.len) splat else 1) |_| {
+            if (s.len + bytes.len > s.got.len) return error.WriteFailed;
+            @memcpy(s.got[s.len..][0..bytes.len], bytes);
+            s.len += bytes.len;
+            n += bytes.len;
+        };
+        return n;
+    }
+
+    fn wire(s: *const Switchable) []const u8 {
+        return s.got[0..s.len];
+    }
+};
+
+test "a chunked response that lost octets never gets its last chunk, though the transport takes octets again" {
+    var out: Switchable = .{};
+    var body_buf: [16]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{});
+    try rw.writeAll("a");
+    rw.detach();
+    try rw.flush();
+    try testing.expect(rw.staysOpen());
+    out.broken = true;
+    const lost: [64]u8 = @splat('b');
+    try testing.expectError(error.WriteFailed, rw.writeAll(&lost));
+    // Nothing can be pushed behind a gap.
+    try testing.expect(!rw.staysOpen());
+    out.broken = false;
+    try testing.expectError(error.WriteFailed, rw.end());
+    try testing.expect(std.mem.find(u8, out.wire(), "0\r\n\r\n") == null);
+}
+
+test "a detached response that the handler ended does not stay open" {
+    var out: Switchable = .{};
+    var body_buf: [64]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{});
+    try rw.writeAll("a");
+    rw.detach();
+    try testing.expect(rw.staysOpen());
+    try rw.end();
+    try testing.expect(!rw.staysOpen());
+}
+
+test "an interim head that did not go out whole ends the connection with its response" {
+    var out: Switchable = .{ .broken = true };
+    var body_buf: [64]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{});
+    try testing.expect(!rw.connectionMustClose());
+    try testing.expectError(error.WriteFailed, rw.sendInterim(103, &.{}));
+    try testing.expect(rw.connectionMustClose());
+}
+
+test "an upgrade refused for want of header room leaves the room as it was" {
+    var out: Switchable = .{};
+    var body_buf: [64]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{ .upgradable = true });
+    // 20 octets of the copy store are left: `Connection: Upgrade` fits,
+    // `Upgrade: websocket` behind it does not.
+    const fill: [header_copy_bytes - 6 - 20]u8 = @splat('f');
+    try rw.setHeader("X-Fill", &fill);
+    try testing.expectError(error.HeaderBytesExhausted, rw.upgrade("websocket"));
+    try rw.setHeader("X-Abcdefg", "123456789");
+}
+
+test "a 101 that did not go out whole leaves no response to answer with" {
+    var out_buf: [10]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var body_buf: [64]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{ .upgradable = true });
+    try testing.expectError(error.WriteFailed, rw.upgrade("websocket"));
+    try testing.expect(rw.connectionMustClose());
+}
+
+test "a tunnel head the stream refused leaves the response for another answer" {
+    const Sink = struct {
+        heads: u32 = 0,
+        status: u16 = 0,
+
+        fn put(_: *anyopaque, _: []const u8, _: []const u8) Writer.Error!void {}
+        fn head(ctx: *anyopaque, status: u16, _: bool, _: ?u64) Writer.Error!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.heads += 1;
+            if (s.heads == 1) return error.WriteFailed;
+            s.status = status;
+        }
+        fn tunnel(_: *anyopaque) void {}
+    };
+    var sink: Sink = .{};
+    var out: Switchable = .{};
+    var body_buf: [64]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{
+        .upgradable = true,
+        .field_sink = .{ .ctx = &sink, .put = Sink.put, .head_done = Sink.head, .tunnel = Sink.tunnel },
+    });
+    try rw.setHeader("X-Kept", "1");
+    try testing.expectError(error.WriteFailed, rw.upgrade("websocket"));
+    rw.setStatus(400);
+    try rw.writeAll("no");
+    try rw.end();
+    try testing.expectEqual(@as(u16, 400), sink.status);
+    try testing.expectEqualStrings("no", out.wire());
+}
+
+test "a response that failed at its end and was reset takes a body again" {
+    var out: Switchable = .{};
+    var body_buf: [16]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{});
+    try rw.declareTrailer("x-sum");
+    rw.setStatus(204); // no trailer section: `end` cannot keep the promise
+    try testing.expect(std.meta.isError(rw.end()));
+    try rw.reset();
+    const body: [64]u8 = @splat('r');
+    try rw.writeAll(&body);
+    try rw.end();
+    try testing.expect(std.mem.find(u8, out.wire(), &body) != null);
+}
+
+test "a 2xx to CONNECT is not compressed: what follows its head is no representation" {
+    const gz = try testing.allocator.create(GzipScratch);
+    defer testing.allocator.destroy(gz);
+    var out: Switchable = .{};
+    var body_buf: [2048]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out.interface, &body_buf, &chunk_buf, .{
+        .tunnelable = true,
+        .compression = .{},
+        .gzip_scratch = gz,
+        .accept_gzip = true,
+    });
+    try rw.setHeader("Content-Type", "text/plain");
+    const body: [1500]u8 = @splat('c');
+    try rw.writeAll(&body);
+    try rw.end();
+    try testing.expect(std.mem.find(u8, out.wire(), "Content-Encoding") == null);
+    try testing.expect(std.mem.endsWith(u8, out.wire(), &body));
+}
+
+test "a socket `endServing` shut ended its connection in order" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var s = Server.init(io, testing.allocator, .{ .handler = testHandler });
+    defer s.deinit();
+    var listener = try cancelListener(io);
+    defer listener.deinit(io);
+    var pair = try SilentPeer.open(io, &listener);
+    defer pair.close(io);
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var sw = pair.conn.writer(io, &.{});
+    var tr: TimeoutReader = .init(&sr, io, null, 0, 0, &buf);
+    var tw: TimeoutWriter = .init(&sw, io, null, 0, &.{});
+    sr.err = error.ConnectionResetByPeer;
+    try testing.expectEqual(ConnEnd.errored, s.connEnd(&tr, &tw));
+    s.endServing();
+    try testing.expectEqual(ConnEnd.normal, s.connEnd(&tr, &tw));
+}
+
+fn askForMore(t: *TimeoutReader, w: *Writer, asked: *u32) Reader.StreamError!?usize {
+    return t.readOrAsk(w, .unlimited, .{ .ctx = asked, .wanted = probeWanted, .ask = probeAsk });
+}
+
+fn probeWanted(_: *anyopaque) bool {
+    return true;
+}
+
+fn probeAsk(ctx: *anyopaque) bool {
+    const n: *u32 = @ptrCast(@alignCast(ctx));
+    n.* += 1;
+    return true;
+}
+
+test "cancel: a canceled wait that would have asked the peer asks nobody" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try cancelListener(io);
+    defer server.deinit(io);
+    var pair = try SilentPeer.open(io, &server);
+    defer pair.close(io);
+
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var tr: TimeoutReader = .init(&sr, io, null, 5000, 0, &buf);
+    var dest: [64]u8 = undefined;
+    var w: Writer = .fixed(&dest);
+    var asked: u32 = 0;
+
+    var fut = try io.concurrent(askForMore, .{ &tr, &w, &asked });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.ReadFailed, fut.cancel(io));
+    try testing.expect(tr.canceled);
+    try testing.expectEqual(@as(u32, 0), asked);
+}
+
+test "a deadline that is here asks the peer nothing and waits for nothing more" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var listener = try cancelListener(io);
+    defer listener.deinit(io);
+    var pair = try SilentPeer.open(io, &listener);
+    defer pair.close(io);
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var tr: TimeoutReader = .init(&sr, io, null, 50, 0, &buf);
+    tr.deadline_ns = 1;
+    var dest: [64]u8 = undefined;
+    var w: Writer = .fixed(&dest);
+    var asked: u32 = 0;
+    try testing.expectEqual(@as(?usize, null), try askForMore(&tr, &w, &asked));
+    try testing.expectEqual(@as(u32, 0), asked);
+}
+
+test "on_conn_closed: a client that never sends its PROXY header or its ClientHello timed out" {
+    if (!tls_enabled) return error.SkipZigTest;
+    const tlsserver = @import("tlsserver");
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const trusted = [_]netaddr.Prefix{netaddr.parsePrefix("127.0.0.0/8").?};
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(testing.allocator);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(3);
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random() };
+    for ([_]bool{ false, true }) |tls| {
+        var rec: SummaryRec = .{};
+        var server = init(io, testing.allocator, .{
+            .handler = testHandler,
+            .proxy_protocol = if (tls) null else .{ .trusted = &trusted },
+            .tls = if (tls) .{ .config = &cfg } else null,
+            .read_timeout_ms = 100,
+            .on_conn_closed = SummaryRec.record,
+            .on_conn_closed_ctx = &rec,
+        });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [64]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        _ = sr.interface.discardRemaining() catch {};
+        try waitNoConns(io, &server);
+        try testing.expectEqual(ConnEnd.timed_out, rec.sum.end);
+    }
+}

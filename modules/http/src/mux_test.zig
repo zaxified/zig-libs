@@ -447,6 +447,9 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
     defer probe.gate = null;
     defer Conn.core.drain(&c);
 
+    probe.handing_over.store(true, .release);
+    defer probe.handing_over.store(false, .release); // before `drain`, which waits for the handler
+
     // The last request id there is.
     const id: u62 = std.math.maxInt(u62) - 3;
     try c.request(id, sc.fields, .{ .complete = !sc.open and sc.body.len == 0 and sc.trailers.len == 0 });
@@ -455,6 +458,7 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
         c.data(id, b);
     }
     if (!sc.open) try c.finish(id, sc.trailers);
+    probe.handing_over.store(false, .release);
     try c.settle();
     probe.pushMore(c.detachedStreams());
     c.detachedStreams().close(id);
@@ -1553,6 +1557,8 @@ test "mux: a body that lost octets for want of memory never ends as a whole one"
     c.starved = &failing;
     c.data(0, &(@as([4096]u8, @splat('x'))));
     c.starved = null;
+    // What comes behind the gap is not the body's next piece.
+    c.data(0, "de");
     try c.finish(0, &.{});
     probe.go.store(1, .release);
     try c.settle();

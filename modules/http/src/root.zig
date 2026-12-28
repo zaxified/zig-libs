@@ -696,6 +696,7 @@ test {
     _ = @import("h2_corpus_test.zig");
     _ = @import("mux_test.zig");
     _ = @import("own_answers_test.zig");
+    _ = @import("tls_listener.zig");
     _ = @import("tls_threads_test.zig");
     _ = @import("h2_send_test.zig");
     _ = @import("h2_server_clock_test.zig");
@@ -708,6 +709,7 @@ test {
     _ = @import("credit_test.zig");
     _ = @import("priority.zig");
     _ = @import("priority_test.zig");
+    _ = @import("h2_gate_test.zig");
     _ = @import("addresses_test.zig");
     _ = @import("h1_once_test.zig");
     _ = @import("cut_read_test.zig");
@@ -1118,4 +1120,15 @@ test "resolveLocation: an absolute Location fits out exactly or is refused; a me
     const fits = try resolveLocation(rbase, loc[0 .. max_merged_path - 1], &big);
     try testing.expectEqual(@as(usize, "http://h/".len + max_merged_path - 1), fits.len);
     try testing.expectError(error.RedirectTooLong, resolveLocation(rbase, loc[0..max_merged_path], &big));
+}
+
+test "redirectMethodFor: a 303 leaves HEAD as it is (RFC 9110 §15.4.4)" {
+    try std.testing.expectEqual(@as(?Method, .head), redirectMethodFor(303, .head));
+}
+
+test "resolveLocation: an empty reference gets no `?` from a base without a query; a leading colon is no scheme" {
+    const base = try Url.parse("http://h/d/p");
+    var out: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("http://h/d/p", try resolveLocation(base, "", &out));
+    try std.testing.expectEqualStrings("http://h/d/:x", try resolveLocation(base, ":x", &out));
 }

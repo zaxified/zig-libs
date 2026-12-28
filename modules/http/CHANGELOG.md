@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** more tests from the delta mutation of the server
+  side.
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a test handler shared by the protocol tests waits
+  until the test has handed its request over (a race of the test).
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests added for guards of the server side that
+  no test noticed the removal of (delta mutation).
 - **2026-12-28** — **SECURITY, Fix (server, HTTP/2, `h2_server.Options.priorities` with a dispatcher): a client could make a handler
   spin.** An urgent response without room and a less urgent one behind it: each time the first asked for room and got none,
   it woke all who wait, itself too, and asked again, some 200,000 times a second for as long as the client gave nothing

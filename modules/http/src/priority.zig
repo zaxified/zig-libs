@@ -223,3 +223,11 @@ test "the order: urgency, then the not incremental ones by id, then the incremen
     };
     for (order, 0..) |a, i| for (order, 0..) |b, j| try std.testing.expectEqual(i < j, a.before(b));
 }
+
+test "a parameter, an escaped backslash and a byte sequence with `/` cost no field its priority" {
+    // RFC 8941 §3.1.2 (spaces behind `;`), §3.3.3 (`\\`), §3.3.5 (base64).
+    for ([_][]const u8{ "u=1; a=2", "u=1, x=\"a\\\\b\"", "u=1, x=:ab/+:" }) |value| {
+        errdefer std.debug.print("value: {s}\n", .{value});
+        try std.testing.expectEqual(@as(u3, 1), parse(value).?.urgency);
+    }
+}
