@@ -631,7 +631,21 @@ test "ceiling: idle connections cannot have those closed that ask for a page" {
     const e = r.server();
     var pages: [40]u32 = undefined;
     var came: usize = 0;
+    var squeezed: u64 = 0;
     for (0..500) |tick| {
+        // While pages are under way there is room for a sixteenth less than is held, for a while: more than the 32nd from which
+        // on somebody is closed, and less than the pages hold. Closing is for what was received and not read, and neither the
+        // idle ones nor the pages have any of that.
+        if (tick == 400) {
+            squeezed = e.inUse() - e.inUse() / 16;
+            var holds: u64 = 0;
+            for (e.slots) |*s| if (s.c) |c| {
+                holds += c.streams.holds();
+            };
+            try testing.expect(holds > e.inUse() - squeezed);
+            r.t.server().cfg.ceiling.?.octets = squeezed;
+        }
+        if (tick == 405) r.t.server().cfg.ceiling.?.octets = top;
         // They stop just before new ones are refused.
         if (e.pool.allowance > 300_000) for (0..4) |_| {
             _ = try r.t.connect(0, .{ .streams = 1, .octets = 10, .stay = true, .config = &lazy });
