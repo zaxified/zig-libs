@@ -67,12 +67,14 @@ pub const Routes = struct {
     const Place = struct { hash: u32, ref: Ref };
     const empty: Place = .{ .hash = 0, .ref = .{ .row = .waiting, .slot = std.math.maxInt(u28) } };
 
-    /// Room for `rows`, with a quarter of the places left free at least.
-    pub fn init(gpa: Allocator, rows: usize, key: keyedhash.Key) error{OutOfMemory}!Routes {
+    /// Room for `rows`, with a quarter of the places left free at least. In place, so that the key is in no
+    /// frame on the way.
+    pub fn init(t: *Routes, gpa: Allocator, rows: usize, key: *const keyedhash.Key) error{OutOfMemory}!void {
         const least = std.math.add(usize, rows, rows / 3 + 1) catch return error.OutOfMemory;
         const places = try gpa.alloc(Place, std.math.ceilPowerOfTwo(usize, least) catch return error.OutOfMemory);
         @memset(places, empty);
-        return .{ .places = places, .key = key };
+        t.* = .{ .places = places, .key = undefined };
+        @memcpy(&t.key.bytes, &key.bytes);
     }
 
     pub fn deinit(t: *Routes, gpa: Allocator) void {

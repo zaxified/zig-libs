@@ -1314,7 +1314,7 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
   none at all; clients that look as if they took much, or forge RESET_STREAM of a large final size, have nobody closed; idle ones have nobody closed; no closing twice for what is on its way back, and none for what no connection holds; an allocator that fails at 30 moments. In `streams_test.zig` each of
   the things that wake a writer is the only one that comes. Each of the uses taken out, one at a time (the cap of writing, the rule from half on, the credit of the connection, the first windows, refusing, closing), turns one to four of
   these tests red.
-- **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
+- **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast; since 2026-12-28 also ReleaseSmall, x86_64) finds nothing of the keys or the generator below any call, and 32 octets of
   neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
 - **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).
 

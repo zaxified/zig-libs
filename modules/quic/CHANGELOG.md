@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix**, `quic.Endpoint`: built for size (ReleaseSmall), `init` left the seed of its generator and the key that names connections on the stack below it. The clearing behind each draw is 3 KiB there, not 1, and that key is handed over by pointer. Other builds left nothing.
 - **2026-12-28** — **Performance:** a packet takes the record of its frames in registers, not from memory just written: up to 0.9 % fewer cycles.
 - **2026-12-28** — **Performance:** an ACK frame is written without reading the bits of its first range again, up to 128 words each time: about 3 % fewer cycles for requests with small answers.
 - **2026-12-28** — **Performance:** the flags of a stream are changed together where one change was read back at once: 0.8 to 1.4 % fewer cycles for requests with small answers.

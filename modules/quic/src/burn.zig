@@ -7,6 +7,7 @@
 //! `hpke/src/burn.zig`; `stack` stores 32 octets at a time, here and in `quic-crypto`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Zero `n` bytes of stack below the caller; `n` is a multiple of 32.
 pub noinline fn stack(comptime n: usize) void {
@@ -66,8 +67,10 @@ pub const reset_burn = 1024;
 /// `endpoint_stackprobe_test.zig`.
 pub const challenge_burn = 512;
 
-/// A draw from the generator of an endpoint, whose state gives every later connection ID.
-pub const draw_burn = 1024;
+/// A draw from the generator of an endpoint, whose state gives every later connection ID, and its start from
+/// the caller's seed. Built for size the frames reach 1504 octets (x86_64, 2026-12-28), and 1024 left the seed there;
+/// in ReleaseFast it is less than 831.
+pub const draw_burn = if (builtin.mode == .small) 3 * 1024 else 1024;
 
 /// The fields of a new connection: the first half of its seed goes to `recovery` by value. The frame of
 /// `Connection.begin` is 6.3 KiB in x86_64_v3 ReleaseFast (2026-12-26); once per connection.
