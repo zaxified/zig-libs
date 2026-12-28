@@ -118,6 +118,10 @@ test "window: less than the window may lie unread: what was given stays, and it 
     try testing.expectEqual(@as(u64, 104_096), w.advance(64_096, 20_000_000, 100, 1 << 20, 40_000));
     // The window itself is as it was, for when there is more again.
     try testing.expectEqual(@as(u64, 164_096), w.advance(64_096, 40_000_000, 100, 1 << 20, unlimited));
+    // A bound that leaves the whole window is none: an eighth of it, as ever.
+    w = Window.init(100_000);
+    try testing.expect(!w.due(12_499, 100_000, false, 100_000));
+    try testing.expect(w.due(12_500, 100_000, false, 100_000));
 }
 
 test "window: growth follows the rate of consumption, not the number of updates" {

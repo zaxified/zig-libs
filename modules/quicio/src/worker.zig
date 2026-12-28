@@ -790,7 +790,13 @@ pub fn Worker(comptime App: type) type {
             w.count("receive_errors", 1);
             switch (err) {
                 // An ICMP message about something sent; the socket is well.
-                error.ConnectionRefused => return,
+                error.ConnectionRefused,
+                error.AccessDenied,
+                error.HostUnreachable,
+                error.NetworkUnreachable,
+                error.MessageOversize,
+                error.ProtocolError,
+                => return,
                 error.OptionUnsupported => return error.SocketFailed,
                 error.SystemResources, error.NetworkDown => w.strange = 0,
                 error.Unexpected => {

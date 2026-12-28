@@ -13,6 +13,7 @@ const profiles = @import("sim/profiles.zig");
 const netmod = @import("sim/net.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const duo = @import("sim/duo.zig");
+const streams_mod = @import("streams.zig");
 const packet = @import("packet.zig");
 const unit = @import("connection_unit_test.zig");
 const Duo = duo.Duo;
@@ -650,4 +651,53 @@ test "connection: the client's key log has the server's lines, each once, with a
         w.now_ms += 1000;
         seed += 1;
     }
+}
+
+test "conn: a writer under a pressed pool holds by the congestion window as it is now, not as the last datagram left it" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w } });
+    defer d.deinit();
+    try d.connect();
+    const c = d.client();
+    const id = try c.openStream(.bidi);
+    c.streams.pool.pressed = true;
+    // As after a loss that a timer declared: no datagram came since the window fell.
+    c.streams.windowIs(1 << 30);
+    const bytes: [200_000]u8 = @splat('w');
+    try testing.expectEqual(2 * c.recovery.path().congestion.window() + streams_mod.ahead, try c.write(id, &bytes));
+}
+
+test "conn: a writer that waits under a pressed pool is told when the congestion window grows, with nothing freed yet" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w } });
+    defer d.deinit();
+    try d.connect();
+    const c = d.client();
+    const id = try c.openStream(.bidi);
+    c.streams.pool.pressed = true;
+    const bytes: [200_000]u8 = @splat('w');
+    _ = try c.write(id, &bytes);
+    try testing.expectEqual(@as(usize, 0), try c.write(id, &bytes));
+    while (c.event()) |_| {}
+    try testing.expect(try d.send(0) > 3);
+    // The first is late; the two behind it are acknowledged, which frees none of what the stream holds.
+    const late = d.queue[1].orderedRemove(0);
+    defer d.gpa.free(late.bytes);
+    for (d.queue[1].items[2..]) |x| d.gpa.free(x.bytes);
+    d.queue[1].shrinkRetainingCapacity(2);
+    try d.deliver(1);
+    const held = c.streams.held;
+    const window = c.recovery.path().congestion.window();
+    _ = try d.send(1);
+    try d.deliver(0);
+    try testing.expect(c.streams.held == held and c.recovery.path().congestion.window() > window);
+    var told = false;
+    while (c.event()) |ev| told = told or ev == .writable;
+    try testing.expect(told);
 }

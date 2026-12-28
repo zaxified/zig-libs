@@ -335,6 +335,183 @@ fn checkEncoder(e: *const Encoder) !void {
     if (e.risk_streams != 0) driver.hit("stream-at-risk");
 }
 
+// ── no panic: hostile values, any order, a failing allocator ────────────────
+
+fn drawBound(comptime T: type, comptime S: type, src: *S) T {
+    const v = [_]T{ 0, 1, 31, 32, 33, 64, 200, 4096, std.math.maxInt(T) };
+    return v[src.index(v.len)];
+}
+
+/// Mostly a usable value, so that the calls get somewhere.
+fn drawOption(comptime T: type, comptime S: type, src: *S, usual: T) T {
+    return if (src.valueRangeAtMost(u8, 0, 3) == 0) drawBound(T, S, src) else usual;
+}
+
+/// One `SectionReader` and the octets it is fed, against a claimed length that
+/// may be untrue.
+const Open = struct {
+    reader: qpack.SectionReader,
+    buf: [256]u8,
+    n: usize,
+    at: usize = 0,
+};
+
+/// Every `Decoder` and `SectionReader` call with any option, any claimed
+/// length and in any order. Errors are answers; a panic is the finding.
+fn hostileDecoderHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const capacity = capacities[src.index(capacities.len)];
+    var r = try Recording.make(S, src, gpa, capacity);
+    defer r.deinit(gpa);
+    var failing: std.testing.FailingAllocator = .init(gpa, .{
+        .fail_index = if (src.valueRangeAtMost(u8, 0, 3) != 0) std.math.maxInt(usize) else src.valueRangeAtMost(u8, 0, 60),
+    });
+    const a = failing.allocator();
+    var d: Decoder = .init(a, .{
+        .max_table_capacity = drawOption(usize, S, src, @intCast(capacity)),
+        .max_blocked_streams = drawOption(u32, S, src, 4),
+        .max_field_section_size = drawOption(usize, S, src, 64 * 1024),
+        .max_blocked_bytes = drawOption(usize, S, src, 64 * 1024),
+        .max_decoder_stream_bytes = drawOption(usize, S, src, 16 * 1024),
+    });
+    defer d.deinit();
+    var open: [4]?Open = @splat(null);
+    defer for (&open) |*o| if (o.*) |*x| x.reader.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var fed: usize = 0;
+    const ids = [_]u62{ 0, 1, 2, std.math.maxInt(u62) };
+    for (0..src.valueRangeAtMost(u8, 1, 48)) |_| {
+        const slot = &open[src.index(open.len)];
+        const id = ids[src.index(ids.len)];
+        var section: [256]u8 = undefined;
+        var n: usize = 0;
+        if (src.valueRangeAtMost(u8, 0, 4) != 0) {
+            const made = r.sections[src.index(r.sections.len)].items;
+            n = @min(section.len, made.len);
+            @memcpy(section[0..n], made[0..n]);
+            if (src.valueRangeAtMost(u8, 0, 3) == 0) n = damage(S, src, &section, n);
+        } else n = src.slice(section[0..src.valueRangeAtMost(u8, 0, 40)]);
+        switch (src.valueRangeAtMost(u8, 0, 8)) {
+            0 => {
+                if (slot.*) |*x| x.reader.deinit();
+                slot.* = null;
+                const len: u64 = switch (src.valueRangeAtMost(u8, 0, 15)) {
+                    0 => 0,
+                    1 => n + 1,
+                    2 => n -| 1,
+                    3 => std.math.maxInt(u64),
+                    4 => src.value(u64),
+                    else => n,
+                };
+                const reader = d.sectionReader(id, len) catch continue;
+                slot.* = .{ .reader = reader, .buf = section, .n = n };
+                driver.hit("hostile-reader");
+            },
+            1, 2 => if (slot.*) |*x| {
+                const k = if (src.value(bool)) x.n - x.at else @min(x.n - x.at, src.valueRangeAtMost(u16, 0, 16));
+                const took = x.reader.feed(x.buf[x.at..][0..k]) catch continue;
+                try testing.expect(took <= k);
+                x.at += took;
+                _ = x.reader.done();
+            },
+            3 => if (slot.*) |*x| {
+                // Half of the time with everything fed first.
+                if (src.value(bool)) x.at += x.reader.feed(x.buf[x.at..x.n]) catch 0;
+                var result = x.reader.finish() catch continue;
+                driver.hit("hostile-finished");
+                if (result == .fields) result.fields.deinit(a);
+            },
+            4 => {
+                var result = d.decodeSection(id, section[0..n]) catch continue;
+                if (result == .fields) result.fields.deinit(a);
+            },
+            5 => d.cancelStream(id) catch {},
+            6 => {
+                const k = @min(r.instructions.items.len - fed, src.valueRangeAtMost(u16, 0, 200));
+                d.feedEncoderStream(r.instructions.items[fed..][0..k]) catch continue;
+                fed += k;
+            },
+            7 => while (d.nextUnblocked() catch null) |u| {
+                var list = u.result catch continue;
+                list.deinit(a);
+                driver.hit("hostile-unblocked");
+            },
+            else => {
+                d.writeDecoderStream(&out) catch {};
+                out.clearRetainingCapacity();
+            },
+        }
+        try testing.expect(d.blocked_bytes <= d.options.max_blocked_bytes);
+        _ = d.blockedCount();
+        _ = d.settings();
+    }
+}
+
+/// Every `Encoder` call with any option, setting and field, in any order, and
+/// on again after a failed allocation.
+fn hostileEncoderHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var failing: std.testing.FailingAllocator = .init(gpa, .{
+        .fail_index = if (src.value(bool)) std.math.maxInt(usize) else src.valueRangeAtMost(u8, 0, 60),
+    });
+    const a = failing.allocator();
+    var e: Encoder = .init(a, .{
+        .policy = drawPolicy(S, src),
+        .max_table_capacity = if (src.value(bool)) 4096 else drawBound(usize, S, src),
+        .max_unacked_sections = drawBound(u32, S, src),
+        .default_sensitive = src.value(bool),
+    });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(a);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(a);
+    const ids = [_]u62{ 0, 1, 2, 3, std.math.maxInt(u62) };
+    var big: [600]u8 = @splat('v');
+    var random: [6][64]u8 = undefined;
+    var fields: [6]Field = undefined;
+    var no_index: [8]bool = undefined;
+    for (0..src.valueRangeAtMost(u8, 1, 40)) |_| {
+        // Memory comes back, and the encoder is used on.
+        if (src.valueRangeAtMost(u8, 0, 3) == 0) failing.fail_index = std.math.maxInt(usize);
+        const n = src.valueRangeAtMost(u8, 0, fields.len);
+        for (fields[0..n], 0..) |*f, i| {
+            f.* = drawField(S, src, &random[i]);
+            if (src.valueRangeAtMost(u8, 0, 9) == 0) f.value = big[0..src.valueRangeAtMost(u16, 0, big.len)];
+        }
+        switch (src.valueRangeAtMost(u8, 0, 8)) {
+            0 => e.setPeerSettings(.{
+                .max_table_capacity = if (src.value(bool)) 4096 else drawBound(u64, S, src),
+                .max_blocked_streams = drawBound(u64, S, src),
+            }, &ins) catch {},
+            1 => e.setTableCapacity(drawBound(usize, S, src), &ins) catch {},
+            2 => _ = e.insert(drawField(S, src, &random[0]), &ins) catch {},
+            3 => _ = e.duplicate(if (src.value(bool)) src.valueRangeAtMost(u8, 0, 4) else std.math.maxInt(u64), &ins) catch {},
+            4, 5 => e.encodeSection(ids[src.index(ids.len)], fields[0..n], &section, &ins) catch {},
+            6 => {
+                for (&no_index) |*x| x.* = src.value(bool);
+                e.encodeSectionWith(ids[src.index(ids.len)], fields[0..n], &section, &ins, .{
+                    .max_instruction_octets = drawBound(usize, S, src),
+                    .no_index = no_index[0..src.valueRangeAtMost(u8, 0, no_index.len)],
+                }) catch {};
+                driver.hit("hostile-section-with");
+            },
+            else => {
+                var bytes: [16]u8 = undefined;
+                var len: usize = 0;
+                if (src.value(bool)) {
+                    const flags: u8, const prefix: u4 = ([_]struct { u8, u4 }{ .{ 0x80, 7 }, .{ 0x40, 6 }, .{ 0x00, 6 } })[src.index(3)];
+                    var tmp: [wire.max_int_len]u8 = undefined;
+                    len = wire.encodeInt(&tmp, flags, prefix, if (src.value(bool)) src.valueRangeAtMost(u8, 0, 4) else wire.max_int);
+                    @memcpy(bytes[0..len], tmp[0..len]);
+                } else len = src.slice(&bytes);
+                // A decoder stream error closes the connection.
+                e.feedDecoderStream(bytes[0..len]) catch return;
+            },
+        }
+        section.clearRetainingCapacity();
+    }
+}
+
 // ── the model ───────────────────────────────────────────────────────────────
 
 const streams = 6;
@@ -596,6 +773,8 @@ fn modelSmith(_: void, smith: *std.testing.Smith) anyerror!void {
 
 fn seeded(comptime harness: anytype, seeds: usize) !void {
     for (0..seeds) |seed| {
+        // A panic has to name its seed too.
+        errdefer std.debug.print("seed {d}\n", .{seed});
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: driver.Rng = .{ .r = prng.random() };
         harness(driver.Rng, &rng, testing.allocator) catch |err| {
@@ -624,6 +803,8 @@ test "fuzz driver: QPACK_FUZZ" {
         .{ sectionHarness, driver.Options{ .prefix = "QPACK_FUZZ", .name = "sections" } },
         .{ decoderStreamHarness, driver.Options{ .prefix = "QPACK_FUZZ", .name = "decoder-stream" } },
         .{ modelHarness, driver.Options{ .prefix = "QPACK_FUZZ", .name = "model", .scale = 4 } },
+        .{ hostileDecoderHarness, driver.Options{ .prefix = "QPACK_FUZZ", .name = "hostile-decoder" } },
+        .{ hostileEncoderHarness, driver.Options{ .prefix = "QPACK_FUZZ", .name = "hostile-encoder" } },
     });
 }
 
@@ -632,4 +813,6 @@ test "fuzz harnesses over 300 seeds each" {
     try seeded(sectionHarness, 300);
     try seeded(decoderStreamHarness, 300);
     try seeded(modelHarness, 100);
+    try seeded(hostileDecoderHarness, 600);
+    try seeded(hostileEncoderHarness, 600);
 }

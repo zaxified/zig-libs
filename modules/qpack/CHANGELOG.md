@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — Fix: `SectionReader.finish` called again after it had
+  returned a result reached `unreachable`; it is `StreamCancelled` now.
 - **2026-12-27** — Performance: encoding takes 0.41–0.83× the cycles of ls-qpack
   2.7.1 (was 0.50–1.22×) and decoding 0.86–0.91× (was 1.03–1.32×). The Huffman
   coder reads and writes whole words, a string is coded in one pass, and static
