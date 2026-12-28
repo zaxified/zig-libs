@@ -251,7 +251,8 @@ that thread call `stop`: then there is only that thread to wait for.
   getting its share of all new clients, and nobody would answer them. `wait`
   returns the error.
 
-A framework with an event loop of its own takes `quic.Endpoint` alone.
+A framework with an event loop of its own drives the workers with `Group.turn`
+(above), or takes `quic.Endpoint` alone and brings the sockets itself.
 
 Provenance: written from `socket(7)`, `udp(7)`, `ip(7)`, `ipv6(7)` and the
 kernel's documentation of socket filters; the protocol is `quic`'s. quic-go

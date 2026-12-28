@@ -57,7 +57,7 @@ the project's public reputation, not read or measured.
 | `:authority` checked against the certificate and 421 by the server | left to the handler, nobody would |
 | signing off the worker's thread (`quic` offers `signatureRequest`, not used) | missing, nobody would with ECDSA; RSA stalls the worker |
 | event "room again" for a detached response (`DetachedEvent.room`) | done |
-| client: migration to another network | missing, with `quic`'s |
+| client: migration to another network | done: `Client.move` |
 | client: race with TCP, repeats of idempotent requests, ICMP | missing, nobody would |
 
 **Where we are ahead:** nothing claimed. **Where we are behind:** the rows above marked *a user would notice*.
@@ -1132,7 +1132,6 @@ over a kernel's QUIC sockets has to answer these.
 - **A bound for one client address** of the server's own. `admission` lets the caller keep one, with `proved` also without a round trip (2026-12-26).
 - **`admission` decides at once** (2026-12-26). One that has to ask somebody else first would need a client that waits, which `quic.Endpoint`
   has and `quicio` does not hand on. Size: S to M, when somebody needs it.
-- **A least rate for answers.** A client that takes one octet every 59 s keeps a thread of the pool.
 - **Several hosts behind one address:** stateless reset and address tokens have keys of one process; `quicio` would have
   to take them from outside.
 - **Signatures of the handshake off the worker.** An RSA signature stands in the way of the worker's other connections.
