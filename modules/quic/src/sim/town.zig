@@ -52,6 +52,19 @@ fn octets(out: []u8, id: StreamId, from: usize) void {
     }
 }
 
+/// Whether `bytes` are `octet` from `from` on. A run at once: most of what a town moves is read by this.
+fn holds(bytes: []const u8, id: StreamId, from: usize) bool {
+    var want: [1024]u8 = undefined;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = @min(want.len, bytes.len - i);
+        octets(want[0..n], id, from + i);
+        if (!std.mem.eql(u8, bytes[i..][0..n], want[0..n])) return false;
+        i += n;
+    }
+    return true;
+}
+
 /// What the workers of a town share, if a test gives them nothing else.
 pub const token_key: [32]u8 = "the static key of all our tokens".*;
 pub const other_token_key: [32]u8 = "a key nobody else has, for a day".*;
@@ -421,7 +434,7 @@ pub const Worker = struct {
             }
             while (!s.over and a.job.rate == 0 and !a.stopped) {
                 const r = c.peek(s.id) catch break;
-                for (r.bytes, s.moved..) |b, i| if (b != octet(s.id, i)) return error.WrongOctet;
+                if (!holds(r.bytes, s.id, s.moved)) return error.WrongOctet;
                 const n = r.bytes.len;
                 const fin = r.fin;
                 if (n == 0 and !fin) break;
