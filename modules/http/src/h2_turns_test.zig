@@ -1179,6 +1179,12 @@ pub const Deaf = struct {
 pub fn fillSocket(io: std.Io, client: std.Io.net.Stream) !void {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
+    // A buffer the kernel sizes by itself grows again as ACKs come, also after
+    // it was full: a write that was canceled then finds room, and the
+    // connection lives (seen under load). A size of our own stays.
+    const small: c_int = 4096;
+    if (linux.errno(linux.setsockopt(client.socket.handle, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int))) != .SUCCESS)
+        return error.TestUnexpectedResult;
     const junk: [4096]u8 = @splat(0);
     var still: usize = 0;
     while (still < 50) {

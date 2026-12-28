@@ -4061,7 +4061,7 @@ fn awaitReading(io: std.Io, sync: *Session.Sync, want: bool, reads: usize) !void
         const ok = sync.reading == want and sync.reads >= reads;
         sync.unlock();
         if (ok) return;
-        if (waited == 2000) return error.TestTimedOut;
+        if (waited == 10_000) return error.TestTimedOut; // 20 s and more: a busy machine
         io.sleep(.fromMilliseconds(2), .awake) catch {};
     }
 }
@@ -4330,12 +4330,16 @@ const StallRig = struct {
     }
 };
 
+const stall_slack_ms = 1500;
+
 fn expectATimedOut(r: *StallRig, t0: i64, limit_ms: i64) !void {
     try awaitTrue(r.io, &r.a.done);
     try testing.expectEqual(@as(?Error, error.Timeout), r.a.err);
     const took = r.a.end_ms - t0;
     try testing.expect(took >= @divTrunc(limit_ms * 8, 10));
-    try testing.expect(took < limit_ms + 450);
+    // Late by a busy machine's scheduling (886 ms for a limit of 250 ms was
+    // seen), not by another limit: callers pick one that this can tell apart.
+    try testing.expect(took < limit_ms + stall_slack_ms);
     // Only A is gone: RST_STREAM CANCEL went out, the session is intact, B waits on.
     try testing.expect(try r.sentCancel(r.sid_a));
     try testing.expectEqual(@as(?Error, null), r.s.broken);
@@ -4344,11 +4348,11 @@ fn expectATimedOut(r: *StallRig, t0: i64, limit_ms: i64) !void {
 
 fn stallSilentRig(a_leads: bool) !void {
     var r: StallRig = undefined;
-    try r.init(250);
+    try r.init(1000); // twice and a half of it is past `stall_slack_ms`
     defer r.deinit();
     const t0 = nowMs(r.io);
     try r.start(a_leads);
-    try expectATimedOut(&r, t0, 250);
+    try expectATimedOut(&r, t0, 1000);
     // B, which has no limit, takes the read over (or carries on) and finishes.
     try r.data(r.sid_b, "BB", true);
     try awaitTrue(r.io, &r.b.done);
@@ -4368,9 +4372,10 @@ fn stallChattyRig(a_leads: bool) !void {
     const t0 = nowMs(r.io);
     try r.start(a_leads);
     // Traffic on B every 100 ms keeps the socket (and B) busy: it must not
-    // keep A alive.
+    // keep A alive. It goes on for longer than `expectATimedOut` allows, so that
+    // a limit which the traffic restarts is late.
     var i: usize = 0;
-    while (i < 8 and !r.a.done.load(.acquire)) : (i += 1) {
+    while (i < 30 and !r.a.done.load(.acquire)) : (i += 1) {
         try r.data(r.sid_b, "b", false);
         r.io.sleep(.fromMilliseconds(100), .awake) catch {};
     }
@@ -4386,21 +4391,26 @@ test "stall limit: other streams' traffic does not prolong a stalled stream, lea
     try stallChattyRig(false);
 }
 
+/// A limit, and a gap between frames far enough under it that a busy machine
+/// does not stretch one past it; `trickle_frames` gaps are past it together.
+const trickle_limit_ms = 1500;
+const trickle_gap_ms = 300;
+const trickle_frames = 6;
+
 fn stallTrickleRig(a_leads: bool) !void {
     var r: StallRig = undefined;
-    try r.init(300);
+    try r.init(trickle_limit_ms);
     defer r.deinit();
     try r.start(a_leads);
-    // One DATA frame per 150 ms on A: longer than the limit in all, never
-    // longer than the limit apart.
-    for (0..5) |_| {
-        r.io.sleep(.fromMilliseconds(150), .awake) catch {};
+    // Longer than the limit in all, never longer than the limit apart.
+    for (0..trickle_frames) |_| {
+        r.io.sleep(.fromMilliseconds(trickle_gap_ms), .awake) catch {};
         try r.data(r.sid_a, "a", false);
     }
     try r.data(r.sid_a, "A", true);
     try awaitTrue(r.io, &r.a.done);
     try testing.expectEqual(@as(?Error, null), r.a.err);
-    try testing.expectEqualStrings("aaaaaA", r.a.body[0..r.a.len]);
+    try testing.expectEqualStrings("aaaaaaA", r.a.body[0..r.a.len]);
     try r.data(r.sid_b, "B", true);
     try awaitTrue(r.io, &r.b.done);
     try testing.expectEqual(@as(?Error, null), r.b.err);
@@ -4443,14 +4453,14 @@ test "stall limit: a canceled task is Canceled, not Timeout (follower, and leade
 
 test "stall limit: a frame on the stream that carries no body octet (an empty DATA frame) restarts the clock too" {
     var r: StallRig = undefined;
-    try r.init(300);
+    try r.init(trickle_limit_ms);
     defer r.deinit();
     try r.start(true);
-    // Five empty DATA frames 150 ms apart: 750 ms with no body octet, each
-    // gap shorter than the limit. `readBody` stays inside one wait the whole
+    // Empty DATA frames: longer than the limit with no body octet, each gap
+    // shorter than the limit. `readBody` stays inside one wait the whole
     // time, so only the stream's activity can keep it alive.
-    for (0..5) |_| {
-        r.io.sleep(.fromMilliseconds(150), .awake) catch {};
+    for (0..trickle_frames) |_| {
+        r.io.sleep(.fromMilliseconds(trickle_gap_ms), .awake) catch {};
         try r.data(r.sid_a, "", false);
     }
     try r.data(r.sid_a, "A", true);
