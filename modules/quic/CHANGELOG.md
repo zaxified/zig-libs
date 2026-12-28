@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix**, `quic.Connection.close`: after `Event.closed` was taken it did nothing, so what a peer that had closed left unread stayed until `deinit`, three probe timeouts later, and against a `Config.ceiling` other connections were closed for it. It now frees streams, borrowed pieces and received datagrams, without a packet or an event.
 - **2026-12-27** — Tests only: the simulation counted octets to an address as too many when the answer that proved it had come from another one. The endpoint was right (RFC 9000 §8.2.3).
 - **2026-12-27** — **The ceiling (not yet released) closes nobody for less than a 32nd of it (`Ceiling.closes_from`), nor while what is too much goes down by itself.** Before, uploads were closed for octets that were on their way back. The first closing comes 3 to 10 ms after the ceiling was passed; `nextTimeout` names that moment.
 - **2026-12-27** — **ADDED (the ceiling, not yet released): `Ceiling.Shared.soon`,** octets an owner will need and does not hold yet. They make the allowance smaller, ask nobody and close nobody. And nobody is closed any more when all that is unread together would not bring the endpoint below its ceiling.

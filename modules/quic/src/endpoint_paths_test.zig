@@ -11,6 +11,7 @@ const connection_paths = @import("connection_paths.zig");
 const endpoint = @import("endpoint.zig");
 const testkit = @import("testkit");
 const town = @import("sim/town.zig");
+const api = @import("sim/api.zig");
 const rules = @import("endpoint_rules_test.zig");
 const Rig = rules.Rig;
 const End = town.End;
@@ -470,6 +471,32 @@ fn steered(_: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) vo
 /// Broken: the same ID every time.
 fn stuck(_: ?*anyopaque, out: []u8, _: endpoint.CidGenerator.Request) void {
     @memset(out, 0x5a);
+}
+
+/// Writes a whole ID twice, the same one, and from then on only its first two octets.
+fn dirty(ctx: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    const calls: *u8 = @ptrCast(ctx.?);
+    defer calls.* +|= 1;
+    if (calls.* < 2) @memset(out, 0xee);
+    out[0] = request.steering_octet;
+    out[1] = if (calls.* < 2) 0xee else calls.*;
+}
+
+test "endpoint: what a generator leaves out of an ID is zero, whatever the try before wrote" {
+    var calls: u8 = 0;
+    var o: town.Options = .{};
+    o.server.cid_generator = .{ .make = dirty, .ctx = &calls };
+    var r: Rig = try .init(o);
+    defer r.deinit();
+    const e = r.server();
+    var ids: [2]quic.Cid = undefined;
+    for (&ids, 0..) |*id, k| {
+        const from = api.address(@intCast(77 + k), 1);
+        const h = try e.accept(r.t.now, r.hit(e, from, try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+        id.* = e.get(h).?.local_cid;
+    }
+    try testing.expectEqual(@as(u8, 2), ids[1].slice()[1]);
+    for (ids[1].slice()[2..]) |octet| try testing.expectEqual(@as(u8, 0), octet);
 }
 
 fn generated(generator: endpoint.CidGenerator, workers: u8) !struct { handed: u64, fallbacks: u64 } {
