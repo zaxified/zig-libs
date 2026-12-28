@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-25 · mutation 2026-12-23 (1295/1352, 56 eq) · src 4ab0139cf0157977
 
-**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
+**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
 **Performance:** ref 0.20–1.07× ngtcp2/nghttp3 1.20.0 · fastest ? (measured 2026-12-27)
 
@@ -972,6 +972,9 @@ over TCP, as if it had not been early ("Sent or not").
   with echoes at both ends for want of room to write. A slow reader of a body larger than every buffer gets all of it.
   Closes at any moment: what was `stream_done` is read whole. Early data; limits known late; allocation failure at
   every step.
+- `server_fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-server-options`): a server connection with drawn and extreme values of
+  the options of datagrams, of a ceiling and of the clocks, a client that asks for tunnels, datagrams that arrive as anybody
+  might send them, handlers that do not wait. Only that nothing panics or goes on for ever, and that all memory comes back.
 - `fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-toy`): random plans over both.
 
 **How the next part uses them:** a test function that takes the transport type `T`, makes a `T.Pair`, gives each side
@@ -1077,6 +1080,8 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
+  count of what was taken before it (`server.zig`, `session.zig`). Size: S.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are

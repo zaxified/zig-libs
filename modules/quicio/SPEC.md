@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-25 (310/314, 4 eq) · src 4665a6459ea2b65d
+**Audit:** review 2026-12-25 · mutation 2026-12-27 (311/315, 4 eq) · src d1b818d10eb25f0a
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice)
 
@@ -402,6 +402,8 @@ them, which only there can be told from `undefined`. The equivalent ones cost a 
 a receive that finds nothing (two), a ring for a mark that was set already, and naming the address a socket has anyway.
 Conditions of the two test seams are not counted. The first build left 77 of 332 alive, and three defects came out of
 that: see the CHANGELOG.
+
+**Mutation 2026-12-27** (delta: the arm of `receiveFailed` for ICMP reports, Debug): 1 mutant, killed.
 
 **Mutation 2026-12-27** (what changed since the 25th: each function touched, as a whole; 274 mutants, most of them over the
 worker with two sockets): 256 killed, 18 equivalent, none open. ReleaseSafe. The first tests left 118 undecided, and reading those lines

@@ -3,7 +3,9 @@
 //! Deterministic fuzz driver (`UDPIO_FUZZ=<runs>[,<first seed>]`) over the pure
 //! parts, which are also the no-panic surface: `decodeControl` on arbitrary and
 //! on structured octets (against a model that reads the list the octets were
-//! built from), `encodeControl`, `Segments` and `Batch.init`.
+//! built from), `encodeControl`, `decodeQueued`, `Segments` and `Batch.init`;
+//! and over loopback sockets (`bind`, `adopt`, `wrap`, every send, receive and
+//! queue call with any message and any room).
 
 const std = @import("std");
 const testing = std.testing;
@@ -15,7 +17,7 @@ const IpAddress = std.Io.net.IpAddress;
 
 const header_len = @sizeOf(linux.cmsghdr);
 
-pub const Label = enum { raw, malformed, structured, local_v4, local_v6, ecn, gro, drops, truncated_tail, encoded, refused, segments_many };
+pub const Label = enum { raw, malformed, structured, local_v4, local_v6, ecn, gro, drops, truncated_tail, encoded, refused, segments_many, queued, adopted, adopt_refused, sent, send_failed, many, received, taken };
 var reach: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
 fn mark(comptime l: Label) void {
@@ -45,8 +47,41 @@ pub fn rawHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     const b = root.decodeControl(shifted[shift..][0..n]);
     try testing.expectEqualDeep(root.decodeError(bytes[0..n]), root.decodeError(shifted[shift..][0..n]));
     mark(.raw);
+    try testing.expectEqualDeep(root.decodeQueued(bytes[0..n]), root.decodeQueued(shifted[shift..][0..n]));
     if (a.malformed) mark(.malformed);
     if (!std.meta.eql(a, b)) return error.AlignmentChangedTheAnswer;
+    queuedOctets(S, src);
+}
+
+/// Error-queue lists with lying lengths and arbitrary contents: `decodeQueued`
+/// answers or declines, never more.
+fn queuedOctets(comptime S: type, src: *S) void {
+    const queued_kinds = [_]struct { level: i32, kind: i32 }{
+        .{ .level = linux.SOL.IP, .kind = linux.IP.RECVERR },
+        .{ .level = linux.SOL.IPV6, .kind = linux.IPV6.RECVERR },
+        .{ .level = linux.SOL.SOCKET, .kind = linux.SO.TIMESTAMPING_OLD },
+    };
+    var bytes: [320]u8 = undefined;
+    for (&bytes) |*x| x.* = src.value(u8);
+    var at: usize = 0;
+    for (0..src.valueRangeAtMost(u8, 1, 4)) |_| {
+        if (at + header_len > bytes.len) break;
+        const k = queued_kinds[src.valueRangeAtMost(u8, 0, queued_kinds.len - 1)];
+        const data_len = src.valueRangeAtMost(u16, 0, 80);
+        const claimed: usize = switch (src.valueRangeAtMost(u8, 0, 9)) {
+            0 => src.value(usize),
+            1 => src.valueRangeAtMost(u8, 0, header_len),
+            else => header_len + data_len,
+        };
+        std.mem.writeInt(usize, bytes[at..][0..@sizeOf(usize)], claimed, .native);
+        std.mem.writeInt(i32, bytes[at + @sizeOf(usize) ..][0..4], k.level, .native);
+        std.mem.writeInt(i32, bytes[at + @sizeOf(usize) + 4 ..][0..4], k.kind, .native);
+        // `ee_origin`: the transmit timestamps' own, sometimes.
+        if (at + header_len + 4 < bytes.len and src.valueRangeAtMost(u8, 0, 1) == 0) bytes[at + header_len + 4] = 4;
+        at += std.mem.alignForward(usize, header_len + data_len, linux.cmsg_align);
+    }
+    const end = src.valueRangeAtMost(u16, 0, @intCast(@min(at, bytes.len)));
+    if (root.decodeQueued(bytes[0..end]) != null) mark(.queued);
 }
 
 /// Messages from a list, the last one possibly cut: the decoder must answer
@@ -188,6 +223,185 @@ pub fn encodeHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror
     if (batch.controls.len != batch.datagrams.len) return error.BatchLength;
 }
 
+/// A descriptor of the caller's in one of the states `adopt` can meet; null when
+/// this kernel cannot make it.
+fn drawDescriptor(comptime S: type, src: *S) ?linux.fd_t {
+    const kind = src.valueRangeAtMost(u8, 0, 6);
+    if (kind == 6) return -1;
+    const family: u32 = if (kind == 1) linux.AF.INET6 else if (kind == 2) linux.AF.UNIX else linux.AF.INET;
+    const type_: u32 = if (kind == 3) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+    const nonblock: u32 = if (src.valueRangeAtMost(u8, 0, 1) == 0) 0 else linux.SOCK.NONBLOCK;
+    const rc = linux.socket(family, type_ | linux.SOCK.CLOEXEC | nonblock, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    if (kind != 4 and family != linux.AF.UNIX) {
+        var a: root.SockAddr = undefined;
+        const len = a.set(if (family == linux.AF.INET6) .{ .ip6 = .loopback(0) } else .{ .ip4 = .loopback(0) });
+        _ = linux.bind(fd, &a.any, len);
+        if (kind == 5) {
+            var peer_len: linux.socklen_t = @sizeOf(root.SockAddr);
+            _ = linux.getsockname(fd, &a.any, &peer_len);
+            _ = linux.connect(fd, &a.any, peer_len);
+        }
+    }
+    return fd;
+}
+
+fn drawOptions(comptime S: type, src: *S) root.Options {
+    var opts: root.Options = .{};
+    const bits = src.value(u16);
+    opts.pktinfo = bits & 1 != 0;
+    opts.ecn = bits & 2 != 0;
+    opts.gro = bits & 4 != 0;
+    opts.gso = bits & 8 != 0;
+    opts.timestamps = bits & 16 != 0;
+    opts.recv_errors = bits & 32 != 0;
+    opts.tx_timestamps = bits & 64 != 0;
+    opts.rx_hardware_timestamps = bits & 128 != 0;
+    opts.drop_counter = bits & 256 != 0;
+    opts.reuse_port = bits & 512 != 0;
+    if (bits & 1024 != 0) opts.ip6_only = bits & 2048 != 0;
+    if (bits & 4096 != 0) opts.dont_fragment = .off;
+    if (bits & 8192 != 0) opts.recv_buffer = src.value(u31);
+    if (bits & 16384 != 0) opts.send_buffer = src.value(u31);
+    return opts;
+}
+
+/// One message to `sink` (loopback), or to port 0, or with a source or an
+/// interface that does not go with it.
+fn drawMessage(comptime S: type, src: *S, data: []const u8, to: *const IpAddress) root.Outgoing {
+    const size: u16 = switch (src.valueRangeAtMost(u8, 0, 5)) {
+        0, 1 => 0,
+        2 => src.valueRangeAtMost(u16, 1, 8),
+        3 => 1232,
+        4 => std.math.maxInt(u16),
+        else => src.value(u16),
+    };
+    // Small segments make one datagram each: keep those messages short.
+    const most: usize = if (size != 0 and size < 64) 600 else data.len;
+    const len: usize = if (src.valueRangeAtMost(u8, 0, 3) == 0) src.valueRangeAtMost(u32, 0, @intCast(most)) else src.valueRangeAtMost(u32, 0, @intCast(@min(most, 3000)));
+    var m: root.Outgoing = .{
+        .to = to,
+        .data = data[0..len],
+        .segment_size = size,
+        .ecn = @fromBackingInt(@intCast(src.valueRangeAtMost(u8, 0, 3))),
+        .dscp = .{ .ip4 = @truncate(src.value(u8)), .ip6 = @truncate(src.value(u8)) },
+    };
+    if (src.valueRangeAtMost(u8, 0, 5) == 0) m.source = switch (src.valueRangeAtMost(u8, 0, 2)) {
+        0 => .{ .ip4 = .loopback(src.value(u16)) },
+        1 => .{ .ip6 = .loopback(src.value(u16)) },
+        else => .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0 } },
+    };
+    if (src.valueRangeAtMost(u8, 0, 5) == 0) m.ifindex = if (src.valueRangeAtMost(u8, 0, 1) == 0) 1 else src.value(u32);
+    if (src.valueRangeAtMost(u8, 0, 5) == 0) m.tx_timestamp = .{
+        .id = if (src.valueRangeAtMost(u8, 0, 1) == 0) null else src.value(u32),
+        .hardware = src.valueRangeAtMost(u8, 0, 1) == 0,
+    };
+    return m;
+}
+
+/// `bind`, `adopt` and `wrap` in the states a caller can bring, then every send,
+/// receive and queue call with any message and any room. An error is an answer;
+/// only a panic (or a count beyond what was given) is a finding.
+pub fn socketHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const io = testing.io;
+    const opts = drawOptions(S, src);
+    var fd_owned: ?linux.fd_t = null;
+    defer if (fd_owned) |fd| {
+        _ = linux.close(fd);
+    };
+    var s: root.Socket = undefined;
+    var bound = false;
+    defer if (bound) s.close(io);
+    if (src.valueRangeAtMost(u8, 0, 1) == 0) {
+        const fd = drawDescriptor(S, src) orelse return;
+        if (fd >= 0) fd_owned = fd;
+        s = root.Socket.adopt(fd, opts) catch {
+            mark(.adopt_refused);
+            return;
+        };
+        mark(.adopted);
+    } else {
+        const any: IpAddress = if (src.valueRangeAtMost(u8, 0, 1) == 0) .{ .ip4 = .loopback(0) } else .{ .ip6 = .loopback(0) };
+        s = root.Socket.bind(io, any, opts) catch return;
+        bound = true;
+    }
+    // Without system calls the descriptor has to be a blocking one.
+    if (bound and !opts.recv_errors and !opts.tx_timestamps and src.valueRangeAtMost(u8, 0, 7) == 0)
+        s = .wrap(s.net, .{ .syscalls = false });
+
+    var to = s.address();
+    var nowhere = to;
+    nowhere.setPort(0);
+    var other: IpAddress = if (to == .ip4) .{ .ip6 = .loopback(9) } else .{ .ip4 = .loopback(9) };
+
+    const data = try gpa.alloc(u8, 70_000);
+    defer gpa.free(data);
+    @memset(data, 0x5a);
+    const space = try gpa.alloc(u8, 4096);
+    defer gpa.free(space);
+    var messages: [70]root.Outgoing = undefined;
+    var queued: [12]root.Queued = undefined;
+    var reports: [12]root.QueuedError = undefined;
+    var slots: [70]root.Datagram = undefined;
+    var controls: [70]root.Batch.Control = undefined;
+
+    for (0..src.valueRangeAtMost(u8, 1, 8)) |_| {
+        const target: *const IpAddress = switch (src.valueRangeAtMost(u8, 0, 9)) {
+            0 => &nowhere,
+            1 => &other,
+            else => &to,
+        };
+        switch (src.valueRangeAtMost(u8, 0, 7)) {
+            0 => {
+                const m = drawMessage(S, src, data, target);
+                if (s.send(io, m)) mark(.sent) else |_| mark(.send_failed);
+            },
+            1 => {
+                const m = drawMessage(S, src, data, target);
+                if (s.trySend(m)) |n| {
+                    if (n > m.data.len) return error.SentMoreThanGiven;
+                } else |_| {}
+            },
+            2, 3 => {
+                const count = src.valueRangeAtMost(u8, 0, if (src.valueRangeAtMost(u8, 0, 7) == 0) 70 else 4);
+                for (messages[0..count]) |*m| m.* = drawMessage(S, src, data[0..3000], if (src.valueRangeAtMost(u8, 0, 7) == 0) &other else target);
+                const r = if (src.valueRangeAtMost(u8, 0, 1) == 0) s.sendMany(io, messages[0..count]) else s.trySendMany(messages[0..count]);
+                mark(.many);
+                if (r.count > count) return error.SentMoreThanGiven;
+                if (r.part != 0 and (r.count >= count or r.part > messages[r.count].data.len)) return error.PartOutOfRange;
+            },
+            4 => {
+                const b: root.Batch = .{
+                    .datagrams = slots[0..src.valueRangeAtMost(u8, 0, 70)],
+                    .controls = controls[0..src.valueRangeAtMost(u8, 0, 70)],
+                    .buffer = space[0..src.valueRangeAtMost(u16, 0, 4096)],
+                };
+                if (s.tryReceive(b)) |got| {
+                    if (got.len != 0) mark(.received);
+                    for (got) |d| {
+                        var it = d.segments();
+                        while (it.next()) |_| {}
+                    }
+                } else |_| {}
+            },
+            5 => {
+                const b: root.Batch = .{
+                    .datagrams = slots[0..src.valueRangeAtMost(u8, 0, 4)],
+                    .controls = controls[0..4],
+                    .buffer = space[0..src.valueRangeAtMost(u16, 0, 4096)],
+                };
+                const ns: i96 = @as(i64, src.valueRangeAtMost(u32, 0, 200_000)) - 100_000;
+                _ = s.receive(io, b, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(ns) } }) catch {};
+            },
+            6 => if (s.takeQueued(queued[0..src.valueRangeAtMost(u8, 0, 12)])) |got| {
+                if (got.len != 0) mark(.taken);
+            } else |_| {},
+            else => _ = s.takeErrors(reports[0..src.valueRangeAtMost(u8, 0, 12)]) catch {},
+        }
+    }
+}
+
 /// `zig build --fuzz` over the decoder. One `slice` draw: the corpus entry is
 /// the control octets themselves.
 fn fuzzDecodeControl(_: void, smith: *std.testing.Smith) !void {
@@ -223,6 +437,10 @@ test "fuzz driver: UDPIO_FUZZ (encode)" {
     try fuzz_driver.run(encodeHarness, .{ .prefix = "UDPIO_FUZZ", .name = "udpio-encode" });
 }
 
+test "fuzz driver: UDPIO_FUZZ (socket)" {
+    try fuzz_driver.run(socketHarness, .{ .prefix = "UDPIO_FUZZ", .name = "udpio-socket" });
+}
+
 test "fuzz harness: 600 seeds in every test run, and they get everywhere" {
     reach = @splat(0);
     for (0..600) |seed| {
@@ -240,6 +458,11 @@ test "fuzz harness: 600 seeds in every test run, and they get everywhere" {
             std.debug.print("udpio encode seed {d}: {t}\n", .{ seed, err });
             return err;
         };
+        // A panic has to name its seed too.
+        errdefer std.debug.print("udpio socket seed {d}\n", .{seed});
+        var own = std.Random.DefaultPrng.init(seed);
+        var socket_rng: fuzz_driver.Rng = .{ .r = own.random() };
+        try socketHarness(fuzz_driver.Rng, &socket_rng, testing.allocator);
     }
     for (reach, 0..) |n, i| if (n == 0) {
         std.debug.print("reach: label {t} never hit in 600 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});

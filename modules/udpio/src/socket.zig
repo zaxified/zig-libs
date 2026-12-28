@@ -142,6 +142,8 @@ pub const SendError = error{
     /// A connected socket only: the peer answered an earlier datagram with
     /// ICMP port unreachable.
     ConnectionRefused,
+    /// A connected socket only: ICMP protocol unreachable or parameter problem.
+    ProtocolError,
     /// Destination port 0, or EINVAL or EIO from the kernel to a plain message.
     Rejected,
     Unexpected,
@@ -155,9 +157,15 @@ pub const TrySendError = SendError || error{
 };
 
 pub const ReceiveError = net.Socket.ReceiveTimeoutError || error{
-    /// A socket that was connected when wrapped, as in `SendError`. One
-    /// connected afterwards reports it as `Unexpected`.
+    /// A socket that was connected when wrapped, as in `SendError`: what an
+    /// ICMP message said about an earlier datagram, once. So are the three
+    /// below, `MessageOversize` (the path's MTU) and `NetworkDown`. A socket
+    /// connected after `wrap` reports them as `Unexpected`.
     ConnectionRefused,
+    AccessDenied,
+    HostUnreachable,
+    NetworkUnreachable,
+    ProtocolError,
 };
 
 /// What `tryReceive` can say: one that waits for nothing cannot time out or be
@@ -170,8 +178,13 @@ pub const TryReceiveError = DrainError || error{
 const DrainError = error{
     SystemResources,
     NetworkDown,
-    /// As in `ReceiveError`.
+    /// These are as in `ReceiveError`.
     ConnectionRefused,
+    AccessDenied,
+    HostUnreachable,
+    NetworkUnreachable,
+    MessageOversize,
+    ProtocolError,
     Unexpected,
 };
 
@@ -183,6 +196,10 @@ pub const TakeErrorsError = error{
     SystemResources,
     Unexpected,
 };
+
+/// Test seam (`Socket.receive_fault`): after `after` receive system calls, the
+/// next `count` answer `errno` without being made.
+pub const ReceiveFault = struct { errno: linux.E, after: u8 = 0, count: u16 = 1 };
 
 /// What `sendMany` and `trySendMany` did.
 pub const Sent = struct {
@@ -279,6 +296,8 @@ pub const Socket = struct {
     /// pending ICMP report does.
     report_fault: if (builtin.is_test) linux.E else void = if (builtin.is_test) .CONNREFUSED else {},
     report_faults: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
+    /// Test seam: for `recvmmsg` and the `recvmsg` of the error queue.
+    receive_fault: if (builtin.is_test) ?*ReceiveFault else void = if (builtin.is_test) null else {},
     /// Test seam: the errno every GSO `sendmsg` answers instead of sending.
     gso_fault: if (builtin.is_test) ?linux.E else void = if (builtin.is_test) null else {},
     /// Test seam: how many `sendmsg` calls answer EAGAIN first.
@@ -293,6 +312,18 @@ pub const Socket = struct {
 
     fn controlRoom(s: *const Socket) usize {
         return if (builtin.is_test) s.control_cap else control.receive_control_len;
+    }
+
+    fn injected(s: *const Socket) ?linux.E {
+        if (builtin.is_test) if (s.receive_fault) |f| {
+            if (f.after != 0) {
+                f.after -= 1;
+            } else if (f.count != 0) {
+                f.count -= 1;
+                return f.errno;
+            }
+        };
+        return null;
     }
 
     /// The bound address, with the port the kernel chose when 0 was asked.
@@ -546,14 +577,17 @@ pub const Socket = struct {
     /// Takes what the error queue holds, oldest first, into the start of `out`,
     /// without waiting; empty when nothing is queued: error reports
     /// (`recv_errors`) and transmit timestamps (`tx_timestamps`). Call again
-    /// while `out` comes back full.
+    /// while `out` comes back full. A failure after entries were taken returns
+    /// them, not the error: as after a partial `trySendMany`, the next call
+    /// meets the cause if it is still there.
     pub fn takeQueued(s: *const Socket, out: []Queued) TakeErrorsError![]Queued {
         if (!s.syscalls) return error.OptionUnsupported;
         var n: usize = 0;
         // Bounded: an entry that is neither takes a turn and no slot.
         var turns: usize = out.len +| 8;
         while (n < out.len and turns != 0) : (turns -= 1) {
-            switch (try s.dequeue()) {
+            const next = s.dequeue() catch |err| if (n != 0) break else return err;
+            switch (next) {
                 .empty => break,
                 .skipped => {},
                 .entry => |entry| {
@@ -572,7 +606,8 @@ pub const Socket = struct {
         var n: usize = 0;
         var turns: usize = out.len +| batch_max;
         while (n < out.len and turns != 0) : (turns -= 1) {
-            switch (try s.dequeue()) {
+            const next = s.dequeue() catch |err| if (n != 0) break else return err;
+            switch (next) {
                 .empty => break,
                 .skipped => {},
                 .entry => |entry| switch (entry) {
@@ -599,8 +634,9 @@ pub const Socket = struct {
             .controllen = ancillary.len,
             .flags = 0,
         };
-        const rc = linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
-        switch (linux.errno(rc)) {
+        const e = s.injected() orelse
+            linux.errno(linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT));
+        switch (e) {
             .SUCCESS => {},
             .INTR => return .skipped,
             .AGAIN => return .empty,
@@ -687,8 +723,9 @@ pub const Socket = struct {
         // `recv_errors`: an ICMP report fails one receive and is in the queue.
         var reports: u8 = 8;
         while (true) {
-            const rc = linux.recvmmsg(s.net.handle, &headers, @intCast(count), linux.MSG.DONTWAIT, null);
-            const e = linux.errno(rc);
+            const forced = s.injected();
+            const rc = if (forced == null) linux.recvmmsg(s.net.handle, &headers, @intCast(count), linux.MSG.DONTWAIT, null) else 0;
+            const e = forced orelse linux.errno(rc);
             if (s.errors and reportedErrno(e)) {
                 if (reports == 0) return 0;
                 reports -= 1;
@@ -710,7 +747,14 @@ pub const Socket = struct {
                 },
                 .INTR => continue,
                 .AGAIN => return 0,
+                // Without `recv_errors` a connected socket meets an ICMP report
+                // here (ip(7), udp(7)).
                 .CONNREFUSED => return error.ConnectionRefused,
+                .ACCES => return error.AccessDenied,
+                .HOSTUNREACH, .HOSTDOWN => return error.HostUnreachable,
+                .NETUNREACH, .NONET => return error.NetworkUnreachable,
+                .MSGSIZE => return error.MessageOversize,
+                .NOPROTOOPT, .PROTO => return error.ProtocolError,
                 .NOBUFS, .NOMEM => return error.SystemResources,
                 .NETDOWN => return error.NetworkDown,
                 else => return error.Unexpected,
@@ -1196,6 +1240,7 @@ fn sendErrno(e: linux.E) SendError {
         .NETUNREACH, .NONET, .NODEV => error.NetworkUnreachable,
         .HOSTUNREACH, .HOSTDOWN => error.HostUnreachable,
         .CONNREFUSED => error.ConnectionRefused,
+        .NOPROTOOPT, .PROTO => error.ProtocolError,
         .NOBUFS, .NOMEM => error.SystemResources,
         .INVAL, .IO => error.Rejected,
         else => error.Unexpected,

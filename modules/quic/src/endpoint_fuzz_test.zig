@@ -72,6 +72,10 @@ const Label = enum {
     asked,
     ahead,
     past,
+    check_changed,
+    own_ids,
+    cid_fallback,
+    ceiling_without_end,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -92,6 +96,12 @@ fn Run(comptime S: type) type {
         starving: bool,
         /// Of `Ceiling`: nobody's memory, but counted.
         beside: endpoint.Ceiling.Shared = .{},
+        /// `Config.address_check`, which its owner changes while the endpoints run.
+        address_check: endpoint.AddressCheck.Shared = .init(.{}),
+        /// Of `Config.cid_generator`: it may be broken, and name the same ID again and again.
+        ids_from: std.Random.DefaultPrng = .init(0),
+        ids_repeat: bool = false,
+
         /// Named once, and used whatever became of them.
         handles: [16]struct { w: *Worker, h: endpoint.Handle } = undefined,
         handles_n: usize = 0,
@@ -100,6 +110,19 @@ fn Run(comptime S: type) type {
         saved: [6]struct { from: Address, to: Address, proves: bool, by: ?u8, seq: u64, len: usize, bytes: [1500]u8 } = undefined,
         saved_n: usize = 0,
 
+        fn makeId(ctx: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+            const r: *Self = @ptrCast(@alignCast(ctx.?));
+            mark(.own_ids);
+            out[0] = request.steering_octet;
+            // The rest is left as it is, or filled.
+            if (!r.ids_repeat) r.ids_from.random().bytes(out[1..]);
+        }
+
+        /// Anybody's octets; the first names the worker, as `makeId` writes it.
+        fn workerOfId(_: ?*anyopaque, cid: []const u8) ?u8 {
+            if (cid.len == 0 or cid[cid.len - 1] == 0) return null;
+            return cid[0];
+        }
         fn worker(r: *Self) *Worker {
             // The server's more often.
             const all = if (r.src.index(4) != 0) r.t.hosts[0].workers else r.t.workers;
@@ -316,7 +339,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     var r: R = .{ .t = t, .src = src, .failing = .{ .init(gpa, .{}), .init(gpa, .{}) }, .starving = kind == 0 };
     var only: [1]quic.Version = .{if (src.index(2) == 0) .v1 else .v2};
     const both: []const quic.Version = &.{ .v2, .v1 };
-    const server: endpoint.Config = .{
+    var server: endpoint.Config = .{
         .connection = undefined,
         .server = true,
         .versions = if (src.index(4) == 0) &only else both,
@@ -333,8 +356,19 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .unix_at_zero = if (src.index(8) == 0) @bitCast(src.value(u64)) else 1_797_984_000,
         .unproved_factor = 1 + @as(u8, @intCast(src.index(3))),
         // From where one handshake fills it to where a few connections with full buffers do.
-        .ceiling = if (src.index(2) == 0) .{ .octets = endpoint.Ceiling.least + src.index(400_000), .close_code = 9, .shared = &r.beside } else null,
+        .ceiling = if (src.index(2) == 0) .{ .octets = if (src.index(16) == 0) std.math.maxInt(u64) else endpoint.Ceiling.least + src.index(400_000), .close_code = 9, .shared = &r.beside } else null,
     };
+    if (server.ceiling) |x| if (x.octets == std.math.maxInt(u64)) mark(.ceiling_without_end);
+    const checked = src.index(4) == 0;
+    if (checked) {
+        r.address_check.store(.{ .retry_from = server.retry_from.handshakes, .unproved_factor = server.unproved_factor }, .monotonic);
+        server.address_check = &r.address_check;
+    }
+    if (src.index(4) == 0) {
+        r.ids_from = .init(src.value(u64));
+        r.ids_repeat = src.index(4) == 0;
+        server.cid_generator = .{ .ctx = &r, .make = R.makeId, .workerOf = if (src.index(2) == 0) R.workerOfId else null };
+    }
     const client: endpoint.Config = .{
         .connection = undefined,
         .server = false,
@@ -361,7 +395,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .wide = ([_]u16{ 0, 500, 1000 })[src.index(3)],
         .keeps_batch = src.index(2) == 0,
         .minds_timers = src.index(2) == 0,
-        .book = true,
+        // Its sums are of one factor, and here the factor changes.
+        .book = !checked,
         .allocators = .{ r.failing[0].allocator(), r.failing[1].allocator() },
     });
     defer t.deinit();
@@ -374,7 +409,15 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             const f = &r.failing[src.index(2)];
             f.fail_index = f.alloc_index + src.index(6);
         }
-        switch (src.index(17)) {
+        switch (src.index(18)) {
+            17 => if (checked) {
+                r.address_check.store(.{
+                    .retry_from = if (src.index(2) == 0) @intCast(src.index(8)) else std.math.maxInt(u32),
+                    // Out of its range too.
+                    .unproved_factor = src.value(u8),
+                }, .monotonic);
+                mark(.check_changed);
+            },
             0...3 => _ = t.connect(src.index(t.o.clients), .{
                 .streams = 1 + @as(u8, @intCast(src.index(3))),
                 // Also more than its credit, so that octets wait for it.
@@ -400,7 +443,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             13, 14 => try r.meddle(),
             // What the owner holds for its connections comes and goes, up to more than there is.
             15 => if (server.ceiling) |x| {
-                const all = if (src.index(2) == 0) 0 else src.index(@intCast(x.octets + x.octets / 8));
+                const all = if (src.index(2) == 0) 0 else src.index(@intCast(@min(x.octets +| x.octets / 8, 1 << 62)));
                 r.beside.octets.store(all, .monotonic);
                 // And what it will need in a moment.
                 r.beside.soon.store(all *% 31 % (x.octets / 2), .monotonic);
@@ -494,7 +537,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         }
         if (x.e.inUse() != 0 or x.e.routes.len != 0 or x.e.timers.len != 0 or s.half_open.octets != 0) return error.SomethingLeft;
         if (x.e.nextTimeout() != null) return error.WaitsForNothing;
-        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid }, .{ "memory_refused", .memory_refused }, .{ "memory_closed", .memory_closed } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
+        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid }, .{ "memory_refused", .memory_refused }, .{ "memory_closed", .memory_closed }, .{ "cid_fallbacks", .cid_fallback } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
     }
     for (t.ends.items) |end| switch (end) {
         .running => {},

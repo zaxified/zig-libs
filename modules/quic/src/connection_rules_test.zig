@@ -1625,3 +1625,41 @@ test "conn: whoever has seen the first Initial can end a handshake, at either en
         try testing.expect(c.isOver());
     }
 }
+
+test "conn: a close after the peer's close was heard gives back what nobody will read" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    const id = try request(d, 20_000);
+    try d.wait(100 * ms);
+    var released: usize = 0;
+    const count = struct {
+        fn release(ctx: ?*anyopaque, _: []const u8) void {
+            const n: *usize = @ptrCast(@alignCast(ctx.?));
+            n.* += 1;
+        }
+    };
+    const borrowed: [3000]u8 = @splat('b');
+    try testing.expectEqual(borrowed.len, try s.writeBorrowed(id, &borrowed, .{ .ctx = &released, .func = count.release }));
+    const answer: [9000]u8 = @splat('a');
+    _ = try s.write(id, &answer);
+    c.close(9, "bye");
+    _ = try d.send(0);
+    try d.deliver(1);
+    while (s.event()) |ev| if (ev == .closed) break;
+    // Still there for whoever wants it, and held for it.
+    try testing.expectEqual(@as(usize, 20_000), s.streams.unread());
+    try testing.expect(s.holds() >= @sizeOf(Connection) + 20_000 + answer.len);
+    try testing.expectEqual(@as(usize, 0), released);
+    for (0..2) |_| {
+        s.close(0, "");
+        try testing.expectEqual(@as(u64, @sizeOf(Connection)), s.holds());
+        try testing.expectEqual(@as(usize, 1), released);
+        try testing.expectError(error.UnknownStream, s.peek(id));
+        try testing.expect(s.event() == null and s.state == .draining);
+        try testing.expectEqual(@as(usize, 0), try d.send(1));
+    }
+    try testing.expectEqual(@as(u62, 9), s.closed.peer.code);
+}

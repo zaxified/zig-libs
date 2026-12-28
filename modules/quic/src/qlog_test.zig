@@ -105,6 +105,44 @@ test "qlog: both ends tell the handshake, packets, parameters, metrics and the c
     try testing.expect(std.mem.find(u8, files.text(1), "a token") == null);
 }
 
+test "qlog: every end of a connection is told, with whose code it was" {
+    const Closes = struct {
+        n: usize = 0,
+        space: qlog.Closing = undefined,
+        fn take(ctx: ?*anyopaque, _: *const qlog.Origin, ev: *const qlog.Event) void {
+            const x: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ev.* == .connection_closed) {
+                x.n += 1;
+                x.space = ev.connection_closed;
+            }
+        }
+    };
+    const gpa = testing.allocator;
+    const w: *World = try .create(gpa);
+    defer w.destroy();
+    const d = try gpa.create(Duo);
+    defer gpa.destroy(d);
+    for ([_]bool{ true, false }) |by_application| {
+        var seen: Closes = .{};
+        var client: Setup = .{ .world = w };
+        client.config.qlog = .{ .ctx = &seen, .event = Closes.take };
+        try d.init(gpa, .{ .client = client, .server = .{ .world = w } });
+        defer d.deinit();
+        try d.connect();
+        if (by_application) {
+            d.client().close(7, "");
+        } else {
+            // Nothing is heard until the idle timeout.
+            d.client().handleTimeout(d.now + 100_000 * ms);
+        }
+        try testing.expectEqual(@as(usize, 1), seen.n);
+        if (by_application) {
+            try testing.expectEqual(.application, seen.space.space);
+            try testing.expectEqual(@as(u64, 7), seen.space.code);
+        }
+    }
+}
+
 test "qlog: a sink that cannot write stops, and the connection goes on" {
     const gpa = testing.allocator;
     const w: *World = try .create(gpa);

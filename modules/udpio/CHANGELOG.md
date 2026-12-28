@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-27** — **ADDED:** `error.ProtocolError` (`SendError`, `ReceiveError`, `TryReceiveError`) for ICMP protocol
+  unreachable and parameter problem.
+- **2026-12-27** — **CHANGED:** on a connected socket an ICMP report now comes out of a receive by name
+  (`AccessDenied`, `HostUnreachable`, `NetworkUnreachable`, `MessageOversize`, `ProtocolError`), not as `Unexpected`.
+  An exhaustive switch on the errors has to name them.
+- **2026-12-27** — `takeQueued` and `takeErrors` no longer lose the entries already taken when a later read of the
+  error queue fails: they are returned, and the next call meets the cause if it is still there.
 - **2026-12-26** — **ADDED:** `Outgoing.dscp` with `Dscp`, and `Socket.dscp`. **Fix:** a DSCP the caller had set on an
   adopted socket was lost on each datagram with an ECN mark, and `adopt` could shrink a buffer forced past the system's limit.
 - **2026-12-26** — **ADDITIVE:** `Socket.adopt` and `AdoptError`: a socket somebody else made and bound gets the options of

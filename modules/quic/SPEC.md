@@ -6,9 +6,9 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-24 (2538/2629, 91 eq) · src bc96096dc026751b
+**Audit:** review 2026-12-23 · mutation 2026-12-28 (2913/3024, 111 eq) · src 15c385735c7843fd
 
-**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
+**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
 **Performance:** ref 0.72–0.88× quinn-proto 0.11.19 · fastest ? (measured 2026-12-27)
 
@@ -225,7 +225,10 @@ challenge to another address carries none.
 - **Probes.** With datagrams waiting a probe timeout sends them as its new data (ack-eliciting, RFC 9002 §6.2.4)
   instead of repeating stream data, which then waits for the loss to be declared.
 - **Closing.** What waits to be sent is wiped when the connection closes, drains or times out; what was received stays
-  to be read until consumed or `deinit`.
+  to be read until consumed, `close` or `deinit`. **An owner that is done with a closed connection calls `close`**, also
+  after `closed` was taken: unread stream data and datagrams, send buffers and borrowed pieces go at once, not three probe
+  timeouts later. Until it does they count against a `Config.ceiling`, and the ceiling closes no connection that is over, so
+  live ones pay for them.
 - **Bounds.** Each queue is bounded in octets and in number (`Config.datagrams.send`, `recv`; 64 KiB and 64). A full send
   queue refuses (`QueueFull`, then `Notice.datagram_room`): the caller knows what to give up. A full receive queue drops its
   oldest, because no flow control exists and RFC 9221 §5.3 allows dropping. Without memory the new one is dropped, the
@@ -549,7 +552,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 | `receive`, `transmit`, `handleTimeout`, `nextTimeout` | endpoint | any time; `now` may repeat, an earlier one counts as the latest |
 | `notice`, `signatureRequest`, `provideSignature` | endpoint | any time; before the session sees `event` |
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
-| `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does |
+| `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does. A `close` after `closed` was taken frees what is left |
 
 **The order of news.** `notice` gives `signature_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
 each: a newer one replaces an older one that nobody took. `event` gives `early_data_rejected`, then
@@ -1319,6 +1322,26 @@ of keys is judged in ReleaseFast, by the probes and by a search of the memory an
 
 **Mutation 2026-12-24, the lines changed after the review (51 mutants of `endpoint`, `connection_receive`, `connection_send` and `recovery`):** 51 killed, 0 open. A
 first pass left two, and each has a test now: the octets of `retry_from` as the reason for a Retry, and what the handshake of a client that waited holds already when its 0-RTT is weighed.
+
+**Mutation 2026-12-28, delta of the memory ceiling and the lines changed since (395 mutants of the changed code):** 375
+killed (one a hang, one only in ReleaseFast: the wipe of a datagram's payload, which safe builds overwrite anyway), 20
+equivalent, 0 open. A first pass left 71; each was read with the question whether the line is right, and one was not:
+`Connection.close` gave nothing back once `closed` was taken (repaired, 3 of the mutants are of the repair). The tests
+are about the ceiling (what counts as unread, what is nobody's, the order and the moment of closing, what is laid aside,
+peers that fill their window and close), unproved octets, datagrams, streams and windows under pressure, and the move
+from path to path (which connection ID goes where, what recovery begins anew, when an address gets a token).
+- *Ceiling (6):* a stale mark of who was asked last is cleared when that slot has its turn (16); after a close the
+  comparison with nothing runs into the 3 ms test, which answers the same (23); a turn given to a connection that is over
+  only delays closing by that turn (31); the look repeated without a pause finds the same (57); a closed connection's rank is
+  never chosen (61), nor read again after the pass that computed it (66).
+- *Nothing left to change (5):* what `close` clears was or is cleared by the ways of being over (262, 265); every caller of
+  `moveTo` changes the state (384); a size probe goes to a proved path only, where nothing is counted (157); at an abandon
+  no `migrated` is waiting (194).
+- *Said by another condition (5):* after the handshake an unproved path always has a proof under way (119); a peer with an
+  empty connection ID has no spare one (174); a client asks only while there is a fallback (175) and has the factor 3 (178); a
+  number of ours used on the path before is not the one of the path in use (200).
+- *Timing only (4):* a `writable` that comes earlier to a stream which has room (325, 355, 359); a clock that the next call
+  advances, while recovery reckons from when packets were sent (226).
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 

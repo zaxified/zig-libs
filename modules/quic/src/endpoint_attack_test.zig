@@ -375,3 +375,65 @@ test "attack: connection IDs retired as fast as they come cost as many frames, a
     // All it has got is four, whatever it was told before.
     try testing.expectEqual(@as(usize, 5), e.routes.len);
 }
+
+/// The client of `n` sends more than any window on three streams.
+fn upload(r: *Rig, n: u32) !void {
+    const bytes: [100_000]u8 = @splat('u');
+    for (0..3) |_| {
+        const id = try r.clientOf(n).openStream(.uni);
+        _ = try r.clientOf(n).write(id, &bytes);
+    }
+}
+
+/// What both ends of one connection have to say, without the applications of the town: what the server receives stays unread.
+fn carry(r: *Rig, n: u32, h: endpoint.Handle) !void {
+    const e = r.server();
+    var out: [1500]u8 = undefined;
+    for (0..60) |_| {
+        r.t.now += 2 * ms;
+        // Everybody who asked for a turn has it: that is when the endpoint looks at what it holds.
+        while (e.next(r.t.now)) |_| {}
+        const c = r.clientOf(n);
+        c.handleTimeout(r.t.now);
+        while (try r.transmit(n)) |bytes| _ = r.hit(e, r.t.hosts[1].address, bytes);
+        const s = e.get(h) orelse return;
+        s.handleTimeout(r.t.now);
+        while (s.transmit(r.t.now, &out, 1)) |x| c.receive(r.t.now, .{ .local = c.path.local, .remote = c.path.remote, .bytes = out[0..x.len] });
+    }
+}
+
+test "attack: peers that send what nobody reads and close do not have a live connection closed for it" {
+    var c = base;
+    c.ceiling = .{ .octets = 2 << 20 };
+    var r: Rig = try .init(.{ .server = c });
+    defer r.deinit();
+    const e = r.server();
+    const peers = 24;
+    var clients: [peers]u32 = undefined;
+    var handles: [peers]endpoint.Handle = undefined;
+    // All first, so that each is told a window while memory is free.
+    for (&clients, &handles, 0..) |*n, *h, k| {
+        n.* = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(100 * ms);
+        h.* = .{ .index = @intCast(k), .generation = e.slots[k].generation };
+    }
+    try r.t.run(second);
+    // The honest one: an upload that is read later.
+    try upload(&r, clients[0]);
+    try carry(&r, clients[0], handles[0]);
+    const unread = e.get(handles[0]).?.streams.unread();
+    try testing.expect(unread >= 150_000);
+    for (clients[1..], handles[1..]) |n, h| {
+        try upload(&r, n);
+        try carry(&r, n, h);
+        r.clientOf(n).close(0, "");
+        try carry(&r, n, h);
+        // Its owner hears of it, and is done.
+        const s = e.get(h).?;
+        while (s.event()) |ev| if (ev == .closed) break;
+        s.close(0, "");
+    }
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    try testing.expect(!e.get(handles[0]).?.isOver());
+    try testing.expectEqual(unread, e.get(handles[0]).?.streams.unread());
+}

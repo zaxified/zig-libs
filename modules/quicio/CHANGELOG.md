@@ -19,6 +19,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   was forgotten by a move from one address to all, or from IPv4; the close of a connection that the App had done with
   was lost if its socket went before it left. A socket on the port of a wildcard one, or a wildcard on the port of
   one that is there, is `InvalidSocket`: the two could not be told apart.
+- **2026-12-27** — a receive error that carries an ICMP report (new names in `udpio`) is counted and otherwise
+  ignored, as `ConnectionRefused` is.
 - **2026-12-27** — **ADDED:** `Options.share_ns`, how long a turn is at each kind of its work while there is more: 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidConfig`. Less is for a loop that
   drives workers beside other work.
 - **2026-12-27** — **ADDED:** `Options.endpoint.ceiling`, for each worker: the most its connections may hold together (`quic.endpoint.Ceiling`). An App with a `pub fn ceiling(*App) *quic.endpoint.Ceiling.Shared` adds what it

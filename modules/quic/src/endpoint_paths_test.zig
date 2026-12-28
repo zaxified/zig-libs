@@ -11,6 +11,7 @@ const connection_paths = @import("connection_paths.zig");
 const endpoint = @import("endpoint.zig");
 const testkit = @import("testkit");
 const town = @import("sim/town.zig");
+const api = @import("sim/api.zig");
 const rules = @import("endpoint_rules_test.zig");
 const Rig = rules.Rig;
 const End = town.End;
@@ -472,6 +473,32 @@ fn stuck(_: ?*anyopaque, out: []u8, _: endpoint.CidGenerator.Request) void {
     @memset(out, 0x5a);
 }
 
+/// Writes a whole ID twice, the same one, and from then on only its first two octets.
+fn dirty(ctx: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    const calls: *u8 = @ptrCast(ctx.?);
+    defer calls.* +|= 1;
+    if (calls.* < 2) @memset(out, 0xee);
+    out[0] = request.steering_octet;
+    out[1] = if (calls.* < 2) 0xee else calls.*;
+}
+
+test "endpoint: what a generator leaves out of an ID is zero, whatever the try before wrote" {
+    var calls: u8 = 0;
+    var o: town.Options = .{};
+    o.server.cid_generator = .{ .make = dirty, .ctx = &calls };
+    var r: Rig = try .init(o);
+    defer r.deinit();
+    const e = r.server();
+    var ids: [2]quic.Cid = undefined;
+    for (&ids, 0..) |*id, k| {
+        const from = api.address(@intCast(77 + k), 1);
+        const h = try e.accept(r.t.now, r.hit(e, from, try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+        id.* = e.get(h).?.local_cid;
+    }
+    try testing.expectEqual(@as(u8, 2), ids[1].slice()[1]);
+    for (ids[1].slice()[2..]) |octet| try testing.expectEqual(@as(u8, 0), octet);
+}
+
 fn generated(generator: endpoint.CidGenerator, workers: u8) !struct { handed: u64, fallbacks: u64 } {
     var o: town.Options = .{ .workers = workers, .clients = 3 };
     o.server.cid_generator = generator;
@@ -607,4 +634,28 @@ test "endpoint: a client whose address is proved only after the handshake gets i
         try testing.expectEqual([2]u64{ 0, 1 }, .{ r.server().stats().retries, r.server().stats().token_clients });
         try auditAll(&r);
     }
+}
+
+test "endpoint: no token for an address while it is not known that full datagrams arrive there" {
+    // With a factor of 1 the question after the handshake is in a small datagram, and a second one follows its answer.
+    var r: Rig = try .init(.{ .client_connection = patient, .server = .{ .connection = undefined, .server = true, .unix_at_zero = 0, .unproved_factor = 1 } });
+    defer r.deinit();
+    const c = try unprovedAtTheEnd(&r, true);
+    const e = r.server();
+    const handle: endpoint.Handle = for (e.slots, 0..) |*x, i| {
+        if (x.c == c) break .{ .index = @intCast(i), .generation = x.generation };
+    } else unreachable;
+    var halfway: usize = 0;
+    for (0..5000) |_| {
+        try r.t.run(ms);
+        if (!c.path.validated or c.validation.ends_at == null) continue;
+        halfway += 1;
+        // Something about its paths changes, as with a probe from elsewhere, so the endpoint looks at them again.
+        c.paths_changed +%= 1;
+        e.wake(handle);
+        try r.t.run(ms);
+        if (c.validation.ends_at != null) try testing.expect(c.token.len == 0 and !c.new_token_owed);
+    }
+    try testing.expect(halfway != 0);
+    try testing.expect(c.stats.paths_validated == 1 and r.t.hosts[1].token_len != 0);
 }
