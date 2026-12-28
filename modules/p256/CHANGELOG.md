@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-28** — **Performance:** `Ecdsa(Hash)` hashes SHA-256, SHA-384 and SHA-512 messages, its RFC 6979 nonce and the digest of `verify` with `sha2` (new dependency) when `Hash` is std's type; std's compression function is 1.3 to 2 times slower on a CPU without SHA extensions. The public types keep std's names (`EcdsaP256Sha256` is still `Ecdsa(std.crypto.hash.sha2.Sha256)`) and the signatures are byte-identical.
+- **2026-12-28** — **Performance:** `Ecdsa(Hash)` hashes SHA-256, SHA-384 and SHA-512 messages, its RFC 6979 nonce and the digest of `verify` with `sha2` (new dependency) when `Hash` is std's type, which is faster on a CPU without SHA extensions (AVX2 assembly). The public types keep std's names (`EcdsaP256Sha256` is still `Ecdsa(std.crypto.hash.sha2.Sha256)`) and the signatures are byte-identical.
 
 - **2026-12-11** — **PERFORMANCE, results unchanged:** `Fe.sqrt` (compressed-key decoding, `recoverY`, SEC1 tag `02`/`03`) computes `a^((p+1)/4)` with a fixed addition chain (31 multiplications, 253 squarings; exponent `2^254 − 2^222 + 2^190 + 2^94`) instead of the generic square-and-multiply loop. Branch-free on data as before; the loop form remains as the test oracle (new test, 2000 random elements plus 0 and 1). Speed-up estimated ≈ 2 µs, not yet measured.
 
