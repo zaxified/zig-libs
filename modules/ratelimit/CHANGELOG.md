@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of the store: any keys, costs, instants, reconfigurations and
+  allocations that fail.
 - **2026-12-26** — **SECURITY, fix:** the limiter's store grew slower without limit while keys came and went: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so on a store that had been full for a while each new key walked the whole table under the spinlock (23 ns to 8 us at 1 000 keys, hundreds of microseconds at 100 000), and an outside client causes it by changing its address. The store is a `std.ArrayHashMap` with `swapRemove` now, whose removal leaves nothing behind. No API or behaviour change.
 - **2026-12-23** — **SECURITY, fix, ADDITIVE:** the limiter's store hashed client keys with unseeded Wyhash, so keys chosen to collide made every request walk all of them (up to `max_keys`). It is keyed SipHash now (`keyedhash`, new dependency). New `Options.hash_key` (`?keyedhash.Key`): pass `keyedhash.Key.random(io)`; null draws one from addresses.
 - **2026-11-20** — ADDED `Options.use_x_real_ip` (default true, behaviour unchanged) and `clientIpWith` / `clientKeyWith`: set false and the key chain no longer falls back to `X-Real-IP` (`clientIp` / `clientKey` keep their behaviour). Test in `root.zig`.

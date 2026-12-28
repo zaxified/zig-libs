@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of the keyed peer store: calls in any order, any options,
+  allocations that fail.
 - **2026-12-26** — **SECURITY, fix, ADDITIVE:** the peer store hashed addresses with std's Wyhash under seed 0, so a peer with many addresses could make them collide and every new one walk them all, under the spinlock. It is keyed SipHash now (`keyedhash`, new dependency). New `Options.hash_key` (`?keyedhash.Key`): pass `keyedhash.Key.random(io)`; null draws one from addresses.
 - **2026-12-26** — **SECURITY, fix:** the peer store grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under its spinlock, and a stranger can cause it by connecting from changing addresses. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-11-15** — **Added:** `Options.per_ip_cap_exempt: []const netaddr.Prefix = &.{}` — members skip only the `max_conns_per_ip` check (a trusted reverse proxy carrying every client); they stay counted against `max_conns_total` and bans/greylists/strikes still apply to them. Borrowed slice, linear scan, matched like `allow`. Consumer request 2026-11-15. Tests: an exempt peer opens past the cap while a stranger is refused, the global cap still sheds the exempt peer, closes release its slots, the exempt peer can still be banned; default empty.

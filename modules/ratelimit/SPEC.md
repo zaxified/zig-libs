@@ -10,7 +10,7 @@
 
 **Audit:** review 2026-11-12 · mutation 2026-12-27 (289/309, 20 eq) · src c5c89991ee0965eb
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — token-bucket rate limit (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator sweep of every pub entry point: no data-reachable panic; `TokenBucket` config and a missing middleware/`on_connect` context are checked panics)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — token-bucket rate limit (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator sweep of every pub entry point: no data-reachable panic; `TokenBucket` config and a missing middleware/`on_connect` context are checked panics; 2026-12-28, the array store: 300 seeded walks of any keys, costs, instants, rates and bursts at both ends and allocations that fail, clean)
 
 **Performance:** ref 0.05–0.36× golang.org/x/time v0.15.0 rate · fastest 1.52× governor 0.10.4 (row `keyed`, its HashMap store behind a spinlock without a key cap or expiry; `bucket` 0.41×; `tools/rust_fast_bench`, clock injected on every side) (measured 2026-12-23)
 

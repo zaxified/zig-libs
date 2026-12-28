@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of any options and sockets of the caller, and of calls in any order
+  from the test and from the App's hooks (`sweep_test.zig`, `QUICIO_OPTIONS_FUZZ`, `QUICIO_CALLS_FUZZ`).
 - **2026-12-28** — **Fix** (in `Worker.move`, not yet released): what came together with the peer's close, and the App had not
   read yet, was thrown away if the socket went in the same turn.
 - **2026-12-27** — **Fix** (in `Worker.move`, not yet released): after a connection had come back to the socket before, a

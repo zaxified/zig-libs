@@ -306,3 +306,31 @@ test "StrikeRegister: a long turnover leaves a miss short to probe, and every li
     for (0..2000) |i| most = @max(most, missProbes(&reg, try std.mem.print(&buf, "absent{d}", .{i})));
     try testing.expect(most < reg.seen.capacity() / 2);
 }
+
+test "sweep: a strike register under any instant, window, identifier and failing allocation" {
+    for (0..300) |seed| {
+        errdefer std.debug.print("strike sweep seed {d}\n", .{seed});
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        const ends = [_]i64{ std.math.minInt(i64), -1, 0, 1, 99, std.math.maxInt(i64) };
+        var reg: StrikeRegister = .init(failing.allocator(), ([_]usize{ 0, 1, 2, 64, std.math.maxInt(usize) })[r.uintLessThan(usize, 5)], ends[r.uintLessThan(usize, ends.len)]);
+        defer reg.deinit();
+        var buf: [300]u8 = undefined;
+        for (0..500) |i| {
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = failing.alloc_index + r.uintLessThan(usize, 3);
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = std.math.maxInt(usize);
+            @memset(&buf, 0);
+            std.mem.writeInt(u32, buf[0..4], if (r.boolean()) r.uintLessThan(u32, 8) else @intCast(i), .little);
+            const id = buf[0..([_]usize{ 0, 4, 32, 300 })[r.uintLessThan(usize, 4)]];
+            const now = if (r.uintLessThan(u8, 8) == 0) ends[r.uintLessThan(usize, ends.len)] else @as(i64, @intCast(i));
+            // A failed call records nothing and loses nothing.
+            const before = reg.seen.count();
+            _ = reg.checkAndMark(id, now) catch {
+                try testing.expect(reg.seen.count() <= before);
+                continue;
+            };
+            try testing.expect(reg.seen.count() <= reg.capacity);
+        }
+    }
+}

@@ -4736,3 +4736,69 @@ test "Guard: the peer store hashes under a key of its own" {
     defer y.deinit();
     try testing.expect(!std.mem.eql(u8, &x.hash_key.bytes, &y.hash_key.bytes));
 }
+
+test "sweep: calls in any order, any options, allocations that fail: no panic, counters stay in bounds" {
+    for (0..300) |seed| {
+        errdefer std.debug.print("abuseguard sweep seed {d}\n", .{seed});
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        const big = std.math.maxInt(u64);
+        var tc: TestClock = .{};
+        var g = try Guard.init(failing.allocator(), .{
+            .clock = tc.clock(),
+            .hash_key = if (r.boolean()) .{ .bytes = @splat(r.int(u8)) } else null,
+            .max_conns_per_ip = ([_]?u32{ null, 1, 2, std.math.maxInt(u32) })[r.uintLessThan(usize, 4)],
+            .max_conns_total = ([_]?u32{ null, 1, 3, std.math.maxInt(u32) })[r.uintLessThan(usize, 4)],
+            .greylist_ttl_ms = ([_]u64{ 1, 2, big })[r.uintLessThan(usize, 3)],
+            .ban_threshold = ([_]u32{ 1, 2, std.math.maxInt(u32) })[r.uintLessThan(usize, 3)],
+            .strike_decay_ms = ([_]u64{ 0, 1, big })[r.uintLessThan(usize, 3)],
+            .ban_after_offenses = ([_]u32{ 0, 1, 2 })[r.uintLessThan(usize, 3)],
+            .max_tracked_ips = ([_]usize{ 1, 2, 5, 64 })[r.uintLessThan(usize, 4)],
+            .on_store_full = if (r.boolean()) .reject else .admit_untracked,
+            .ipv6_key_bits = ([_]u8{ 1, 64, 128 })[r.uintLessThan(usize, 3)],
+            .ipv4_key_bits = ([_]u8{ 1, 24, 32 })[r.uintLessThan(usize, 3)],
+            .max_prefix_bans = r.uintLessThan(usize, 3),
+            .greylist_ttl_growth = ([_]u32{ 1, std.math.maxInt(u32) })[r.uintLessThan(usize, 2)],
+            .dry_run = r.boolean(),
+            .default_deny = r.uintLessThan(u8, 5) == 0,
+        });
+        defer g.deinit();
+        for (0..200) |_| {
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = failing.alloc_index + r.uintLessThan(usize, 3);
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = std.math.maxInt(usize);
+            // A clock that jumps to the end of time and, as a racing thread's older reading, back.
+            if (r.uintLessThan(u8, 10) == 0) tc.ns.store(if (r.boolean()) big else r.int(u64), .monotonic);
+            const ip: netaddr.Ip = if (r.boolean()) .{ .v4 = .{ 10, 0, 0, r.uintLessThan(u8, 8) } } else .{ .v6 = @splat(r.uintLessThan(u8, 8)) };
+            const prefix: netaddr.Prefix = .{ .addr = ip, .bits = r.int(u8) };
+            switch (r.uintLessThan(u8, 14)) {
+                0 => _ = g.admit(ip),
+                1 => g.connClosed(ip),
+                2 => g.connClosedUntracked(),
+                3 => g.reconcile(ip, if (r.boolean()) r.int(u32) else r.uintLessThan(u32, 3)),
+                4 => g.record(ip, if (r.boolean()) std.math.maxInt(u32) else r.uintLessThan(u32, 3)),
+                5 => g.ban(ip) catch {},
+                6 => g.unban(ip),
+                7 => g.unbanAll(),
+                8 => g.greylist(ip, if (r.boolean()) null else r.int(u64)) catch {},
+                9 => g.banPrefix(prefix) catch {},
+                10 => _ = g.unbanPrefix(prefix),
+                11 => {
+                    const records = g.snapshot(failing.allocator()) catch continue;
+                    defer failing.allocator().free(records);
+                    g.restore(records) catch {};
+                },
+                12 => {
+                    _ = g.isBanned(ip);
+                    _ = g.isGreylisted(ip);
+                    _ = g.connCount(ip);
+                },
+                else => {
+                    _ = g.totalConns();
+                    _ = g.untrackedConns();
+                },
+            }
+            try testing.expect(g.trackedCount() <= g.options.max_tracked_ips);
+        }
+    }
+}

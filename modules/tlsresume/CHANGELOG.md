@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of `StrikeRegister`: any instant, window, identifier and
+  allocations that fail.
 - **2026-12-26** — **SECURITY, fix, ADDITIVE:** `StrikeRegister` grew slower as identifiers expired out of it: std's map leaves a tombstone for every removed entry and never rehashes, so after enough turnover a new identifier's lookup walked the whole register. It rehashes in place after an eighth of its capacity was removed (new field `removed`).
 
 - **2026-12-24** — Fix: arm64 ReleaseSmall left ticket-key octets below the 4 KiB clearing of `StekRing.seal`/`open` (4.3 KiB measured); that build now clears 6 KiB. Other builds are unchanged.
