@@ -46,7 +46,8 @@ pub const Options = struct {
     /// Datagrams from other workers that wait for one; the next ones are dropped.
     handed: u16 = 256,
     /// How long a turn takes from the socket, how long it runs tasks, and how long it gives connections their turns, before
-    /// it looks at the others again; each ends too after 64, and none before it has had one. 1 ns to 100 ms. Less is for a loop that has more
+    /// it looks at the others again; each ends too after 64, and none before it has had one
+    /// (of the socket: one message, with `gro` up to 64 datagrams of one sender). 1 ns to 100 ms. Less is for a loop that has more
     /// to do than this (`turn`): the turns are shorter, and there are more of them. A large answer is sent in batches of up to
     /// 64 KiB, so below what one of them takes nothing gets shorter.
     share_ns: u64 = std.time.ns_per_ms,

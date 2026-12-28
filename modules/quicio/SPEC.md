@@ -66,7 +66,9 @@ up: with a crowd of new clients each turn took one in and let one connection ans
 clients gave up after their 10 s without having heard a word.
 
 So no connection, no flood and no heap of tasks keeps the others waiting for more than about three times `share_ns` (3 ms), once for each of 3 to 5,
-and the longest call of an App or of a task. `Options.share_ns` is for a loop with other work, which waits for a whole turn; 0 is refused as a mistake,
+and the longest single piece of each: a call of an App, a task, and one message of the socket. With GRO that is a train of up to 64 datagrams
+of one sender, and the clock is read after it. The worst is 54 first packets in one train: 54 clients are taken in before
+anything else goes on, 14.8 ms in a Debug build (not measured optimized). `Options.share_ns` is for a loop with other work, which waits for a whole turn; 0 is refused as a mistake,
 and more than 100 ms because the peers' timers would run out during a turn.
 
 **What this cannot help:** a worker that is short of CPU for longer than its clients wait. What arrives is read in its order, so when new clients
