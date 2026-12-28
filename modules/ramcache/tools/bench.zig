@@ -64,6 +64,7 @@
 const std = @import("std");
 const bench = @import("benchkit");
 const ramcache = @import("ramcache");
+const keyedhash = @import("keyedhash");
 
 const Sharded = ramcache.Sharded;
 
@@ -129,7 +130,8 @@ fn newCache() !Sharded {
     return Sharded.init(std.heap.smp_allocator, .{
         .max_bytes = 1 << 30,
         .max_entries = capacity,
-        .hash_key = .{ .bytes = "ramcache--bench!".* }, // reproducible placement
+        // Reproducible placement, under the hash a cache takes by default.
+        .hash_key = (keyedhash.Key{ .bytes = "ramcache--bench!".* }).aes(),
     });
 }
 

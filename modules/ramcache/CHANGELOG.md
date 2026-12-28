@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **Behaviour change:** a cache built without `Options.hash_key` hashes its keys with `keyedhash.Key.local().aes()`: on a processor with AES instructions the AES hash of the Rust crate `ahash` (what quick_cache hashes with), elsewhere SipHash-1-3 as before. A lookup of an absent key went from 36–38 ns to 31–32 ns (0.98–1.01× of otter, was 1.20×). The AES hash is keyed but promises less than SipHash (`keyedhash` SPEC); a key given in `Options.hash_key` is used as it is, so `.hash_key = keyedhash.Key.local()` or `.random(io)` keeps SipHash.
+
 - **2026-12-23** — ⚠ **BREAKING:** `Cache.Options.hash_seed` and `Sharded.Options.shard_seed` are replaced by `hash_key: ?keyedhash.Key` (null = `keyedhash.Key.local()`), and `Sharded.seed` by `Sharded.hash_key`. New dependency: `keyedhash`.
 - **2026-12-23** — **SECURITY:** keys are hashed with SipHash-1-3 under a secret key instead of seeded Wyhash. The old hash let anybody pick keys that fall into one map slot (the default seed was public), and some key sets collide under every Wyhash seed, so no seed helped: each operation among them walked all of them. Costs a few ns per operation.
 - **2026-11-21** — **Additive API:** `Cache.scan`, `Cache.ScanCursor`, `Cache.ScanFn`: a paged, weakly consistent walk over the live entries (not expired, not stale for `cur_gen`) that does not count as an access; the caller does its slow work between pages with no lock held. The index relocates its slots on a grow or a tombstone shed; a walk whose cursor predates that restarts from the beginning (an entry present throughout is shown at least once, twice only across such a restart). `Sharded` has no `scan` yet.

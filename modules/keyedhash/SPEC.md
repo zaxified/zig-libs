@@ -20,10 +20,11 @@
 
 ## What this module is, and what it is not
 
-Contexts that make `std`'s maps hash under a secret key with SipHash-1-3
-(`std.crypto.auth.siphash`). It is not a map of its own, not a general hash for
-checksums or content addressing, and not a MAC: the key is used against a
-processing-time attack only.
+Contexts that make `std`'s maps hash under a secret key: with SipHash-1-3
+(`std.crypto.auth.siphash`) by default, with the AES hash of the Rust crate
+`ahash` when the owner of a table asks for it (`Key.aes`). It is not a map of
+its own, not a general hash for checksums or content addressing, and not a MAC:
+the key is used against a processing-time attack only.
 
 ## Why not a seeded `std.hash.Wyhash`
 
@@ -57,6 +58,48 @@ A key is never stored or sent, so no format
 depends on it. Iteration order of a `HashMap` depends on the key: a caller whose
 output depends on order sorts, or uses an `ArrayHashMap`.
 
+## The second hash: `Key.aes`
+
+Added 2026-12-29 for tables on a hot path, after measuring that the modules
+whose reference implementation is faster owe the difference to the reference's
+cheaper hash, not to a slower SipHash of ours (ours against Rust std's: 0.84 to
+1.02 times its time on 4 to 32 octets).
+
+- **What it is.** A port of `AHasher` of `ahash` 0.8.12 as it runs on x86-64
+  with AES and SSSE3 (`src/aes_hash.rs`): the length is added to the state, the
+  message goes in as one to four 128-bit words read from both ends (up to 64
+  octets) or as four lanes of AES rounds and two sums over 64-octet blocks
+  (longer), each word by one `aesdec` into one half of the state and a byte
+  shuffle and add into the other, and three rounds finish. `hash` is the
+  crate's `Hasher::write` then `finish`; `hashTagged` is `write_u64`, `write`,
+  `finish`. Rust's `Hash for str` appends an octet 0xff, which this does not, so
+  the value is not what `ahash` gives for a `&str` key.
+- **One definition on every target.** The crate shuffles with `pshufb` on
+  x86 with SSSE3 and with a byte swap elsewhere, so its own values differ
+  between targets. Here the x86 definition is used wherever the hash runs, and
+  all loads are little-endian.
+- **Where it runs.** Where `std.crypto.core.aes` has hardware rounds
+  (`has_aes`: x86-64 with AES and AVX, AArch64 with AES). Elsewhere `aes()`
+  returns its argument and the table hashes with SipHash; the crate falls back
+  to a multiplication hash there, this module to the stronger one. There is no
+  runtime detection: a build for a baseline CPU never takes the AES hash.
+- **The key.** 32 octets: SipHash-1-3 under the 16-octet key of the octets 2,
+  3, 4 and 5. Two `Key.local` keys of one process, a known amount apart, so
+  give unrelated AES keys. `hasher()` stays SipHash, under the first 16 of the
+  32 (the same octets serve both; nothing of either hash's output leaves the
+  process).
+- **What it promises.** Less than SipHash. The crate's authors: keyed, designed
+  so that colliding inputs cannot be built without the key, "not a
+  cryptographically secure hash", and a flaw found will be repaired. There is no
+  proof and we know of no published analysis of this construction; hashes of
+  the same family have had flaws (Go's AES map hash: a 15-octet and a 16-octet
+  key that collide under every map seed in about one process of 2^24,
+  golang/go#81604, 2026-09).
+  A flaw found in `ahash` is to be carried over here; the port follows one
+  pinned version.
+- **Who takes it by default.** `ramcache` (2026-12-29). Every other consumer
+  stays on SipHash until its own measurement says the hash is what it loses on.
+
 ## Limits and refusals
 
 None. A context does not bound a table's size: keys chosen to share the low bits
@@ -65,10 +108,19 @@ of their hash cannot be built without the key, but n keys still cost n.
 ## Verification
 
 `scripts/modtest keyedhash`: SipHash-1-3 against CPython (`tools/gen_kat.py`,
-zero and non-zero key, lengths 1 to 64, one-shot and streaming); the Wyhash
-collision set under `StringContext` (distinct hashes, comparisons linear); two
-keys giving two iteration orders; the array-map contexts; the two key sources.
-`test_compares` counts comparisons in test builds for the owners of tables.
+zero and non-zero key, lengths 1 to 64, one-shot and streaming); the AES hash
+against the crate `ahash` 0.8.12 itself (`tools/ahash_kat`, a Rust program that
+asks the crate through its public API; every length 0 to 80 and 127 to 300 at
+the block edges, plain and tagged; `src/ahash_vectors.zig` is its output), that
+every octet of message and key reaches the hash, and the derivation of the AES
+key against CPython; the Wyhash collision set under `StringContext` with either
+hash (distinct hashes, comparisons linear); two keys giving two iteration
+orders; the array-map contexts; the two key sources. `test_compares` counts
+comparisons in test builds for the owners of tables.
+
+The AES tests skip on a target without the instructions: there the code is not
+compiled. Not verified: AArch64 (the same source through `std`'s ARM rounds; no
+run on that architecture yet), and big-endian targets.
 
 ## Backlog / deferred
 

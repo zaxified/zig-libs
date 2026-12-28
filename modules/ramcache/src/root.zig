@@ -234,10 +234,14 @@ pub const Options = struct {
     /// `Cache.climbIfDue`. The step is `int(0.0625 x max_entries)` entries
     /// first, so a cache under ~16 entries never moves its window.
     adaptive_window: bool = false,
-    /// Secret of the one key hash (`Cache.keyFor`, SipHash-1-3) that the map,
-    /// the frequency sketch and `Sharded`'s shard choice share. `null` (the
-    /// default) takes `keyedhash.Key.local()` (read its limits there). Where an
-    /// `Io` is at hand, pass `.random(io)`. A fixed key makes placement and admission
+    /// Secret of the one key hash (`Cache.keyFor`) that the map, the frequency
+    /// sketch and `Sharded`'s shard choice share. `null` (the default) takes
+    /// `keyedhash.Key.local().aes()`: a key of the process's own (read its
+    /// limits on `Key.local`) that hashes with AES rounds where the processor
+    /// has them and with SipHash-1-3 where not (what that trades, on
+    /// `Key.aes`). A key given here is used as it is: `.random(io)` where an
+    /// `Io` is at hand keeps the cache on SipHash, `Key.random(io).aes()`
+    /// takes the faster hash. A fixed key makes placement and admission
     /// reproducible (tests), and whoever knows it can search for keys that
     /// share one map slot.
     hash_key: ?keyedhash.Key = null,
@@ -545,7 +549,7 @@ pub const Cache = struct {
         hash: u64,
     };
 
-    /// The `Key` of `bytes` for this cache: one SipHash-1-3 pass under
+    /// The `Key` of `bytes` for this cache: one pass of the keyed hash under
     /// `hash_key`.
     pub fn keyFor(self: *const Cache, bytes: []const u8) Key {
         return .{ .bytes = bytes, .hash = self.hash_key.hash(bytes) };
@@ -589,7 +593,7 @@ pub const Cache = struct {
     map_epoch: u32 = 0,
     bytes: usize = 0,
     options: Options,
-    /// `Options.hash_key`, or the one `init` took from `Key.local`.
+    /// `Options.hash_key`, or the one `init` took from `Key.local().aes()`.
     hash_key: keyedhash.Key,
     stats: Stats = .{},
     tick: u64 = 0, // logical clock, bumped on every region-queue append
@@ -684,7 +688,7 @@ pub const Cache = struct {
         return .{
             .alloc = alloc,
             .options = options,
-            .hash_key = options.hash_key orelse .local(),
+            .hash_key = options.hash_key orelse keyedhash.Key.local().aes(),
             .window_adapt = baseWindow(options.max_entries),
             .hc_step = -hill_step_percent * @as(f64, @floatFromInt(options.max_entries)),
         };
@@ -2214,6 +2218,18 @@ test "Cache and Sharded hash under Options.hash_key when one is given" {
     var d2 = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1 });
     defer d2.deinit();
     try testing.expect(!std.mem.eql(u8, &d1.hash_key.bytes, &d2.hash_key.bytes));
+    // It is the AES kind where the target has the instructions, and a given
+    // key keeps the kind it came with.
+    try testing.expectEqual(keyedhash.has_aes, d1.hash_key.kind == .aes);
+    try testing.expectEqual(keyedhash.Key.Kind.siphash13, c.hash_key.kind);
+    var sd = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 10, .max_entries = 16, .shards = 2 });
+    defer sd.deinit();
+    try testing.expectEqual(keyedhash.has_aes, sd.hash_key.kind == .aes);
+    try testing.expectEqual(sd.hash_key, sd.shards[1].cache.hash_key);
+    const fast = key.aes();
+    var cf = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1, .hash_key = fast });
+    defer cf.deinit();
+    try testing.expectEqual(fast.hash("k"), cf.keyFor("k").hash);
 }
 
 test "hit then miss" {
