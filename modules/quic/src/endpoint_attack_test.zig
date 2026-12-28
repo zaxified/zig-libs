@@ -391,6 +391,8 @@ fn carry(r: *Rig, n: u32, h: endpoint.Handle) !void {
     var out: [1500]u8 = undefined;
     for (0..60) |_| {
         r.t.now += 2 * ms;
+        // Everybody who asked for a turn has it: that is when the endpoint looks at what it holds.
+        while (e.next(r.t.now)) |_| {}
         const c = r.clientOf(n);
         c.handleTimeout(r.t.now);
         while (try r.transmit(n)) |bytes| _ = r.hit(e, r.t.hosts[1].address, bytes);
@@ -430,10 +432,6 @@ test "attack: peers that send what nobody reads and close do not have a live con
         const s = e.get(h).?;
         while (s.event()) |ev| if (ev == .closed) break;
         s.close(0, "");
-        for (0..2) |_| {
-            r.t.now += 10 * ms;
-            if (e.next(r.t.now)) |turn| e.wake(turn);
-        }
     }
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
     try testing.expect(!e.get(handles[0]).?.isOver());
