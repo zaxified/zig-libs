@@ -1461,8 +1461,53 @@ test "conn: TLS that goes on while the connection closes changes nothing" {
     const t = x.server();
     const signature = try w.sign(t.signatureRequest().?.message);
     t.close(1, "");
+    // Whoever signs may still read what he was asked for.
+    _ = try x.send(1);
     t.provideSignature(&signature);
     try testing.expect(t.signatureRequest() != null and !t.keys.has(.write, .application));
+}
+
+test "conn: a handshake that ends early keeps nothing of TLS for the time after the close" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expect(s.state == .handshaking and s.tls != null and c.tls != null);
+    s.close(1, "");
+    try testing.expect(try d.send(1) != 0);
+    try testing.expect(s.state == .closing and s.tls == null);
+    // The same of the side that is told.
+    try d.deliver(0);
+    try testing.expect(c.state == .draining);
+    try testing.expectEqual(@as(usize, 0), try d.send(0));
+    try testing.expect(c.tls == null);
+    try d.wait(10_000 * ms);
+    try testing.expect(s.finished() and c.finished());
+}
+
+test "conn: a peer that acknowledges late by its own word does not make its closed connection stay for it" {
+    var late = plain;
+    late.config.max_ack_delay_ms = 16_383;
+    for ([_]u1{ 0, 1 }) |closes| {
+        var b: Bench = try .connected(late, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        try testing.expect(3 * s.recovery.probeTimeout() > 49_000 * ms);
+        d.ends[closes].c.close(1, "");
+        _ = try d.send(closes);
+        if (closes == 0) try d.deliver(1);
+        try testing.expect(if (closes == 0) s.state == .draining else s.state == .closing);
+        const end = s.nextTimeout().?;
+        try testing.expectEqual(d.now + connection.closing_most, end);
+        s.handleTimeout(end - 1);
+        try testing.expect(!s.finished());
+        s.handleTimeout(end);
+        try testing.expect(s.finished());
+    }
 }
 
 // ── glitches ────────────────────────────────────────────────────────────────
