@@ -567,15 +567,22 @@ test "max_memory: datagrams nobody reads keep to the ceiling, and nobody is clos
     defer c.deinit();
     for (&bad) |*v| try c.send(v);
     var most: u64 = 0;
-    for (0..300) |_| {
+    var unsent: usize = 48_000;
+    // Three seconds, and on a busy machine as much longer as it takes to get half of them out (60 s at most).
+    for (0..6000) |k| {
         most = @max(most, s.stats().transport.memory_held);
+        unsent = 0;
+        {
+            c.lock.lockUncancelable(h.io);
+            defer c.lock.unlock(h.io);
+            for (&calls) |*x| for (x) |*y| {
+                unsent += y.datagrams;
+            };
+        }
+        if (k >= 300 and unsent < 24_000 and most > top / 2) break;
         try h.io.sleep(.fromMilliseconds(10), .awake);
     }
     const t = s.stats().transport;
-    var unsent: usize = 0;
-    for (&calls) |*x| for (x) |*y| {
-        unsent += y.datagrams;
-    };
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 clients with 2 tunnels and {d} datagrams of 1000 octets in all: ceiling {d}, most {d}, now {d}, closed {d}\n", .{ 48_000 - unsent, top, most, t.memory_held, t.memory_closed });
     try testing.expect(unsent < 24_000);
     try testing.expectEqual(@as(u64, 0), t.memory_closed);
@@ -758,7 +765,12 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
         };
         if (v.closed) |why| if (std.meta.eql(why, .{ .transport = 0x02 })) {
             // CONNECTION_REFUSED, since next to nothing is free: a browser takes HTTP/2 then. This one comes again.
-            try testing.expect(s.stats().transport.memory_refused > before.memory_refused);
+            // The worker shows its counts at the end of its turn, the refusal has gone out before that.
+            try h.wait(.{ &s, before.memory_refused }, struct {
+                fn f(x: struct { *serve.Server, u64 }) bool {
+                    return x[0].stats().transport.memory_refused > x[1];
+                }
+            }.f);
             turned_away += 1;
             try h.io.sleep(.fromMilliseconds(20), .awake);
             continue;
