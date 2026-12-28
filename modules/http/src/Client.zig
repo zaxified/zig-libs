@@ -14076,6 +14076,8 @@ test "upload: putFile checks the client's options and keeps the round tripper's 
     var via = Client.init(io, testing.allocator, .{ .round_tripper = .{ .round_trip = mdRefusingTrip } });
     defer via.deinit();
     try testing.expectEqual(@as(u16, 307), try via.putFile("https://origin.test/", std.Io.Dir.cwd(), "build.zig", .{}));
+    try testing.expectError(error.BodyNotAllowed, via.putFile("http://origin.test/", std.Io.Dir.cwd(), "build.zig", .{ .body = "x" }));
+    try testing.expectError(error.InvalidHeader, via.putFile("http://origin.test/", std.Io.Dir.cwd(), "build.zig", .{ .upgrade = .{ .protocol = "websocket" } }));
 }
 
 test "redirectMethod: only the QUERY of an extension method is kept" {
@@ -14214,7 +14216,7 @@ test "upload: a declared length holds for vectors of slices and for a file sent"
         defer listener.deinit(io);
         const port = listener.socket.address.getPort();
         const ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-        var peer: KeepAlivePeer = .{ .io = io, .listener = &listener, .answers = &.{ok} };
+        var peer: KeepAlivePeer = .{ .io = io, .listener = &listener, .answers = &.{ ok, ok } };
         const thread = try std.Thread.spawn(.{}, KeepAlivePeer.run, .{&peer});
         defer {
             peer.release(port);
@@ -14224,18 +14226,29 @@ test "upload: a declared length holds for vectors of slices and for a file sent"
         defer client.deinit();
         var url_buf: [64]u8 = undefined;
         const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
-        var up = try client.requestStreaming(.post, url, .{}, if (how == 2) 9 else 5);
+        const big: [20_000]u8 = @splat('q');
+        var up = try client.requestStreaming(.post, url, .{}, switch (how) {
+            0 => 3 * big.len,
+            1 => 2 * big.len + 1,
+            else => 9,
+        });
         const w = up.writer();
         switch (how) {
             0 => {
-                var parts = [_][]const u8{ "ab", "cd", "e" };
+                var parts = [_][]const u8{ &big, &big, &big };
                 try w.writeVecAll(&parts);
                 var res = try up.finish();
                 res.deinit();
+                // Exactly the declared octets went out: the peer finds the
+                // next request where the body ended.
+                var next = try client.request(.get, url, .{});
+                next.deinit();
+                try testing.expectEqual(@as(usize, 1), client.dialCount());
+                try testing.expect(std.mem.startsWith(u8, peer.head(1), "GET "));
             },
             // One octet too many, and it sits in a middle slice.
             1 => {
-                var parts = [_][]const u8{ "ab", "cdxx", "e" };
+                var parts = [_][]const u8{ &big, &big, &big };
                 const wrote = w.writeVecAll(&parts);
                 try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
                 up.abort();
@@ -14288,6 +14301,7 @@ const MdUpgraded = struct {
     io: std.Io,
     listener: *net.Server,
     chatty: bool,
+    endless: bool = false,
 
     fn run(p: *MdUpgraded) void {
         const s = p.listener.accept(p.io) catch return;
@@ -14301,6 +14315,10 @@ const MdUpgraded = struct {
         sw.interface.writeAll("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") catch return;
         if (p.chatty) sw.interface.splatByteAll('x', 64 * 1024) catch return;
         sw.interface.flush() catch return;
+        if (p.endless) while (true) {
+            sw.interface.splatByteAll('x', 1024) catch return;
+            sw.interface.flush() catch return;
+        };
         if (p.chatty) return;
         std.Io.sleep(p.io, .fromMilliseconds(100), .awake) catch return;
         sw.interface.writeAll("y") catch return;
@@ -14346,6 +14364,7 @@ test "upgraded: finish drains a talkative peer and gives up on a silent one in t
 const MdTunnel = struct {
     limit: ?u32 = null,
     ended: usize = 0,
+    shut_down: usize = 0,
 
     fn set(ctx: ?*anyopaque, ms: u32) void {
         const t: *MdTunnel = @ptrCast(@alignCast(ctx.?));
@@ -14355,7 +14374,10 @@ const MdTunnel = struct {
         const t: *MdTunnel = @ptrCast(@alignCast(ctx.?));
         t.ended += 1;
     }
-    fn shut(_: ?*anyopaque) void {}
+    fn shut(ctx: ?*anyopaque) void {
+        const t: *MdTunnel = @ptrCast(@alignCast(ctx.?));
+        t.shut_down += 1;
+    }
 };
 
 test "synthetic tunnel: the upgraded response reads, writes, limits and ends through the callbacks" {
@@ -14368,7 +14390,7 @@ test "synthetic tunnel: the upgraded response reads, writes, limits and ends thr
     var t: MdTunnel = .{};
     var res = try client.synthetic(.{
         .status = 200,
-        .stream = .{ .reader = &nothing, .length = null, .failure = mdWhy },
+        .stream = .{ .reader = &nothing, .length = 3, .failure = mdWhy },
         .tunnel = .{ .reader = &in, .writer = &out, .ctx = &t, .set_read_timeout = MdTunnel.set, .end = MdTunnel.end, .shutdown = MdTunnel.shut },
     });
     defer res.deinit();
@@ -14381,6 +14403,8 @@ test "synthetic tunnel: the upgraded response reads, writes, limits and ends thr
     try testing.expectEqual(@as(?u32, 7), t.limit);
     try testing.expect(up.finish(1000));
     try testing.expectEqual(@as(usize, 1), t.ended);
+    up.shutdown();
+    try testing.expectEqual(@as(usize, 1), t.shut_down);
 }
 
 fn mdWhy(_: ?*anyopaque) ?Error {
@@ -14401,4 +14425,23 @@ test "upgrade: a shared connection that takes no extended CONNECT is left as it 
     defer res.deinit();
     try testing.expectEqual(Proto.http1_1, res.proto());
     try testing.expectEqual(@as(usize, 2), client.dialCount());
+}
+
+test "upgraded: finish gives up on a peer that never stops sending" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    var peer: MdUpgraded = .{ .io = io, .listener = &listener, .chatty = false, .endless = true };
+    const thread = try std.Thread.spawn(.{}, MdUpgraded.run, .{&peer});
+    defer thread.join();
+    var client = Client.init(io, testing.allocator, .{});
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expect(!res.upgraded().?.finish(200));
 }
