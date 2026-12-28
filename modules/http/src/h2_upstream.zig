@@ -1869,3 +1869,91 @@ test "proxy over h2: a backend announcing a non-numeric content-length is a 502,
     defer res.deinit();
     try testing.expectEqual(@as(u16, 502), res.status);
 }
+
+fn w5HangInterim(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    try testing.expectError(error.ConnectionClosed, pool.nextInterim(&call));
+    try testing.expect(call.shared.retired);
+    pool.finish(call);
+}
+
+fn w5HangHeadOwned(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    try testing.expectError(error.ConnectionClosed, pool.awaitHeadOwned(&call, pool.gpa));
+    try testing.expect(call.shared.retired);
+    pool.finish(call);
+}
+
+test "h2_upstream: an interim wait and an owned head wait retire a connection they find dead" {
+    try w5Case(.hangup, w5HangInterim);
+    try w5Case(.hangup, w5HangHeadOwned);
+}
+
+const HeadWait = struct {
+    pool: *Pool,
+    call: *const Call,
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(w: *HeadWait) void {
+        defer w.done.store(true, .release);
+        _ = w.pool.awaitHead(w.call) catch |err| {
+            w.err = err;
+            return;
+        };
+    }
+};
+
+test "h2_upstream: a new deadline reaches the call that waits behind the one that reads, and the server is pinged" {
+    const Deaf = @import("h2_turns_test.zig").Deaf;
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var deaf: Deaf = undefined;
+    try deaf.start(io);
+    defer deaf.stop();
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    var pool = Pool.init(gpa, .{ .client = &client });
+    defer pool.deinit();
+    const be: Backend = .{ .host = "127.0.0.1", .port = deaf.port() };
+    const parts: RequestParts = .{ .method = .post, .path = "/", .authority = "t" };
+
+    const a = try pool.beginStream(be, parts);
+    defer pool.finish(a);
+    const b = try pool.beginStream(be, parts);
+    defer pool.finish(b);
+    const shared = a.shared;
+    try testing.expect(shared.sync.write_failed != null);
+
+    var reads: HeadWait = .{ .pool = &pool, .call = &a };
+    var reader = try io.concurrent(HeadWait.run, .{&reads});
+    defer reader.cancel(io);
+    var follows: HeadWait = .{ .pool = &pool, .call = &b };
+    var waited: usize = 0;
+    while (waited < 1000) : (waited += 1) {
+        shared.sync.lock();
+        const reading = shared.sync.reading;
+        shared.sync.unlock();
+        if (reading) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    var follower = try io.concurrent(HeadWait.run, .{&follows});
+    defer follower.cancel(io);
+    while (waited < 2000) : (waited += 1) {
+        shared.sync.lock();
+        const following = shared.sync.following;
+        shared.sync.unlock();
+        if (following == 1) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const pings = shared.hs.session.conn.pings_out;
+    pool.setDeadline(&b, .fromNow(io, .{ .raw = .fromMilliseconds(20), .clock = .awake }));
+    waited = 0;
+    while (!follows.done.load(.acquire) and waited < 1000) : (waited += 1) try io.sleep(.fromMilliseconds(2), .awake);
+    try testing.expect(follows.done.load(.acquire));
+    try testing.expectEqual(@as(?anyerror, error.Timeout), follows.err);
+    pool.cancelTunnel(&a);
+    try testing.expect(shared.hs.session.conn.pings_out >= pings + 2);
+}
