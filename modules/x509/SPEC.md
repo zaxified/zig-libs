@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — thirteen chains Go 1.26.8 accepts and this module refuses, each on an RFC 5280 rule: a subject DN or a SAN directoryName outside a permitted, or inside an excluded, directoryName subtree (§4.2.1.10, §6.1.3 (b)/(c); Go does not process directoryName constraints — OpenSSL does), and an empty extendedKeyUsage on the leaf or an intermediate (§4.2.1.12 `SIZE (1..MAX)`; Go reads it as no restriction); out of 1,939 cases `zig build interop-x509` judges against Go (395 corpus + 1,544 generated), the others agree (test `lead: directoryName constraints and an empty extendedKeyUsage …`, `src/data/s2/leads.bin`) (measured 2026-10-26) · feature — a critical nameConstraints with a directoryName subtree is processed; Go refuses every such chain as an unhandled critical extension (two rows of the same run) (measured 2026-10-26)
 
-**Audit:** review 2026-12-04 · mutation 2026-12-26 (247/263, 16 eq) · src 0f4ff69a3e759085
+**Audit:** review 2026-12-04 · mutation 2026-12-28 (420/444, 24 eq) · src 974073be27681ba9
 
 **Hardening:** fuzz 2026-10-11 (200,000-run budget per harness clean, X509_FUZZ, incl. `x509-names` and `x509-policy`) · ct n/a — public certificate verification (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: trust anchors and `verifySignedBy`'s issuer reached std's parser unvalidated (an RSA key header longer than the key read past it), now through `validateForStdParse`; the duplicate-extension check capped at `max_extensions` (128); `policyMappings` work charged to a new `max_steps`; >4 GiB buffers refused before std's u32 offsets; X509_FUZZ 200,000 runs clean after it)
 
@@ -566,6 +566,19 @@ does not look at the serial. CRL entries keep their by-value match (redundant ze
   (`verifySignedBy` for every family, issuer selection by key identifier and along a path, the value parsers on a wrong
   type). Equivalent: the test that a `nameConstraints` member ends inside its SEQUENCE (the SEQUENCE ends with the
   value, and no element is read past the value).
+- **Delta mutation 2026-12-28 (the search that goes on after a refused path, `PathCheck` with its shared caps and
+  `policy.Work`, `names.wildcardCovers`, and the links under P-384 and Ed25519 keys through `p384` and `ct25519`):**
+  181 mutants, 173 killed, 8 equivalent, 0 open. 39 survived the suite, new tests kill 31 of them (a failed
+  allocation after a refusal, the comparison and edge caps over all paths, `max_graph_edges` itself, a removed policy
+  node as a parent, the inhibit counters, a self-issued leaf, a version 1 intermediate, an Ed25519 signature under
+  another kind of key, the lengths of an Ed25519 signature and key, the parse of the leaf after path building).
+  `verifyLink` and `verifySignedBy` changed only in the name of one callee: one mutant each, on that call. Equivalent:
+  the empty-chain guard of `verifyChain` and of `verifyChainPath` (repeated below); not memoising a guard (cost
+  only); leaving out `PublicKey.fromBytes` before the strict Ed25519 check (a non-canonical key has y < 19: of small
+  order, which the strict check refuses, or without a known discrete logarithm); the wildcard rule applied to other
+  name types (refused as unsupported already, or unreachable with a contiguous `iPAddress` mask); not setting
+  `graph_null` after mappings (the next level is empty either way); counting a removed node at the leaf level
+  (mappings are not applied there); listing a parent twice (not reachable).
 - **Delta audit 2026-12-04 (subject-side PQ fallback, commit 7805ade20: `partialSubjectParsed`, `offsetsIn`, the catch in `verifyLink`):** independent read-only review the same day (no HIGH/MEDIUM). 26 mutants: the guard `toStd() == null` (negated, forced true), the catch arm (returns the error instead of the fallback; the `else` arm rescuing every other error), each field of the placeholder `Parsed` (issuer slice swapped/empty, signature and message slices off at either end/empty, signature algorithm fixed to another ECDSA or to an RSA one, the unmapped-OID default, `not_before`/`not_after` zeroed or maxed) and `offsetsIn` start/end +-1; 23 killed, 3 equivalent. Seven first survived: three new tests killed four (the leaf's own window at each end, edited in the leaf only because the fixture chain shares one window; a non-OID commonName type in the P-384 intermediate must keep std's `CertificateFieldHasWrongDataType`; an unknown signature OID on the intermediate must keep `CertificateHasUnrecognizedObjectId` instead of the fallback's `Unsupported`). Equivalent: `subject_slice`, `pub_key_slice` and `version` of the placeholder (`verifyParsed` and `Parsed.verify` read only `issuer()`, the validity window, the signature algorithm, `message()` and `signature()` from the subject argument). Note: for a PQ-key subject the `else` arm is unreachable by construction (`parseShape` repeats every std step that precedes the key OID, so std's only possible failure there is the unrecognized key OID); the `else` mutant is killed through a classical-key subject.
 
 ## Anchoring
