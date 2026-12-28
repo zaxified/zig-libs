@@ -3,22 +3,34 @@
 //! Dead-stack burn for what this module does itself with a traffic secret or a header-protection
 //! mask: taking a secret over from TLS, a key update, putting a mask on and off (`keys.zig`). The
 //! derivations and the AEAD burn inside `quic-crypto`, the handshake inside `tlsserver` and
-//! `tlsclient`. Copied from `hpke/src/burn.zig` (`stack` and `run` identical in every module).
+//! `tlsclient`. `run` is that of
+//! `hpke/src/burn.zig`; `stack` stores 32 octets at a time, here and in `quic-crypto`.
 
-/// Zero `n` bytes of stack below the caller.
+const std = @import("std");
+
+/// Zero `n` bytes of stack below the caller; `n` is a multiple of 32.
 pub noinline fn stack(comptime n: usize) void {
-    // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
-    // ~3 B/ns without libc; this is ~50 B/ns, 2026-10-09). 16, not 32: with a
-    // 32-byte vector LLVM raised the buffer's alignment to 32 for small burns
-    // (n <= 2 KiB) and realigned the frame (`and $-32, %rsp`), leaving 32..63 bytes
-    // between the buffer top and the saved frame pointer unzeroed -- a callee's
-    // 32-byte scalar survived there (voprf stack probe, 2026-10-09; `align(16)` on
-    // the buffer alone did not stop it). At 16 the frame needs no realignment and
-    // the buffer ends at the saved frame pointer.
+    comptime std.debug.assert(n != 0 and n % 32 == 0);
+    // Volatile vector stores (`secureZero` is a volatile byte memset, ~3 B/ns without libc). The buffer
+    // is of 16-octet vectors: with 32 LLVM raised its alignment to 32 for small burns (n <= 2 KiB) and
+    // realigned the frame (`and $-32, %rsp`), leaving 32..63 bytes between the buffer top and the saved
+    // frame pointer unzeroed -- a callee's 32-byte scalar survived there (voprf stack probe, 2026-10-09;
+    // `align(16)` on the buffer alone did not stop it). At 16 the frame needs no realignment and the
+    // buffer ends at the saved frame pointer.
     const V = @Vector(2, u64);
     var buf: [n / @sizeOf(V)]V align(16) = undefined;
-    const p: [*]align(16) volatile V = &buf;
-    for (0..buf.len) |i| p[i] = @splat(0);
+    // The stores are of 32 octets all the same: twice the speed, and this runs for each packet. LLVM
+    // must not see that they go to `buf`, or it would raise the alignment for them as well.
+    const start = asm volatile (""
+        : [out] "=r" (-> usize),
+        : [in] "0" (&buf),
+        : .{ .memory = true });
+    // The first and the last 16 octets, and between them what is aligned to 32.
+    @as(*align(16) volatile V, @ptrFromInt(start)).* = @splat(0);
+    @as(*align(16) volatile V, @ptrFromInt(start + n - 16)).* = @splat(0);
+    var at = std.mem.alignForward(usize, start, 32);
+    const end = std.mem.alignBackward(usize, start + n, 32);
+    while (at != end) : (at += 32) @as(*volatile @Vector(4, u64), @ptrFromInt(at)).* = @splat(0);
 }
 
 /// `f(args)` in a frame of its own, then `stack(n)` at the same depth.

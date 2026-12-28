@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time (`quic-crypto` too): 1.4 to 2.9 % fewer cycles. As much is cleared as before.
 - **2026-12-28** — **Performance:** varints and packet numbers are written and read with one access of their width, not octet by octet through a buffer: a transfer costs 1.5 to 2.8 % fewer cycles. The octets are the same.
 - **2026-12-28** — **BEHAVIOURAL**, `quic.Endpoint`: `Config.retries_per_second` is 100,000 by default (was 10,000), more than one worker gets done. In a flood of first packets every new client shares that number with the flood: with a
   server of two workers, always asking for a Retry, and 71,000 datagrams a second one of five honest clients ran out of its 5 s and others waited for up to 3 s; without the limit all five were served in 100 ms at 85,000 a second.
