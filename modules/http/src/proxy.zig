@@ -3897,6 +3897,8 @@ const H2Hop = struct {
     protocol: UpstreamProtocol = .h2c,
     rewrite: ?Rewrite = null,
     pool_gpa: ?std.mem.Allocator = null,
+    h2_max_body_bytes: usize = 8 * 1024 * 1024,
+    error_handler: ?ErrorHandler = null,
 };
 
 /// `h.wire` through a socket-free proxy that forwards over HTTP/2 to a
@@ -3921,6 +3923,8 @@ fn h2Hop(out: *HopOut, h: H2Hop) !void {
         .h2_upstream = &pool,
         .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort(), .protocol = h.protocol },
         .rewrite = h.rewrite,
+        .h2_max_body_bytes = h.h2_max_body_bytes,
+        .error_handler = h.error_handler,
     });
     const rec = httptest.record(gpa, .{
         .handler = ProxyHandler.handler,
@@ -3999,6 +4003,200 @@ test "proxy h2: a hostile upstream's hop-by-hop, Connection-listed and Proxy-* r
     try testing.expectEqual(@as(?[]const u8, null), res.header("connection"));
     // The upstream's own Via is extended with this hop, not relayed as it was.
     try testing.expectEqualStrings("1.0 up, 1.1 zig-libs", res.header("via").?);
+}
+
+const SeenFailure = struct {
+    err: ?anyerror = null,
+
+    fn handle(ctx: ?*anyopaque, rw: *Server.ResponseWriter, _: *Server.Request, failure: Failure) anyerror!void {
+        const seen: *SeenFailure = @ptrCast(@alignCast(ctx.?));
+        seen.err = failure.err;
+        rw.setStatus(failure.status);
+    }
+};
+
+test "proxy h2: a body over h2_max_body_bytes is refused at its announced length, both ways" {
+    { // The request: refused before the backend hears of it.
+        var seen: SeenFailure = .{};
+        var out: HopOut = .{};
+        try h2Hop(&out, .{
+            .wire = "POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\n\r\nhello world",
+            .h2_max_body_bytes = 10,
+            .error_handler = .{ .ctx = &seen, .func = SeenFailure.handle },
+        });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 502), (try out.rec.only()).status);
+        try testing.expectEqual(@as(?anyerror, error.RequestBodyFailed), seen.err);
+        try testing.expectEqual(@as(usize, 0), out.seen_len);
+    }
+    { // The response: refused at its head, not when the octets run past the cap.
+        var seen: SeenFailure = .{};
+        var out: HopOut = .{};
+        try h2Hop(&out, .{
+            .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n",
+            .reply = &.{.{ .name = "content-length", .value = "100" }},
+            .h2_max_body_bytes = 10,
+            .error_handler = .{ .ctx = &seen, .func = SeenFailure.handle },
+        });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 502), (try out.rec.only()).status);
+        try testing.expectEqual(@as(?anyerror, error.BodyTooLarge), seen.err);
+    }
+}
+
+fn hookAddLength(_: ?*anyopaque, pr: *ProxyRequest) anyerror!void {
+    try pr.headers.add("content-length", "999");
+}
+
+test "proxy h2: the content-length sent on is the proxy's own: 0 for an empty PUT or PATCH, never a hook's" {
+    for ([_][]const u8{ "PUT /x HTTP/1.1\r\nHost: t\r\n\r\n", "PATCH /x HTTP/1.1\r\nHost: t\r\n\r\n" }) |wire| {
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = wire });
+        defer out.rec.deinit();
+        try testing.expect(std.mem.find(u8, out.seenBytes(), "content-length: 0\n") != null);
+    }
+    var out: HopOut = .{};
+    try h2Hop(&out, .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .rewrite = .{ .func = hookAddLength } });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+    try testing.expect(std.mem.find(u8, out.seenBytes(), "content-length") == null);
+}
+
+test "proxy h2: te: trailers goes on only for a client whose TE says it" {
+    for ([_][]const u8{
+        "GET /x HTTP/1.1\r\nHost: t\r\nTE: gzip\r\n\r\n",
+        "GET /x HTTP/1.1\r\nHost: t\r\nX-List: trailers\r\n\r\n",
+    }) |wire| {
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = wire });
+        defer out.rec.deinit();
+        try testing.expect(std.mem.find(u8, out.seenBytes(), "te: trailers\n") == null);
+    }
+}
+
+test "proxy h2: the Trailer a backend announces is announced to the client" {
+    var out: HopOut = .{};
+    try h2Hop(&out, .{
+        .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n",
+        .reply = &.{.{ .name = "trailer", .value = "x-sum" }},
+        .trailers = &.{.{ .name = "x-sum", .value = "7" }},
+    });
+    defer out.rec.deinit();
+    const res = try out.rec.only();
+    try testing.expectEqual(@as(u16, 200), res.status);
+    try testing.expectEqualStrings("x-sum", res.header("trailer").?);
+}
+
+test "proxy: Sec-WebSocket-Accept is the one of RFC 6455 section 1.3" {
+    try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &acceptKey("dGhlIHNhbXBsZSBub25jZQ=="));
+}
+
+fn hookStar(_: ?*anyopaque, pr: *ProxyRequest) anyerror!void {
+    pr.path = "*";
+}
+
+fn hookStarQuery(_: ?*anyopaque, pr: *ProxyRequest) anyerror!void {
+    pr.path = "*";
+    pr.query = "q=1";
+}
+
+test "proxy: `*` is a request target only for OPTIONS without a query" {
+    for ([_]struct { wire: []const u8, hook: Rewrite }{
+        .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .hook = .{ .func = hookStar } },
+        .{ .wire = "OPTIONS /x HTTP/1.1\r\nHost: t\r\n\r\n", .hook = .{ .func = hookStarQuery } },
+    }) |case| {
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = case.wire, .rewrite = case.hook });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 502), (try out.rec.only()).status);
+        try testing.expectEqual(@as(usize, 0), out.seen_len);
+    }
+}
+
+test "proxy: only OPTIONS asks for the server with an absolute-form target that has no path" {
+    var out: HopOut = .{};
+    try freeHop(&out, .{ .wire = "GET http://t HTTP/1.1\r\nHost: t\r\n\r\n" });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+    try testing.expect(std.mem.startsWith(u8, out.seenBytes(), "GET / HTTP/1.1\r\n"));
+}
+
+test "proxy: a response that the close delimits is relayed whole to a request without a body" {
+    var out: HopOut = .{};
+    try freeHop(&out, .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .reply = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nall of it" });
+    defer out.rec.deinit();
+    const res = try out.rec.only();
+    try testing.expectEqual(@as(u16, 200), res.status);
+    try testing.expectEqualStrings("all of it", res.body);
+}
+
+test "proxy: an interim response with more fields than are relayed does not break the exchange" {
+    const many = comptime blk: {
+        var s: []const u8 = "HTTP/1.1 103 Early Hints\r\n";
+        for (0..40) |i| s = s ++ std.fmt.comptimePrint("X-{d}: 1\r\n", .{i});
+        break :blk s ++ "\r\n" ++ hop_ok_reply;
+    };
+    var out: HopOut = .{};
+    try freeHop(&out, .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .reply = many });
+    defer out.rec.deinit();
+    try testing.expectEqualStrings("ok", (try out.rec.only()).body);
+}
+
+test "proxy h2: a request body of undeclared length is bounded as a whole by h2_max_body_bytes" {
+    var seen: SeenFailure = .{};
+    var out: HopOut = .{};
+    try h2Hop(&out, .{
+        .wire = "POST /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n6\r\nghijkl\r\n0\r\n\r\n",
+        .h2_max_body_bytes = 10,
+        .error_handler = .{ .ctx = &seen, .func = SeenFailure.handle },
+    });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 502), (try out.rec.only()).status);
+    try testing.expectEqual(@as(?anyerror, error.RequestBodyFailed), seen.err);
+}
+
+fn otherProtocolProbe(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    // Only the HTTP/3 server takes another protocol than WebSocket.
+    req.connect_protocol = "connect-udp";
+    return ProxyHandler.handler(req, rw);
+}
+
+test "proxy: an extended CONNECT of another protocol than WebSocket is 501, nothing dialed" {
+    var client = Client.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var ph = try ProxyHandler.init(.{ .client = &client, .backend = .{ .host = "127.0.0.1", .port = 1 } });
+    var rec = try httptest.record(testing.allocator, .{
+        .handler = otherProtocolProbe,
+        .context = &ph,
+        .server_name = null,
+    }, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .{});
+    defer rec.deinit();
+    try testing.expectEqual(@as(u16, 501), (try rec.only()).status);
+}
+
+test "proxy: a GET that declares an empty chunked body keeps that framing to the backend" {
+    var low: [16384]u8 = undefined;
+    var out: HopOut = .{};
+    try freeHop(&out, .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+    try testing.expect(std.mem.find(u8, lowerSeen(&low, out.seenBytes()), "\r\ntransfer-encoding: chunked\r\n") != null);
+}
+
+test "proxy h2: a backend's interim heads are bounded, and each is checked like a head" {
+    const hint: []const hpack.Field = &.{.{ .name = ":status", .value = "103" }};
+    const bad: []const hpack.Field = &.{ .{ .name = ":status", .value = "103" }, .{ .name = "X-Upper", .value = "1" } };
+    const many: [@import("h2_client.zig").max_interim_heads + 1][]const hpack.Field = @splat(hint);
+    for ([_]struct { interims: []const []const hpack.Field, status: u16 }{
+        .{ .interims = many[0..@import("h2_client.zig").max_interim_heads], .status = 200 },
+        .{ .interims = &many, .status = 502 },
+        .{ .interims = &.{bad}, .status = 502 },
+    }) |case| {
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .interims = case.interims });
+        defer out.rec.deinit();
+        try testing.expectEqual(case.status, (try out.rec.only()).status);
+    }
 }
 
 test "proxy: an allocation failure in the h2 upstream pool is not a 502" {
