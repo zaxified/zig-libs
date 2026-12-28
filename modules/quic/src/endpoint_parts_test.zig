@@ -30,7 +30,8 @@ const mapped = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
 test "routes: rows come and go in any order, against a list" {
     var prng: std.Random.DefaultPrng = .init(5);
     const random = prng.random();
-    var t: Routes = try .init(testing.allocator, 300, .{ .bytes = @splat(9) });
+    var t: Routes = undefined;
+    try t.init(testing.allocator, 300, &.{ .bytes = @splat(9) });
     defer t.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 512), t.places.len);
     const Item = struct { hash: u32, ref: routes_mod.Ref };
@@ -71,13 +72,15 @@ test "routes: rows come and go in any order, against a list" {
 
 test "routes: a quarter is free, and coming and going does not wear it out" {
     for ([_]usize{ 0, 1, 2, 3, 47, 48, 49, 767, 768, 769 }) |rows| {
-        var t: Routes = try .init(testing.allocator, rows, .{ .bytes = @splat(1) });
+        var t: Routes = undefined;
+        try t.init(testing.allocator, rows, &.{ .bytes = @splat(1) });
         defer t.deinit(testing.allocator);
         try testing.expect(t.places.len * 3 >= rows * 4 and t.places.len > rows and t.places.len <= 2 * (rows + rows / 3 + 1));
     }
     // As full as they get, one large and one small.
     for ([_]u64{ 3000, 96_000 }) |n| {
-        var t: Routes = try .init(testing.allocator, @intCast(n), .{ .bytes = @splat(3) });
+        var t: Routes = undefined;
+        try t.init(testing.allocator, @intCast(n), &.{ .bytes = @splat(3) });
         defer t.deinit(testing.allocator);
         var next: u64 = 0;
         const hashOf = struct {
@@ -108,7 +111,8 @@ test "routes: a quarter is free, and coming and going does not wear it out" {
 }
 
 test "routes: a name's kind, length, address and port all count" {
-    var t: Routes = try .init(testing.allocator, 1, .{ .bytes = @splat(7) });
+    var t: Routes = undefined;
+    try t.init(testing.allocator, 1, &.{ .bytes = @splat(7) });
     defer t.deinit(testing.allocator);
     const a = v4(1, 443);
     var seen: [12]u32 = undefined;
@@ -121,7 +125,8 @@ test "routes: a name's kind, length, address and port all count" {
     };
     for (seen, 0..) |x, i| for (seen[0..i]) |y| try testing.expect(x != y);
     // Another key gives other hashes.
-    var other: Routes = try .init(testing.allocator, 1, .{ .bytes = @splat(8) });
+    var other: Routes = undefined;
+    try other.init(testing.allocator, 1, &.{ .bytes = @splat(8) });
     defer other.deinit(testing.allocator);
     try testing.expect(t.ofCid("12345678") != other.ofCid("12345678"));
     // Longer than a connection ID can be: cut, not written past.

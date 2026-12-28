@@ -162,6 +162,7 @@ test {
     _ = @import("rfc9369_vectors.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
+    _ = @import("burn_test.zig");
 }
 
 test "meta.deps is exactly {chachapoly, aesgcm, aesct, sha2} — quic-crypto still does not import dtls" {

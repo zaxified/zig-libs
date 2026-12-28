@@ -171,7 +171,8 @@ must not survive the call **in any frame** — the library's, std's under it, or
 - **D3 — every public entry point that touches a secret runs its body under a burn**: the body one
   frame down (`burn.run(n, R, body, args)`, a `never_inline` call), then `burn.stack(n)` zeroes
   `n` bytes at that depth. `burn.zig` is copied per module (`hpke/src/burn.zig`; 16-byte vector
-  stores, see its comment). Private helpers keep their shapes — they run under the entry's burn.
+  stores, see its comment; `quic` and `quic-crypto` store 32 octets at a time over the same
+  buffer, and `burn_test.zig` there looks where they clear). Private helpers keep their shapes — they run under the entry's burn.
 - A std-shaped by-value surface may stay for compatibility when a safe twin `<name>Into` sits
   beside it; anything else that cannot follow D1–D3 says why in `// secret-api-ok: <reason>`
   directly above the `pub fn`.

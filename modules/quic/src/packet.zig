@@ -404,9 +404,12 @@ pub fn writeShort(buf: []u8, h: ShortHeader) WriteError!Written {
 }
 
 fn writePn(out: *Out, pn: u62, n: u3) Out.Error!void {
-    var tmp: [8]u8 = undefined;
-    std.mem.writeInt(u64, &tmp, pn, .big);
-    try out.bytes(tmp[tmp.len - n ..]);
+    // 1 to 4: `writeLong` and `writeShort` have checked it.
+    var shift: u6 = 8 * @as(u6, n);
+    while (shift != 0) {
+        shift -= 8;
+        try out.byte(@truncate(pn >> shift));
+    }
 }
 
 /// A Retry packet without its tag: the sender appends `quic_crypto.computeRetryTag` of exactly these

@@ -1314,7 +1314,7 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
   none at all; clients that look as if they took much, or forge RESET_STREAM of a large final size, have nobody closed; idle ones have nobody closed; no closing twice for what is on its way back, and none for what no connection holds; an allocator that fails at 30 moments. In `streams_test.zig` each of
   the things that wake a writer is the only one that comes. Each of the uses taken out, one at a time (the cap of writing, the rule from half on, the credit of the connection, the first windows, refusing, closing), turns one to four of
   these tests red.
-- **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
+- **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast; since 2026-12-28 also ReleaseSmall, x86_64) finds nothing of the keys or the generator below any call, and 32 octets of
   neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
 - **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).
 
@@ -1428,21 +1428,28 @@ fingerprint switched off): 149 killed, 2 equivalent (both cost-only, extra timer
 
 ### Beside another stack
 
-`zig build bench-quic -- cmp` (ReleaseFast; `tools/peers.sh` builds the other sides): whole connections against **quinn-proto
-0.11.19** with rustls 0.23 and aws-lc-rs, and against **ngtcp2 1.27.1** with its BoringSSL helper over AWS-LC 5.16.0. Both ends of a
-connection run in one thread with a buffer between them, in the same loop for each stack. Measured 2026-12-28 on an x86-64
-i7-7920HQ, on CPUs kept free of other work, the stacks in turn, the median of three runs of three rounds. Ours divided by theirs,
-user-mode cycles; the runs differ by 2 % at most:
+`zig build bench-quic -- cmp` (ReleaseFast; `tools/peers.sh` builds the other sides): whole connections against **ngtcp2
+1.27.1** with its BoringSSL helper over AWS-LC 5.16.0, the reference, and against **quinn-proto 0.11.19** with rustls 0.23 and
+aws-lc-rs. Both ends of a connection run in one thread with a buffer between them, in the same loop for each stack. Measured
+2026-12-28 at `3d35d6518` on an x86-64 i7-7920HQ, on CPUs kept free of other work while other cores were busy, the stacks in turn.
+Ours divided by theirs, user-mode cycles; the median of five runs of three rounds beside ngtcp2, of three beside quinn-proto:
 
-| one operation | quinn-proto, 1200 | ngtcp2, 1200 | quinn-proto, 1452 | ngtcp2, 1452 |
+| one operation | ngtcp2, 1200 | quinn-proto, 1200 | ngtcp2, 1452 | quinn-proto, 1452 |
 |---|---|---|---|---|
-| one stream of 16 MiB | 0.77 | 1.11 | 0.78 | 1.11 |
-| 1000 requests, eight at a time, answers of 1 KiB | 0.76 | 1.12 | 0.76 | 1.08 |
-| the same, answers of 64 KiB | 0.76 | 1.12 | 0.77 | 1.12 |
-| a handshake, ECDSA P-256 checked by the client | 0.88 | 0.94 | | |
+| one stream of 16 MiB | 1.04 | 0.71 | 1.04 | 0.73 |
+| 1000 requests, eight at a time, answers of 1 KiB | 1.04 | 0.71 | 1.02 | 0.71 |
+| the same, answers of 64 KiB | 1.04 | 0.69 | 1.04 | 0.72 |
+| a handshake, ECDSA P-256 checked by the client | 0.92 | 0.87 | | |
 
-- **ngtcp2 is the reference of this module, and every transfer costs more here than there** (1.08 to 1.12), so the card names it and not
-  quinn-proto. Up to 2026-12-27 it named quinn-proto, because ngtcp2 had not been measured.
+The runs of a row lie within 3 % of each other, but for one of the five of the 16 MiB at 1200 beside ngtcp2: 1.08, and 1.02 to 1.05
+in the others. The program prints the ratio to ngtcp2 and to the faster of the two; the one to quinn-proto was measured with its
+driver in the place of the reference.
+
+- **ngtcp2 is the reference of this module, and every transfer costs more here than there:** 1.02 to 1.04, and 1.08 to 1.12 earlier on
+  the same day, at `62872b0b3`. Up to 2026-12-27 it was quinn-proto, because ngtcp2 had not been measured.
+- **Received octets are copied once more here:** they go into chunks of the stream, which are wiped after use, until the caller reads
+  them; ngtcp2 hands them to a callback out of the packet, and its program does not wipe its rings. How much that is worth was not
+  measured.
 - **ngtcp2 leaves more to its caller:** it keeps no copy of what was sent and picks no stream for a datagram, so the program does both, as
   simply as it can; it does not search the path for a larger datagram and has no endpoint. It issues spare connection IDs and tests ECN, which
   ours does not in this run. How much each is worth was not measured.
@@ -1451,7 +1458,7 @@ user-mode cycles; the runs differ by 2 % at most:
 - **Not equal:** quinn-proto finds the connection of each datagram by its `Endpoint` and takes a copy of it, and it issues spare
   connection IDs (a handshake is 7 datagrams there, 4 here). Both favour us; how much was not measured. Ours searches the path for
   the larger datagram, theirs is told.
-- **Memory** of a connection with nothing to do: about 7.9 KB here, 23 to 29 KB there (what malloc gets back, TLS included).
+- **Memory** of a connection with nothing to do: about 7.9 KB here, 23 to 29 KB in quinn-proto (what malloc gets back, TLS included).
 - Half of a handshake's time is the arithmetic of P-256 and X25519, a third of a transfer is AES-GCM.
 
 ### The parts alone

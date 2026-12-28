@@ -95,6 +95,20 @@ fn receiveModel(gpa: std.mem.Allocator, seeds: usize) !void {
     }
 }
 
+test "receive buffer: octets that begin two chunks behind the last one leave no chunk between them" {
+    var pool = Pool.init(testing.allocator, .{ .chunk_size = 1024 });
+    defer pool.deinit();
+    var b: RecvBuffer = .empty;
+    defer b.deinit(&pool);
+    _ = try b.insert(&pool, 0, "a", false, 4096);
+    _ = try b.insert(&pool, 2048, "c", false, 4096);
+    try testing.expectEqual(@as(u32, 2), b.chunks.len);
+    // Then the one between them.
+    _ = try b.insert(&pool, 1024, "b", false, 4096);
+    try testing.expectEqual(@as(u32, 3), b.chunks.len);
+    for (0..3) |i| try testing.expectEqual(@as(u64, i), b.chunks.at(@intCast(i)).index);
+}
+
 test "receive buffer: final size rules of RFC 9000 §4.5" {
     var pool = Pool.init(testing.allocator, .{});
     defer pool.deinit();

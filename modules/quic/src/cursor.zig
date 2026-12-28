@@ -62,7 +62,11 @@ pub const Out = struct {
     }
 
     pub fn byte(c: *Out, b: u8) Error!void {
-        try c.bytes(&.{b});
+        if (c.buf) |out| {
+            if (out.len == c.pos) return error.BufferTooShort;
+            out[c.pos] = b;
+        }
+        c.pos += 1;
     }
 
     pub fn zeros(c: *Out, n: usize) Error!void {
@@ -74,9 +78,6 @@ pub const Out = struct {
     }
 
     pub fn int(c: *Out, v: u62) Error!void {
-        var tmp: [8]u8 = undefined;
-        // Eight octets hold every u62, so this write cannot fail.
-        const n = varint.write(&tmp, v) catch unreachable; // unreachable: tmp has 8 octets
-        try c.bytes(tmp[0..n]);
+        c.pos += if (c.buf) |out| try varint.write(out[c.pos..], v) else varint.len(v);
     }
 };

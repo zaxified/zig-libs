@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 //! The `cmp_*` rows of `zig build bench-quic`: `quic` with `quic-crypto` beside
-//! quinn-proto with rustls (aws-lc-rs), the reference, and ngtcp2 over AWS-LC,
-//! the second implementation in the field (`/fast` is ours over the faster of
-//! the two). `tools/peers.sh` builds both (`rust_bench/`, `c_bench/`); without
-//! quinn-proto these rows are skipped, without ngtcp2 they have no `alt`.
+//! ngtcp2 over AWS-LC, the reference (`/ref`), and quinn-proto with rustls
+//! (aws-lc-rs), the second implementation in the field (`alt`; `/fast` is ours
+//! over the faster of the two). `tools/peers.sh` builds both (`c_bench/`,
+//! `rust_bench/`); without ngtcp2 these rows are skipped, without quinn-proto
+//! they have no `alt`.
 //!
 //! All sides: two connections in one thread joined by a buffer, no sockets,
 //! time an argument. A turn lets the server, then the client, send all it may
@@ -52,8 +53,8 @@ const quic = @import("quic");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 
-const exe = ".interop-peers/quic/target/release/quic-rust-bench";
 const ngtcp2_exe = ".interop-peers/quic/ngtcp2_bench";
+const quinn_exe = ".interop-peers/quic/target/release/quic-rust-bench";
 
 const stream_window = 1 << 20;
 const conn_window = 4 << 20;
@@ -466,8 +467,8 @@ fn stat(io: std.Io, arena: std.mem.Allocator, gpa: std.mem.Allocator, ctx: *Ctx,
     try w.print("struct_connection\t{d}\n", .{@sizeOf(quic.Connection)});
     p.deinit();
 
-    try foreignStat(io, arena, exe, "name, quinn-proto", w);
-    if (exists(io, ngtcp2_exe)) try foreignStat(io, arena, ngtcp2_exe, "name, datagrams, count; ngtcp2", w);
+    try foreignStat(io, arena, ngtcp2_exe, "name, datagrams, count; ngtcp2", w);
+    if (exists(io, quinn_exe)) try foreignStat(io, arena, quinn_exe, "name, quinn-proto", w);
 }
 
 fn foreignStat(io: std.Io, arena: std.mem.Allocator, program: []const u8, title: []const u8, w: *std.Io.Writer) !void {
@@ -489,21 +490,21 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, gpa: std.mem.Allocator, filters
     var any = false;
     for (names) |n| any = any or bench.selected(n[0], filters);
     if (!any) return;
-    if (!exists(io, exe)) {
-        try w.print("cmp_*: skipped, {s} is not built (run modules/quic/tools/peers.sh)\n", .{exe});
+    if (!exists(io, ngtcp2_exe)) {
+        try w.print("cmp_*: skipped, {s} is not built (run modules/quic/tools/peers.sh)\n", .{ngtcp2_exe});
         return;
     }
-    const with_ngtcp2 = exists(io, ngtcp2_exe);
-    if (!with_ngtcp2) try w.print("cmp_*: no alt side, {s} is not built (run modules/quic/tools/peers.sh)\n", .{ngtcp2_exe});
+    const with_quinn = exists(io, quinn_exe);
+    if (!with_quinn) try w.print("cmp_*: no alt side, {s} is not built (run modules/quic/tools/peers.sh)\n", .{quinn_exe});
     var ctx: Ctx = .{ .shared = try Shared.create(arena) };
     const Work = bench.Work(Op);
     var works: [names.len]Work = undefined;
     for (names, 0..) |n, i| {
-        works[i] = .{ .name = n[0], .op = n[1], .ref = n[0], .alt = if (with_ngtcp2) n[0] else null, .alt_exe = 1 };
+        works[i] = .{ .name = n[0], .op = n[1], .ref = n[0], .alt = if (with_quinn) n[0] else null, .alt_exe = 1 };
         if (bench.selected(n[0], filters)) ctx.pairs[i] = try prepare(gpa, ctx.shared, n[1]);
     }
-    const s = try bench.drive(io, arena, .{ .name = "bench-quic", .exes = &.{ exe, ngtcp2_exe }, .abs = ".", .filters = filters, .rounds = rounds }, &ctx, once, &works, w);
-    try w.print("reference: {s}\nworst ours/quinn-proto = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
+    const s = try bench.drive(io, arena, .{ .name = "bench-quic", .exes = &.{ ngtcp2_exe, quinn_exe }, .abs = ".", .filters = filters, .rounds = rounds }, &ctx, once, &works, w);
+    try w.print("reference: {s}\nworst ours/ngtcp2 = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
     if (s.worst_fast) |fast| try w.print("alt: {s}\nworst ours/fastest = {d:.3}\n", .{ std.mem.trimEnd(u8, s.alt_banner, "\n"), fast });
     if (with_stat) try stat(io, arena, gpa, &ctx, w);
     try w.flush();
