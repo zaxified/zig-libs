@@ -330,6 +330,9 @@ test "a response that is delivered has no clock, though its handler goes on" {
     try x.turns();
     try testing.expect(out.over and x.r.conn.jobs.contains(id));
     try testing.expectEqual(@as(?u64, null), x.r.conn.nextDeadline());
+    // Not when something else wakes the owner either: the handler may read on.
+    for (0..5) |_| try x.after(o.delivery_timeout);
+    try testing.expect(!x.r.conn.jobs.getPtr(id).?.rst);
     try x.finish();
 }
 
@@ -473,6 +476,25 @@ test "body_rate: each window has the excuse of octets held back anew" {
         x.r.conn.gate.lock();
         x.r.conn.awaitsBody(other, false);
         x.r.conn.gate.unlock();
+    }
+}
+
+test "body_rate: octets that are there and a handler has not come for yet are not the client's delay" {
+    inline for (both) |T| {
+        var x: Hand(T) = .{};
+        try x.init(rated(&x.p), .{});
+        defer x.deinit();
+        const id = try x.open(&postTo("/"));
+        x.waits(id);
+        try x.r.send(@fromBackingInt(id), "x", false);
+        try x.turns();
+        try ticks(&x.r, @fromBackingInt(id), 3 * span);
+        try testing.expect(!x.r.conn.jobs.getPtr(id).?.rst and x.over(id) == null);
+        // It takes them and waits for more: from here on it is.
+        x.takes(id);
+        try ticks(&x.r, @fromBackingInt(id), span + second);
+        try testing.expectEqual(@as(?u62, code.request_cancelled), x.over(id));
+        try x.finish();
     }
 }
 

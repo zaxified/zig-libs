@@ -438,6 +438,12 @@ test "ceiling: when the handler of a request that was given up returns, the next
             if (r.drive() != .again) break;
         } else return error.NeverSleeps;
         try testing.expectEqual(@as(usize, 1), r.tasks.queue.items.len);
+        // While requests wait the owner comes back when the first second of a handler is over, and not when none waits any more.
+        try testing.expectEqual(@as(usize, 0), try begins(&r, 1));
+        try testing.expectEqual(@as(?u64, r.h.now + second), r.conn.nextDeadline());
+        x.free(plenty);
+        try testing.expectEqual(@as(usize, 2), try begins(&r, 1));
+        try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
         try done(&r, &x);
         try r.empty();
     }

@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-28 (1570/1732, 66 eq) · src 3c423aa859dacfb6
+**Audit:** review 2026-12-25 · mutation 2026-12-28 (1661/1733, 71 eq) · src 13a253b33d06a107
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
@@ -1069,17 +1069,23 @@ over a kernel's QUIC sockets has to answer these.
 - **Mutation 2026-12-23, one end of a request** (delta: `Stream.ended` in `session`): 4 mutants, all killed.
 
 - **Mutation 2026-12-28, delta over what HTTP/3 to grade 2 changed** (`server`, `session`, `datagram`, `user_engine`, the
-  clients' datagrams; not the functions of `Driver.loops`): 380 mutants, 275 killed, 10 equivalent or unobservable, **95
-  open**. Run in Debug with the crypto modules in ReleaseSafe (ReleaseSafe whole did not build in five minutes). Every
-  survivor met the tests under 0.8 s; most did not meet the slower ones (47 tests, 173 s), so some of the 95 may be
-  noticed there already. Under load several tests that watch time failed on the unchanged code; a kill counted only when
-  the failing test failed again alone. Equivalent: `runs` without a `handOver` cannot be; one running handler gets all of
-  `is` either way; `dg_seq` never repeats; a size over `maxSize` is refused by the transport with the same error; an
-  `unproved_factor` above 3 is refused by `quic` too; cost only (spare map capacity, a flag left set, datagrams of an
-  ended stream freed later, a head not taken off a turn's budget); unobservable: the wipe of octets freed at once (it
-  needs an allocator that looks at freed blocks in the fast mode). Open, mostly: the rules of `begin`, `handlersTake`,
-  `idles` under a ceiling, the clocks of `write_rate` and of silence, the wake for room to push, the figures a
-  connection gives the worker's ceiling, the client's datagrams.
+  clients' datagrams; not the functions of `Driver.loops`): 381 mutants, 366 killed, 15 equivalent or unobservable, none
+  open. The first run left 95 alive. Each of them was read for whether its line is right, which found five defects of the
+  server, all in what is not released yet: a client that asks and resets at once got a handler for each request past the
+  allowance of `max_memory`; more handlers began at once than there was memory for where answers waited at `max_staged`;
+  what the client took before a handler began counted as room made since; a handler that had answered and read on had no
+  clock of `body_rate`; and it was not seen as one that waits when other requests filled the shared window. Seven
+  conditions that decided nothing are gone, and `server_ceiling_test` and `server_clock_test` hold the rules under a
+  ceiling to the octet and the clocks to the nanosecond, with a transport and handlers that do what the test says. Three
+  kills of the first run came from a test that fails under load: they were judged anew.
+  Run in Debug with the crypto modules in ReleaseSafe (ReleaseSafe whole did not build in five minutes).
+  Equivalent: `runs` without a `handOver` cannot be; one running handler gets all of `is` either way; `dg_seq` never
+  repeats; a size over `maxSize` is refused by the transport with the same error; an `unproved_factor` above 3 is refused
+  by `quic` too; the phase entered in the turn that leaves; trailers that `http` refuses (the session ended the stream for them before); a datagram that is seen
+  twice (the second time its request is over, and it is dropped); a request given up twice in one look; cost only (spare
+  map capacity, a flag left set, datagrams of an ended stream freed later, a head not taken off a turn's budget, a look
+  for unread octets when none are held back); unobservable: the wipe of octets freed at once (it needs an allocator that
+  looks at freed blocks in the fast mode).
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -1129,6 +1135,4 @@ over a kernel's QUIC sockets has to answer these.
 - **Datagrams** (2026-12-26): `receive` takes no deadline; a detached response has none and there is no `on_datagram`;
   one that comes before its request or before the 2xx is dropped (RFC 9297 would allow a short wait); no wait for room to send (`QueueFull` is the answer); no interoperability run against
   another implementation; speed not measured.
-- **Mutation survivors of 2026-12-28** (95, see Verification): run the slower tests against them, then a test or an
-  argument for each. First the rules under `connections.max_memory`. Size: M.
 - Server push: not asked for, and nghttp3 has none.
