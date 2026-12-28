@@ -26,6 +26,8 @@ const Play = struct {
     script: *const fn (p: *Play) anyerror!void,
     step: usize = 0,
     done: bool = false,
+    /// The read this step answers fails, that one alone.
+    lose: bool = false,
     failed: ?anyerror = null,
     options: h2_server.Options,
     waits: h2_server.Waits = .{},
@@ -136,6 +138,10 @@ const Play = struct {
                 return error.EndOfStream;
             };
             if (p.done and p.wire.items.len == 0) return error.EndOfStream;
+            if (p.lose) {
+                p.lose = false;
+                return error.ReadFailed;
+            }
         }
         const n = try w.write(limit.sliceConst(p.wire.items[p.gone..]));
         p.gone += n;
@@ -146,7 +152,7 @@ const Play = struct {
         try p.take();
         try p.script(p);
         p.step += 1;
-        if (p.wire.items.len == 0 and !p.done) try p.conn.sendPing(&p.wire, @splat('p'));
+        if (p.wire.items.len == 0 and !p.done and !p.lose) try p.conn.sendPing(&p.wire, @splat('p'));
     }
 
     /// What the server has said since the last time.
@@ -696,6 +702,34 @@ test "the clock is asked only while a body is due" {
     }
 }
 
+test "body_timeout: the time of a read that failed counts, when the connection goes on" {
+    const T = struct {
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => {
+                    try p.send(try p.open("POST", "/read", false), 10);
+                    try p.send(try p.open("POST", "/kept", false), 10);
+                },
+                // Without a dispatcher this is the first one's read of its body.
+                1 => {
+                    Play.pass(6 * second);
+                    p.lose = true;
+                },
+                2 => {
+                    try testing.expectEqual(null, p.on(3).reset);
+                    Play.pass(6 * second);
+                },
+                else => {
+                    try testing.expectEqual(.cancel, p.on(3).reset);
+                    p.done = true;
+                },
+            }
+        }
+    };
+    var p: Play = undefined;
+    try p.run(.{ .handler = site, .stream_request = streamed, .limits = .{ .body_timeout = 10 * second } }, 0, T.script);
+}
+
 test "body_rate: a body that is too long is answered so, however slow it was" {
     const T = struct {
         fn script(p: *Play) !void {
@@ -868,6 +902,38 @@ test "priorities: a turn is the stream's place among those in order, and a count
         var p: Play = undefined;
         try p.runWith(.{ .handler = long, .priorities = true }, 2, T.script, 1 << 30);
     }
+}
+
+test "priorities: the end of an urgent stream's own room lets the next one go at once" {
+    const T = struct {
+        fn ask(p: *Play, value: []const u8) !void {
+            _ = try p.conn.startStream(&p.wire, &.{
+                .{ .name = ":method", .value = "GET" },  .{ .name = ":scheme", .value = "http" },
+                .{ .name = ":path", .value = "/9000" },  .{ .name = ":authority", .value = "t" },
+                .{ .name = "priority", .value = value },
+            }, true);
+        }
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => try ask(p, "u=5"),
+                1 => try ask(p, "u=1"),
+                2 => {
+                    try testing.expectEqual(1000, p.on(1).octets);
+                    try testing.expectEqual(1000, p.on(3).octets);
+                    // The less urgent one is asked first, and waits for the other.
+                    try p.conn.sendWindowUpdate(&p.wire, 1, 1000);
+                    try p.conn.sendWindowUpdate(&p.wire, 3, 1000);
+                },
+                else => {
+                    try testing.expectEqual(2000, p.on(3).octets);
+                    try testing.expectEqual(2000, p.on(1).octets);
+                    p.done = true;
+                },
+            }
+        }
+    };
+    var p: Play = undefined;
+    try p.runWith(.{ .handler = long, .priorities = true }, 2, T.script, 1000);
 }
 
 test "priorities: a response without room asks again when the client says something, not all the time, while others wait for it" {
