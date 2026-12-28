@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Performance:** a packet takes the record of its frames in registers, not from memory just written: up to 0.9 % fewer cycles.
 - **2026-12-28** — **Performance:** an ACK frame is written without reading the bits of its first range again, up to 128 words each time: about 3 % fewer cycles for requests with small answers.
 - **2026-12-28** — **Performance:** the flags of a stream are changed together where one change was read back at once: 0.8 to 1.4 % fewer cycles for requests with small answers.
 - **2026-12-28** — **Performance:** `recv_buffer.RecvBuffer` divides by the chunk size only when octets are not for its last chunk: 0.4 to 1.3 % fewer cycles for larger transfers.

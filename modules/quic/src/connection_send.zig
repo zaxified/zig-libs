@@ -279,7 +279,8 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
             // When both wait they take turns, so that neither is left out for good.
             const datagrams_first = c.datagram_out.len() != 0 and (!c.datagram_turn or !c.streams.wantsWrite());
             if (datagrams_first) datagramFrames(c, &o, payload, level);
-            const w = try c.streams.writeFrames(payload[o.payload..], c.now, c.recovery.path().rtt.smoothed);
+            // Inline (only tests call it elsewhere): the result comes back in registers, not through memory just written.
+            const w = try @call(.always_inline, @TypeOf(c.streams).writeFrames, .{ &c.streams, payload[o.payload..], c.now, c.recovery.path().rtt.smoothed });
             o.payload += w.len;
             o.own.stream = w.record;
             if (w.len != 0) o.eliciting = true;
