@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests of the reverse proxy (the HTTP/2 body cap, fields sent on,
+  interim heads of a backend, extended CONNECT of another protocol), added where the delta mutation found no guard.
+
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** more tests from the delta mutation of the server
   side.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a test handler shared by the protocol tests waits
