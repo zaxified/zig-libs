@@ -5304,12 +5304,18 @@ test "server signature: Ed25519 is cofactorless, and its key canonically encoded
     try (try Curve.fromBytes(wide)).rejectLowOrder();
     var wide_key: CertificatePublicKey = undefined;
     try wide_key.init(.curveEd25519, &wide);
+    // The key with an octet more.
+    var long: [33]u8 = @splat(0);
+    long[0..32].* = pk;
+    var long_key: CertificatePublicKey = undefined;
+    try long_key.init(.curveEd25519, &long);
     for ([_]tls.ProtocolVersion{ .tls_1_3, .tls_1_2 }) |v| {
         try testServerSignatureIn(v, &key, .ed25519, &honest, &parts);
         try std.testing.expectError(error.SignatureVerificationFailed, testServerSignatureIn(v, &key, .ed25519, &honest, parts[0..2]));
         try std.testing.expectError(error.SignatureVerificationFailed, testServerSignatureIn(v, &key, .ed25519, &torsion, &parts));
         try std.testing.expectError(error.NonCanonical, testServerSignatureIn(v, &wide_key, .ed25519, &honest, &parts));
         try std.testing.expectError(error.InvalidEncoding, testServerSignatureIn(v, &key, .ed25519, honest[0..63], &parts));
+        try std.testing.expectError(error.InvalidEncoding, testServerSignatureIn(v, &long_key, .ed25519, &honest, &parts));
     }
 }
 
@@ -5405,6 +5411,12 @@ test "ConnectionInfo.hold: the chain of the session on offer waits at the end of
     ci = .init(storage[0..13]);
     ci.hold(&e, &.{ kept_chain[0], kept_chain[1], "root" });
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    // A second hold that does not fit leaves nothing of the first.
+    ci = .init(storage[0..10]);
+    ci.hold(&e, &.{});
+    ci.hold(&e, &.{ "an anchor", "that does not fit" });
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    ci = .init(&storage);
     // A session made without verification may have no chain.
     e.chain_count = 0;
     ci.hold(&e, &.{});
@@ -6162,6 +6174,16 @@ test "mutation 2026-11-28: the NIST hybrid shares are exactly the ECDH share and
         try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp384r1_mlkem1024, &share));
         try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp384r1_mlkem1024, share[1 .. share.len - 1]));
     }
+}
+
+test "KeyShare.exchange: a group with no key generated is the server's error" {
+    const seed: [176]u8 = @splat(0x61);
+    var ks = KeyShare.init(&seed);
+    try ks.ensure(.x25519);
+    // ML-KEM's decapsulation key is made again when it is missing, so only
+    // the check keeps an unoffered group from answering.
+    const share: [mlkem.MLKem1024.ciphertext_length]u8 = @splat(0);
+    try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(mlkem1024, &share));
 }
 
 test "ML-DSA server signature (2026-12-03): each parameter set verifies under its own scheme only, TLS 1.3 only, offered only" {
