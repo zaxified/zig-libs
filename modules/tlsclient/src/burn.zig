@@ -28,9 +28,26 @@ pub noinline fn stack(comptime n: usize) void {
 /// only pointers and public values, never a secret by value.
 pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args: anytype) R {
     const r: R = @call(.never_inline, f, args);
-    stack(n);
+    if (@import("builtin").is_test and isProbed(n) and probe_four_fifths) stack(n / 5 * 4) else stack(n);
     return r;
 }
+
+/// Test builds only (`stackprobe_test.zig`, `keypair.zig`): `run` clears four
+/// fifths of `quic_hello_burn` or `key_burn`, so residue below that means less
+/// than a quarter to spare.
+pub var probe_four_fifths = false;
+
+fn isProbed(comptime n: usize) bool {
+    return n == quic_hello_burn or n == key_burn;
+}
+
+/// `keypair.ClientKeyPair.fromPem`: the key DER buffer (16 KiB), PBKDF2 and the
+/// EC public-key derivation for the match check below it. Counted from where
+/// this burn starts, an EC key dirties 38 KiB in ReleaseFast (2026-12-13), but
+/// 88 KiB in ReleaseSafe, where a P-256 scalar stayed below the former 64 KiB
+/// (2026-12-28); 1.45x the latter. RSA and ML-DSA work runs under `rsa`'s and
+/// `keypair.zig`'s own, deeper burns.
+pub const key_burn = 128 * 1024;
 
 /// `signCertificateVerify`: std's Ed25519 dirtied 9.8 KiB in ReleaseFast
 /// (2026-12-13, probe frames included); `p256`, `p384` and `rsa` burn their own
@@ -50,13 +67,15 @@ pub const sign_burn = 16 * 1024;
 /// ~4 µs of vector stores next to a handshake.
 pub const init_burn = 384 * 1024;
 
-/// `QuicClient.initInto` and its `feed` of a ServerHello (`quic.zig`): the key
-/// shares, the key exchange and the key schedule. `mlkem`, `p256` and the rest
-/// burn their own frames; the ones above them reach 34.8 KiB (`initInto`) and
-/// 43.7 KiB (`feed`, what `p256` leaves below its burn included; without that
-/// 35.2) in x86_64 ReleaseFast, 35.0 and 35.5 in ReleaseSmall (every group,
-/// `stackprobe_test.zig` with this burn at 1 KiB, 2026-12-28); 1.5x. Not
-/// measured on another CPU, which keeps the former size.
+/// `QuicClient.initInto` and its `feed` of a ServerHello or HelloRetryRequest
+/// (`quic.zig`): the key shares, the key exchange and the key schedule.
+/// `mlkem`, `p256` and the rest burn their own frames; the ones above them
+/// count from where this burn starts (x86_64, 2026-12-28): `initInto` 33.6 KiB
+/// in ReleaseFast and 43.4 KiB in ReleaseSafe; `feed` under 32 KiB (what it
+/// reaches moves with the compiler's inlining). Every group, a resumption,
+/// ECH, a key made again, a HelloRetryRequest and a refused share. 1.47x at
+/// the deepest, and `stackprobe_test.zig` fails when less than a quarter is
+/// left to spare. Not measured on another CPU, which keeps the former size.
 pub const quic_hello_burn = if (@import("builtin").cpu.arch == .x86_64) 64 * 1024 else 160 * 1024;
 
 /// `QuicClient`'s `feed` of the server's Finished: the key schedule and the

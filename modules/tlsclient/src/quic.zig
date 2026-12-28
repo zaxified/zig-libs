@@ -345,8 +345,9 @@ pub const QuicClient = struct {
     /// (`output`, level `.initial`). On an error `c` holds nothing and needs
     /// no `deinit`.
     ///
-    /// Stack: 160 KiB here and in the `feed` that brings the ServerHello (the
-    /// key exchange), zeroed below the caller afterwards
+    /// Stack: the key exchange here and in the `feed` that brings the
+    /// ServerHello (or a HelloRetryRequest) is zeroed below the caller
+    /// afterwards: 64 KiB on x86_64, 160 on other CPUs
     /// (`burn.quic_hello_burn`); some 400 KiB for a certificate chain, in the
     /// `feed` of the Certificate and here when a session is in the cache; an
     /// ML-DSA server certificate takes up to

@@ -845,8 +845,9 @@ test "a recording with one octet of OpenSSL's flipped is refused" {
 // ── dead-stack probe of a whole handshake (`burn.handshake_burn`) ───────
 
 const sp = @import("testkit").stackprobe;
-/// Past the deepest burn under a handshake (`tls13`'s hybrid kex, 160 KiB)
-/// and the frames above it. One call per measurement: a second
+/// Past the deepest burn under these handshakes (`rsa`'s private operation,
+/// 160 KiB; `tls13`'s hybrid kex burns 56 on x86_64, 160 elsewhere) and the
+/// frames above it. One call per measurement: a second
 /// `handshake` on a connected `Connection` does nothing.
 const PHs = sp.Probe(.{ .window = 320 * 1024, .repeats = 1 });
 
