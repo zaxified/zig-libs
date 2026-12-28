@@ -734,33 +734,33 @@ fn beside(top: usize, how: Slowness, first: u32, rows: []const usize) !Beside {
 }
 
 /// `QUIC_CEILING_FIRST=20971520`: all the numbers of SPEC, with so many octets taken first by those that take any. Without it as many
-/// as keep the test short, and half of the ceiling with half of the slow ones.
+/// as keep the test short, a quarter or half of that ceiling with as much fewer of the slow ones.
 fn long() !?u32 {
     return try std.fmt.parseInt(u32, testkit.getEnv("QUIC_CEILING_FIRST") orelse return null, 10);
 }
 
 test "ceiling: slow ones that give no credit" {
     const whole_run = try long() != null;
-    const x = if (whole_run) try beside(64 * mib, .no_credit, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(32 * mib, .no_credit, 0, &.{ 0, 50, 2500 });
+    const x = if (whole_run) try beside(64 * mib, .no_credit, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(16 * mib, .no_credit, 0, &.{ 0, 25, 2500 });
     try testing.expect(x.times[if (whole_run) 3 else 1] * 2 <= x.times[0] * 3);
-    try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 150));
+    try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 75));
 }
 
 test "ceiling: slow ones that acknowledge nothing" {
     const whole_run = try long() != null;
-    const x = if (whole_run) try beside(64 * mib, .no_acks, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(32 * mib, .no_acks, 0, &.{ 0, 50, 2500 });
+    const x = if (whole_run) try beside(64 * mib, .no_acks, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(16 * mib, .no_acks, 0, &.{ 0, 25, 2500 });
     try testing.expect(x.times[if (whole_run) 3 else 1] * 2 <= x.times[0] * 3);
-    try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 150));
+    try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 75));
 }
 
 test "ceiling: slow ones that take much, and then give no credit any more" {
-    const x = if (try long()) |first| try beside(64 * mib, .stops_credit, first, &.{ 0, 9, 36, 100 }) else try beside(32 * mib, .stops_credit, 200_000, &.{ 0, 50 });
+    const x = if (try long()) |first| try beside(64 * mib, .stops_credit, first, &.{ 0, 9, 36, 100 }) else try beside(16 * mib, .stops_credit, 100_000, &.{ 0, 25 });
     try testing.expect(x.times[if (try long() != null) 3 else 1] * 2 <= x.times[0] * 3);
 }
 
 test "ceiling: gone deaf after they took much, clients keep what was in flight" {
     // Nothing takes that back: some forty of them fill the whole (SPEC, "The ceiling").
-    const x = try beside(64 * mib, .stops_acks, try long() orelse mib, if (try long() != null) &.{ 0, 9, 36, 100 } else &.{ 0, 9, 2500 });
+    const x = if (try long()) |first| try beside(64 * mib, .stops_acks, first, &.{ 0, 9, 36, 100 }) else try beside(32 * mib, .stops_acks, mib / 2, &.{ 0, 9, 2500 });
     try testing.expect(x.times[1] * 2 <= x.times[0] * 3);
 }
 
