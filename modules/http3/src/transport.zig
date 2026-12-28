@@ -62,7 +62,8 @@
 //! `consume` give what had arrived, so that an answer that came whole together with the close is not
 //! lost. An empty `peek` without `fin` then means that the rest never comes. After the session's own
 //! `close` this does not hold: the streams are gone at once, and the next and last event is
-//! `closed.local`.
+//! `closed.local`. A `close` that comes only after `closed` says that nothing more will be read: no event
+//! follows, and what the transport still has for the streams it may free at once.
 //!
 //! **Each function**, and what it does on a stream that is gone or was never there:
 //! - `openStream`: `Closed` after a close. `StreamLimit` also until the peer's limits are known, which

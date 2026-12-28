@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-28 (1661/1733, 71 eq) · src 13a253b33d06a107
+**Audit:** review 2026-12-25 · mutation 2026-12-28 (1666/1738, 71 eq) · src f11af6bda0baae10
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1072,13 +1072,14 @@ over a kernel's QUIC sockets has to answer these.
 - **Mutation 2026-12-23, one end of a request** (delta: `Stream.ended` in `session`): 4 mutants, all killed.
 
 - **Mutation 2026-12-28, delta over what HTTP/3 to grade 2 changed** (`server`, `session`, `datagram`, `user_engine`, the
-  clients' datagrams; not the functions of `Driver.loops`): 385 mutants, 370 killed, 15 equivalent or unobservable, none
+  clients' datagrams; not the functions of `Driver.loops`): 386 mutants, 371 killed, 15 equivalent or unobservable, none
   open. The first run left 95 alive. Each of them was read for whether its line is right, which found five defects of the
   server, all in what is not released yet: a client that asks and resets at once got a handler for each request past the
   allowance of `max_memory`; more handlers began at once than there was memory for where answers waited at `max_staged`;
   what the client took before a handler began counted as room made since; a handler that had answered and read on had no
   clock of `body_rate`; and it was not seen as one that waits when other requests filled the shared window. A review of
-  the repairs found that nobody woke the owner for the next request when an answer that held it up was given up. Seven
+  the repairs found that nobody woke the owner for the next request when an answer that held it up was given up, and
+  a measurement that what a closed client had left unread stayed as long as one of its handlers ran. Seven
   conditions that decided nothing are gone, and `server_ceiling_test` and `server_clock_test` hold the rules under a
   ceiling to the octet and the clocks to the nanosecond, with a transport and handlers that do what the test says. Three
   kills of the first run came from a test that fails under load: they were judged anew.

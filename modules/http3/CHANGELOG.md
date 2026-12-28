@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
+  window, closed and came again made the ceiling close others. The server now tells the transport in the turn it hears of the end that it reads no more. For a transport of your own: `close` may come after `closed`.
 - **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
   its answer, and what a handler had of a request that was reset did not count. Now it holds up the next until its handler has returned or its first second is over, and what it has counts until it returns.
 - **2026-12-28** — **Fix (server, `connections.max_memory`): where answers waited at `max_staged`, more handlers began at once than there was memory for.** Each may leave 4 KiB more past that, which the short way in `begin` did not count.

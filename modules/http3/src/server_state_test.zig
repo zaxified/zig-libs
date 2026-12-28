@@ -2997,3 +2997,61 @@ test "calls of http.mux: a connection that is gone says so" {
     try testing.expectEqual(http.mux.Taken.closed, c.sendData(id, "abc", true));
     try testing.expectEqual(.closed, c.sendEnd(id));
 }
+
+test "a client that closes: what the server left unread is given back in that turn, though a handler stands, and that one reads what it had" {
+    inline for (both) |T| {
+        const Reads = struct {
+            read: u64 = 0,
+            right: bool = true,
+            failed: bool = false,
+
+            fn handle(req: *Request, rw: *ResponseWriter) anyerror!void {
+                const s: *@This() = @ptrCast(@alignCast(req.context.?));
+                if (req.method == .get) return rw.writeAll(&@as([60_000]u8, @splat('y')));
+                var b: [1]u8 = undefined;
+                while (true) : (s.read += 1) {
+                    const n = req.reader().readSliceShort(&b) catch |err| {
+                        s.failed = true;
+                        return err;
+                    };
+                    if (n == 0) return;
+                    s.right = s.right and b[0] == @as(u8, @truncate(s.read / 7));
+                }
+            }
+        };
+        var x: Reads = .{};
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = .{ .handler = Reads.handle, .context = &x, .stream_request = always, .max_unread_stream = 5000 } });
+        defer r.deinit();
+        // An answer of which much is still to go.
+        r.h.end(.client).read = false;
+        _ = try r.request(&get, true);
+        try r.run();
+        r.auto = false;
+        const id = try r.request(&postTo("/up"), false);
+        var body: [40_000]u8 = undefined;
+        for (&body, 0..) |*b, i| b.* = @truncate(i / 7);
+        try r.send(id, &body, false);
+        try r.run();
+        const had = r.conn.queued().unread;
+        try testing.expect(had >= 5000 and had < 20_000);
+        const t = r.h.t(.server);
+        if (T == @import("streams_transport.zig").StreamsTransport) try testing.expect(t.streams.unread() > 20_000);
+        r.h.ses(.client).close(r.h.t(.client), code.no_error);
+        while (!r.conn.left) _ = try r.turn();
+        try testing.expectEqual(server.Turn.wait, r.turn_was);
+        if (T == @import("streams_transport.zig").StreamsTransport) {
+            try testing.expectEqual(@as(u64, 0), t.streams.holds());
+            try testing.expectEqual(@as(usize, 0), t.live());
+        }
+        try testing.expectEqual(had, r.conn.queued().unread);
+        // Once more is no mistake.
+        t.close(code.no_error, "");
+        try testing.expectEqual(null, t.event());
+        try testing.expect(r.tasks.one());
+        try testing.expect(x.failed and x.right);
+        try testing.expectEqual(had, x.read);
+        try testing.expectEqual(server.Turn.done, r.drive());
+        try testing.expectEqual(null, t.misused());
+    }
+}

@@ -660,7 +660,12 @@ pub fn ServerConnection(comptime T: type) type {
             var rounds: u32 = 0;
             while (!c.left) {
                 var progress = c.takeEvents(q);
-                if (c.left) break;
+                if (c.left) {
+                    // Nothing more is read. While a handler stands the connection stays, and what its client left unread would
+                    // count for all others.
+                    q.close(code.no_error, "");
+                    break;
+                }
                 c.trim(q);
                 progress = c.exchange(q) or progress;
                 // Half of it is kept for bodies while there are any: a response written faster than

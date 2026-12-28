@@ -189,7 +189,9 @@ pub const StreamsTransport = struct {
 
     pub fn close(t: *StreamsTransport, code: u62, reason: []const u8) void {
         _ = reason;
-        if (t.told or t.close_code != null) return;
+        if (t.close_code != null) return;
+        // Nobody reads any more: as `quic.Connection` has it.
+        if (t.told) return t.streams.rejectEarlyData(&.{});
         t.close_code = transport.fitCode(caps, code);
         t.closed = .local;
     }
