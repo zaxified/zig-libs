@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-28 (1701/1784, 82 eq) · src 886266f8362f20c9
+**Audit:** review 2026-12-28 · mutation 2026-12-28 (1701/1784, 82 eq) · src 886266f8362f20c9
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -970,7 +970,7 @@ over TCP, as if it had not been early ("Sent or not").
   the end; whose dispatcher has the handlers and hears of their ends; handlers that end one after another behind clients that are
   gone; `deinit` in the middle of handshakes and with handlers at work; `init` with every allocation failing, memory and
   descriptors counted.
-- `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig)): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
+- `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig); last run 2026-12-28): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
   trailer, 200 requests at once, 0-RTT, 103 and trailers, a download given up, an event stream left, the same handler over
   all three protocols by `alt-svc`), ngtcp2's client with nghttp3 (three requests) and curl with quiche 0.22 (a GET, 1 MB
   down, 1 MB up on one connection).
@@ -1134,6 +1134,8 @@ over a kernel's QUIC sockets has to answer these.
 
 - **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
   count of what was taken before it (`server.zig`, `session.zig`). Size: S.
+- **The server has no option for `quic`'s `retries_per_second`** (2026-12-28; 100,000 a second for each worker): who wants fewer
+  Retry packets sent to forged addresses cannot say so. It would stand in `AddressCheck`. Size: S.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are

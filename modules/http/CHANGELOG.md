@@ -22,7 +22,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   WebSocket.
 - **2026-12-28** — **Fix (server, HTTP/2): a handler that reads its body after its response was given up fails at once.** A write that
   was canceled, or found no credit for `stall_timeout_ms`, ends the stream; the handler's next read waited for octets that
-  could not come any more, with `Dispatcher.io` until the connection ended.
+  could not come any more, with `Dispatcher.io` until the connection ended. That goes for another task of the handler, too,
+  which reads while the write fails (a tunnel in two directions): it slept until the client sent something.
+- **2026-12-28** — **Fix (server, HTTP/2 and HTTP/3, `max_decompressed_request_bytes` with `allow_connect`): what a CONNECT tunnel carries is
+  not decoded when its request names `content-encoding: gzip`.** The tunnel ended with an error at its first octets.
 - **2026-12-27** — **BUG FIX (`ProxyHandler`): a response that is a head and nothing else ends with that head, also while the request is still on its way.** The head was sent ahead and its end in an empty DATA frame after it, so a gRPC client got `Internal` in place of the status of a server that answers before it has the request (`Unimplemented`). New since the last release. ADDED: `h2_upstream.Pool.headIsAll`.
 - **2026-12-27** — **SECURITY (server, HTTP/2; new since the last release, with `Limits.body_rate`): the end of a DATA frame
   of a stream the server has reset no longer counts against the next stream.** The octets of a frame that was not whole

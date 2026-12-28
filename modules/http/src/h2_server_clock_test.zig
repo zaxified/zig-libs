@@ -591,6 +591,88 @@ test "a handler that goes on to read after its response was given up is told so 
     }
 }
 
+test "who reads beside a write that is given up is told so at once" {
+    const Kind = enum { connect, websocket, post };
+    const T = struct {
+        var kind: Kind = .connect;
+        var both: struct { p: *Play, in: *Reader } = undefined;
+
+        fn read(_: *anyopaque) void {
+            _ = Play.count(both.in) catch {};
+            both.p.notes[1] = 1;
+        }
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const p = Play.of(req);
+            const in = if (kind == .post) in: {
+                try rw.commitHead();
+                break :in req.reader();
+            } else try accept(req, rw);
+            both = .{ .p = p, .in = in };
+            try testing.expect(Coroutines.spawn(&p.co, .{ .func = read, .ctx = p }));
+            p.rest();
+            const w: *Writer = if (kind == .websocket) req.upgraded(rw).?.writer else rw.writer();
+            Play.cancel_next = true;
+            while (true) w.splatByteAll('z', 8192) catch break;
+            p.notes[0] = 1;
+            p.rest();
+        }
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => _ = switch (kind) {
+                    .connect => try p.connect(),
+                    .websocket => try p.webSocket("/"),
+                    .post => try p.open("POST", "/", false),
+                },
+                1 => {
+                    try testing.expectEqual(0, p.notes[0]);
+                    p.go.post(p.co.io());
+                    p.co.settle();
+                    // The client has said nothing since.
+                    try testing.expectEqual(1, p.notes[0]);
+                    try testing.expectEqual(1, p.notes[1]);
+                },
+                2 => {
+                    try testing.expectEqual(.cancel, p.on(1).reset);
+                    p.go.post(p.co.io());
+                },
+                else => p.done = true,
+            }
+        }
+    };
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        T.kind = kind;
+        var p: Play = undefined;
+        try p.run(.{ .handler = T.handler, .websocket = true, .allow_connect = true, .stream_request = streamed }, 2, T.script);
+    }
+}
+
+test "what a tunnel carries is not decoded, whatever `content-encoding` its CONNECT names" {
+    const T = struct {
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => _ = try p.conn.startStream(&p.wire, &.{
+                    .{ .name = ":method", .value = "CONNECT" },
+                    .{ .name = ":authority", .value = "t:443" },
+                    .{ .name = "content-encoding", .value = "gzip" },
+                }, false),
+                1 => {
+                    try p.send(1, 100);
+                    try p.conn.sendData(&p.wire, 1, "", true);
+                },
+                2 => {},
+                else => p.done = true,
+            }
+        }
+    };
+    var p: Play = undefined;
+    try p.run(.{ .handler = tunnel, .allow_connect = true, .max_decompressed_request_bytes = 1000 }, 2, T.script);
+    try testing.expectEqualStrings("", p.err);
+    try testing.expectEqual(200, p.on(1).status);
+    try testing.expectEqual(100, p.notes[0]);
+    try testing.expectEqual(null, p.on(1).reset);
+}
+
 // ── the clocks ──────────────────────────────────────────────────────────────
 
 /// `/idle` leaves its body alone, `/some` takes 1000 octets of it, both until the script lets them go; the others read

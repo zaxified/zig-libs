@@ -6,7 +6,7 @@
 
 **Scope:** parity — quinn-udp 0.6.3 (surveyed 2026-12-26); on Linux everything it does is here, and more (steering, error queue with send stamps)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-27 (228/245, 17 eq) · src 51277d7f59d3d4fb
+**Audit:** review 2026-12-28 · mutation 2026-12-27 (228/245, 17 eq) · src 51277d7f59d3d4fb
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract) · 2026-12-27: panic sweep of the 12-25/26 additions with seeded values (`bind`, `adopt` over descriptors of every kind, `wrap`, `send`, `trySend`, `sendMany`, `trySendMany`, `tryReceive`, `receive`, `takeQueued`, `takeErrors`, `decodeQueued`, `Outgoing.dscp`; 6,000 seeds, 600 in every test run), no panic
 
@@ -173,6 +173,8 @@ that is not permitted.
 - **One marked message can yield several transmit stamps** (2026-12-27): one that goes as several GSO calls, or
   segment by segment after a refusal, repeats an explicit `TxRequest.id`, and the kernel's count moves by more than
   one. Say so at `TxRequest`, or ask for the stamp on one piece only. Size: S.
+- **`OPNOTSUPP` from an ICMP message is `Unexpected`** (2026-12-28), on a connected socket without `recv_errors`: `drain` and
+  `sendErrno` have no name for it. Size: S.
 
 ## Anchoring
 

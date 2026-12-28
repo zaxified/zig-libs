@@ -6,7 +6,7 @@
 
 **Scope:** parity — litespeedtech/ls-qpack 2.7.1 (surveyed 2026-12-26; all of RFC 9204 on both sides, decoding a section as it arrives, a do-not-insert mark and a flow-control limit; nothing a user would notice is missing)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-27 (463/492, 29 eq) · src b098d2fed9a82756
+**Audit:** review 2026-12-28 · mutation 2026-12-27 (463/492, 29 eq) · src b098d2fed9a82756
 
 **Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors) · 2026-12-27: panic sweep of `SectionReader`, `encodeSectionWith` and the options (every decoder and encoder call with bound values, untrue section lengths and a failing allocator; 40,000 seeds each, 600 in every test run); found: a second `finish` after a result reached `unreachable`, repaired
 
@@ -159,7 +159,7 @@ connection errors.
 
 - **External anchor:** the exchange of RFC 9204 Appendix B, octet for octet on
   both sides (`src/rfc_test.zig`); the tables generated from the RFC texts.
-- **External anchor:** `zig build interop-qpack` (`tools/interop.zig`): 528
+- **External anchor:** `zig build interop-qpack` (`tools/interop.zig`; last run 2026-12-28): 528
   files written by six other encoders decode to their source fields, and
   ls-qpack's decoder reads what our encoder writes; where streams may block,
   its driver hands it sections ahead of their instructions. Our decoder stream is not fed to a foreign

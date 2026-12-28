@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-28 (2947/3061, 114 eq) · src 44f617706c44f89e
+**Audit:** review 2026-12-28 · mutation 2026-12-28 (2947/3061, 114 eq) · src 44f617706c44f89e
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -937,7 +937,7 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   server whose client is silent sends no more than two datagrams for each probe timeout, each time after twice the wait, and three times what came in all.
 - **Attacks:** every script of `sim/scripts.zig` runs against a connection of either side; the bounds of the table one by
   one in `connection_unit_test.zig`. Each goes red when its bound is taken out (mutation, below).
-- **Against quic-go v0.60.0** over loopback UDP (`tools/interop.zig`, both roles): 3 MB each way, key updates of
+- **Against quic-go v0.60.0** over loopback UDP (`tools/interop.zig`, both roles; last run 2026-12-28): 3 MB each way, key updates of
   both, HelloRetryRequest, Retry, version 2, no common version, client certificate, resumption, 0-RTT. Three cases have
   `Endpoint` as the server and a Retry for every client: with streams both ways, with resumption and 0-RTT after the Retry, and
   with a client that begins with a version the server does not offer.
@@ -1209,7 +1209,7 @@ bound `drop_from` itself, nobody would be asked before all are turned away, and 
 The two figures count as the limit does: payloads at a factor of 3, and headers too below it. So their ratio is never above the factor (the highest there was, if it changed), whatever sizes come and go: each datagram is
 taken back from the endpoint's figure as it was counted there. A first datagram that was junk stays in them.
 
-The rates allow a tenth of a second's worth at once. Retry has its own, 10,000 a second: with the 100 of the others the defence would lock out the clients
+The rates allow a tenth of a second's worth at once. Retry has its own, 100,000 a second: with the 100 of the others the defence would lock out the clients
 it is there for. Trials have theirs, so that a flood cannot take the Retries away with them, or the other way round.
 
 ### Tokens and stateless resets

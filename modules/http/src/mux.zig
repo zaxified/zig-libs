@@ -904,6 +904,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
         return .{ .status = 415 };
 
+    // What a tunnel carries is no content (RFC 9110 §9.3.6): it is not decoded.
     return .{ .ok = .{
         .method_token = method_token,
         .method = method,
@@ -912,7 +913,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         .query = query,
         .authority = authority,
         .content_length = if (protocol == null) content_length else null,
-        .gzip = decode_gzip,
+        .gzip = decode_gzip and !is_connect,
         .connect_protocol = protocol,
     } };
 }
@@ -1854,7 +1855,7 @@ pub fn Mux(comptime Session: type) type {
             const authority = rh.authority;
             const content_length = rh.content_length;
             const tunnel = rh.connect_protocol != null;
-            const decode_gzip = rh.gzip and !tunnel;
+            const decode_gzip = rh.gzip;
 
             // ── synthesize the h1-shaped request the handler expects ────────
             // `Request.header`/`iterateHeaders` read a raw header block, so one
@@ -2542,6 +2543,8 @@ pub fn Mux(comptime Session: type) type {
             fn giveUp(f: *Framer, why: Abort) Writer.Error {
                 const disp = f.s.abort(f.id, why);
                 if (f.s.jobs.getPtr(f.id)) |job| job.kill();
+                // Another task of the handler may be the one that reads.
+                f.s.gate.announce();
                 return f.die(disp);
             }
 
