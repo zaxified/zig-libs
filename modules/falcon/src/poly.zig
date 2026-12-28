@@ -30,8 +30,26 @@ fn subq(a: u32, b: u32) u32 {
     return if (a >= b) a - b else a + q - b;
 }
 
+/// `a * b mod q` for `a`, `b` below `q`, without a division: `%` is a `div` in
+/// ReleaseSmall, whose time depends on its operands, and the coefficients of
+/// `f` and `g` pass through here (`computePublic`).
 fn mulq(a: u32, b: u32) u32 {
-    return (a * b) % q;
+    // floor(x / q) = (x * m) >> 42 exactly for every x < 2^28: m = ceil(2^42 / q)
+    // exceeds 2^42 / q by 5009 / q, and 5009 <= 2^(42 - 28).
+    const m: u64 = comptime ((@as(u64, 1) << 42) + q - 1) / q;
+    const x = a * b;
+    return x - @as(u32, @intCast((x * m) >> 42)) * q;
+}
+
+test "mulq reduces exactly on both sides of every multiple of q" {
+    var a: u32 = 1;
+    while (a < q) : (a += 1) {
+        inline for (.{ 0, 1, 2, q / 2, q - 2, q - 1 }) |b| try std.testing.expectEqual((a * b) % q, mulq(a, b));
+        // a * inv is one above a multiple of q, a * (q - inv) one below.
+        const inv = powq(a, q - 2);
+        try std.testing.expectEqual(1, mulq(a, inv));
+        try std.testing.expectEqual(q - 1, mulq(a, q - inv));
+    }
 }
 
 fn powq(base: u32, exp: u32) u32 {
