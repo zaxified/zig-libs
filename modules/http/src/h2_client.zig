@@ -4664,3 +4664,1074 @@ test "poll: a session with a reader of its own answers a PING and sees a GOAWAY 
     };
     try testing.expect(acked);
 }
+
+// ── tests of the session's inner steps ──────────────────────────────────────
+//
+// No socket: the writer below runs a test's action in the middle of a write
+// (the session is unlocked then), and a test sets the state that in real use
+// another task would have left.
+
+/// A transport that notes what is written.
+const Tap = struct {
+    w: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    bytes: std.ArrayList(u8) = .empty,
+    writes: usize = 0,
+    /// Every write fails.
+    broken: bool = false,
+    hook: ?*const fn (*Tap) void = null,
+    s: *Session = undefined,
+    sync: *Session.Sync = undefined,
+    thread: std.Thread.Id = 0,
+    seen: [8]i64 = @splat(0),
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const t: *Tap = @alignCast(@fieldParentPtr("w", w));
+        t.thread = std.Thread.getCurrentId();
+        if (t.hook) |h| h(t);
+        t.writes += 1;
+        if (t.broken) return error.WriteFailed;
+        var n: usize = 0;
+        for (data, 0..) |d, i| {
+            for (0..if (i + 1 == data.len) splat else 1) |_| {
+                t.bytes.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+                n += d.len;
+            }
+        }
+        return n;
+    }
+};
+
+/// A shared session over a `Tap`, its mutex held by the test.
+const Desk = struct {
+    in: Reader,
+    tap: Tap,
+    s: Session,
+    sync: Session.Sync,
+    srv: ?ScriptedServer,
+
+    /// In place.
+    fn start(d: *Desk) !void {
+        d.in = .fixed("");
+        d.tap = .{};
+        d.srv = null;
+        errdefer d.tap.bytes.deinit(testing.allocator);
+        d.s = try .init(testing.allocator, &d.in, &d.tap.w, .{});
+        d.sync = .init(testing.io);
+        d.s.share(&d.sync);
+        d.tap.s = &d.s;
+        d.tap.sync = &d.sync;
+        d.sync.lock();
+    }
+
+    fn stop(d: *Desk) void {
+        d.sync.unlock();
+        d.s.deinit();
+        if (d.srv) |*srv| srv.deinit();
+        d.tap.bytes.deinit(testing.allocator);
+    }
+
+    fn open(d: *Desk) !u31 {
+        return d.s.openStream(.post, "/", .{ .authority = "t" });
+    }
+
+    /// The server, which has taken what was written when it was first asked for.
+    fn server(d: *Desk) !*ScriptedServer {
+        if (d.srv == null) d.srv = try .init(d.tap.bytes.items);
+        return &d.srv.?;
+    }
+
+    /// The session reads what the server has staged.
+    fn hear(d: *Desk) !void {
+        d.in = .fixed(d.srv.?.wire.items);
+        defer d.srv.?.wire.clearRetainingCapacity();
+        try d.s.poll();
+    }
+
+    fn soon(ms: i64) std.Io.Clock.Timestamp {
+        return .fromNow(testing.io, .{ .raw = .fromMilliseconds(ms), .clock = .awake });
+    }
+};
+
+/// A task that waits on one of the two conditions of a shared session without
+/// being counted among those who wait.
+const Sleeper = struct {
+    sync: *Session.Sync,
+    on: enum { turned, progress },
+    in: std.atomic.Value(bool) = .init(false),
+    woke: std.atomic.Value(bool) = .init(false),
+    task: std.Io.Future(void) = undefined,
+
+    fn run(z: *Sleeper) void {
+        z.sync.lock();
+        defer z.sync.unlock();
+        z.in.store(true, .release);
+        switch (z.on) {
+            .turned => z.sync.turned.waitUncancelable(testing.io, &z.sync.mutex),
+            .progress => z.sync.progress.waitUncancelable(testing.io, &z.sync.mutex),
+        }
+        z.woke.store(true, .release);
+    }
+
+    /// The caller holds the mutex, and holds it again on return, with the
+    /// sleeper in its wait.
+    fn start(z: *Sleeper) !void {
+        z.task = try testing.io.concurrent(run, .{z});
+        z.sync.unlock();
+        defer z.sync.lock();
+        try awaitTrue(testing.io, &z.in);
+    }
+
+    /// Whether it wakes without help. The caller holds the mutex.
+    fn wakes(z: *Sleeper) bool {
+        z.sync.unlock();
+        defer z.sync.lock();
+        var waited: usize = 0;
+        while (!z.woke.load(.acquire) and waited < 400) : (waited += 1) {
+            testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+        return z.woke.load(.acquire);
+    }
+
+    fn stop(z: *Sleeper) void {
+        z.sync.turned.broadcast(testing.io);
+        z.sync.progress.broadcast(testing.io);
+        z.sync.unlock();
+        defer z.sync.lock();
+        z.task.await(testing.io);
+    }
+};
+
+/// A task in one blocking call of a shared session.
+const Caller = struct {
+    d: *Desk,
+    sid: u31 = 0,
+    what: enum { sent, open, poll },
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
+    task: std.Io.Future(void) = undefined,
+
+    fn run(c: *Caller) void {
+        c.d.sync.lock();
+        defer c.d.sync.unlock();
+        defer c.done.store(true, .release);
+        c.work() catch |err| {
+            c.err = err;
+        };
+    }
+
+    fn work(c: *Caller) Error!void {
+        const s = &c.d.s;
+        switch (c.what) {
+            .sent => try s.awaitSent(c.sid),
+            .open => c.sid = try s.openStream(.post, "/", .{ .authority = "t" }),
+            .poll => try s.poll(),
+        }
+    }
+
+    /// Until the call is where `count` says it waits. The mutex is held.
+    fn start(c: *Caller, count: *const u32) !void {
+        c.task = try testing.io.concurrent(run, .{c});
+        for (0..400) |_| {
+            if (count.* != 0) return;
+            c.d.sync.unlock();
+            defer c.d.sync.lock();
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    /// Whether the call returns by itself.
+    fn returns(c: *Caller) bool {
+        c.d.sync.unlock();
+        defer c.d.sync.lock();
+        var waited: usize = 0;
+        while (!c.done.load(.acquire) and waited < 400) : (waited += 1) {
+            testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+        return c.done.load(.acquire);
+    }
+
+    /// Cancel the call, and wait for its end.
+    fn cancel(c: *Caller) void {
+        c.d.sync.unlock();
+        defer c.d.sync.lock();
+        c.task.cancel(testing.io);
+    }
+
+    fn stop(c: *Caller) void {
+        if (!c.done.load(.acquire)) {
+            // Let it out whatever it waits for.
+            const sy = c.d.s.sync.?;
+            sy.sending = false;
+            sy.sent = std.math.maxInt(u32);
+            c.d.s.latch(error.ConnectionClosed);
+            sy.turned.broadcast(sy.io);
+            sy.progress.broadcast(sy.io);
+        }
+        c.cancel();
+    }
+};
+
+/// The hooks of an owner, counting.
+const HookCount = struct {
+    asked: usize = 0,
+    reads_undone: usize = 0,
+    resumes: bool = false,
+
+    fn writeCanceled(ctx: *anyopaque) bool {
+        const o: *HookCount = @ptrCast(@alignCast(ctx));
+        o.asked += 1;
+        return false;
+    }
+
+    fn resumeWrite(ctx: *anyopaque) bool {
+        const o: *HookCount = @ptrCast(@alignCast(ctx));
+        return o.resumes;
+    }
+
+    fn readCanceled(ctx: *anyopaque) bool {
+        const o: *HookCount = @ptrCast(@alignCast(ctx));
+        o.reads_undone += 1;
+        return false;
+    }
+};
+
+test "h2 client: the code of a reset is noted when a send hears of it, and a healthy session saw every stream sent" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const one = try d.open();
+    const srv = try d.server();
+    try testing.expect(!d.s.neverSent(one));
+    try srv.conn.sendRstStream(&srv.wire, one, .internal_error);
+    try d.hear();
+    d.s.last_reset_code = .no_error;
+    try testing.expectError(error.StreamReset, d.s.stageData(one, "x", false, 10));
+    try testing.expectEqual(h2.ErrorCode.internal_error, d.s.last_reset_code);
+}
+
+test "h2 client: a stream above a GOAWAY takes no DATA, and the GOAWAY's debug data is kept" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    _ = try d.open();
+    const srv = try d.server(); // has seen the first stream only
+    const two = try d.open();
+    try srv.conn.sendGoaway(&srv.wire, .no_error, "drain");
+    try d.hear();
+    try testing.expectEqualStrings("drain", d.s.goaway.?.debug());
+    try testing.expectError(error.StreamRefused, d.s.stageData(two, "x", false, 10));
+}
+
+test "h2 client: a response that fails validation is not an answer, at its head or at its trailers" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const srv = try d.server();
+    try srv.conn.sendHeaders(&srv.wire, sid, &.{ .{ .name = ":status", .value = "200" }, .{ .name = "Upper", .value = "1" } }, false);
+    try d.hear();
+    try testing.expect(!d.s.isAnswered(sid));
+    try testing.expectError(error.MalformedResponse, d.s.awaitHead(sid));
+
+    const two = try d.open();
+    var more: ScriptedServer = try .init(d.tap.bytes.items);
+    defer more.deinit();
+    try more.conn.sendHeaders(&more.wire, two, &ok_fields, false);
+    try more.conn.sendHeaders(&more.wire, two, &.{.{ .name = "Upper", .value = "1" }}, true);
+    d.in = .fixed(more.wire.items[0..]);
+    try d.s.poll();
+    try testing.expect(!d.s.isAnswered(two));
+}
+
+test "h2 client: an interim head that fails validation ends the response" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const srv = try d.server();
+    try srv.conn.sendHeaders(&srv.wire, sid, &.{ .{ .name = ":status", .value = "103" }, .{ .name = "Upper", .value = "1" } }, false);
+    try d.hear();
+    try testing.expectError(error.MalformedResponse, d.s.awaitHead(sid));
+}
+
+test "h2 client: waiting for the server's SETTINGS ends at the deadline, or with what broke the session" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const past = Desk.soon(-10);
+    try testing.expectError(error.Timeout, d.s.offersConnect(past));
+    d.s.latch(error.ProtocolError);
+    try testing.expectError(error.ProtocolError, d.s.offersConnect(past));
+    var written = true;
+    try testing.expectError(error.ProtocolError, d.s.openStream(.get, "/", .{ .authority = "t", .written = &written }));
+    try testing.expect(!written);
+}
+
+test "h2 client: extended CONNECT needs the server's leave and a token as protocol" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const ws: StreamOptions = .{ .authority = "t", .protocol = "websocket" };
+    try testing.expectError(error.InvalidHeader, d.s.openStream(.connect, "/", ws));
+    d.s.conn.remote_settings.enable_connect_protocol = true;
+    try testing.expectError(error.InvalidHeader, d.s.openStream(.connect, "/", .{ .authority = "t", .protocol = "a b" }));
+    const sid = try d.s.openStream(.connect, "/", ws);
+    const srv = try d.server();
+    var seen = false;
+    for (srv.events.items) |ev| {
+        if (ev != .headers or ev.headers.stream_id != sid) continue;
+        for (ev.headers.headers.fields) |f| seen = seen or (std.mem.eql(u8, f.name, ":protocol") and std.mem.eql(u8, f.value, "websocket"));
+    }
+    try testing.expect(seen);
+}
+
+test "h2 client: an extended CONNECT refused with 300 still owes its content-length" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.conn.remote_settings.enable_connect_protocol = true;
+    const sid = try d.s.openStream(.connect, "/", .{ .authority = "t", .protocol = "websocket" });
+    const srv = try d.server();
+    try srv.conn.sendHeaders(&srv.wire, sid, &.{ .{ .name = ":status", .value = "300" }, .{ .name = "content-length", .value = "5" } }, false);
+    try srv.conn.sendData(&srv.wire, sid, "ab", true);
+    try d.hear();
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(2, try d.s.readBody(sid, &buf));
+    try testing.expectError(error.MalformedResponse, d.s.readBody(sid, &buf));
+}
+
+test "h2 client: asking to hear of a sent head works on a session with one owner too" {
+    var in: Reader = .fixed("");
+    var tap: Tap = .{};
+    defer tap.bytes.deinit(testing.allocator);
+    var s: Session = try .init(testing.allocator, &in, &tap.w, .{});
+    defer s.deinit();
+    try testing.expectEqual(1, try s.openStream(.post, "/", .{ .authority = "t", .wait_sent = true }));
+}
+
+test "h2 client: a piece that finds no memory gives its stream up" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    d.s.wire.clearAndFree(testing.allocator);
+    d.s.conn.gpa = failing.allocator();
+    defer d.s.conn.gpa = testing.allocator;
+    try testing.expectError(error.OutOfMemory, d.s.sendPiece(sid, "abc", false));
+    try testing.expect(!d.s.streams.contains(sid));
+}
+
+test "h2 client: while another call writes, a piece waits for its turn instead of staging more" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const until = Desk.soon(30);
+    d.s.setDeadline(sid, until);
+    d.sync.sending = true;
+    defer d.sync.sending = false;
+    try d.s.wire.appendNTimes(testing.allocator, 0, Session.staged_max);
+    d.s.own = d.s.wire.items.len;
+    const written = d.tap.writes;
+    try testing.expectEqual(0, try d.s.sendPiece(sid, "abc", false));
+    try testing.expectEqual(Session.staged_max, d.s.wire.items.len);
+    try testing.expectEqual(written, d.tap.writes);
+    try testing.expect(until.durationFromNow(testing.io).raw.nanoseconds <= 0);
+}
+
+test "h2 client: a piece that finds a full buffer and nobody sending sends it" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    try d.s.wire.appendNTimes(testing.allocator, 0, Session.staged_max);
+    d.s.own = d.s.wire.items.len;
+    const before = d.tap.bytes.items.len;
+    try testing.expectEqual(0, try d.s.sendPiece(sid, "abc", false));
+    try testing.expectEqual(before + Session.staged_max, d.tap.bytes.items.len);
+}
+
+test "h2 client: a broken session says so to a piece before the stream's deadline does" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    d.s.setDeadline(sid, Desk.soon(-10));
+    d.s.latch(error.ProtocolError);
+    try testing.expectError(error.ProtocolError, d.s.sendPiece(sid, "abc", false));
+}
+
+test "h2 client: the heads and DATA of the calls are their own, not the control traffic that is bounded" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const srv = try d.server();
+    try srv.conn.sendWindowUpdate(&srv.wire, 0, 1 << 20);
+    try srv.conn.sendWindowUpdate(&srv.wire, sid, 1 << 20);
+    try d.hear();
+    const big = try testing.allocator.alloc(u8, 2 * Session.control_max);
+    defer testing.allocator.free(big);
+    @memset(big, 'v');
+    d.sync.sending = true;
+    defer d.sync.sending = false;
+    // A head larger than the bound, then more DATA than it.
+    _ = try d.s.openStream(.get, "/", .{ .authority = "t", .headers = &.{.{ .name = "x-big", .value = big }} });
+    try testing.expectEqual(null, d.s.broken);
+    d.s.wire.clearRetainingCapacity();
+    d.s.own = 0;
+    try testing.expectEqual(big.len, try d.s.stageData(sid, big, false, big.len));
+    try d.s.flushWire();
+    try testing.expectEqual(null, d.s.broken);
+}
+
+test "h2 client: beside a call that waits a piece is small" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    d.sync.waiting = 1;
+    defer d.sync.waiting = 0;
+    const body: [40_000]u8 = @splat('x');
+    try testing.expectEqual(Session.piece_beside, try d.s.sendPiece(sid, &body, false));
+}
+
+test "h2 client: the end of a body is waited for as a sent frame, not as an answer" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    d.sync.waiting = 1;
+    defer d.sync.waiting = 0;
+    try d.s.closeSend(sid);
+    try testing.expect(d.s.sendEnded(sid));
+}
+
+test "h2 client: a session with one owner acknowledges at once and takes a long body in one partial send" {
+    var in: Reader = .fixed("");
+    var tap: Tap = .{};
+    defer tap.bytes.deinit(testing.allocator);
+    var s: Session = try .init(testing.allocator, &in, &tap.w, .{});
+    defer s.deinit();
+    const sid = try s.openStream(.post, "/", .{ .authority = "t" });
+    var srv: ScriptedServer = try .init(tap.bytes.items);
+    defer srv.deinit();
+    try srv.conn.sendWindowUpdate(&srv.wire, 0, 1 << 20);
+    try srv.conn.sendWindowUpdate(&srv.wire, sid, 1 << 20);
+    in = .fixed(srv.wire.items);
+    const before = tap.bytes.items.len;
+    try s.poll();
+    try testing.expect(tap.bytes.items.len > before); // the SETTINGS ack
+    const body: [100_000]u8 = @splat('x');
+    try testing.expectEqual(body.len, try s.sendDataPartial(sid, &body));
+}
+
+test "h2 client: a call that leaves does not send past one that waits" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.sync.waiting = 1;
+    defer d.sync.waiting = 0;
+    try d.s.wire.appendSlice(testing.allocator, "left");
+    const written = d.tap.writes;
+    d.s.flushSince(awakeMs(testing.io));
+    try testing.expectEqual(written, d.tap.writes);
+}
+
+test "h2 client: a session whose transport is dead keeps nothing and writes nothing" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.latch(error.ConnectionClosed);
+    d.s.unsendable = true;
+    try d.s.wire.appendSlice(testing.allocator, "left");
+    d.s.credit = 5;
+    const written = d.tap.writes;
+    try testing.expectError(error.ConnectionClosed, d.s.flushWire());
+    try testing.expectEqual(0, d.s.wire.items.len);
+    try testing.expectEqual(0, d.s.credit);
+    try testing.expectEqual(written, d.tap.writes);
+}
+
+test "h2 client: with nothing to send the transport is not touched, and after a failed write never again" {
+    var in: Reader = .fixed("");
+    var out: Writer = .fixed("");
+    var s: Session = .{ .gpa = testing.allocator, .in = &in, .out = &out, .conn = .init(testing.allocator, .client, .{}) };
+    defer s.deinit();
+    var vtable = out.vtable.*;
+    vtable.flush = struct {
+        fn flush(_: *Writer) Writer.Error!void {
+            return error.WriteFailed;
+        }
+    }.flush;
+    out.vtable = &vtable;
+    try s.flushWire();
+    try s.wire.appendSlice(testing.allocator, "x");
+    try testing.expectError(error.WriteFailed, s.flushWire());
+    try testing.expect(s.unsendable);
+}
+
+test "h2 client: relief is asked for only while another call sends and has done its turns" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.sync.taken = 1;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    d.sync.sending = true;
+    defer d.sync.sending = false;
+
+    // Not in relief: no wait.
+    try d.s.flushMore();
+    try testing.expectEqual(0, d.sync.no_relief);
+    // In relief, but somebody waits already.
+    d.sync.relief = true;
+    d.sync.waiting = 1;
+    try d.s.flushMore();
+    try testing.expectEqual(0, d.sync.no_relief);
+    d.sync.waiting = 0;
+    // Nothing to leave to anyone.
+    d.s.wire.clearRetainingCapacity();
+    try d.s.flushMore();
+    try testing.expectEqual(0, d.sync.no_relief);
+    // Broken.
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    d.s.broken = error.ProtocolError;
+    try d.s.flushMore();
+    try testing.expectEqual(0, d.sync.no_relief);
+    d.s.broken = null;
+    // All there: the wait is over its time, and that turn is not asked again.
+    try d.s.flushMore();
+    try testing.expectEqual(1, d.sync.no_relief);
+}
+
+test "h2 client: a relief wait that times out wakes the others that wait for a turn" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    var z: Sleeper = .{ .sync = &d.sync, .on = .turned };
+    try z.start();
+    defer z.stop();
+    d.sync.taken = 1;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    d.sync.sending = true;
+    defer d.sync.sending = false;
+    d.sync.relief = true;
+    try d.s.flushMore();
+    try testing.expect(z.wakes());
+}
+
+test "h2 client: a sender asks for relief from its third turn, and not beyond its last" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.tap.writes = 0;
+    d.tap.hook = struct {
+        fn hook(t: *Tap) void {
+            t.seen[t.writes % t.seen.len] = @intFromBool(t.sync.relief);
+            if (t.writes < 2) t.s.credit += 1; // one more turn
+        }
+    }.hook;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    try d.s.flushWire();
+    try testing.expectEqualSlices(i64, &.{ 0, 0, 1 }, d.tap.seen[0..3]);
+    try testing.expect(!d.sync.relief);
+}
+
+test "h2 client: a call that sends is not bounded by the time of one that leaves" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.away_max_ms = 0;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    try d.s.flushWire();
+    try testing.expectEqual(null, d.s.broken);
+}
+
+test "h2 client: a sender with a follower hands over after one turn, and wakes it if something is left" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    var z: Sleeper = .{ .sync = &d.sync, .on = .progress };
+    try z.start();
+    defer z.stop();
+    d.sync.following = 1;
+    defer d.sync.following = 0;
+    d.tap.writes = 0;
+    d.tap.hook = struct {
+        fn hook(t: *Tap) void {
+            if (t.writes < 2) t.s.credit += 1;
+        }
+    }.hook;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    try d.s.flushWire();
+    try testing.expectEqual(1, d.tap.writes);
+    try testing.expect(z.wakes());
+}
+
+test "h2 client: who waits for a turn hears at once that its stream is gone, refused or lost" {
+    for (0..3) |how| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        const sid = try d.open();
+        d.sync.sending = true; // another call's write, which stands still
+        d.sync.sent = 0;
+        d.sync.taken = 1;
+        var c: Caller = .{ .d = &d, .sid = sid, .what = .sent };
+        try c.start(&d.sync.waiting);
+        defer c.stop();
+        const want: anyerror = switch (how) {
+            0 => gone: {
+                d.s.cancel(sid, .cancel);
+                break :gone error.UnknownStream;
+            },
+            1 => refused: {
+                d.s.streams.getPtr(sid).?.refused = true;
+                d.s.wakeAll();
+                break :refused error.StreamRefused;
+            },
+            else => lost: {
+                d.s.latch(error.ProtocolError);
+                break :lost error.ProtocolError;
+            },
+        };
+        try testing.expect(c.returns());
+        try testing.expectEqual(@as(?anyerror, want), c.err);
+        d.sync.sending = false;
+    }
+}
+
+test "h2 client: a canceled stream, a lost session and a call that gave up wake those who follow and those who wait" {
+    const What = enum { cancel_progress, cancel_turned, latch_progress, latch_turned, give_up };
+    for (std.enums.values(What)) |what| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        const sid = try d.open();
+        var z: Sleeper = .{ .sync = &d.sync, .on = switch (what) {
+            .cancel_progress, .latch_progress, .give_up => .progress,
+            .cancel_turned, .latch_turned => .turned,
+        } };
+        try z.start();
+        defer z.stop();
+        // `waiting` keeps the writes, and their broadcasts, out of this.
+        d.sync.waiting = 1;
+        defer d.sync.waiting = 0;
+        switch (what) {
+            .cancel_progress, .cancel_turned => d.s.cancel(sid, .cancel),
+            .latch_progress, .latch_turned => d.s.latch(error.ProtocolError),
+            .give_up => d.s.giveUp(sid, error.Canceled) catch {},
+        }
+        try testing.expect(z.wakes());
+    }
+}
+
+test "h2 client: a new stream waits while others have more staged than a head may go behind" {
+    for (0..4) |how| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        d.sync.sending = true;
+        try d.s.wire.appendNTimes(testing.allocator, 0, Session.staged_max);
+        d.s.own = d.s.wire.items.len;
+        switch (how) {
+            // Its own deadline ends the wait, ahead or already past.
+            0, 1 => {
+                const at = Desk.soon(if (how == 0) 30 else -10);
+                try testing.expectError(error.Timeout, d.s.openStream(.post, "/", .{ .authority = "t", .deadline = at }));
+            },
+            else => {
+                var c: Caller = .{ .d = &d, .what = .open };
+                try c.start(&d.sync.waiting);
+                defer c.stop();
+                const want: anyerror = if (how == 2) gone: {
+                    d.s.goaway = .{ .last_stream_id = 0, .code = .no_error };
+                    d.sync.turned.broadcast(testing.io);
+                    break :gone error.GoawayReceived;
+                } else lost: {
+                    d.s.latch(error.ProtocolError);
+                    break :lost error.ProtocolError;
+                };
+                try testing.expect(c.returns());
+                try testing.expectEqual(@as(?anyerror, want), c.err);
+            },
+        }
+        d.sync.sending = false;
+    }
+}
+
+test "h2 client: the buffer a write was made from is wiped when the session is wiped during it" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.tap.hook = struct {
+        fn hook(t: *Tap) void {
+            t.sync.lock();
+            defer t.sync.unlock();
+            t.s.wipeUsed();
+            // Sent octets are not to be zeroed under the write: it is noted.
+            t.seen[0] = @intFromBool(t.s.wipe_spare);
+        }
+    }.hook;
+    try d.s.wire.appendSlice(testing.allocator, "secret-secret-secret");
+    try d.s.flushWire();
+    try testing.expectEqual(1, d.tap.seen[0]);
+    try testing.expectEqual(null, std.mem.find(u8, d.s.spare.allocatedSlice(), "secret"));
+}
+
+test "h2 client: while a write is under way it says since when, and not after it" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.tap.hook = struct {
+        fn hook(t: *Tap) void {
+            t.seen[0] = t.sync.sending_since.load(.acquire);
+        }
+    }.hook;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    try d.s.flushWire();
+    try testing.expect(d.tap.seen[0] != 0);
+    try testing.expectEqual(0, d.sync.sending_since.load(.acquire));
+}
+
+test "h2 client: an owner that times its writes writes on its own task, also for a call that leaves" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.sync.timed_writes = true;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    d.s.flushAway();
+    try testing.expectEqual(std.Thread.getCurrentId(), d.tap.thread);
+}
+
+test "h2 client: a write made for a call that leaves, or resumed after a cancelation, is not asked about again" {
+    for ([_]bool{ false, true }) |resumed| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        var o: HookCount = .{ .resumes = resumed };
+        d.sync.write_canceled = .{ .ctx = &o, .func = HookCount.writeCanceled };
+        d.sync.resume_write = .{ .ctx = &o, .func = HookCount.resumeWrite };
+        d.tap.broken = true;
+        try d.s.wire.appendSlice(testing.allocator, "x");
+        if (resumed) {
+            try testing.expectError(error.Canceled, d.s.flushWire());
+        } else d.s.flushAway();
+        try testing.expectEqual(0, o.asked);
+        try testing.expect(d.s.unsendable);
+    }
+}
+
+test "h2 client: a write canceled while the head arrives still ends the call as canceled" {
+    for ([_]bool{ false, true }) |body| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        const sid = try d.open();
+        const srv = try d.server();
+        if (body) {
+            try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
+            try d.hear();
+        }
+        var o: HookCount = .{ .resumes = true };
+        d.sync.resume_write = .{ .ctx = &o, .func = HookCount.resumeWrite };
+        d.tap.broken = true;
+        d.tap.hook = struct {
+            fn hook(t: *Tap) void {
+                t.s.streams.values()[0].end = true; // as the reading task would
+            }
+        }.hook;
+        try d.s.wire.appendSlice(testing.allocator, "x");
+        var buf: [4]u8 = undefined;
+        if (body) {
+            try testing.expectError(error.Canceled, d.s.readBody(sid, &buf));
+        } else try testing.expectError(error.Canceled, d.s.awaitHead(sid));
+    }
+}
+
+test "h2 client: a body wait keeps the error of the write that ended the session" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const srv = try d.server();
+    try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
+    try d.hear();
+    d.tap.broken = true;
+    try d.s.wire.appendSlice(testing.allocator, "x");
+    var buf: [4]u8 = undefined;
+    try testing.expectError(error.WriteFailed, d.s.readBody(sid, &buf));
+}
+
+test "h2 client: the rest of the input is not read beside a reader, nor on a broken session" {
+    for (0..3) |how| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        var o: HookCount = .{};
+        d.sync.read_canceled = .{ .ctx = &o, .func = HookCount.readCanceled };
+        switch (how) {
+            0 => d.s.broken = error.ProtocolError,
+            1 => d.sync.reading = true,
+            else => d.sync.own_reader = true,
+        }
+        d.s.readRest();
+        try testing.expectEqual(0, o.reads_undone);
+        d.sync.reading = false;
+    }
+}
+
+test "h2 client: while the rest of the input is read the session has a reader, and the read is undone after" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const Probe = struct {
+        reader: Reader,
+        sync: *Session.Sync,
+        read_as_reader: bool = false,
+
+        fn stream(r: *Reader, _: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
+            const p: *@This() = @alignCast(@fieldParentPtr("reader", r));
+            p.read_as_reader = p.sync.reading;
+            return error.ReadFailed;
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var p: Probe = .{ .sync = &d.sync, .reader = .{ .vtable = &.{ .stream = Probe.stream }, .buffer = &buf, .seek = 0, .end = 0 } };
+    d.s.in = &p.reader;
+    var o: HookCount = .{};
+    d.sync.read_canceled = .{ .ctx = &o, .func = HookCount.readCanceled };
+    d.s.readRest();
+    try testing.expect(p.read_as_reader);
+    try testing.expect(!d.sync.reading);
+    try testing.expectEqual(1, o.reads_undone);
+}
+
+test "h2 client: ending the sending leaves nothing to send, also on a session broken before" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.latch(error.ProtocolError);
+    d.s.credit = 5;
+    try testing.expectError(error.WriteFailed, d.s.endSending());
+    try testing.expect(d.s.unsendable);
+    try testing.expectEqual(0, d.s.credit);
+}
+
+test "h2 client: a write on a task of its own gives the cancel protection back" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const Task = struct {
+        fn run(s: *Session, was: *std.Io.CancelProtection) void {
+            _ = s.writeAway(testing.io, "x", awakeMs(testing.io));
+            was.* = testing.io.swapCancelProtection(.unblocked);
+        }
+    };
+    var was: std.Io.CancelProtection = .blocked;
+    var task = try testing.io.concurrent(Task.run, .{ &d.s, &was });
+    task.await(testing.io);
+    try testing.expectEqual(std.Io.CancelProtection.unblocked, was);
+}
+
+test "h2 client: credit is given once, and none to a stream that ended or was reset" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const one = try d.open();
+    const two = try d.open();
+    d.s.streams.getPtr(one).?.end = true;
+    d.s.streams.getPtr(one).?.credit = 5;
+    d.s.streams.getPtr(two).?.rst = .cancel;
+    d.s.streams.getPtr(two).?.credit = 5;
+    d.s.wire.clearRetainingCapacity();
+    d.s.stageCredit();
+    try testing.expectEqual(0, d.s.wire.items.len);
+    try testing.expectEqual(0, d.s.streams.getPtr(one).?.credit);
+    try testing.expectEqual(0, d.s.streams.getPtr(two).?.credit);
+}
+
+test "h2 client: a canceled poll of a follower leaves the session to the others, and sends what was left to it" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.sync.reading = true; // another call reads
+    defer d.sync.reading = false;
+    var c: Caller = .{ .d = &d, .what = .poll };
+    try c.start(&d.sync.following);
+    try d.s.wire.appendSlice(testing.allocator, "left");
+    const before = d.tap.bytes.items.len;
+    c.cancel();
+    try testing.expectEqual(@as(?anyerror, error.Canceled), c.err);
+    try testing.expectEqual(null, d.s.broken);
+    try testing.expectEqualStrings("left", d.tap.bytes.items[before..]);
+}
+
+test "h2 client: after a canceled read what is left goes out on a task of its own, within its time" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const Cut = struct {
+        reader: Reader,
+        s: *Session,
+
+        fn stream(r: *Reader, _: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
+            const p: *@This() = @alignCast(@fieldParentPtr("reader", r));
+            p.s.wire.appendSlice(testing.allocator, "left") catch {};
+            return error.ReadFailed;
+        }
+        fn canceled(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var p: Cut = .{ .s = &d.s, .reader = .{ .vtable = &.{ .stream = Cut.stream }, .buffer = &buf, .seek = 0, .end = 0 } };
+    d.s.in = &p.reader;
+    d.sync.read_canceled = .{ .ctx = &p, .func = Cut.canceled };
+    try testing.expectError(error.Canceled, d.s.poll());
+    try testing.expect(d.tap.thread != std.Thread.getCurrentId());
+}
+
+test "h2 client: a head that fails is the last the stream hears, and is reset once" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const srv = try d.server();
+    const bad = [_]hpack.Field{ .{ .name = ":status", .value = "200" }, .{ .name = "Upper", .value = "1" } };
+    try srv.conn.sendHeaders(&srv.wire, sid, &bad, false);
+    try srv.conn.sendHeaders(&srv.wire, sid, &bad, true);
+    const before = d.tap.bytes.items.len;
+    try d.hear();
+    // RST_STREAM is 13 octets, the SETTINGS acknowledgement 9.
+    var at = before;
+    var resets: usize = 0;
+    const out = d.tap.bytes.items;
+    while (at + 9 <= out.len) : (at += 9 + std.mem.readInt(u24, out[at..][0..3], .big)) {
+        resets += @intFromBool(out[at + 3] == 3);
+    }
+    try testing.expectEqual(1, resets);
+}
+
+test "h2 client: a body past its content-length takes no trailers, also when DATA came ahead of the head" {
+    for ([_]bool{ false, true }) |ahead| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        const sid = try d.open();
+        const srv = try d.server();
+        const head = [_]hpack.Field{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "1" } };
+        const before = d.s.conn.conn_recv_window + d.s.conn.conn_pad_owed;
+        if (ahead) {
+            try srv.conn.sendData(&srv.wire, sid, "abc", false);
+            try srv.conn.sendHeaders(&srv.wire, sid, &head, true);
+        } else {
+            try srv.conn.sendHeaders(&srv.wire, sid, &head, false);
+            try srv.conn.sendData(&srv.wire, sid, "abc", false);
+            try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = "x-t", .value = "1" }}, true);
+        }
+        try d.hear();
+        try testing.expect(!d.s.ended(sid));
+        try testing.expect(d.s.trailers(sid) == null);
+        // The octets past the length are given back to the connection at once.
+        try testing.expectEqual(before - 1, d.s.conn.conn_recv_window + d.s.conn.conn_pad_owed);
+    }
+}
+
+test "h2 client: the first thing that broke a session stays, and nothing is staged on it any more" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    d.s.credit = 5;
+    d.s.latch(error.ProtocolError);
+    d.s.latch(error.ConnectionClosed);
+    try testing.expectEqual(@as(?Error, error.ProtocolError), d.s.broken);
+    try testing.expectEqual(0, d.s.credit);
+    const written = d.tap.writes;
+    d.s.grant(0, 5);
+    d.s.stageReset(sid, .cancel);
+    try testing.expectEqual(0, d.s.wire.items.len);
+    d.s.ping();
+    try testing.expectEqual(written, d.tap.writes);
+}
+
+test "h2 client: a stream the server reset is not reset again" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    d.s.streams.getPtr(sid).?.rst = .cancel;
+    d.s.stageReset(sid, .cancel);
+    try testing.expectEqual(0, d.s.wire.items.len);
+}
+
+test "h2 client: a stream whose head will not come is forgotten" {
+    for ([_]bool{ false, true }) |refused| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        const sid = try d.open();
+        if (refused) d.s.streams.getPtr(sid).?.refused = true else d.s.streams.getPtr(sid).?.rst = .internal_error;
+        const want: Error = if (refused) error.StreamRefused else error.StreamReset;
+        try testing.expectError(want, d.s.awaitHead(sid));
+        try testing.expect(!d.s.streams.contains(sid));
+    }
+}
+
+test "h2 client: a sent frame does not count when the stream was refused or the session lost meanwhile" {
+    for ([_]bool{ false, true }) |lost| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        const sid = try d.open();
+        d.sync.sent = d.sync.taken + 1; // the turn that carried it is over
+        const taken = d.sync.taken;
+        d.sync.taken = taken -| 1;
+        defer d.sync.taken = taken;
+        if (lost) d.s.broken = error.ProtocolError else d.s.streams.getPtr(sid).?.refused = true;
+        const want: Error = if (lost) error.ProtocolError else error.StreamRefused;
+        try testing.expectError(want, d.s.awaitSent(sid));
+        d.s.broken = null;
+    }
+}
+
+test "h2 client: a canceled write is what a call hears of, also when its read failed with something else" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    var o: HookCount = .{ .resumes = true };
+    d.sync.resume_write = .{ .ctx = &o, .func = HookCount.resumeWrite };
+    d.tap.broken = true;
+    d.in = .fixed("\x00\x00\x01\x00\x00\x00\x00\x00\x00x"); // DATA on stream 0
+    try testing.expectError(error.Canceled, d.s.poll());
+}
+
+test "h2 client: a body read keeps the stream's deadline while nothing comes" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const sid = try d.open();
+    const srv = try d.server();
+    try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
+    try d.hear();
+    var g: GatedIn = undefined;
+    g.init(testing.io);
+    defer g.deinit();
+    g.sync = &d.sync;
+    d.s.in = &g.reader;
+    // So that a read without a limit ends too, and not as a timeout.
+    const Closer = struct {
+        fn run(in: *GatedIn) void {
+            testing.io.sleep(.fromSeconds(2), .awake) catch return;
+            in.close();
+        }
+    };
+    var closer = try testing.io.concurrent(Closer.run, .{&g});
+    defer closer.cancel(testing.io);
+    d.s.setDeadline(sid, Desk.soon(30));
+    var buf: [4]u8 = undefined;
+    try testing.expectError(error.Timeout, d.s.readBody(sid, &buf));
+}

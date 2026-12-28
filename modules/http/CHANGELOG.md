@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests of the HTTP/2 client session (turns, wake-ups, flow control, resets,
+  GOAWAY, teardown), of the upstream pool and of the reverse proxy (tunnels to an HTTP/2 backend, uploads), from the delta
+  mutation run.
 - **2026-12-28** — **Fix, BEHAVIOURAL (client over HTTP/2):** a server's `101` is malformed (RFC 9113 §8.6 has none), and so is any
   interim response that ends the stream (§8.1): `error.MalformedResponse`, the stream is reset. A `101` with END_STREAM was taken for the
   final response before, and `Response.upgraded` then handed out the socket of a connection other requests share.
