@@ -111,6 +111,8 @@ pub const Ceiling = struct {
     pub const closed_from = 4 << 10;
     /// Nobody is closed for less than a 32nd of the ceiling.
     pub const closes_from = 32;
+    /// What grows beyond an eighth of the ceiling is closed for in 3 ms, whoever still waits for a turn.
+    pub const waits_to = 8;
 
     pub const Shared = struct {
         /// Octets held for connections beside the endpoint. Whoever takes and gives them back adds and subtracts, on any thread. Tell
@@ -557,9 +559,13 @@ pub const Endpoint = struct {
     going: u64 = 0,
     /// After a pass that did not find enough to close: not again before.
     shed_from: Instant = 0,
-    /// The least that was too much since the ceiling was passed, when that was, and when to look again whether it is less.
+    /// The least that was too much since the ceiling was passed, when that was, how long the worker was there since, the last of those that
+    /// waited for a turn then and have not had it, when it was looked at last, and when to look again whether it is less.
     excess_least: u64 = std.math.maxInt(u64),
     excess_at: Instant = 0,
+    excess_for: u64 = 0,
+    excess_last: u32 = none,
+    excess_seen: Instant = 0,
     shed_again: ?Instant = null,
     /// Since the ceiling was passed, owners were asked for what they can give back: the last of them that has not had its turn.
     asked: bool = false,
@@ -1535,6 +1541,7 @@ pub const Endpoint = struct {
             .held => &e.held,
         };
         if (i == e.asked_last) e.asked_last = none;
+        if (i == e.excess_last) e.excess_last = none;
         if (s.prev == none) l.first = s.next else e.slots[s.prev].next = s.next;
         if (s.next == none) l.last = s.prev else e.slots[s.next].prev = s.prev;
         s.list = .none;
@@ -1615,6 +1622,7 @@ pub const Endpoint = struct {
         e.shed_again = null;
         if (!over) {
             e.excess_least = std.math.maxInt(u64);
+            e.excess_last = none;
             e.asked = false;
             e.asked_last = none;
         } else if (e.asked_last != none) {
@@ -1627,8 +1635,15 @@ pub const Endpoint = struct {
     /// It is so little that nobody is closed for it (what comes at once passes the ceiling by more than that for a moment), or it goes
     /// down by itself, an eighth of it in 10 ms or more: what was too much is on its way back, and who is closed on the way would be
     /// for nothing. Each time it has to be less than ever since the ceiling was passed, so that is soon over. It is given 3 ms when it
-    /// grows.
+    /// grows and is above `Ceiling.waits_to` of the ceiling; less than that goes to and fro with what comes and is read.
+    ///
+    /// The clock alone says nothing when the worker is late, by much work or because its thread did not run: octets come back in the turns
+    /// of the connections, and by what their peers answer. So all that waited for a turn have had it first (who asks for another comes
+    /// behind them and cannot put that off), and between two looks no more than `look_most` counts: what came meanwhile is taken in
+    /// before anybody is closed. Those 3 ms are of the clock alone.
     fn falls(e: *Endpoint, now: Instant, excess: u64, top: *const Ceiling) bool {
+        const since = now -| e.excess_seen;
+        e.excess_seen = now;
         if (excess < top.octets / Ceiling.closes_from) return true;
         const ms = std.time.ns_per_ms;
         const was = e.excess_least;
@@ -1636,10 +1651,18 @@ pub const Endpoint = struct {
         if (excess <= was - was / 8) {
             e.excess_least = excess;
             e.excess_at = now;
-        } else if (now >= e.excess_at +| @as(u64, if (excess > was +| was / 8) 3 * ms else 10 * ms)) return false;
-        e.shed_again = e.excess_at +| 10 * ms;
+            e.excess_for = 0;
+            e.excess_last = e.ready.last;
+        } else {
+            e.excess_for += @min(since, look_most);
+            if (e.excess_last == none and e.excess_for >= 10 * ms) return false;
+            if (excess > was +| was / 8 and excess > top.octets / Ceiling.waits_to and now >= e.excess_at +| 3 * ms) return false;
+        }
+        e.shed_again = now +| look_most;
         return true;
     }
+
+    const look_most = std.time.ns_per_ms;
 
     /// Gives a turn to all whose owner has something to give back, behind those that have one anyway: what came for them is unread only
     /// until then. False: there is nobody. Once, until the ceiling is reached again: what comes meanwhile finds no allowance and is not
