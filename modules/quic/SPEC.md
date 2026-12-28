@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-28 (2913/3024, 111 eq) · src 15c385735c7843fd
+**Audit:** review 2026-12-23 · mutation 2026-12-28 (2926/3039, 113 eq) · src 6266f1562cdd5e16
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -320,7 +320,7 @@ Packet headers are not authenticated: no `packet.Error` closes a connection, the
 
 ## Verification
 
-**What the suite costs** (2026-12-28, one core of a loaded machine): a cold `scripts/modtest quic` 291 s, of it some 170 s the tests and the example and the rest the build; the edit loop takes LLVM for this module (`scripts/lib/dev-zig`), since half of the run is handshake and packet crypto and every test that shows something about a crowd makes that many handshakes.
+**What the suite costs** (2026-12-28, a loaded 8-core machine): a cold `scripts/modtest quic` 142 s. The suite runs as four parts side by side (`test_parts` in `build.zig`, `scripts/split_test_runner.zig`); one after another it was 291 s and did not fit a job with a limit of 300 s. The edit loop takes the compiler without LLVM: the tests cost more CPU with it, since half of the run is handshake and packet crypto and every test that shows something about a crowd makes that many handshakes, but the build is much shorter and four parts share the rest.
 
 `scripts/modtest quic`. Test files: `packet_test`, `frame_test`, `params_test` (refusals and limits),
 `vectors_test` (quic-go), `nopanic_test` (every input of up to two octets, prefixes, short buffers), `fuzz_test`
@@ -579,17 +579,19 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 | `handshaking` | `init` | TLS done: `connected`; 10 s (`handshake_timeout_ms`): `finished` |
 | `connected` | the peer is authenticated | client: HANDSHAKE_DONE; server: at once (RFC 9001 §4.1.2): `confirmed` |
 | `confirmed` | Initial and Handshake keys gone, TLS freed | — |
-| `closing` | `close`, or a fault found here | three PTO after the first call that has a time: `finished`; the peer's close: `draining` |
-| `draining` | the peer's close, a stateless reset | three PTO: `finished`. Sends nothing |
+| `closing` | `close`, or a fault found here | three PTO after the first call that has a time, 10 s at most: `finished`; the peer's close: `draining` |
+| `draining` | the peer's close, a stateless reset | three PTO, 10 s at most: `finished`. Sends nothing |
 | `finished` | the end; idle, handshake timeout and Version Negotiation come here directly | `deinit` |
 
 - Closing sends one CONNECTION_CLOSE at every level it has keys for, in one datagram, and again for the 1st, 2nd,
   4th, 8th … packet that comes (RFC 9000 §10.2.1). It counts against the amplification limit like all else, needs no
   memory, and closing ends in time even when it could never be sent. An application's close is APPLICATION_ERROR
   (0x0c) without a reason below 1-RTT (§10.2.3).
+- **A departure from RFC 9000 §10.2:** the closing and the draining period SHOULD last three PTO at least, and here they last no longer than 10 s (`closing_most`). The peer has a say in the PTO, by its `max_ack_delay` (up to 16.4 s) and by
+  how late it acknowledges, and all that time it has 7.6 KB of state and a place in `max_connections` of an owner it no longer needs. Three PTO are longer than 10 s only with a PTO above 3.3 s. What comes later than that gets a stateless reset.
 - Idle: the smaller of both ends' timeouts, at least three PTO, from the last packet received or the first
   ack-eliciting one sent after it. `keep_alive_ms` sends a PING.
-- TLS objects are freed when the handshake is confirmed. What comes in CRYPTO frames of 1-RTT packets afterwards is
+- TLS objects are freed when the handshake is confirmed, or with the first `transmit` after the connection is over, unless a signature is still asked for. What comes in CRYPTO frames of 1-RTT packets afterwards is
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read
   offset is acknowledged and nothing more. A client **with** a session cache keeps its TLS object to its end.
@@ -1070,10 +1072,10 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 
 | | Looked for, in this order | If none |
 |---|---|---|
-| short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 43 octets or more with the fixed bit |
+| short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 43 octets or more; with `grease` off only if the fixed bit is set |
 | long header | 1. a connection ID of ours · 2. version: unknown and 1200 octets or more | Version Negotiation |
 | — Initial, 0-RTT | 3. (first Destination Connection ID, the client's address) | an Initial: 4. a worker the first octet names, if the packet does not open with keys from the connection ID it carries; else a new client. 0-RTT: dropped |
-| — Handshake | 3. a worker the first octet names | dropped |
+| — Handshake | 3. a worker the first octet names | a stateless reset, for 43 octets or more |
 | — Retry, Version Negotiation | | dropped: we have not asked (a client's connection has a row 1) |
 
 - **One table for all names**, made for `max_connections` at the start and never grown, so nothing waits for it and nothing fails later. Open
@@ -1090,7 +1092,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
   ends it.
 - **A hand-over happens once.** `Outcome.other_worker` has a `Batch` with `handed` set, which exists between the workers of one process only and is never read from the
   wire. The worker that gets one looks for a connection that is there. It passes nothing on, takes no new client and sends no Retry and no Version Negotiation; what is for nobody is counted
-  (`Stats.dropped_handed`). One thing is still answered: a short header, with a reset within the usual rate and size. After a restart, where the kernel steers by address only, that is how a client learns
+  (`Stats.dropped_handed`). One thing is still answered: a short header or a Handshake packet, with a reset within the usual rate and size. After a restart, where the kernel steers by address only, that is how a client learns
   that its connection is gone. When the server came back with fewer workers, the octet names nobody and the worker that got the packet answers itself.
 - **Initials that name another worker are tried first.** Their octet may be the client's own, or that of the worker that answered it. The keys tell the two apart: a client's
   Initials are protected with keys from the connection ID it made up, or from that of a Retry, and still are when it has changed to its server's (RFC 9001 §5.2). So one that opens with the keys of the connection ID it
@@ -1232,6 +1234,11 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   a client may come back from the Retry of one to another.
 - **The reset token** of a connection ID is HMAC-SHA256 of it under `reset`, cut to 16 octets. A process that starts again with the same key can then reset
   what its predecessor had. Hosts may share that key only if every datagram of a living connection reaches its own host (RFC 9000 §21.11).
+- **A clear fixed bit is no reason for silence where `Config.grease` (the endpoint's) offers `grease_quic_bit`.** ngtcp2 then clears it in every 1-RTT packet of about half of its connections, and
+  until 2026-12-28 those never heard from a restarted server that they were gone. With `grease` off such a datagram is another protocol's and gets no answer (RFC 9443).
+- **A Handshake packet for nobody gets a reset too** (RFC 9000 §10.3 allows it and calls silence about as good; quinn is silent). A client that is through sends
+  nothing but Handshake packets until it hears that its server is too (RFC 9002 §6.2.1). A server short of CPU may read them after `handshake_timeout_ms`, when its side is over.
+  Until 2026-12-28 such a client stood still for its whole idle timeout, beside a server that had time again; now its next probe tells it. It has the token by then; one that has not takes no notice.
 - **A reset** has 39 to 42 octets, and a datagram of fewer than 43 has none (as in quic-go and nginx): so it is always shorter than its cause, looks like a real
   packet to who watches the path, and never causes another one. The price: a client that sends only packets of about 35 octets, a PING or an ACK, does not hear from the reset that
   its connection is gone. It hears with its next larger packet, or by its idle timer. Resets have a rate of their own.
@@ -1324,6 +1331,13 @@ of keys is judged in ReleaseFast, by the probes and by a search of the memory an
 
 **Mutation 2026-12-24, the lines changed after the review (51 mutants of `endpoint`, `connection_receive`, `connection_send` and `recovery`):** 51 killed, 0 open. A
 first pass left two, and each has a test now: the octets of `retry_from` as the reason for a Retry, and what the handshake of a client that waited holds already when its 0-RTT is weighed.
+
+**Mutation 2026-12-28, delta of the arrival time of tickets and `resumed` (15 mutants):** 13 killed, 2 equivalent, 0
+open. Equivalent: the time passed to TLS at every level and not at the application's alone (no ticket comes there, and a
+certificate is checked against the configured time); the wall clock of the simulated town set when the town is built (no
+test carries a session into a second town). In the same run the ceiling test of idle connections and pages was mended: it
+never went over the ceiling, so no defect of the closing could fail it. Now the ceiling is lowered under what is held
+while pages are under way; with the closing ranked by all a connection holds instead of by what is unread, it closes four.
 
 **Mutation 2026-12-28, delta of the memory ceiling and the lines changed since (395 mutants of the changed code):** 375
 killed (one a hang, one only in ReleaseFast: the wipe of a datagram's payload, which safe builds overwrite anyway), 20
@@ -1492,9 +1506,6 @@ not change.
 
 ## Backlog / deferred
 
-- **A stateless reset for a datagram without the fixed bit.** A server offers `grease_quic_bit` (RFC 9287), so a client may send its 1-RTT packets with the bit cleared. After a restart
-  such a datagram belongs to no connection, `Endpoint` takes it for another protocol on the port and does not answer: the client learns by its idle timer that its connection is gone,
-  or by a later packet that has the bit. To build it, the answer has to be allowed where `grease` is on, under the same limits (43 octets, `answers_per_second`, never longer than what came).
 - **Undo of a spurious reduction** (RFC 9438 §4.9) — the controller would keep its last state, and the table lost
   packets for a round trip, to notice their late ACK; `Outcome` would say so. No call changes.
 - **BBR** — see *What BBR would need*.

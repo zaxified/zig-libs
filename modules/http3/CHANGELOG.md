@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): the buffer of a request body doubled whatever was free,** so one piece of an upload could add 512 KiB at once, and the ceiling was passed by up to 20 % by clients that uploaded near `max_body_bytes`. It grows by a quarter of the
+  allowance now, and by an eighth of itself at least. Without `max_memory` it doubles as before.
+- **2026-12-28** — Tests: a storm (`serve_storm_test`, `HTTP3_STORM=<ms>`), clients that do everything at once against a ceiling. SPEC says how far they pass it, and why.
+- **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a connection that is over kept two more things as long as a handler of it ran:** heads of requests that were not whole, where the server had closed it, and
+  datagrams nobody had read, whoever had. The heads go now, and of the datagrams all but the newest, up to 4 KiB a request: a handler that reads on after the end may miss the older ones. Without `max_memory` all stay.
+- **2026-12-28** — **BEHAVIOURAL, Fix (server, `Options.allow_connect`; by `http.mux`): a CONNECT that was answered with a 2xx is a tunnel, and no limit of a request's body holds for it any more,** as for one with `:protocol`: not `max_body_bytes`, 1 MiB by default,
+  and no clock of `body_rate`. The transport is asked to keep its connection. **Nothing else of ours bounds a quiet one: a handler that wants a bound has to set it itself.** Until the 2xx is out it is a request with a body as before.
 - **2026-12-28** — **Fix (server, `connections.max_memory`): what a client had sent and nobody had read stayed with its connection after the client closed, as long as a handler of it ran,** and counted against the ceiling: a client that filled its
   window, closed and came again made the ceiling close others. The server now tells the transport in the turn it hears of the end that it reads no more. For a transport of your own: `close` may come after `closed`.
 - **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): a client that asks and resets at once got a handler for each request past the allowance.** One that began past it held up the next only while the client wanted
@@ -15,6 +22,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-28** — **Fix (server): such a handler was also not seen as one that waits when requests without a handler had filled the shared window,** and with `unread_timeout` they did not give way to it. With `body_rate` only: without it nobody tells the server whether a
   handler that has answered still reads, and they stay.
 - **2026-12-28** — **Fix (server, `connections.max_memory`): when an answer that held up the next request was given up, or its last octets went to a transport without `Caps.send_progress`, the next one did not begin** before something came from the client.
+- **2026-12-27** — **Fix (`Client`): requests after an error of the client's own socket.** The error ends the client's worker, and nobody told those who asked later, or whose
+  name was being looked up then: they waited for their time limit, or for ever without one. Now they get `ConnectionClosed` at once, and in the mode `.discover` they go over TCP.
 - **2026-12-27** — **ADDED (`Server`): `engine.user.share_ns`,** how long a turn is at each kind of its work while there is more (`quicio.Options.share_ns`): 1 ms as before by default, 1 ns to 100 ms, anything else is `InvalidOptions`.
 - **2026-12-27** — Under `connections.max_memory` (not yet released) an upload is closed no more for octets that are on their way back, nor for less than a 32nd of the ceiling (by `quic`).
 - **2026-12-27** — **Under `connections.max_memory` (not yet released) handlers that wait for a thread count for all connections:** 900 clients with 32 threads held 131.8 of 64 MiB, now at most 58.1 MB. And a download the client paused does not hold up its next request, as long as handlers and their answers are within half of the allowance.

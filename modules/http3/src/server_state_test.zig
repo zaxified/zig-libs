@@ -1551,29 +1551,39 @@ test "body_rate: a handler that begins to wait in the middle of a turn has its c
     }
 }
 
-test "body_rate leaves tunnels alone" {
-    const connect = [_]harness.Field{
+test "a tunnel is no body: neither `body_rate` nor `max_body_bytes` holds for it, by `:protocol` or by CONNECT alone" {
+    const extended = [_]harness.Field{
         field(":method", "CONNECT"),    field(":protocol", "websocket"), field(":scheme", "https"),
         field(":authority", "example"), field(":path", "/ws"),
     };
+    const plain = [_]harness.Field{ field(":method", "CONNECT"), field(":authority", "example:443") };
     const Echo = struct {
         fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+            if (req.connect_protocol == null) {
+                try rw.commitHead();
+                _ = req.reader().streamRemaining(rw.writer()) catch {};
+                return;
+            }
             try rw.upgrade("websocket");
             const up = req.upgraded(rw).?;
             _ = up.reader.streamRemaining(up.writer) catch {};
         }
     };
-    inline for (both) |T| {
+    const octets: [5000]u8 = @splat('t');
+    inline for (both) |T| for ([_][]const harness.Field{ &extended, &plain }) |head| {
+        errdefer std.debug.print("{d} fields\n", .{head.len});
         var p: Probe = .{};
         defer p.deinit();
         var r: Rig(T) = undefined;
         var o = rated(&p);
         o.handler = Echo.handler;
         o.websocket = true;
+        o.allow_connect = true;
+        o.max_body_bytes = 1000;
         try r.init(.{ .options = o, .threads = true, .client = patient });
         defer r.deinit();
         try r.run();
-        const id = try r.request(&connect, false);
+        const id = try r.request(head, false);
         const w: harness.Watchdog = .start();
         while (r.seen(id).heads == 0) {
             try r.within(&w);
@@ -1581,10 +1591,12 @@ test "body_rate leaves tunnels alone" {
         }
         try ticks(&r, id, 10 * span);
         try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
-        try r.send(id, "", true);
+        try r.send(id, &octets, true);
         try r.run();
+        try testing.expectEqualStrings(&octets, r.seen(id).body.items);
+        try testing.expect(r.seen(id).ended);
         try r.empty();
-    }
+    };
 }
 
 /// Reads for the client until more of the response is taken. It asks for more in pieces of its own choice.

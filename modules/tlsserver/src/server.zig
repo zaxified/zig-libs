@@ -6141,6 +6141,11 @@ fn testTicketFields(buf: []u8, f: TicketFields) []u8 {
     return g.writeAround(buf, TicketFields.head_max);
 }
 
+test "ticket fields: a leaf whose validity cannot be read is long past" {
+    // A verifier of the caller's may take a leaf whose dates we cannot; its tickets then resume nothing.
+    try testing.expectEqual(@as(i64, 0), notAfterSeconds(&.{ 0x30, 0x00 }));
+}
+
 test "ticket fields: round trip, and what a ClientHello may resume" {
     const cap = 8192;
     var buf: [TicketFields.head_max + cap + 1 + TicketFields.tail_len]u8 = undefined;
@@ -6156,6 +6161,8 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
         // QUIC (formats 5, 6): with the stack's resumption data, empty or not.
         .{ .sni = "x", .alpn = "h3", .peer = null, .quic = true, .app = "TP", .suite = 0x1301 },
         .{ .sni = null, .alpn = "h3", .peer = "SPKI", .peer_raw = true, .quic = true, .suite = 0x1302 },
+        // QUIC with an X.509 leaf (format 8).
+        .{ .sni = null, .alpn = "h3", .peer = "LEAF", .quic = true, .app = "TP", .peer_not_after = 9, .suite = 0x1301 },
         .{ .sni = &long_sni, .alpn = &long_alpn, .peer = &long_peer, .peer_scheme = 0x0403, .peer_auth_ms = -2, .peer_not_after = -3, .max_early_data = 0xfedc_ba98, .suite = 0x1303 },
     }) |f| {
         const w = testTicketFields(&buf, f);
@@ -6181,6 +6188,10 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
         w[0] ^= 1;
         try testing.expect(TicketFields.parse(w, cap) == null);
     }
+    // A format after the last one is another's, however like ours the rest reads.
+    const later = testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .suite = 0x1301 });
+    later[0] = TicketFields.format_quic_leaf + 1;
+    try testing.expect(TicketFields.parse(later, cap) == null);
     // A peer longer than the cap is not this server's.
     const too_long: [cap + 1]u8 = @splat('d');
     try testing.expect(TicketFields.parse(testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = &too_long, .suite = 0x1301 }), cap) == null);

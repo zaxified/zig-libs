@@ -233,8 +233,9 @@ pub const Config = struct {
         /// The key `token` replaced, for as long as its tokens are to be taken: a day.
         token_before: ?*const token_mod.Key = null,
         /// For stateless resets. Without one a key is drawn, and after a restart peers find out by
-        /// their timers that their connections are gone. Hosts may share it only if every datagram for
-        /// a living connection reaches its host, or anybody can have it reset (RFC 9000 §21.11).
+        /// their timers that their connections are gone. Endpoints may share it only if every datagram with the
+        /// ID of a living connection reaches the endpoint that has it, whoever sends it: so never with addresses or
+        /// ports of their own, or anybody who sees the ID can have it reset (RFC 9000 §21.11).
         reset: ?*const token_mod.Key = null,
     };
 
@@ -680,11 +681,16 @@ pub const Endpoint = struct {
         }
         if (!handed) if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
         e.counters.unproved_octets_received += e.weight(d);
-        // Without the fixed bit it may be another protocol on this port.
-        if (n == 0 or d.bytes.len < answers.reset_cause or d.bytes[0] & 0x40 == 0) {
+        // Without the fixed bit it may be another protocol on this port, but not where peers were told that they may clear it.
+        if (n == 0 or d.bytes.len < answers.reset_cause or (d.bytes[0] & 0x40 == 0 and !e.cfg.connection.grease)) {
             e.counters.dropped_unknown += 1;
             return null;
         }
+        return e.gone(now, d, dcid, reply);
+    }
+
+    /// Tells the sender that the connection with our ID `dcid` is no more. `d` has `reset_cause` octets or more.
+    fn gone(e: *Endpoint, now: Instant, d: *const connection.Datagram, dcid: []const u8, reply: *[max_reply]u8) ?Outcome {
         if (!e.allowed(&e.resets, now, e.cfg.answers_per_second)) return null;
         var token: [16]u8 = undefined;
         token_mod.reset(&token, e.resetKey(), dcid);
@@ -705,8 +711,13 @@ pub const Endpoint = struct {
             e.counters.unproved_octets_received -= e.weight(d);
             return e.feed(now, i, d);
         };
-        // Nobody new comes in this way, and nobody is answered.
+        // A client that is through sends nothing but Handshake packets until it hears that its server is too (RFC 9002 §6.2.1).
+        // When that server gave up before, silence would cost it its whole idle timeout, and it has the reset token.
+        const named = h.dcid.len != 0 and h.dcid.len == e.cfg.cid_len and d.bytes.len >= answers.reset_cause;
+        // Nobody new comes in this way, and nobody else is answered.
         if (handed) {
+            const p = packet.parse(d.bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease }) catch null;
+            if (e.cfg.server and p != null and p.? == .handshake and named) return e.gone(now, d, h.dcid, reply);
             e.counters.dropped_handed += 1;
             return null;
         }
@@ -753,9 +764,12 @@ pub const Endpoint = struct {
                 }
             },
             // It is addressed to a connection ID that a server made, so the octet means something.
-            .handshake => if (e.otherWorker(h.dcid)) |w| {
-                e.counters.unproved_octets_received -= e.weight(d);
-                return e.handOver(w, d);
+            .handshake => {
+                if (e.otherWorker(h.dcid)) |w| {
+                    e.counters.unproved_octets_received -= e.weight(d);
+                    return e.handOver(w, d);
+                }
+                if (named) return e.gone(now, d, h.dcid, reply);
             },
             else => {},
         }

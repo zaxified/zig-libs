@@ -8,7 +8,7 @@
 
 **Ahead:** feature — Encrypted Client Hello server, RFC 9849: 45 BoGo ECH-Server tests, Go 1.26's ECH client live and replayed (measured 2026-10-22) · feature — offloaded asynchronous CertificateVerify signing for HSM/KMS or a signing thread: BoGo's 49 Async tests through it (measured 2026-10-22) · feature — delegated credentials, RFC 9345: BoGo's DelegatedCredentials server tests (measured 2026-10-22) · feature — sealed connection migration to another process, serialize and deserialize (measured 2026-10-22) · feature — 0-RTT on stateless tickets with a replay guard (measured 2026-10-22) · feature — RFC 8449 record_size_limit: tlsfuzzer test-record-size-limit, every TLS 1.3 case (measured 2026-10-22) · feature — dynamic record sizing with an idle reset (measured 2026-10-22) · feature — the JA4 client fingerprint (measured 2026-10-22)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-25 (1805/1921, 116 eq) · src 6be9a8cf5d584b0a
+**Audit:** review 2026-11-12 · mutation 2026-12-28 (1854/1972, 118 eq) · src 9fdd061b5ed93aed
 
 **Hardening:** fuzz 2026-10-22 (after the grade-1 features, ReleaseSafe driver, 4 jobs: `tlsserver-ech` 1,000,000 runs clean, new — the inner hello rebuilt from a model, every fault refused with its error; `tlsserver-hello` 4,000,000, `tlsserver-server` 160,000 (ECH recordings included), `tlsserver-keyupdate` 400,000 (its model fixed: an empty record no longer refills the budget), `tlsserver-quic` 800,000, `tlsserver-record` 8,000,000, `tlsserver-inbound` 1,200,000, `tlsserver-keys` 400,000, `tlsserver-clientauth` 1,200,000, all clean; earlier: `tlsserver-quic`, 800,000 runs, clean, TLSSERVER_FUZZ: recorded Go QUICClient sessions whole, in pieces, flipped, at a wrong level, cut short; reach 8/8 in 400 seeds; `tlsserver-record`, 12,000,000-run budget, clean, TLSSERVER_FUZZ; 5 planted mutants all caught; `tlsserver-inbound`, 1,200,000 runs, clean, 5 planted mutants caught; `tlsserver-hello`, 4,000,000 runs, clean, 6 planted mutants caught; `tlsserver-server`, 160,000 runs, clean, 5 planted mutants caught) · ct 2026-12-13 (ctgrind, target `load` added: ECDSA key files with the scalar tainted, 13 in-file, all public verdicts and scans; 2026-10-22 target `ech` added: the recorded Go ECH sessions with the ECH private key tainted, 456 in-file contexts all on the decrypted inner hello, none on the key; hs/app/ticket unchanged 28/8/77; earlier the ClientHello to the first flight with the randomness and certificate key tainted, record seal/open per suite with the traffic secret tainted, ticket issue + resumption with the STEK tainted; `hs` 28 / `app` 8 / `ticket` 77 in-file, none a branch on a key — signing/kex verdicts below `tls13`/`p256`/std, AEAD/binder/Finished verdicts, the padding scan and the parse of decrypted tickets and records) · panic 2026-10-28 (independent sweep of every pub entry point: ECH retry-config buffer, `findShare` linear, caller-contract asserts made total or errors; hello 300,000 + server 30,000 driver runs clean after it)
 
@@ -1084,6 +1084,13 @@ Test classes, by area:
   killed, 0 open. The ctgrind source pins moved with the files; the counts are those of before on both CPUs.
 - **Delta mutation 2026-12-25** (the arm64 sizes of `burn.record_aes_burn`): 2 mutants, the old 2.5 KiB in arm64 ReleaseSmall and in arm64
   ReleaseFast; 2 killed by the dead-stack probe, 0 open. The AVX-512 size is computed from the frames and was not run: no machine with it here.
+- **Delta mutation 2026-12-28** (the lines changed since the run of 2026-12-25: `Connection.append`, `prefer_hybrid` in
+  `chooseGroup`, `KeyLog` and its calls, the leaf's `notAfter` in tickets): 51 mutants; 49 killed (4 of them hangs), 2
+  equivalent, 0 open. The first run left 10, and each but two has a test now: `append` without the guard, repeating a slice
+  that is not the last, sealing before the record is full or never (no test had filled a record through `append`; all in
+  the test of sends under the guard), an unreadable `notAfter` read as far off, and formats 8 and 9 of the ticket (the
+  round trip had no QUIC ticket with an X.509 leaf). Equivalent: the reset of `peer_not_after` for a new ClientHello, and
+  its value for a raw public key (it is read only for a connection with an X.509 leaf, and every way to one sets it first).
 
 ## What is deliberately not done
 
@@ -1151,6 +1158,8 @@ records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
+- **The limit of a ticket looks at the leaf alone (2026-12-28).** A ticket for a client certificate ends with the `notAfter` of the leaf; an
+  intermediate of that chain that ends sooner is not looked at, so a resumption can outlive it, by the lifetime of a ticket at most.
 ## Open
 
 - The KeyUpdate path holds only pointers in its own frames (HKDF and record setup burn their own) and is not in the stack probe.

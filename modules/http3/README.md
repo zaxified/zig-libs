@@ -73,6 +73,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
   as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
+- **A change of network** (from Wi-Fi to a cable): `Client.move(null)` takes the HTTP/3 connections, and the requests under way on
+  them, to another socket. Nothing calls it by itself; word of the change has to come from the application.
   If it had not answered any request, the next ones go over TCP for a while. So they do after a 421.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
@@ -290,7 +292,7 @@ threads, who frees what, and what one client can take from the others.
 `stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
-(lost to a socket buffer that was too small), and with `max_memory` `memory_held` (now), `memory_refused`, `memory_closed`. `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
+(lost to a socket buffer that was too small), and with `max_memory` `memory_held` (now, as each worker saw it in its last turn: a quiet one shows what a handler allocated since only when something wakes it), `memory_refused`, `memory_closed`. `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
 
 **Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:
 
@@ -318,7 +320,8 @@ directions whose client may be quiet (gRPC streams); tunnels have no such limit.
 
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
-the start. Whoever has it can end every connection.
+the start. Whoever has it can end every connection. Give each address and port a secret of its own: with one for two servers, whoever sees a connection ID can end that connection by
+way of the other server.
 
 ## In a loop of your own
 

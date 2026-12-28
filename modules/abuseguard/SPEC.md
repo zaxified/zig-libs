@@ -10,7 +10,7 @@
 
 **Audit:** review 2026-11-12 · mutation 2026-12-27 (513/530, 17 eq) · src a590f93d8c75a506
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — abuse counters only (keyword review, 2026-10-07) · panic 2026-10-28 (sweep of every pub entry point: no data-reachable panic; `admit` refuses at `maxInt(u32)` live connections of one key, the server hooks check their context)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — abuse counters only (keyword review, 2026-10-07) · panic 2026-10-28 (sweep of every pub entry point: no data-reachable panic; `admit` refuses at `maxInt(u32)` live connections of one key, the server hooks check their context; 2026-12-28, the keyed store: 300 seeded walks of every call, any options, instants at both ends and allocations that fail, clean)
 
 **Performance:** n/a — its references (fail2ban, a Python daemon; nginx limit_conn, a C directive) are not callable as libraries, so no like-for-like workload exists (2026-10-10)
 

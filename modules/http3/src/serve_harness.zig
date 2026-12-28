@@ -182,8 +182,9 @@ pub const Visit = struct {
     /// gives credit for at a time.
     grease: u32 = 0,
     /// `.ends`: type, a few octets and the FIN. `.goes_on`: the same without the FIN. `.no_type`: the first octet
-    /// of a type of eight, so that the server waits for the rest and can refuse nothing.
-    grease_kind: enum { ends, goes_on, no_type } = .ends,
+    /// of a type of eight, so that the server waits for the rest and can refuse nothing. `.second_control`: not of a reserved
+    /// type, but another control stream, for which the server closes (RFC 9114 section 6.2.1).
+    grease_kind: enum { ends, goes_on, no_type, second_control } = .ends,
     /// How many are open or were. Under the lock.
     greased: u32 = 0,
     /// Octets of all streams that are out, at its last turn. Under the lock.
@@ -356,7 +357,11 @@ const App = struct {
         if (v.greased == v.grease or v.calls[0].end == .open) return false;
         const id = s.carrier.openStream(.uni) catch return false;
         // 0x21 is the first reserved type (RFC 9114 section 6.2.3).
-        const octets = if (v.grease_kind == .no_type) "\xc0" else "\x21grease";
+        const octets: []const u8 = switch (v.grease_kind) {
+            .no_type => "\xc0",
+            .second_control => "\x00",
+            .ends, .goes_on => "\x21grease",
+        };
         const n = s.carrier.write(id, octets) catch |err| std.debug.panic("client: {t}", .{err});
         std.debug.assert(n == octets.len);
         if (v.grease_kind == .ends) s.carrier.finish(id) catch |err| std.debug.panic("client: {t}", .{err});

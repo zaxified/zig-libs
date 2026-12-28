@@ -249,6 +249,50 @@ test "datagrams nobody has read go when the connection is past its allowance" {
     try testing.expectEqual(@as(u64, 0), r.conn.queued().unread);
 }
 
+test "under a ceiling a connection that is over keeps a few of the datagrams nobody has read, whoever closed it, and without one all" {
+    for ([_]enum { client, server }{ .client, .server }) |who| for ([_]bool{ true, false }) |bounded| {
+        const Shared = @import("quic").endpoint.Ceiling.Shared;
+        var shared: Shared = .{};
+        shared.allowance.store(1 << 20, .monotonic);
+        var own: std.atomic.Value(usize) = .init(1000);
+        var r: Rig(StreamsTransport) = undefined;
+        try r.init(.{ .options = .{ .handler = idle, .connect_protocols = &.{"chat"}, .datagrams = .{}, .ceiling = if (bounded) &shared else null, .own = if (bounded) &own else null } });
+        defer r.deinit();
+        // The handler stands: it does not run before the end.
+        r.auto = false;
+        try r.run();
+        const id = try r.request(&chat_fields, false);
+        try r.run();
+        var bytes: [40][1001]u8 = undefined;
+        var list: [40][]const u8 = undefined;
+        for (&bytes, &list, 0..) |*b, *x, i| {
+            b.* = @splat(@intCast(i));
+            b[0] = 0;
+            x.* = b;
+        }
+        // One turn takes what a handler may find waiting; more turns, more of them.
+        for (0..4) |i| {
+            r.h.t(.server).datagrams_in = list[i * 10 ..][0..10];
+            for (0..3) |_| _ = try r.turn();
+        }
+        const full = r.conn.queued().unread;
+        try testing.expect(full >= 30_000);
+        switch (who) {
+            .client => r.h.ses(.client).close(r.h.t(.client), code.no_error),
+            .server => r.conn.close(r.h.t(.server), code.excessive_load),
+        }
+        try r.run();
+        try testing.expect(r.conn.left);
+        if (!bounded) {
+            try testing.expectEqual(full, r.conn.queued().unread);
+            continue;
+        }
+        // Three of 1000 octets and what each costs; the newest.
+        try testing.expectEqual(@as(u64, 3000), r.conn.queued().unread);
+        try testing.expectEqual(@as(u8, 37), r.conn.find(@backingInt(id)).?.dg.?.in.front().?[0]);
+    };
+}
+
 const Hold = struct {
     fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
         const name = req.connect_protocol orelse return find.Origin.answer(req, rw);

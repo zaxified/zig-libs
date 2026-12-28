@@ -506,7 +506,7 @@ test "gone: once for every accepted client, whatever its end is" {
             v.tls = &tls;
         }
         switch (end) {
-            .junk => try forge(s.address(), "", "abcdefgh"),
+            .junk => try forge(s.address(), "", "abcdefghi"),
             .client_closes, .handshake_fails => try c.run(&v),
             .client_drops_request => {
                 calls[0].fields = h.request("GET", "/big");
@@ -543,12 +543,13 @@ fn done(_: void, v: *Visit) bool {
 }
 
 /// One packet that looks like the first of a client and that no key opens, from a socket that never reads.
-fn forge(to: std.Io.net.IpAddress, token: []const u8, id: *const [8]u8) !void {
+fn forge(to: std.Io.net.IpAddress, token: []const u8, id: *const [9]u8) !void {
     var packet: [1200]u8 = @splat(0x5a);
     var n: usize = 0;
-    // Initial of version 1, a destination ID of 8 octets, none of its own, the token, the rest is one packet.
+    // Initial of version 1, a destination ID, none of its own, the token, the rest is one packet. The ID is longer than those
+    // of the server: one as long names, once in 256 times, the other worker, which would get this and drop it.
     const long = [2]u8{ @intCast(0x40 | token.len >> 8), @truncate(token.len) };
-    for ([_][]const u8{ "\xc3\x00\x00\x00\x01\x08", id, "\x00", &long, token }) |x| {
+    for ([_][]const u8{ "\xc3\x00\x00\x00\x01\x09", id, "\x00", &long, token }) |x| {
         @memcpy(packet[n..][0..x.len], x);
         n += x.len;
     }
@@ -812,18 +813,22 @@ test "deinit with an attached worker that nobody drives any more, and one that n
 test "admission: a token of an earlier visit proves nothing, whoever saw it can send it" {
     var gate: Gate = .{};
     defer gate.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = undefined;
+    var sent = false;
+    // After the client is gone: until then its thread writes into the visit, also when an expectation fails.
+    defer if (sent) v.deinit();
     var p: Plain = undefined;
     try p.init(&gate);
     defer p.deinit();
-    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
-    var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .stay = true };
-    defer v.deinit();
+    v = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .stay = true };
+    sent = true;
     try p.client.send(&v);
     try reached(&p.client.token_len, 1);
     gate.mode.store(.refuse, .release);
     const asked = gate.asked.load(.acquire);
     const token = p.client.token[0..p.client.token_len.load(.acquire)];
-    for ([_]*const [8]u8{ "aaaaaaaa", "bbbbbbbb", "cccccccc" }) |id| try forge(p.s.address(), token, id);
+    for ([_]*const [9]u8{ "aaaaaaaaa", "bbbbbbbbb", "ccccccccc" }) |id| try forge(p.s.address(), token, id);
     try reached(&gate.asked, asked + 3);
     try testing.expectEqual(@as(u32, 0), gate.proved.load(.acquire));
     // The client's thread writes into `v` until the visit is over.

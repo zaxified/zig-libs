@@ -74,6 +74,10 @@ pub const max_kept = 4;
 /// handshake as many as TLS takes in one message, if that is more; then the second number.
 pub const crypto_window = 16 * 1024;
 pub const crypto_window_after = 4 * 1024;
+/// The longest closing or draining period. RFC 9000 §10.2 says that three probe timeouts SHOULD pass, but the peer has a say in those:
+/// by its `max_ack_delay`, up to 16.4 s, and by how late it acknowledges. All that time it has our state and a place among the
+/// connections, for nothing. Who sends after it gets a stateless reset.
+pub const closing_most: u64 = 10_000 * std.time.ns_per_ms;
 /// Session tickets a client takes without a word; more cost a glitch each.
 pub const free_tickets = 8;
 /// Connection IDs the peer may retire in one round trip without a word.
@@ -852,6 +856,14 @@ pub const Connection = struct {
         c.tls = null;
     }
 
+    /// The connection is over, and what its handshake would still need is not wanted for the three probe timeouts that it stays: of a
+    /// server with a small certificate 17 KB. Not in the calls that end it, for TLS may be on the stack there. While somebody may
+    /// still read what he is to sign (`signatureRequest`) it stays, until `deinit`.
+    pub fn tlsOver(c: *Connection) void {
+        const t = c.tls orelse return;
+        if (t.signatureRequest() == null) c.releaseTls();
+    }
+
     /// Copies what is asked for after the TLS object has gone.
     pub fn takeFacts(c: *Connection, t: *const handshake.Handshake) error{OutOfMemory}!void {
         const parts = [3][]const u8{ t.alpn() orelse "", t.serverName() orelse "", t.peerCertificate() orelse "" };
@@ -1041,10 +1053,10 @@ pub const Connection = struct {
         c.datagram_blocked = false;
     }
 
-    /// The closing or draining period: three PTO (RFC 9000 §10.2) from the first call that has a
-    /// time, whether a close could be sent then or not.
+    /// The closing or draining period: three PTO (RFC 9000 §10.2), `closing_most` at most, from the first
+    /// call that has a time, whether a close could be sent then or not.
     pub fn closingClock(c: *Connection) void {
-        if (c.over_at == null) c.over_at = c.now +| 3 * c.recovery.probeTimeout();
+        if (c.over_at == null) c.over_at = c.now +| @min(3 *| c.recovery.probeTimeout(), closing_most);
     }
 
     /// The peer has closed, or lost its state: nothing is sent any more. `why` is null when we had
@@ -1328,7 +1340,7 @@ pub const Connection = struct {
 
     // ── facts ───────────────────────────────────────────────────────────────
 
-    /// The application protocol; empty until known. At a client with 0-RTT that of the session it
+    /// The application protocol; empty until known, and when the connection was over before `connected`. At a client with 0-RTT that of the session it
     /// resumes, until `connected`; the server may have chosen another, and refused the 0-RTT. The slice
     /// is valid until the next call; from `connected` on, until `deinit`.
     pub fn alpn(c: *const Connection) []const u8 {

@@ -145,7 +145,7 @@ pub const HttpsAnswer = https_records.Answer;
 
 /// What `Client.move` can say.
 pub const MoveError = error{
-    /// The client is being deinitialised.
+    /// The client is being deinitialised, or an error of its socket has ended a worker.
     Closing,
     AccessDenied,
     AddressInUse,
@@ -764,7 +764,12 @@ const Trip = struct {
         {
             defer _ = c.waiting.fetchSub(1, .monotonic);
             _ = x.refs.fetchAdd(1, .monotonic);
-            if (!x.submit(c.engine.user.mailbox(x.route.key))) return error.ConnectionClosed;
+            if (!x.submit(c.engine.user.mailbox(x.route.key))) {
+                if (c.closing.load(.seq_cst)) return error.ConnectionClosed;
+                // An error has ended the client's workers: there is no HTTP/3 any more.
+                if (c.options.mode == .discover) t.broke(x, .failed);
+                return .{ .elsewhere = error.ConnectionClosed };
+            }
             if (try t.toBeSent(x)) |a| return a;
         }
         if (x.has_body and !x.tunnel) try t.feed(x);

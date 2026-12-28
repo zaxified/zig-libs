@@ -165,7 +165,9 @@ know that its address changed. A new way that does not answer is given up and th
 (`Notice.migrated` with `proved` false), while connections made meanwhile are on the new socket until you move again.
 The old socket is read until no connection needs it, then closed (one of yours is only let go). A move while two
 sockets are open drops one of them: the current one if nothing was proved on it, else the older one, whose
-connections that cannot leave are closed. A group with several workers on one port refuses (`SharedPort`).
+connections that cannot leave are closed. That is also the end of a connection that a client of yours opened at the socket
+that goes: it knows no other address. A group with several workers on one port refuses (`SharedPort`), and a socket on every
+address may not have the port of another one here (`InvalidSocket`).
 
 After the first move `Wait.fds[0]` is another descriptor (an `epoll` instance that holds the sockets): a loop of your
 own takes it from each turn's answer.
@@ -251,7 +253,8 @@ that thread call `stop`: then there is only that thread to wait for.
   getting its share of all new clients, and nobody would answer them. `wait`
   returns the error.
 
-A framework with an event loop of its own takes `quic.Endpoint` alone.
+A framework with an event loop of its own drives the workers with `Group.turn`
+(above), or takes `quic.Endpoint` alone and brings the sockets itself.
 
 Provenance: written from `socket(7)`, `udp(7)`, `ip(7)`, `ipv6(7)` and the
 kernel's documentation of socket filters; the protocol is `quic`'s. quic-go

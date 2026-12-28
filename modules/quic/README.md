@@ -4,8 +4,8 @@ QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), 9001, 9002), client an
 with many connections behind one UDP socket. Datagrams and time go in, datagrams, one deadline and events come out. Version 1
 and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)). Its parts, one connection and down to the wire codecs, can be used alone.
 
-**Status:** a server follows a client whose address changes, and proves the new one (RFC 9000 §8.2, §9). A client here does not
-move by its own will. A client behind a NAT that forgets it early needs `Config.keep_alive_ms`: until it speaks, a server
+**Status:** a server follows a client whose address changes, and proves the new one (RFC 9000 §8.2, §9). A client moves by its
+own will with `Connection.migrate` ("Migration" below). A client behind a NAT that forgets it early needs `Config.keep_alive_ms`: until it speaks, a server
 cannot reach it at its new address. A connection finds out how large datagrams may be, from 1200 octets up to `Config.max_datagram`
 (1452): **the socket must not fragment** (`IP_MTU_DISCOVER`; `udpio` does it by default), or set that to 1200. The socket itself is
 the caller's, or that of a driver.

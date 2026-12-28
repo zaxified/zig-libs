@@ -2794,3 +2794,50 @@ test "Limiter: two keys whose stored hashes collide keep a bucket each" {
     try testing.expect(!l.allowAt(a, 0).allowed);
     try testing.expect(!l.allowAt(b, 0).allowed);
 }
+
+test "sweep: the store under any keys, costs, instants, reconfigurations and failing allocations" {
+    for (0..300) |seed| {
+        errdefer std.debug.print("ratelimit sweep seed {d}\n", .{seed});
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        const rates = [_]f64{ std.math.floatTrueMin(f64), 1e-9, 1, 1e9, std.math.floatMax(f64) };
+        const bursts = [_]u32{ 1, 2, std.math.maxInt(u32) };
+        var l: Limiter = .init(failing.allocator(), .{
+            .rate_per_s = rates[r.uintLessThan(usize, rates.len)],
+            .burst = bursts[r.uintLessThan(usize, bursts.len)],
+            .max_keys = ([_]usize{ 1, 2, 7, 64 })[r.uintLessThan(usize, 4)],
+            .max_key_len = ([_]usize{ 1, 8, 128 })[r.uintLessThan(usize, 3)],
+            .ttl_ms = ([_]u64{ 0, 1, std.math.maxInt(u64) })[r.uintLessThan(usize, 3)],
+            .key = .forwarded_ip,
+        });
+        defer l.deinit();
+        var now: u64 = 0;
+        var buf: [256]u8 = undefined;
+        for (0..300) |_| {
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = failing.alloc_index + r.uintLessThan(usize, 3);
+            if (r.uintLessThan(u8, 20) == 0) failing.fail_index = std.math.maxInt(usize);
+            // `now` never goes back.
+            now +|= switch (r.uintLessThan(u8, 6)) {
+                0 => r.int(u64) >> r.uintLessThan(u6, 40),
+                1 => std.time.ns_per_s,
+                else => 0,
+            };
+            r.bytes(&buf);
+            const key = buf[0..([_]usize{ 0, 1, 8, 16, 129, 256 })[r.uintLessThan(usize, 6)]];
+            if (key.len != 0) key[0] = r.uintLessThan(u8, 12);
+            if (key.len > 1) @memset(key[1..], 0);
+            const n: u32 = if (r.boolean()) r.int(u32) else r.uintLessThan(u32, 4);
+            switch (r.uintLessThan(u8, 5)) {
+                0, 1, 2 => _ = l.allowNAt(key, n, now),
+                3 => l.setConfigAt(
+                    if (r.boolean()) null else rates[r.uintLessThan(usize, rates.len)],
+                    if (r.boolean()) null else bursts[r.uintLessThan(usize, bursts.len)],
+                    now,
+                ),
+                else => _ = l.currentConfig(),
+            }
+            try testing.expect(l.keyCount() <= l.options.max_keys);
+        }
+    }
+}

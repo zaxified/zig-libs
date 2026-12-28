@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MIT
 
 //! The `cmp_*` rows of `zig build bench-quic`: `quic` with `quic-crypto` beside
-//! quinn-proto with rustls (aws-lc-rs). `tools/peers.sh` builds the other side
-//! (`rust_bench/`); without it these rows are skipped.
+//! quinn-proto with rustls (aws-lc-rs), the reference, and ngtcp2 over AWS-LC,
+//! the second implementation in the field (`/fast` is ours over the faster of
+//! the two). `tools/peers.sh` builds both (`rust_bench/`, `c_bench/`); without
+//! quinn-proto these rows are skipped, without ngtcp2 they have no `alt`.
 //!
-//! Both sides: two connections in one thread joined by a buffer, no sockets,
+//! All sides: two connections in one thread joined by a buffer, no sockets,
 //! time an argument. A turn lets the server, then the client, send all it may
 //! (batches of 16 datagrams), hands each datagram to the peer, then moves the
 //! clock 100 us and fires what is due. TLS_AES_128_GCM_SHA256, X25519, the
 //! ECDSA P-256 test certificate of `tlsserver`, verified by the client, no
 //! resumption, no tickets; stream window 1 MiB and connection window 4 MiB,
 //! fixed; 100 bidirectional streams; CUBIC with pacing; an ACK for every second
-//! ack-eliciting packet, max_ack_delay 25 ms. Plaintext is copied in by the
-//! write on both sides and read in place.
+//! ack-eliciting packet, max_ack_delay 25 ms, QUIC version 1. Plaintext is
+//! copied in by the write on every side and read in place.
 //!
 //! Workloads, an operation and its `count`: `cmp_bulk` one unidirectional
 //! stream of 16 MiB (octets); `cmp_req1k`, `cmp_req64k` 1000 requests of 100
@@ -31,6 +33,18 @@
 //!     quinn-proto is told the size and its search is off.
 //!   - quinn-proto's windows are fixed; ours are set equal to their limits.
 //!   - rustls draws from aws-lc's generator; ours from a seeded one.
+//!
+//! The same between ours and ngtcp2:
+//!   - ngtcp2 keeps no copy of what is sent: the program holds each stream's
+//!     ring of the stream window, copies into it (the `write` of the others)
+//!     and frees it on acknowledgement; it also picks the streams of each
+//!     datagram (in the order of its table).
+//!   - ngtcp2 is told the datagram size (no probing, no shaping); it issues
+//!     spare connection IDs and reset tokens; it has no endpoint here, the
+//!     program makes the server from the first datagram.
+//!   - ngtcp2 paces a burst of at most its send quantum a turn
+//!     (`update_pkt_tx_time`), tests ECN, and draws from AWS-LC's generator.
+//!   - AEAD and header protection are AWS-LC's there as on the quinn side.
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -39,6 +53,7 @@ const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 
 const exe = ".interop-peers/quic/target/release/quic-rust-bench";
+const ngtcp2_exe = ".interop-peers/quic/ngtcp2_bench";
 
 const stream_window = 1 << 20;
 const conn_window = 4 << 20;
@@ -451,12 +466,22 @@ fn stat(io: std.Io, arena: std.mem.Allocator, gpa: std.mem.Allocator, ctx: *Ctx,
     try w.print("struct_connection\t{d}\n", .{@sizeOf(quic.Connection)});
     p.deinit();
 
-    const res = try std.process.run(arena, io, .{ .argv = &.{ exe, ".", "stat" }, .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } } });
+    try foreignStat(io, arena, exe, "name, quinn-proto", w);
+    if (exists(io, ngtcp2_exe)) try foreignStat(io, arena, ngtcp2_exe, "name, datagrams, count; ngtcp2", w);
+}
+
+fn foreignStat(io: std.Io, arena: std.mem.Allocator, program: []const u8, title: []const u8, w: *std.Io.Writer) !void {
+    const res = try std.process.run(arena, io, .{ .argv = &.{ program, ".", "stat" }, .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } } });
     if (res.term != .exited or res.term.exited != 0) {
-        std.debug.print("bench-quic: stat of the other side failed:\n{s}\n", .{res.stderr});
+        std.debug.print("bench-quic: stat of {s} failed:\n{s}\n", .{ program, res.stderr });
         return error.ForeignFailed;
     }
-    try w.print("stat (name, quinn-proto)\n{s}", .{res.stdout});
+    try w.print("stat ({s})\n{s}", .{ title, res.stdout });
+}
+
+fn exists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
 }
 
 /// The `cmp_*` rows that `filters` select. `BENCH_STAT=1` adds `stat`.
@@ -464,19 +489,22 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, gpa: std.mem.Allocator, filters
     var any = false;
     for (names) |n| any = any or bench.selected(n[0], filters);
     if (!any) return;
-    std.Io.Dir.cwd().access(io, exe, .{}) catch {
+    if (!exists(io, exe)) {
         try w.print("cmp_*: skipped, {s} is not built (run modules/quic/tools/peers.sh)\n", .{exe});
         return;
-    };
+    }
+    const with_ngtcp2 = exists(io, ngtcp2_exe);
+    if (!with_ngtcp2) try w.print("cmp_*: no alt side, {s} is not built (run modules/quic/tools/peers.sh)\n", .{ngtcp2_exe});
     var ctx: Ctx = .{ .shared = try Shared.create(arena) };
     const Work = bench.Work(Op);
     var works: [names.len]Work = undefined;
     for (names, 0..) |n, i| {
-        works[i] = .{ .name = n[0], .op = n[1], .ref = n[0] };
+        works[i] = .{ .name = n[0], .op = n[1], .ref = n[0], .alt = if (with_ngtcp2) n[0] else null, .alt_exe = 1 };
         if (bench.selected(n[0], filters)) ctx.pairs[i] = try prepare(gpa, ctx.shared, n[1]);
     }
-    const s = try bench.drive(io, arena, .{ .name = "bench-quic", .exes = &.{exe}, .abs = ".", .filters = filters, .rounds = rounds }, &ctx, once, &works, w);
+    const s = try bench.drive(io, arena, .{ .name = "bench-quic", .exes = &.{ exe, ngtcp2_exe }, .abs = ".", .filters = filters, .rounds = rounds }, &ctx, once, &works, w);
     try w.print("reference: {s}\nworst ours/quinn-proto = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
+    if (s.worst_fast) |fast| try w.print("alt: {s}\nworst ours/fastest = {d:.3}\n", .{ std.mem.trimEnd(u8, s.alt_banner, "\n"), fast });
     if (with_stat) try stat(io, arena, gpa, &ctx, w);
     try w.flush();
 }

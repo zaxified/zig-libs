@@ -869,6 +869,51 @@ test "a body handed over whole is not what comes back with the connection, one t
     }
 }
 
+test "ceiling: the place of a body grows by what is free, not to twice its size at once" {
+    const Case = struct { free: u64, collected: bool = true, most: usize };
+    const body: [2000]u8 = @splat('b');
+    inline for (both) |T| for ([_]Case{
+        .{ .free = 0, .most = 8 },
+        .{ .free = 0, .collected = false, .most = 8 },
+        // A quarter of what is free: 10 000 octets, which is less than an eighth of it only from 80 000 on.
+        .{ .free = 40_000, .most = 4 },
+        .{ .free = plenty, .most = 1 },
+    }) |case| {
+        var x: Stand = .{};
+        var o = x.options();
+        if (!case.collected) {
+            o.stream_request = always;
+            o.max_unread_stream = 1 << 20;
+            o.max_unread = 1 << 20;
+        }
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = o });
+        defer r.deinit();
+        still(&r);
+        x.free(case.free);
+        const id = try r.request(&postTo("/read"), false);
+        var slack: usize = 0;
+        var moves: usize = 0;
+        var place: usize = 0;
+        for (0..100) |_| {
+            try r.send(id, &body, false);
+            try r.run();
+            const list = &r.conn.jobs.getPtr(@backingInt(id)).?.body;
+            if (list.capacity != place) moves += 1;
+            place = list.capacity;
+            if (list.items.len >= 40_000) slack = @max(slack, (place - list.items.len) * 1000 / list.items.len);
+        }
+        const list = &r.conn.jobs.getPtr(@backingInt(id)).?.body;
+        try testing.expectEqual(@as(usize, 200_000), list.items.len);
+        try testing.expect(slack <= 1000 / case.most);
+        // Nor is it copied for every piece.
+        try testing.expect(moves <= 40);
+        try r.send(id, "", true);
+        try done(&r, &x);
+        try testing.expect(x.read == 200_000 and x.right and !x.failed);
+    };
+}
+
 test "a request that ends early: without a ceiling its handler reads what came, and a body that was collected it reads whole" {
     const body: [40_000]u8 = @splat('b');
     inline for (both) |T| for ([_]bool{ false, true }) |collected| {

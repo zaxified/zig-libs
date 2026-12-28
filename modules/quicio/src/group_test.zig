@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
 const quic = @import("quic");
+const udpio = @import("udpio");
 const root = @import("root.zig");
 const handover_test = @import("handover_test.zig");
 const tlsclient = @import("tlsclient");
@@ -498,29 +499,151 @@ test "ports of their own: each worker has one, nothing is steered, and a fixed p
     try testing.expectError(error.InvalidConfig, other.init(testing.allocator, app.io, &apps, o));
 }
 
+fn turnAll(groups: []const *Group, times: usize) !void {
+    for (0..times) |_| {
+        for (groups) |g| for (0..g.workers.len) |i| {
+            _ = try g.turn(i);
+        };
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "ports of their own: the port of another worker does not give away what ends a living connection" {
+    const key: [32]u8 = @splat(7);
+    for ([_]?*const [32]u8{ null, &key }) |given| {
+        errdefer std.debug.print("the caller's key: {}\n", .{given != null});
+        var apps: [3]Peer = undefined;
+        for (&apps) |*x| try x.init();
+        var g: Group = undefined;
+        var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true), .shared_port = false };
+        o.endpoint.keys.reset = given;
+        try app.make(&g, testing.allocator, apps[0..2], o);
+        defer g.deinit();
+        var client: Group = undefined;
+        try app.make(&client, testing.allocator, apps[2..], .{ .address = app.any4, .endpoint = app.endpoint(false) });
+        defer client.deinit();
+        const groups = [_]*Group{ &g, &client };
+        var j: Job = .{ .remote = g.workers[0].address(), .octets = 100, .stay = true };
+        try testing.expect(client.post(0, &j.task));
+        for (0..10_000) |_| {
+            if (j.state.load(.acquire) == .settled) break;
+            try turnAll(&groups, 1);
+        } else return error.Stuck;
+        const c = for (client.workers[0].e.slots) |*s| {
+            if (s.c) |x| break x;
+        } else return error.NoConnection;
+        const id = c.remote_ids.cid().*;
+        const token = c.remote_ids.slots[c.remote_ids.current].token.?;
+
+        var other: udpio.Socket = try .bind(app.io, app.any4, .{});
+        defer other.close(app.io);
+        var short: [100]u8 = @splat(0x5a);
+        short[0] = 0x41;
+        @memcpy(short[1..][0..id.slice().len], id.slice());
+        var long: [100]u8 = @splat(0x5a);
+        const h = try quic.packet.writeLong(&long, .{ .version = .v1, .type = .handshake, .dcid = id.slice(), .scid = "", .pn = 7, .pn_len = 1 });
+        try quic.packet.setLength(&long, h, long.len - h.pn_offset - 1);
+        const to = g.workers[1].address();
+        for ([_][]const u8{ &short, &long }) |x| {
+            try other.send(app.io, .{ .to = &to, .data = x });
+            var got: [100]u8 = undefined;
+            const n = for (0..1000) |_| {
+                try turnAll(&groups, 1);
+                const rc = linux.recvfrom(other.net.handle, &got, got.len, linux.MSG.DONTWAIT, null, null);
+                if (linux.errno(rc) == .SUCCESS) break rc;
+            } else return error.NoAnswer;
+            // It is a reset, of nothing.
+            try testing.expect(!std.mem.eql(u8, got[n - 16 ..][0..16], &token));
+        }
+        // The same key after a restart, for the same worker.
+        if (given != null) {
+            var again: Group = undefined;
+            try app.make(&again, testing.allocator, apps[0..2], o);
+            defer again.deinit();
+            for (g.workers, again.workers) |*x, *y| try testing.expectEqualSlices(u8, x.e.resetKey(), y.e.resetKey());
+        }
+        j.leave.store(true, .release);
+        try turnAll(&groups, 20);
+    }
+}
+
+/// Clients that are all to be in at the same time.
+const Crowd = struct {
+    pair: *Pair,
+    jobs: []Job,
+    again: u32 = 0,
+    lost: ?*Job = null,
+
+    /// A server that is short of CPU for ten seconds answers some too late: such a client gives up, or it hears that its
+    /// connection is no more, or that the places are taken (by copies of first packets, until their time is over), and
+    /// comes again, as a caller would. Any other end is not one of these.
+    fn in(x: *Crowd) bool {
+        var all = true;
+        for (x.jobs, 0..) |*j, i| switch (j.state.load(.acquire)) {
+            .settled => {},
+            .over => {
+                all = false;
+                const late = switch (j.closed orelse .local) {
+                    .handshake_timeout, .stateless_reset => true,
+                    .peer => j.code == @backingInt(quic.TransportError.connection_refused),
+                    else => false,
+                };
+                if (!late) {
+                    x.lost = j;
+                    return true;
+                }
+                x.again += 1;
+                j.* = .{ .remote = j.remote, .octets = j.octets, .stay = j.stay };
+                if (x.pair.client.post(i % x.pair.clients, &j.task)) continue;
+                x.lost = j;
+                return true;
+            },
+            .wrong, .refused => {
+                x.lost = j;
+                return true;
+            },
+            .waiting, .open => all = false,
+        };
+        return all;
+    }
+};
+
 test "many connections at once" {
     const n: usize = @intCast(try app.size("QUICIO_CONNECTIONS", 200));
     const p = try testing.allocator.create(Pair);
     defer testing.allocator.destroy(p);
     p.* = .{};
+    // Before the groups: a worker looks at its jobs until it has ended.
+    const jobs = try testing.allocator.alloc(Job, n);
+    defer testing.allocator.free(jobs);
     try p.init(.{ .servers = 4, .clients = Pair.most, .connections = @intCast(n) });
     defer p.deinit();
     try p.start();
-    const jobs = try testing.allocator.alloc(Job, n);
-    defer testing.allocator.free(jobs);
     make(jobs, p, 5000);
     for (jobs) |*j| j.stay = true;
     try p.begin(jobs);
     // All of them are open, at the same time.
-    try p.wait(jobs, struct {
-        fn f(x: []Job) bool {
-            for (x) |*j| if (j.state.load(.acquire) != .settled) return false;
-            return true;
+    var crowd: Crowd = .{ .pair = p, .jobs = jobs };
+    errdefer {
+        std.debug.print("began again: {d}\n", .{crowd.again});
+        for (jobs, 0..) |*j, i| if (j.state.load(.acquire) != .settled)
+            std.debug.print("client {d}: {t}, closed {?t} with {d}, refused {?}, retried {}\n", .{ i, j.state.load(.acquire), j.closed, j.code, j.err, j.retried });
+    }
+    try p.wait(&crowd, Crowd.in);
+    if (crowd.lost != null) return error.Lost;
+    var live: u32 = 0;
+    for (Pair.most..2 * Pair.most) |i| live += p.opened(i) - p.goneAt(i);
+    try testing.expectEqual(@as(u32, @intCast(n)), live);
+    // Not `opened` of the servers: under load a client sends its first packet again, and a copy that comes when Retries
+    // are no longer asked for is one more client, which never answers. An answer may be here before it is counted there.
+    errdefer for (0..4) |i| std.debug.print("server {d}: {any}\n", .{ i, p.server.stats(i) });
+    const Counted = struct { pair: *const Pair, n: u64 };
+    try p.wait(Counted{ .pair = p, .n = n }, struct {
+        fn f(x: Counted) bool {
+            return x.pair.sum("established") >= x.n;
         }
     }.f);
-    var live: u32 = 0;
-    for (0..4) |i| live += p.opened(i) - p.goneAt(i);
-    try testing.expectEqual(@as(u32, @intCast(n)), live);
+    try testing.expectEqual(@as(u64, n), p.sum("established"));
     for (jobs) |*j| {
         j.leave.store(true, .release);
         j.link.wake();

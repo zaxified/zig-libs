@@ -9,6 +9,24 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   until the test has handed its request over (a race of the test).
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests added for guards of the server side that
   no test noticed the removal of (delta mutation).
+- **2026-12-28** — **SECURITY, Fix (server, HTTP/2, `h2_server.Options.priorities` with a dispatcher): a client could make a handler
+  spin.** An urgent response without room and a less urgent one behind it: each time the first asked for room and got none,
+  it woke all who wait, itself too, and asked again, some 200,000 times a second for as long as the client gave nothing
+  (`Dispatcher.stall_timeout_ms`). One core for each such connection, for one request more; and `Waits.starved` counted each
+  round, so whoever watches it took a silent client for one that takes its response. Off by default.
+- **2026-12-28** — **BEHAVIOURAL, Fix (server, HTTP/2 and HTTP/3): a CONNECT that was answered with a 2xx is a tunnel, and no
+  limit of a request's body holds for it any more** (`allow_connect`, `Server.Options.h2_allow_connect`). It died after
+  `max_body_bytes`, 1 MiB by default, or after 60 s without an octet of the client (`Dispatcher.stall_timeout_ms`, handlers
+  on threads), and with a `body_rate` as soon as it was quiet; its unread octets counted for `max_unread`. A CONNECT with
+  `:protocol` (WebSocket) had none of this, nor has one over HTTP/1.1. Until the 2xx is out, and with any other answer, it
+  is a request with a body as before. **Nothing but the PING after a read timeout bounds a quiet CONNECT tunnel now: a
+  handler that wants a bound has to set it itself.** Trailers on such a tunnel are malformed (RFC 9113 §8.5).
+- **2026-12-28** — **Fix (server, HTTP/2, `h2_server.Options.waits`; new since the last release): a tunnel whose handler
+  waits for its client is not `Waits.State.body`.** A caller that ends connections by that flag ended every quiet
+  WebSocket.
+- **2026-12-28** — **Fix (server, HTTP/2): a handler that reads its body after its response was given up fails at once.** A write that
+  was canceled, or found no credit for `stall_timeout_ms`, ends the stream; the handler's next read waited for octets that
+  could not come any more, with `Dispatcher.io` until the connection ended.
 - **2026-12-27** — **BUG FIX (`ProxyHandler`): a response that is a head and nothing else ends with that head, also while the request is still on its way.** The head was sent ahead and its end in an empty DATA frame after it, so a gRPC client got `Internal` in place of the status of a server that answers before it has the request (`Unimplemented`). New since the last release. ADDED: `h2_upstream.Pool.headIsAll`.
 - **2026-12-27** — **SECURITY (server, HTTP/2; new since the last release, with `Limits.body_rate`): the end of a DATA frame
   of a stream the server has reset no longer counts against the next stream.** The octets of a frame that was not whole

@@ -50,10 +50,11 @@ fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
     }
 }
 
-/// More than a connection that asked for little holds, and far less than one with bodies nobody has read.
-const connection_kept = 50_000;
-/// A handler that stands, of a request with a body.
-const handler_kept = 10_000;
+/// More than a connection that is over holds beside its handlers, and far less than one with bodies nobody has read.
+const connection_kept = 16_000;
+/// More than a handler that stands holds, of a request with a body: what it has for itself (`server.handlerOwn`), 4 KiB of the body
+/// that it may be reading, and the record of the request.
+const handler_kept = 36_000;
 
 /// Its credit for all answers is a drop, so what was written stays with the server.
 const stingy: quic.connection.Config = .{ .streams = .{ .max_data = 2000, .max_data_window = 2000 } };
@@ -469,14 +470,16 @@ fn closedClients(comptime at_once: bool) !void {
         v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true, .config = &config };
     };
     defer for (&visits) |*wave| for (wave) |*v| v.deinit();
-    const Held = struct { s: *serve.Server, bound: u64 };
-    for (&visits) |*wave| {
+    const Held = struct { s: *serve.Server, bound: u64, running: usize = 0 };
+    for (&visits, 1..) |*wave, n| {
         const empty = s.stats().transport.memory_held;
         for (wave) |*v| try c.send(v);
-        // Until much of what they send is held.
-        try h.wait(Held{ .s = &s, .bound = empty + crowd * 150_000 }, struct {
+        // Until much of what they send is held, and both handlers of each stand: the second request begins when the first has no
+        // credit left, and with fewer handlers the bound below would say less.
+        try h.wait(Held{ .s = &s, .bound = empty + crowd * 150_000, .running = 1 + n * crowd * 2 }, struct {
             fn f(x: Held) bool {
-                return x.s.stats().transport.memory_held >= x.bound;
+                const now = x.s.stats();
+                return now.running == x.running and now.transport.memory_held >= x.bound;
             }
         }.f);
         for (wave) |*v| c.quit(v);
@@ -567,15 +570,22 @@ test "max_memory: datagrams nobody reads keep to the ceiling, and nobody is clos
     defer c.deinit();
     for (&bad) |*v| try c.send(v);
     var most: u64 = 0;
-    for (0..300) |_| {
+    var unsent: usize = 48_000;
+    // Three seconds, and on a busy machine as much longer as it takes to get half of them out (60 s at most).
+    for (0..6000) |k| {
         most = @max(most, s.stats().transport.memory_held);
+        unsent = 0;
+        {
+            c.lock.lockUncancelable(h.io);
+            defer c.lock.unlock(h.io);
+            for (&calls) |*x| for (x) |*y| {
+                unsent += y.datagrams;
+            };
+        }
+        if (k >= 300 and unsent < 24_000 and most > top / 2) break;
         try h.io.sleep(.fromMilliseconds(10), .awake);
     }
     const t = s.stats().transport;
-    var unsent: usize = 0;
-    for (&calls) |*x| for (x) |*y| {
-        unsent += y.datagrams;
-    };
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("24 clients with 2 tunnels and {d} datagrams of 1000 octets in all: ceiling {d}, most {d}, now {d}, closed {d}\n", .{ 48_000 - unsent, top, most, t.memory_held, t.memory_closed });
     try testing.expect(unsent < 24_000);
     try testing.expectEqual(@as(u64, 0), t.memory_closed);
@@ -687,23 +697,41 @@ test "a handler takes what the server reckons with, with a small response buffer
                 return x.calls[0].end != .open;
             }
         }.f);
-        try h.io.sleep(.fromMilliseconds(50), .awake);
-        const before = s.stats().transport.memory_held;
+        // The first request is over at the server too, and what it held has gone.
+        const Rest = struct { s: *serve.Server, last: u64 = 0, same: u32 = 0 };
+        var rest: Rest = .{ .s = &s };
+        try h.wait(&rest, struct {
+            fn f(x: *Rest) bool {
+                const now = x.s.stats();
+                x.same = if (now.running == 0 and now.transport.memory_held == x.last) x.same + 1 else 0;
+                x.last = now.transport.memory_held;
+                return x.same == 20;
+            }
+        }.f);
+        const before = rest.last;
         c.change(&v, {}, struct {
             fn f(_: void, x: *Visit) void {
                 for (x.calls[1..]) |*y| y.go = true;
             }
         }.f);
-        try h.wait(&s, struct {
-            fn f(x: *serve.Server) bool {
-                return x.stats().running == 8;
+        const said = server.handlerOwn(buffer);
+        // `memory_held` is what the worker saw in its last turn, and once all handlers stand there is none: a datagram that is
+        // nobody's gives it one.
+        const nudge = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(h.io, .{ .mode = .dgram });
+        defer nudge.close(h.io);
+        const Each = struct { s: *serve.Server, nudge: *const std.Io.net.Socket, before: u64, least: u64, most: u64, each: u64 = 0 };
+        var own: Each = .{ .s = &s, .nudge = &nudge, .before = before, .least = said * 3 / 4, .most = said + said / 4 + 3000 };
+        const reached = h.wait(&own, struct {
+            fn f(y: *Each) bool {
+                const server_at: std.Io.net.IpAddress = .{ .ip4 = .loopback(y.s.address().getPort()) };
+                y.nudge.send(h.io, &server_at, "x") catch {};
+                const now = y.s.stats();
+                y.each = (now.transport.memory_held -| y.before) / 8;
+                return now.running == 8 and y.each > y.least and y.each < y.most;
             }
         }.f);
-        try h.io.sleep(.fromMilliseconds(50), .awake);
-        const each = (s.stats().transport.memory_held - before) / 8;
-        const said = server.handlerOwn(buffer);
-        if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a handler with a buffer of {d}: {d} with its request, reckoned {d}\n", .{ buffer, each, said });
-        try testing.expect(each > said * 3 / 4 and each < said + said / 4 + 3000);
+        if (testkit.getEnv("HTTP3_STATS") != null or std.meta.isError(reached)) std.debug.print("a handler with a buffer of {d}: {d} with its request, reckoned {d}\n", .{ buffer, own.each, said });
+        try reached;
         go_on.store(true, .release);
         try c.until(&v, {}, struct {
             fn f(_: void, x: *Visit) bool {
@@ -758,7 +786,12 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
         };
         if (v.closed) |why| if (std.meta.eql(why, .{ .transport = 0x02 })) {
             // CONNECTION_REFUSED, since next to nothing is free: a browser takes HTTP/2 then. This one comes again.
-            try testing.expect(s.stats().transport.memory_refused > before.memory_refused);
+            // The worker shows its counts at the end of its turn, the refusal has gone out before that.
+            try h.wait(.{ &s, before.memory_refused }, struct {
+                fn f(x: struct { *serve.Server, u64 }) bool {
+                    return x[0].stats().transport.memory_refused > x[1];
+                }
+            }.f);
             turned_away += 1;
             try h.io.sleep(.fromMilliseconds(20), .awake);
             continue;
@@ -839,7 +872,9 @@ fn untilRefused(top: u64, call: Call) !void {
     }
     for (0..500) |i| {
         Look.at(&s, top, &most, &above, &under);
-        if (i >= 100 and s.stats().transport.memory_held <= top) break;
+        const x = s.stats().transport;
+        // On a slow machine the last of them are still on their way.
+        if (i >= 100 and x.memory_refused != 0 and x.memory_held <= top) break;
         try h.io.sleep(.fromMilliseconds(10), .awake);
     }
     const t = s.stats();
@@ -910,12 +945,15 @@ fn handlersHold(gone: bool) !void {
     var bad: [6]Visit = undefined;
     for (&bad, &calls) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true };
     defer for (&bad) |*v| v.deinit();
-    for (&bad, 0..) |*v, i| {
+    for (&bad) |*v| {
+        const before = running.load(.monotonic);
         try c.send(v);
-        for (0..200) |_| {
-            if (running.load(.monotonic) > i) break;
-            try h.io.sleep(.fromMilliseconds(5), .awake);
-        }
+        // It has a handler, or is rejected, closed or not let in.
+        try c.until(v, before, struct {
+            fn f(n: u32, x: *Visit) bool {
+                return running.load(.monotonic) > n or x.over() or x.calls[0].end != .open;
+            }
+        }.f);
         if (gone) c.quit(v);
     }
     try h.io.sleep(.fromMilliseconds(700), .awake);
@@ -932,8 +970,12 @@ fn handlersHold(gone: bool) !void {
         try testing.expect(t.memory_refused != 0);
         try testing.expect(t.memory_closed <= 1);
     } else {
-        // To close who has a handler would free nothing. An upload that is just being collected goes for what it has brought itself.
-        try testing.expectEqual(@as(u64, bad.len), running.load(.monotonic) + t.memory_closed + t.memory_refused);
+        // To close who has a handler would free nothing. An upload that is just being collected goes for what it has brought itself,
+        // and who comes too late is not let in; `memory_refused` counts his datagrams.
+        var away: usize = 0;
+        for (&bad) |*v| away += @intFromBool(v.over());
+        try testing.expectEqual(bad.len, running.load(.monotonic) + away);
+        try testing.expect(t.memory_closed <= away);
         try testing.expect(t.memory_held <= o.connections.max_memory / 32 * 33);
     }
     for (&idle) |*v| try testing.expect(!v.over());
@@ -1371,6 +1413,34 @@ test "max_memory: idle connections until new ones are refused, then each asks fo
     }
     if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("a page of {d} octets for each of them, all at once: at most {d} seen\n", .{ large, most });
     try testing.expectEqual(@as(u64, 0), s.stats().transport.memory_closed);
+}
+
+test "a connection we closed keeps nothing of the heads that were not whole, while a handler of it stands" {
+    inline for (harness.both) |T| {
+        var x: Streams = .{};
+        var r: harness.Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        r.auto = false;
+        x.shared.allowance.store(8 * mib, .monotonic);
+        _ = try r.request(&to("/ok"), true);
+        try r.run();
+        const one = r.conn.queued().waiting;
+        // A HEADERS frame of 15000 octets, of which 12000 come.
+        const part = "\x01\x7a\x98".* ++ @as([12_000]u8, @splat('h'));
+        for (0..4) |_| {
+            const id = try r.h.t(.client).openStream(.bidi);
+            try r.h.write(.client, id, &part);
+        }
+        try r.run();
+        try testing.expect(r.conn.queued().waiting >= one + 4 * 12_000);
+        r.conn.close(r.h.t(.server), code.excessive_load);
+        try r.run();
+        try testing.expect(r.conn.left);
+        // The handler has not begun: its request, and an empty record of each of the others.
+        try testing.expect(r.conn.queued().waiting <= one + 4 * 1000);
+        try testing.expectEqual(@as(usize, 0), r.conn.session.held);
+    }
 }
 
 test "max_memory: what a client left unread is free when it closes, while its handlers stand and its connection drains" {

@@ -231,6 +231,8 @@ const waiting_least = 4;
 pub const waiting_aside = 16 * 1024;
 /// What the reader of a body copies before it says that it took it (`http.mux`, `StreamBody.scratch`).
 const reader_piece = 4096;
+/// About what a queued datagram takes beside its octets.
+const datagram_cost = 64;
 /// What handlers will take that were handed over and hold nothing yet: laid aside in `Ceiling.Shared.soon`, for all connections to see.
 /// They wait for a thread, so a thousand connections could begin theirs against the same free octets. It is no octet in use, and lowers
 /// what others may take, nothing else.
@@ -1205,9 +1207,15 @@ pub fn ServerConnection(comptime T: type) type {
         }
 
         /// Under a ceiling a lost request does not keep what its handler has not read until that returns: the reads fail from now
-        /// on, as they would behind these octets. A body that came whole and that we did not cut off ourselves stays. With the gate held.
+        /// on, as they would behind these octets. A body that came whole and that we did not cut off ourselves stays. Of datagrams the
+        /// newest stay, as many as fit into what is left of a body. With the gate held.
         fn giveBack(c: *Self, id: u62) void {
             if (c.opts.ceiling == null) return;
+            if (c.find(id)) |o| if (o.dg) |d| {
+                const before = d.in.octets;
+                while (d.in.octets + d.in.len() * datagram_cost > reader_piece) d.in.drop(c.gpa);
+                c.dg_held -= before - d.in.octets;
+            };
             const job = c.jobs.getPtr(id) orelse return;
             if (!job.streaming or (job.complete and !c.ours)) return;
             job.cut = true;
@@ -1760,6 +1768,7 @@ pub fn ServerConnection(comptime T: type) type {
                         job.owed += n;
                         c.unread_total += n;
                     }
+                    c.makePlace(job, n);
                     // False is for more octets than declared, which the session does not hand out.
                     if (!Core.takeBody(c, job, scratch[0..n])) c.fail(o, code.message_error);
                     if (job.over_cap) c.dispatch_due = true;
@@ -1767,6 +1776,20 @@ pub fn ServerConnection(comptime T: type) type {
                 }
             }
             return any;
+        }
+
+        /// Under a ceiling: for `n` more octets of a body. Left to itself its buffer doubles, at once and whatever is free, by up to half
+        /// of `max_body_bytes`. Now by a quarter of the allowance, and by an eighth of itself at least, which keeps the copying short.
+        fn makePlace(c: *Self, job: *mux.Job, n: usize) void {
+            const all = c.opts.ceiling orelse return;
+            const list = &job.body;
+            // Nothing is added to one that is given up, or that its handler reads whole already.
+            if (job.rst or job.over_cap or job.dispatched and !job.streaming) return;
+            if (list.unusedCapacitySlice().len >= n) return;
+            const free: usize = std.math.lossyCast(usize, all.allowance.load(.monotonic) / 4);
+            const more = @max(n, list.capacity / 8, @min(list.capacity, free));
+            // Without memory for it the body is given up where the octets are added.
+            wipe.growTo(c.gpa, list, list.items.len +| more) catch {};
         }
 
         /// How many body octets of `o` have a place.
