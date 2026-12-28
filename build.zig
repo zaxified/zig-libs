@@ -2058,7 +2058,9 @@ pub fn build(b: *std.Build) void {
             // The analysis starts from symbol names.
             .strip = false,
         });
-        for ([_][]const u8{ "aesct", "b64ct", "chachapoly", "falcon", "hqc" }) |dep| bmod.addImport(dep, mods.get(dep).?);
+        for ([_][]const u8{ "aesct", "b64ct", "bech32", "bls12_381", "bn254", "chachapoly", "ed448", "falcon", "hqc", "otp" }) |dep| bmod.addImport(dep, mods.get(dep).?);
+        // Not reachable from mlkem's root; imports only std.
+        bmod.addImport("mlkem_poly", b.createModule(.{ .root_source_file = b.path("modules/mlkem/src/poly.zig"), .target = target, .optimize = bmod.optimize }));
         const exe = b.addExecutable(.{ .name = if (guard) "check-binsec" else "binsec-harness", .root_module = bmod, .use_llvm = use_llvm });
         if (guard) {
             check_binsec.dependOn(&exe.step);
