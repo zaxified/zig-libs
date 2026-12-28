@@ -62,7 +62,10 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
         /// How long an ACK may wait. 0: at once, as in Initial and Handshake packets.
         max_delay: u64 = 0,
         /// Ack-eliciting packets since the last ACK was written.
-        eliciting: u32 = 0,
+        eliciting: u16 = 0,
+        /// The last so many numbers up to `largest` were all received, maybe more: `gap` steps over them instead
+        /// of reading their bits. At least 1 once there is a `largest`. Small, so that it fits into padding.
+        solid: u16 = 0,
         at_once: bool = false,
         /// Something arrived that no ACK frame has reported.
         pending: bool = false,
@@ -97,7 +100,8 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
                 // The words between have not been used for these numbers yet.
                 const ahead = pn / 64 -| l / 64;
                 for (0..@min(ahead, words)) |i| t.seen[place(l / 64 + 1 + i)] = 0;
-            }
+                if (pn > l) t.solid = if (pn - l == 1) t.solid +| 1 else 1;
+            } else t.solid = 1;
             t.seen[place(pn / 64)] |= @as(u64, 1) << @truncate(pn);
             t.largest = @max(pn, t.largest orelse 0);
         }
@@ -120,6 +124,15 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             }
         }
 
+        /// The highest number from `from` down to `bottom` that was not received. `from` is neither below that
+        /// nor above `largest`.
+        fn gap(t: *const Self, from: u62) ?u62 {
+            const low = t.bottom();
+            const solid = t.largest.? - (t.solid - 1);
+            if (from < solid) return t.down(from, low, false);
+            return if (solid <= low) null else t.down(solid - 1, low, false);
+        }
+
         pub const Ranges = struct {
             t: *const Self,
             from: ?u62,
@@ -127,9 +140,9 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             pub fn next(it: *Ranges) ?Range {
                 const largest = it.from orelse return null;
                 const low = it.t.bottom();
-                const gap = it.t.down(largest, low, false);
-                it.from = if (gap) |g| it.t.down(g, low, true) else null;
-                return .{ .smallest = if (gap) |g| g + 1 else low, .largest = largest };
+                const missing = it.t.gap(largest);
+                it.from = if (missing) |pn| it.t.down(pn, low, true) else null;
+                return .{ .smallest = if (missing) |pn| pn + 1 else low, .largest = largest };
             }
         };
 
@@ -226,10 +239,12 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
                 list[n] = range;
                 n += 1;
             }
+            // More than before when a straggler has joined two ranges. There is a first one: `largest` was received.
+            t.solid = @intCast(@min(std.math.maxInt(u16), largest - list[0].smallest + 1));
             // Of the range it joined the part below is enough, the rest has had its report.
             if (t.straggler) |pn| if (pn < list[n - 1].smallest and pn >= t.bottom()) {
                 if (n == reported) n -= 1;
-                list[n] = .{ .smallest = if (t.down(pn, t.bottom(), false)) |gap| gap + 1 else t.bottom(), .largest = pn };
+                list[n] = .{ .smallest = if (t.gap(pn)) |missing| missing + 1 else t.bottom(), .largest = pn };
                 n += 1;
             };
             const len = while (n > 0) : (n -= 1) {

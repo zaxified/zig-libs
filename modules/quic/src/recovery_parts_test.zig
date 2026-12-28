@@ -148,6 +148,9 @@ test "received numbers against a bit per number" {
             if (verdict != .new) continue;
             seen[pn] = true;
             newest = @max(newest, pn);
+            // A frame now and then: it moves `solid`, which must not change what the bits say.
+            var buf: [400]u8 = undefined;
+            if (rand.uintLessThan(u8, 4) == 0) _ = t.write(step, 0, &buf).?;
             // The ranges say what was seen, whole and in order.
             var it = t.ranges();
             var n: usize = newest + 1;
