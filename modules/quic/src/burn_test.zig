@@ -13,7 +13,7 @@ const paint = 0xc7;
 /// Room for the largest burn, and for what a build without optimization keeps beside it.
 var area: [64 << 10]u8 align(64) = undefined;
 
-/// `f()` with the stack pointer at `top`.
+/// `f()` with the stack pointer at `top`. What a C function may destroy is named, whether `burn.stack` uses it or not.
 noinline fn callOn(top: usize, f: *const fn () callconv(.c) void) void {
     switch (builtin.cpu.arch) {
         .x86_64 => asm volatile (
@@ -24,7 +24,7 @@ noinline fn callOn(top: usize, f: *const fn () callconv(.c) void) void {
             :
             : [top] "{r12}" (top),
               [f] "{r13}" (f),
-            : .{ .rax = true, .rbx = true, .rcx = true, .rdx = true, .rsi = true, .rdi = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .memory = true }),
+            : .{ .rax = true, .rbx = true, .rcx = true, .rdx = true, .rsi = true, .rdi = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true, .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true, .memory = true }),
         .aarch64 => asm volatile (
             \\ mov x19, sp
             \\ mov sp, x20
@@ -33,7 +33,7 @@ noinline fn callOn(top: usize, f: *const fn () callconv(.c) void) void {
             :
             : [top] "{x20}" (top),
               [f] "{x21}" (f),
-            : .{ .x0 = true, .x1 = true, .x2 = true, .x3 = true, .x4 = true, .x5 = true, .x6 = true, .x7 = true, .x8 = true, .x9 = true, .x10 = true, .x11 = true, .x12 = true, .x13 = true, .x14 = true, .x15 = true, .x16 = true, .x17 = true, .x19 = true, .lr = true, .v0 = true, .v1 = true, .v2 = true, .v3 = true, .memory = true }),
+            : .{ .x0 = true, .x1 = true, .x2 = true, .x3 = true, .x4 = true, .x5 = true, .x6 = true, .x7 = true, .x8 = true, .x9 = true, .x10 = true, .x11 = true, .x12 = true, .x13 = true, .x14 = true, .x15 = true, .x16 = true, .x17 = true, .x19 = true, .lr = true, .v0 = true, .v1 = true, .v2 = true, .v3 = true, .v4 = true, .v5 = true, .v6 = true, .v7 = true, .v16 = true, .v17 = true, .v18 = true, .v19 = true, .v20 = true, .v21 = true, .v22 = true, .v23 = true, .v24 = true, .v25 = true, .v26 = true, .v27 = true, .v28 = true, .v29 = true, .v30 = true, .v31 = true, .nzcv = true, .memory = true }),
         else => comptime unreachable,
     }
 }

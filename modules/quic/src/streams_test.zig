@@ -1709,6 +1709,41 @@ test "a finished stream is not writable, and leaves no turn behind" {
     try testing.expect(!s.wantsWrite());
 }
 
+test "a stream whose octets are all acknowledged is not writable, whether it was told so before or waited" {
+    const x: [5000]u8 = @splat('x');
+    for ([_]bool{ true, false }) |looks| {
+        var o: One = undefined;
+        o.init(testing.allocator, .client, .{ .send_stream_cap = 4096 });
+        defer o.deinit();
+        const s = &o.s;
+        const a = try s.openStream(.bidi);
+        try testing.expectEqual(@as(usize, 4096), try s.write(a, &x));
+        try s.finish(a);
+        var sent: [4]Sent = undefined;
+        for (&sent) |*p| try p.write(s, 1200);
+        try testing.expect(!s.wantsWrite());
+        // Room comes back before the last octets do.
+        for (sent[0..3]) |*p| try s.onAcked(p.record);
+        if (looks) try expectEvents(s, &.{.{ .writable = a }});
+        try s.onAcked(sent[3].record);
+        try expectEvents(s, &.{.{ .stream_done = a }});
+    }
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 100 });
+    defer o.deinit();
+    const s = &o.s;
+    const b = try s.openStream(.bidi);
+    try testing.expectEqual(@as(usize, 100), try s.write(b, &x));
+    try s.finish(b);
+    var p: Sent = .{};
+    try flushOne(s, &p, 1200);
+    try expectEvents(s, &.{.{ .stream_done = b }});
+    // Credit wakes a writer under pressure, but not one that has written all. The answer is still to come, so the stream is there.
+    o.pool.pressed = true;
+    try ok(s, .{ .max_stream_data = .{ .id = b, .max = 1 << 50 } });
+    try expectEvents(s, &.{});
+}
+
 test "windows above what a varint holds are clamped" {
     var pool = Pool.init(testing.allocator, .{});
     defer pool.deinit();
