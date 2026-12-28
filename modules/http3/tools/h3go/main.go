@@ -258,6 +258,47 @@ func three() error {
 	return h3(trust()).want("GET", "/hello", nil, "hello h3")
 }
 
+// `restart`: asks, says "ready", waits for a line, asks again on the same client and says when and how the
+// first connection ended. The server is another one by then.
+func restart() error {
+	c := h3(trust())
+	if err := c.want("GET", "/hello", nil, "hello h3"); err != nil {
+		return fmt.Errorf("first: %w", err)
+	}
+	fmt.Println("ready")
+	bufio.NewReader(os.Stdin).ReadString('\n')
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", base+"/hello", nil)
+	_, err := c.Do(req)
+	fmt.Printf("second request after %d ms: %v, %d connections\n", time.Since(began).Milliseconds(), err, len(c.conns))
+	select {
+	case <-c.conns[0].Context().Done():
+		fmt.Printf("first connection over after %d ms: %v\n", time.Since(began).Milliseconds(), context.Cause(c.conns[0].Context()))
+	case <-ctx.Done():
+		fmt.Println("first connection still alive after 8 s")
+	}
+	return nil
+}
+
+// `handshake`: one request, however long it takes (8 s), and how it ended.
+func handshake() error {
+	c := h3(trust())
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", base+"/hello", nil)
+	_, err := c.Do(req)
+	fmt.Printf("request after %d ms: %v, %d connections\n", time.Since(began).Milliseconds(), err, len(c.conns))
+	for _, q := range c.conns {
+		if cause := context.Cause(q.Context()); cause != nil {
+			fmt.Printf("connection: %v\n", cause)
+		}
+	}
+	return nil
+}
+
 func main() {
 	if os.Args[1] == "serve" {
 		if err := serve(os.Args[2:]); err != nil {
@@ -271,6 +312,7 @@ func main() {
 		"get":    func() error { return h3(trust()).want("GET", "/hello", nil, "hello h3") },
 		"large":  func() error { return download(h3(trust()), 20_000_000) },
 		"upload": upload, "many": many, "early": early, "hints": hints, "cancel": cancel, "events": events, "three": three,
+		"restart": restart, "handshake": handshake,
 	}
 	time.AfterFunc(35*time.Second, func() { fmt.Println("too late"); os.Exit(1) })
 	if err := cases[os.Args[2]](); err != nil {
