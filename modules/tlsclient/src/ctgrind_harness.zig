@@ -43,6 +43,7 @@
 //! count is zero.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const builtin = @import("builtin");
 const Client = @import("Client.zig");
 
@@ -50,9 +51,9 @@ const tls = std.crypto.tls;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const X25519 = std.crypto.dh.X25519;
-const Sha256 = std.crypto.hash.sha2.Sha256;
-const Sha512 = std.crypto.hash.sha2.Sha512;
-const HmacT = std.crypto.auth.hmac.sha2.HmacSha256;
+const Sha256 = sha2.Sha256;
+const Sha512 = sha2.Sha512;
+const HmacT = std.crypto.auth.hmac.Hmac(sha2.Sha256);
 const K = std.crypto.kdf.hkdf.Hkdf(HmacT);
 const Aead = std.crypto.aead.aes_gcm.Aes128Gcm;
 const Es256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;

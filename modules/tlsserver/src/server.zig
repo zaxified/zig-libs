@@ -107,6 +107,7 @@
 //! (`inbound.Inbound.skip_early`, 2^14 octets or `max_size`).
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const tls13 = @import("tls13");
 const rsa = @import("rsa");
 const record = @import("record.zig");
@@ -127,10 +128,10 @@ const aesgcm = @import("aesgcm");
 const certverify = tls13.certverify;
 const kex = tls13.kex;
 const ks = tls13.keyschedule.tls13;
-const Sha256 = std.crypto.hash.sha2.Sha256;
-const Sha384 = std.crypto.hash.sha2.Sha384;
-const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
-const HmacSha384 = std.crypto.auth.hmac.sha2.HmacSha384;
+const Sha256 = sha2.Sha256;
+const Sha384 = sha2.Sha384;
+const HmacSha256 = std.crypto.auth.hmac.Hmac(sha2.Sha256);
+const HmacSha384 = std.crypto.auth.hmac.Hmac(sha2.Sha384);
 
 /// A certificate chain (DER, leaf first) and the leaf's signing key.
 /// RFC 7250 `CertificateType` values (IANA TLS Certificate Types).
@@ -2987,9 +2988,7 @@ pub const Server = struct {
         // here their octets and order, tlsfuzzer
         // `test-tls13-shuffled-extentions`). rustls compares only the SNI and
         // the suite's hash.
-        const digest = helloDigest(&ch);
-        if (retried and !std.mem.eql(u8, &digest, &self.first_hello_digest)) return error.IllegalParameter;
-        self.first_hello_digest = digest;
+        if (retried and !std.mem.eql(u8, &helloDigest(&ch), &self.first_hello_digest)) return error.IllegalParameter;
         // JA4 of the first hello only (the one a client's software chose).
         if (cfg.ja4 and !retried) {
             // Out of line: its 2 KiB of sort buffers would deepen this frame
@@ -3541,6 +3540,7 @@ pub const Server = struct {
         self.group = group;
         self.retried = true;
         self.early_hrr = ch.early_data;
+        self.first_hello_digest = helloDigest(ch);
         self.setServerName(sni);
         switch (suite) {
             .aes_256_gcm_sha384 => try self.sendRetry(S384, client_hello_raw, ch),

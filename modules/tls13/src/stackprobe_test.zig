@@ -8,6 +8,7 @@
 //! shim and re-export.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const kex = @import("kex.zig");
 const sp = @import("testkit").stackprobe;
 
@@ -147,27 +148,112 @@ test "STACKPROBE: no key residue after certverify Ed25519 sign (per-call key and
 // ── keyschedule: the exporter (its own burned entry point, not `dtls`'s) ──
 
 const ks = @import("keyschedule.zig").tls13;
-const Sha384 = std.crypto.hash.sha2.Sha384;
-const Hkdf384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
-
 const PKs = sp.Probe(.{ .window = 64 * 1024 });
 
-var exporter_secret: [48]u8 = pattern(48, 0x2f);
-var exported: [100]u8 = undefined;
+/// The hash is the caller's: std's (`dtls`) or `sha2`'s (the TLS modules),
+/// whose assembly keeps the message schedule in a frame of its own.
+fn KsProbe(comptime Sha384: type) type {
+    return struct {
+        const Hmac384 = std.crypto.auth.hmac.Hmac(Sha384);
+        const Hkdf384 = std.crypto.kdf.hkdf.Hkdf(Hmac384);
 
-fn exportIt() ks.ExportError!void {
-    try ks.exportKeyingMaterial(Sha384, Hkdf384, &exported, &exporter_secret, "EXPERIMENTAL-probe", "ctx");
+        var exporter_secret: [48]u8 = pattern(48, 0x2f);
+        var exported: [100]u8 = undefined;
+
+        fn exportIt() ks.ExportError!void {
+            try ks.exportKeyingMaterial(Sha384, Hkdf384, &exported, &exporter_secret, "EXPERIMENTAL-probe", "ctx");
+        }
+
+        fn exporter() !void {
+            try sp.skipUnlessOptimized();
+            // The label's own secret, Derive-Secret(exporter_master_secret, label,
+            // ""), lives only inside the call.
+            var empty_hash: [48]u8 = undefined;
+            Sha384.hash("", &empty_hash, .{});
+            var inner: [48]u8 = undefined;
+            ks.deriveSecret(Hkdf384, &inner, &exporter_secret, "EXPERIMENTAL-probe", &empty_hash);
+            _ = try PKs.run("exportKeyingMaterial", exportIt, .{}, &[_][]const u8{ &exporter_secret, &inner }, .{});
+        }
+
+        // ── keyschedule: the steps a handshake runs (`burn.ks_burn`) ──────────────
+
+        var ks_secret: [48]u8 = pattern(48, 0x4d);
+        var ks_out: [3][48]u8 = undefined;
+        var ks_key: [32]u8 = undefined;
+        var ks_iv: [12]u8 = undefined;
+        const ks_th: [48]u8 = @splat(0x15);
+        const ks_dhe: [32]u8 = pattern(32, 0x52);
+
+        fn ksHandshakeTraffic() void {
+            ks.deriveHandshakeTrafficSecrets(Hkdf384, &ks_out[0], &ks_out[1], &ks_secret, &ks_th);
+        }
+        fn ksApplication() void {
+            ks.deriveApplicationSecrets(Hkdf384, &ks_out[0], &ks_out[1], &ks_out[2], &ks_secret, &ks_th);
+        }
+        fn ksKeyIv() void {
+            ks.deriveTrafficKeyIv(Hkdf384, 32, 12, &ks_key, &ks_iv, &ks_secret);
+        }
+        fn ksNoPsk() void {
+            ks.deriveHandshakeSecretNoPsk(Hkdf384, &ks_out[0], &ks_dhe);
+        }
+        fn ksMaster() void {
+            ks.deriveMasterSecret(Hkdf384, &ks_out[0], &ks_secret, @import("keyschedule.zig").emptyTranscriptHash(Sha384));
+        }
+        fn ksFinished() void {
+            @import("keyschedule.zig").computeFinishedVerifyData(Hmac384, &ks_out[0], &ks_secret, &ks_th);
+        }
+
+        fn steps() !void {
+            try sp.skipUnlessOptimized();
+            // Only probe-able secrets: an output still zero at the call (and the
+            // 12-byte IV, shorter than a needle window) would make the probe warn.
+            const outs2 = [_][]const u8{ &ks_secret, &ks_out[0], &ks_out[1] };
+            const outs = [_][]const u8{ &ks_secret, &ks_out[0], &ks_out[1], &ks_out[2] };
+            _ = try PKs.run("deriveHandshakeTrafficSecrets", ksHandshakeTraffic, .{}, &outs2, .{});
+            _ = try PKs.run("deriveApplicationSecrets", ksApplication, .{}, &outs, .{});
+            _ = try PKs.run("deriveTrafficKeyIv", ksKeyIv, .{}, &[_][]const u8{ &ks_secret, &ks_key }, .{});
+            _ = try PKs.run("deriveHandshakeSecretNoPsk", ksNoPsk, .{}, &[_][]const u8{ &ks_dhe, &ks_out[0] }, .{});
+            _ = try PKs.run("deriveMasterSecret", ksMaster, .{}, &outs, .{});
+            _ = try PKs.run("computeFinishedVerifyData", ksFinished, .{}, &outs, .{});
+        }
+
+        var mut_vd: [48]u8 = undefined;
+        var mut_binder: [48]u8 = undefined;
+        fn ksVerifyFinished() void {
+            std.mem.doNotOptimizeAway(ks.verifyFinished(Hmac384, &ks_secret, &ks_th, &mut_binder));
+        }
+        fn ksVerifyPskBinder() void {
+            std.mem.doNotOptimizeAway(ks.verifyPskBinder(Hkdf384, Hmac384, &ks_secret, &ks_th, &mut_vd));
+        }
+
+        fn verifiers() !void {
+            try sp.skipUnlessOptimized();
+            ks.computeFinishedVerifyData(Hmac384, &mut_vd, &ks_secret, &ks_th);
+            ks.pskBinder(Hkdf384, Hmac384, &mut_binder, &ks_secret, &ks_th);
+            // HMAC's key pads (key ^ ipad, key ^ opad) are as good as the key.
+            var ipad: [48]u8 = ks_secret;
+            var opad: [48]u8 = ks_secret;
+            for (&ipad) |*b| b.* ^= 0x36;
+            for (&opad) |*b| b.* ^= 0x5c;
+            _ = try PKs.run("verifyFinished", ksVerifyFinished, .{}, &[_][]const u8{ &ks_secret, &mut_vd, &ipad, &opad }, .{});
+            _ = try PKs.run("verifyPskBinder", ksVerifyPskBinder, .{}, &[_][]const u8{ &ks_secret, &mut_binder, &ipad, &opad }, .{});
+        }
+    };
 }
 
 test "STACKPROBE: no exporter secret residue after exportKeyingMaterial" {
-    try sp.skipUnlessOptimized();
-    // The label's own secret, Derive-Secret(exporter_master_secret, label,
-    // ""), lives only inside the call.
-    var empty_hash: [48]u8 = undefined;
-    Sha384.hash("", &empty_hash, .{});
-    var inner: [48]u8 = undefined;
-    ks.deriveSecret(Hkdf384, &inner, &exporter_secret, "EXPERIMENTAL-probe", &empty_hash);
-    _ = try PKs.run("exportKeyingMaterial", exportIt, .{}, &[_][]const u8{ &exporter_secret, &inner }, .{});
+    try KsProbe(std.crypto.hash.sha2.Sha384).exporter();
+    try KsProbe(sha2.Sha384).exporter();
+}
+
+test "STACKPROBE: no secret residue after the keyschedule steps of a handshake" {
+    try KsProbe(std.crypto.hash.sha2.Sha384).steps();
+    try KsProbe(sha2.Sha384).steps();
+}
+
+test "mutation 2026-11-25: STACKPROBE: verifyFinished and verifyPskBinder burn the stack and leave no key or expected MAC" {
+    try KsProbe(std.crypto.hash.sha2.Sha384).verifiers();
+    try KsProbe(sha2.Sha384).verifiers();
 }
 
 // ── certverify: ECDSA P-256 / P-384 (`burn.ecdsa_burn`) ──────────────────
@@ -180,71 +266,6 @@ test "STACKPROBE: no key residue after certverify sign, ECDSA P-256 and P-384" {
     _ = try PSig.run("p256 sign", signInto, .{ .ecdsa_secp256r1_sha256, .{ .ecdsa_p256 = &sk256 } }, &[_][]const u8{&sk256.bytes}, .{});
     const sk384 = try Ecdsa.EcdsaP384Sha384.SecretKey.fromBytes(pattern(48, 0x23));
     _ = try PSig.run("p384 sign", signInto, .{ .ecdsa_secp384r1_sha384, .{ .ecdsa_p384 = &sk384 } }, &[_][]const u8{&sk384.bytes}, .{});
-}
-
-// ── keyschedule: the steps a handshake runs (`burn.ks_burn`) ──────────────
-
-var ks_secret: [48]u8 = pattern(48, 0x4d);
-var ks_out: [3][48]u8 = undefined;
-var ks_key: [32]u8 = undefined;
-var ks_iv: [12]u8 = undefined;
-const ks_th: [48]u8 = @splat(0x15);
-const ks_dhe: [32]u8 = pattern(32, 0x52);
-
-fn ksHandshakeTraffic() void {
-    ks.deriveHandshakeTrafficSecrets(Hkdf384, &ks_out[0], &ks_out[1], &ks_secret, &ks_th);
-}
-fn ksApplication() void {
-    ks.deriveApplicationSecrets(Hkdf384, &ks_out[0], &ks_out[1], &ks_out[2], &ks_secret, &ks_th);
-}
-fn ksKeyIv() void {
-    ks.deriveTrafficKeyIv(Hkdf384, 32, 12, &ks_key, &ks_iv, &ks_secret);
-}
-fn ksNoPsk() void {
-    ks.deriveHandshakeSecretNoPsk(Hkdf384, &ks_out[0], &ks_dhe);
-}
-fn ksMaster() void {
-    ks.deriveMasterSecret(Hkdf384, &ks_out[0], &ks_secret, @import("keyschedule.zig").emptyTranscriptHash(Sha384));
-}
-fn ksFinished() void {
-    @import("keyschedule.zig").computeFinishedVerifyData(std.crypto.auth.hmac.sha2.HmacSha384, &ks_out[0], &ks_secret, &ks_th);
-}
-
-test "STACKPROBE: no secret residue after the keyschedule steps of a handshake" {
-    try sp.skipUnlessOptimized();
-    // Only probe-able secrets: an output still zero at the call (and the
-    // 12-byte IV, shorter than a needle window) would make the probe warn.
-    const outs2 = [_][]const u8{ &ks_secret, &ks_out[0], &ks_out[1] };
-    const outs = [_][]const u8{ &ks_secret, &ks_out[0], &ks_out[1], &ks_out[2] };
-    _ = try PKs.run("deriveHandshakeTrafficSecrets", ksHandshakeTraffic, .{}, &outs2, .{});
-    _ = try PKs.run("deriveApplicationSecrets", ksApplication, .{}, &outs, .{});
-    _ = try PKs.run("deriveTrafficKeyIv", ksKeyIv, .{}, &[_][]const u8{ &ks_secret, &ks_key }, .{});
-    _ = try PKs.run("deriveHandshakeSecretNoPsk", ksNoPsk, .{}, &[_][]const u8{ &ks_dhe, &ks_out[0] }, .{});
-    _ = try PKs.run("deriveMasterSecret", ksMaster, .{}, &outs, .{});
-    _ = try PKs.run("computeFinishedVerifyData", ksFinished, .{}, &outs, .{});
-}
-
-var mut_vd: [48]u8 = undefined;
-var mut_binder: [48]u8 = undefined;
-fn ksVerifyFinished() void {
-    std.mem.doNotOptimizeAway(ks.verifyFinished(std.crypto.auth.hmac.sha2.HmacSha384, &ks_secret, &ks_th, &mut_binder));
-}
-fn ksVerifyPskBinder() void {
-    std.mem.doNotOptimizeAway(ks.verifyPskBinder(Hkdf384, std.crypto.auth.hmac.sha2.HmacSha384, &ks_secret, &ks_th, &mut_vd));
-}
-
-test "mutation 2026-11-25: STACKPROBE: verifyFinished and verifyPskBinder burn the stack and leave no key or expected MAC" {
-    try sp.skipUnlessOptimized();
-    const Hmac384 = std.crypto.auth.hmac.sha2.HmacSha384;
-    ks.computeFinishedVerifyData(Hmac384, &mut_vd, &ks_secret, &ks_th);
-    ks.pskBinder(Hkdf384, Hmac384, &mut_binder, &ks_secret, &ks_th);
-    // HMAC's key pads (key ^ ipad, key ^ opad) are as good as the key.
-    var ipad: [48]u8 = ks_secret;
-    var opad: [48]u8 = ks_secret;
-    for (&ipad) |*b| b.* ^= 0x36;
-    for (&opad) |*b| b.* ^= 0x5c;
-    _ = try PKs.run("verifyFinished", ksVerifyFinished, .{}, &[_][]const u8{ &ks_secret, &mut_vd, &ipad, &opad }, .{});
-    _ = try PKs.run("verifyPskBinder", ksVerifyPskBinder, .{}, &[_][]const u8{ &ks_secret, &mut_binder, &ipad, &opad }, .{});
 }
 
 // ── stack requirement per entry point (`kex.stackRequirement`,

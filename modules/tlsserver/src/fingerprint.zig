@@ -28,9 +28,10 @@
 //! extensions has no fingerprint here (no real client sends that many).
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const hello = @import("hello.zig");
 
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha256 = sha2.Sha256;
 
 pub const Transport = enum { tcp, quic };
 

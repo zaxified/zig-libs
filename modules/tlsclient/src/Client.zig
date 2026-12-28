@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const verify = @import("verify.zig");
 const x509 = @import("x509");
 const p256 = @import("p256");
@@ -589,6 +590,16 @@ fn hashKind(comptime digest_len: usize) HashKind {
 
 fn HashOf(comptime k: HashKind) type {
     return switch (k) {
+        .sha256 => sha2.Sha256,
+        .sha384 => sha2.Sha384,
+        .sha512 => sha2.Sha512,
+    };
+}
+
+/// The hash of a signature. By std's names: `rsa`, `p256`, `p384` and `p521`
+/// know a hash (its DigestInfo) by its type.
+fn SignatureHashOf(comptime k: HashKind) type {
+    return switch (k) {
         .sha256 => crypto.hash.sha2.Sha256,
         .sha384 => crypto.hash.sha2.Sha384,
         .sha512 => crypto.hash.sha2.Sha512,
@@ -1161,7 +1172,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
         ech_picked = try ech.pick(list);
         // The outer random and the HPKE ephemeral key from the secret part
         // of the entropy (as the client-auth CSPRNG below).
-        const Hkdf = crypto.kdf.hkdf.HkdfSha256;
+        const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256));
         var prk = Hkdf.extract("zig-libs tlsclient ech", options.entropy[64..240]);
         defer crypto.secureZero(u8, &prk);
         var ikm: [32]u8 = undefined;
@@ -1288,7 +1299,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // `rsa` module's blinding come from a CSPRNG keyed from the secret part
     // of the entropy; TLS 1.2's CertificateVerify needs the messages' hashes.
     const auth_configured = options.client_auth != null or options.client_auth_select != null;
-    var auth_csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.HkdfSha256.extract("zig-libs tlsclient client auth", options.entropy[64..240]));
+    var auth_csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256)).extract("zig-libs tlsclient client auth", options.entropy[64..240]));
     defer crypto.secureZero(u8, mem.asBytes(&auth_csprng));
     var cv12: ?Cv12Hashes = if (auth_configured and offer_12) .{} else null;
     if (cv12) |*h| h.update(hello_msg);
@@ -3505,9 +3516,9 @@ fn clientCertificate12(buf: *[max_client_auth_len]u8, req: *const CertRequest) e
 /// `handshake_messages` with its scheme's hash (RFC 5246 §7.4.8), which need
 /// not be the suite's.
 const Cv12Hashes = struct {
-    s256: crypto.hash.sha2.Sha256 = .init(.{}),
-    s384: crypto.hash.sha2.Sha384 = .init(.{}),
-    s512: crypto.hash.sha2.Sha512 = .init(.{}),
+    s256: sha2.Sha256 = .init(.{}),
+    s384: sha2.Sha384 = .init(.{}),
+    s512: sha2.Sha512 = .init(.{}),
 
     fn update(h: *Cv12Hashes, bytes: []const u8) void {
         h.s256.update(bytes);
@@ -3562,7 +3573,7 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
     switch (key.*) {
         inline .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => |*raw, tag| switch (schemeHash(scheme)) {
             inline else => |hk| {
-                const H = HashOf(hk);
+                const H = SignatureHashOf(hk);
                 // Not std's: its base-point multiplication can branch on the secret.
                 const E = if (tag == .ecdsa_secp256r1_sha256) p256.sign.Ecdsa(H) else p384.Ecdsa(H);
                 var sk = E.SecretKey.fromBytes(raw.*) catch return error.ClientKeyInvalid;
@@ -3595,7 +3606,7 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
         },
         .rsa => |kp| switch (schemeHash(scheme)) {
             inline else => |hk| {
-                const H = HashOf(hk);
+                const H = SignatureHashOf(hk);
                 const pss = scheme == .rsa_pss_rsae_sha256 or scheme == .rsa_pss_rsae_sha384 or scheme == .rsa_pss_rsae_sha512;
                 const r = switch (input) {
                     .message => |m| if (pss)
@@ -4341,7 +4352,7 @@ const KeyShare = struct {
                 ks.have_p384 = true;
             },
             .secp521r1 => if (!ks.have_p521) {
-                const Hkdf = crypto.kdf.hkdf.HkdfSha512;
+                const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha512));
                 var prk = Hkdf.extract("zig-libs tlsclient P-521 key share", ks.seed);
                 defer crypto.secureZero(u8, &prk);
                 var s: [p521.EcdsaP521Sha512.KeyPair.seed_length]u8 = undefined;
@@ -4390,7 +4401,7 @@ const KeyShare = struct {
     /// As `makeMlKem768`; std's seed layout has no place for this one, so an
     /// HKDF expansion of the whole seed, as P-521's.
     fn makeMlKem1024(ks: *KeyShare) void {
-        const Hkdf = crypto.kdf.hkdf.HkdfSha512;
+        const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha512));
         var prk = Hkdf.extract("zig-libs tlsclient ML-KEM-1024 key share", ks.seed);
         defer crypto.secureZero(u8, &prk);
         var s: [64]u8 = undefined;
@@ -4574,17 +4585,17 @@ fn SchemeHash(comptime scheme: tls.SignatureScheme) type {
         .ecdsa_secp256r1_sha256,
         .rsa_pss_rsae_sha256,
         .rsa_pss_pss_sha256,
-        => crypto.hash.sha2.Sha256,
+        => SignatureHashOf(.sha256),
         .rsa_pkcs1_sha384,
         .ecdsa_secp384r1_sha384,
         .rsa_pss_rsae_sha384,
         .rsa_pss_pss_sha384,
-        => crypto.hash.sha2.Sha384,
+        => SignatureHashOf(.sha384),
         .rsa_pkcs1_sha512,
         .ecdsa_secp521r1_sha512,
         .rsa_pss_rsae_sha512,
         .rsa_pss_pss_sha512,
-        => crypto.hash.sha2.Sha512,
+        => SignatureHashOf(.sha512),
         .rsa_pkcs1_sha1,
         .ecdsa_sha1,
         => crypto.hash.Sha1,
@@ -6056,7 +6067,7 @@ fn mutConfirm(random: *const [32]u8, label: []const u8, th: []const u8) [8]u8 {
 
 test "mutation 2026-11-28: echShConfirmed checks the last 8 random octets over the transcript, the inner hello and the ServerHello with them zero" {
     const P = @FieldType(cipher.HandshakeCipher, "AES_128_GCM_SHA256").A;
-    const Sha256 = crypto.hash.sha2.Sha256;
+    const Sha256 = sha2.Sha256;
     const inner_random: [32]u8 = @splat(0x42);
     var sh: [4 + 2 + 32 + 1 + 32 + 10]u8 = undefined;
     for (&sh, 0..) |*b, i| b.* = @truncate(i * 3 + 1);
@@ -6088,7 +6099,7 @@ test "mutation 2026-11-28: echShConfirmed checks the last 8 random octets over t
 
 test "mutation 2026-11-28: echHrrConfirmed checks the extension's 8 octets over message_hash(inner hello 1) and the HelloRetryRequest with them zero" {
     const P = @FieldType(cipher.HandshakeCipher, "AES_128_GCM_SHA256").A;
-    const Sha256 = crypto.hash.sha2.Sha256;
+    const Sha256 = sha2.Sha256;
     const inner_random: [32]u8 = @splat(0x24);
     var hrr: [60]u8 = undefined;
     for (&hrr, 0..) |*b, i| b.* = @truncate(i * 5 + 3);

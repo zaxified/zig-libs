@@ -48,6 +48,7 @@
 //! count is zero.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const builtin = @import("builtin");
 const tlsresume = @import("tlsresume");
 const server_mod = @import("server.zig");
@@ -206,7 +207,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
         .app => for ([_]record.CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| {
             var secret: [48]u8 = undefined;
-            std.crypto.hash.sha2.Sha384.hash("tlsserver ctgrind traffic secret", &secret, .{});
+            sha2.Sha384.hash("tlsserver ctgrind traffic secret", &secret, .{});
             const len = suite.hashLen().?;
             if (taint_on) memcheck.makeMemUndefined(secret[0..len]);
             var tx: record.Protection = undefined;

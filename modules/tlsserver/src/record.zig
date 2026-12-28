@@ -16,6 +16,7 @@
 //! which state. This file only frames and protects.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const tls13 = @import("tls13");
 const burn = @import("burn.zig");
 const zeroize = @import("zeroize.zig");
@@ -170,7 +171,7 @@ pub const Protection = struct {
             .aes_128_gcm_sha256 => {
                 var key: [16]u8 = undefined;
                 defer std.crypto.secureZero(u8, &key);
-                ks.deriveTrafficKeyIv(std.crypto.kdf.hkdf.HkdfSha256, 16, nonce_len, &key, &out.iv, traffic_secret[0..32]);
+                ks.deriveTrafficKeyIv(HkdfSha256, 16, nonce_len, &key, &out.iv, traffic_secret[0..32]);
                 out.aead = .{ .aes128 = undefined };
                 Aes128Gcm.Context.initInto(&out.aead.aes128, &key);
             },
@@ -183,7 +184,7 @@ pub const Protection = struct {
             },
             .chacha20_poly1305_sha256 => {
                 out.aead = .{ .chacha = undefined };
-                ks.deriveTrafficKeyIv(std.crypto.kdf.hkdf.HkdfSha256, 32, nonce_len, &out.aead.chacha, &out.iv, traffic_secret[0..32]);
+                ks.deriveTrafficKeyIv(HkdfSha256, 32, nonce_len, &out.aead.chacha, &out.iv, traffic_secret[0..32]);
             },
             _ => unreachable,
         }
@@ -204,7 +205,7 @@ pub const Protection = struct {
         switch (suite) {
             .aes_128_gcm_sha256 => {
                 key.* = @splat(0);
-                ks.deriveTrafficKeyIv(std.crypto.kdf.hkdf.HkdfSha256, 16, nonce_len, key[0..16], iv, traffic_secret[0..32]);
+                ks.deriveTrafficKeyIv(HkdfSha256, 16, nonce_len, key[0..16], iv, traffic_secret[0..32]);
                 return 16;
             },
             .aes_256_gcm_sha384 => {
@@ -212,7 +213,7 @@ pub const Protection = struct {
                 return 32;
             },
             .chacha20_poly1305_sha256 => {
-                ks.deriveTrafficKeyIv(std.crypto.kdf.hkdf.HkdfSha256, 32, nonce_len, key, iv, traffic_secret[0..32]);
+                ks.deriveTrafficKeyIv(HkdfSha256, 32, nonce_len, key, iv, traffic_secret[0..32]);
                 return 32;
             },
             _ => unreachable,
@@ -350,7 +351,8 @@ pub const Protection = struct {
     }
 };
 
-const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+const HkdfSha256 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.Hmac(sha2.Sha256));
+const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.Hmac(sha2.Sha384));
 
 // ── tests ────────────────────────────────────────────────────────────────
 

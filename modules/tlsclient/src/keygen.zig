@@ -19,6 +19,7 @@
 //! same seed — it is not used here.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const crypto = std.crypto;
 const Ecdsa = @import("p384").EcdsaP384Sha384;
 const StdEcdsaP384 = crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -29,7 +30,7 @@ const IdentityElementError = crypto.errors.IdentityElementError;
 /// std's `EcdsaP384Sha384.KeyPair.generateDeterministic(seed)`, byte for
 /// byte, as a `p384` key pair (public key from p384's comb).
 pub fn keyPairP384(seed: [Ecdsa.KeyPair.seed_length]u8) IdentityElementError!Ecdsa.KeyPair {
-    var sk: Ecdsa.SecretKey = .{ .bytes = deterministicSecret(StdEcdsaP384, crypto.ecc.P384, crypto.hash.sha2.Sha384, seed) };
+    var sk: Ecdsa.SecretKey = .{ .bytes = deterministicSecret(StdEcdsaP384, crypto.ecc.P384, sha2.Sha384, seed) };
     defer crypto.secureZero(u8, &sk.bytes);
     var kp: Ecdsa.KeyPair = undefined;
     // The derivation returns a scalar in [1, n − 1], so p384's range check
@@ -44,7 +45,7 @@ pub fn keyPairP384(seed: [Ecdsa.KeyPair.seed_length]u8) IdentityElementError!Ecd
 /// encoding: re-encoding std's point costs a field inversion on std's slow
 /// `divstep` (~4 % of a handshake's client CPU, 2026-10-13 profile).
 pub fn keyPairP256(seed: [EcdsaP256.KeyPair.seed_length]u8, sec1_out: *[65]u8) IdentityElementError!EcdsaP256.KeyPair {
-    const sk = deterministicSecret(EcdsaP256, crypto.ecc.P256, crypto.hash.sha2.Sha256, seed);
+    const sk = deterministicSecret(EcdsaP256, crypto.ecc.P256, sha2.Sha256, seed);
     const q = try p256.P256.combMulBase(sk, .big);
     // The public key goes out in the ClientHello: declassified for ctgrind
     // before std's parser branches on it (a no-op without `-fvalgrind`).

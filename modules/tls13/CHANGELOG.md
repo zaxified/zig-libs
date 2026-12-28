@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** the stack probe of the key schedule runs with the hashes of `sha2` as well as std's; the burns hold for both.
 - **2026-12-24** — Fix: on arm64 ReleaseFast `prf12.prf` left copies of its secret, chain value and output on the dead stack; it now clears 4 KiB below itself there. Other builds are unchanged.
 - **2026-12-05** — NO CONSUMER-VISIBLE CHANGE: delta mutation audit of `prf12` and the `certverify` signer path (34 mutants, all killed); tests added for the exporter's reserved labels and context edges and `HashAlg.len`; card refreshed (214/240, 26 eq).
 - **2026-12-04** — **Added:** `prf12`, the TLS 1.2 key derivation moved here from `dtls` (duplicate-code pass #6): `prf12.prf` (RFC 5246 §5 P_SHA256/P_SHA384, temporaries wiped), `masterSecret` (RFC 5246 §8.1 / RFC 7627 §4), `keyBlock`, `finishedVerifyData`, `exportKeyingMaterial` (RFC 5705 §4, `ExportError{ReservedLabel, ContextTooLong}`), `HashAlg`, `master_secret_len`, `verify_data_len`. Same code and KATs as `dtls.prf12`; `tlsclient`'s TLS 1.2 exporter now uses it too.

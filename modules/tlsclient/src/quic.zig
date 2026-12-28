@@ -30,6 +30,7 @@
 //! - **Key updates** are QUIC's (RFC 9001 §6): a TLS KeyUpdate is refused.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const tls = std.crypto.tls;
 const mem = std.mem;
 const crypto = std.crypto;
@@ -227,8 +228,8 @@ fn Kdf(comptime H: type) type {
 
 const Transcript = union(enum) {
     none,
-    sha256: crypto.hash.sha2.Sha256,
-    sha384: crypto.hash.sha2.Sha384,
+    sha256: sha2.Sha256,
+    sha384: sha2.Sha384,
 
     fn update(t: *Transcript, bytes: []const u8) void {
         switch (t.*) {
@@ -446,7 +447,7 @@ pub const QuicClient = struct {
         if (c.ech_picked != null) {
             // The outer random and the HPKE ephemeral key, as the TCP client
             // derives them from the secret part of the entropy.
-            const Hkdf = crypto.kdf.hkdf.HkdfSha256;
+            const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256));
             var prk = Hkdf.extract("zig-libs tlsclient ech", &c.seed);
             defer secureZero(u8, &prk);
             var ikm: [32]u8 = undefined;
@@ -1091,7 +1092,7 @@ pub const QuicClient = struct {
                 const fin_len = 4 + S.L;
                 var n: usize = 0;
                 if (c.cert_request) |*req| {
-                    var csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.HkdfSha256.extract("zig-libs tlsclient client auth", &c.seed));
+                    var csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(sha2.Sha256)).extract("zig-libs tlsclient client auth", &c.seed));
                     defer secureZero(u8, mem.asBytes(&csprng));
                     n = (try shared.clientAuthMessages(out[0 .. out.len - fin_len], req, t, csprng.random())).len;
                     if (c.opts.connection_info) |ci| shared.keepLocalInInfo(ci, req);

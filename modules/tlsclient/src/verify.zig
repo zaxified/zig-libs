@@ -20,6 +20,7 @@
 //! leaf exactly as before.
 
 const std = @import("std");
+const sha2 = @import("sha2");
 const builtin = @import("builtin");
 const x509 = @import("x509");
 const testkit = @import("testkit");
@@ -156,7 +157,7 @@ pub fn recordPath(chain: []const []const u8, path: []const []const u8) VerifiedP
     var rec = recordValidity(path) orelse return .{};
     for (path[0..last], rec.idx[0..last]) |der, *i| i.* = indexIn(chain, der) orelse return .{};
     rec.anchor_len = std.math.cast(u32, path[last].len) orelse return .{};
-    std.crypto.hash.sha2.Sha256.hash(path[last], &rec.anchor_sha256, .{});
+    sha2.Sha256.hash(path[last], &rec.anchor_sha256, .{});
     rec.len = @intCast(last);
     return rec;
 }
@@ -223,7 +224,7 @@ fn recordedAnchor(last: []const u8, rec: *const VerifiedPath, bundle: *const Cer
 fn isAnchor(rec: *const VerifiedPath, der: []const u8) bool {
     if (der.len != rec.anchor_len) return false;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(der, &digest, .{});
+    sha2.Sha256.hash(der, &digest, .{});
     return std.mem.eql(u8, &digest, &rec.anchor_sha256);
 }
 
