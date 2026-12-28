@@ -261,6 +261,8 @@ test "upgrade over https and HTTP/1.1: a flush of the writer itself reaches the 
         try up.reader().readSliceAll(got[0..word.len]);
         try testing.expectEqualStrings(word, got[0..word.len]);
     }
+    // The server is told in order (close_notify), so it ends in order too.
+    try testing.expect(up.finish(10_000));
 }
 
 var taken: std.atomic.Value(usize) = .init(0);

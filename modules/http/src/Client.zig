@@ -14461,6 +14461,8 @@ const H2Step = union(enum) {
     reset_by_client: h2.ErrorCode,
     /// Wait until the client has closed the connection.
     eof,
+    /// Wait for the client's GOAWAY.
+    goaway_by_client,
     /// Make request `n` of the connection (0 is the first) the current one.
     on: u8,
     /// Response HEADERS with this status.
@@ -14480,6 +14482,7 @@ const ScriptH2 = struct {
     stop: std.atomic.Value(u32) = .init(0),
     accepted: std.atomic.Value(u32) = .init(0),
     said: std.atomic.Value(u32) = .init(0),
+    goaway_seen: bool = false,
     /// The DATA received, in order of arrival.
     got: [64]u8 = undefined,
     got_len: usize = 0,
@@ -14534,6 +14537,7 @@ const ScriptH2 = struct {
                 .stream_reset => |x| if (c.of(x.stream_id)) |s| {
                     s.reset = x.code;
                 },
+                .goaway => c.peer.goaway_seen = true,
                 else => {},
             };
             try c.flush();
@@ -14586,6 +14590,7 @@ const ScriptH2 = struct {
                 // What was queued for a client that has gone is not sent.
                 c.out.clearRetainingCapacity();
             },
+            .goaway_by_client => while (!p.goaway_seen) try c.pump(),
             .on => |n| cur = n,
             .head => |h| try c.conn.sendHeaders(&c.out, c.seen[cur].sid, &.{.{ .name = ":status", .value = h.status }}, h.end),
             .body => |b| try c.conn.sendData(&c.out, c.seen[cur].sid, b.bytes, b.end),
@@ -14945,4 +14950,358 @@ test "http2 upload: a write side that fails at the end of the body is reported, 
     var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
     try up.conn.stream.shutdown(rig.threaded.io(), .send);
     try testing.expectError(error.WriteFailed, up.finish());
+}
+
+/// An HTTP/1.1 peer for one connection: reads a request head, sends `answer`,
+/// then reads `want` octets of body and sends `then`.
+const MdH1 = struct {
+    io: std.Io,
+    listener: *net.Server,
+    answer: []const u8 = "",
+    want: usize = 0,
+    then: []const u8 = "",
+    stop: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
+    said: std.atomic.Value(u32) = .init(0),
+    got: [16]u8 = @splat(0),
+
+    fn run(p: *MdH1) void {
+        p.serve() catch {};
+    }
+
+    fn serve(p: *MdH1) !void {
+        const s = try p.listener.accept(p.io);
+        p.accepted.store(1, .release);
+        defer s.close(p.io);
+        var rbuf: [1024]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        var head_buf: [1024]u8 = undefined;
+        _ = try h1.readHead(&sr.interface, &head_buf);
+        try sw.interface.writeAll(p.answer);
+        try sw.interface.flush();
+        try sr.interface.readSliceAll(p.got[0..p.want]);
+        p.said.store(1, .release);
+        try sw.interface.writeAll(p.then);
+        try sw.interface.flush();
+        _ = try sr.interface.discardRemaining();
+    }
+};
+
+const MdH1Rig = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    peer: MdH1,
+    thread: std.Thread,
+    client: Client,
+    url_buf: [64]u8,
+    url: []const u8,
+
+    fn start(rig: *MdH1Rig, answer: []const u8, want: usize, then: []const u8) !void {
+        rig.threaded = .init(testing.allocator, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        rig.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer rig.listener.deinit(io);
+        rig.peer = .{ .io = io, .listener = &rig.listener, .answer = answer, .want = want, .then = then };
+        rig.thread = try std.Thread.spawn(.{}, MdH1.run, .{&rig.peer});
+        rig.client = Client.init(io, testing.allocator, .{ .total_timeout_ms = 5000 });
+        rig.url = try wave4Url(&rig.url_buf, rig.listener.socket.address.getPort());
+    }
+
+    fn stop(rig: *MdH1Rig) void {
+        const io = rig.threaded.io();
+        rig.client.deinit();
+        releaseCancelPeer(io, &rig.peer.stop, &rig.peer.accepted, rig.listener.socket.address.getPort());
+        rig.thread.join();
+        rig.listener.deinit(io);
+        rig.threaded.deinit();
+    }
+};
+
+const md_ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+test "upgraded over HTTP/1.1: a flush that fails is a failed write" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", 0, "");
+    defer rig.stop();
+    var res = try rig.client.request(.get, rig.url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    const up = res.upgraded().?;
+    try up.conn.stream.shutdown(rig.threaded.io(), .send);
+    try up.writer().writeAll("x");
+    try testing.expectError(error.WriteFailed, up.flush());
+}
+
+test "http2 tunnel: a flush after the server's reset says that it was reset" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} }, .request, .{ .on = 0 }, .{ .reset = .cancel }, .{ .on = 1 }, .{ .head = .{ .end = true } } });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    // The second exchange reads the reset off the connection.
+    var other = try rig.client.request(.get, rig.url, .{});
+    other.deinit();
+    try up.writer().writeAll("x");
+    try testing.expectError(error.StreamReset, up.flush());
+}
+
+test "http2 tunnel: the client's body read limit is not set on it" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} } });
+    defer rig.stop();
+    rig.client.options.body_read_timeout_ms = 50;
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const st = res.conn.h2_stream.?;
+    st.shared.sync.lock();
+    defer st.shared.sync.unlock();
+    try testing.expectEqual(0, st.shared.session.streams.getPtr(st.sid.?).?.stall_ms);
+}
+
+test "http2 upload beside: a flush to a reset stream is a failed write" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .reset = .cancel } });
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, null);
+    defer up.abort();
+    var buf: [32]u8 = undefined;
+    up.beside(&buf);
+    try testing.expectError(error.StreamReset, up.answer());
+    try up.writer().writeAll("x");
+    try testing.expectError(error.WriteFailed, up.flush());
+}
+
+test "upload: a flush of the writer of a declared length reaches the server" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("", 3, md_ok);
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 6);
+    errdefer up.abort();
+    try up.writer().writeAll("abc");
+    try up.writer().flush();
+    try testing.expect(awaitPeerFlag(rig.threaded.io(), &rig.peer.said, 10_000));
+    try up.writer().writeAll("def");
+    var res = try up.finish();
+    res.deinit();
+}
+
+test "upload: what was written before a file is sent ahead of it, and no more than declared" {
+    for ([_]u64{ 4, 3 }) |declared| {
+        var rig: MdH1Rig = undefined;
+        try rig.start("", @intCast(declared), md_ok);
+        defer rig.stop();
+        const io = rig.threaded.io();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "cdefgh" });
+        var file = try tmp.dir.openFile(io, "f", .{});
+        defer file.close(io);
+        var rbuf: [16]u8 = undefined;
+        var fr = file.reader(io, &rbuf);
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, declared);
+        const w = up.writer();
+        try w.writeAll("ab");
+        // The file is longer than what is left: it fails, at the latest at the flush.
+        const sent = w.sendFileAll(&fr, .unlimited);
+        try testing.expectError(error.WriteFailed, if (sent) |_| w.flush() else |e| e);
+        up.abort();
+    }
+}
+
+test "upload: a file sent after written octets keeps the order" {
+    var rig: MdH1Rig = undefined;
+    try rig.start("", 4, md_ok);
+    defer rig.stop();
+    const io = rig.threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "cd" });
+    var file = try tmp.dir.openFile(io, "f", .{});
+    defer file.close(io);
+    var rbuf: [16]u8 = undefined;
+    var fr = file.reader(io, &rbuf);
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 4);
+    errdefer up.abort();
+    try up.writer().writeAll("ab");
+    _ = try up.writer().sendFileAll(&fr, .unlimited);
+    var res = try up.finish();
+    res.deinit();
+    try testing.expectEqualStrings("abcd", rig.peer.got[0..4]);
+}
+
+test "upload: a canceled write of the body is not completed by finish" {
+    var rig: MdH1Rig = undefined;
+    try rig.start(md_ok, 0, "");
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 0);
+    up.conn.sw.err = error.Canceled;
+    try testing.expectError(error.Canceled, up.finish());
+}
+
+test "upload beside: the buffer given is the writer's, framed and declared" {
+    for ([_]?u64{ null, 5 }) |length| {
+        var rig: MdH1Rig = undefined;
+        try rig.start("", 0, "");
+        defer rig.stop();
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, length);
+        defer up.abort();
+        var buf: [32]u8 = undefined;
+        up.beside(&buf);
+        try testing.expectEqual(@as([*]u8, &buf), up.writer().buffer.ptr);
+    }
+}
+
+fn mdEnded(ctx: *anyopaque) void {
+    const n: *usize = @ptrCast(@alignCast(ctx));
+    n.* += 1;
+}
+
+test "H2Session: a failed write ends a caller's transport through its hook" {
+    var n: usize = 0;
+    var hs: H2Session = .{ .gpa = testing.allocator, .owned = null, .session = undefined, .authority = &.{}, .end_transport = .{ .ctx = &n, .func = mdEnded } };
+    H2Session.writeFailed(&hs);
+    try testing.expectEqual(1, n);
+}
+
+/// A `ScriptH2` and a `connectH2c` session to it.
+const SessionRig = struct {
+    threaded: std.Io.Threaded,
+    listener: net.Server,
+    peer: ScriptH2,
+    thread: std.Thread,
+    client: Client,
+    session: ?*H2Session,
+
+    fn start(rig: *SessionRig, steps: []const H2Step) !void {
+        rig.threaded = .init(testing.allocator, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        rig.listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("listen failed ({t})", .{err});
+        errdefer rig.listener.deinit(io);
+        rig.peer = .{ .io = io, .listener = &rig.listener, .steps = steps };
+        rig.thread = try std.Thread.spawn(.{}, ScriptH2.run, .{&rig.peer});
+        rig.client = Client.init(io, testing.allocator, .{});
+        rig.session = try connectH2c(&rig.client, "127.0.0.1", rig.listener.socket.address.getPort(), .{});
+    }
+
+    /// Close the session and wait for the peer to have seen the end of it.
+    fn join(rig: *SessionRig) void {
+        if (rig.session) |hs| hs.close();
+        rig.session = null;
+        rig.peer.release(rig.listener.socket.address.getPort());
+        rig.thread.join();
+    }
+
+    fn deinit(rig: *SessionRig) void {
+        rig.client.deinit();
+        rig.listener.deinit(rig.threaded.io());
+        rig.threaded.deinit();
+    }
+};
+
+test "H2Session over its own socket: a canceled read or write is told from a broken one" {
+    var rig: SessionRig = undefined;
+    try rig.start(&.{});
+    defer rig.deinit();
+    defer rig.join();
+    const hs = rig.session.?;
+    try testing.expect(!H2Session.resumeWrite(hs));
+    hs.owned.?.sw.err = error.Canceled;
+    try testing.expect(H2Session.resumeWrite(hs));
+    try testing.expect(hs.owned.?.sw.err == null);
+    hs.owned.?.sr.err = error.Canceled;
+    try testing.expect(H2Session.readCanceled(hs));
+    try testing.expect(hs.owned.?.sr.err == null);
+    if (@import("builtin").os.tag == .linux) try testing.expect(H2Session.unsentOctets(hs) != null);
+}
+
+test "H2Session over its own socket: a failed write shuts the socket down" {
+    var rig: SessionRig = undefined;
+    try rig.start(&.{ .eof, .say });
+    defer rig.deinit();
+    defer rig.join();
+    H2Session.writeFailed(rig.session.?);
+    try testing.expect(awaitPeerFlag(rig.threaded.io(), &rig.peer.said, 10_000));
+}
+
+test "H2Session.close: the server is told with GOAWAY" {
+    var rig: SessionRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{ .end = true } }, .goaway_by_client });
+    defer rig.deinit();
+    {
+        defer rig.join();
+        // An answer read: nothing of the server's is left unread at the close,
+        // which would reset the connection and may destroy the GOAWAY.
+        const hs = rig.session.?;
+        const sid = try hs.openStream(.get, "/", .{});
+        _ = try hs.session.awaitHead(sid);
+    }
+    try testing.expect(rig.peer.goaway_seen);
+}
+
+/// A writer into a fixed buffer that takes a file itself. No writer of std
+/// under a connection does yet (`netWriteFile` is unimplemented).
+fn mdSendFile(w: *std.Io.Writer, file: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+    const n = try file.interface.readSliceShort(limit.slice(w.buffer[w.end..]));
+    if (n == 0) return error.EndOfStream;
+    w.end += n;
+    return n;
+}
+
+test "upload: a declared length holds, and the order, over a writer that takes a file itself" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = "cdefgh" });
+    var file = try tmp.dir.openFile(testing.io, "f", .{});
+    defer file.close(testing.io);
+    var rbuf: [16]u8 = undefined;
+    var fr = file.reader(testing.io, &rbuf);
+
+    var wire: [32]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&wire);
+    out.vtable = &.{ .drain = std.Io.Writer.fixedDrain, .sendFile = mdSendFile };
+    var buf: [16]u8 = undefined;
+    var d: Upload.Declared = .{ .out = &out, .left = 4, .interface = .{ .vtable = &Upload.Declared.vtable, .buffer = &buf } };
+    const w = &d.interface;
+    try w.writeAll("ab");
+    const sent = w.sendFileAll(&fr, .unlimited);
+    try testing.expectError(error.WriteFailed, if (sent) |_| w.flush() else |e| e);
+    try testing.expectEqualStrings("abcd", out.buffered());
+}
+
+test "upload: a write that fails at the end of the body still hands over the answer" {
+    var rig: MdH1Rig = undefined;
+    try rig.start(md_ok, 0, "");
+    defer rig.stop();
+    var up = try rig.client.requestStreaming(.post, rig.url, .{}, 3);
+    // The head leaves; the body stays in the buffer until the end of it.
+    try up.flush();
+    try up.writer().writeAll("abc");
+    try up.conn.stream.shutdown(rig.threaded.io(), .send);
+    var res = try up.finish();
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+}
+
+test "http2 tunnel: a read limit set on it ends a read that gets nothing" {
+    var rig: ScriptRig = undefined;
+    try rig.start(&.{ .request, .{ .head = .{} } });
+    defer rig.stop();
+    var res = try rig.tunnel();
+    defer res.deinit();
+    const up = res.upgraded().?;
+    up.setReadTimeout(50);
+    {
+        const st = res.conn.h2_stream.?;
+        st.shared.sync.lock();
+        defer st.shared.sync.unlock();
+        try testing.expectEqual(50, st.shared.session.streams.getPtr(st.sid.?).?.stall_ms);
+    }
+    try testing.expectError(error.ReadFailed, up.reader().takeByte());
+    try testing.expectEqual(error.Timeout, res.readFailure());
 }
