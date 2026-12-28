@@ -14,6 +14,9 @@
 #     YAML_FUZZ=200000 scripts/modtest yaml   # a *_FUZZ* variable implies --fresh
 #     scripts/modtest yaml --llvm             # official Zig, see COMPILER
 #
+# A module with `test_parts` in build.zig has its suite run as that many
+# processes side by side (`-Dsplit-tests`); not in --fuzz mode.
+#
 # ── COMPILER ───────────────────────────────────────────────────────────────────
 #
 # A plain lane runs with the local `zig-fast` when it is installed and
@@ -247,7 +250,10 @@ fi
 : "${ZIGLIBS_MEM_MAX:=4G}"
 : "${ZIGLIBS_MODTEST_LOG_MAX:=256M}"
 : "${NICE:=15}"
-: "${JOBS:=2}"
+# A split suite (`test_parts` in build.zig) needs a job per part, or the parts
+# wait for each other; `JOBS` from the caller wins.
+parts=$(sed -nE "s/.*\.\{ \.name = \"$module\",.*\.test_parts = ([0-9]+).*/\1/p" "$REPO_ROOT/build.zig" 2>/dev/null | head -n 1)
+: "${JOBS:=${parts:-2}}"
 : "${LINES:=40}"
 export ZIGLIBS_MEM_MAX
 
@@ -437,9 +443,23 @@ else
     fi
     # A cache of its own: the two compilers never read each other's entries.
     [[ "$compiler" == zig-fast ]] && compiler_args=(-Dselfhosted=true --error-style report --cache-dir "$cache_dir/fast")
+    run_example() {
+        timeout "$timeout_spec" \
+            "$compiler" build "run-example-$module" -j"$JOBS" --summary failures ${compiler_args[@]+"${compiler_args[@]}"} -Dsplit-tests 2>&1 \
+            | head -c "$ZIGLIBS_MODTEST_LOG_MAX" > "$log.example"
+    }
+    has_example=0
+    [[ ${#build_args[@]} -eq 0 && -f "$REPO_ROOT/modules/$module/example/main.zig" ]] && has_example=1
+    # A split suite is one that is long: its example is built and run beside it
+    # instead of after it.
+    example_pid=""
+    if [[ "$has_example" == 1 && -n "$parts" ]]; then
+        run_example &
+        example_pid=$!
+    fi
     timeout "$timeout_spec" \
         ${netns_run[@]+"${netns_run[@]}"} "$compiler" build "test-$module" -j"$JOBS" --summary all \
-            ${compiler_args[@]+"${compiler_args[@]}"} \
+            ${compiler_args[@]+"${compiler_args[@]}"} -Dsplit-tests \
             ${fresh_args[@]+"${fresh_args[@]}"} ${build_args[@]+"${build_args[@]}"} 2>&1 \
         | head -c "$ZIGLIBS_MODTEST_LOG_MAX" > "$log"
 fi
@@ -452,10 +472,12 @@ rc=$?
 # a full CI went red. So the plain lane runs it as well: a second or two from the edit loop's compiler. Not with
 # arguments (a filter, a mode, a target: a part is the point). Its output is no stray stderr, hence a log of its own.
 example_rc=0
-if [[ "$mode" == lane && "$rc" == 0 && ${#build_args[@]} -eq 0 && -f "$REPO_ROOT/modules/$module/example/main.zig" ]]; then
-    timeout "$timeout_spec" \
-        "$compiler" build "run-example-$module" -j"$JOBS" --summary failures ${compiler_args[@]+"${compiler_args[@]}"} 2>&1 \
-        | head -c "$ZIGLIBS_MODTEST_LOG_MAX" > "$log.example"
+if [[ "$mode" == lane && -n "$example_pid" ]]; then
+    wait "$example_pid"
+    example_rc=$?
+    [[ "$rc" == 0 ]] || example_rc=0 # the tests' failure is the report
+elif [[ "$mode" == lane && "$rc" == 0 && "$has_example" == 1 ]]; then
+    run_example
     example_rc=$?
 fi
 
