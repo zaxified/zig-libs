@@ -118,6 +118,8 @@ pub const Gen = struct {
         sig_alg: ?[]const u8 = null,
         /// The whole SubjectPublicKeyInfo, in place of `key`'s.
         spki: ?[]const u8 = null,
+        /// Signs the TBSCertificate in place of `signer`; `sig_alg` names it.
+        sign: ?*const fn (tbs: []const u8, out: *[128]u8) []const u8 = null,
     };
 
     pub fn cert(g: *Gen, s: Spec) ![]const u8 {
@@ -136,6 +138,10 @@ pub const Gen = struct {
         });
         if (s.exts.len != 0) try parts.append(g.a, try g.tlv(0xa3, &.{try g.seq(s.exts)}));
         const tbs = try g.seq(parts.items);
+        if (s.sign) |f| {
+            var out: [128]u8 = undefined;
+            return g.seq(&.{ tbs, alg, try g.tlv(0x03, &.{ &.{0x00}, f(tbs, &out) }) });
+        }
         const sig = try s.signer.sign(tbs, null);
         var sig_buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
         return g.seq(&.{ tbs, alg, try g.tlv(0x03, &.{ &.{0x00}, sig.toDer(&sig_buf) }) });

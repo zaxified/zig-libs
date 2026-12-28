@@ -4848,14 +4848,16 @@ const CertificatePublicKey = struct {
                 }
             },
             inline .ed25519 => |comptime_scheme| {
+                // zig-libs tlsclient: `ct25519` by the cofactorless equation,
+                // as `x509` checks a link and `tls13` a client; std's
+                // incremental verifier is cofactored. `fromBytes` refuses a
+                // key that is not canonically encoded, which
+                // `verifyEd25519Strict` alone would decode.
                 const Eddsa = SchemeEddsa(comptime_scheme);
                 if (encoded_sig.len != Eddsa.Signature.encoded_length) return error.InvalidEncoding;
-                const sig = Eddsa.Signature.fromBytes(encoded_sig[0..Eddsa.Signature.encoded_length].*);
                 if (pub_key.len != Eddsa.PublicKey.encoded_length) return error.InvalidEncoding;
-                const key = try Eddsa.PublicKey.fromBytes(pub_key[0..Eddsa.PublicKey.encoded_length].*);
-                var ver = try sig.verifier(key);
-                for (msg) |part| ver.update(part);
-                try ver.verify();
+                _ = try Eddsa.PublicKey.fromBytes(pub_key[0..Eddsa.PublicKey.encoded_length].*);
+                try ct25519.verifyEd25519Strict(encoded_sig[0..Eddsa.Signature.encoded_length].*, signed, pub_key[0..Eddsa.PublicKey.encoded_length].*);
             },
             else => unreachable,
         }
@@ -5224,6 +5226,53 @@ test "server signature: a genuine P-256 / P-384 / RSA-PSS / PKCS#1 signature ver
             try std.testing.expectError(error.TlsBadSignatureScheme, testServerSignatureIn(v, &key, .rsa_pkcs1_sha1, v15_sha1, &parts));
         v15[5] ^= 0x01;
         try std.testing.expectError(error.InvalidSignature, testServerSignatureIn(.tls_1_2, &key, .rsa_pkcs1_sha256, v15, &parts));
+    }
+}
+
+test "server signature: Ed25519 is cofactorless, and its key canonically encoded, in TLS 1.3 and 1.2" {
+    const Ed25519 = crypto.sign.Ed25519;
+    const Curve = crypto.ecc.Edwards25519;
+    const Sha512 = crypto.hash.sha2.Sha512;
+    const parts = [_][]const u8{ "signed ", "in ", "parts" };
+    const content = "signed in parts";
+    const seed: [32]u8 = @splat(0x42);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    const pk = kp.public_key.toBytes();
+    var key: CertificatePublicKey = undefined;
+    try key.init(.curveEd25519, &pk);
+    const honest = (try kp.sign(content, null)).toBytes();
+    // R' = [r]B + (0, -1), S = r + H(R' || A || m)·a: the cofactored equation
+    // holds, [S]B = R' + [k]A does not. Only the holder of the key can make it.
+    var expanded: [64]u8 = undefined;
+    Sha512.hash(&seed, &expanded, .{});
+    var a = expanded[0..32].*;
+    Curve.scalar.clamp(&a);
+    const r = Curve.scalar.reduce64(@splat(0x17));
+    var t: [32]u8 = @splat(0xff);
+    t[0] = 0xec;
+    t[31] = 0x7f;
+    const r_bytes = (try Curve.basePoint.mul(r)).add(try Curve.fromBytes(t)).toBytes();
+    var h = Sha512.init(.{});
+    h.update(&r_bytes);
+    h.update(&pk);
+    h.update(content);
+    var hram: [64]u8 = undefined;
+    h.final(&hram);
+    const torsion = r_bytes ++ Curve.scalar.mulAdd(Curve.scalar.reduce64(hram), a, r);
+    try Ed25519.Signature.fromBytes(torsion).verify(content, kp.public_key);
+    // y = p + 3, on the curve and of large order: 3 written with p added.
+    var wide: [32]u8 = @splat(0xff);
+    wide[0] = 0xf0;
+    wide[31] = 0x7f;
+    try (try Curve.fromBytes(wide)).rejectLowOrder();
+    var wide_key: CertificatePublicKey = undefined;
+    try wide_key.init(.curveEd25519, &wide);
+    for ([_]tls.ProtocolVersion{ .tls_1_3, .tls_1_2 }) |v| {
+        try testServerSignatureIn(v, &key, .ed25519, &honest, &parts);
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignatureIn(v, &key, .ed25519, &honest, parts[0..2]));
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignatureIn(v, &key, .ed25519, &torsion, &parts));
+        try std.testing.expectError(error.NonCanonical, testServerSignatureIn(v, &wide_key, .ed25519, &honest, &parts));
+        try std.testing.expectError(error.InvalidEncoding, testServerSignatureIn(v, &key, .ed25519, honest[0..63], &parts));
     }
 }
 

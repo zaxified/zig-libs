@@ -1878,3 +1878,77 @@ test "verifyMlDsaLink applies the subject's validity" {
     try testing.expectError(error.CertificateNotYetValid, chain_mod.verifyMlDsaLink(mldsa.leaf44, mldsa.inter44, 0));
     try testing.expectError(error.CertificateExpired, chain_mod.verifyMlDsaLink(mldsa.leaf44, mldsa.inter44, std.math.maxInt(i64)));
 }
+
+/// The key of the Ed25519 issuer below, and a signature by it whose `R`
+/// carries the point of order 2: `R' = [r]B + (0, -1)`,
+/// `S = r + H(R' || A || m)·a`. `[8][S]B = [8]R' + [8][k]A` holds, `[S]B =
+/// R' + [k]A` does not. Only the holder of the key can make one.
+const ed_torsion = struct {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const Curve = std.crypto.ecc.Edwards25519;
+    const seed: [32]u8 = @splat(0x42);
+
+    fn honest(m: []const u8, out: *[128]u8) []const u8 {
+        const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+        out[0..64].* = (kp.sign(m, null) catch unreachable).toBytes();
+        return out[0..64];
+    }
+
+    fn torsion(m: []const u8, out: *[128]u8) []const u8 {
+        const Sha512 = std.crypto.hash.sha2.Sha512;
+        const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+        var expanded: [64]u8 = undefined;
+        Sha512.hash(&seed, &expanded, .{});
+        var a = expanded[0..32].*;
+        Curve.scalar.clamp(&a);
+        const r = Curve.scalar.reduce64(@splat(0x17));
+        var t: [32]u8 = @splat(0xff);
+        t[0] = 0xec;
+        t[31] = 0x7f;
+        const point = (Curve.basePoint.mul(r) catch unreachable).add(Curve.fromBytes(t) catch unreachable);
+        out[0..32].* = point.toBytes();
+        var h = Sha512.init(.{});
+        h.update(out[0..32]);
+        h.update(&kp.public_key.toBytes());
+        h.update(m);
+        var hram: [64]u8 = undefined;
+        h.final(&hram);
+        out[32..64].* = Curve.scalar.mulAdd(Curve.scalar.reduce64(hram), a, r);
+        return out[0..64];
+    }
+};
+
+test "an Ed25519 link is cofactorless: a signature with a torsion part in R, which std's verify takes, is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(ed_torsion.seed);
+    const alg = try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2b, 0x65, 0x70 }})});
+    const spki = try g.seq(&.{ alg, try g.tlv(0x03, &.{ &.{0x00}, &kp.public_key.toBytes() }) });
+    const other = certgen.key(0x61);
+    const ca = try g.name("Ed25519 CA");
+    const root: certgen.Gen.Spec = .{ .subject = ca, .issuer = ca, .key = &other, .signer = &other, .spki = spki, .sig_alg = alg, .sign = ed_torsion.honest, .exts = &.{ try g.extCa(null), try g.extKuCa() } };
+    const roots = [_]chain_mod.CertDer{try g.cert(root)};
+    var leaf = root;
+    leaf.subject = try g.name("leaf");
+    leaf.spki = null;
+    leaf.exts = &.{ try g.extSanDns("example.com"), try g.extKuLeaf() };
+    const good = try g.cert(leaf);
+    leaf.sign = ed_torsion.torsion;
+    const bad = try g.cert(leaf);
+
+    const issuer = try Certificate.parse(.{ .buffer = roots[0], .index = 0 });
+    const std_good = try Certificate.parse(.{ .buffer = good, .index = 0 });
+    const std_bad = try Certificate.parse(.{ .buffer = bad, .index = 0 });
+    // The certificate means something: std takes it.
+    try std_bad.verify(issuer, certgen.t_now);
+
+    try chain_mod.verifyParsedLink(std_good, issuer, certgen.t_now);
+    try testing.expectError(error.CertificateSignatureInvalid, chain_mod.verifyParsedLink(std_bad, issuer, certgen.t_now));
+    _ = try chain_mod.verifyChain(testing.allocator, &.{good}, &roots, .{ .now_sec = certgen.t_now });
+    if (chain_mod.verifyChain(testing.allocator, &.{bad}, &roots, .{ .now_sec = certgen.t_now })) |_| return error.TestUnexpectedResult else |_| {}
+    // Names and dates of the link as std checks them.
+    try testing.expectError(error.CertificateIssuerMismatch, chain_mod.verifyParsedLink(issuer, std_good, certgen.t_now));
+    try testing.expectError(error.CertificateExpired, chain_mod.verifyParsedLink(std_good, issuer, certgen.t_na + 1));
+    try testing.expectError(error.CertificateNotYetValid, chain_mod.verifyParsedLink(std_good, issuer, certgen.t_nb - 1));
+}

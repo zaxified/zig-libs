@@ -57,13 +57,13 @@ pub fn verifyAgainstBundle(chain: []const []const u8, bundle: *const Certificate
 
 /// `.ca = .self_signed`: the leaf `der` is signed by its own key and valid at
 /// `now_sec`. `parsed` is std's reading of it, null when std's parser does not
-/// know it. std checks issuer name, validity window and signature
-/// (`Parsed.verify` against itself); a leaf std cannot read is checked the
+/// know it. `x509.verifyParsedLink` checks issuer name, validity window and
+/// signature, by the rules a chain is checked with; a leaf std cannot read is checked the
 /// same way by `x509` when it is ML-DSA (RFC 9881, 2026-12-09; std's parser
 /// refuses the OID), and refused otherwise (RSASSA-PSS, SLH-DSA).
 /// `noinline`: ML-DSA verification needs a large frame (see `Client.init`).
 pub noinline fn verifySelfSigned(der: []const u8, parsed: ?Certificate.Parsed, now_sec: i64) !void {
-    if (parsed) |p| return p.verify(p, now_sec);
+    if (parsed) |p| return x509.verifyParsedLink(p, p, now_sec);
     x509.chain.verifyMlDsaLink(der, der, now_sec) catch |e| return switch (e) {
         error.CertificateExpired => error.CertificateExpired,
         error.CertificateNotYetValid => error.CertificateNotYetValid,
@@ -560,7 +560,7 @@ test "verifySelfSigned (2026-12-10): an ML-DSA leaf std cannot read is checked b
     try testing.expectError(error.TlsCertificateNotVerified, verifySelfSigned(forged, null, now_pq));
 }
 
-test "verifySelfSigned (2026-12-10): a leaf std reads is checked by std against itself; without std's reading a non-ML-DSA leaf is refused" {
+test "verifySelfSigned (2026-12-10): a leaf std reads is checked against itself; without std's reading a non-ML-DSA leaf is refused" {
     var buf: [4096]u8 = undefined;
     const self = try pemToDer(@embedFile("testdata/selfsigned.pem"), &buf);
     const parsed = (try stdParse(self)).?;

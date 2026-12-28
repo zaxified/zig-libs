@@ -2516,6 +2516,7 @@ test {
     _ = @import("stackprobe2_test.zig");
     _ = @import("mutation_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("verify_vectors_test.zig");
 }
 
 /// Deterministic scalars — this module has no RNG and its tests must be
