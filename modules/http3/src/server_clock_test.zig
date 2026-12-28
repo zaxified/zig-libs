@@ -285,6 +285,33 @@ test "the time of a silent client begins with what is out, and it is looked at s
     try testing.expectEqual(@as(?u62, code.excessive_load), state.closedFor(&x.r));
 }
 
+test "the time of a silent client begins anew with each response, also while something else of the server is out" {
+    var x: Hand(StreamsTransport) = .{};
+    var o = x.p.options();
+    o.write_timeout = span;
+    try x.init(o, .{});
+    defer x.deinit();
+    try x.turns();
+    x.r.h.pair.withholds = true;
+    const id = try x.open(&to("/"));
+    try x.answers(id, "one", false);
+    try x.turns();
+    // From here on the transport says what the test says. That the client has all there is of the response is no octet more.
+    const q = x.r.h.t(.server);
+    const out: transport.SendProgress = .{ .given = 10, .acked = 0, .acked_all = 50, .out_all = 100, .waits = false, .turns = 1 };
+    var none = out;
+    none.given = 0;
+    for ([_]struct { transport.SendProgress, u64 }{ .{ out, 0 }, .{ out, span - 1 }, .{ none, 10 }, .{ none, span }, .{ out, 0 }, .{ out, span - 1 } }) |step| {
+        q.says = step[0];
+        x.r.h.now += step[1];
+        _ = x.r.drive();
+        try testing.expect(x.r.conn.phase == .serving);
+    }
+    x.r.h.now += 1;
+    _ = x.r.drive();
+    try testing.expect(x.r.conn.phase != .serving);
+}
+
 test "a response that is delivered has no clock, though its handler goes on" {
     var x: Hand(StreamsTransport) = .{};
     var o = x.p.options();
@@ -484,9 +511,10 @@ fn drains(r: anytype) bool {
 }
 
 /// Half a head: a HEADERS frame of 65 octets, and two of them.
-fn half(r: anytype) !void {
+fn half(r: anytype) !transport.StreamId {
     const id = try r.h.t(.client).openStream(.bidi);
     try testing.expectEqual(5, try r.h.t(.client).write(id, "\x01\x40\x41\x00\x00"));
+    return id;
 }
 
 test "request_idle_timeout: a handler whose request is given up holds it off, and half a head does" {
@@ -497,18 +525,15 @@ test "request_idle_timeout: a handler whose request is given up holds it off, an
         o.limits.head_timeout = 0;
         try x.init(o, .{ .now = 1000 * second });
         defer x.deinit();
-        if (head) try half(&x.r) else {
-            const id = try x.r.request(&to("/"), true);
-            try x.turns();
-            x.r.h.ses(.client).abort(x.r.h.t(.client), id, code.request_cancelled);
-        }
+        const id = if (head) try half(&x.r) else try x.r.request(&to("/"), true);
+        try x.turns();
+        if (!head) x.r.h.ses(.client).abort(x.r.h.t(.client), id, code.request_cancelled);
         for (0..10) |_| try x.after(4 * second);
         try testing.expectEqual(@as(usize, @intFromBool(!head)), x.r.conn.outs.items.len);
         try testing.expectEqual(@as(usize, @intFromBool(head)), x.r.conn.session.live());
         try testing.expect(!drains(&x.r));
-        if (head) continue;
-        // From the end of the handler on.
-        try testing.expect(x.r.tasks.one());
+        // From the end of the handler on, or of the stream.
+        if (head) x.r.h.t(.client).reset(id, code.request_cancelled) else try testing.expect(x.r.tasks.one());
         try x.turns();
         try x.after(5 * second - 1);
         try testing.expect(!drains(&x.r));
@@ -551,7 +576,7 @@ test "request_idle_timeout: what comes in the turn in which the time is over cou
         x.r.h.now = 1000 * second;
         x.r.h.tick = 0;
         try x.turns();
-        if (what == .head) try half(&x.r) else s.id = try x.r.request(&to("/"), true);
+        if (what == .head) _ = try half(&x.r) else s.id = try x.r.request(&to("/"), true);
         for (0..10) |_| _ = try x.r.h.turn();
         x.r.h.now += 5 * second;
         _ = x.r.drive();

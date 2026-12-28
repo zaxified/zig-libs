@@ -313,7 +313,8 @@ fn honest(r: *Rig(StreamsTransport)) void {
 }
 
 test "ceiling: past it nobody begins beside an answer until the client has taken as much as one more costs, whatever it took before" {
-    for ([_]bool{ false, true }) |no_credit| {
+    // While a handler waits for a thread it counts as one that begins now; what the client took counts from when it did.
+    for ([_]bool{ false, true, false }, [_]bool{ false, false, true }) |no_credit, waits| {
         var x: Stand = .{};
         var r: Rig(StreamsTransport) = undefined;
         try r.init(.{ .options = x.options(), .config = .{ .stream_buffer = if (no_credit) 16 << 10 else 64 << 10, .connection_buffer = 256 << 10 } });
@@ -327,21 +328,26 @@ test "ceiling: past it nobody begins beside an answer until the client has taken
         try testing.expect(acked(&r) >= 60_000);
         // Then one of which nothing is acknowledged, or that gets no credit for its rest.
         if (no_credit) r.h.end(.client).read = false else r.h.pair.withholds = true;
-        const base = acked(&r);
+        var base = acked(&r);
         const id = try r.request(&to("/big"), true);
         try r.run();
         const o = r.conn.find(@backingInt(id)).?;
         try testing.expectEqual(no_credit, o.held != 0);
         if (no_credit) allAcknowledged(&r, id);
+        r.auto = false;
+        if (waits) {
+            try r.h.pair.acknowledge();
+            try testing.expectEqual(@as(usize, 1), try begins(&r, 1));
+            base = acked(&r);
+        }
         x.held.store(1, .monotonic);
         x.free(0);
-        r.auto = false;
         try testing.expectEqual(@as(usize, 0), try begins(&r, 1));
         if (!no_credit) while (true) {
             try r.h.pair.acknowledge();
             try r.run();
             const enough = acked(&r) - base >= own;
-            try testing.expectEqual(@intFromBool(enough), r.tasks.queue.items.len);
+            try testing.expectEqual(@as(usize, @intFromBool(enough)) + @intFromBool(waits), r.tasks.queue.items.len);
             if (enough) break;
         };
         try done(&r, &x);
@@ -411,6 +417,30 @@ test "ceiling: an answer of the server itself that is not acknowledged holds up 
     try testing.expectEqual(@as(usize, 1), try begins(&r, 2));
     try done(&r, &x);
     try r.empty();
+}
+
+test "ceiling: when the handler of a request that was given up returns, the next begins before the owner sleeps" {
+    inline for (both) |T| {
+        var x: Stand = .{};
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = x.options() });
+        defer r.deinit();
+        still(&r);
+        x.free(0);
+        const id = try r.request(&harness.get, true);
+        try r.run();
+        giveUp(&r, id);
+        _ = try r.request(&harness.get, true);
+        try r.run();
+        try testing.expectEqual(@as(usize, 1), r.tasks.queue.items.len);
+        try testing.expect(r.tasks.one());
+        for (0..100) |_| {
+            if (r.drive() != .again) break;
+        } else return error.NeverSleeps;
+        try testing.expectEqual(@as(usize, 1), r.tasks.queue.items.len);
+        try done(&r, &x);
+        try r.empty();
+    }
 }
 
 test "ceiling: who has left something does not begin anew while others wait for a thread" {
@@ -583,10 +613,12 @@ test "ceiling: the dispatcher hears of every handler that is over" {
         for (0..3) |_| _ = try r.request(&harness.get, true);
         try r.run();
         try testing.expectEqual(@as(usize, 3), pool.n);
-        for (pool.tasks[0..3], 1..) |task, i| {
+        var over: [3]usize = undefined;
+        for (pool.tasks[0..3], &over) |task, *n| {
             task.func(task.ctx);
-            try testing.expectEqual(i, pool.over);
+            n.* = pool.over;
         }
+        try testing.expectEqual([3]usize{ 1, 2, 3 }, over);
         try r.run();
         try r.empty();
     }
@@ -780,13 +812,15 @@ test "ceiling: the piece a reader has copied when its request is given up stays 
         c.gate.unlock();
         giveUp(&r, id);
         try r.run();
-        c.gate.lock();
-        const job = c.jobs.getPtr(@backingInt(id)).?;
-        try testing.expectEqualSlices(u8, body[1000..][0..4096], job.unread());
-        job.consume(4096);
-        c.credit(@backingInt(id), 4096);
-        try testing.expectEqual(@as(usize, 0), job.unread().len);
-        c.gate.unlock();
+        {
+            c.gate.lock();
+            defer c.gate.unlock();
+            const job = c.jobs.getPtr(@backingInt(id)).?;
+            try testing.expectEqualSlices(u8, body[1000..][0..4096], job.unread());
+            job.consume(4096);
+            c.credit(@backingInt(id), 4096);
+            try testing.expectEqual(@as(usize, 0), job.unread().len);
+        }
         try testing.expectEqual(@as(u64, 0), c.queued().unread);
         try done(&r, &x);
         try r.empty();
