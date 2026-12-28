@@ -15711,3 +15711,431 @@ test "addresses: without concurrency the connect runs on the calling thread" {
     defer res.deinit();
     try testing.expectEqual(200, res.status);
 }
+
+// ── one proxy between a client and an origin ────────────────────────────────
+
+/// An origin, a proxy in front of it that speaks to it over HTTP/1.1 or h2c,
+/// and both servers' threads. In place.
+const ProxyRig = struct {
+    threaded: std.Io.Threaded,
+    td: H2ThreadDispatcher,
+    origin: Server,
+    back: Client,
+    pool: http.h2_upstream.Pool,
+    ph: http.proxy.ProxyHandler,
+    front: Server,
+    threads: [2]std.Thread,
+
+    const Setup = struct {
+        origin: Server.Handler,
+        h2: bool,
+        back: Client.Options = .{},
+        modify_response: ?http.proxy.ModifyResponse = null,
+        error_handler: ?http.proxy.ErrorHandler = null,
+        /// Off: the front server serves HTTP/2 without a dispatcher.
+        front_dispatch: bool = true,
+        /// On: the front server's handler runs at HEADERS and reads the body.
+        front_stream: bool = false,
+    };
+
+    fn start(rig: *ProxyRig, setup: Setup) !void {
+        const gpa = testing.allocator;
+        rig.threaded = .init(gpa, .{});
+        errdefer rig.threaded.deinit();
+        const io = rig.threaded.io();
+        rig.td = .{};
+        rig.origin = Server.init(io, gpa, .{
+            .handler = setup.origin,
+            .enable_h2c = setup.h2,
+            .h2_websocket = true,
+            .h2_dispatcher = rig.td.iface(),
+        });
+        errdefer rig.origin.deinit();
+        rig.origin.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        rig.back = Client.init(io, gpa, setup.back);
+        errdefer rig.back.deinit();
+        rig.pool = http.h2_upstream.Pool.init(gpa, .{ .client = &rig.back });
+        errdefer rig.pool.deinit();
+        rig.ph = try http.proxy.ProxyHandler.init(.{
+            .client = &rig.back,
+            .h2_upstream = if (setup.h2) &rig.pool else null,
+            .backend = .{
+                .host = "127.0.0.1",
+                .port = rig.origin.boundAddress().getPort(),
+                .protocol = if (setup.h2) .h2c else .http1,
+            },
+            .h2_tunnel_grace_ms = 2000,
+            .modify_response = setup.modify_response,
+            .error_handler = setup.error_handler,
+        });
+        rig.front = Server.init(io, gpa, .{
+            .handler = http.proxy.ProxyHandler.handler,
+            .context = &rig.ph,
+            .enable_h2c = true,
+            .h2_websocket = true,
+            .h2_dispatcher = if (setup.front_dispatch) rig.td.iface() else null,
+            .h2_stream_request = if (setup.front_stream) everyRequestStreams else null,
+        });
+        errdefer rig.front.deinit();
+        rig.front.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        rig.threads[0] = try std.Thread.spawn(.{}, h2ServeWrap, .{&rig.origin});
+        rig.threads[1] = try std.Thread.spawn(.{}, h2ServeWrap, .{&rig.front});
+    }
+
+    fn stop(rig: *ProxyRig) void {
+        rig.front.shutdown();
+        rig.threads[1].join();
+        rig.front.deinit();
+        rig.pool.deinit();
+        rig.back.deinit();
+        rig.origin.shutdown();
+        rig.threads[0].join();
+        rig.origin.deinit();
+        rig.td.join();
+        rig.threaded.deinit();
+    }
+};
+
+/// A raw connection to the proxy, so that a test says what is sent and when.
+const RawFront = struct {
+    stream: net.Stream,
+    io: std.Io,
+    rbuf: [4096]u8,
+    reader: net.Stream.Reader,
+    head: [2048]u8,
+    head_len: usize,
+
+    fn open(f: *RawFront, rig: *ProxyRig) !void {
+        f.io = rig.threaded.io();
+        f.stream = try rig.front.boundAddress().connect(f.io, .{ .mode = .stream });
+        f.reader = f.stream.reader(f.io, &f.rbuf);
+        f.head_len = 0;
+    }
+
+    fn close(f: *RawFront) void {
+        f.stream.close(f.io);
+    }
+
+    fn send(f: *RawFront, bytes: []const u8) !void {
+        var w = f.stream.writer(f.io, &.{});
+        try w.interface.writeAll(bytes);
+    }
+
+    /// The response head.
+    fn readHead(f: *RawFront) ![]const u8 {
+        while (true) {
+            const line = try f.reader.interface.takeDelimiterInclusive('\n');
+            if (line.len == 2) return f.head[0..f.head_len];
+            @memcpy(f.head[f.head_len..][0..line.len], line);
+            f.head_len += line.len;
+        }
+    }
+};
+
+const ws_request = "GET /ws HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+var tunnel_gone: std.atomic.Value(u32) = .init(0);
+
+/// Accepts a tunnel with an accept value nobody asked it for, echoes, and says
+/// "bye" after the other side's end.
+fn strayAcceptOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("Sec-WebSocket-Accept", "stray");
+    try rw.upgrade("websocket");
+    const up = req.upgraded(rw).?;
+    while (true) {
+        _ = up.reader.stream(up.writer, .unlimited) catch |err| {
+            if (err != error.EndOfStream) _ = tunnel_gone.fetchAdd(1, .release);
+            if (err != error.EndOfStream) return;
+            break;
+        };
+        try up.writer.flush();
+    }
+    try up.writer.writeAll("bye");
+    try up.writer.flush();
+}
+
+fn seenHook(_: ?*anyopaque, pr: *http.proxy.ProxyResponse) anyerror!void {
+    try pr.rw.setHeader("X-Seen", "1");
+}
+
+fn failingHook(_: ?*anyopaque, _: *http.proxy.ProxyResponse) anyerror!void {
+    return error.Unwanted;
+}
+
+test "proxy tunnel to an HTTP/2 backend: the proxy's own accept, the response hook, data and a half close" {
+    var rig: ProxyRig = undefined;
+    // No connect timeout: waiting for the backend's SETTINGS has no limit then.
+    try rig.start(.{ .origin = strayAcceptOrigin, .h2 = true, .back = .{ .connect_timeout_ms = 0 }, .modify_response = .{ .func = seenHook } });
+    defer rig.stop();
+    var f: RawFront = undefined;
+    try f.open(&rig);
+    defer f.close();
+    try f.send(ws_request);
+    const head = try f.readHead();
+    try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 101"));
+    try testing.expect(std.mem.find(u8, head, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+    try testing.expect(std.mem.find(u8, head, "stray") == null);
+    try testing.expect(std.ascii.findIgnoreCase(head, "x-seen: 1") != null);
+    try f.send("hello");
+    try testing.expectEqualStrings("hello", try f.reader.interface.takeArray(5));
+    // The end of what the client says is not the end of what it is told.
+    try f.stream.shutdown(f.io, .send);
+    try testing.expectEqualStrings("bye", try f.reader.interface.takeArray(3));
+}
+
+test "proxy tunnel to an HTTP/2 backend: an HTTP/2 client is given no accept value of the backend's" {
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = strayAcceptOrigin, .h2 = true });
+    defer rig.stop();
+    var client = Client.init(rig.threaded.io(), testing.allocator, .{ .http2 = .alpn() });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{rig.front.boundAddress().getPort()});
+    try primeH2c(&client, url);
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+    try testing.expect(res.header("sec-websocket-accept") == null);
+    try testing.expect(res.upgraded().?.finish(5000));
+}
+
+test "proxy tunnel to an HTTP/2 backend: a response hook that fails refuses the tunnel" {
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = strayAcceptOrigin, .h2 = true, .modify_response = .{ .func = failingHook } });
+    defer rig.stop();
+    var f: RawFront = undefined;
+    try f.open(&rig);
+    defer f.close();
+    try f.send(ws_request);
+    try testing.expect(std.mem.startsWith(u8, try f.readHead(), "HTTP/1.1 502"));
+}
+
+test "proxy tunnel to an HTTP/2 backend: a client that is torn away resets the backend's stream" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = strayAcceptOrigin, .h2 = true });
+    defer rig.stop();
+    const before = tunnel_gone.load(.acquire);
+    {
+        var f: RawFront = undefined;
+        try f.open(&rig);
+        defer f.close();
+        try f.send(ws_request);
+        _ = try f.readHead();
+        try f.send("x");
+        _ = try f.reader.interface.takeByte();
+        // Closing now resets the connection instead of ending it.
+        const linger: std.os.linux.linger = .{ .onoff = 1, .linger = 0 };
+        try testing.expectEqual(0, std.os.linux.setsockopt(f.stream.socket.handle, std.os.linux.SOL.SOCKET, std.os.linux.SO.LINGER, std.mem.asBytes(&linger), @sizeOf(std.os.linux.linger)));
+    }
+    var waited: usize = 0;
+    while (tunnel_gone.load(.acquire) == before and waited < 600) : (waited += 1) {
+        try rig.threaded.io().sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(tunnel_gone.load(.acquire) != before);
+}
+
+var keys_seen: [2][24]u8 = undefined;
+var keys_count: std.atomic.Value(u32) = .init(0);
+
+fn keyOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    const i = keys_count.fetchAdd(1, .acq_rel);
+    if (i < keys_seen.len) if (req.header("sec-websocket-key")) |key| @memcpy(&keys_seen[i], key[0..24]);
+    try rw.writeError(403, "no");
+}
+
+test "proxy: each extended CONNECT forwarded over HTTP/1.1 gets a key of its own" {
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = keyOrigin, .h2 = false });
+    defer rig.stop();
+    keys_count.store(0, .release);
+    keys_seen = @splat(@splat(0));
+    var client = Client.init(rig.threaded.io(), testing.allocator, .{ .http2 = .alpn() });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{rig.front.boundAddress().getPort()});
+    try primeH2c(&client, url);
+    for (0..2) |_| {
+        var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+        defer res.deinit();
+        try testing.expectEqual(403, res.status);
+    }
+    try testing.expectEqual(2, keys_count.load(.acquire));
+    try testing.expect(!std.mem.eql(u8, &keys_seen[0], &keys_seen[1]));
+}
+
+/// Reads the whole body, waits a little, and tells which connection it was.
+fn lateOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try req.reader().streamRemaining(&w);
+    try testing.io.sleep(.fromMilliseconds(80), .awake);
+    try rw.writer().print("{d}", .{req.peer.?.getPort()});
+}
+
+/// A POST on a connection of its own, the body sent after a moment; the reply's body.
+fn latePost(rig: *ProxyRig, chunked: bool, out: []u8) ![]const u8 {
+    var f: RawFront = undefined;
+    try f.open(rig);
+    defer f.close();
+    try f.send(if (chunked)
+        "POST /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+    else
+        "POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\nhi");
+    if (chunked) {
+        try f.io.sleep(.fromMilliseconds(30), .awake);
+        try f.send("2\r\nhi\r\n0\r\n\r\n");
+    }
+    const head = try f.readHead();
+    try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200"));
+    const at = std.ascii.findIgnoreCase(head, "content-length: ").? + "content-length: ".len;
+    const n = try std.fmt.parseInt(usize, head[at..std.mem.findScalarPos(u8, head, at, '\r').?], 10);
+    @memcpy(out[0..n], try f.reader.interface.take(n));
+    return out[0..n];
+}
+
+test "proxy: an upload leaves the backend connection to the next request, and needs no total timeout" {
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = lateOrigin, .h2 = false, .back = .{ .total_timeout_ms = 0 } });
+    defer rig.stop();
+    var first: [8]u8 = undefined;
+    var next: [8]u8 = undefined;
+    for ([_]bool{ true, false }) |chunked| {
+        const one = try latePost(&rig, chunked, &first);
+        const two = try latePost(&rig, chunked, &next);
+        try testing.expectEqualStrings(one, two);
+    }
+}
+
+var body_heads: std.atomic.Value(u32) = .init(0);
+
+fn bodyOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    _ = body_heads.fetchAdd(1, .acq_rel);
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try req.reader().streamRemaining(&w);
+    try rw.writeAll("ok");
+}
+
+const BodyFailure = struct {
+    err: ?anyerror = null,
+
+    fn handle(ctx: ?*anyopaque, rw: *Server.ResponseWriter, _: *Server.Request, failure: http.proxy.Failure) anyerror!void {
+        const s: *BodyFailure = @ptrCast(@alignCast(ctx.?));
+        s.err = failure.err;
+        rw.setStatus(failure.status);
+    }
+};
+
+test "proxy: a request body that breaks while the backend is waited for is what the failure names" {
+    for ([_]bool{ false, true }) |over_h2| {
+        var seen: BodyFailure = .{};
+        var rig: ProxyRig = undefined;
+        try rig.start(.{ .origin = bodyOrigin, .h2 = over_h2, .error_handler = .{ .ctx = &seen, .func = BodyFailure.handle } });
+        defer rig.stop();
+        const before = body_heads.load(.acquire);
+        var f: RawFront = undefined;
+        try f.open(&rig);
+        defer f.close();
+        try f.send("POST /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+        var waited: usize = 0;
+        while (body_heads.load(.acquire) == before and waited < 600) : (waited += 1) try f.io.sleep(.fromMilliseconds(5), .awake);
+        try f.send("zz\r\n");
+        try testing.expect(std.mem.startsWith(u8, try f.readHead(), "HTTP/1.1 502"));
+        try testing.expectEqual(@as(?anyerror, error.RequestBodyFailed), seen.err);
+    }
+}
+
+test "proxy: a client that waits for 100 Continue is invited to send its body" {
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = lateOrigin, .h2 = false });
+    defer rig.stop();
+    var f: RawFront = undefined;
+    try f.open(&rig);
+    defer f.close();
+    try f.send("POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try f.readHead(), "HTTP/1.1 100"));
+    f.head_len = 0;
+    try f.send("hi");
+    try testing.expect(std.mem.startsWith(u8, try f.readHead(), "HTTP/1.1 200"));
+}
+
+/// Answers in two parts with a pause between them, after the whole body.
+fn slowAnswerOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try req.reader().streamRemaining(&w);
+    try rw.writer().writeAll("one");
+    try rw.flush();
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try rw.writer().writeAll("two");
+}
+
+test "proxy: the total timeout of an upload ends with the head of its answer" {
+    var rig: ProxyRig = undefined;
+    try rig.start(.{ .origin = slowAnswerOrigin, .h2 = false, .back = .{ .total_timeout_ms = 250 } });
+    defer rig.stop();
+    var f: RawFront = undefined;
+    try f.open(&rig);
+    defer f.close();
+    try f.send("POST /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    try f.io.sleep(.fromMilliseconds(20), .awake);
+    try f.send("2\r\nhi\r\n0\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try f.readHead(), "HTTP/1.1 200"));
+    var rest: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&rest);
+    _ = try f.reader.interface.streamRemaining(&out);
+    // Both parts, and the end of the chunked body.
+    try testing.expect(std.mem.find(u8, out.buffered(), "two") != null);
+    try testing.expect(std.mem.endsWith(u8, out.buffered(), "0\r\n\r\n"));
+}
+
+fn everyRequestStreams(_: ?*anyopaque, _: Server.H2RequestPreview) bool {
+    return true;
+}
+
+var early_answer: std.Io.Event = .unset;
+
+fn earlyOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writeAll("ok");
+    try rw.flush();
+    _ = try req.reader().discardRemaining();
+}
+
+fn earlyHook(ctx: ?*anyopaque, _: *http.proxy.ProxyResponse) anyerror!void {
+    const io: *const std.Io = @ptrCast(@alignCast(ctx.?));
+    early_answer.set(io.*);
+}
+
+test "proxy: an HTTP/2 upload takes a second task only where the server has a dispatcher" {
+    for ([_]bool{ false, true }) |dispatch| {
+        var io: std.Io = undefined;
+        var rig: ProxyRig = undefined;
+        early_answer.reset();
+        try rig.start(.{ .origin = earlyOrigin, .h2 = false, .front_dispatch = dispatch, .front_stream = true, .modify_response = .{ .ctx = &io, .func = earlyHook } });
+        defer rig.stop();
+        io = rig.threaded.io();
+        const stream = try rig.front.boundAddress().connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [512]u8 = undefined;
+        var out = stream.writer(io, &wbuf);
+        const w = &out.interface;
+        // Preface, SETTINGS, the HEADERS of `POST http://t/` and half the body.
+        try w.writeAll("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++ "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+            "\x00\x00\x06\x01\x04\x00\x00\x00\x01" ++ "\x83\x86\x84\x41\x01t" ++
+            "\x00\x00\x02\x00\x00\x00\x00\x00\x01" ++ "he");
+        try w.flush();
+        // The origin has answered. With one task the proxy reads that answer
+        // only after the body, so no wait of any length sees it before.
+        const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(if (dispatch) 20 else 2), .clock = .awake } };
+        const early = if (early_answer.waitTimeout(io, wait)) |_| true else |err| switch (err) {
+            error.Timeout => false,
+            else => return err,
+        };
+        try testing.expectEqual(dispatch, early);
+        try w.writeAll("\x00\x00\x02\x00\x01\x00\x00\x00\x01" ++ "lo");
+        try w.flush();
+        try early_answer.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
+    }
+}
