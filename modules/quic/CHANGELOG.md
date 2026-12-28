@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **Performance:** the flags of a stream are changed together where one change was read back at once: 0.8 to 1.4 % fewer cycles for requests with small answers.
 - **2026-12-28** — **Performance:** `recv_buffer.RecvBuffer` divides by the chunk size only when octets are not for its last chunk: 0.4 to 1.3 % fewer cycles for larger transfers.
 - **2026-12-28** — **CHANGED, Performance:** `send_buffer.SendBuffer.copyOut` takes a `*SendBuffer`, not a `*const` one: it begins to look at the piece it stopped at last. Up to 2.4 % fewer cycles with much data waiting.
 - **2026-12-28** — **Performance:** the clearing of the stack behind each packet stores 32 octets at a time (`quic-crypto` too): 1.4 to 2.9 % fewer cycles. As much is cleared as before, in the same place, in each optimized mode: `burn_test.zig` looks, on a stack of its own.
