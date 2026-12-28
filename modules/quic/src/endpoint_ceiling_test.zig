@@ -87,10 +87,9 @@ fn fill(e: *endpoint.Endpoint, shared: *Ceiling.Shared, top: usize, parts: []con
     shared.octets.store(said + rest + nobodys, .monotonic);
 }
 
-/// Looks twice, 10 ms apart, which is when what stays above the ceiling is closed for. How many were.
-fn twice(e: *endpoint.Endpoint, now: u64) u64 {
-    look(e, now);
-    look(e, now + 10 * ms);
+/// Looks for 10 ms, which is when what stays above the ceiling is closed for. How many were.
+fn stays(e: *endpoint.Endpoint, now: u64) u64 {
+    for (0..11) |i| look(e, now + i * ms);
     return e.stats().memory_closed;
 }
 
@@ -423,7 +422,11 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
     look(e, r.t.now + second);
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
     while (e.next(r.t.now + second)) |_| {}
-    try testing.expectEqual(@as(?u64, r.t.now + second + 10 * ms), e.nextTimeout());
+    for (1..10) |i| {
+        try testing.expectEqual(@as(?u64, r.t.now + second + i * ms), e.nextTimeout());
+        while (e.next(r.t.now + second + i * ms)) |_| {}
+        try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    }
     look(e, r.t.now + second + 10 * ms);
     try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
     try testing.expect(e.slots[2].c.?.isOver());
@@ -436,19 +439,18 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
     e.slots[0].c.?.beside.octets += 3 * mib;
     e.slots[0].c.?.beside.unsent += 3 * mib;
     // All that is unread together is not enough: then it is not they who are above the whole, and nobody goes.
-    for (0..3) |i| look(e, r.t.now + 3 * second + i * 20 * ms);
+    for (0..60) |i| look(e, r.t.now + 3 * second + i * ms);
     try testing.expect(shared.over.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
     // Now it is.
     _ = shared.octets.fetchSub(80_000, .monotonic);
-    look(e, r.t.now + 4 * second);
-    try testing.expectEqual(@as(u64, 3), e.stats().memory_closed);
+    try testing.expectEqual(@as(u64, 3), stays(e, r.t.now + 4 * second));
     try testing.expect(!e.slots[0].c.?.isOver() and !e.slots[4].c.?.isOver());
     shared.octets.store(0, .monotonic);
     for (e.slots[0..5]) |*s| if (s.c) |c| {
         c.beside = .{};
     };
-    try r.t.run(second);
+    try r.t.run(5 * second);
     try testing.expectEqual(@as(u64, 0), e.going);
     try testing.expect(!e.crowded);
     try town.audit(e);
@@ -486,7 +488,9 @@ test "ceiling: nobody is closed for less than a 32nd of it, nor while it goes do
     try testing.expectEqual(@as(u64, 0), try Look.at(e, &shared, others, &now, 0));
     // The same way, up again in between and down as fast: only what is less than ever counts, and that has an end.
     for ([_]usize{ 480, 400, 330 }) |x| try testing.expectEqual(@as(u64, 0), try Look.at(e, &shared, others, &now, x));
-    _ = try Look.at(e, &shared, others, &now, 450);
+    for (0..9) |_| try testing.expectEqual(@as(u64, 0), try Look.at(e, &shared, others, &now, 450));
+    now += 10 * ms;
+    look(e, now);
     try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
     try testing.expect(e.slots[0].c.?.isOver());
     for (e.slots[0..2]) |*s| s.c.?.beside = .{};
@@ -533,8 +537,10 @@ test "ceiling: who can give something back has a turn for it before anybody is c
             // They gave nothing back.
             _ = e.next(now);
             try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
-            now += 10 * ms;
-            _ = e.next(now);
+            for (0..10) |_| {
+                now += ms;
+                _ = e.next(now);
+            }
             try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
             try testing.expect(e.slots[0].c.?.isOver());
         }
@@ -857,7 +863,7 @@ test "ceiling: unread counts in lots of 4 KiB and more, and a 32nd of the ceilin
             parts[16] = unread(8192);
             fill(e, &shared, top, &parts, 0, 70 << 10);
         }
-        try testing.expectEqual(worth, twice(e, r.t.now) > 0);
+        try testing.expectEqual(worth, stays(e, r.t.now) > 0);
     }
 }
 
@@ -871,7 +877,7 @@ test "ceiling: what handlers hold is nobody's to give back, and no more are clos
         const e = r.server();
         try connected(&r, 7);
         fill(e, &shared, top, &parts, 500 << 10, excess);
-        const n = twice(e, r.t.now);
+        const n = stays(e, r.t.now);
         // Less than a 32nd of it is nobody closed for, however much is nobody's.
         if (excess < top / Ceiling.closes_from) {
             try testing.expectEqual(@as(u64, 0), n);
@@ -887,14 +893,14 @@ test "ceiling: who has most unread is closed first, and then the next in the ord
     const e = r.server();
     try connected(&r, 4);
     fill(e, &shared, top, &.{ unread(200 << 10), unread(200 << 10), unread(1000 << 10) }, 0, 1100 << 10);
-    try testing.expectEqual(@as(u64, 2), twice(e, r.t.now));
+    try testing.expectEqual(@as(u64, 2), stays(e, r.t.now));
     try testing.expect(e.slots[0].c.?.isOver() and e.slots[2].c.?.isOver());
     try testing.expect(!e.slots[1].c.?.isOver());
 }
 
-test "ceiling: what stays above it is closed for in 10 ms, and in 3 ms if it grows" {
+test "ceiling: what stays above it is closed for in 10 ms, and in 3 ms if it grows beyond an eighth of it" {
     const top = 8 * mib;
-    const parts: [2]quic.Connection.Beside = @splat(unread(300 << 10));
+    const parts: [2]quic.Connection.Beside = @splat(unread(600 << 10));
     for ([_]bool{ false, true }) |grows| {
         var shared: Ceiling.Shared = .{};
         var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
@@ -904,12 +910,95 @@ test "ceiling: what stays above it is closed for in 10 ms, and in 3 ms if it gro
         const now = r.t.now;
         fill(e, &shared, top, &parts, 0, 400 << 10);
         look(e, now);
-        if (grows) fill(e, &shared, top, &parts, 0, 600 << 10);
+        fill(e, &shared, top, &parts, 0, if (grows) 1100 << 10 else 1000 << 10);
         const due: u64 = if (grows) 3 * ms else 10 * ms;
-        look(e, now + due / 2);
-        try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+        var t = now;
+        while (t + ms < now + due) {
+            t += ms;
+            look(e, t);
+            try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+        }
         look(e, now + due);
         try testing.expect(e.stats().memory_closed > 0);
+    }
+}
+
+test "ceiling: a worker that is late closes nobody before all that waited had their turn, nor for the time it was not there" {
+    const top = 8 * mib;
+    // The time from one turn to the next: much to do for each, or a thread that did not run for a while.
+    for ([_]u64{ 4, 10, 200 }) |gap| for ([_]bool{ true, false }) |gives| {
+        var shared: Ceiling.Shared = .{};
+        var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+        defer r.deinit();
+        const e = r.server();
+        try connected(&r, 22);
+        const parts: [2]quic.Connection.Beside = @splat(unread(300 << 10));
+        var now = r.t.now;
+        fill(e, &shared, top, &parts, 0, 400 << 10);
+        const rest = &e.slots[2].c.?.beside;
+        look(e, now);
+        for (2..22) |i| e.wake(.{ .index = @intCast(i), .generation = e.slots[i].generation });
+        // It goes down once more, and from here on it is these twenty that are waited for.
+        fill(e, &shared, top, &parts, 0, 340 << 10);
+        for (2..22) |i| {
+            now += gap * ms;
+            const h = e.next(now) orelse return error.NoTurn;
+            try testing.expectEqual(i, h.index);
+            try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+            // Each has more to do. What it gives back is little: an eighth takes fifteen of them.
+            e.wake(h);
+            if (!gives) continue;
+            rest.octets -= 3 << 10;
+            rest.unsent -= 3 << 10;
+            _ = shared.octets.fetchSub(3 << 10, .monotonic);
+        }
+        // Who asks again does not put it off, however late the worker is: a turn of each, and ten looks.
+        var turns: usize = 0;
+        while (!gives and e.stats().memory_closed == 0) : (turns += 1) {
+            if (turns == 22) return error.PutOff;
+            now += gap * ms;
+            e.wake(e.next(now) orelse return error.NoTurn);
+        }
+        try testing.expectEqual(gives, e.stats().memory_closed == 0);
+    };
+}
+
+test "ceiling: what comes while the worker is not there is taken in before anybody is closed" {
+    const top = 8 * mib;
+    var shared: Ceiling.Shared = .{};
+    var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+    defer r.deinit();
+    const e = r.server();
+    try connected(&r, 3);
+    const parts: [2]quic.Connection.Beside = @splat(unread(300 << 10));
+    fill(e, &shared, top, &parts, 0, 400 << 10);
+    // Nobody has anything to do: it waits for what the peers answer.
+    while (e.next(r.t.now)) |_| {}
+    try testing.expectEqual(@as(?u64, r.t.now + ms), e.nextTimeout());
+    while (e.next(r.t.now + 50 * ms)) |_| {}
+    try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+    try testing.expect(stays(e, r.t.now + 50 * ms) > 0);
+}
+
+test "ceiling: what grows to more than an eighth above it is closed for in 3 ms, whoever waits for a turn" {
+    const top = 8 * mib;
+    for ([_]usize{ 1000 << 10, 1100 << 10 }) |excess| {
+        var shared: Ceiling.Shared = .{};
+        var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
+        defer r.deinit();
+        const e = r.server();
+        try connected(&r, 12);
+        const parts: [2]quic.Connection.Beside = @splat(unread(600 << 10));
+        fill(e, &shared, top, &parts, 0, 400 << 10);
+        const now = r.t.now;
+        look(e, now);
+        for (2..12) |i| e.wake(.{ .index = @intCast(i), .generation = e.slots[i].generation });
+        look(e, now);
+        fill(e, &shared, top, &parts, 0, excess);
+        look(e, now + 2 * ms);
+        try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
+        look(e, now + 3 * ms);
+        try testing.expectEqual(excess > top / 8, e.stats().memory_closed > 0);
     }
 }
 
@@ -923,7 +1012,7 @@ test "ceiling: after closing, what comes is closed for at once, and nobody twice
     const now = r.t.now;
     const parts: [5]quic.Connection.Beside = @splat(unread(300 << 10));
     fill(e, &shared, top, &parts, 0, 600 << 10);
-    try testing.expectEqual(@as(u64, 2), twice(e, now));
+    try testing.expectEqual(@as(u64, 2), stays(e, now));
     // Nothing is laid aside for who is over.
     for (e.slots[0..5]) |*s| if (s.c.?.isOver()) try testing.expectEqual(@as(u32, 0), s.aside);
     // Their owners have given nothing back yet, and more comes: less than what was too much before, and nothing is waited for.
@@ -947,7 +1036,7 @@ test "ceiling: of two that hold nearly as much, the one that holds more goes fir
     try connected(&r, 3);
     // Both between 32 and 64 KiB, and one of them is enough.
     fill(e, &shared, top, &.{ unread(40_000), unread(56_000) }, 0, 40_000);
-    try testing.expectEqual(@as(u64, 1), twice(e, r.t.now));
+    try testing.expectEqual(@as(u64, 1), stays(e, r.t.now));
     try testing.expect(e.slots[1].c.?.isOver() and !e.slots[0].c.?.isOver());
 }
 
@@ -960,7 +1049,7 @@ test "ceiling: when those with the most are just enough, nobody with less goes b
     try connected(&r, 3);
     // What the two have unread is exactly what is too much. The one that has more goes first, and gives that much back.
     fill(e, &shared, top, &.{ unread(30_000), .{ .octets = 100_000, .unread = 40_000 } }, 0, 70_000);
-    try testing.expectEqual(@as(u64, 1), twice(e, r.t.now));
+    try testing.expectEqual(@as(u64, 1), stays(e, r.t.now));
     try testing.expect(e.slots[1].c.?.isOver() and !e.slots[0].c.?.isOver());
 }
 
@@ -994,8 +1083,8 @@ test "ceiling: a handshake that is closed for it is no longer counted with what 
     e.slots[h.index].c.?.beside = unread(3 * mib);
     shared.octets.store(3 * mib, .monotonic);
     // First those with a turn have it, then it is seen whether what is too much goes down by itself.
-    _ = twice(e, r.t.now);
-    try testing.expectEqual(@as(u64, 1), twice(e, r.t.now + 10 * ms));
+    _ = stays(e, r.t.now);
+    try testing.expectEqual(@as(u64, 1), stays(e, r.t.now + 10 * ms));
     try testing.expect(e.stats().half_open.octets + 4 * e.pool.chunk_size <= before);
 }
 
