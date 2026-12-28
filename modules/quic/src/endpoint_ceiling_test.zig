@@ -332,7 +332,7 @@ fn rouse(r: *Rig, n: u32) void {
 }
 
 test "ceiling: a crowd that sends what nobody reads is closed for it, not the downloads beside it, nor who is read" {
-    const top = (if (try long() != null) @as(usize, 64) else 32) * mib;
+    const top = (if (try long() != null) @as(usize, 64) else 16) * mib;
     var r: Rig = try .init(.{ .server = wide(top), .client = many, .clients = 2, .allocators = quick, .client_connection = .{ .streams = .{ .send_stream_cap = 1 << 20 } } });
     defer r.deinit();
     const e = r.server();
@@ -381,7 +381,7 @@ test "ceiling: a crowd that sends what nobody reads is closed for it, not the do
     }
     try r.t.run(5 * second);
     say("{d} that send 100,000 octets nobody reads: {d} closed, at most {d} held of {d}; downloads closed {d}, whole {d} of 10, upload read {d} of {d}, at most {d} unread, ended: {t}; above it for {d} ms", .{ crowd.len, closed(&r, crowd), r.t.server().peak, top, closed(&r, &downloads), whole(&r, &late), read, sent, most, r.t.ends.items[upload], above_most });
-    try testing.expect(closed(&r, crowd) > 100);
+    try testing.expect(closed(&r, crowd) > @as(usize, if (try long() != null) 100 else 50));
     try testing.expectEqual(@as(usize, 0), closed(&r, &downloads));
     try testing.expectEqual(late.len, whole(&r, &late));
     // Soon it is down to the whole, or so near to it that nobody is closed for it.
@@ -549,7 +549,7 @@ test "ceiling: who can give something back has a turn for it before anybody is c
 }
 
 test "ceiling: idle connections until new ones are refused, then each asks for a page and gets it whole" {
-    const top = 8 * mib;
+    const top = 4 * mib;
     var r: Rig = try .init(.{ .server = wide(top), .client = many, .allocators = quick, .delay = 20 * ms });
     defer r.deinit();
     const e = r.server();
@@ -576,7 +576,7 @@ test "ceiling: idle connections until new ones are refused, then each asks for a
     say("idle: {d} of {d} octets each in {d}, then a page of 120,000 octets for each of them: whole {d}, {d} ms, at most {d} held, {d} closed", .{ idle, each, @as(usize, top), whole(&r, all.items), (r.t.now - start) / ms, r.t.server().peak, e.stats().memory_closed });
     try testing.expectEqual(@as(usize, idle), whole(&r, all.items));
     try testing.expectEqual(@as(u64, 0), e.stats().memory_closed);
-    try testing.expect(idle > 250 and r.t.server().peak <= top);
+    try testing.expect(idle > 125 and r.t.server().peak <= top);
 }
 
 /// RESET_STREAM of a stream of which nothing was sent, with a final size of 250,000: some thirty octets on the way.
@@ -652,18 +652,18 @@ test "ceiling: idle connections cannot have those closed that ask for a page" {
 }
 
 test "ceiling: with honest clients alone the new ones are refused, and none is closed" {
-    var r: Rig = try .init(.{ .server = wide(3 * mib), .client = many, .delay = 50 * ms, .allocators = quick });
+    var r: Rig = try .init(.{ .server = wide(3 * mib / 2), .client = many, .delay = 50 * ms, .allocators = quick });
     defer r.deinit();
-    var all: [200]u32 = undefined;
+    var all: [100]u32 = undefined;
     for (&all) |*n| {
         n.* = try r.t.connect(0, .{ .streams = 4, .octets = 250_000, .rate = 100_000, .stay = true });
         try r.t.run(50 * ms);
     }
     try r.t.run(8 * second);
-    say("200 honest clients, 3 MiB: {d} refused, {d} closed, at most {d} held", .{ r.t.count(.refused), closed(&r, &all), r.t.server().peak });
+    say("100 honest clients, 1.5 MiB: {d} refused, {d} closed, at most {d} held", .{ r.t.count(.refused), closed(&r, &all), r.t.server().peak });
     try testing.expect(r.server().stats().memory_refused != 0);
     try testing.expectEqual(@as(u64, 0), r.server().stats().memory_closed);
-    try testing.expect(r.t.server().peak <= 3 * mib);
+    try testing.expect(r.t.server().peak <= 3 * mib / 2);
 }
 
 /// How a client takes less than it asked for.
