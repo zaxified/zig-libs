@@ -1277,6 +1277,7 @@ test "with every path refused, the error and the diagnostics are those of the fi
     try testing.expectEqual(error.NameConstraintViolated, diag.cause.?);
     try testing.expectEqual(@as(u32, 1), diag.depth);
     try testing.expectEqualSlices(u8, excluded, diag.subject.?);
+    try testing.expectEqualSlices(u8, roots[0], diag.issuer.?);
     // The leaf's own critical extension comes before what the path is refused for.
     const odd = try t.leaf(&.{try g.extension(&.{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x7f }, true, &.{ 0x05, 0x00 })});
     try testing.expectError(error.UnhandledCriticalExtension, chain_mod.verifyChain(testing.allocator, &.{ odd, excluded }, &roots, .{ .now_sec = certgen.t_now }));
@@ -1301,6 +1302,8 @@ test "the policy budget holds for all the paths of one call" {
     for ([_]u64{ 1, 2 }) |paths| {
         const r = chain_mod.verifyChain(testing.allocator, &.{ leaf, refused, good }, &roots, .{ .now_sec = certgen.t_now, .required_eku = .server_auth, .policy = .{ .max_steps = paths * work.steps } });
         if (paths == 2) _ = try r else try testing.expectError(error.ExtendedKeyUsageMismatch, r);
+        const e = chain_mod.verifyChain(testing.allocator, &.{ leaf, refused, good }, &roots, .{ .now_sec = certgen.t_now, .required_eku = .server_auth, .policy = .{ .max_graph_edges = @intCast(paths * work.edges) } });
+        if (paths == 2) _ = try e else try testing.expectError(error.ExtendedKeyUsageMismatch, e);
     }
 }
 
@@ -1969,13 +1972,13 @@ const ed_torsion = struct {
     const Curve = std.crypto.ecc.Edwards25519;
     const seed: [32]u8 = @splat(0x42);
 
-    fn honest(m: []const u8, out: *[128]u8) []const u8 {
+    fn honest(m: []const u8, out: *[160]u8) []const u8 {
         const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
         out[0..64].* = (kp.sign(m, null) catch unreachable).toBytes();
         return out[0..64];
     }
 
-    fn torsion(m: []const u8, out: *[128]u8) []const u8 {
+    fn torsion(m: []const u8, out: *[160]u8) []const u8 {
         const Sha512 = std.crypto.hash.sha2.Sha512;
         const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
         var expanded: [64]u8 = undefined;
@@ -2043,14 +2046,14 @@ const p384_der = struct {
         return E.KeyPair.generateDeterministic(@splat(0x38)) catch unreachable;
     }
 
-    fn honest(m: []const u8, out: *[128]u8) []const u8 {
+    fn honest(m: []const u8, out: *[160]u8) []const u8 {
         const sig = pair().sign(m, null) catch unreachable;
         return sig.toDer(out[0..E.Signature.der_encoded_length_max]);
     }
 
-    fn lax(comptime needless: bool) *const fn ([]const u8, *[128]u8) []const u8 {
+    fn lax(comptime needless: bool) *const fn ([]const u8, *[160]u8) []const u8 {
         return struct {
-            fn f(m: []const u8, out: *[128]u8) []const u8 {
+            fn f(m: []const u8, out: *[160]u8) []const u8 {
                 const kp = pair();
                 var noise: [E.noise_length]u8 = @splat(0);
                 // One signature in 512.
@@ -2104,4 +2107,242 @@ test "a link under a P-384 key takes DER only: a signature with a needless or a 
         try testing.expectError(error.CertificateSignatureInvalid, chain_mod.verifyParsedLink(parsed, issuer, certgen.t_now));
         if (chain_mod.verifyChain(testing.allocator, &.{bad}, &roots, .{ .now_sec = certgen.t_now })) |_| return error.TestUnexpectedResult else |_| {}
     }
+}
+
+// ── delta mutation 2026-12-28: the search after a refused path ──────────────
+
+fn verifyRefusing(gpa: std.mem.Allocator, chain: []const []const u8, roots: []const []const u8, expected: ?anyerror) !void {
+    _ = chain_mod.verifyChain(gpa, chain, roots, .{ .now_sec = certgen.t_now }) catch |e| {
+        if (expected != null and e == expected.?) return;
+        return e;
+    };
+    if (expected != null) return error.TestUnexpectedResult;
+}
+
+test "a failed allocation is reported as such, also after a path was refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const excluded = try t.inter(false, &.{try g.extNcExcludedDns("example.com")});
+    const other = try t.inter(false, &.{try g.extNcExcludedDns("com")});
+    const good = try t.inter(false, &.{});
+    const leaf = try t.leaf(&.{});
+    const roots: []const []const u8 = &.{try t.root()};
+    const both: []const []const u8 = &.{ leaf, excluded, good };
+    const none: []const []const u8 = &.{ leaf, excluded, other };
+    try testing.checkAllAllocationFailures(testing.allocator, verifyRefusing, .{ both, roots, @as(?anyerror, null) });
+    try testing.checkAllAllocationFailures(testing.allocator, verifyRefusing, .{ none, roots, @as(?anyerror, error.NameConstraintViolated) });
+}
+
+test "the name-constraint comparison cap holds for all certificates and all paths of one call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const root = try g.cert(.{ .subject = try g.name("Root"), .issuer = try g.name("Root"), .key = &t.k_root, .signer = &t.k_root, .exts = &.{ try g.extCa(null), try g.extKuCa(), try g.extNcExcludedDns("x.test") } });
+    // Each path compares two dNSNames: the intermediate's and the leaf's.
+    const san = try g.extSanDns("inter.example.org");
+    const eku = try g.extension(&.{ 0x55, 0x1d, 0x25 }, false, try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }})}));
+    const refused = try t.inter(false, &.{ san, eku });
+    const good = try t.inter(false, &.{san});
+    const chain: []const []const u8 = &.{ try t.leaf(&.{}), refused, good };
+    var opts: chain_mod.Options = .{ .now_sec = certgen.t_now, .required_eku = .server_auth };
+    opts.max_constraint_comparisons = 4;
+    _ = try chain_mod.verifyChain(testing.allocator, chain, &.{root}, opts);
+    opts.max_constraint_comparisons = 3;
+    try testing.expectError(error.ExtendedKeyUsageMismatch, chain_mod.verifyChain(testing.allocator, chain, &.{root}, opts));
+    opts.max_constraint_comparisons = 1;
+    try testing.expectError(error.TooManyConstraints, chain_mod.verifyChain(testing.allocator, chain, &.{root}, opts));
+}
+
+test "usages_any_of with required_eku: the required purpose is one of those wanted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const server = try g.extension(&.{ 0x55, 0x1d, 0x25 }, false, try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }})}));
+    _ = try chain_mod.verifyChain(testing.allocator, &.{ try t.leaf(&.{server}), try t.inter(false, &.{}) }, &.{try t.root()}, .{ .now_sec = certgen.t_now, .required_eku = .server_auth, .usages_any_of = &.{.client_auth} });
+}
+
+test "the path builder: an empty chain, a self-issued leaf, the anchor sent in the chain, an oversized certificate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const root = try t.root();
+    try testing.expectError(error.EmptyChain, chain_mod.buildPath(testing.allocator, &.{}, &.{root}, .{ .now_sec = certgen.t_now }));
+
+    // A leaf is never its own issuer: no candidate at all, at depth 0.
+    const own = try g.name("Self");
+    const self_ca = try g.cert(.{ .subject = own, .issuer = own, .key = &t.k_leaf, .signer = &t.k_leaf, .exts = &.{ try g.extCa(null), try g.extKuCa() } });
+    var diag: chain_mod.Diagnostics = .{};
+    try testing.expectError(error.NoTrustedPath, chain_mod.buildPath(testing.allocator, &.{self_ca}, &.{root}, .{ .now_sec = certgen.t_now, .diagnostics = &diag }));
+    try testing.expectEqual(@as(u32, 0), diag.depth);
+    try testing.expectEqual(@as(?[]const u8, null), diag.issuer);
+
+    // The copy of the anchor in the chain cannot be an intermediate here; the
+    // anchor itself is still tried.
+    const under_root = try g.cert(.{ .subject = try g.name("leaf"), .issuer = try g.name("Root"), .key = &t.k_leaf, .signer = &t.k_root, .exts = &.{ try g.extSanDns("example.com"), try g.extKuLeaf() } });
+    _ = try chain_mod.verifyChain(testing.allocator, &.{ under_root, root }, &.{root}, .{ .now_sec = certgen.t_now, .max_intermediates = 0 });
+
+    const big = try g.a.alloc(u8, @import("safe.zig").max_pq_certificate_len);
+    @memset(big, 0);
+    const padding = try g.extension(&.{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x7f }, false, big);
+    const huge = try g.cert(.{ .subject = try g.name("leaf"), .issuer = try g.name("Root"), .key = &t.k_leaf, .signer = &t.k_root, .exts = &.{ try g.extSanDns("example.com"), padding } });
+    try testing.expectError(error.CertificateFieldHasInvalidLength, chain_mod.verifyChain(testing.allocator, &.{huge}, &.{root}, .{ .now_sec = certgen.t_now }));
+}
+
+test "a version 1 certificate is no intermediate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const inter = try g.cert(.{ .v1 = true, .subject = try g.name("Inter"), .issuer = try g.name("Root"), .key = &t.k_inter, .signer = &t.k_root, .exts = &.{} });
+    try testing.expectError(error.NotACertificateAuthority, chain_mod.verifyChain(testing.allocator, &.{ try t.leaf(&.{}), inter }, &.{try t.root()}, .{ .now_sec = certgen.t_now }));
+}
+
+test "an Ed25519 signature under a key of another kind is an algorithm mismatch, as in std" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const alg = try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2b, 0x65, 0x70 }})});
+    const root = try t.root();
+    const leaf = try g.cert(.{ .subject = try g.name("leaf"), .issuer = try g.name("Root"), .key = &t.k_leaf, .signer = &t.k_root, .sig_alg = alg, .sign = ed_torsion.honest, .exts = &.{} });
+    const issuer = try Certificate.parse(.{ .buffer = root, .index = 0 });
+    const parsed = try Certificate.parse(.{ .buffer = leaf, .index = 0 });
+    try testing.expectError(error.CertificateSignatureAlgorithmMismatch, chain_mod.verifyParsedLink(parsed, issuer, certgen.t_now));
+}
+
+/// Signs with a P-521 key over SHA-512.
+const p521_signer = struct {
+    const E = @import("p521").EcdsaP521Sha512;
+
+    fn pair() E.KeyPair {
+        return E.KeyPair.generateDeterministic(@splat(0x21)) catch unreachable;
+    }
+
+    fn sign(m: []const u8, out: *[160]u8) []const u8 {
+        const sig = pair().sign(m, null) catch unreachable;
+        return sig.toDer(out[0..E.Signature.der_encoded_length_max]);
+    }
+};
+
+test "a leaf that only the parse after path building reads: std's error is returned, not tolerated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var t: TwoPaths = .init(&g);
+    const alg = try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04 }})});
+    const spki = try g.seq(&.{
+        try g.seq(&.{
+            try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }}),
+            try g.tlv(0x06, &.{&.{ 0x2b, 0x81, 0x04, 0x00, 0x23 }}),
+        }),
+        try g.tlv(0x03, &.{ &.{0x00}, &p521_signer.pair().public_key.toUncompressedSec1() }),
+    });
+    const ca = try g.name("P-521 CA");
+    const root = try g.cert(.{ .subject = ca, .issuer = ca, .key = &t.k_root, .signer = &t.k_root, .spki = spki, .sig_alg = alg, .sign = p521_signer.sign, .exts = &.{ try g.extCa(null), try g.extKuCa() } });
+    var leaf: certgen.Gen.Spec = .{ .subject = try g.name("leaf"), .issuer = ca, .key = &t.k_leaf, .signer = &t.k_root, .sig_alg = alg, .sign = p521_signer.sign, .exts = &.{ try g.extSanDns("example.com"), try g.extKuLeaf() } };
+    _ = try chain_mod.verifyChain(testing.allocator, &.{try g.cert(leaf)}, &.{root}, .{ .now_sec = certgen.t_now });
+    // An attribute type that is a string, not an OID: the walk before std does
+    // not look into the subject, std's parser refuses it.
+    leaf.subject = try g.seq(&.{try g.tlv(0x31, &.{try g.seq(&.{ try g.tlv(0x0c, &.{"CN"}), try g.tlv(0x0c, &.{"leaf"}) })})});
+    try testing.expectError(error.CertificateFieldHasWrongDataType, chain_mod.verifyChain(testing.allocator, &.{try g.cert(leaf)}, &.{root}, .{ .now_sec = certgen.t_now }));
+}
+
+// ── delta mutation 2026-12-28: the policy graph ─────────────────────────────
+
+/// DER of the extensions the policy tests need; `p`, `q`, `r` and `any` are
+/// policy OIDs.
+const PolicyGen = struct {
+    g: *certgen.Gen,
+    k: certgen.Ecdsa.KeyPair,
+    p: []const u8,
+    q: []const u8,
+    r: []const u8,
+    any: []const u8,
+
+    fn init(g: *certgen.Gen) !PolicyGen {
+        const base = [_]u8{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f };
+        return .{
+            .g = g,
+            .k = certgen.key(0x61),
+            .p = try g.tlv(0x06, &.{ &base, &.{1} }),
+            .q = try g.tlv(0x06, &.{ &base, &.{2} }),
+            .r = try g.tlv(0x06, &.{ &base, &.{3} }),
+            .any = try g.tlv(0x06, &.{&.{ 0x55, 0x1d, 0x20, 0x00 }}),
+        };
+    }
+    fn policies(s: PolicyGen, ps: []const []const u8) ![]const u8 {
+        var infos: std.ArrayList([]const u8) = .empty;
+        for (ps) |x| try infos.append(s.g.a, try s.g.seq(&.{x}));
+        return s.g.extension(&.{ 0x55, 0x1d, 0x20 }, false, try s.g.seq(infos.items));
+    }
+    fn map(s: PolicyGen, from: []const u8, to: []const u8) ![]const u8 {
+        return s.g.extension(&.{ 0x55, 0x1d, 0x21 }, false, try s.g.seq(&.{try s.g.seq(&.{ from, to })}));
+    }
+    fn cert(s: *PolicyGen, subject: []const u8, issuer: []const u8, exts: []const []const u8) ![]const u8 {
+        return s.g.cert(.{ .subject = try s.g.name(subject), .issuer = try s.g.name(issuer), .key = &s.k, .signer = &s.k, .exts = exts });
+    }
+};
+
+test "policy: a node removed by an inhibited mapping is no parent, neither by name nor by anyPolicy" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var s: PolicyGen = try .init(&g);
+    // R stays on the level, so the level is not empty when P is removed.
+    const ca = try s.cert("CA 1", "Root", &.{ try s.policies(&.{ s.p, s.r }), try s.map(s.p, s.q) });
+    const opts: policy_mod.Options = .{ .require_explicit = true, .inhibit_mapping = true };
+    const leaf = try s.cert("leaf", "CA 1", &.{try s.policies(&.{s.p})});
+    try testing.expectError(error.PolicyViolation, policy_mod.check(testing.allocator, &.{ ca, leaf }, opts));
+    // An anyPolicy certificate in between must not bring P back.
+    const ca2 = try s.cert("CA 2", "CA 1", &.{try s.policies(&.{s.any})});
+    const below = try s.cert("leaf", "CA 2", &.{try s.policies(&.{s.p})});
+    try testing.expectError(error.PolicyViolation, policy_mod.check(testing.allocator, &.{ ca, ca2, below }, opts));
+}
+
+test "policy: inhibitPolicyMapping and inhibitAnyPolicy count down over the certificates below" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var s: PolicyGen = try .init(&g);
+    const opts: policy_mod.Options = .{ .require_explicit = true };
+    // policyConstraints { inhibitPolicyMapping [1] 1 }: CA 2 may map, CA 3 may not.
+    const no_map = try g.extension(&.{ 0x55, 0x1d, 0x24 }, true, try g.seq(&.{try g.tlv(0x81, &.{&.{1}})}));
+    const ca1 = try s.cert("CA 1", "Root", &.{ try s.policies(&.{s.p}), no_map });
+    const ca2 = try s.cert("CA 2", "CA 1", &.{try s.policies(&.{s.p})});
+    const ca3 = try s.cert("CA 3", "CA 2", &.{ try s.policies(&.{s.p}), try s.map(s.p, s.q) });
+    const mapped_leaf = try s.cert("leaf", "CA 3", &.{try s.policies(&.{s.q})});
+    try testing.expectError(error.PolicyViolation, policy_mod.check(testing.allocator, &.{ ca1, ca2, ca3, mapped_leaf }, opts));
+    // inhibitAnyPolicy 1: CA 2's anyPolicy counts, the leaf's does not.
+    const one_more = try g.extension(&.{ 0x55, 0x1d, 0x36 }, true, try g.tlv(0x02, &.{&.{1}}));
+    const a1 = try s.cert("CA 1", "Root", &.{ try s.policies(&.{s.any}), one_more });
+    const a2 = try s.cert("CA 2", "CA 1", &.{try s.policies(&.{s.any})});
+    const any_leaf = try s.cert("leaf", "CA 2", &.{try s.policies(&.{s.any})});
+    try testing.expectError(error.PolicyViolation, policy_mod.check(testing.allocator, &.{ a1, a2, any_leaf }, opts));
+}
+
+test "policy: a mapping of a policy only anyPolicy stands for does not make it acceptable; max_graph_edges is exact and holds for all paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    var s: PolicyGen = try .init(&g);
+    const ca = try s.cert("CA", "Root", &.{ try s.policies(&.{s.any}), try s.map(s.p, s.q) });
+    const leaf = try s.cert("leaf", "CA", &.{try s.policies(&.{s.q})});
+    const path: []const []const u8 = &.{ ca, leaf };
+    try testing.expectError(error.PolicyViolation, policy_mod.check(testing.allocator, path, .{ .require_explicit = true, .acceptable = &.{s.r[2..]} }));
+    try policy_mod.check(testing.allocator, path, .{ .require_explicit = true, .acceptable = &.{s.p[2..]} });
+
+    // Three edges: anyPolicy of the CA, the sibling the mapping adds for P,
+    // the leaf's Q below it.
+    const edges = 3;
+    var work: policy_mod.Work = .{};
+    try policy_mod.checkWithin(testing.allocator, path, .{ .max_graph_edges = edges }, &work);
+    try testing.expectEqual(@as(u32, edges), work.edges);
+    try testing.expectError(error.PolicyGraphTooLarge, policy_mod.check(testing.allocator, path, .{ .max_graph_edges = edges - 1 }));
+    // The same work again spends from what is left.
+    try testing.expectError(error.PolicyGraphTooLarge, policy_mod.checkWithin(testing.allocator, path, .{ .max_graph_edges = 2 * edges - 1 }, &work));
 }

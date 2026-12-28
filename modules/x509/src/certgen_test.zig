@@ -119,7 +119,9 @@ pub const Gen = struct {
         /// The whole SubjectPublicKeyInfo, in place of `key`'s.
         spki: ?[]const u8 = null,
         /// Signs the TBSCertificate in place of `signer`; `sig_alg` names it.
-        sign: ?*const fn (tbs: []const u8, out: *[128]u8) []const u8 = null,
+        sign: ?*const fn (tbs: []const u8, out: *[160]u8) []const u8 = null,
+        /// A version 1 certificate: no version field (give it no `exts`).
+        v1: bool = false,
     };
 
     pub fn cert(g: *Gen, s: Spec) ![]const u8 {
@@ -127,8 +129,8 @@ pub const Gen = struct {
         const alg = s.sig_alg orelse try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 }})});
         const spki = s.spki orelse try g.spkiOf(s.key);
         var parts: std.ArrayList([]const u8) = .empty;
+        if (!s.v1) try parts.append(g.a, try g.tlv(0xa0, &.{try g.int(2)}));
         try parts.appendSlice(g.a, &.{
-            try g.tlv(0xa0, &.{try g.int(2)}),
             try g.int(g.serial),
             alg,
             s.issuer,
@@ -139,7 +141,7 @@ pub const Gen = struct {
         if (s.exts.len != 0) try parts.append(g.a, try g.tlv(0xa3, &.{try g.seq(s.exts)}));
         const tbs = try g.seq(parts.items);
         if (s.sign) |f| {
-            var out: [128]u8 = undefined;
+            var out: [160]u8 = undefined;
             return g.seq(&.{ tbs, alg, try g.tlv(0x03, &.{ &.{0x00}, f(tbs, &out) }) });
         }
         const sig = try s.signer.sign(tbs, null);

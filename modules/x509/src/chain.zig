@@ -1113,6 +1113,18 @@ test "verifyEcdsaP384: every hash of a certificate against std's signer; only DE
     }
 }
 
+test "verifyEd25519: a signature and a key of exactly their length" {
+    const invalid = error.CertificateSignatureInvalid;
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(5));
+    const sig = (try kp.sign("tbs", null)).toBytes();
+    const key = kp.public_key.toBytes();
+    try verifyEd25519("tbs", &sig, &key);
+    try std.testing.expectError(invalid, verifyEd25519("tbs", &(sig ++ [_]u8{0}), &key));
+    try std.testing.expectError(invalid, verifyEd25519("tbs", &sig, &(key ++ [_]u8{0})));
+    try std.testing.expectError(invalid, verifyEd25519("tbs", sig[0..63], &key));
+    try std.testing.expectError(invalid, verifyEd25519("tbs", &sig, key[0..31]));
+}
+
 fn isP521(algo: algorithm.PubKeyAlgo) bool {
     return switch (algo) {
         .X9_62_id_ecPublicKey => |curve| curve == .secp521r1,

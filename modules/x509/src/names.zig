@@ -771,4 +771,5 @@ test "wildcardCovers: one label, the host named by the constraint, nothing else"
     try t.expect(!wildcardCovers("*.example.com", "com"));
     try t.expect(!wildcardCovers("*.example.com", ""));
     try t.expect(!wildcardCovers("foo.example.com", "bar.example.com"));
+    try t.expect(!wildcardCovers("a.example.com", "bar.example.com"));
 }
