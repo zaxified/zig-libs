@@ -1110,6 +1110,13 @@ pub fn build(b: *std.Build) void {
                 .dest_dir = .{ .override = .{ .custom = "bench" } },
             }).step);
             if (in_group) check_interop.dependOn(&bench_exe.step);
+            // Audit probe of the key exchange (branch campaign/kex-audit-20261228).
+            if (std.mem.eql(u8, m.name, "quic")) {
+                const kex_mod = b.createModule(.{ .root_source_file = b.path("modules/quic/tools/kex_audit.zig"), .target = target, .optimize = .fast, .omit_frame_pointer = false });
+                for ([_][]const u8{ "quic", "tlsserver", "tlsclient", "tlsresume", "fastmem", "benchkit" }) |dep| kex_mod.addImport(dep, fastModuleGraph(b, target, &fast_mods, dep));
+                const kex_exe = b.addExecutable(.{ .name = "kex_audit", .root_module = kex_mod, .use_llvm = true });
+                b.step("install-bench-kex", "Install the key exchange audit probe into zig-out/bench/").dependOn(&b.addInstallArtifact(kex_exe, .{ .dest_dir = .{ .override = .{ .custom = "bench" } } }).step);
+            }
         }
 
         // An offline inspection program, `modules/<m>/tools/<m>-dump/main.zig`

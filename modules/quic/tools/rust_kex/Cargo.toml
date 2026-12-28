@@ -1,0 +1,20 @@
+[package]
+name = "rust_kex"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The other side of `../kex_audit.zig` (audit probe, 2026-12-28): rustls over aws-lc-rs, and quinn-proto.
+[dependencies]
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+bytes = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1
+
+[workspace]
