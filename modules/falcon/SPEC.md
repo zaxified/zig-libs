@@ -6,7 +6,7 @@
 
 **Scope:** core — Falcon Round-3 reference as shipped in liboqs 0.16.0 / PQClean (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-23 (1319/1466, 147 eq) · src 2c8c75d683e75586
+**Audit:** review 2026-09-03 · mutation 2026-12-28 (1333/1481, 148 eq) · src cc2d578ed954eef2
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FALCON_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; key generation with a stuck random source and the signer PRNG's counter overflow fixed; 4 LOW noted)
 
@@ -201,6 +201,11 @@ is executed).
   *Threat model / limits*), `src/stackprobe_test.zig`, `src/stackprobe2_test.zig`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-28** (`poly.mulq` and `poly.powq`, multiplication and inversion modulo q without a division,
+  and the zero guard of `pointwiseDiv`): 15 mutants, 14 killed, 1 equivalent, 0 open. Equivalent: the reciprocal rounded
+  down (`m - 1`) underestimates the quotient only at exact multiples of q, and `a * b` with `a, b < q` is one only when it
+  is 0. A mutant that puts a division back computes the same value and is equivalent for the tests;
+  `scripts/checks/ct-divisions.py` is the guard against that.
 - **Delta mutation 2026-12-22** (the limits of key generation, its error path, the PRNG counter): 11 mutants, 11 killed
   (1 as a hang, the behaviour before the fix), 0 open.
 - **Delta mutation 2026-12-23 (`SecretKey.signingKey`, `ntru.complete` and the shortest output):** 16 mutants, 10 killed, 6 equivalent or unobservable, 0 open. G = 128 passes: equivalent, G = 128 is truncated to -128, and the NTRU equation then fails: the centred G is unique. 5 dropped wipes: equivalent, the burn around `fromParts` zeroes the same frame; `STACKPROBE` measures `SecretKey.signingKey` clean without it. Four survived the first run and have tests now.

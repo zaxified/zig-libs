@@ -6,7 +6,7 @@
 
 **Scope:** core — pyotp and pquerna/otp (surveyed 2026-09-30); raised from mvp 2026-09-30 with base32 secrets + `otpauth://` parse/format
 
-**Audit:** review 2026-07-18 · mutation 2026-12-22 (177/181, 4 eq) · src 063d8b2da715b635
+**Audit:** review 2026-07-18 · mutation 2026-12-28 (214/218, 4 eq) · src 1ff2a21d46709305
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OTP_FUZZ) · ct 2026-10-10 (ctgrind: secret through hotp/totp/fmt/verify, SHA-1/256/512, `code` 0 in-file after the truncation fix (was 18); `uri` 0 after base32 went constant-time (was 8)) · panic 2026-12-22 (every pub entry point read; `fmtCode` / `totpFmt` / `KeyUri.totpCode` / `totpVerify` now report a bad digits, period, clock or oversized code instead of asserting, and `totpVerify` no longer overflows near the top of the step range; 2 LOW noted)
 **Performance:** not measured
@@ -173,6 +173,12 @@ Format: Google Authenticator "Key Uri Format"
 **Source re-pin 2026-12-23 (no run, `6b45ed9a225e784d` → `063d8b2da715b635`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
 
 **Unchecked arguments (2026-12-23).** `hotp`, `timeStep` and `totp` return a plain number, so their bounds are caller contracts, stated in the doc comments; every checked entry point in front of them validates first. `totpVerify` takes any `skew_steps` because it is configuration, never peer data, and the function returns only `bool`; the doc comment states the cost.
+
+**Delta mutation 2026-12-28** (the codes without a division: `modPow10`, `hotp`, `fmtCode`, the digit writer, `hotpFmt`,
+`totpFmt`): 37 mutants, 37 killed, 0 open. Eight first survived (the short-buffer guards, the digit bounds of `hotpFmt` /
+`totpFmt`, the order of the two `fmtCode` errors) and have a test now. A mutant that puts a division back computes the same
+value and is equivalent for the tests; `scripts/checks/ct-divisions.py` is the guard against that. The comptime reciprocal
+table cannot be switched at run time; the `modPow10` test pins it.
 
 ## Backlog / deferred
 

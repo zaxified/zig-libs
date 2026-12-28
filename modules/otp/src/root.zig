@@ -582,3 +582,20 @@ test "sweep: fmtCode and the Fmt helpers refuse what used to be an assert" {
     try std.testing.expectEqualStrings("755224", try totpFmt(.sha1, key, 7, 30, 7, 6, &out)); // unix_time == t0 is step 0
     try std.testing.expect(totpVerify(.sha1, key, 7, 30, 7, 6, 755224, 0));
 }
+
+test "hotpFmt and totpFmt take 1 and 9 digits and refuse 0, 10 and a short buffer" {
+    var out: [max_digits]u8 = undefined;
+    const key = "12345678901234567890";
+    // RFC 4226 Appendix D: the truncated values of counts 0 and 1 are
+    // 1284755224 and 1094287082 (unix time 59 with a 30 s period is count 1).
+    try std.testing.expectEqualStrings("4", try hotpFmt(.sha1, key, 0, min_digits, &out));
+    try std.testing.expectEqualStrings("284755224", try hotpFmt(.sha1, key, 0, max_digits, &out));
+    try std.testing.expectEqualStrings("2", try totpFmt(.sha1, key, 59, 30, 0, min_digits, &out));
+    try std.testing.expectEqualStrings("094287082", try totpFmt(.sha1, key, 59, 30, 0, max_digits, &out));
+    try std.testing.expectError(error.InvalidDigits, hotpFmt(.sha1, key, 0, 0, &out));
+    try std.testing.expectError(error.InvalidDigits, totpFmt(.sha1, key, 59, 30, 0, max_digits + 1, &out));
+    try std.testing.expectError(error.OutputTooSmall, hotpFmt(.sha1, key, 0, 6, out[0..5]));
+    try std.testing.expectError(error.OutputTooSmall, totpFmt(.sha1, key, 59, 30, 0, 6, out[0..5]));
+    // A short buffer is reported before a code too large for `digits`.
+    try std.testing.expectError(error.OutputTooSmall, fmtCode(1_000_000, 6, out[0..5]));
+}
