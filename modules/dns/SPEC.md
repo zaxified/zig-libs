@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go net resolver (reference) / c-ares / hickory-resolver / libunbound / dnspython / systemd-resolved / Node `dns` (surveyed 2026-11-15; parity -> core 2026-11-15 for the blocking-only API alone, core -> parity 2026-11-16: many lookups in flight through `std.Io` (`lookupIpMany`, `io.async` on the thread-safe `CachingResolver`), request coalescing and prefetch; what remains behind — in-line DNSSEC, IDNA — is in the Backlog or *What is deliberately not done* with its reason, see "Where we are behind")
 
-**Audit:** review 2026-09-12 · mutation 2026-12-04 (479/503, 24 eq) · src ecc78cff0f08c1b6
+**Audit:** review 2026-09-12 · mutation 2026-12-28 (557/584, 27 eq) · src 3fd2864b5069708e
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DNS_FUZZ); 2026-11-02 `dns-query-roundtrip` (random QueryOptions incl. DO/AD/CD and EDNS options → encode → decode equal, or the documented refusal; 200,000 driver runs clean, ReleaseSafe) · ct n/a — public DNS codec (keyword review, 2026-10-07); TSIG (2026-10-16): std HMAC, MAC compared with `timing_safe.eql`, secret frames burned (stack probe) · panic 2026-10-31 (sweep + blind review: `RequestTooLarge` for > 65535 B, TSIG length guards, spoofed/QR-clear/undecodable UDP replies dropped to the same deadline, DoH body ≤ 65535, owner-name sharing 17.8 → 0.85 MB on a pointer flood; delta audit 28/31 + 3 eq)
 
@@ -405,6 +405,18 @@ value. The DoH-JSON `name` is validated by the wire path's rule and percent-enco
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
 - **Delta audit 2026-12-04 (per-server memory and cookies: `needsState`, `ensureState`, `downMask`, `noteServer`, `State.statsOf`, `rttMeanNs`, `findCookie`, `cookieReplyOk`, `learnCookie`, `askFull`, `encodeFor`, `routeFor`, `asciiName`; more than 20 % of the production lines changed since the 2026-11-18 run, so a whole-module run is owed at the next full audit):** 89 mutants, 87 killed (one of them by hang), 2 equivalent, 0 open; 54 were killed by the first run, the 35 survivors needed 14 new tests (RFC 7873 §5.2.3 cookie lengths 8 and 16..40, RFC 8467 padding only on encrypted transports, the failover mark and its retry window, the 16-entry rings, the 253-byte IDNA output limit). Defect found and fixed: after the EDNS fallback (FORMERR, then the plain re-ask) `askFull` still repeated the query on a BADCOOKIE reply, with a COOKIE option; BADCOOKIE exists only in an OPT record (RFC 7873 §5.3, RFC 6891 §6.1.3), so a plain query has none to answer (it now returns the plain reply; test counts the asks on a scripted server). Equivalent: `noteServer`'s early return without failover and metrics (it only skips work, nothing below it writes without them), and `routeFor`'s `"."` special case for the name (`"."` can match only an empty route domain, as `""` does). Two spec defects of the audit itself were corrected on the way (a wrapper that was not the identity when inactive).
+
+**Delta mutation 2026-12-28** (everything since the run of 2026-12-04: `lookupIp` and `reverse` with the `localhost`
+answers and the hosts read that passes a cancel and OutOfMemory on, `ensureConfig`, `confStamp`, `refreshConfig`,
+`readHosts`, the DoT entropy draw, `config.isLocalhost`, and `CachingResolver`'s `init`, name tables, eviction and
+flights), ReleaseSafe, schemata: 81 mutants, 78 killed (1 of them a loop that cannot end), 3 equivalent, 0 open.
+Equivalent: `!lk.partial` in the detail condition (a family that failed has no entry in `won_fam`), the
+`conf == null` return of `refreshConfig` (cost only), and the `refill_s` stamp of `init` (the bucket starts full
+and is capped). 14 mutants had survived the suite; tests were added for what each notices: `ndots` from
+resolv.conf, the per-server state shared by the two parallel family queries, the EDNS refusal and rotation the
+AAAA copy brings back, RFC 6724 order, no refresh detail for a one-family answer, OutOfMemory reading
+resolv.conf, the recheck interval, no trust anchors loaded without verification, a cancel during the anchor load
+and the entropy draw, and a `localhost` name bypassing the cache.
 
 ## Build options
 
