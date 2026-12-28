@@ -447,6 +447,9 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
     defer probe.gate = null;
     defer Conn.core.drain(&c);
 
+    probe.handing_over.store(true, .release);
+    defer probe.handing_over.store(false, .release); // before `drain`, which waits for the handler
+
     // The last request id there is.
     const id: u62 = std.math.maxInt(u62) - 3;
     try c.request(id, sc.fields, .{ .complete = !sc.open and sc.body.len == 0 and sc.trailers.len == 0 });
@@ -455,6 +458,7 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
         c.data(id, b);
     }
     if (!sc.open) try c.finish(id, sc.trailers);
+    probe.handing_over.store(false, .release);
     try c.settle();
     probe.pushMore(c.detachedStreams());
     c.detachedStreams().close(id);
