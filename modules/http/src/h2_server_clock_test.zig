@@ -885,6 +885,90 @@ test "body_rate: the time a CONNECT waited before its 2xx is not held against th
     try testing.expect(p.on(1).ended);
 }
 
+test "body_rate: the time of a handler that stopped waiting for its body is its own" {
+    const T = struct {
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const p = Play.of(req);
+            const in = req.reader();
+            Play.cancel_next = true;
+            try testing.expectError(error.ReadFailed, in.takeByte());
+            p.notes[1] = 1;
+            // It has other things to do, for a minute.
+            p.rest();
+            p.notes[0] = Play.count(in) catch |err| {
+                p.err = @errorName(err);
+                return err;
+            };
+            try rw.writeAll("ok");
+        }
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => _ = try p.open("POST", "/", false),
+                1 => {
+                    try testing.expectEqual(1, p.notes[1]);
+                    Play.pass(60 * second);
+                },
+                2 => {
+                    try testing.expectEqual(null, p.on(1).reset);
+                    p.go.post(p.co.io());
+                    p.co.settle();
+                    try p.send(1, 100);
+                    try p.conn.sendData(&p.wire, 1, "", true);
+                },
+                else => p.done = true,
+            }
+        }
+    };
+    var p: Play = undefined;
+    try p.run(.{ .handler = T.handler, .stream_request = streamed, .limits = .{ .body_timeout = 10 * second, .body_rate = 10 } }, 1, T.script);
+    try testing.expectEqualStrings("", p.err);
+    try testing.expectEqual(100, p.notes[0]);
+    try testing.expectEqual(200, p.on(1).status);
+}
+
+test "body_rate: a client that may send nothing is not late, also when the handler begins to wait only then" {
+    const T = struct {
+        var left: usize = 0;
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const p = Play.of(req);
+            p.rest();
+            if (std.mem.eql(u8, req.path, "/full")) return p.rest();
+            p.notes[0] = try Play.count(req.reader());
+            try rw.writeAll("ok");
+        }
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => {
+                    left = 1 << 24;
+                    _ = try p.open("POST", "/", false);
+                },
+                1 => _ = try p.open("POST", "/full", false),
+                2...9 => try p.pour(3, &left),
+                10 => {
+                    // The other one's octets have all the room of the connection.
+                    try testing.expectEqual(0, p.conn.conn_send_window);
+                    // The first of the two goes on.
+                    p.go.post(p.co.io());
+                    p.co.settle();
+                    Play.pass(60 * second);
+                },
+                11 => {
+                    try testing.expectEqual(null, p.on(1).reset);
+                    letGo(p);
+                },
+                else => {},
+            }
+        }
+    };
+    var p: Play = undefined;
+    try p.run(.{ .handler = T.handler, .stream_request = streamed, .limits = .{
+        .body_timeout = 10 * second,
+        .body_rate = 10,
+        .max_unread = 0,
+    } }, 2, T.script);
+}
+
 test "waits: without a dispatcher the connection does not read while a handler runs" {
     const T = struct {
         fn handler(req: *Server.Request, _: *Server.ResponseWriter) anyerror!void {
