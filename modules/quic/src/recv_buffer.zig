@@ -133,13 +133,10 @@ pub const RecvBuffer = struct {
         return b.insert(pool, offset, data, false, bound);
     }
 
-    /// The position of chunk `index` in the deque, or where it would go.
+    /// The position of chunk `index` in the deque, or where it would go: for one that `locate` does not see at once.
     fn find(b: *const RecvBuffer, index: u64) u32 {
         var lo: u32 = 0;
         var hi: u32 = b.chunks.len;
-        // In order, the wanted chunk is the last one or comes right after it.
-        if (hi != 0 and b.chunks.at(hi - 1).index <= index)
-            return if (b.chunks.at(hi - 1).index == index) hi - 1 else hi;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (b.chunks.at(mid).index < index) lo = mid + 1 else hi = mid;
