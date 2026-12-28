@@ -715,3 +715,16 @@ test "verifySelfSigned: a leaf is held to the rules of a chain -- a P-384 signat
             try testing.expectError(error.CertificateSignatureInvalid, verifySelfSigned(cert, parsed, now));
     }
 }
+
+test "path record: no record of what cannot be read, none is valid at no time, a place past the chain is refused" {
+    try testing.expectEqual(@as(u8, 0), recordSelfSigned("no certificate").len);
+    const junk: []const []const u8 = &.{ "no certificate", "no anchor" };
+    try testing.expectEqual(@as(u8, 0), recordPath(junk[0..1], junk).len);
+    // An entry without a record, at the second its zero fields would allow.
+    try testing.expect(!recordValidAt(&.{}, 0));
+    var rec: VerifiedPath = .{ .len = 1, .valid_until_s = 10 };
+    rec.idx[0] = 1;
+    var bundle: Certificate.Bundle = .empty;
+    var out: [max_path_len][]const u8 = undefined;
+    try testing.expect(recordedPath(junk[0..1], &rec, &bundle, &.{}, 5, &out) == null);
+}
