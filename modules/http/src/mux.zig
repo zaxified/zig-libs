@@ -904,7 +904,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
         return .{ .status = 415 };
 
-    // What a tunnel carries is no content (RFC 9110 §9.3.6): it is not decoded.
+    // What a tunnel carries is no content (RFC 9110 §9.3.6): it is not decoded. An extended CONNECT is a GET by now.
     return .{ .ok = .{
         .method_token = method_token,
         .method = method,
@@ -913,7 +913,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         .query = query,
         .authority = authority,
         .content_length = if (protocol == null) content_length else null,
-        .gzip = decode_gzip and !is_connect,
+        .gzip = decode_gzip and !is_connect and protocol == null,
         .connect_protocol = protocol,
     } };
 }
