@@ -617,3 +617,34 @@ test "a shared TLS connection: after a flush that found no memory the reading ta
     try testing.expectEqualStrings("kept", &got);
     try testing.expectError(error.EndOfStream, r.client.reader.takeByte());
 }
+
+test "a shared TLS connection: a splat goes out as often as it says" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Records = undefined;
+    try r.start();
+    defer r.stop();
+    const n = 3 * 4096;
+    try r.s.app_out.writer.splatByteAll('s', n);
+    try r.s.app_out.writer.flush();
+    var got: [n]u8 = undefined;
+    try r.client.reader.readSliceAll(&got);
+    try testing.expectEqual(@as([n]u8, @splat('s')), got);
+}
+
+fn noDrain(_: *std.Io.Writer, _: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+    return error.WriteFailed;
+}
+
+test "a shared TLS connection: after a failed send of the reading task the writing one sends nothing" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Records = undefined;
+    try r.start();
+    defer r.stop();
+    const transport = r.s.raw.?;
+    var broken: std.Io.Writer = .{ .vtable = &.{ .drain = noDrain }, .buffer = &.{} };
+    r.s.raw = &broken;
+    try testing.expectError(error.WriteFailed, r.s.conn.keyUpdate(.update_not_requested));
+    // The transport takes octets again: a record behind the gap would be none.
+    r.s.raw = transport;
+    try testing.expectError(error.WriteFailed, r.s.app_out.writer.flush());
+}

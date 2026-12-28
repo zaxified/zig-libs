@@ -5097,3 +5097,104 @@ test "a long connection leaves the stream table short to probe" {
     // whole table: the other slots end a lookup.
     try testing.expect(streamSlotsInUse(&conn) <= live + conn.streams.capacity() / 8);
 }
+
+test "a PING nobody asked for is charged also while an answer to ours is due" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    try conn.sendPing(&out, "are-you?".*);
+    try encodePing(gpa, &wire, "it-is-me".*, false);
+    try conn.recv(wire.items, &out, &events);
+    try testing.expectEqual(@as(u32, 1), conn.unproductive_frames);
+    try testing.expectEqual(@as(u32, 1), conn.pings_out);
+}
+
+test "frames of an unknown type are a flood like any other" {
+    const gpa = testing.allocator;
+    var conn = try testServerWith(.{ .max_unproductive_frames = 4 });
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    const unknown = [_]u8{ 0, 0, 0, 0x42, 0, 0, 0, 0, 0 };
+    var wire: [6 * unknown.len]u8 = undefined;
+    for (0..6) |i| @memcpy(wire[i * unknown.len ..][0..unknown.len], &unknown);
+    try testing.expectError(error.EnhanceYourCalm, conn.recv(&wire, &out, &events));
+}
+
+test "SETTINGS_NO_RFC7540_PRIORITIES: 0 or 1, kept; anything else ends the connection (RFC 9218 §2.1)" {
+    const gpa = testing.allocator;
+    for ([_]u8{ 1, 2 }) |value| {
+        var conn = try testServer();
+        defer conn.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var events: std.ArrayList(Event) = .empty;
+        defer freeEvents(&events);
+        const frame = [_]u8{ 0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, value };
+        if (value == 1) {
+            try conn.recv(&frame, &out, &events);
+            try testing.expect(conn.remote_settings.no_rfc7540_priorities);
+        } else try testing.expectError(error.ProtocolError, conn.recv(&frame, &out, &events));
+    }
+}
+
+test "blockBegun and dataBegun: what a part of a frame tells, and a part of the preface does not" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    // HEADERS, and a CONTINUATION nobody announced: the type is the 4th octet.
+    for ([_]u8{ 0x1, 0x9 }) |frame_type| {
+        var conn = try testServer();
+        defer conn.deinit();
+        try conn.recv(&.{ 0, 0, 1 }, &out, &events);
+        try testing.expect(!conn.blockBegun());
+        try conn.recv(&.{frame_type}, &out, &events);
+        try testing.expect(conn.blockBegun());
+    }
+    // Twelve octets that would be a DATA frame, in place of the preface.
+    var fresh: Connection = .init(gpa, .server, .{});
+    defer fresh.deinit();
+    try fresh.recv(&.{ 0, 0, 5, 0, 0, 0, 0, 0, 1, 'a', 'b', 'c' }, &out, &events);
+    try testing.expect(fresh.dataBegun() == null);
+}
+
+test "lendData: more frames than the list takes are refused, and it stays as it was" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    try encodeHeaders(gpa, &wire, 1, &.{ 0x82, 0x86, 0x84 }, .{ .end_stream = true, .end_headers = true });
+    try conn.recv(wire.items, &out, &events);
+    var lent: LentData = .{ .len = 4 };
+    try testing.expectError(error.FrameTooLarge, conn.lendData(&lent, 1, "x", false));
+    try testing.expectEqual(@as(usize, 4), lent.len);
+}
+
+test "a flood of PRIORITY_UPDATE frames is charged like any flood" {
+    const gpa = testing.allocator;
+    var conn = try testServerWith(.{ .max_unproductive_frames = 4, .priority_updates = true });
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    for (0..6) |_| try encodePriorityUpdate(gpa, &wire, 1, .{ .urgency = 1 });
+    try testing.expectError(error.EnhanceYourCalm, conn.recv(wire.items, &out, &events));
+}

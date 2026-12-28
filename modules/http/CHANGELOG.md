@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests added for guards of the server side that
+  no test noticed the removal of (delta mutation).
 - **2026-12-27** — **BUG FIX (`ProxyHandler`): a response that is a head and nothing else ends with that head, also while the request is still on its way.** The head was sent ahead and its end in an empty DATA frame after it, so a gRPC client got `Internal` in place of the status of a server that answers before it has the request (`Unimplemented`). New since the last release. ADDED: `h2_upstream.Pool.headIsAll`.
 - **2026-12-27** — **SECURITY (server, HTTP/2; new since the last release, with `Limits.body_rate`): the end of a DATA frame
   of a stream the server has reset no longer counts against the next stream.** The octets of a frame that was not whole
