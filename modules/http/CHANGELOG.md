@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** client tests of pooled connections found dead, a 408, the deadline of the extended CONNECT wait and declared uploads.
+
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** client tests of HTTP/2 sessions on their own socket, failing uploads, declared lengths and tunnels over TLS and HTTP/2.
 
 - **2026-12-28** — **Fix, BEHAVIOURAL (client over HTTP/2):** a server's `101` is malformed (RFC 9113 §8.6 has none), and so is any
