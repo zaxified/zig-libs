@@ -107,7 +107,14 @@ const App = struct {
         a.pool.gone(conn.*);
     }
 
-    /// `Mailbox.nudge`. Any thread. When the worker has left, `Pool.finish` sees to it.
+    /// The worker leaves, also because of an error, and nobody looks into the mailbox any more: so it takes nothing from
+    /// here on, and whoever is in it, or waits for a connection, is told.
+    pub fn idle(a: *App) bool {
+        a.pool.finish();
+        return true;
+    }
+
+    /// `Mailbox.nudge`. Any thread. When the worker leaves, `idle` sees to it.
     fn nudge(ctx: *anyopaque) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         if (!a.asked.swap(true, .acq_rel)) _ = a.driver.engine.group.post(a.driver.index, &a.looker);
@@ -265,9 +272,8 @@ pub const Engine = struct {
     /// Everything under way ends, and nothing begins any more. When it returns, no exchange is the engine's.
     pub fn finish(e: *Engine) void {
         e.group.stop(.{});
-        // Its error is that of each request, too.
+        // Its error is that of each request, too. Each worker has finished its pool; one that never ran has nothing in it.
         e.group.wait() catch {};
-        for (e.apps) |*a| a.pool.finish();
     }
 
     /// After `finish`, when no thread is in `Mailbox.put` any more.
