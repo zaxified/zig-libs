@@ -4,6 +4,11 @@ Complete programs for common jobs, each composed from several modules of this co
 `example/` shows one module; a recipe shows how they fit together: handler state, a listening server,
 a file on disk, a reconnect.
 
+There are far more examples than the few programs here, and they live with the modules. For one
+module on its own, look in the module: `../modules/<name>/README.md` shows its API with short
+snippets, and `../modules/<name>/example/main.zig` is a short program that runs (almost every
+module has one; `zig build run-example-<name>` in a checkout of the repository).
+
 The list, one line per program with the modules it uses, is in [`../llms.txt`](../llms.txt). Each
 file's `//!` comment says how to run it and what it does not do. Read the limits before using one.
 

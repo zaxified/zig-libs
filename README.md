@@ -164,6 +164,18 @@ Two things that bite if skipped:
 package however you declare it. You still import only the modules you name; the rest are
 never compiled.
 
+### Examples
+
+Three places, from the smallest to the largest:
+
+- **Each module's `README.md`**: the API by section, with short snippets.
+- **`modules/<name>/example/main.zig`**: a short program that uses that one module. Almost every
+  module has one; they are compiled and run before every release (`zig build run-example-<name>`
+  in a checkout).
+- **[`recipes/`](recipes/)**: whole programs that combine several modules (an HTTP API with storage
+  and a rate limit, a PostgreSQL service, an MQTT collector and others), to start from when the
+  job matches.
+
 ## Build
 
 ```
@@ -227,6 +239,7 @@ recipes/       # complete programs composed from several modules, listed in llms
 skills/zig-libs/SKILL.md     # skill for agents that consume the collection
 modules/<name>/src/root.zig  # `// SPDX-License-Identifier: MIT`, `pub const meta`, API, tests
 modules/<name>/README.md     # what it is + a Provenance line
+modules/<name>/example/main.zig # a short runnable example of that module (almost every module)
 modules/<name>/SPEC.md       # wire format, limits, anchoring, what is deliberately not done
 modules/<name>/CHANGELOG.md  # dated entries, breaking changes flagged
 modules/<name>/NOTICE        # only when something is attributed or a provenance argument is needed
