@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **NO CONSUMER-VISIBLE CHANGE:** `TxRequest` now says that a marked message sent in pieces is stamped
+  once a piece, repeating an explicit `id`; a test pins it.
 - **2026-12-29** — **CHANGED:** `EOPNOTSUPP` from the kernel (ICMP "source route failed") on a send or receive of a
   connected socket is `HostUnreachable`, not `Unexpected`.
 - **2026-12-27** — **ADDED:** `error.ProtocolError` (`SendError`, `ReceiveError`, `TryReceiveError`) for ICMP protocol

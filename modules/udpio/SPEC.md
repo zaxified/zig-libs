@@ -171,9 +171,9 @@ that is not permitted.
 - **Hardware timestamps on real hardware** (`rx_hardware_timestamps`, `TxRequest.hardware`): written from the kernel's
   documentation and never run on a card that stamps; turning a card's stamping on (`SIOCSHWTSTAMP`) is not offered.
 - **Plain send is 1.09× quinn-udp** per datagram; not profiled.
-- **One marked message can yield several transmit stamps** (2026-12-27): one that goes as several GSO calls, or
-  segment by segment after a refusal, repeats an explicit `TxRequest.id`, and the kernel's count moves by more than
-  one. Say so at `TxRequest`, or ask for the stamp on one piece only. Size: S.
+- Decided 2026-12-29: **one marked message can yield several transmit stamps** (one that goes as several GSO calls, or
+  segment by segment, repeats an explicit `TxRequest.id`, and the kernel's count moves by more than one). Said at
+  `TxRequest` and pinned by a test; the stamp is not limited to one piece.
 
 ## Anchoring
 
