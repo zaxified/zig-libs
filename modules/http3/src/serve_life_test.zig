@@ -1554,7 +1554,8 @@ test "server: with the same host key a restarted server resets an old client at 
         calls[0].go = true;
         // The idle timeout is how a client learns it without a reset: longer than the test waits where the
         // reset has to come, short where it cannot, to end the run.
-        const asks: quic.connection.Config = .{ .keep_alive_ms = 50, .idle_timeout_ms = if (same) 60_000 else 10_000 };
+        const short: u32 = if (testkit.longForm("HTTP3_FUZZ")) 10_000 else 3000;
+        const asks: quic.connection.Config = .{ .keep_alive_ms = 50, .idle_timeout_ms = if (same) 60_000 else short };
         var c: Client = undefined;
         var v: Visit = .{ .client = &c, .remote = address, .calls = &calls, .config = &asks, .stay = true };
         defer v.deinit();

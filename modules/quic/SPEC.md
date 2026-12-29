@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-28 (3015/3137, 122 eq) · src 5a39ef39070f9924
+**Audit:** review 2026-12-28 · mutation 2026-12-28 (3015/3137, 122 eq) · src 2682b5d97dd31589
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1290,7 +1290,7 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
 
 - **Towns** (`endpoint_test.zig`, `sim/town.zig`): one server host with up to 8 workers and up to 4 client hosts, real TLS, up to 300 connections at once, loss of up to 10 %, reordering, duplicates, batches with
   datagrams of several connections, sockets that are full (with a driver that has a batch in its hands then, or not), Retry, tokens of an earlier connection, 0-RTT, clients with a post-quantum key share, whose ClientHello takes two datagrams, connection IDs retired between rounds, and a kernel whose choice of a worker changes in the middle. After each: every connection at an end it may have, no row, no
-  timer and no octet left. 10,000 seeds, 172,828 connections, 84,223 of them post-quantum, 86,713 hand-overs, 62,215 Retries and 155,869 changes of address by a NAT, 280 s (ReleaseSafe); 30 seeds in the default run, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
+  timer and no octet left. 10,000 seeds, 172,828 connections, 84,223 of them post-quantum, 86,713 hand-overs, 62,215 Retries and 155,869 changes of address by a NAT, 280 s (ReleaseSafe); 30 seeds in an optimized build, 20 in Debug, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
   10,000 failed for 14 seeds, and 400 had shown nothing: twelve were handshakes stuck when the group of workers changed (→ *Initials that name another worker*), two the retired connection IDs of the *Backlog*. As long as
   every client offered X25519 alone they were clean and proved less than it seemed: with the post-quantum share 9 of 10,000 failed, all by one fault of the connection (→ *Loss recovery*, what is held back by the window).
   A handshake may end in silence only for a reason the town knows, or the test is red: a client asks at 0, 1, 3 and 7 seconds, so four times at least the network lost something of it, an answer went to the address it had before its NAT gave it another,
@@ -1415,6 +1415,8 @@ switch) and by an adversary (`adversary.zig`) that runs one script per transport
    then hands its keys to the adversary, which is how every script runs against the connection. Scripts marked
    `.connection` need a bound the toy does not have. `duo.zig` is two connections driven by hand, datagram by datagram,
    for unit tests.
+
+**Source re-pin 2026-12-29 (no run, `5a39ef39070f9924` → `2682b5d97dd31589`):** tests only: fewer repeated cases in Debug (seeds, two sweeps, one set of identical path sizes); optimized builds run all.
 
 **Source re-pin 2026-12-29 (no run, `819630c4a297b731` → `5a39ef39070f9924`):** tests only: ceilings for connections without AES of the CPU, in `endpoint_ceiling_test` and the endpoint fuzz harness.
 

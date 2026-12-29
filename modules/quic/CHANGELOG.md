@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Tests: the unoptimized build runs fewer repeated cases (seeds of two reach harnesses, of the towns, of the buffer models and of two handshake sweeps with a small factor; paths that are one case under a ceiling of 1452; every other pair of lost handshake datagrams). Optimized builds, and Debug with `QUIC_FUZZ`, run all of them; the towns follow the build mode and `QUIC_ENDPOINT_SEEDS`. No source of the library changed.
+
 - **2026-12-29** — Tests: the ceilings of `endpoint_ceiling_test` and of the endpoint fuzz harness grow with `@sizeOf(Connection)`. Without AES of the CPU (`-Dcpu=x86_64`, an aarch64 model that does not name `aes`) a connection is 26 KiB, not 7.5, and five tests met refusals they did not mean. New: `Ceiling.least` has room for one connection with its handshake, with either AES.
 
 - **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: the ceiling (not yet released) closes nobody because the worker is late. What is too much was taken for stuck after 10 ms of the clock, also when the worker had been busy or its thread had not run, and honest uploads were closed for octets that were on their way back.

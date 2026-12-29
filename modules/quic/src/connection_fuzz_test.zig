@@ -930,9 +930,11 @@ test "fuzz driver: QUIC_FUZZ (connection)" {
     try fuzz_driver.run(fuzzConnection, .{ .prefix = "QUIC_FUZZ", .name = "quic-connection" });
 }
 
-test "fuzz harness: connection, 400 seeds, reaches every outcome" {
+test "fuzz harness: connection, 400 seeds (250 in Debug), reaches every outcome" {
     counts = @splat(0);
-    for (0..400) |seed| {
+    // The rarest label, `final_size_error`, is first hit by seed 229.
+    const seeds: usize = if (@import("testkit").longForm("QUIC_FUZZ")) 400 else 250;
+    for (0..seeds) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         fuzzConnection(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
