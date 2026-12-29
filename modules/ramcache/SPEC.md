@@ -508,6 +508,27 @@ that back.
   wait for that comparison. Measured against the index without it (user cycles per operation, three alternating runs):
   get hit 188–194 against 189–196 (288–302 against 291–309 with the shared fill: no gain either way), get miss 93–97
   against 87–89 (7 % slower), put update 331–422 against 309–313 (shared fill). Removed.
+- **A cheaper admission contest** (2026-12-29; two variants measured on prototypes that were never in the tree). The
+  contest reads the sketch for the candidate and for the victim, a fifth of an insert that evicts. *Short contest:* a
+  candidate seen once loses without a look at the victim. *Ghost list* (the S3-FIFO and quick_cache shape): no sketch;
+  a candidate stays if it was hit in the window, a loser's hash is remembered in a table of 8 bytes a slot for 1 or 4
+  times the capacity, and a remembered key goes straight to the main region. Hits of a single `Cache` of 10 000 on
+  six traces (`BENCH_SOLO=ratio`) and user cycles of put evict, one sitting:
+
+  | policy | Zipf 0.8 + scan | Zipf 1.0 + scan | Zipf 1.2 + scan | put once, read once 1 000 puts later | 5 000 puts later | Zipf 1.0, hot keys moving | put evict |
+  |---|---|---|---|---|---|---|---|
+  | as it is | 52.82 % | 74.90 % | 89.72 % | 9.95 % | 9.47 % | 46.33 % | 459–477 |
+  | short contest | 53.01 % | 75.50 % | 89.92 % | 5.44 % | 5.47 % | 46.08 % | 405–433 |
+  | ghost, 1 × capacity | 52.46 % | 74.85 % | 89.61 % | 4.97 % | 5.08 % | 52.10 % | 423–455 |
+  | ghost, 4 × capacity | 52.76 % | 75.79 % | 90.23 % | 4.97 % | 5.08 % | 53.24 % | 439–446 |
+
+  Both lose half of today's hits on the trace where every key is written once and read once later (a session, token
+  or deduplication store): the 4.97 % of the ghost list are the first fill of the cache and nothing after it, the
+  short contest finds 929 of the 189 000 lookups after the first fill, today's contest 9 901. Today a once-seen
+  candidate wins against a victim whose counters aged to zero, and that is the only way the main region turns over
+  when nothing is read twice; both variants close it. So neither is taken. What the table also says: no variant of
+  this cache is good on that trace (a plain LRU answers all of it), and the ghost list is 6 to 7 points better where
+  the hot keys move. A ghost list that keeps a turnover rule for the main region is not measured.
 - **A differential oracle against `karlseguin/cache.zig`.** That cache is a plain LRU with TTL and ref-counted entries; this
   module evicts by W-TinyLFU, so the two disagree on the hit and miss sequence as soon as the capacity bites, and without
   capacity pressure there is nothing but TTL arithmetic left to compare, which the injected-clock model-fuzz already covers.
@@ -536,9 +557,11 @@ helper `settleHits`; both also fail an assertion when run against the tests of t
   instead of a queue move and a sketch write), and the node (the fields a lookup reads in one cache line, the key
   and a fitting value in the node's own allocation: a tenth off put evict and the Zipf mix, a quarter less memory
   per entry, nothing on get hit in this bench, § Performance), and the map (one-line buckets with the hash bits
-  beside the slots and no tombstones: a third off get miss and off put evict). What is left of the data layout: the
-  eviction: the contest reads four sketch lines per insert, where quick_cache keeps a ghost list of hashes; that
-  changes which entries are admitted, so it is a decision about the hit ratio first. Owner's decision pending (2026-12-29): whether quick_cache becomes the reference of the
+  beside the slots and no tombstones: a third off get miss and off put evict). Not done: the eviction contest (four sketch
+  lines per insert, where quick_cache keeps a ghost list of hashes). Two cheaper contests were measured and both
+  halve the hits of a write-once, read-once workload (§ What is deliberately not done has the table); the candidate
+  left is a ghost list with a turnover rule for the main region, which has to hold today's figure on that trace and
+  the ghost list's on a moving hot set (53 % against 46 %) before it is worth its rewrite. Owner's decision pending (2026-12-29): whether quick_cache becomes the reference of the
   card now (the module then stays at "over 1.1× the reference" until this item is done) or once it is.
 
 ## Anchoring

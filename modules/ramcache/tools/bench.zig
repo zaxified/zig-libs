@@ -487,13 +487,19 @@ pub fn main(init: std.process.Init) !u8 {
 //   BENCH_SOLO=ratio   hit totals of a read-through trace (a lookup that
 //                      stores on a miss) over a Zipf population, s = 0.8, 1.0
 //                      and 1.2, with a scan mixed in: every fifth operation
-//                      is the next key of a stream that never repeats
+//                      is the next key of a stream that never repeats; then
+//                      two recency traces (every key put once and read once
+//                      a tenth, and half, of the capacity later) and a Zipf
+//                      trace whose hot keys move
 //   BENCH_SOLO=bytes   bytes the cache holds per entry, for 64-byte and
 //                      1 KiB values
 
 fn solo(w: *std.Io.Writer, arena: std.mem.Allocator, d: *Data, mode: []const u8, filters: []const [:0]const u8) !void {
     if (std.mem.eql(u8, mode, "ratio")) {
         for ([_]f64{ 0.8, 1.0, 1.2 }) |s| try soloRatio(w, arena, d, s);
+        try soloOnce(w, d, capacity / 10);
+        try soloOnce(w, d, capacity / 2);
+        try soloMoving(w, arena, d);
         return;
     }
     if (std.mem.eql(u8, mode, "bytes")) {
@@ -579,6 +585,108 @@ fn soloRatio(w: *std.Io.Writer, arena: std.mem.Allocator, d: *Data, s: f64) !voi
         100.0 * @as(f64, @floatFromInt(hits_sharded)) / of,
     });
     try w.flush();
+}
+
+/// A `Cache` and the `Sharded` of the comparison, driven with the same
+/// operations; counts the hits of the lookups made through `get`.
+const Pair = struct {
+    single: ramcache.Cache,
+    sharded: Sharded,
+    lookups: u64 = 0,
+    hits_single: u64 = 0,
+    hits_sharded: u64 = 0,
+
+    fn init() !Pair {
+        return .{
+            .single = ramcache.Cache.init(std.heap.smp_allocator, .{
+                .max_bytes = 1 << 30,
+                .max_entries = capacity,
+                .hash_key = (keyedhash.Key{ .bytes = "ramcache--bench!".* }).aes(),
+            }),
+            .sharded = try newCache(),
+        };
+    }
+
+    fn deinit(p: *Pair) void {
+        p.single.deinit();
+        p.sharded.deinit();
+    }
+
+    fn put(p: *Pair, k: []const u8, v: []const u8) void {
+        p.single.put(k, v, 0, 0, 0);
+        p.sharded.put(k, v, 0, 0, 0);
+    }
+
+    /// One counted lookup on each; with `fill` a miss puts the key.
+    fn get(p: *Pair, k: []const u8, v: []const u8, fill: bool) void {
+        var buf: [value_len]u8 = undefined;
+        p.lookups += 1;
+        if (p.single.get(k, 0, 0) != null) {
+            p.hits_single += 1;
+        } else if (fill) p.single.put(k, v, 0, 0, 0);
+        switch (p.sharded.getBuf(k, 0, 0, &buf)) {
+            .ok => p.hits_sharded += 1,
+            .miss => if (fill) p.sharded.put(k, v, 0, 0, 0),
+            .buffer_too_small => unreachable,
+        }
+    }
+
+    fn print(p: *const Pair, w: *std.Io.Writer, what: []const u8) !void {
+        const of: f64 = @floatFromInt(p.lookups);
+        try w.print("{s}, {d} lookups: Cache {d} hits ({d:.2} %), Sharded {d} hits ({d:.2} %)\n", .{
+            what,
+            p.lookups,
+            p.hits_single,
+            100.0 * @as(f64, @floatFromInt(p.hits_single)) / of,
+            p.hits_sharded,
+            100.0 * @as(f64, @floatFromInt(p.hits_sharded)) / of,
+        });
+        try w.flush();
+    }
+};
+
+/// A recency trace: every key is put once and looked up exactly once,
+/// `delay` puts later (a session, token or deduplication store). A cache
+/// that keeps what was written last answers all of them while `delay` is
+/// under its capacity.
+fn soloOnce(w: *std.Io.Writer, d: *Data, delay: usize) !void {
+    var p = try Pair.init();
+    defer p.deinit();
+    var kb: [24]u8 = undefined;
+    for (0..ratio_ops / 2) |i| {
+        p.put(std.mem.print(&kb, "u{d}", .{i}) catch unreachable, &d.value);
+        if (i >= delay) p.get(std.mem.print(&kb, "u{d}", .{i - delay}) catch unreachable, &d.value, false);
+    }
+    var label: [80]u8 = undefined;
+    try p.print(w, std.mem.print(&label, "put once, read once {d} puts later", .{delay}) catch unreachable);
+}
+
+/// A hot set that moves: Zipf s = 1.0, read-through, and every
+/// `capacity / 2` operations the keys the ranks stand for shift by 1 % of
+/// the population.
+fn soloMoving(w: *std.Io.Writer, arena: std.mem.Allocator, d: *Data) !void {
+    const cdf = try arena.alloc(f64, zipf_universe);
+    var total: f64 = 0;
+    for (cdf, 0..) |*slot, i| {
+        total += 1.0 / @as(f64, @floatFromInt(i + 1));
+        slot.* = total;
+    }
+    var p = try Pair.init();
+    defer p.deinit();
+    var state: u64 = zipf_seed;
+    var shift: usize = 0;
+    for (0..ratio_ops) |op| {
+        if (op != 0 and op % (capacity / 2) == 0) shift += zipf_universe / 100;
+        const u = @as(f64, @floatFromInt(splitmix(&state) >> 11)) * 0x1p-53 * total;
+        var lo: usize = 0;
+        var hi: usize = zipf_universe - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (cdf[mid] < u) lo = mid + 1 else hi = mid;
+        }
+        p.get(d.zipf_keys[(lo + shift) % zipf_universe], &d.value, true);
+    }
+    try p.print(w, "zipf s=1.0 whose keys shift by 1 % every capacity/2 operations");
 }
 
 /// Live bytes by request and by the size class a power-of-two allocator
