@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The cache's key index: a hash table of node pointers probed a bucket at a
 //! time. A bucket is one cache line: seven one-byte tags (seven bits of the
 //! key's hash, 0 = free), a count of the entries that had to pass it by, and
