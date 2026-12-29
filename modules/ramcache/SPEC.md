@@ -6,7 +6,7 @@
 
 **Scope:** parity — Caffeine 3.3.0 (W-TinyLFU) (surveyed 2026-09-30, gaps closed 2026-10-11)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-23 (496/522, 26 eq) · src 4e99aa0bc410d107
+**Audit:** review 2026-11-01 · mutation 2026-12-29 (592/625, 33 eq) · src f3b7cbed496a54b0
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, RAMCA_E_FUZZ) · ct n/a — in-memory cache (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + 2 blind reviews: max_key_len 4096 + max_pinned_bytes (= max_bytes) limits, hook re-entrancy UAF → checked panic, hook get no longer corrupts the window queues or drops stale entries, linear removeMatching, Sharded same-thread getOrLoad re-entry → LoadFailed, callback self-lock → panic, max_shards clamp; delta audit Cache 34/37 + 3 eq, Sharded 17/17)
 
@@ -432,6 +432,17 @@ that back.
 ## Backlog / deferred
 
 None open.
+
+2026-12-29, delta mutation of the hit path (a mark and a count on the node, settled at the queue head), the same-size
+replace and the default hash key: 103 mutants, 96 killed, 7 equivalent, 0 open; no defect in the code. Eight tests
+added for what the suite did not hold (aging closed by inserts alone, which departures hand hits to the sketch, a
+stale lookup counting nothing, the protected cap on the way to a victim, the candidate's move after a win, the caps
+after a released borrow). Equivalent: the early return of `FrequencySketch.add` on a zero count, the epoch test in
+`noteHit` taken always and the second null check in `regionLru` (cost only); `periods > 4` in `nodeFreq` (15 >> 4 is
+0); `<` in `noteAccess` (it would need a sample limit of 2); `promoted` left set after an emptied probation (the
+second enforcement moves nothing); the window test on an admitted candidate taken always (nothing can borrow or move
+it inside `on_evict`). Two mutants (a queue append that keeps the mark, no second chances) do not end in the test
+helper `settleHits`; both also fail an assertion when run against the tests of the hit path alone.
 
 ## Roadmap
 

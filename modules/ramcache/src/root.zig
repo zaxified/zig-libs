@@ -5575,3 +5575,109 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+test "aging: a period that inserts alone complete ages the entries' counts too" {
+    var c = testCache(1 << 20, 16); // sample_limit 160
+    defer c.deinit();
+    var kbuf: [8]u8 = undefined;
+    for (0..159) |i| c.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
+    try testing.expectEqual(@as(u16, 0), c.freq_epoch);
+    c.put("last", "v", 0, 0, 0); // the sketch halves inside this insert's record
+    try testing.expectEqual(@as(u16, 1), c.freq_epoch);
+}
+
+test "hits go to the sketch only from an entry that is evicted or removed, as aged as they are" {
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    c.put("r", "v", 0, 0, 0);
+    const h = c.keyFor("r").hash;
+    for (0..3) |_| _ = c.get("r", 0, 0).?;
+    // A reservation over the key replaces the entry: only its own insert is
+    // recorded, the old entry's hits are not handed over.
+    const f = c.reserve("r", 1, 0, 0, 0).?;
+    try testing.expectEqual(@as(u64, 2), c.sketch.?.estimate(h));
+    c.discard(f);
+
+    c.put("s", "v", 0, 0, 0);
+    const hs = c.keyFor("s").hash;
+    for (0..4) |_| _ = c.get("s", 0, 0).?;
+    c.freq_epoch = 1; // one aging period later: the four hits count as two
+    try testing.expect(c.remove("s"));
+    try testing.expectEqual(@as(u64, 1 + 2), c.sketch.?.estimate(hs));
+}
+
+test "a stale get or pin counts no hit" {
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    c.put("g", "v", 0, 10, 0);
+    c.put("p", "v", 0, 10, 0);
+    try testing.expect(c.get("g", 11, 0) == null);
+    try testing.expect(c.pin("p", 11, 0) == null);
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(c.keyFor("g").hash));
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(c.keyFor("p").hash));
+    try testing.expectEqual(@as(u64, 0), c.hit_samples);
+}
+
+test "probation that empties into protected takes back what the cap hands it, and is returned" {
+    var c = testCache(1 << 20, 5); // window 1, main 4, protected cap 3
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |k| _ = c.get(k, 0, 0).?;
+    const head = c.regionLru(.probation).?;
+    try testing.expectEqualStrings("a", head.key);
+    try testing.expectEqual(@as(usize, 3), c.protected_count);
+    try testing.expectEqual(@as(usize, 1), c.probation_count);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "a look at an empty probation that promotes nothing moves nothing" {
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 5, .adaptive_window = true });
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |k| _ = c.get(k, 0, 0).?;
+    c.settleHits();
+    try testing.expect(c.remove("a")); // probation is empty, protected b c d
+    c.window_adapt = 3; // the protected cap drops to 1, nothing enforced it yet
+    try testing.expectEqual(null, c.regionLru(.probation));
+    try testing.expectEqual(@as(usize, 3), c.protected_count);
+}
+
+test "promotions on the way to a probation victim leave the protected cap enforced" {
+    var c = testCache(1 << 20, 10); // window 1, main 9, protected cap 7
+    defer c.deinit();
+    var kbuf: [8]u8 = undefined;
+    for (0..10) |i| c.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
+    for (0..8) |i| _ = c.get(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, 0, 0).?;
+    const head = c.regionLru(.probation).?;
+    try testing.expectEqualStrings("k8", head.key);
+    try testing.expectEqual(@as(usize, 7), c.protected_count);
+    try testing.expectEqual(@as(usize, 2), c.probation_count);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "an admitted candidate moves to probation even when the window is not over its size" {
+    var c = testCache(4, 100); // window 1, four bytes
+    defer c.deinit();
+    c.put("a", "v", 0, 0, 0);
+    c.put("b", "v", 0, 0, 0); // window b, probation a
+    for (0..2) |_| _ = c.get("b", 0, 0).?;
+    c.put("a", "vvvv", 0, 0, 0); // over the byte cap: "b" (3) beats "a" (2)
+    try testing.expectEqual(@as(u64, 1), c.stats.admissions);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("b")).?.node.region);
+    try testing.expectEqual(@as(usize, 0), c.window_count);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "a same-size replace enforces the caps that a released borrow left exceeded" {
+    var c = testCache(1 << 20, 1);
+    defer c.deinit();
+    c.put("a", "v", 0, 0, 0);
+    const b = c.pin("a", 0, 0).?;
+    const f = c.reserve("b", 1, 0, 0, 0).?; // both borrowed: nothing to evict
+    c.release(b);
+    try testing.expectEqual(@as(usize, 2), c.map.count());
+    c.put("a", "w", 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), c.map.count());
+    try testing.expectEqual(@as(u64, 1), c.stats.evictions);
+    c.discard(f);
+}
