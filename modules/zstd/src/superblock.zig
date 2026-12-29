@@ -431,3 +431,15 @@ fn compressMulti(ss: *const SeqStore, prev: State, next: State, meta: *const Met
     }
     return op;
 }
+
+test "sizeBlockSequences: a first sequence that costs exactly the budget does not close the sub-block" {
+    // libzstd returns 1 for `budget > targetBudget` only; the loop then goes
+    // on while the sub-block is not deemed compressible (budget >= inSize)
+    const seqs = [_]sequences.SeqDef{
+        .{ .off_base = 1, .lit_length = 0, .ml_base = 0 },
+        .{ .off_base = 1, .lit_length = 0, .ml_base = 0 },
+        .{ .off_base = 1, .lit_length = 0, .ml_base = 100 },
+    };
+    try std.testing.expectEqual(@as(usize, 2), sizeBlockSequences(&seqs, 2000, 256, 2000, false));
+    try std.testing.expectEqual(@as(usize, 1), sizeBlockSequences(&seqs, 1999, 256, 2000, false));
+}
