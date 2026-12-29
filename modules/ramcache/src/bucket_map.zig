@@ -169,7 +169,9 @@ pub fn BucketMap(comptime N: type) type {
         pub fn removeByPtr(self: *Self, slot: **N) void {
             const off = @intFromPtr(slot) - @intFromPtr(self.ptr);
             const at = off / @sizeOf(Bucket);
-            const j = (off % @sizeOf(Bucket)) / @sizeOf(usize) - 1;
+            // From the slots' own offset: "pointer index minus one" holds only
+            // where a pointer is as wide as the eight tag and count octets.
+            const j = (off % @sizeOf(Bucket) - @offsetOf(Bucket, "slots")) / @sizeOf(*N);
             var i: usize = @as(usize, @truncate(slot.*.hash)) & self.mask;
             while (i != at) : (i = (i + 1) & self.mask) {
                 const b = &self.ptr[i];
@@ -275,7 +277,9 @@ fn drop(m: *TestMap, n: *const TestNode) bool {
 }
 
 test "bucket map: a bucket is one cache line and the empty table answers without an allocation" {
-    try testing.expectEqual(@as(usize, 64), @sizeOf(TestMap.Bucket));
+    // 8 octets of tags and count, then seven pointers: one line where a pointer has 8 octets.
+    try testing.expectEqual(@as(usize, 8 + 7 * @sizeOf(usize)), @sizeOf(TestMap.Bucket));
+    if (@sizeOf(usize) == 8) try testing.expectEqual(@as(usize, 64), @sizeOf(TestMap.Bucket));
     var m: TestMap = .empty;
     const n: TestNode = .{ .hash = hashAt(3, 9), .id = 1 };
     try testing.expect(find(&m, &n) == null);
