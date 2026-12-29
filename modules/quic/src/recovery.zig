@@ -562,15 +562,23 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             // Packets given up that arrived after all. `largest_acked` is still what it was before this frame:
             // how far behind the late packet came.
             if (space == .application and r.gone.len != 0) {
+                // A CE mark that this frame is the first to report came in the period too: its reduction stays,
+                // whether `checkEcn` below gets to count the mark or not.
+                if (ack.ecn) |c| if (c.ce > s.ce_seen) {
+                    r.undo = null;
+                };
                 var late = ack.ranges();
                 while (late.next()) |range| while (r.gone.take(range.smallest, range.largest)) |run| {
                     out.spurious += run.count;
-                    const p = r.pathOf(run.path);
+                    // Only the path in use learns: the numbers between are its packets, so for a path that was
+                    // left they say how much was sent since, not how far behind its packet came.
+                    if (run.path != r.active) continue;
+                    const p = r.path();
                     if (r.adapts) if (s.largest_acked) |l| if (l > run.first) {
                         const missing = if (s.skips) |*k| k.within(run.first, l) else 0;
                         p.reordered(l - run.first - missing);
                     };
-                    if (run.path == r.active and p.lossTakenBack(&r.undo, run.first, run.count)) {
+                    if (p.lossTakenBack(&r.undo, now, run.first, run.count)) {
                         out.undone = true;
                         p.repace(now);
                     }

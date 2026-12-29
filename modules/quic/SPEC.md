@@ -459,8 +459,11 @@ ahead, the number that is left out, one of another space) and changes nothing.
   `Options.undo_spurious`, on by default). Spurious means: every packet given up in that recovery period, those
   that made the reduction and those given up later in it, was acknowledged after all ("all of them", not the
   first). Then window, threshold and for CUBIC `cwnd_prior`, W_max, K, W_est and the epoch are what they were, and
-  the recovery period is the one before it, unless the window has grown to the saved one meanwhile. Not taken
-  back: after an ECN mark in that period, after persistent congestion, after the next reduction, when an Initial
+  the recovery period is the one before it, unless the window has grown past the saved one meanwhile. With nothing
+  in flight at that moment the epoch of CUBIC comes back paused (§5.8): the reduction had ended it, so no
+  acknowledgment marked the path idle, and the silence that follows must not count as time on the curve. Not taken
+  back: after an ECN mark in that period (also one that the frame with the last late packet reports), after
+  persistent congestion, after the next reduction, when an Initial
   or Handshake packet was lost in that period, on a path that is not the one in use (one kept during a change of
   address, one given up), for a packet that fell out of the four runs. `Outcome.spurious` counts the packets,
   `Outcome.undone` says that a window came back. The handler is not told: it has sent the data again, and that is
@@ -468,7 +471,8 @@ ahead, the number that is left out, one of another space) and changes nothing.
 - **The packet threshold of a path rises with what the path shows** (§6.1.1; `Options.adapt_reordering`, on by
   default): a packet given up and then acknowledged, `d` sent packets below the largest acknowledged before that
   frame, makes it `d + 1`, up to 128. It never falls while the path lasts, except with persistent congestion, which
-  puts it back to 3. The time threshold is not changed, so a packet is still given up 1/8 of a round trip after
+  puts it back to 3. Only the path in use learns: for a path kept during a change of address the numbers between
+  are packets of the other path. The time threshold is not changed, so a packet is still given up 1/8 of a round trip after
   its acknowledgement was due: a raised threshold delays a retransmission by that much at most, and what the cap
   bounds is the work of an ACK, which walks over as many entries. A peer that acknowledges a gap it never filled, to
   get a window back or a threshold raised, takes the risk of every such ACK: the gap may be a number left out.

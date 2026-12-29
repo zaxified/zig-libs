@@ -220,13 +220,14 @@ pub const Path = struct {
 
     /// `count` packets from `first` on, given up before, were acknowledged after all. True: they were the last
     /// of their recovery period, so the reduction is taken back and the period has not been (RFC 9438 §4.9.2).
-    pub fn lossTakenBack(p: *Path, undo: *?Undo, first: u64, count: u32) bool {
+    pub fn lossTakenBack(p: *Path, undo: *?Undo, now: Instant, first: u64, count: u32) bool {
         const u = &(undo.* orelse return false);
         if (first +| count <= u.first) return false;
         u.spurious +|= @intCast(@min(count, first + count - u.first));
         if (u.spurious < u.lost) return false;
         defer undo.* = null;
-        if (!p.congestion.restore(&u.saved)) return false;
+        // With nothing in flight no acknowledgment will tell the controller that the path stands idle.
+        if (!p.congestion.restore(&u.saved, if (p.in_flight == 0) now else null)) return false;
         p.recovery_start = u.recovery_start;
         return true;
     }

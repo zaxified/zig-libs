@@ -137,9 +137,11 @@ pub const Controller = union(Algorithm) {
     }
 
     /// The reduction after `save` was for nothing. False, and nothing changes: the window has grown past the
-    /// saved one since, so what is now is kept (RFC 9438 §4.9.2).
-    pub fn restore(c: *Controller, s: *const Saved) bool {
-        if (c.window() >= s.window) return false;
+    /// saved one since, so what is now is kept (RFC 9438 §4.9.2). `idle`: the time since which nothing is in
+    /// flight. The stage of congestion avoidance that comes back has not seen that begin (§5.8), because
+    /// between the reduction and now there was no stage.
+    pub fn restore(c: *Controller, s: *const Saved, idle: ?Instant) bool {
+        if (c.window() > s.window) return false;
         switch (c.*) {
             .new_reno => |*x| {
                 x.window = s.window;
@@ -153,7 +155,7 @@ pub const Controller = union(Algorithm) {
                 x.k = s.k;
                 x.estimate = s.estimate;
                 x.epoch = s.epoch;
-                x.paused = s.paused;
+                x.paused = s.paused orelse if (s.epoch != null) idle else null;
             },
         }
         return true;

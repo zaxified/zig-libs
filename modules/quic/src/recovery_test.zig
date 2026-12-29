@@ -1859,6 +1859,47 @@ test "reordering: a number left out does not count into how far behind a late pa
     try testing.expectEqual(@as(u16, 4), s.r.path().reorder);
 }
 
+test "spurious loss: a CE mark in the frame that brings the last late packet keeps the reduction" {
+    var s = ecnSubject();
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ack(.application, &.{.{ .smallest = 3, .largest = 8 }}, marked(6, 0, 0))).lost);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    const start = s.r.path().recovery_start;
+    // 0 to 2 arrived after all, and packet 9 with CE, in one frame: taking the reduction back and making it
+    // again would leave the window as it is and count an undo that nobody saw.
+    const late = try s.ack(.application, &.{.{ .smallest = 0, .largest = 9 }}, marked(9, 0, 1));
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(!late.undone);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    try testing.expectEqual(start, s.r.path().recovery_start);
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
+}
+
+test "spurious loss: a late packet of the path that was left is counted, and teaches neither path" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 9)).lost);
+    var kept: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &kept);
+    const reduced = kept.congestion.window();
+    // 40 packets on the new path: their numbers lie between, and say nothing of the order on the old one.
+    try s.sendMany(.application, 40);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 40), (try s.ackOne(.application, 3, 49)).acked);
+    const late = try s.ackOne(.application, 0, 49);
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(!late.undone);
+    try testing.expectEqual(@as(u16, 3), kept.reorder);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+    try testing.expectEqual(reduced, kept.congestion.window());
+    s.r.returnToPath(s.now);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+}
+
 test "spurious loss: a path given up takes its lost packets along, and an MTU probe is not remembered" {
     var s = afterHandshake(.new_reno, true, true);
     defer s.deinit();

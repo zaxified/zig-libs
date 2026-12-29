@@ -74,6 +74,9 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
         if (p.reorder < recovery.packet_threshold or p.reorder > recovery_path.Path.max_packet_threshold) return error.PacketThresholdOutOfRange;
         threshold = @max(threshold, p.reorder);
     };
+    // A threshold that adapts also falls back to 3 (persistent congestion, another path), and what was kept
+    // under the higher one stays until losses are looked for again: only the cap bounds that.
+    if (r.adapts) threshold = recovery_path.Path.max_packet_threshold;
     // A reduction can be taken back only while its recovery period lasts, and only with packets still missing.
     if (r.undo) |u| if (r.current.recovery_start == null or u.spurious >= u.lost) return error.UndoWithoutPeriod;
     // What is remembered as lost was sent, and on a path that somebody still has.

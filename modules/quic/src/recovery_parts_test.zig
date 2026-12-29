@@ -865,6 +865,8 @@ fn expectWindowAs(want: congestion.Controller, got: congestion.Controller) !void
 test "undo: a reduction for loss is taken back when all packets of its period came through, not before" {
     for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
         var p = seasoned(algorithm);
+        // Packets are under way, so the path is not idle when the reduction is taken back.
+        p.in_flight = 6000;
         var undo: ?recovery_path.Path.Undo = null;
         const before = p.congestion;
         const start = p.recovery_start;
@@ -883,39 +885,92 @@ test "undo: a reduction for loss is taken back when all packets of its period ca
         try testing.expectEqual(@as(u32, 4), undo.?.lost);
 
         // Numbers below the first belong to an earlier reduction.
-        try testing.expect(!p.lossTakenBack(&undo, 40, 5));
-        try testing.expect(!p.lossTakenBack(&undo, 40, 10));
+        try testing.expect(!p.lossTakenBack(&undo, 2020 * ms, 40, 5));
+        try testing.expect(!p.lossTakenBack(&undo, 2020 * ms, 40, 10));
         try testing.expectEqual(@as(u32, 0), undo.?.spurious);
         // 48 to 51: two of them count.
-        try testing.expect(!p.lossTakenBack(&undo, 48, 4));
+        try testing.expect(!p.lossTakenBack(&undo, 2020 * ms, 48, 4));
         try testing.expectEqual(@as(u32, 2), undo.?.spurious);
         try testing.expectEqual(reduced, p.congestion.window());
         try testing.expectEqual(@as(?u64, 2000 * ms), p.recovery_start);
         // The last two.
-        try testing.expect(p.lossTakenBack(&undo, 52, 2));
+        try testing.expect(p.lossTakenBack(&undo, 2020 * ms, 52, 2));
         try expectWindowAs(before, p.congestion);
         try testing.expectEqual(start, p.recovery_start);
         try testing.expectEqual(@as(?recovery_path.Path.Undo, null), undo);
         // Nothing is left to take back.
-        try testing.expect(!p.lossTakenBack(&undo, 52, 2));
+        try testing.expect(!p.lossTakenBack(&undo, 2020 * ms, 52, 2));
     }
 }
 
-test "undo: not when the window has grown to the old one meanwhile; persistent congestion makes the path a new one" {
+test "undo: with nothing in flight, the stage of CUBIC that comes back knows the path stands idle" {
+    // RFC 9438 §5.8. The reduction ended the stage, so the acknowledgment that emptied the path marked no
+    // pause; without one, the silence that follows would count as time on the curve.
+    var p = seasoned(.cubic);
+    var undo: ?recovery_path.Path.Undo = null;
+    const before = p.congestion.cubic;
+    try testing.expect(before.epoch != null and before.paused == null);
+    try testing.expect(p.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
+    try testing.expectEqual(@as(?u64, null), p.congestion.cubic.epoch);
+    p.in_flight = 0;
+    try testing.expect(p.lossTakenBack(&undo, 2030 * ms, 50, 1));
+    try testing.expectEqual(before.epoch, p.congestion.cubic.epoch);
+    try testing.expectEqual(@as(?u64, 2030 * ms), p.congestion.cubic.paused);
+
+    // 30 s of silence, then one round trip of acknowledgments: the window is where the curve had it, give or
+    // take that round trip, not half as large again.
+    const window = p.congestion.window();
+    const later = 32_030 * ms;
+    p.congestion.onAcked(&.{ .now = later + 50 * ms, .octets = window, .sent = later, .newest_sent = later, .last_sent = later + 50 * ms, .rtt = 50 * ms, .smoothed_rtt = 50 * ms, .idle = false, .max_datagram = 1200 });
+    try testing.expectEqual(@as(?u64, null), p.congestion.cubic.paused);
+    try testing.expectEqual(before.epoch.? + (later - 2030 * ms), p.congestion.cubic.epoch.?);
+    try testing.expect(p.congestion.window() < window + window / 8);
+
+    // A pause that was under way when the window was reduced is the one that comes back.
+    var q = seasoned(.cubic);
+    q.congestion.cubic.paused = 1900 * ms;
+    try testing.expect(q.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
+    try testing.expect(q.lossTakenBack(&undo, 2030 * ms, 50, 1));
+    try testing.expectEqual(@as(?u64, 1900 * ms), q.congestion.cubic.paused);
+
+    // A path of NewReno has no clock to stop.
+    var n = seasoned(.new_reno);
+    const reno = n.congestion;
+    try testing.expect(n.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
+    try testing.expect(n.lossTakenBack(&undo, 2030 * ms, 50, 1));
+    try expectWindowAs(reno, n.congestion);
+}
+
+test "undo: not when the window has grown past the old one meanwhile; persistent congestion makes the path a new one" {
     for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
         // What is now is kept (RFC 9438 §4.9.2).
         var p = seasoned(algorithm);
+        p.in_flight = 6000;
         var undo: ?recovery_path.Path.Undo = null;
-        const saved = p.congestion.window();
+        const before = p.congestion;
         try testing.expect(p.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
         switch (p.congestion) {
-            inline else => |*c| c.window = saved,
+            inline else => |*c| c.window = before.window() + 1,
         }
         const grown = p.congestion;
-        try testing.expect(!p.lossTakenBack(&undo, 50, 1));
+        try testing.expect(!p.lossTakenBack(&undo, 2020 * ms, 50, 1));
         try testing.expectEqualDeep(grown, p.congestion);
         try testing.expectEqual(@as(?u64, 2000 * ms), p.recovery_start);
         try testing.expectEqual(@as(?recovery_path.Path.Undo, null), undo);
+
+        // A window the reduction could not lower (it was at its minimum) is the same as before; the threshold
+        // and the rest still come back.
+        var low = seasoned(algorithm);
+        low.in_flight = 6000;
+        const start = low.recovery_start;
+        try testing.expect(low.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
+        switch (low.congestion) {
+            inline else => |*c| c.window = before.window(),
+        }
+        try testing.expect(low.congestion.threshold() != before.threshold());
+        try testing.expect(low.lossTakenBack(&undo, 2020 * ms, 50, 1));
+        try expectWindowAs(before, low.congestion);
+        try testing.expectEqual(start, low.recovery_start);
 
         p.reordered(9);
         try testing.expectEqual(@as(u16, 10), p.reorder);
