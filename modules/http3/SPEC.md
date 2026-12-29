@@ -437,7 +437,8 @@ same day with all repairs. Ours divided by nghttp3's, user-mode cycles: "before"
   mapped anew; the DATA frames of one `sendData` share a block for their headers.
 - **Tried and left out** (each compared with the binary without it, alternating): a block kept by the session for the next field section (13 allocations of a GET became 10, the time
   stayed the same or grew by 1 %, and an idle connection held 240 octets more); fewer sections of the server's gate in a turn (0 to 2 % less time, within the noise).
-- **Allocations** of a GET: 13 in `Session`, 19 in `ServerConnection`; with a dynamic table 7 and 13. None is 32 KiB or larger. Of the 13, four to six are the field list of `qpack`, which grows by doubling.
+- **Allocations** of a GET, counted 2026-12-28 (since 2026-12-29 a section of at most 1,024 octets that comes in one piece takes no block of its own, and `qpack` takes
+  its storage and its field list at once, so these are fewer now; not counted again here): 13 in `Session`, 19 in `ServerConnection`; with a dynamic table 7 and 13. None is 32 KiB or larger. Of the 13, four to six are the field list of `qpack`, which grows by doubling.
 - **Memory of an idle connection:** `Session` 752 octets, `ServerConnection` 2040, nothing more on the heap before the first request.
 - **Not measured:** the client, a transport with packets and cryptography, other processors.
 
