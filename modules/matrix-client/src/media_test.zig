@@ -440,6 +440,8 @@ test "an upload is not redirected" {
     var src: std.Io.Reader = .fixed("abc");
     try testing.expectError(error.Refused, r.c.upload(r.arena.allocator(), null, "text/plain", &src, 3, &r.refusal));
     try testing.expectEqual(307, r.refusal.status);
+    // The server counts after it has closed, and the client has its answer before.
+    while (r.loop.served.load(.acquire) == 0) try testing.io.sleep(.fromMilliseconds(1), .awake);
     try testing.expectEqual(1, r.loop.served.load(.acquire));
 }
 
