@@ -2,12 +2,14 @@
 
 //! `burnoff <src dir> <out dir> <depfile>`: a copy of a module's `src/` with
 //! every stack clearing switched off (`src/burnoff.zig` says what that means
-//! and what is refused). Run by build.zig for `probe-<m> -Dburn=off`, never by
-//! hand: the copy lives in the build cache and the depfile names every file
-//! read, so a changed source makes a new copy.
+//! and what is refused). Run by build.zig for `stackprobe-<m> -Dburn=off`,
+//! never by hand: the copy lives in the build cache and the depfile names
+//! every file read, so a changed source makes a new copy.
 //!
-//! Test files (`*_test.zig`) and everything that is not Zig are copied as they
-//! are. Any refusal ends the run with the file, the line and exit code 1; no
+//! Everything that is not Zig is copied as it is. A test file (`*_test.zig`)
+//! keeps its routines; only the line by which a hand-written probe skips
+//! ReleaseSafe is opened (`burnoff.openSafe`), so that the depth can be read
+//! in that mode. Any refusal ends the run with the file, the line and exit code 1; no
 //! file is ever passed through because the rewrite did not understand it.
 
 const std = @import("std");
@@ -40,6 +42,7 @@ pub fn main(init: std.process.Init) !void {
     defer done.deinit(gpa);
     var routines: usize = 0;
     var burn_files: usize = 0;
+    var safe_lines: usize = 0;
     var walker = try src.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |e| {
@@ -59,9 +62,17 @@ pub fn main(init: std.process.Init) !void {
         try deps.print(gpa, " \\\n  {s}/{s}", .{ src_path, e.path });
         if (std.fs.path.dirname(e.path)) |d| try out.createDirPath(io, d);
 
-        const zig_source = std.mem.endsWith(u8, e.basename, ".zig") and !std.mem.endsWith(u8, e.basename, "_test.zig");
-        if (!zig_source) {
+        if (!std.mem.endsWith(u8, e.basename, ".zig")) {
             try out.writeFile(io, .{ .sub_path = e.path, .data = data });
+            continue;
+        }
+        if (std.mem.endsWith(u8, e.basename, "_test.zig")) {
+            // A test file keeps its own routines (a probe's controls clear on
+            // purpose); only its skip of ReleaseSafe is opened.
+            const opened = try burnoff.openSafe(gpa, data);
+            defer gpa.free(opened.text);
+            safe_lines += opened.lines;
+            try out.writeFile(io, .{ .sub_path = e.path, .data = opened.text });
             continue;
         }
         var line: usize = 0;
@@ -88,7 +99,7 @@ pub fn main(init: std.process.Init) !void {
     // of `burn.zig` files and of clearing routines switched off), then one per
     // file that was changed.
     var head: [1024]u8 = undefined;
-    const first = try std.mem.print(&head, "{s}\t{d} burn.zig\t{d} clearing routines off\n", .{ src_path, burn_files, routines });
+    const first = try std.mem.print(&head, "{s}\t{d} burn.zig\t{d} clearing routines off\t{d} skips of ReleaseSafe opened\n", .{ src_path, burn_files, routines, safe_lines });
     try done.insertSlice(gpa, 0, first);
     try out.writeFile(io, .{ .sub_path = summary_name, .data = done.items });
 }

@@ -187,6 +187,88 @@ pub fn rewrite(gpa: std.mem.Allocator, basename: []const u8, text: []const u8, l
     return .{ .text = try out.toOwnedSlice(gpa), .routines = routines, .switched = switched == 1 };
 }
 
+const own_skip = "if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;";
+const own_skip_opened = "if (builtin.mode == .debug) return error.SkipZigTest;";
+
+pub const Opened = struct {
+    /// The text with the lines changed; the caller frees it.
+    text: []u8,
+    /// Lines changed.
+    lines: usize,
+};
+
+/// `text` with the hand-written probes' own skip opened for ReleaseSafe. A
+/// probe file of its own skips itself in Debug and ReleaseSafe with one line,
+/// the same in every such file (122 of them, 2026-12-29), because a dead
+/// frame cannot be read where `undefined` is filled. With the clearings off
+/// nothing is read from a dead frame: the depth is the lowest octet that is
+/// not paint, and it is wanted in ReleaseSafe too. Only a line that is
+/// exactly that statement changes; a probe that skips in other words keeps
+/// skipping, which shows as a missing depth line and never as a wrong one.
+pub fn openSafe(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!Opened {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var changed: usize = 0;
+    var first = true;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        if (!first) try out.append(gpa, '\n');
+        first = false;
+        if (std.mem.eql(u8, std.mem.trim(u8, l, " \r"), own_skip)) {
+            try out.appendNTimes(gpa, ' ', indentOf(l));
+            try out.appendSlice(gpa, own_skip_opened);
+            changed += 1;
+        } else {
+            try out.appendSlice(gpa, l);
+        }
+    }
+    return .{ .text = try out.toOwnedSlice(gpa), .lines = changed };
+}
+
+test "openSafe: the probes' own skip of Debug and ReleaseSafe skips Debug alone, nothing else changes" {
+    const gpa = std.testing.allocator;
+    const text =
+        \\test "STACKPROBE: a call" {
+        \\    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+        \\    try probe();
+        \\}
+        \\fn skipUnlessOptimized() !void {
+        \\    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+        \\}
+        \\// if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+        \\test "another" {
+        \\    if (builtin.mode == .safe) return error.SkipZigTest;
+        \\    if (builtin.mode == .debug or builtin.mode == .safe) return;
+        \\}
+        \\
+    ;
+    const r = try openSafe(gpa, text);
+    defer gpa.free(r.text);
+    try std.testing.expectEqual(@as(usize, 2), r.lines);
+    try std.testing.expectEqualStrings(
+        \\test "STACKPROBE: a call" {
+        \\    if (builtin.mode == .debug) return error.SkipZigTest;
+        \\    try probe();
+        \\}
+        \\fn skipUnlessOptimized() !void {
+        \\    if (builtin.mode == .debug) return error.SkipZigTest;
+        \\}
+        \\// if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+        \\test "another" {
+        \\    if (builtin.mode == .safe) return error.SkipZigTest;
+        \\    if (builtin.mode == .debug or builtin.mode == .safe) return;
+        \\}
+        \\
+    , r.text);
+    // A file without the line comes back octet for octet, with or without a last newline.
+    for ([_][]const u8{ "", "\n", "const a = 1;", "const a = 1;\r\n\r\n" }) |same| {
+        const s = try openSafe(gpa, same);
+        defer gpa.free(s.text);
+        try std.testing.expectEqual(@as(usize, 0), s.lines);
+        try std.testing.expectEqualStrings(same, s.text);
+    }
+}
+
 const usual =
     \\pub noinline fn stack(comptime n: usize) void {
     \\    // Volatile 16-byte vector stores.

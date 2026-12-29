@@ -437,7 +437,9 @@ step fail with a sentence and every other step is unknown, so no suite runs on s
 
 Modes: x86_64 ReleaseSmall and ReleaseFast as the probes themselves, and with `-Dburn=off` also ReleaseSafe, where
 the probes of the shared engine run for the depth alone (the 0xaa that mode writes into `undefined` is not the
-paint); a hand-written probe decides for itself whether it runs there. Limit: the mark's place is computed from the
+paint). A hand-written probe skips itself in Debug and ReleaseSafe with one line, the same in every such file; the
+copy opens that line for ReleaseSafe (`burnoff.openSafe`; nothing else in a `*_test.zig` changes), and a probe that
+skips in other words keeps skipping, which shows as a missing depth line. Limit: the mark's place is computed from the
 routine's frame address, a few words off where the compiler saves registers before the buffer.
 
 ## Verify
