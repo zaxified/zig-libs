@@ -2867,7 +2867,18 @@ test "borrow: a parked value outliving two out-of-order releases is freed exactl
 const testkit = @import("testkit");
 const fuzz_driver = testkit.fuzz.driver;
 
-const SeamLabel = enum { pinned, committed, released, parked, idled };
+const SeamLabel = enum {
+    pinned,
+    committed,
+    released,
+    parked,
+    idled,
+    /// A borrow of a value that has an allocation of its own.
+    external_pinned,
+    /// A `put` over an unborrowed entry that moves it to another node: the
+    /// old or the new value lies in its node and the lengths differ.
+    moved,
+};
 var seam_reach: [@typeInfo(SeamLabel).@"enum".field_names.len]usize = @splat(0);
 
 fn mark(comptime l: SeamLabel) void {
@@ -2877,7 +2888,17 @@ fn mark(comptime l: SeamLabel) void {
 
 const SeamHarness = struct {
     const key_pool = [_][]const u8{ "k0", "k1", "k2", "k3" };
-    const payload = "abcdefgh";
+    /// Values are 0 to 8 units long. With the two-octet keys of `key_pool` a
+    /// value of up to 6 units lies in its node (6 units end exactly at
+    /// `Node.inline_limit`) and one of 7 or 8 has an allocation of its own, so
+    /// a script's puts, reservations and borrows cross that line both ways.
+    const unit = 64;
+    const payload: [8 * unit]u8 = blk: {
+        @setEvalBranchQuota(4 * 8 * unit);
+        var p: [8 * unit]u8 = undefined;
+        for (&p, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 23));
+        break :blk p;
+    };
 
     const op_put = 0;
     const op_get = 1;
@@ -3015,12 +3036,14 @@ const SeamHarness = struct {
         return self.model[ki].?;
     }
 
-    /// Deliberately tiny caps: three entries and 24 bytes mean real eviction
-    /// pressure within a handful of operations, which is where the borrow
-    /// seam and the eviction machinery actually meet.
+    /// Deliberately tiny caps: three entries and 24 units (three values of
+    /// the largest size) mean real eviction pressure within a handful of
+    /// operations, which is where the borrow seam and the eviction machinery
+    /// actually meet.
     fn init(alloc: std.mem.Allocator, idle_ns: i64) SeamHarness {
+        comptime std.debug.assert(Cache.Node.fits(key_pool[0].len, 6 * unit) and !Cache.Node.fits(key_pool[0].len, 7 * unit));
         return .{
-            .c = Cache.init(alloc, .{ .hash_key = test_key, .max_bytes = 24, .max_entries = 3, .idle_ttl_ns = idle_ns }),
+            .c = Cache.init(alloc, .{ .hash_key = test_key, .max_bytes = 24 * unit, .max_entries = 3, .idle_ttl_ns = idle_ns }),
             .idle_ns = idle_ns,
         };
     }
@@ -3088,7 +3111,7 @@ const SeamHarness = struct {
     fn step(self: *SeamHarness, op: u8, arg: u8) !void {
         const ki = arg % key_pool.len;
         const k = key_pool[ki];
-        const len = (arg >> 4) % (payload.len + 1);
+        const len = @as(usize, (arg >> 4) % 9) * unit;
         const ttl: i64 = if (arg & 8 != 0) 50 else 0;
         self.now += if (self.idle_ns > 0) 1 + @as(i64, op >> 4) * 9 else 10;
         // Reach: a lookup about to find an entry that only IDLENESS has expired
@@ -3102,6 +3125,10 @@ const SeamHarness = struct {
         var may_evict = false;
         switch (op % op_count) {
             op_put => {
+                if (self.c.entryOf(self.c.keyFor(k))) |e| {
+                    const both_external = e.bits.external and !Cache.Node.fits(k.len, len);
+                    if (e.pins == 0 and e.bits.filled and e.value_len != len and !both_external) mark(.moved);
+                }
                 self.c.put(k, payload[0..len], self.now, ttl, 0);
                 // In place when unborrowed and filled; otherwise the old
                 // entry is doomed and a fresh one inserted. Either way the
@@ -3136,6 +3163,7 @@ const SeamHarness = struct {
                         const b = got orelse return error.ModelMissedLiveEntry;
                         if (!m.bytesEql(b.bytes)) return error.ModelValueDiffers;
                         mark(.pinned);
+                        if (b.node.bits.external) mark(.external_pinned);
                         self.model[ki].?.pins += 1;
                         self.store(b, ki, true);
                     }
