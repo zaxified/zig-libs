@@ -60,6 +60,11 @@ test "a second release of a live entry's borrow is ignored (sweep RC-2)" {
     c.release(b);
     c.release(b); // double release: used to wrap `pins` / underflow `pinned_entries`
     try testing.expectEqual(@as(usize, 0), c.stats.pinned);
+    // A write of the same size keeps the node, so the stale copy is still harmless after it.
+    // (A `put` of another size frees the node: from then on the copy must not be used.)
+    c.put("k", "w", 0, 0, 0);
+    c.release(b);
+    try testing.expectEqual(@as(usize, 0), c.stats.pinned);
     // The entry is a normal, evictable resident afterwards, and can be borrowed again.
     const b2 = c.pin("k", 0, 0).?;
     try testing.expectEqual(@as(usize, 1), c.stats.pinned);
@@ -239,8 +244,8 @@ fn expectStructure(c: *Cache) !void {
         var count: usize = 0;
         while (cur) |n| : (cur = n.next) {
             try testing.expect(count < 100_000);
-            try testing.expect(n.queued);
-            try testing.expectEqual(@as(usize, r), @as(usize, @backingInt(n.region)));
+            try testing.expect(n.bits.queued);
+            try testing.expectEqual(@as(usize, r), @as(usize, @backingInt(n.bits.region)));
             try testing.expect(n.prev == prev);
             prev = n;
             count += 1;

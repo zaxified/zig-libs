@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-28 (581/607, 26 eq) · src 00900083f3c1d326
+**Audit:** review 2026-12-28 · mutation 2026-12-29 (596/625, 29 eq) · src 6fc2af61fc162133
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -182,10 +182,20 @@ before it. Datagrams that come between the two wait in the kernel.
 | phase | until | what happens |
 |---|---|---|
 | open | `stop` | |
-| draining | the grace is over, or the worker has no connection | `Group.draining` is true and each connection gets a turn to see it; new clients are refused, `connect` gives `Closing` |
+| draining | the grace is over, or no connection is left that a grace waits for (below) | `Group.draining` is true and each connection gets a turn to see it; new clients are refused, `connect` gives `Closing` |
 | closing | no connection is left that waiting is of use to (below), at most `close_ns` | a CONNECTION_CLOSE to each |
 | leaving | all workers have come here | datagrams for the others are still handed over |
 | emptying | `App.idle` says true (without it: at once) | every `Conn` is `gone`; tasks run, the socket is not looked at |
+
+**What a grace waits for.** A connection whose handshake is done at this end (it has the keys to read application data) and that
+has not ended: the same kind the closing phase waits for. One that the App has closed itself is waited for until its three probe
+timeouts are over, or the grace is. One in the middle of its handshake is not waited for: it may never finish, anybody can leave
+such a connection behind, and a server under a flood of first packets always has some, each there until its handshake times out.
+It stays while the worker drains, and one that finishes its handshake in that time is waited for like the others; it does not
+keep the worker draining by itself. One that the peer has closed is not waited for either, although its place is kept for three
+probe timeouts and although the App may not have said `done` to it: it gets `gone` in the emptying phase, maybe before the grace
+is over. What is left when draining ends is closed as below: each gets one CONNECTION_CLOSE, and those still in their handshake
+are not waited for there either.
 
 **What the closing phase waits for.** A connection that ends stays for three probe timeouts (RFC 9000 section 10.2), so that packets that
 come late are not taken for something new. The socket is closed right after, which section 10.2 names as a reason to be
@@ -436,6 +446,16 @@ a connection ID that a stranger would have to guess (one). The card adds these t
 counted in both. Two tests carry most of it: `two_sockets_test.zig` stands between two turns of a worker, and `walk_test.zig`
 moves at random and asks after each turn whether every connection is at a socket that is there (280 walks at its first
 run, 8 in each lane; `QUICIO_WALKS`). A test that failed once without a mutant had read the App's count before the App had counted.
+
+**Mutation 2026-12-29** (delta: which connections the grace of a stop waits for; `served`, and where `phases` and `rest`
+ask it; 18 mutants): 15 killed (three of them by a test that no longer ends), 3 equivalent, none open. ReleaseSafe. Two
+survived the first run, both in `rest`: a worker that drains has to turn again by itself when the last connection it
+serves gives up its place in a turn in which nothing arrives. That happens when the App ends that connection during the
+grace, since the peer answers nothing and the place is freed by a timer; no test ended a connection from the server's
+side while it drained, and one in `loop_test.zig` does now, with a second connection in the middle of its handshake. The
+equivalent ones: `<` for `<=` at the end of the grace (the clock moves on and the next turn sees it), the early return
+of `served` for a worker without connections (the walk finds none either), and skipping a connection that is finished
+(its place is freed in turns the worker takes at once).
 
 ## Anchoring
 

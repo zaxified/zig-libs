@@ -1,0 +1,5 @@
+:root { color-scheme: light dark; }
+body { font: 1rem/1.5 system-ui, sans-serif; margin: 0; }
+main { max-width: 38rem; margin: 4rem auto; padding: 0 1rem; }
+h1 { font-size: 1.75rem; margin: 0 0 1rem; }
+code { font-family: ui-monospace, monospace; }

@@ -28,6 +28,11 @@ and `go.sum` pin it. No chi test data is reproduced.
 
 ## Usage
 
+**Pattern syntax.** `:id` and `{id}` are the same thing: both capture one whole path segment, read
+with `ctx.params.get("id")`. Only the braces also work inside a segment (`{name}.{ext}`,
+`v{major}`) and take a regexp constraint (`{id:[0-9]+}`). `*rest`, or a bare `*`, captures the
+remainder of the path and must come last.
+
 ```zig
 const std = @import("std");
 const http = @import("http");

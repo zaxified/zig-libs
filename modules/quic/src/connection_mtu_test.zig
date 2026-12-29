@@ -224,6 +224,9 @@ test "mtu: no memory while a probe goes out" {
 
 test "mtu: every size a path may carry is found, to the step below it, with few probes" {
     for ([_]u16{ 1452, 8952 }) |ceiling| for ([_]usize{ 1200, 1231, 1232, 1391, 1392, 1419, 1420, 1443, 1444, 1451, 1452, 1471, 1472, 1500, 4095, 4096, 8951, 8952, 9000 }) |carries| {
+        // Above the ceiling nothing larger than it is sent, so every path of 1452 octets or
+        // more is the same case there: Debug runs two of them, 1452 and 9000.
+        if (!@import("testkit").longForm("QUIC_FUZZ") and ceiling == 1452 and carries > 1452 and carries != 9000) continue;
         var x = wide;
         x.config.max_datagram = ceiling;
         x.chunk_size = 9000;

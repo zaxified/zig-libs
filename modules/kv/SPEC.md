@@ -8,7 +8,7 @@
 
 **Ahead:** feature — a read-only open beside a live writer in another process: kv's `Options.read_only` reads all 100 of 100 keys and, after `refresh`, the writer's later ones; rosedb, prologic/bitcask and nutsdb have no read-only open and refuse a second process (`directory is used by another process`, `database locked`, `the dir of db is locked`) (`tools/lead_probe`, probe P1) (measured 2026-10-25) · correctness — garbage appended to the active log (a write torn mid-record, 7 lengths × 20 seeds): kv opens with all 1000 keys and takes new writes in 140 of 140; rosedb v2.4.0 panics inside `Open` in 139 of 140 (`slice bounds out of range`, rosedblabs/wal segment.go:447), nutsdb refuses to open in 140 of 140 (`crc error`), prologic/bitcask without its close-time index file refuses in 140 of 140 (`unexpected EOF` / `key/value size is invalid`) (`tools/lead_probe`, probe P2) (measured 2026-10-25)
 
-**Audit:** review 2026-11-15 · mutation 2026-12-27 (831/886, 55 eq) · src 71aa55788c3e023d
+**Audit:** review 2026-11-15 · mutation 2026-12-29 (836/891, 55 eq) · src 2b5813417ec2eb21
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — key-value store (keyword review, 2026-10-07) · panic 2026-10-29 (hostile manifest/hint/data files: next_file_id and v1-active manifests Corrupt, hint expiry/size checked, replay allocates after the CRC, FsStorage handles total)
 
@@ -639,10 +639,21 @@ system that refuses OFD locks). New assertions in the existing tests: each byte-
 mapping, the simulator's refusals, a crash dropping byte locks on a file that survives it, and the direct
 `tryLockShared`, `syncData` and `list` calls under a pending cancel. Source → `71aa55788c3e023d`.
 
+**Delta mutation 2026-12-29** (`Options.hash_key`: which key the keydir gets at an open, at a reader's
+refresh and when an open is tried again), ReleaseSafe, schemata: 5 mutants, 5 killed, 0 equivalent, 0 open.
+One survived the first run: the key given was lost when a read-only open met a file that was going away and
+began again. No test made an open begin again; one does now, through a storage that fails once on the second
+data file. Source → `2b5813417ec2eb21`.
+
 **Keys chosen to collide.** The keydir hashes with keyed SipHash
 (`keyedhash`): a random key from `Storage.io`, else one drawn from `Key.local`
 (its limits there). `std`'s maps hash with a fixed seed, and
-seeding the same hash does not help (some keys collide under every seed). The
+seeding the same hash does not help (some keys collide under every seed).
+`Options.hash_key` (2026-12-29) takes another key as it is; its `Key.aes` form
+is faster (§ Performance) and promises less: the AES hash is keyed too, but it
+is not a pseudorandom function and has no proof or published analysis
+(`keyedhash` SPEC, *The second hash*). Record keys often come from the network,
+so that form is the caller's choice, not the default. The
 keydir's order therefore differs between runs; `merge` and `compact` sort by
 data file and offset, so what reaches the storage does not depend on it (the
 fault simulator relies on that).
@@ -662,6 +673,16 @@ put is a write plus an `fsync` on every side). Measured 2026-12-08 (shield, one 
 `Options.preallocate = 1 MiB` (§ Optional preallocation; 2026-12-11, ABAB, two invocations) the same 100 puts take about
 104 ms against rosedb's 314-321 ms (ours/rosedb 0.32-0.33; 0.995-0.999 without it). The card's row stays on the default
 options (preallocation off); the option is the documented way to the lead.
+
+**The keydir's hash** (measured 2026-12-29, shield, one pinned core, `bench-kv` rows alternated between the
+two builds, 13 runs a side): AES key over SipHash-1-3, mean time per batch `get_hit` 10.57 against 11.15 ms
+(0.95), `open_100k` 54.1 against 57.7 ms (0.94); `put_new_1k` and `update_1k` no difference. In the one quiet
+run of three (three a side) `get_hit` was 10.81–11.01 against 11.32–11.62 ms, ranges apart; in the other two
+single runs of one side varied by up to 20 %. None of the references hashes record keys at all (rosedb
+indexes them in a `google/btree` tree, prologic/bitcask in an adaptive radix tree, nutsdb in a tree per
+bucket), so there is no reference whose hash the keydir could take, and 5 to 6 % of two rows do not pay for the
+weaker promise on keys that come from outside: the default stays SipHash-1-3, and a caller that knows its keys
+asks for the AES form with `Options.hash_key`.
 
 ## What is deliberately not done
 

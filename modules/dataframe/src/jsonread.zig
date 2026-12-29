@@ -114,6 +114,12 @@ pub const JsonReadOptions = struct {
     /// Columns held as a fixed category list (`CsvReadOptions.enums`): the dictionary is the
     /// list, in its order; a value outside it is `error.BadValue`.
     enums: []const catfn.EnumDecl = &.{},
+    /// The key the reader's object keys and the category lookups of `enums` hash under. Null
+    /// (the default) draws one per read and takes its `aes()` form: AES rounds where the
+    /// processor has them, SipHash-1-3 where not (what that trades, on `keyedhash.Key.aes`).
+    /// A key given here is used as it is, so `keyedhash.Key.local()` keeps the reader on
+    /// SipHash.
+    hash_key: ?keyedhash.Key = null,
     /// Off: every column of scalars is still typed, strings stay text. On: see the module doc.
     parse_dates: bool = false,
     /// Stop after this many rows (pandas `nrows`, polars `n_rows`). The rest must still be JSON.
@@ -156,7 +162,7 @@ pub fn readJson(a: std.mem.Allocator, bytes: []const u8, opts: JsonReadOptions) 
         .table => .table,
     };
     const o = try withEpochTypes(a, opts);
-    var f = try applyEnums(a, try encodeRead(a, try read(a, bytes, o, shape)), opts.enums);
+    var f = try applyEnums(a, try encodeRead(a, try read(a, bytes, o, shape)), opts.enums, opts.hash_key);
     if (opts.orient == .table) f = try dropPrimaryKey(a, bytes, f, opts);
     f = try applyEpochs(a, f, opts);
     if (opts.orient == .table) f = try applyTableZones(a, bytes, f, opts);
@@ -331,8 +337,8 @@ fn encodeRead(a: std.mem.Allocator, f: Frame) JsonReadError!Frame {
     };
 }
 
-fn applyEnums(a: std.mem.Allocator, f: Frame, decls: []const catfn.EnumDecl) JsonReadError!Frame {
-    return catfn.applyEnums(a, f, decls) catch |e| switch (e) {
+fn applyEnums(a: std.mem.Allocator, f: Frame, decls: []const catfn.EnumDecl, hash_key: ?keyedhash.Key) JsonReadError!Frame {
+    return catfn.applyEnums(a, f, decls, hash_key) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooManyRows,
         error.BadValue => error.BadValue,
@@ -344,7 +350,7 @@ fn applyEnums(a: std.mem.Allocator, f: Frame, decls: []const catfn.EnumDecl) Jso
 /// `date_unit` apply as in `readJson`.
 pub fn readNdjson(a: std.mem.Allocator, bytes: []const u8, opts: JsonReadOptions) JsonReadError!Frame {
     const o = try withEpochTypes(a, opts);
-    const f = try applyEpochs(a, try applyEnums(a, try encodeRead(a, try read(a, bytes, o, .lines)), opts.enums), opts);
+    const f = try applyEpochs(a, try applyEnums(a, try encodeRead(a, try read(a, bytes, o, .lines)), opts.enums, opts.hash_key), opts);
     return csvio.applyZones(a, f, opts.types) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.BadOptions => error.BadValue,
@@ -399,7 +405,7 @@ pub fn jsonDecode(a: std.mem.Allocator, f: Frame, spec: JsonDecodeSpec) JsonRead
     };
     const src = f.columnAt(ci);
     const toks = try a.alloc(Tok, f.len);
-    var infer: Infer = .{ .a = a, .opts = &opts };
+    var infer: Infer = .{ .a = a, .opts = &opts, .key = .local() };
     try infer.grow(0);
     var bytes: usize = 0;
     for (toks, 0..) |*t, ri| {
@@ -915,6 +921,8 @@ const Node = struct {
 const Infer = struct {
     a: std.mem.Allocator,
     opts: *const JsonReadOptions,
+    /// The key of every node's table of object keys.
+    key: keyedhash.Key,
     nodes: std.ArrayList(Node) = .empty,
     /// Per input column: its node.
     roots: std.ArrayList(u32) = .empty,
@@ -925,7 +933,7 @@ const Infer = struct {
     /// refused before it costs memory (review M1).
     fn newNode(p: *Infer) JsonReadError!u32 {
         if (p.nodes.items.len >= p.opts.max_columns) return error.TooManyColumns;
-        try p.nodes.append(p.a, .{});
+        try p.nodes.append(p.a, .{ .map = .initKey(p.key) });
         return @intCast(p.nodes.items.len - 1);
     }
 
@@ -1339,8 +1347,10 @@ fn decodeMapColumn(a: std.mem.Allocator, src: frame_mod.ColumnData, rows: usize,
 
 fn read(a: std.mem.Allocator, bytes: []const u8, opts: JsonReadOptions, shape: Shape) JsonReadError!Frame {
     if (bytes.len > opts.max_bytes) return error.InputTooLarge;
-    var w: Walk = .{ .a = a, .opts = &opts };
-    var infer: Infer = .{ .a = a, .opts = &opts };
+    // Looked up once per key of every object: the AES form of a key unless the caller gave one.
+    const key = opts.hash_key orelse keyedhash.Key.local().aes();
+    var w: Walk = .{ .a = a, .opts = &opts, .map = .initKey(key) };
+    var infer: Infer = .{ .a = a, .opts = &opts, .key = key };
     w.startPass(true);
     try w.walk(bytes, shape, &infer);
     const rows = w.rows;

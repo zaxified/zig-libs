@@ -97,8 +97,16 @@ cheaper hash, not to a slower SipHash of ours (ours against Rust std's: 0.84 to
   golang/go#81604, 2026-09).
   A flaw found in `ahash` is to be carried over here; the port follows one
   pinned version.
-- **Who takes it by default.** `ramcache` (2026-12-29). Every other consumer
-  stays on SipHash until its own measurement says the hash is what it loses on.
+- **Who takes it by default.** `ramcache`, and the readers of `dataframe` for
+  their per-cell tables (JSON object keys, the category lookups of `enums`):
+  both are measured against references that hash with a fast seeded hash and
+  not with SipHash (2026-12-29). `kv` offers it (`Options.hash_key`) and stays
+  on SipHash by default, because its keys are record keys from outside and no
+  store it is compared with hashes them with an AES hash. `yaml` and `xml`
+  measured it and found no row that it moves clearly (their SPECs have the
+  figures), so they stay on SipHash. Every other
+  consumer stays on SipHash until its own measurement says the hash is what it
+  loses on.
 
 ## Limits and refusals
 

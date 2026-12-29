@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **BEHAVIOURAL:** a stop with a grace returns earlier. It no longer waits for connections whose handshake is not
+  done: it waited for every connection, so a server under a flood of first packets took the whole grace to stop. It waits for those
+  whose handshake is done and that have not ended, also those that finish it while the worker drains; the others get the close when
+  those are gone. A connection that the peer has closed no longer holds up the grace either, also when the App has not said `done`
+  to it yet: the grace now waits for the kind of connection the closing phase waits for (SPEC "Start and stop").
 - **2026-12-28** — **Fix (security):** with `shared_port = false` and several workers, whoever saw a connection ID could end that connection. All workers
   had one key for stateless resets, so a packet with the ID, sent to the port of another worker, was answered with the token that ends it. Each has a key of its own now,
   derived by its index where the caller gives `endpoint.keys.reset`. Servers on one port, `http3.Server` among them, were not affected.

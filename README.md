@@ -22,6 +22,12 @@ authors' other projects depend on it, not the reverse.
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
 
+**Coding agents:** start with [`llms.txt`](llms.txt), one line per module, and the skill in
+[`skills/zig-libs/`](skills/zig-libs/SKILL.md). The catalog below is the same information in full.
+Give the agent Zig 0.17 as well: most models write an older Zig from memory, and the skill
+`zig-0.17` from [zaxified/zig-skills](https://github.com/zaxified/zig-skills) is what the
+collection itself is written with.
+
 > ### ⚠ Written by an AI agent. Read this before a sensitive deployment.
 >
 > Every module here was implemented by an LLM agent working under human direction, then
@@ -161,6 +167,21 @@ Two things that bite if skipped:
 package however you declare it. You still import only the modules you name; the rest are
 never compiled.
 
+### Examples
+
+Three places, from the smallest to the largest:
+
+- **Each module's `README.md`**: the API by section, with short snippets.
+- **`modules/<name>/example/main.zig`**: a short program that uses that one module. Almost every
+  module has one; they are compiled and run before every release (`zig build run-example-<name>`
+  in a checkout).
+- **[`example-apps/`](example-apps/)**: whole applications that combine several modules (an HTTP
+  API behind a middleware chain, a PostgreSQL service, an HTTPS static site, an MQTT collector, an
+  SSH client and server, a Matrix client and others). Each is a project of its own that depends on
+  this collection the way yours does, and each has a smoke test that runs it, in two optimize
+  modes, before every release. [`example-apps/README.md`](example-apps/README.md) says what each
+  one shows and when to start from it.
+
 ## Build
 
 ```
@@ -219,8 +240,12 @@ CHANGELOG.md   # per-release changes, grouped by module
 CONVENTIONS.md # naming + `meta` tag vocabulary + provenance/SPDX + versioning rules
 SURVEY-PLAYBOOK.md # how a module is surveyed against other implementations before it ships an example
 NEW-MODULES.md # accepted ideas for modules that do not exist yet
+llms.txt       # index for coding agents: one line per module, generated (`zig build gen-llms`)
+example-apps/<app>/          # whole applications, each a project of its own with a smoke test; listed in llms.txt
+skills/zig-libs/SKILL.md     # skill for agents that consume the collection
 modules/<name>/src/root.zig  # `// SPDX-License-Identifier: MIT`, `pub const meta`, API, tests
 modules/<name>/README.md     # what it is + a Provenance line
+modules/<name>/example/main.zig # a short runnable example of that module (almost every module)
 modules/<name>/SPEC.md       # wire format, limits, anchoring, what is deliberately not done
 modules/<name>/CHANGELOG.md  # dated entries, breaking changes flagged
 modules/<name>/NOTICE        # only when something is attributed or a provenance argument is needed
@@ -561,7 +586,7 @@ Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`keyedhash`](modules/keyedhash/README.md) *(storage)* | 3? (A,P) | Keyed-hash contexts for `HashMap`/`ArrayHashMap` whose keys come from outside: SipHash-1-3, or `ahash`'s AES rounds for a table on a hot path — no seed-independent collisions, unlike a seeded Wyhash | any | — |
 | [`kvtree`](modules/kvtree/README.md) *(storage)* | 1 | Ordered transactional KV store — copy-on-write B-tree (LMDB/BoltDB lineage), MVCC snapshots, crash-safe range scans. | any | kv, crc32, keyedhash |
 | [`quic`](modules/quic/README.md) *(web)* | 2 (S,P) | QUIC (RFC 9000, 9001, 9002, 9369), client and server, without I/O — an endpoint for many connections with Retry, tokens, Version Negotiation and stateless resets; a connection with TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; the server follows a peer that moves, a client migrates on request; connection IDs of the caller's layout. | any | quic-crypto, tlsserver, tlsclient, keyedhash, chachapoly |
-| [`ramcache`](modules/ramcache/README.md) *(storage)* | 2 (S,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
+| [`ramcache`](modules/ramcache/README.md) *(storage)* | 2 (S,A,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
 | [`resilience`](modules/resilience/README.md) *(web)* | 2 (S,P) | Circuit breaker (consecutive or failure-rate window) + retry/backoff + timeout + bulkhead for calling upstreams (generic, zero-alloc) | posix | clock |
 | [`rsa`](modules/rsa/README.md) *(crypto)* | 2 (S,E,P) | Pure-Zig RSA (PKCS#1 v2.2, RFC 8017) — keygen, PKCS1-v1.5/PSS sign+verify, OAEP/PKCS1 encrypt+decrypt, DER/PEM/OpenSSH key parsing. | any | asn1ber, montint, aescbc, aes192, b64ct, keycodec, aesct |
 | [`sasl`](modules/sasl/README.md) *(crypto)* | 2 (S) | SASL mechanisms, client and server, raw messages and no I/O: SCRAM-SHA-1/-256/-512 and -PLUS (RFC 5802/7677; tls-server-end-point, tls-exporter, tls-unique), RFC 5803 stored credentials, SASLprep (RFC 4013 and PostgreSQL's), PLAIN, LOGIN, EXTERNAL, ANONYMOUS, OAUTHBEARER (RFC 7628) and XOAUTH2. | any | x509, unitext, b64ct, wipealloc |
@@ -591,7 +616,7 @@ Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`keyedhash`](modules/keyedhash/README.md) | 3? (A,P) | Keyed-hash contexts for `HashMap`/`ArrayHashMap` whose keys come from outside: SipHash-1-3, or `ahash`'s AES rounds for a table on a hot path — no seed-independent collisions, unlike a seeded Wyhash | any | — |
 | [`kv`](modules/kv/README.md) | 1 | Crash-consistent embedded KV store, Bitcask-style log, with randomized fuzz-tested crash recovery. | any | clock, keyedhash |
 | [`kvtree`](modules/kvtree/README.md) | 1 | Ordered transactional KV store — copy-on-write B-tree (LMDB/BoltDB lineage), MVCC snapshots, crash-safe range scans. | any | kv, crc32, keyedhash |
-| [`ramcache`](modules/ramcache/README.md) | 2 (S,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
+| [`ramcache`](modules/ramcache/README.md) | 2 (S,A,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
 | [`seglog`](modules/seglog/README.md) | 2 (S,P) | Segmented crash-consistent append-only log — CRC32C records with LSNs and timestamps, sealed closed segments, whole-segment retention. | any | kv, crc32c, zstd, keyedhash |
 | [`sort`](modules/sort/README.md) | 2 (P) | Fast in-place sorting: Rust's ipnsort as a drop-in for std.sort.pdq. | any (pure Zig, no allocation) | — |
 | [`trie`](modules/trie/README.md) | 1 | Prefix index for instant autocomplete over a large static string set. | any | — |

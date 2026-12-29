@@ -12,7 +12,8 @@ durations.
   check at start. libpq has no pool.
   **Platform:** any. **Role:** client. **Concurrency:** threadsafe (any number of tasks acquire and
   release at once). **Deps:** `pg`.
-- **Status: in development** (a new module, on branch `pgpool`).
+- **Maturity:** grade 2, limited by scope (parity) and evidence (reference model, no differential
+  fuzz); the card is in `SPEC.md` § Maturity.
 
 ## Use
 

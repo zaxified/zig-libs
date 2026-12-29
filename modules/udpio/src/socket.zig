@@ -751,7 +751,8 @@ pub const Socket = struct {
                 // here (ip(7), udp(7)).
                 .CONNREFUSED => return error.ConnectionRefused,
                 .ACCES => return error.AccessDenied,
-                .HOSTUNREACH, .HOSTDOWN => return error.HostUnreachable,
+                // OPNOTSUPP: ICMP "source route failed".
+                .HOSTUNREACH, .HOSTDOWN, .OPNOTSUPP => return error.HostUnreachable,
                 .NETUNREACH, .NONET => return error.NetworkUnreachable,
                 .MSGSIZE => return error.MessageOversize,
                 .NOPROTOOPT, .PROTO => return error.ProtocolError,
@@ -1238,7 +1239,8 @@ fn sendErrno(e: linux.E) SendError {
         .NETDOWN => error.NetworkDown,
         // NODEV: the interface index of an old datagram, and it is gone.
         .NETUNREACH, .NONET, .NODEV => error.NetworkUnreachable,
-        .HOSTUNREACH, .HOSTDOWN => error.HostUnreachable,
+        // OPNOTSUPP: ICMP "source route failed".
+        .HOSTUNREACH, .HOSTDOWN, .OPNOTSUPP => error.HostUnreachable,
         .CONNREFUSED => error.ConnectionRefused,
         .NOPROTOOPT, .PROTO => error.ProtocolError,
         .NOBUFS, .NOMEM => error.SystemResources,

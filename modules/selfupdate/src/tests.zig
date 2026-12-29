@@ -1829,16 +1829,31 @@ fn deltaManifest(t: *Trial, size: u64, sha: []const u8, from_sha: []const u8, pa
     ));
 }
 
-fn zerosSha(a: std.mem.Allocator, n: usize) ![]const u8 {
-    var h: std.crypto.hash.sha2.Sha256 = .init(.{});
-    const z: [65536]u8 = @splat(0);
-    var left = n;
-    while (left > 0) {
-        const k = @min(left, z.len);
-        h.update(z[0..k]);
-        left -= k;
+/// SHA-256 of `n` zero bytes, for the two sizes at the 64 MiB limit. Written out because
+/// unoptimized SHA-256 of 64 MiB takes seconds; optimized builds compute it again. In Debug
+/// the library checks both values: the patch from a file of the limit is used only if the
+/// first matches the installed file, and the download of the last part (one byte over) is
+/// accepted only if the second matches what arrived.
+fn zerosSha(n: usize) ![]const u8 {
+    const cap: usize = @intCast(selfupdate.max_delta_file);
+    const hex: []const u8 = if (n == cap)
+        "3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351"
+    else if (n == cap + 1)
+        "91990977345985aaf03af1358f4f989d7eaf985b58529efb72f613c588f6599a"
+    else
+        return error.TestUnexpectedResult;
+    if (builtin.mode != .debug) {
+        var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+        const z: [65536]u8 = @splat(0);
+        var left = n;
+        while (left > 0) {
+            const k = @min(left, z.len);
+            h.update(z[0..k]);
+            left -= k;
+        }
+        try testing.expectEqualStrings(hex, &std.fmt.bytesToHex(h.finalResult(), .lower));
     }
-    return a.print("{x}", .{&h.finalResult()});
+    return hex;
 }
 
 fn sparseFile(t: *Trial, path: []const u8, size: u64) !void {
@@ -1903,7 +1918,7 @@ test "delta: the limit of 64 MiB is exact, on the new program and on the install
         const patch = try makePatch(t.a(), zeros[0..c.installed], next);
         try t.write("source/shop-1.1.0", next);
         try t.write("source/p.zstpatch", patch);
-        try deltaManifest(&t, next.len, next_sha, try zerosSha(t.a(), c.installed), "p.zstpatch", patch.len);
+        try deltaManifest(&t, next.len, next_sha, try zerosSha(c.installed), "p.zstpatch", patch.len);
         var u = try t.updater("1.0.0");
         defer u.deinit();
         const offer = (try u.check(t.a())).?;
@@ -1919,7 +1934,7 @@ test "delta: the limit of 64 MiB is exact, on the new program and on the install
         const patch = try makePatch(t.a(), small, zeros);
         try sparseFile(&t, "source/shop-1.1.0", cap + 1);
         try t.write("source/p.zstpatch", patch);
-        try deltaManifest(&t, cap + 1, try zerosSha(t.a(), cap + 1), try shaHex(t.a(), small), "p.zstpatch", patch.len);
+        try deltaManifest(&t, cap + 1, try zerosSha(cap + 1), try shaHex(t.a(), small), "p.zstpatch", patch.len);
         var u = try t.updater("1.0.0");
         defer u.deinit();
         const offer = (try u.check(t.a())).?;

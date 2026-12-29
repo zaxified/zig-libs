@@ -153,7 +153,8 @@ most 48 of 49 slots.
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `buildHtlcTx` given a `p` with a higher feerate than the commitment
+Nothing open. (A no-panic item of 2026-12-22, a `p` with a higher feerate than the commitment's, was fixed on
+2026-12-23, see *Hand-built and mismatched values*; half of its line was left here until 2026-12-29.)
 
 ## Anchoring
 

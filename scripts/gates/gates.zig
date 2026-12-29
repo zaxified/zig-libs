@@ -1290,6 +1290,168 @@ const CatalogStep = struct {
     }
 };
 
+const llms_begin_marker = "<!-- BEGIN GENERATED: check-llms (source: build.zig module_list `.libs` + each module's `meta` and maturity card; regenerate with `zig build gen-llms`; do not hand-edit) -->";
+const llms_end_marker = "<!-- END GENERATED: check-llms -->";
+/// Longest "what it does" text of one `llms.txt` line, in bytes, before the `…`.
+const llms_doc_max = 110;
+
+/// The catalog's "What it does" text as `llms.txt` prints it: without bold
+/// markers, at most `llms_doc_max` bytes, cut at a word boundary.
+fn llmsDoc(b: *Build, doc: []const u8) []const u8 {
+    const plain = std.mem.replaceOwned(u8, b.allocator, doc, "**", "") catch @panic("OOM");
+    if (plain.len <= llms_doc_max) return plain;
+    var end: usize = std.mem.lastIndexOfScalar(u8, plain[0 .. llms_doc_max + 1], ' ') orelse blk: {
+        // One word longer than the limit: cut inside it, but between characters.
+        var at: usize = llms_doc_max;
+        while (at > 0 and plain[at] & 0xC0 == 0x80) at -= 1;
+        break :blk at;
+    };
+    // No dangling punctuation before the ellipsis.
+    while (true) {
+        const head = plain[0..end];
+        if (std.mem.endsWith(u8, head, "—") or std.mem.endsWith(u8, head, "–")) {
+            end -= "—".len;
+        } else if (end > 0 and std.mem.findScalar(u8, " ,;:.(+-/", plain[end - 1]) != null) {
+            end -= 1;
+        } else break;
+    }
+    return b.fmt("{s}…", .{plain[0..end]});
+}
+
+/// The `## Example applications` section of `llms.txt`: one line per project in
+/// `example-apps/`, in the order of `example_apps`, with the sentence its row in
+/// the table of `example-apps/README.md` gives it and the modules `example_apps`
+/// says it imports. Nothing is written a second time: the table is the one
+/// place that describes an app. Refuses an app that has no row there, or a row
+/// with an empty description.
+fn llmsApps(b: *Build, step: *Step, w: *std.Io.Writer, verb: []const u8) anyerror!void {
+    const io = b.graph.io;
+    const readme = try b.build_root.handle.readFileAlloc(io, "example-apps/README.md", b.allocator, .limited(1 << 20));
+    w.writeAll("\n## Example applications\n\n") catch @panic("OOM");
+    for (example_apps) |app| {
+        // `| [`name`](name/) | What it is | Modules it uses |`
+        const cell = b.fmt("| [`{s}`]({s}/) | ", .{ app.name, app.name });
+        var what: []const u8 = "";
+        var lines = std.mem.splitScalar(u8, readme, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, cell)) continue;
+            const rest = line[cell.len..];
+            what = std.mem.trim(u8, rest[0 .. std.mem.find(u8, rest, " | ") orelse rest.len], " \r");
+            break;
+        }
+        if (what.len == 0)
+            return step.fail("{s}: example-apps/README.md has no table row `{s}<what it is> | …` for the app '{s}' of build.zig's example_apps", .{ verb, cell, app.name });
+        const uses = std.mem.join(b.allocator, ", ", app.modules) catch @panic("OOM");
+        w.print("- [{s}](example-apps/{s}/README.md): {s} · uses {s}\n", .{ app.name, app.name, what, uses }) catch @panic("OOM");
+    }
+}
+
+/// `zig build check-llms` / `gen-llms` — the generated block of `llms.txt`, the
+/// one-line-per-module index for coding agents, headed by the list of example
+/// applications (`llmsApps`). It reads the sources the README catalog reads
+/// (`module_list`, `meta.doc`, `meta.platform_note`, the maturity cards), so
+/// nothing is written twice. Each module appears once, under its primary
+/// library; the head above the block is hand-written.
+const LlmsStep = struct {
+    step: Step,
+    write: bool,
+
+    const Row = struct {
+        name: []const u8,
+        /// Grade number and provisional mark; null when the card gives none.
+        grade: ?struct { n: u8, provisional: bool },
+        doc: []const u8,
+        platform: []const u8,
+
+        /// Best first: 1, 1?, 2, … and an unknown grade last.
+        fn rank(r: Row) u16 {
+            const g = r.grade orelse return std.math.maxInt(u16);
+            return @as(u16, g.n) * 2 + @intFromBool(g.provisional);
+        }
+    };
+
+    fn lessThan(_: void, a: Row, b_row: Row) bool {
+        if (a.rank() != b_row.rank()) return a.rank() < b_row.rank();
+        return std.mem.lessThan(u8, a.name, b_row.name);
+    }
+
+    fn make(step: *Step, options: MakeOptions) anyerror!void {
+        _ = options;
+        const self: *LlmsStep = @fieldParentPtr("step", step);
+        const b = step.owner;
+        const io = b.graph.io;
+        const verb = if (self.write) "gen-llms" else "check-llms";
+        const today = todayDay(io);
+
+        var out: std.Io.Writer.Allocating = .init(b.allocator);
+        const w = &out.writer;
+        try llmsApps(b, step, w, verb);
+        for (lib_sections) |ls| {
+            var rows: std.ArrayList(Row) = .empty;
+            for (module_list) |m| {
+                if (!std.mem.eql(u8, m.libs[0], ls.lib)) continue;
+                const src = b.build_root.handle.readFileAlloc(io, b.fmt("modules/{s}/src/root.zig", .{m.name}), b.allocator, .limited(2 * 1024 * 1024)) catch |err| {
+                    std.log.err("{s}: cannot read modules/{s}/src/root.zig: {t}", .{ verb, m.name, err });
+                    return step.fail("{s}: cannot read a module root", .{verb});
+                };
+                const doc = metaStringField(src, ".doc = ") orelse "";
+                const note = metaStringField(src, ".platform_note = ") orelse "";
+                if (doc.len == 0 or note.len == 0) {
+                    std.log.err("{s}: module '{s}' has no `meta.doc`/`meta.platform_note`", .{ verb, m.name });
+                    return step.fail("{s}: unfilled catalog entry", .{verb});
+                }
+                var row: Row = .{
+                    .name = m.name,
+                    .grade = null,
+                    .doc = llmsDoc(b, doc),
+                    .platform = std.mem.replaceOwned(u8, b.allocator, note, "**", "") catch @panic("OOM"),
+                };
+                if (moduleMaturity(b, io, m.name)) |mat| {
+                    if (maturityGrade(b, mat, today)) |g| row.grade = .{ .n = g.n, .provisional = g.provisional };
+                }
+                rows.append(b.allocator, row) catch @panic("OOM");
+            }
+            std.mem.sort(Row, rows.items, {}, lessThan);
+
+            w.print("\n## {s}\n\n", .{ls.lib}) catch @panic("OOM");
+            for (rows.items) |r| {
+                w.print("- [{s}](modules/{s}/README.md): g", .{ r.name, r.name }) catch @panic("OOM");
+                if (r.grade) |g| {
+                    w.print("{d}{s}", .{ g.n, if (g.provisional) "?" else "" }) catch @panic("OOM");
+                } else w.writeAll("?") catch @panic("OOM");
+                w.print(" · {s}", .{r.doc}) catch @panic("OOM");
+                if (!std.mem.eql(u8, r.platform, "any")) w.print(" · {s}", .{r.platform}) catch @panic("OOM");
+                w.writeAll("\n") catch @panic("OOM");
+            }
+        }
+
+        const text = b.build_root.handle.readFileAlloc(io, "llms.txt", b.allocator, .limited(1024 * 1024)) catch |err| {
+            std.log.err("{s}: cannot read llms.txt: {t}", .{ verb, err });
+            return step.fail("{s}: cannot read llms.txt", .{verb});
+        };
+        const content_start = (std.mem.find(u8, text, llms_begin_marker) orelse {
+            return step.fail("{s}: begin marker missing from llms.txt -- restore the line `{s}`, then run `zig build gen-llms`", .{ verb, llms_begin_marker });
+        }) + llms_begin_marker.len;
+        const end_idx = std.mem.findPos(u8, text, content_start, llms_end_marker) orelse {
+            return step.fail("{s}: end marker missing from llms.txt -- restore the line `{s}`, then run `zig build gen-llms`", .{ verb, llms_end_marker });
+        };
+        const updated = std.mem.concat(b.allocator, u8, &.{ text[0..content_start], "\n", out.written(), "\n", text[end_idx..] }) catch @panic("OOM");
+
+        if (std.mem.eql(u8, updated, text)) {
+            if (self.write) std.log.info("gen-llms: llms.txt already up to date", .{});
+            return;
+        }
+        if (!self.write) {
+            return step.fail("check-llms: llms.txt's generated block is STALE against module_list + the modules' `meta` and maturity cards -- run `zig build gen-llms` and commit the result", .{});
+        }
+        b.build_root.handle.writeFile(io, .{ .sub_path = "llms.txt", .data = updated }) catch |err| {
+            std.log.err("gen-llms: cannot write llms.txt: {t}", .{err});
+            return step.fail("gen-llms: write failed", .{});
+        };
+        std.log.info("gen-llms: llms.txt updated", .{});
+    }
+};
+
 /// The string literal assigned to a `meta` field, e.g. `.doc = "..."`.
 /// Handles `\"` inside the literal; returns the UNESCAPED text, since that is
 /// what belongs in Markdown.
@@ -6127,6 +6289,8 @@ pub const Gate = enum {
     @"gen-libs-table",
     @"check-catalog-table",
     @"gen-catalog",
+    @"check-llms",
+    @"gen-llms",
     @"maturity-report",
     @"app-list",
     @"check-package",
@@ -6167,6 +6331,10 @@ pub fn run(b: *Build, gate: Gate, dark_modules: []const []const u8) anyerror!voi
         .@"check-catalog-table", .@"gen-catalog" => {
             var st: CatalogStep = .{ .step = step, .write = gate == .@"gen-catalog" };
             try CatalogStep.make(&st.step, o);
+        },
+        .@"check-llms", .@"gen-llms" => {
+            var st: LlmsStep = .{ .step = step, .write = gate == .@"gen-llms" };
+            try LlmsStep.make(&st.step, o);
         },
         .@"maturity-report" => try printMaturityReport(&step, o),
         .@"app-list" => try printAppList(&step, o),

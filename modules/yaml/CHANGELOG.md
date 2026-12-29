@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **Performance:** the duplicate-key check hashes a scalar key in one pass (`keyedhash.Key.hashTagged`, still SipHash-1-3 under the composition's key) instead of through the streaming state: composing mappings takes 0.92 (2000 mappings of 10 keys) and 0.89 (one of 20000 keys) of the former time. No API change.
 - **2026-12-23** — **SECURITY, fix:** mapping keys, anchor names and `%TAG` handles chosen to collide in `std`'s fixed hash made composing cost the square of their number (about 25 s for 1 MiB of such keys, estimated). The tables now use keyed SipHash (`keyedhash`, new dependency); output and errors are unchanged.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** the scanner's per-token simple-key checks look at the first live key ("may the head token go") and the stale prefix (1024-character cap) instead of every live key; 1000 nested `[` on one line take 5 599 key probes instead of 1 502 111. Same tokens and errors (YAML test suite, fuzz 200k).
 

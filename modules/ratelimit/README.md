@@ -46,7 +46,7 @@ var limiter = ratelimit.Limiter.init(gpa, .{
     // No default (deliberately — see "Client-key trust policy" in root.zig):
     // pick `.forwarded_ip` only behind a trusted reverse proxy that always
     // sets X-Forwarded-For/X-Real-IP; a directly internet-facing server
-    // MUST use `.custom` straight to the socket peer instead, or a client
+    // keys by socket peer (`.{ .forwarded_ip_trusted = .none }`), or a client
     // can forge its way into a fresh bucket per request.
     .key = .forwarded_ip, // or .{ .header = "X-Api-Key" } / .custom
     // Clients choose these keys. Where there is an Io, give the table a
@@ -65,6 +65,33 @@ Allowed requests flow to the handler untouched. Denied requests get **429**
 with `Retry-After` (whole seconds, rounded up, ≥ 1), the IETF draft
 `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` headers, and a
 short `text/plain` body; the rest of the chain never runs.
+
+## "N requests per window", keyed by socket peer
+
+The limiter is a **token bucket**, not a window counter. There is no window option: each key holds
+up to `burst` tokens, a request takes one, and tokens come back continuously at `rate_per_s`. For
+"100 requests per minute":
+
+```zig
+var limiter = ratelimit.Limiter.init(gpa, .{
+    .burst = 100, // N
+    .rate_per_s = 100.0 / 60.0, // N / window in seconds
+    // The client is the socket peer; X-Forwarded-For / X-Real-IP are ignored.
+    .key = .{ .forwarded_ip_trusted = .none },
+});
+defer limiter.deinit();
+```
+
+What this permits: in any interval of length T a key gets at most `burst + rate_per_s * T`
+requests. So an idle client can send 100 at once and then one every 0.6 s, close to **200 in the
+first 60 s**. If no 60 s interval may hold more than 100, split N between the two, for example
+`.burst = 10` with `.rate_per_s = 90.0 / 60.0`; the price is a lower sustained rate.
+
+`KeySource` has four members: `.forwarded_ip`, `.{ .header = name }`,
+`.{ .forwarded_ip_trusted = proxies }` and `.{ .custom = key_fn }`. There is no `KeySource.none`;
+`.none` belongs to `TrustedProxies`, the payload of `.forwarded_ip_trusted`.
+
+## More than one token per request
 
 Beyond one token per request (x/time/rate's API, per key):
 

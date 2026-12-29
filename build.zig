@@ -1647,6 +1647,15 @@ pub fn build(b: *std.Build) void {
         b.step(cfg[1], cfg[2]).dependOn(gateRun(b, cfg[1], &.{}));
     }
 
+    // `zig build check-llms` / `gen-llms` — `llms.txt`, the agents' index, from
+    // the same sources as the catalog above (see LlmsStep).
+    inline for (.{
+        .{ "check-llms", "Verify llms.txt's generated module index matches module_list + meta.doc/meta.platform_note + the maturity cards" },
+        .{ "gen-llms", "Regenerate llms.txt's module index from module_list + meta.doc/meta.platform_note + the maturity cards" },
+    }) |cfg| {
+        b.step(cfg[0], cfg[1]).dependOn(gateRun(b, cfg[0], &.{}));
+    }
+
     // `zig build maturity-report` — the maintainer's view of the maturity
     // cards: one TSV line per module, worst grade first, with the axis that
     // caps it. The README shows a consumer the grade; this shows us what to
@@ -2261,6 +2270,12 @@ pub const example_apps = [_]struct {
         "webhooksig", "openapi",   "ramcache",    "accesslog",
         "metrics",    "netaddr",
     } },
+    .{ .name = "pg-service", .modules = &.{ "http", "router", "pg", "pgpool", "pgmigrate" } },
+    .{ .name = "tls-static-site", .modules = &.{
+        "http",      "router",  "staticfiles", "security-headers",
+        "tlsserver", "entropy",
+    } },
+    .{ .name = "mqtt-collector", .modules = &.{ "mqtt", "tsdb", "kvtree", "http", "router", "jsontext" } },
 };
 
 /// Which modules own a constant-time harness. DERIVED, never listed: the fact

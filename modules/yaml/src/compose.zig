@@ -120,16 +120,14 @@ const ScalarKeyContext = struct {
     hash_key: keyedhash.Key,
 
     pub fn hash(self: @This(), key: ScalarKey) u64 {
-        var h = self.hash_key.hasher();
-        h.update(&[_]u8{@backingInt(key)});
-        switch (key) {
-            .null_v => {},
-            .bool_v => |x| h.update(&[_]u8{@intFromBool(x)}),
-            .int_v => |x| h.update(std.mem.asBytes(&x)),
-            .float_bits => |x| h.update(std.mem.asBytes(&x)),
-            .string_v => |x| h.update(x),
-        }
-        return h.finalInt();
+        const tag: u64 = @backingInt(key);
+        return switch (key) {
+            .null_v => self.hash_key.hashTagged(tag, ""),
+            .bool_v => |x| self.hash_key.hashTagged(tag, &[_]u8{@intFromBool(x)}),
+            .int_v => |x| self.hash_key.hashTagged(tag, std.mem.asBytes(&x)),
+            .float_bits => |x| self.hash_key.hashTagged(tag, std.mem.asBytes(&x)),
+            .string_v => |x| self.hash_key.hashTagged(tag, x),
+        };
     }
     pub fn eql(_: @This(), a: ScalarKey, b: ScalarKey) bool {
         keyedhash.countCompare();
@@ -2390,6 +2388,19 @@ test "hash flooding: mapping keys, anchors and %TAG handles chosen to collide st
         have += 1;
     }
     try src.appendSlice(gpa, "--- 1\n");
+    try testing.expect(try floodCompares(src.items) < n / 4);
+}
+
+test "mapping keys that are integers or floats are spread by their value" {
+    const gpa = testing.allocator;
+    const n = 2000;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    // A hash that left the number out would file all of them in one chain: about n * n / 2 compares.
+    for (0..n) |i| try src.print(gpa, "{d}: 1\n", .{i});
+    try testing.expect(try floodCompares(src.items) < n / 4);
+    src.clearRetainingCapacity();
+    for (0..n) |i| try src.print(gpa, "{d}.5: 1\n", .{i});
     try testing.expect(try floodCompares(src.items) < n / 4);
 }
 

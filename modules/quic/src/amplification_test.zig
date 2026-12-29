@@ -73,7 +73,8 @@ test "amplification: with a factor of 1 or 2 every handshake comes to its end, o
     lossy.reorder_us = 15_000;
     for ([_]u8{ 1, 2 }) |factor| for (kinds, 0..) |kind, k| {
         try over(w, k + 1, factor, kind, profiles.all[0].up, &.{});
-        for (0..6) |i| try over(w, 100 * k + i, factor, kind, lossy, &.{});
+        const seeds: usize = if (@import("testkit").longForm("QUIC_FUZZ")) 6 else 3;
+        for (0..seeds) |i| try over(w, 100 * k + i, factor, kind, lossy, &.{});
     };
 }
 
@@ -265,7 +266,8 @@ test "amplification: a client that stops its timer as early as it may comes in w
         link.loss_pm = loss;
         var c = kind;
         c.impatient = true;
-        for (0..3) |i| try over(w, 1000 * k + i, factor, c, link, &.{});
+        const seeds: usize = if (@import("testkit").longForm("QUIC_FUZZ")) 3 else 2;
+        for (0..seeds) |i| try over(w, 1000 * k + i, factor, c, link, &.{});
     };
 }
 

@@ -562,9 +562,11 @@ test "fuzz driver: QUIC_FUZZ (endpoint)" {
     try fuzz_driver.run(fuzzEndpoint, .{ .prefix = "QUIC_FUZZ", .name = "quic-endpoint" });
 }
 
-test "fuzz harness: endpoint, 200 seeds, reaches every outcome" {
+test "fuzz harness: endpoint, 200 seeds (120 in Debug), reaches every outcome" {
     counts = @splat(0);
-    for (0..200) |seed| {
+    // The rarest label, `ahead`, is first hit by seed 111.
+    const seeds: usize = if (@import("testkit").longForm("QUIC_FUZZ")) 200 else 120;
+    for (0..seeds) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         fuzzEndpoint(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {

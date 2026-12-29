@@ -40,9 +40,14 @@ multi-key ACID transactions (which is what makes one retention chunk atomic).
 const kvtree = @import("kvtree");
 const tsdb = @import("tsdb");
 
+// The store is a directory on disk (`dir: std.Io.Dir`); `fs` must not move and
+// must outlive the tree. Tests and `example/` use the in-memory
+// `kvtree.SimStorage` instead (`sim.storage()`).
+var fs = kvtree.FsStorage.init(io, dir);
+
 // The kvtree is the CALLER's: it must outlive the tsdb view and must not move
 // (kvtree cursors hold a pointer into it).
-var tree = try kvtree.Db.open(gpa, store, "series.kvt", .{});
+var tree = try kvtree.Db.open(gpa, fs.storage(), "series.kvt", .{});
 defer tree.close();
 var db = tsdb.Db.init(gpa, &tree);
 

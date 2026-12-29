@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **ADDITIVE:** `Options.hash_key: ?keyedhash.Key = null`, the key the keydir hashes under; a key given is used as it is. The default is unchanged (a SipHash-1-3 key per `Db`). With `keyedhash.Key.random(io).aes()` `get_hit` took 0.95 and `open_100k` 0.94 of the time; the AES hash is keyed but promises less than SipHash, and no reference hashes record keys, so it is not the default (SPEC § "Keys chosen to collide", § Performance).
 - **2026-12-26** — **Added:** `Storage.mapShared` / `unmapShared`: the start of a file as writable memory shared between processes, for coordination beside byte locks. Optional vtable slots (Linux `FsStorage`, `SimStorage`); null elsewhere. `SimStorage.no_shared_memory` models a backend without.
 - **2026-12-26** — **Added:** `Storage.lockByte`, `unlockByte`, `firstLockedByte`: one-byte advisory locks owned by the handle, shared or exclusive, waiting or not (`F_OFD_SETLK`; Linux `FsStorage` and `SimStorage`, elsewhere `error.LockUnsupported`). Optional vtable slots, so existing backends compile unchanged; `VTable.consistent` wants all three or none.
 - **2026-12-25** — **FIX:** a task with a pending cancel (`Future.cancel`, `Group.cancel`, a time limit) failed a write of `FsStorage` with `error.Unexpected` and poisoned the `Db` for every user of it; reads answered `Unexpected` too. Every operation of the backend now runs with cancelation blocked and the request stays pending for the task. No API change.

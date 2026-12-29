@@ -29,6 +29,20 @@ directory.
 
 ### Collection-wide notes (belong to no single module)
 
+- **`example-apps/` ships in the package (2026-12-29):** `build.zig.zon`'s `.paths` now includes it, so a
+  consumer who fetched the collection has the example applications beside the modules. `llms.txt` begins its
+  generated block with their list (from `example_apps` in `build.zig` and the table in
+  `example-apps/README.md`; `check-llms` refuses an app with no row there), and `example-apps/README.md` says
+  what each one shows. Three new ones, each with a smoke test: `pg-service` (migrations, a pool and CRUD on
+  PostgreSQL, run against a real server), `tls-static-site` (files over TLS 1.3 with HTTP/2, gzip and security
+  headers) and `mqtt-collector` (an MQTT subscriber storing time series, with a broker and a publisher in the
+  same binary).
+- **`llms.txt` (2026-12-29):** a compact index for coding agents at the repository root, shipped in the package:
+  how to add the collection, then one line per module (grade, what it does, platform). The module lines are
+  generated from the same sources as the README catalog (`zig build gen-llms`; `check-llms` fails when stale).
+- **`skills/zig-libs/` (2026-12-29):** a skill for coding agents that consume the collection, shipped in the
+  package: where the index is, how to add the dependency, in which order to read a module's documentation,
+  what the grades mean. It holds no copy of the index.
 - **No-panic sweep of 2026-12-20..22: every module was covered.** The serious findings are listed in the
   Security section of the release that carries the fixes, each with the tags that have the defect; whoever
   pins an earlier tag should move.

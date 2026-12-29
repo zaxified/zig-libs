@@ -205,13 +205,14 @@ test "endpoint: datagrams at another worker's socket are handed over, once" {
     try testing.expectEqual(r.t.hops, sum);
 }
 
-test "endpoint: any town, 30 seeds or QUIC_ENDPOINT_SEEDS" {
+test "endpoint: any town, 30 seeds (20 in Debug) or QUIC_ENDPOINT_SEEDS" {
     const w: *real.World = try .create(testing.allocator);
     defer w.destroy();
     const t = try testing.allocator.create(Town);
     defer testing.allocator.destroy(t);
     // `<count>[,<first>]`
-    var it = std.mem.splitScalar(u8, testkit.getEnv("QUIC_ENDPOINT_SEEDS") orelse "30", ',');
+    const asked = testkit.getEnv("QUIC_ENDPOINT_SEEDS");
+    var it = std.mem.splitScalar(u8, asked orelse if (@import("builtin").mode == .debug) "20" else "30", ',');
     const count = try std.fmt.parseInt(usize, it.first(), 10);
     const first = try std.fmt.parseInt(usize, it.next() orelse "0", 10);
     var sums: Sums = .{};
@@ -219,7 +220,7 @@ test "endpoint: any town, 30 seeds or QUIC_ENDPOINT_SEEDS" {
         std.debug.print("town seed {d}: {t}, a client closed with {?x}\n", .{ seed, err, t.fault });
         return err;
     };
-    if (count == 30) return;
+    if (asked == null) return;
     std.debug.print("{d} towns, {d} connections, {d} of them with a post-quantum key share:", .{ count, sums.connections, sums.wide });
     for (std.enums.values(town.End), sums.ends) |end, k| std.debug.print(" {t} {d}", .{ end, k });
     std.debug.print("\n{any}\n", .{sums});

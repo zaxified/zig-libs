@@ -294,6 +294,131 @@ test "a stop waits for a peer that is there, not for one that is gone or has not
     }
 }
 
+test "a stop with a grace does not wait for one that has not finished its handshake" {
+    var p: Pair = .{};
+    try p.init(.{ .clients = 2, .close_ns = 3600 * second });
+    defer p.deinit();
+    const theirs = &p.apps[Pair.most + 1];
+    defer theirs.gate.store(true, .release);
+    try p.client.start();
+    var jobs: [2]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 100, .stay = true };
+    const w = &p.server.workers[0];
+    const began = p.server.now();
+    try testing.expect(p.client.post(0, &jobs[0].task));
+    while (jobs[0].state.load(.acquire) != .settled) try turnOnce(&p, began);
+    // The second one stands still in the middle of its handshake.
+    stands = theirs;
+    p.apps[0].trap = freeze;
+    try testing.expect(p.client.post(1, &jobs[1].task));
+    while (p.opened(0) != 2) try turnOnce(&p, began);
+    p.server.stop(.{ .grace_ns = 3600 * second });
+    while (try p.server.turn(0) != .wait) try testing.expect(p.server.now() - began < 20 * second);
+    // The first one is there: the grace is its.
+    try testing.expectEqual(.draining, w.phase);
+    jobs[0].leave.store(true, .release);
+    jobs[0].link.wake();
+    while (true) {
+        switch (try p.server.turn(0)) {
+            .left => break,
+            // It would rest until the end of the grace, with only the second one left.
+            .wait => if (p.goneAt(0) != 0) return error.Waits,
+            .again => {},
+        }
+        if (p.server.now() - began > 20 * second) return error.Stuck;
+        try app.io.sleep(.fromMicroseconds(100), .awake);
+    }
+    try testing.expectEqual(@as(u32, 2), p.goneAt(0));
+    // It was told all the same.
+    theirs.gate.store(true, .release);
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    try testing.expectEqual(.local, jobs[0].closed.?);
+    try testing.expectEqual(.peer, jobs[1].closed.?);
+}
+
+test "the App ends the last served connection during the grace: the worker goes on when its place is free" {
+    var p: Pair = .{};
+    try p.init(.{ .clients = 2, .close_ns = 3600 * second });
+    defer p.deinit();
+    const theirs = &p.apps[Pair.most + 1];
+    defer theirs.gate.store(true, .release);
+    try p.client.start();
+    var jobs: [2]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 100, .stay = true };
+    const w = &p.server.workers[0];
+    const began = p.server.now();
+    try testing.expect(p.client.post(0, &jobs[0].task));
+    while (jobs[0].state.load(.acquire) != .settled) try turnOnce(&p, began);
+    // The second one stands still in the middle of its handshake: its place is kept, the grace is not for it.
+    stands = theirs;
+    p.apps[0].trap = freeze;
+    try testing.expect(p.client.post(1, &jobs[1].task));
+    while (p.opened(0) != 2) try turnOnce(&p, began);
+    p.server.stop(.{ .grace_ns = 3600 * second });
+    while (try p.server.turn(0) != .wait) try testing.expect(p.server.now() - began < 20 * second);
+    try testing.expectEqual(.draining, w.phase);
+    // The server has finished with the first one. The peer hears of it and says nothing more, so the place is
+    // given up by a timer, in a turn in which nothing arrives.
+    p.apps[0].quits = true;
+    for (w.entries) |slot| if (slot) |entry| entry.conn.link.wake();
+    while (true) {
+        switch (try p.server.turn(0)) {
+            .left => break,
+            // It would rest until the end of the grace, with only the second one left.
+            .wait => if (w.live != 2) return error.Waits,
+            .again => {},
+        }
+        if (p.server.now() - began > 20 * second) return error.Stuck;
+        try app.io.sleep(.fromMicroseconds(100), .awake);
+    }
+    try testing.expectEqual(@as(u32, 2), p.goneAt(0));
+    theirs.gate.store(true, .release);
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    for (&jobs) |*j| try testing.expectEqual(.peer, j.closed.?);
+}
+
+test "a handshake that is done while the worker drains is waited for like the others" {
+    var p: Pair = .{};
+    try p.init(.{ .clients = 2 });
+    defer p.deinit();
+    const theirs = &p.apps[Pair.most + 1];
+    defer theirs.gate.store(true, .release);
+    try p.client.start();
+    var jobs: [2]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 100, .stay = true };
+    const w = &p.server.workers[0];
+    const began = p.server.now();
+    try testing.expect(p.client.post(0, &jobs[0].task));
+    while (jobs[0].state.load(.acquire) != .settled) try turnOnce(&p, began);
+    stands = theirs;
+    p.apps[0].trap = freeze;
+    try testing.expect(p.client.post(1, &jobs[1].task));
+    while (p.opened(0) != 2) try turnOnce(&p, began);
+    p.server.stop(.{ .grace_ns = 3600 * second });
+    while (try p.server.turn(0) != .wait) try testing.expect(p.server.now() - began < 20 * second);
+    // Now the second one finishes its handshake, and is served.
+    theirs.gate.store(true, .release);
+    while (jobs[1].state.load(.acquire) != .settled) try turnOnce(&p, began);
+    jobs[0].leave.store(true, .release);
+    jobs[0].link.wake();
+    while (p.goneAt(0) != 1) try turnOnce(&p, began);
+    // Only the one that was late is left.
+    while (try p.server.turn(0) != .wait) try testing.expect(p.server.now() - began < 20 * second);
+    try testing.expectEqual(.draining, w.phase);
+    jobs[1].leave.store(true, .release);
+    jobs[1].link.wake();
+    while (w.phase != .left) try turnOnce(&p, began);
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    for (&jobs) |*j| try testing.expectEqual(.local, j.closed.?);
+}
+
+/// A turn of the server, which no thread drives, and a moment for the clients.
+fn turnOnce(p: *Pair, began: u64) !void {
+    if (p.server.now() - began > 20 * second) return error.Stuck;
+    _ = try p.server.turn(0);
+    try app.io.sleep(.fromMicroseconds(100), .awake);
+}
+
 fn firstOf(w: *Group.Worker) usize {
     for (w.entries, 0..) |x, i| if (x != null) return i;
     unreachable;

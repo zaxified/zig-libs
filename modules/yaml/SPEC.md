@@ -6,7 +6,7 @@
 
 **Scope:** core — libyaml 0.2.5 / libfyaml 1.0 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-23 (1042/1135, 93 eq) · src a34fcbeb0ffb9ccd
+**Audit:** review 2026-10-04 · mutation 2026-12-29 (1045/1141, 96 eq) · src 2245f8e61b07db43
 
 **Hardening:** fuzz 2026-10-04 (240,000 runs clean (YAML_FUZZ)) · ct n/a — YAML parsing (keyword review, 2026-10-07) · panic 2026-11-25 (independent sweep of every pub entry point, YS-1..YS-8: `%TAG` handles in a hash map (20k directives 28 s → 0.15 s), per-document anchor table reset bounded, tab-only lines and collection keys no longer quadratic, the scanner's simple-key walk over live levels only, a total budget on resolved tag bytes in the `Parser` (`max(1 MiB, 16 × source)`), emit/`typed.toValue` past 4096 levels a checked panic, `valueEql` identity fast path; `src/sweep_test.zig`)
 
@@ -476,6 +476,12 @@ consumer needing bignums has the exact text and can parse it itself.
   edit-oriented eemeli/yaml, goccy/go-yaml and go-yaml keep them, at the cost of comment tokens through scanner,
   parser and `Value` plus a style-keeping emitter (weeks).
 - **Vendoring the yaml-test-suite** — it is fetched, so the oracle is never a stale copy (*Verification*).
+- **The AES hash (`keyedhash.Key.aes`) for the composer's tables** — measured 2026-12-29 and not taken: against
+  one-pass SipHash-1-3 (ReleaseFast, one pinned core, 6 runs a side, each the best of 7) composing 2000 mappings of
+  10 keys took 21.56 against 21.20 ms, one mapping of 20000 keys 19.85 against 20.09 ms, 5000 anchors with their
+  aliases 4.74 against 4.70 ms: no difference reaching 3 %. The tables stay on SipHash-1-3. The reference, libyaml
+  0.2.5, hashes nothing: it looks an anchor up by a linear `strcmp` over all of them (`src/loader.c`) and does not
+  check keys for duplicates.
 
 ## Anchoring
 
@@ -507,6 +513,8 @@ None open.
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 5 mutants, 5 killed, 0 equivalent, 0 open. Source `2866472b9c7eb814` → `3a22519a849eff5c`.
 
 **Source re-pin 2026-12-23 (no run, `3a22519a849eff5c` → `a34fcbeb0ffb9ccd`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.
+
+**Delta mutation 2026-12-29** (the hash of a mapping key, now one pass over its kind and its value), ReleaseSafe, schemata: 6 mutants, 3 killed, 3 equivalent, 0 open. Two survived the first run: integer keys, or float keys, hashed without their number, so that all of them share one chain; the flood test had only string keys, and a new one counts the compares of 2000 integer and 2000 float keys. Equivalent, each a cost bounded by a constant: the kind left out of the hash (at most one key of each of the five kinds has the same octets), another constant for the one null key, one hash for the two bool keys. Source → `2245f8e61b07db43`.
 
 ## Roadmap
 

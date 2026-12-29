@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Fix, **BEHAVIOURAL:** the per-method server key exchange functions (`curve25519KexServer`,
+  `ecdhNistKexServer`, `dhGroupKexServer`, `dhGexKexServer`, `mlkem768x25519KexServer`, `mlkemNistKexServer`, and their
+  `…As` forms) return `error.UnsupportedAlgorithm` for a host key whose stored halves do not match, before any byte, as
+  `serverHandshake` does; a mismatched Ed25519 pair panicked at the signature. No signature changes.
 - **2026-12-27** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for what a delta mutation left standing in
   the re-exchange, the RFC 10042 key exchanges, the ML-DSA hybrids, `HostKey.check` and global requests.
 - **2026-12-26** — **ADDITIVE:** `ssh-mldsa87-p384` (ML-DSA-87 + ECDSA P-384, draft-ietf-sshm-composite-sigs-04, OpenSSH's encoding)
