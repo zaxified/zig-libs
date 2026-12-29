@@ -48,6 +48,10 @@ const settings = @import("settings.zig");
 const priority = @import("priority.zig");
 const message = @import("message.zig");
 const code = @import("error_code.zig");
+const wipe = @import("wipe.zig");
+
+/// The longest field section that is decoded from the stack when it comes in one piece.
+const near_section = 1024;
 
 pub const StreamId = transport.StreamId;
 pub const Side = transport.Side;
@@ -970,7 +974,14 @@ pub fn Session(comptime T: type) type {
                     },
                     .headers, .skip => {
                         const n: usize = @intCast(@min(from.bytes.len, st.left));
-                        if (st.state == .headers) st.payload.appendSlice(s.gpa, from.bytes[0..n]) catch {
+                        // A small section that came in one piece is decoded from here: `from` is gone once it is
+                        // counted as used, and a block for each request's head was one of its allocations.
+                        var near: [near_section]u8 = undefined;
+                        const whole = st.state == .headers and st.payload.items.len == 0 and n == st.left and n <= near.len;
+                        defer if (whole) wipe.zero(near[0..n]);
+                        if (whole) {
+                            @memcpy(near[0..n], from.bytes[0..n]);
+                        } else if (st.state == .headers) st.payload.appendSlice(s.gpa, from.bytes[0..n]) catch {
                             s.outOfMemory(q);
                             return null;
                         };
@@ -979,7 +990,7 @@ pub fn Session(comptime T: type) type {
                         if (st.left != 0) continue;
                         const was = st.state;
                         st.state = .header;
-                        if (was == .headers) if (s.decode(q, st)) |event| return event;
+                        if (was == .headers) if (s.decode(q, st, if (whole) near[0..n] else st.payload.items)) |event| return event;
                     },
                 }
             }
@@ -1015,7 +1026,7 @@ pub fn Session(comptime T: type) type {
                 } else if (h.len > s.limits.max_field_section_size) {
                     return s.tooLarge(q, st);
                 } else if (h.len == 0) {
-                    return s.decode(q, st);
+                    return s.decode(q, st, "");
                 } else {
                     st.left = h.len;
                     st.state = .headers;
@@ -1024,8 +1035,8 @@ pub fn Session(comptime T: type) type {
             return null;
         }
 
-        /// The whole payload of a HEADERS frame is in `st.payload`.
-        fn decode(s: *Self, q: *T, st: *Stream) ?Event {
+        /// `encoded` is the whole payload of a HEADERS frame: `st.payload`, or a copy the caller keeps.
+        fn decode(s: *Self, q: *T, st: *Stream, encoded: []const u8) ?Event {
             defer st.payload.clearAndFree(s.gpa);
             var local = newDecoder(s.gpa, s.limits);
             defer local.deinit();
@@ -1033,7 +1044,7 @@ pub fn Session(comptime T: type) type {
                 s.outOfMemory(q);
                 return null;
             };
-            const result = decoder.decodeSection(@backingInt(st.id), st.payload.items) catch |err| switch (err) {
+            const result = decoder.decodeSection(@backingInt(st.id), encoded) catch |err| switch (err) {
                 error.FieldSectionTooLarge => return s.tooLarge(q, st),
                 error.DecompressionFailed, error.TooManyBlockedStreams => {
                     s.qpackFatal(q, .decompression_failed);

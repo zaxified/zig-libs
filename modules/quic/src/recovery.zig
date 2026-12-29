@@ -35,9 +35,10 @@ const recovery_path = @import("recovery_path.zig");
 const Instant = types.Instant;
 const Ecn = types.Ecn;
 const Path = recovery_path.Path;
+const LostRuns = @import("lost_runs.zig").LostRuns;
 
-/// RFC 9002 §6.1.1, kPacketThreshold.
-pub const packet_threshold = 3;
+/// RFC 9002 §6.1.1, kPacketThreshold: where a path begins. `Path.reorder` is what holds.
+pub const packet_threshold = Path.packet_threshold;
 /// RFC 9002 §7.6.1, kPersistentCongestionThreshold.
 pub const persistent_threshold = 3;
 /// Back-off stops doubling here. The idle timeout ends a connection long before.
@@ -68,6 +69,12 @@ pub const Options = struct {
     /// the first ACK of a Handshake packet. For a server that takes the path of its client for a new one
     /// in the middle of the handshake, and then may be short of octets once more.
     patient: bool = false,
+    /// A reduction of the window is taken back when every packet whose loss made it is acknowledged after
+    /// all (RFC 9438 §4.9.2), with either algorithm.
+    undo_spurious: bool = true,
+    /// A loss that proves spurious raises the packet threshold of its path to where that packet would have
+    /// been waited for (RFC 9002 §6.1.1), up to `Path.max_packet_threshold`.
+    adapt_reordering: bool = true,
 };
 
 /// Which packet numbers are left out, so that an ACK for something never received shows (RFC 9000
@@ -155,12 +162,21 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         peer_validated: bool,
         /// `Options.patient`, while the handshake is not confirmed.
         patient: bool,
+        /// `Options.undo_spurious`, `Options.adapt_reordering`.
+        undoes: bool,
+        adapts: bool,
         handshake_keys: bool = false,
         amplification_blocked: bool = false,
         probe_count: u6 = 0,
         timer: ?Timer = null,
         /// When the pacer lets the next batch go, if it was asked and refused.
         pacer_wake: ?Instant = null,
+        /// The 0-RTT and 1-RTT packets last given up, those that counted for a window. Initial and Handshake
+        /// packets are not remembered: a handful, and their spaces are soon gone.
+        gone: LostRuns = .{},
+        /// The last reduction of `current`, while it can be taken back: made by loss in the application space
+        /// alone, with no mark and no persistent congestion since.
+        undo: ?Path.Undo = null,
 
         const Self = @This();
         const Table = sent_packets.SentPackets(Record);
@@ -209,6 +225,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 .ack_delay_exponent = o.ack_delay_exponent,
                 .peer_validated = o.side == .server,
                 .patient = o.patient and o.side == .client,
+                .undoes = o.undo_spurious,
+                .adapts = o.adapt_reordering,
             };
             r.at(.application).skips = .init(o.seed);
             return r;
@@ -455,6 +473,11 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             /// Packets newly acknowledged, and newly lost.
             acked: usize = 0,
             lost: usize = 0,
+            /// Packets reported lost before that this frame acknowledges: they had arrived. The handler is
+            /// not told again; what it sent anew for them was not needed.
+            spurious: usize = 0,
+            /// With them the last reduction of a window proved needless and was taken back.
+            undone: bool = false,
         };
 
         /// What one frame acknowledged on one path.
@@ -534,6 +557,32 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                         failed = true;
                     };
                 }
+            }
+
+            // Packets given up that arrived after all. `largest_acked` is still what it was before this frame:
+            // how far behind the late packet came.
+            if (space == .application and r.gone.len != 0) {
+                // A CE mark that this frame is the first to report came in the period too: its reduction stays,
+                // whether `checkEcn` below gets to count the mark or not.
+                if (ack.ecn) |c| if (c.ce > s.ce_seen) {
+                    r.undo = null;
+                };
+                var late = ack.ranges();
+                while (late.next()) |range| while (r.gone.take(range.smallest, range.largest)) |run| {
+                    out.spurious += run.count;
+                    // Only the path in use learns: the numbers between are its packets, so for a path that was
+                    // left they say how much was sent since, not how far behind its packet came.
+                    if (run.path != r.active) continue;
+                    const p = r.path();
+                    if (r.adapts) if (s.largest_acked) |l| if (l > run.first) {
+                        const missing = if (s.skips) |*k| k.within(run.first, l) else 0;
+                        p.reordered(l - run.first - missing);
+                    };
+                    if (p.lossTakenBack(&r.undo, now, run.first, run.count)) {
+                        out.undone = true;
+                        p.repace(now);
+                    }
+                };
             }
 
             const advanced = s.largest_acked == null or ack.largest > s.largest_acked.?;
@@ -632,7 +681,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const congested = c.ce > s.ce_seen;
             s.ect0_seen = c.ect0;
             s.ce_seen = c.ce;
-            if (congested) _ = p.congestionEvent(now, n.time_sent);
+            if (!congested) return;
+            // A mark cannot prove wrong: whatever reduction is in force on this path stays.
+            if (p == &r.current) r.undo = null;
+            _ = p.congestionEvent(now, n.time_sent);
         }
 
         /// RFC 9002 §6.1 and appendix A.10, B.8. Returns for each path whether the loss amounts to
@@ -642,11 +694,15 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const largest = s.largest_acked orelse return .{ false, false };
             s.loss_time = null;
 
-            const Run = struct { newest: ?Instant = null, first: ?Instant = null, longest: u64 = 0 };
+            const Run = struct { newest: ?Instant = null, first: ?Instant = null, longest: u64 = 0, lowest: u64 = 0, count: u32 = 0 };
             var runs: [2]Run = @splat(.{});
             const both = r.pair();
             var delays: [2]u64 = undefined;
-            for (both, &delays) |p, *d| d.* = if (p) |x| x.rtt.lossDelay() else 0;
+            var thresholds: [2]u16 = undefined;
+            for (both, &delays, &thresholds) |p, *d, *t| {
+                d.* = if (p) |x| x.rtt.lossDelay() else 0;
+                t.* = if (p) |x| x.reorder else packet_threshold;
+            }
 
             for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
@@ -658,7 +714,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     continue;
                 }
                 const lost_at = e.time_sent +| delays[e.flags.path];
-                if (lost_at > now and !tooFar(s, e.pn, largest)) {
+                if (lost_at > now and !tooFar(s, e.pn, largest, thresholds[e.flags.path])) {
                     s.loss_time = @min(lost_at, s.loss_time orelse lost_at);
                     continue;
                 }
@@ -666,6 +722,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 // A lost MTU probe was too large, or unlucky (RFC 9000 §14.4).
                 if (e.flags.in_flight and !e.flags.mtu_probe) {
                     run.newest = @max(e.time_sent, run.newest orelse 0);
+                    if (run.count == 0) run.lowest = e.pn;
+                    run.count += 1;
+                    if (space == .application) r.gone.add(e.pn, e.flags.path);
                     if (e.flags.ect0) p.ecn.onLost();
                     const sampled = p.rtt.first_sample;
                     if (e.flags.ack_eliciting and sampled != null and e.time_sent > sampled.?) {
@@ -681,13 +740,21 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             }
 
             var persistent: [2]bool = .{ false, false };
-            for (both, &runs, &persistent) |maybe, *run, *is| {
+            for (both, &runs, &persistent, 0..) |maybe, *run, *is, i| {
                 const sent = run.newest orelse continue;
                 const p = maybe.?;
-                _ = p.congestionEvent(now, sent);
+                const in_use = i == r.active;
+                if (in_use and r.undoes and space == .application) {
+                    _ = p.lossEvent(&r.undo, now, sent, run.lowest, run.count);
+                } else {
+                    // Packets that are not remembered: this reduction, or the period it falls into, is final.
+                    if (in_use) r.undo = null;
+                    _ = p.congestionEvent(now, sent);
+                }
                 const period = (p.rtt.probeTimeout() +| r.peer_ack_delay) *| persistent_threshold;
                 if (run.longest > period) {
                     p.persistentCongestion();
+                    if (in_use) r.undo = null;
                     is.* = true;
                 }
                 p.repace(now);
@@ -696,10 +763,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         }
 
         /// The packet threshold. Numbers that were never sent do not count as overtaking.
-        fn tooFar(s: *const PacketSpace, pn: u62, largest: u62) bool {
+        fn tooFar(s: *const PacketSpace, pn: u62, largest: u62, threshold: u16) bool {
             const distance = largest - pn;
             const missing = if (s.skips) |*k| k.within(pn, largest) else 0;
-            return distance - missing >= packet_threshold;
+            return distance - missing >= threshold;
         }
 
         // ── Timers ──────────────────────────────────────────────────────────
@@ -857,6 +924,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 s.discarded = true;
                 s.held = false;
                 s.sent.deinit(gpa);
+                if (space == .application) r.gone = .{};
                 switch (space) {
                     .application => r.received = .init(r.received.max_delay),
                     else => r.received_early[@backingInt(space)] = .init(0),
@@ -878,6 +946,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         pub fn retryReceived(r: *Self, now: Instant, handler: anytype) error{OutOfMemory}!void {
             defer {
                 r.path().* = .init(r.algorithm, r.path().max_datagram, r.initial_rtt);
+                r.gone = .{};
+                r.undo = null;
                 r.probe_count = 0;
                 r.pacer_wake = null;
                 r.setTimer(now);
@@ -975,6 +1045,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         }
 
         fn moved(r: *Self, now: Instant) void {
+            // It was of the path that `current` held before.
+            r.undo = null;
             r.probe_count = 0;
             r.pacer_wake = null;
             r.setTimer(now);
@@ -983,6 +1055,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// The packets under way on a path given up count for no window, round trip or mark any more
         /// (RFC 9000 §9.4). Their loss is still found, by the clock of the path in use.
         fn orphan(r: *Self, index: u1) void {
+            r.gone.forgetPath(index);
             for (&r.spaces) |*s| for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
                 if (e.flags.path != index) continue;

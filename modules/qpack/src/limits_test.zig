@@ -1463,3 +1463,94 @@ fn churnInFlight(cancelled: bool) !void {
     try testing.expect(maxMissProbes(u64, &e.name_index) < e.name_index.capacity() * 3 / 4);
     try testing.expect(maxMissProbes(u62, &e.streams) < e.streams.capacity() * 3 / 4);
 }
+
+test "decoder: a new decoder takes its working buffers at once, four allocations for a request" {
+    // What an embedder without a dynamic table may do for each HEADERS frame: a decoder for that section alone.
+    var e: Encoder = .init(gpa, .{ .policy = .static_only });
+    defer e.deinit();
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    const fields = [_]qpack.Field{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost:18443" },
+        .{ .name = ":path", .value = "/small" },
+        .{ .name = "accept", .value = "*/*" },
+        .{ .name = "accept-encoding", .value = "gzip, compress, deflate, br" },
+        .{ .name = "user-agent", .value = "a-client/1.2.3" },
+    };
+    try e.encodeSection(0, &fields, &section, &ins);
+
+    var counting = testing.FailingAllocator.init(gpa, .{});
+    const a = counting.allocator();
+    var d: Decoder = .init(a, .{});
+    defer d.deinit();
+    var first = try d.decodeSection(0, section.items);
+    try expectSame(&fields, first.fields);
+    first.fields.deinit(a);
+    // The strings, the list of fields, and the two blocks of the result: seven before, the first two growing step by step.
+    try testing.expectEqual(4, counting.allocations);
+    // The next section finds both kept.
+    var second = try d.decodeSection(4, section.items);
+    second.fields.deinit(a);
+    try testing.expectEqual(6, counting.allocations);
+
+    // A section of many fields still grows its list, and one of long strings its storage.
+    var many: [200]qpack.Field = @splat(.{ .name = "x-a", .value = "0123456789abcdef0123456789abcdef" });
+    many[0] = .{ .name = ":method", .value = "GET" };
+    section.clearRetainingCapacity();
+    try e.encodeSection(8, &many, &section, &ins);
+    var big: Decoder = .init(a, .{});
+    defer big.deinit();
+    var third = try big.decodeSection(8, section.items);
+    defer third.fields.deinit(a);
+    try expectSame(&many, third.fields);
+}
+
+test "decoder: storage that outgrows its first size ends at a size the decoder keeps" {
+    // One long value and 30 references of one octet to the longest entry of the static table: the section
+    // decodes to a little more than four times its length, which is what the storage begins with. What it
+    // doubles to has to be a size that stays with the decoder (up to 4096), or a decoder that lives on would
+    // take, copy and free two blocks for every such section.
+    var e: Encoder = .init(gpa, .{ .policy = .static_only });
+    defer e.deinit();
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var fields: [31]qpack.Field = @splat(.{ .name = "strict-transport-security", .value = "max-age=31536000; includesubdomains; preload" });
+    const long: [600]u8 = @splat('x');
+    fields[0] = .{ .name = "x-a", .value = &long };
+    try e.encodeSection(0, &fields, &section, &ins);
+    var decoded: usize = 0;
+    for (fields) |f| decoded += f.name.len + f.value.len;
+    // The case this test is about: more than the first size, which is no step of the doubling that ends at 4096.
+    const body = section.items.len - 2;
+    try testing.expect(body > 512 and body < 1024);
+    try testing.expect(decoded > 4 * body and decoded <= 4096);
+
+    var counting = testing.FailingAllocator.init(gpa, .{});
+    const a = counting.allocator();
+    var d: Decoder = .init(a, .{});
+    defer d.deinit();
+    var first = try d.decodeSection(0, section.items);
+    try expectSame(&fields, first.fields);
+    first.fields.deinit(a);
+    try testing.expectEqual(@as(usize, 4096), d.field_storage.capacity);
+    const before = counting.allocations;
+    // The same again finds storage and list as they were left: only the two blocks of the result are new.
+    var second = try d.decodeSection(4, section.items);
+    try expectSame(&fields, second.fields);
+    second.fields.deinit(a);
+    try testing.expectEqual(before + 2, counting.allocations);
+}
+
+fn expectSame(want: []const qpack.Field, got: qpack.HeaderList) !void {
+    try testing.expectEqual(want.len, got.fields.len);
+    for (want, got.fields) |w, g| {
+        try testing.expectEqualStrings(w.name, g.name);
+        try testing.expectEqualStrings(w.value, g.value);
+    }
+}

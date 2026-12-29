@@ -68,6 +68,22 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
     var flying: usize = 0;
     var in_flight: [2]u64 = .{ 0, 0 };
     var eliciting_total: usize = 0;
+    // The packet threshold never falls below 3 and never passes its cap, on either path.
+    var threshold: u16 = 0;
+    for ([_]?*const recovery_path.Path{ &r.current, r.other }) |maybe| if (maybe) |p| {
+        if (p.reorder < recovery.packet_threshold or p.reorder > recovery_path.Path.max_packet_threshold) return error.PacketThresholdOutOfRange;
+        threshold = @max(threshold, p.reorder);
+    };
+    // A threshold that adapts also falls back to 3 (persistent congestion, another path), and what was kept
+    // under the higher one stays until losses are looked for again: only the cap bounds that.
+    if (r.adapts) threshold = recovery_path.Path.max_packet_threshold;
+    // A reduction can be taken back only while its recovery period lasts, and only with packets still missing.
+    if (r.undo) |u| if (r.current.recovery_start == null or u.spurious >= u.lost) return error.UndoWithoutPeriod;
+    // What is remembered as lost was sent, and on a path that somebody still has.
+    for (r.gone.slice()) |run| {
+        if (run.count == 0 or run.first + run.count > r.spaces[2].next) return error.LostRunOutOfRange;
+        if (run.path != r.active and r.other == null) return error.PathOfNobody;
+    }
     for (&r.spaces) |*s| {
         var eliciting: usize = 0;
         var before: ?u62 = null;
@@ -78,7 +94,7 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
             if (e.pn >= s.next) return error.NumberFromTheFuture;
             if (s.largest_acked) |l| {
                 // What bounds the work of an ACK: nothing old stays.
-                if (!e.flags.settled and e.pn < l and l - e.pn > recovery.packet_threshold + 4) return error.OldEntryKept;
+                if (!e.flags.settled and e.pn < l and l - e.pn > @as(u64, threshold) + 4) return error.OldEntryKept;
             }
             // Nobody has the path it names.
             if (e.flags.path != r.active and r.other == null) return error.PathOfNobody;

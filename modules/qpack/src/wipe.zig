@@ -20,9 +20,17 @@ pub fn zero(buf: []u8) void {
 /// `list.ensureUnusedCapacity(gpa, n)` that never hands a block holding data
 /// back to the allocator unzeroed (a moving `realloc` would).
 pub fn ensureUnused(gpa: std.mem.Allocator, list: *std.ArrayList(u8), n: usize) std.mem.Allocator.Error!void {
+    return ensureUnusedKeeping(gpa, list, n, std.math.maxInt(usize));
+}
+
+/// `ensureUnused` for a list whose owner keeps blocks of up to `keep` octets
+/// and frees larger ones: growth does not step over `keep` while `keep` is
+/// enough, so content that fits there never ends in a block that is freed.
+pub fn ensureUnusedKeeping(gpa: std.mem.Allocator, list: *std.ArrayList(u8), n: usize, keep: usize) std.mem.Allocator.Error!void {
     if (list.unusedCapacitySlice().len >= n) return;
     const need = std.math.add(usize, list.items.len, n) catch return error.OutOfMemory;
-    const cap = @max(need, list.capacity *| 2, 64);
+    const step = @max(need, list.capacity *| 2, 64);
+    const cap = if (need <= keep) @min(step, keep) else step;
     const new = try gpa.alloc(u8, cap);
     const len = list.items.len;
     @memcpy(new[0..len], list.items);

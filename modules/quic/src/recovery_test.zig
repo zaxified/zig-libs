@@ -1646,3 +1646,282 @@ test "wouldReceive says what packetReceived then says, and changes nothing" {
     // Every answer came up.
     for (seen) |n| try testing.expect(n > 20);
 }
+
+/// As `Subject.plain`, with the algorithm and the two answers to a spurious loss chosen.
+fn afterHandshake(algorithm: congestion.Algorithm, undo: bool, adapt: bool) Subject {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = algorithm, .undo_spurious = undo, .adapt_reordering = adapt });
+    s.r.spaces[2].skips = null;
+    s.r.current.ecn.state = .failed;
+    s.r.handshakeConfirmed(s.now);
+    return s;
+}
+
+test "spurious loss: when every packet given up is acknowledged after all, the window is what it was" {
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        var s = afterHandshake(algorithm, true, true);
+        defer s.deinit();
+        try s.sendMany(.application, 10);
+        s.now += 100 * ms;
+        const before = s.r.path().congestion;
+        // 3 to 9 overtook 0 to 2.
+        const first = try s.ackOne(.application, 3, 9);
+        try testing.expectEqual(@as(usize, 3), first.lost);
+        try testing.expectEqual(@as(usize, 0), first.spurious);
+        try testing.expect(!first.undone);
+        try testing.expect(s.r.path().congestion.window() < before.window());
+        try testing.expectEqual(@as(?u64, s.now), s.r.path().recovery_start);
+
+        s.now += 5 * ms;
+        const late = try s.ackOne(.application, 0, 9);
+        try testing.expectEqual(@as(usize, 0), late.acked);
+        try testing.expectEqual(@as(usize, 0), late.lost);
+        try testing.expectEqual(@as(usize, 3), late.spurious);
+        try testing.expect(late.undone);
+        try testing.expectEqualDeep(before, s.r.path().congestion);
+        try testing.expectEqual(@as(?u64, null), s.r.path().recovery_start);
+        // Nine numbers lay between packet 0 and the largest acknowledged: ten are waited for from now on.
+        try testing.expectEqual(@as(u16, 10), s.r.path().reorder);
+        // The handler heard of each packet once, as lost: what it sent again was not needed.
+        for (0..3) |i| try testing.expectEqual(check.Fate.lost, s.l.fates.items[i]);
+
+        // The same frame once more says nothing.
+        const again = try s.ackOne(.application, 0, 9);
+        try testing.expectEqual(@as(usize, 0), again.spurious);
+        try testing.expect(!again.undone);
+        try testing.expectEqualDeep(before, s.r.path().congestion);
+    }
+}
+
+test "spurious loss: a packet of the period still missing keeps the reduction, and an earlier packet does not pay for a later one" {
+    var s = afterHandshake(.new_reno, true, false);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    // 0 and 1 are given up now, 2 with the next frame: one recovery period, three packets.
+    try testing.expectEqual(@as(usize, 2), (try s.ackOne(.application, 3, 4)).lost);
+    const first_start = s.r.path().recovery_start;
+    const reduced = s.r.path().congestion.window();
+    try testing.expectEqual(@as(u64, 6000), reduced);
+    try testing.expectEqual(@as(usize, 1), (try s.ackOne(.application, 3, 9)).lost);
+    try testing.expectEqual(reduced, s.r.path().congestion.window());
+    try testing.expectEqual(@as(u32, 3), s.r.undo.?.lost);
+
+    s.now += 5 * ms;
+    const part = try s.ack(.application, &.{ .{ .smallest = 3, .largest = 9 }, .{ .smallest = 0, .largest = 1 } }, .{});
+    try testing.expectEqual(@as(usize, 2), part.spurious);
+    try testing.expect(!part.undone);
+    try testing.expectEqual(reduced, s.r.path().congestion.window());
+    try testing.expectEqual(@as(u32, 2), s.r.undo.?.spurious);
+
+    // A round trip later seven more leave and the first three are overtaken: a second reduction.
+    s.now += 100 * ms;
+    try s.sendMany(.application, 7);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 13, 16)).lost);
+    try testing.expectEqual(@as(u64, 3000), s.r.path().congestion.window());
+    try testing.expectEqual(@as(u64, 10), s.r.undo.?.first);
+    try testing.expectEqual(@as(u32, 3), s.r.undo.?.lost);
+
+    // Packet 2 comes through at last. It belonged to the first reduction, which can no longer be taken back.
+    const old = try s.ack(.application, &.{ .{ .smallest = 13, .largest = 16 }, .{ .smallest = 2, .largest = 2 } }, .{});
+    try testing.expectEqual(@as(usize, 1), old.spurious);
+    try testing.expect(!old.undone);
+    try testing.expectEqual(@as(u32, 0), s.r.undo.?.spurious);
+    try testing.expectEqual(@as(u64, 3000), s.r.path().congestion.window());
+
+    // The three of the second one take that one back: the window and the period of the first are in force.
+    const all = try s.ackOne(.application, 10, 16);
+    try testing.expectEqual(@as(usize, 3), all.spurious);
+    try testing.expect(all.undone);
+    try testing.expectEqual(reduced, s.r.path().congestion.window());
+    try testing.expectEqual(first_start, s.r.path().recovery_start);
+}
+
+test "spurious loss: an ECN mark in the recovery period makes its reduction final" {
+    var s = ecnSubject();
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    // 3 to 8 overtook 0 to 2; six marked packets arrived, none with CE.
+    try testing.expectEqual(@as(usize, 3), (try s.ack(.application, &.{.{ .smallest = 3, .largest = 8 }}, marked(6, 0, 0))).lost);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    try testing.expect(s.r.undo != null);
+    // Packet 9, sent before the period began, came with CE: no second reduction, and no way back.
+    _ = try s.ack(.application, &.{.{ .smallest = 3, .largest = 9 }}, marked(6, 0, 1));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
+    const late = try s.ack(.application, &.{.{ .smallest = 0, .largest = 9 }}, marked(6, 0, 1));
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(!late.undone);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+}
+
+test "spurious loss: persistent congestion is not taken back, and a loss of Handshake packets neither" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 0, 0);
+    s.now += 1 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 800 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 800 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 200 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 100 * ms;
+    // 1 to 3 are given up, over more than three probe timeouts.
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 4, 4)).lost);
+    try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
+    const late = try s.ackOne(.application, 1, 4);
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(!late.undone);
+    try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
+
+    // Handshake packets are not remembered, so a period that one of them is lost in stays.
+    var h = afterHandshake(.new_reno, true, true);
+    defer h.deinit();
+    try h.sendMany(.application, 10);
+    try h.sendMany(.handshake, 4);
+    h.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try h.ackOne(.application, 3, 9)).lost);
+    try testing.expect(h.r.undo != null);
+    try testing.expectEqual(@as(usize, 1), (try h.ackOne(.handshake, 3, 3)).lost);
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), h.r.undo);
+    try testing.expectEqual(@as(u64, 6000), h.r.path().congestion.window());
+    h.now += 5 * ms;
+    const both = try h.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(usize, 3), both.spurious);
+    try testing.expect(!both.undone);
+    try testing.expectEqual(@as(usize, 0), (try h.ackOne(.handshake, 0, 3)).spurious);
+    try testing.expectEqual(@as(u64, 6000), h.r.path().congestion.window());
+}
+
+test "spurious loss: each of the two answers can be turned off, the count stays" {
+    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ false, false } }) |on| {
+        var s = afterHandshake(.cubic, on[0], on[1]);
+        defer s.deinit();
+        try s.sendMany(.application, 10);
+        s.now += 100 * ms;
+        const before = s.r.path().congestion.window();
+        _ = try s.ackOne(.application, 3, 9);
+        const reduced = s.r.path().congestion.window();
+        try testing.expect(reduced < before);
+        s.now += 5 * ms;
+        const late = try s.ackOne(.application, 0, 9);
+        try testing.expectEqual(@as(usize, 3), late.spurious);
+        try testing.expectEqual(on[0], late.undone);
+        try testing.expectEqual(if (on[0]) before else reduced, s.r.path().congestion.window());
+        try testing.expectEqual(@as(u16, if (on[1]) 10 else 3), s.r.path().reorder);
+    }
+}
+
+test "reordering: a raised packet threshold waits for a packet that far behind, and the clock still gives it up" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 3, 9);
+    s.now += 5 * ms;
+    _ = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(u16, 10), s.r.path().reorder);
+
+    // Twelve more, 10 to 21, and eight of them overtake the first four. By its number only what is ten or
+    // more behind is given up: 10 and 11. With a threshold of 3 all four would be.
+    try s.sendMany(.application, 12);
+    s.now += 100 * ms;
+    const out = try s.ackOne(.application, 14, 21);
+    try testing.expectEqual(@as(usize, 2), out.lost);
+    try testing.expectEqual(check.Fate.lost, s.l.fates.items[11]);
+    try testing.expectEqual(check.Fate.flying, s.l.fates.items[12]);
+    try testing.expectEqual(check.Fate.flying, s.l.fates.items[13]);
+    // The other two go by the clock, 9/8 of a round trip after they left.
+    const sent = s.now - 100 * ms;
+    const due = try s.fire();
+    try testing.expectEqual(@as(usize, 2), due.lost);
+    try testing.expectEqual(sent + s.r.path().rtt.lossDelay(), s.now);
+}
+
+test "reordering: a number left out does not count into how far behind a late packet came" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    s.r.spaces[2].skips = .{ .key = @splat(9), .next = 2 };
+    try s.sendMany(.application, 4);
+    try testing.expectEqual(@as(u62, 5), try s.r.nextPacketNumber(.application));
+    s.now += 1 * ms;
+    // 0 1 _ 3 4: packet 4 overtook three packets, so packet 0 is given up.
+    try testing.expectEqual(@as(usize, 1), (try s.ackOne(.application, 4, 4)).lost);
+    const late = try s.ack(.application, &.{ .{ .smallest = 3, .largest = 4 }, .{ .smallest = 0, .largest = 1 } }, .{});
+    try testing.expectEqual(@as(usize, 1), late.spurious);
+    // Three packets were sent between, not four.
+    try testing.expectEqual(@as(u16, 4), s.r.path().reorder);
+}
+
+test "spurious loss: a CE mark in the frame that brings the last late packet keeps the reduction" {
+    var s = ecnSubject();
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ack(.application, &.{.{ .smallest = 3, .largest = 8 }}, marked(6, 0, 0))).lost);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    const start = s.r.path().recovery_start;
+    // 0 to 2 arrived after all, and packet 9 with CE, in one frame: taking the reduction back and making it
+    // again would leave the window as it is and count an undo that nobody saw.
+    const late = try s.ack(.application, &.{.{ .smallest = 0, .largest = 9 }}, marked(9, 0, 1));
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(!late.undone);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    try testing.expectEqual(start, s.r.path().recovery_start);
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
+}
+
+test "spurious loss: a late packet of the path that was left is counted, and teaches neither path" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 9)).lost);
+    var kept: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &kept);
+    const reduced = kept.congestion.window();
+    // 40 packets on the new path: their numbers lie between, and say nothing of the order on the old one.
+    try s.sendMany(.application, 40);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 40), (try s.ackOne(.application, 3, 49)).acked);
+    const late = try s.ackOne(.application, 0, 49);
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(!late.undone);
+    try testing.expectEqual(@as(u16, 3), kept.reorder);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+    try testing.expectEqual(reduced, kept.congestion.window());
+    s.r.returnToPath(s.now);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+}
+
+test "spurious loss: a path given up takes its lost packets along, and an MTU probe is not remembered" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 9)).lost);
+    s.r.replacePath(s.now);
+    const late = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(usize, 0), late.spurious);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
+
+    // The loss of a probe says that it was too large: no reduction, so nothing to take back or to learn from.
+    var m = afterHandshake(.new_reno, true, true);
+    defer m.deinit();
+    _ = try m.send(.application, .{ .size = 1400, .mtu_probe = true });
+    try m.sendMany(.application, 4);
+    m.now += 100 * ms;
+    const window = m.r.path().congestion.window();
+    try testing.expectEqual(@as(usize, 1), (try m.ackOne(.application, 1, 4)).lost);
+    try testing.expectEqual(window, m.r.path().congestion.window());
+    const probe = try m.ackOne(.application, 0, 4);
+    try testing.expectEqual(@as(usize, 0), probe.spurious);
+    try testing.expectEqual(@as(u16, 3), m.r.path().reorder);
+}

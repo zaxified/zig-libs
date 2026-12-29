@@ -662,3 +662,46 @@ test "a datagram that is there before the head of its request is read is given t
     try h.run();
     try testing.expectEqualStrings("early|", h.seen(.server, id).datagrams.items);
 }
+
+test "a field section at the size decoded from the stack, one octet below and above it, whole and in two pieces" {
+    // 1,024 octets of a section that comes in one piece are copied to the stack and decoded there.
+    const value: [1400]u8 = @splat('x');
+    inline for (both) |T| {
+        for ([_]usize{ 1023, 1024, 1025 }) |want| for ([_]bool{ false, true }) |cut| {
+            var config = quiet(T);
+            config.stream_buffer = 4096;
+            var h: Harness(T) = undefined;
+            try serverAlone(T, &h, .{}, config);
+            defer h.deinit();
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            // The value is coded with 7 bits an octet, so one of these lengths gives the section wanted.
+            // Three octets are the head of the frame.
+            const len = for (want - 200..value.len) |n| {
+                const m = try message(&bytes, &(get ++ [_]Field{field("x-long", value[0..n])}), null);
+                if (m.len - 3 == want) break n;
+            } else return error.NoSuchSection;
+            try testing.expectEqual(@as(u8, 0x01), bytes.items[0]);
+            try testing.expectEqual(want, std.mem.readInt(u16, bytes.items[1..3], .big) & 0x3fff);
+
+            const id = try h.open(.client, .bidi);
+            if (cut) {
+                try h.write(.client, id, bytes.items[0..600]);
+                try h.run();
+                try testing.expectEqual(@as(u32, 0), h.seen(.server, id).heads);
+                try h.write(.client, id, bytes.items[600..]);
+            } else {
+                try h.write(.client, id, bytes.items);
+            }
+            h.finish(.client, id);
+            try h.run();
+            const seen = h.seen(.server, id);
+            try testing.expectEqual(@as(u32, 1), seen.heads);
+            try testing.expect(seen.ended);
+            const tail = "x-long: ";
+            try testing.expect(std.mem.endsWith(u8, seen.fields.items[0 .. seen.fields.items.len - len - 1], tail));
+            try testing.expectEqualStrings(value[0..len], seen.fields.items[seen.fields.items.len - len - 1 ..][0..len]);
+            try testing.expectEqual(@as(u8, '\n'), seen.fields.items[seen.fields.items.len - 1]);
+        };
+    }
+}

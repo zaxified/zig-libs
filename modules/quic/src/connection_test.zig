@@ -593,6 +593,40 @@ test "connection: info gives nothing for the round trip before a sample, then wh
     try testing.expectEqual(c.inspect().bytes_in_flight, lost.bytes_in_flight);
 }
 
+test "connection: a packet given up that arrives after all is counted, and so is the reduction taken back" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w } });
+    defer d.deinit();
+    try d.connect();
+    const c = d.client();
+    const id = try c.openStream(.bidi);
+    const chunk: [6000]u8 = @splat('s');
+    _ = try c.write(id, &chunk);
+    const first: u62 = @intCast(c.recovery.spaces[2].next);
+    _ = try d.send(0);
+    d.lose(1);
+    const last: u62 = @intCast(c.recovery.spaces[2].next - 1);
+    try testing.expect(last >= first + 3);
+    const window = c.info().congestion_window;
+    const before = c.stats;
+
+    // The server has all but the first, it says: three later ones make that one lost.
+    try d.attack(1, &.{.{ .ack = .{ .largest = last, .delay = 0, .first_range = last - first - 1 } }}, .{});
+    const reduced = c.info().congestion_window;
+    try testing.expectEqual(before.packets_lost + 1, c.stats.packets_lost);
+    try testing.expectEqual(before.packets_lost_spurious, c.stats.packets_lost_spurious);
+    try testing.expect(reduced < window);
+    // And then the first as well.
+    try d.attack(1, &.{.{ .ack = .{ .largest = last, .delay = 0, .first_range = last - first } }}, .{});
+    try testing.expectEqual(before.packets_lost + 1, c.stats.packets_lost);
+    try testing.expectEqual(before.packets_lost_spurious + 1, c.stats.packets_lost_spurious);
+    try testing.expectEqual(before.reductions_undone + 1, c.stats.reductions_undone);
+    try testing.expect(c.info().congestion_window >= window);
+}
+
 /// The lines of one end's key log, as the file would have them.
 const KeyLines = struct {
     text: [2048]u8 = undefined,

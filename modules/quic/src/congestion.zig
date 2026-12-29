@@ -45,6 +45,19 @@ pub const Acked = struct {
     max_datagram: u16,
 };
 
+/// What a reduction changes, kept to take it back when the loss behind it proves spurious (RFC 9438 §4.9.2: cwnd,
+/// ssthresh, cwnd_prior, W_max, K, W_est, t_epoch). NewReno has the first two.
+pub const Saved = struct {
+    window: u64,
+    threshold: u64,
+    prior: u64 = 0,
+    max: u64 = 0,
+    k: u64 = 0,
+    estimate: u64 = 0,
+    epoch: ?Instant = null,
+    paused: ?Instant = null,
+};
+
 pub const Algorithm = enum { new_reno, cubic };
 
 pub const Controller = union(Algorithm) {
@@ -104,6 +117,48 @@ pub const Controller = union(Algorithm) {
         switch (c.*) {
             inline else => |*x| x.onPersistentCongestion(max_datagram),
         }
+    }
+
+    /// For `restore`; take it before `onCongestion`.
+    pub fn save(c: *const Controller) Saved {
+        return switch (c.*) {
+            .new_reno => |*x| .{ .window = x.window, .threshold = x.threshold },
+            .cubic => |*x| .{
+                .window = x.window,
+                .threshold = x.threshold,
+                .prior = x.prior,
+                .max = x.max,
+                .k = x.k,
+                .estimate = x.estimate,
+                .epoch = x.epoch,
+                .paused = x.paused,
+            },
+        };
+    }
+
+    /// The reduction after `save` was for nothing. False, and nothing changes: the window has grown past the
+    /// saved one since, so what is now is kept (RFC 9438 §4.9.2). `idle`: the time since which nothing is in
+    /// flight. The stage of congestion avoidance that comes back has not seen that begin (§5.8), because
+    /// between the reduction and now there was no stage.
+    pub fn restore(c: *Controller, s: *const Saved, idle: ?Instant) bool {
+        if (c.window() > s.window) return false;
+        switch (c.*) {
+            .new_reno => |*x| {
+                x.window = s.window;
+                x.threshold = s.threshold;
+            },
+            .cubic => |*x| {
+                x.window = s.window;
+                x.threshold = s.threshold;
+                x.prior = s.prior;
+                x.max = s.max;
+                x.k = s.k;
+                x.estimate = s.estimate;
+                x.epoch = s.epoch;
+                x.paused = s.paused orelse if (s.epoch != null) idle else null;
+            },
+        }
+        return true;
     }
 };
 

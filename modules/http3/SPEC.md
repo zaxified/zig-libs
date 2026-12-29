@@ -437,7 +437,8 @@ same day with all repairs. Ours divided by nghttp3's, user-mode cycles: "before"
   mapped anew; the DATA frames of one `sendData` share a block for their headers.
 - **Tried and left out** (each compared with the binary without it, alternating): a block kept by the session for the next field section (13 allocations of a GET became 10, the time
   stayed the same or grew by 1 %, and an idle connection held 240 octets more); fewer sections of the server's gate in a turn (0 to 2 % less time, within the noise).
-- **Allocations** of a GET: 13 in `Session`, 19 in `ServerConnection`; with a dynamic table 7 and 13. None is 32 KiB or larger. Of the 13, four to six are the field list of `qpack`, which grows by doubling.
+- **Allocations** of a GET, counted 2026-12-28 (since 2026-12-29 a section of at most 1,024 octets that comes in one piece takes no block of its own, and `qpack` takes
+  its storage and its field list at once, so these are fewer now; not counted again here): 13 in `Session`, 19 in `ServerConnection`; with a dynamic table 7 and 13. None is 32 KiB or larger. Of the 13, four to six are the field list of `qpack`, which grows by doubling.
 - **Memory of an idle connection:** `Session` 752 octets, `ServerConnection` 2040, nothing more on the heap before the first request.
 - **Not measured:** the client, a transport with packets and cryptography, other processors.
 
@@ -1135,6 +1136,17 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
+  profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
+  (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to
+  16 such pairs, and `Held.add`/`sub` were 5.6 % of the worker's time. Wanted: one counter on the path of an
+  allocation (the connection's own), the worker's sum brought up to date where the worker already is (its turn of
+  that connection), or another form with one locked instruction. The bound is for the idle and the hostile; an
+  ordinary request should not pay 5 % for it. Size: M.
+- **The fields of a request are checked twice** (2026-12-29, the same profile): `session.Session.section` checks the
+  decoded fields (`message.check`, 2.2 % of the worker) and `http`'s `mux.checkHead` checks them again on the
+  handler's side (3.3 %). Wanted: one check, or the second told what the first established. Whether HTTP/2 has a
+  second check before `mux.checkHead` was not looked at. Size: M.
 - **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
   count of what was taken before it (`server.zig`, `session.zig`). Size: S.
 - **A handler whose `detach` came too late is not told** (2026-12-29, from a consumer's review). When the stream ended

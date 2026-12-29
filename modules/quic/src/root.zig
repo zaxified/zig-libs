@@ -94,6 +94,7 @@ test {
     _ = congestion;
     _ = ack_tracker;
     _ = @import("ready_heap.zig");
+    _ = @import("lost_runs.zig");
     _ = @import("recovery_path.zig");
     _ = @import("sent_packets.zig");
     _ = @import("congestion_cubic.zig");

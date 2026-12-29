@@ -1298,6 +1298,25 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
+  `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
+  until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event
+  pushed to the socket, the close at a stop) cannot end that wait and read on: `Upgraded.shutdown` ends the reads
+  for good, and the read side has no readiness hook as `Detached` has for writes. The consumer cancels the waiting
+  fiber through its `Io` and reads again, relying on the stream body's reader keeping no state of a cancelled wait,
+  which no test or text here promises. Wanted, any one: (a) that promise, with a test; (b) `Upgraded.wake()`, which
+  makes the parked read return 0 octets; (c) the duplex form of `Detached`: a tunnel left open after the handler
+  returns, whose arriving octets go to a hook, so an idle WebSocket holds no fiber. Go has `SetReadDeadline` on a
+  hijacked connection, tokio `select!` over a read and a channel. Size: (a) S, (b) M, (c) L.
+- **`Options.alt_svc` costs 270 instructions an answer over HTTP/1.1 and 430 over HTTP/2** (2026-12-29, measured by a
+  consumer: 11.73 → 12.00 and 15.25 → 15.68 thousand user instructions a request). Every answer scans its fields
+  for one of that name (`ResponseWriter.altSvcToAdd`, `eqlIgnoreCase` on each) and prints the line (h1) or codes the
+  literal again (h2). Wanted: the h1 line and the h2 field prepared once a connection (h2: the dynamic table, one
+  octet from the second answer on), and the scan only when the handler set a field of that length. nginx and Caddy
+  copy a prepared line. One more place, also measured: with the option set and `rw.alt_svc` null on an answer,
+  HTTP/1.1 still pays 90 instructions a request (11.71 → 11.80 thousand), because `Server.zig` builds every
+  `ResponseWriter` with `usableAltSvc(opts.alt_svc)`, which runs `h1.isValidFieldValue` over the option each time;
+  `mux` checks it once a connection (`admit`). Wanted there: once a connection, or when the options are taken. Size: S.
 - **Body limits cannot differ for one route** (2026-12-29; `h2_server` `Waits`/`body_rate`, and `http3`): a route whose
   client may be quiet (a stream in both directions) makes the consumer turn `body_seconds` off for the whole server. Size: M.
 - **A CONNECT's `head.content_length` is not held to the octets received** (2026-12-29, a review): a handler that passes it
