@@ -1321,6 +1321,16 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
 // ── Db ───────────────────────────────────────────────────────────────────────
 
 pub const Options = struct {
+    /// The key the keydir hashes under. Null (the default) draws a SipHash-1-3
+    /// key per `Db`, from `Storage.io` where there is one. A key given here is
+    /// used as it is: `keyedhash.Key.random(io).aes()` hashes with AES rounds
+    /// where the processor has them, which made `get` and `open` about 5 %
+    /// faster on 100 000 keys and promises less against keys chosen to
+    /// collide (what that trades, on `keyedhash.Key.aes`; record keys often
+    /// come from the network, so it is not the default). Whoever knows a
+    /// given key can search for keys that share one map slot.
+    hash_key: ?keyedhash.Key = null,
+
     /// Re-verify the whole record's CRC on every `get` (never serve corrupt
     /// data even if the file rotted after `open`). Costs one extra read of
     /// the record header + key per get; disable only if the value copy alone
@@ -1456,7 +1466,10 @@ pub const BatchError = MutateError || error{
     BatchTooLarge,
 };
 
-fn emptyKeydir(store: Storage) keyedhash.StringMap(Db.Entry) {
+/// An empty keydir under `given` (`Options.hash_key`), or else under a
+/// SipHash-1-3 key of this `Db`.
+fn emptyKeydir(store: Storage, given: ?keyedhash.Key) keyedhash.StringMap(Db.Entry) {
+    if (given) |key| return .initKey(key);
     return if (store.io) |io| .initKey(.random(io)) else .empty;
 }
 
@@ -1610,7 +1623,7 @@ pub const Db = struct {
             .manifest_tmp = undefined,
             .lock_path = undefined,
             .lock_file = null,
-            .keydir = emptyKeydir(store),
+            .keydir = emptyKeydir(store, options.hash_key),
             .dead_bytes = 0,
             .poisoned = false,
             .lock = .{ .io = store.io },
@@ -1761,7 +1774,7 @@ pub const Db = struct {
         self.freeFiles();
         self.freeKeydir();
         self.files = .empty;
-        self.keydir = emptyKeydir(self.store);
+        self.keydir = emptyKeydir(self.store, self.options.hash_key);
         self.multi = false;
         self.next_file_id = 1;
         self.dead_bytes = 0;
@@ -10368,4 +10381,26 @@ test "hash flooding: keys chosen to collide stay cheap, live and on replay" {
     // One lookup of each per replay and per `exists`; one chain would take
     // about n^2 / 2.
     try testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 4 * n);
+}
+
+test "keydir key: SipHash by default, a given key as it is, across a reader's refresh" {
+    const gpa = testing.allocator;
+    var sim = SimStorage.init(gpa);
+    defer sim.deinit();
+    {
+        var db = try Db.open(gpa, sim.storage(), "db", .{});
+        defer db.close();
+        try db.put("k", "v");
+        try testing.expectEqual(keyedhash.Key.Kind.siphash13, db.keydir.key.kind);
+    }
+    // The AES form where the processor has it, else the SipHash key it hands back.
+    const given = keyedhash.Key.local().aes();
+    for ([_]bool{ false, true }) |read_only| {
+        var db = try Db.open(gpa, sim.storage(), "db", .{ .hash_key = given, .read_only = read_only });
+        defer db.close();
+        if (read_only) try db.refresh();
+        try testing.expectEqual(given.kind, db.keydir.key.kind);
+        try testing.expectEqualSlices(u8, &given.bytes, &db.keydir.key.bytes);
+        try testing.expect(db.exists("k"));
+    }
 }
