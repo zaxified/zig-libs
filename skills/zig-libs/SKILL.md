@@ -30,8 +30,11 @@ the package to use instead.
 
 ## 2. Add the dependency (once)
 
-The project needs a `build.zig` before the fetch works. Do not invent a `.fingerprint` in
-`build.zig.zon`: when it is wrong, Zig's error message prints the value to use.
+The project needs a `build.zig` before the fetch works. Start a new project with `zig init`: it
+writes a `build.zig.zon` with a valid `.fingerprint`. Do not invent or omit one: when it is wrong
+or missing, Zig's error message prints the value to use. `recipes/build.zig` in the package is a
+complete build file for several programs over the collection; its `.use_llvm = true` line belongs
+in a copy.
 
 ```
 zig fetch --save "git+https://github.com/zaxified/zig-libs#<tag>"

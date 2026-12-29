@@ -30,7 +30,10 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             }),
-            // As everywhere in this repository; see `.claude/rules/zig-pitfalls.md`.
+            // self-hosted backend: Zig 0.17.1's own x86-64 backend, the default
+            // in Debug builds, has miscompiled code of this collection without
+            // an error, so everything here is built with LLVM. Keep this line
+            // in a copy; drop it only for a toolchain built without LLVM.
             .use_llvm = true,
         });
         for (recipe.imports) |name| exe.root_module.addImport(name, libs.module(name));
