@@ -18,8 +18,13 @@ ls zig-pkg/                                  # the fetched package: zig_libs-<ve
 rg -i 'mqtt|csv|jsonpath' zig-pkg/zig_libs-*/llms.txt
 ```
 
-Search it by what you need (a protocol name, a format, a verb), not only by a module name you
-expect. If nothing matches, read the section "Non-goals" of the package's `README.md`: it lists
+The index begins with **recipes**: whole programs for common jobs in `recipes/` (an HTTP API with
+storage and a rate limit, a webhook receiver, a PostgreSQL service, an HTTPS static site, an MQTT
+collector, and others). When the task matches one, start from that file: it shows the modules
+working together, which no single module's README does.
+
+Search the index by what you need (a protocol name, a format, a verb), not only by a module name
+you expect. If nothing matches, read the section "Non-goals" of the package's `README.md`: it lists
 what is deliberately not built (TOML, structured logging, SQLite, Redis, S3 and others) and names
 the package to use instead.
 

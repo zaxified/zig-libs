@@ -1707,6 +1707,19 @@ jobs:
             # consistency; running belongs to the release run, which runs every app).
             bash scripts/check-apps.sh --stamps -Dcpu=x86_64_v3+aes+pclmul
           fi
+      # recipes/ are the whole programs llms.txt lists first, and a coding agent
+      # copies them, so a release compiles all of them against this commit (their
+      # dependency is `.path = ".."`). Not on a push: eight executables over http,
+      # TLS and PostgreSQL do not fit the push lane's minutes; `check-llms` there
+      # still refuses a recipe that imports a module that does not exist.
+      - name: recipes compile against this commit
+        if: env.ZIGLIBS_DRY_RUN != '1'
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$ZIGLIBS_RELEASE" = live ]; then
+            # From inside the directory: `zig build --build-file recipes/build.zig`
+            # run from the root fails to configure (FileSystemFailure, 2026-12-29).
+            (cd recipes && zig build)
+          fi
       - name: Keep the apps' stamps
         if: success() && env.ZIGLIBS_DRY_RUN != '1' && github.event_name != 'pull_request' && github.event_name != 'schedule' && inputs.release != 'live'
         uses: actions/upload-artifact@v7

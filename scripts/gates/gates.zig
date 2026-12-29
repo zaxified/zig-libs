@@ -1318,8 +1318,69 @@ fn llmsDoc(b: *Build, doc: []const u8) []const u8 {
     return b.fmt("{s}…", .{plain[0..end]});
 }
 
+/// The `## Recipes` section of `llms.txt`: one line per program in `recipes/`,
+/// sorted by name, with its `//!` first line and the modules it imports. Refuses
+/// a recipe with no such line, one that imports a name `module_list` does not
+/// have, and one that `recipes/build.zig` does not build.
+fn llmsRecipes(b: *Build, step: *Step, w: *std.Io.Writer, verb: []const u8) anyerror!void {
+    const io = b.graph.io;
+    var names: std.ArrayList([]const u8) = .empty;
+    var dir = try b.build_root.handle.openDir(io, "recipes", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        if (std.mem.eql(u8, entry.name, "build.zig")) continue;
+        names.append(b.allocator, b.dupe(entry.name[0 .. entry.name.len - ".zig".len])) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+
+    const build_src = try dir.readFileAlloc(io, "build.zig", b.allocator, .limited(64 * 1024));
+    w.writeAll("\n## Recipes\n\n") catch @panic("OOM");
+    for (names.items) |name| {
+        const src = try dir.readFileAlloc(io, b.fmt("{s}.zig", .{name}), b.allocator, .limited(256 * 1024));
+        if (std.mem.find(u8, build_src, b.fmt(".name = \"{s}\"", .{name})) == null)
+            return step.fail("{s}: recipes/{s}.zig is not built by recipes/build.zig", .{ verb, name });
+
+        var summary: []const u8 = "";
+        var imports: std.ArrayList([]const u8) = .empty;
+        var head = true;
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |line| {
+            const code = std.mem.trimStart(u8, line, " \t");
+            // The licence header may precede the doc comment, nothing else.
+            if (head and !std.mem.startsWith(u8, code, "// SPDX-") and code.len != 0) {
+                if (std.mem.startsWith(u8, code, "//! ")) summary = std.mem.trim(u8, code[4..], " \r");
+                head = false;
+            }
+            if (std.mem.startsWith(u8, code, "//")) continue;
+            var rest = code;
+            while (std.mem.find(u8, rest, "@import(\"")) |at| {
+                rest = rest[at + "@import(\"".len ..];
+                const imported = rest[0 .. std.mem.findScalar(u8, rest, '"') orelse break];
+                if (std.mem.eql(u8, imported, "std") or std.mem.eql(u8, imported, "builtin")) continue;
+                if (std.mem.endsWith(u8, imported, ".zig")) continue; // a file of its own
+                for (module_list) |m| {
+                    if (std.mem.eql(u8, m.name, imported)) break;
+                } else return step.fail("{s}: recipes/{s}.zig imports '{s}', which is not a module", .{ verb, name, imported });
+                for (imports.items) |seen| {
+                    if (std.mem.eql(u8, seen, imported)) break;
+                } else imports.append(b.allocator, imported) catch @panic("OOM");
+            }
+        }
+        if (summary.len == 0)
+            return step.fail("{s}: recipes/{s}.zig has no `//!` first line", .{ verb, name });
+        const uses = std.mem.join(b.allocator, ", ", imports.items) catch @panic("OOM");
+        w.print("- [{s}](recipes/{s}.zig): {s} · uses {s}\n", .{ name, name, summary, uses }) catch @panic("OOM");
+    }
+}
+
 /// `zig build check-llms` / `gen-llms` — the generated block of `llms.txt`, the
-/// one-line-per-module index for coding agents. It reads the sources the README
+/// one-line-per-module index for coding agents, headed by the list of recipes. It reads the sources the README
 /// catalog reads (`module_list`, `meta.doc`, `meta.platform_note`, the maturity
 /// cards), so nothing is written twice. Each module appears once, under its
 /// primary library; the head above the block is hand-written.
@@ -1356,6 +1417,7 @@ const LlmsStep = struct {
 
         var out: std.Io.Writer.Allocating = .init(b.allocator);
         const w = &out.writer;
+        try llmsRecipes(b, step, w, verb);
         for (lib_sections) |ls| {
             var rows: std.ArrayList(Row) = .empty;
             for (module_list) |m| {

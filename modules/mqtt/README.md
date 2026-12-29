@@ -193,34 +193,84 @@ transport-agnostic client and a broker, all fully offline-testable.
     tested recipe over `tlsclient` (client), `TcpServer.secure` with a
     `tlsserver` recipe (listener) and the `websocket` module (WebSocket).
 
+The client keeps no time and starts no task: `now` is milliseconds from any monotonic clock, and the
+keep-alive is driven only by your calls to `tick`. `TcpTransport.readSome` blocks until bytes arrive and
+takes no timeout, so a loop that calls `tick` after each read sends no PINGREQ on an idle link. Run the
+read as a task and wake on a timer too; canceling a parked `readSome` returns `error.Canceled`.
+Two more things are the loop's job: `tick` does nothing before CONNACK, so the loop needs its own
+deadline for one that never comes, and a `rxRoom()` of 0 after `poll` is a packet larger than `rx`,
+so drop the connection and never read into an empty slice (5.0 tells the server `rx.len` as the
+maximum packet size).
+
 ```zig
 const mqtt = @import("mqtt");
 
+fn nowMs(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.awake.now(io).toMilliseconds());
+}
+
+// ... in a function that has `io`, `address`, `net_buf` and `handle(topic, payload)`:
 var tt = try mqtt.TcpTransport.connect(io, address); // or any Transport impl
 defer tt.close();
 var rx: [4096]u8 = undefined;
 var tx: [4096]u8 = undefined;
 var client = mqtt.Client.init(tt.transport(), .{ .rx = &rx, .tx = &tx });
 
-try client.connect(now(), .{ .client_id = "sensor-1", .keep_alive_s = 30 });
-_ = try client.subscribe(now(), &.{.{ .filter = "plant/+/state" }});
-_ = try client.publish(now(), "plant/1/cmd", "on", .{ .qos = .at_least_once });
+try client.connect(nowMs(io), .{ .client_id = "sensor-1", .keep_alive_s = 30 });
+const connack_deadline = nowMs(io) + 10 * std.time.ms_per_s;
+var connected = false;
 
 // 5.0: the same client, `.version = .v5` in `connect`, and properties where
 // they are wanted:
-//   try client.connect(now(), .{ .client_id = "sensor-1", .version = .v5,
+//   try client.connect(nowMs(io), .{ .client_id = "sensor-1", .version = .v5,
 //       .properties = .{ .session_expiry_interval = 3600 } });
-//   _ = try client.publish(now(), "plant/1/cmd", "on", .{ .qos = .exactly_once,
+//   _ = try client.publish(nowMs(io), "plant/1/cmd", "on", .{ .qos = .exactly_once,
 //       .properties = .{ .response_topic = "plant/1/ack", .message_expiry_interval = 60 } });
 
-// pump loop: read → feed → poll → tick
-const n = try tt.readSome(&net_buf);
-try client.feed(net_buf[0..n]); // at most `client.rxRoom()` bytes fit
-while (try client.poll(now())) |event| switch (event) {
-    .message => |m| handle(m.topic, m.payload),
-    else => {},
+// pump loop: one task reads, one sleeps; only this function touches `client`
+const Wake = union(enum) {
+    read: mqtt.TransportError!usize,
+    timer: std.Io.Cancelable!void,
 };
-try client.tick(now());
+var wake_buf: [2]Wake = undefined;
+var select = std.Io.Select(Wake).init(io, &wake_buf);
+defer select.cancelDiscard();
+try select.concurrent(.read, mqtt.TcpTransport.readSome, .{ &tt, net_buf[0..@min(net_buf.len, client.rxRoom())] });
+try select.concurrent(.timer, std.Io.sleep, .{ io, .fromSeconds(1), .awake });
+
+while (true) {
+    switch (try select.await()) {
+        .read => |result| {
+            const n = try result;
+            if (n == 0) break; // the broker closed the connection
+            try client.feed(net_buf[0..n]);
+            while (try client.poll(nowMs(io))) |event| switch (event) {
+                // subscribe and publish need CONNACK first (before it: error.NotConnected)
+                .connack => |ca| {
+                    if (ca.return_code != .accepted) return error.ConnectRefused; // 5.0: ca.reason_code
+                    connected = true;
+                    _ = try client.subscribe(nowMs(io), &.{.{ .filter = "plant/+/state" }});
+                    _ = try client.publish(nowMs(io), "plant/1/cmd", "on", .{ .qos = .at_least_once });
+                },
+                // 0x80 and above: the server refused that filter.
+                .suback => |sub| for (sub.codes) |code| {
+                    if (code >= 0x80) return error.SubscriptionRefused;
+                },
+                .message => |m| handle(m.topic, m.payload),
+                else => {},
+            };
+            const room = @min(net_buf.len, client.rxRoom());
+            if (room == 0) return error.PacketTooLarge;
+            try select.concurrent(.read, mqtt.TcpTransport.readSome, .{ &tt, net_buf[0..room] });
+        },
+        .timer => |result| {
+            try result;
+            if (!connected and nowMs(io) >= connack_deadline) return error.NoConnack;
+            try select.concurrent(.timer, std.Io.sleep, .{ io, .fromSeconds(1), .awake });
+        },
+    }
+    try client.tick(nowMs(io)); // PINGREQ when due; error.KeepAliveTimeout when unanswered
+}
 ```
 
 Tests are fully offline: golden-byte known-answer tests against the spec's
