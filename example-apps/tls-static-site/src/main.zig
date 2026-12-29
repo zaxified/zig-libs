@@ -1,30 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! HTTPS static site: files over TLS 1.3 with security headers and gzip.
+//! `tls-static-site`: a directory of files served over HTTPS, HTTP/2 and
+//! HTTP/1.1, with security headers and gzip.
 //!
-//! Shows: `http.Server` with `Options.tls` and `Options.compression`, a
-//! certificate loaded by `tlsserver.CertKeyPair`, `entropy.SecureSource` for
-//! the TLS config's randomness (the server replaces it with a generator of its
-//! own per connection), `staticfiles` behind `router`, `security-headers` as
-//! middleware.
+//! What it shows:
+//!   - `http.Server` with `Options.tls` (TLS 1.3 from `tlsserver`, no OpenSSL)
+//!     and `Options.compression`;
+//!   - a certificate chain and key read from PEM by `tlsserver.CertKeyPair`,
+//!     the key wiped from the read buffer afterwards;
+//!   - `entropy.SecureSource` as the TLS configuration's randomness;
+//!   - `staticfiles` behind `router` (dotfiles, symlinks and directory
+//!     listings refused by default);
+//!   - `security-headers` as middleware over every response.
 //!
-//! Run, in a directory that holds ./public:
-//!   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-//!     -keyout key.pem -out cert.pem -days 7 -subj /CN=localhost \
-//!     -addext subjectAltName=DNS:localhost,IP:127.0.0.1
-//!   ./zig-out/bin/https-static-site cert.pem key.pem
-//!   curl --cacert cert.pem --compressed https://127.0.0.1:8443/
-//!
-//! Limits:
-//! - The certificate is read once; a renewed one needs a restart.
-//! - TLS 1.3 only, no port 80 redirect, loopback address only: change `.addr`
-//!   and `.port` to publish.
-//! - Compression is gzip, done per request. `staticfiles.Options.precompressed`
-//!   serves ready-made .br and .zst files instead.
-//! - The `Content-Security-Policy` allows only the site's own resources: no
-//!   inline script or style.
-//! - `security-headers` sends HSTS: on a real host name browsers will then
-//!   insist on HTTPS for a long time.
+//! `smoke.sh` makes a throwaway certificate and asks with curl.
 
 const std = @import("std");
 const http = @import("http");
@@ -34,9 +23,18 @@ const security_headers = @import("security-headers");
 const tlsserver = @import("tlsserver");
 const entropy = @import("entropy");
 
+// `std.log.info` is silent in ReleaseFast unless the level says otherwise,
+// and the line "listening on …" is what a supervisor (and smoke.sh) waits for.
+pub const std_options: std.Options = .{ .log_level = .info };
+
 fn serveFile(ctx: *router.Ctx) anyerror!void {
     const files: *const staticfiles.Handler = @ptrCast(@alignCast(ctx.state.?));
     try files.serve(ctx.req, ctx.res);
+}
+
+fn usage() noreturn {
+    std.log.err("usage: tls-static-site --cert chain.pem --key key.pem [--root public] [--port 8443]", .{});
+    std.process.exit(2);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -44,14 +42,30 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
 
+    var cert_path: ?[]const u8 = null;
+    var key_path: ?[]const u8 = null;
+    var root_path: []const u8 = "public";
+    var port: u16 = 8443;
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 3) {
-        std.log.err("usage: https-static-site <cert.pem> <key.pem>", .{});
-        std.process.exit(2);
+    var i: usize = 1;
+    while (i + 1 < args.len) : (i += 2) {
+        const name = args[i];
+        const value = args[i + 1];
+        if (std.mem.eql(u8, name, "--cert")) {
+            cert_path = value;
+        } else if (std.mem.eql(u8, name, "--key")) {
+            key_path = value;
+        } else if (std.mem.eql(u8, name, "--root")) {
+            root_path = value;
+        } else if (std.mem.eql(u8, name, "--port")) {
+            port = std.fmt.parseInt(u16, value, 10) catch usage();
+        } else usage();
     }
+    if (i != args.len or cert_path == null or key_path == null) usage();
+
     const cwd = std.Io.Dir.cwd();
-    const chain_pem = try cwd.readFileAlloc(io, args[1], arena, .limited(1 << 20));
-    const key_pem = try cwd.readFileAlloc(io, args[2], gpa, .limited(1 << 20));
+    const chain_pem = try cwd.readFileAlloc(io, cert_path.?, arena, .limited(1 << 20));
+    const key_pem = try cwd.readFileAlloc(io, key_path.?, gpa, .limited(1 << 20));
     defer gpa.free(key_pem);
 
     var pair: tlsserver.CertKeyPair = undefined;
@@ -71,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
     };
     try tls_config.check(); // fail here, not in every handshake
 
-    var public = try cwd.openDir(io, "public", .{});
+    var public = try cwd.openDir(io, root_path, .{});
     defer public.close(io);
     // Dotfiles, symlinks and directory listings are refused by default.
     var files = staticfiles.Handler.init(io, public, .{ .cache_control = "public, max-age=300" });
@@ -90,11 +104,12 @@ pub fn main(init: std.process.Init) !void {
         .handler = r.handler(),
         .context = &r,
         .addr = "127.0.0.1",
-        .port = 8443,
+        .port = port,
         .tls = .{ .config = &tls_config },
         .compression = .{},
     });
     defer server.deinit();
-    std.log.info("listening on https://127.0.0.1:8443", .{});
-    try server.listen();
+    try server.bind();
+    std.log.info("listening on https://127.0.0.1:{d}", .{port});
+    try server.serve();
 }

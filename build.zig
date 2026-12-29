@@ -2270,6 +2270,12 @@ pub const example_apps = [_]struct {
         "webhooksig", "openapi",   "ramcache",    "accesslog",
         "metrics",    "netaddr",
     } },
+    .{ .name = "pg-service", .modules = &.{ "http", "router", "pg", "pgpool", "pgmigrate" } },
+    .{ .name = "tls-static-site", .modules = &.{
+        "http",      "router",  "staticfiles", "security-headers",
+        "tlsserver", "entropy",
+    } },
+    .{ .name = "mqtt-collector", .modules = &.{ "mqtt", "tsdb", "kvtree", "http", "router", "jsontext" } },
 };
 
 /// Which modules own a constant-time harness. DERIVED, never listed: the fact

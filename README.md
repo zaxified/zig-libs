@@ -172,9 +172,12 @@ Three places, from the smallest to the largest:
 - **`modules/<name>/example/main.zig`**: a short program that uses that one module. Almost every
   module has one; they are compiled and run before every release (`zig build run-example-<name>`
   in a checkout).
-- **[`recipes/`](recipes/)**: whole programs that combine several modules (an HTTP API with storage
-  and a rate limit, a PostgreSQL service, an MQTT collector and others), to start from when the
-  job matches.
+- **[`example-apps/`](example-apps/)**: whole applications that combine several modules (an HTTP
+  API behind a middleware chain, a PostgreSQL service, an HTTPS static site, an MQTT collector, an
+  SSH client and server, a Matrix client and others). Each is a project of its own that depends on
+  this collection the way yours does, and each has a smoke test that runs it, in two optimize
+  modes, before every release. [`example-apps/README.md`](example-apps/README.md) says what each
+  one shows and when to start from it.
 
 ## Build
 
@@ -235,7 +238,7 @@ CONVENTIONS.md # naming + `meta` tag vocabulary + provenance/SPDX + versioning r
 SURVEY-PLAYBOOK.md # how a module is surveyed against other implementations before it ships an example
 NEW-MODULES.md # accepted ideas for modules that do not exist yet
 llms.txt       # index for coding agents: one line per module, generated (`zig build gen-llms`)
-recipes/       # complete programs composed from several modules, listed in llms.txt
+example-apps/<app>/          # whole applications, each a project of its own with a smoke test; listed in llms.txt
 skills/zig-libs/SKILL.md     # skill for agents that consume the collection
 modules/<name>/src/root.zig  # `// SPDX-License-Identifier: MIT`, `pub const meta`, API, tests
 modules/<name>/README.md     # what it is + a Provenance line

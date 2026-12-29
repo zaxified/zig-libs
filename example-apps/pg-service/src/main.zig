@@ -1,28 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Notes service on PostgreSQL: migrations at start, a pool, CRUD over HTTP.
+//! `pg-service`: a notes API on PostgreSQL. Migrations at start, a connection
+//! pool, create/read/update/delete over HTTP.
 //!
-//! Shows: `pgmigrate` with embedded files (checked at compile time), `pgpool`
-//! acquire and release, parameterised `pg` queries, `router` with path
-//! parameters and the pool as state. The schema is in schema/.
+//! What it shows:
+//!   - `pgmigrate` with the SQL files embedded in the binary (their order and
+//!     names are checked at compile time), applied before the server listens;
+//!   - `pgpool`: one pool for the process, `acquire` with a timeout, the
+//!     connection released before the answer is written;
+//!   - `pg`: parameterised queries (`$1`), a statement timeout, the
+//!     connection string parsed the way libpq parses it;
+//!   - `router` with path parameters and the application state behind it.
 //!
-//! Run: `DATABASE_URL='host=127.0.0.1 user=app password=... dbname=app'
-//! ./zig-out/bin/postgres-service`, then
-//!   curl -d '{"body":"milk"}' http://127.0.0.1:8083/notes
-//!   curl http://127.0.0.1:8083/notes
-//!   curl -X PUT -d '{"body":"oat milk"}' http://127.0.0.1:8083/notes/1
-//!   curl -X DELETE http://127.0.0.1:8083/notes/1
-//!
-//! Limits:
-//! - The PG* environment variables, service and password files are not read:
-//!   everything is in DATABASE_URL.
-//! - libpq's default `sslmode=prefer` does not authenticate the server; across
-//!   a network add `sslmode=verify-full`.
-//! - The list returns the first 1000 notes, no paging.
-//! - A database error answers 500; a pool with no free connection for 5 s, or
-//!   a statement over 10 s, 503. Connecting gives up after 5 s unless
-//!   `connect_timeout` says otherwise. Migrations have no time limit.
-//! - Plain HTTP on the loopback, no authentication.
+//! The schema is in `src/schema/`. `smoke.sh` runs all of it against a real
+//! PostgreSQL server.
 
 const std = @import("std");
 const http = @import("http");
@@ -30,6 +21,10 @@ const router = @import("router");
 const pg = @import("pg");
 const pgpool = @import("pgpool");
 const pgmigrate = @import("pgmigrate");
+
+// `std.log.info` is silent in ReleaseFast unless the level says otherwise,
+// and the line "listening on …" is what a supervisor (and smoke.sh) waits for.
+pub const std_options: std.Options = .{ .log_level = .info };
 
 const schema = pgmigrate.list(&.{
     .{ .file = "0001_init.sql", .sql = @embedFile("schema/0001_init.sql") },
@@ -44,7 +39,7 @@ const App = struct { gpa: std.mem.Allocator, pool: *pgpool.Pool };
 fn select(app: *App, arena: std.mem.Allocator, sql: []const u8, values: []const ?[]const u8) ![]Note {
     const c = try app.pool.acquire(.{ .timeout = .fromSeconds(5) });
     defer c.release();
-    // Without it a lock or a silent server holds this slot for ever.
+    // Without the timeout a lock or a silent server holds this slot for ever.
     var rows = try c.conn.query(sql, .{ .values = values, .timeout = .fromSeconds(10) });
     defer rows.deinit();
     var notes: std.ArrayList(Note) = .empty;
@@ -122,9 +117,23 @@ fn sendJson(ctx: *router.Ctx, arena: std.mem.Allocator, code: u16, value: anytyp
     try ctx.res.writeAll(json);
 }
 
+fn usage() noreturn {
+    std.log.err("usage: pg-service [--port N]   (the database: DATABASE_URL)", .{});
+    std.process.exit(2);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
+
+    var port: u16 = 8083;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (!std.mem.eql(u8, args[i], "--port") or i + 1 == args.len) usage();
+        i += 1;
+        port = std.fmt.parseInt(u16, args[i], 10) catch usage();
+    }
 
     const conninfo = init.environ_map.get("DATABASE_URL") orelse "host=127.0.0.1 user=app dbname=app";
     var cfg = try pg.Config.fromConninfo(gpa, conninfo, .none, null);
@@ -160,9 +169,10 @@ pub fn main(init: std.process.Init) !void {
         .handler = r.handler(),
         .context = &r,
         .addr = "127.0.0.1",
-        .port = 8083,
+        .port = port,
     });
     defer server.deinit();
-    std.log.info("listening on http://127.0.0.1:8083", .{});
-    try server.listen();
+    try server.bind();
+    std.log.info("listening on http://127.0.0.1:{d}", .{port});
+    try server.serve();
 }
