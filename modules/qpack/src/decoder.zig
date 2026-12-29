@@ -756,8 +756,14 @@ pub const Decoder = struct {
         }
 
         fn copy(s: *Section, bytes: []const u8) Error!void {
-            try wipe.ensureUnused(s.d.gpa, &s.storage, bytes.len);
+            try s.reserve(bytes.len);
             s.storage.appendSliceAssumeCapacity(bytes);
+        }
+
+        /// Room for `n` more octets of strings. The storage does not grow past what the decoder keeps while
+        /// that is enough: a block one step larger would be freed after the section, and taken again for the next.
+        fn reserve(s: *Section, n: usize) Error!void {
+            try wipe.ensureUnusedKeeping(s.d.gpa, &s.storage, n, retained_bytes);
         }
 
         /// Decode a string literal onto `storage`, at most `limit` octets.
@@ -783,7 +789,7 @@ pub const Decoder = struct {
             const raw = s.body[s.pos..][0..enough];
             s.pos += enough;
             const space = @min(huffman.maxDecodedLen(raw.len), limit);
-            try wipe.ensureUnused(s.d.gpa, &s.storage, space);
+            try s.reserve(space);
             const n = huffman.decode(s.storage.unusedCapacitySlice()[0..space], raw) catch |e| switch (e) {
                 error.InvalidHuffman => return error.DecompressionFailed,
                 error.NoSpaceLeft => return error.FieldSectionTooLarge,
@@ -896,7 +902,7 @@ pub const Decoder = struct {
         defer d.giveBack(&s);
         // A decoder with nothing kept (a new one, as an embedder without a dynamic table makes for each section) would
         // grow both step by step, three and two allocations for an ordinary request. One each, by the size of the section.
-        if (s.storage.capacity == 0) try wipe.ensureUnused(d.gpa, &s.storage, @min(retained_bytes, @max(first_bytes, body.len *| 4)));
+        if (s.storage.capacity == 0) try s.reserve(@min(retained_bytes, @max(first_bytes, body.len *| 4)));
         if (s.spans.capacity == 0) try s.spans.ensureTotalCapacityPrecise(d.gpa, @min(retained_spans, body.len / 8 + 8));
         try s.run();
         return d.emit(stream_id, required, &s);

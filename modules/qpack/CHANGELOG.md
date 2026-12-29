@@ -5,11 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Performance: the string storage of a section no longer
+  grows one step past the 4096 octets a decoder keeps while those are enough.
+  With the first size taken from the section (the entry below) a decoder that
+  lives on would have freed its storage after every section that decodes to
+  more than four times its length, and taken it again for the next.
 - **2026-12-29** — Performance: a decoder with nothing kept takes its string
   storage and its list of fields at once, by the size of the section: four
-  allocations for a request's section where there were seven. An embedder
-  that makes a decoder for each section (HTTP/3 without a dynamic table) paid
-  that for every request.
+  allocations where there were seven for the request that was measured, when
+  the section comes whole (`decodeSection`) and decodes to no more than four
+  times its length. An embedder that makes a decoder for each section
+  (HTTP/3 without a dynamic table) paid that for every request.
 - **2026-12-27** — Fix: `SectionReader.finish` called again after it had
   returned a result reached `unreachable`; it is `StreamCancelled` now.
 - **2026-12-27** — Performance: encoding takes 0.41–0.83× the cycles of ls-qpack
