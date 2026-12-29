@@ -2147,6 +2147,13 @@ pub fn ServerConnection(comptime T: type) type {
 
         fn tellDetached(c: *Self) void {
             const hook = c.opts.on_detached orelse return;
+            // Most turns find no detached stream at all: one taking of the gate says so, where each stream took it.
+            c.gate.lock();
+            const any = for (c.outs.items) |o| {
+                if (o.detached and !o.told_gone) break true;
+            } else false;
+            c.gate.unlock();
+            if (!any) return;
             for (c.outs.items) |o| {
                 if (o.told_gone) continue;
                 c.gate.lock();
