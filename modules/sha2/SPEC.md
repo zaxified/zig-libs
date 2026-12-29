@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 4.0 / Zig std 0.16.0 SHA-2 family (surveyed 2026-09-30; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-10-26 · mutation 2026-12-04 (117/124, 7 eq) · src 0702d363a8cd4ae9
+**Audit:** review 2026-10-26 · mutation 2026-12-04 (117/124, 7 eq) · src 419b894d2a177ce3
 
 **Hardening:** fuzz 2026-10-25 (100,000 runs per harness clean in ReleaseSafe, SHA2_FUZZ, every reach label hit; 200,000 on 2026-10-10) · ct 2026-10-25 (ctgrind: message through SHA-224/256/384/512 hash/update/peek and HMAC over sha2 with key + message tainted; 0 in-file) · panic 2026-10-30 (sweep + blind review: nothing to fix (length counters wrap mod 2^64/2^128 by design, no HMAC exposed))
 **Performance:** ref 0.40–0.99× OpenSSL 3.5.5 EVP SHA-2 · fastest ? (measured 2026-10-26)
@@ -334,6 +334,7 @@ alignment (loads are unaligned; `@ptrCast` to `*align(1)` vectors).
   and the delta runs after it. The mutation runs covered `update`/`final`, the compressors, both schedules, the
   dispatch and the call limit; the assembly itself and the comptime constants are not mutated (any change to them
   fails the FIPS answers and the OpenSSL oracle).
+- **Source re-pin 2026-12-29 (no run, `0702d363a8cd4ae9` → `419b894d2a177ce3`):** the assembly files begin with a `.section` of their own instead of `.text`; no instruction and no Zig line changed.
 - **Delta mutation 2026-11-25** (`xmd.zig`, new): 26 mutants, 24 killed, 2 unobservable at the time (the `b_0` /
   `b_prev` wipes: copies stayed in the hasher states). That finding led to wiping every hasher state; a ReleaseFast
   stack probe now fails without those wipes (6 hits of `b_0`, ~400 B deep) and passes with them.
