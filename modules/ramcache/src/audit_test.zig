@@ -581,3 +581,89 @@ test "audit LOW4: freshness at the far ends of the clock saturates instead of tr
     i.put("k", "v", std.math.minInt(i64) + 1, 0, 0);
     try testing.expect(i.get("k", std.math.maxInt(i64), 0) == null);
 }
+
+// ── delta mutation 2026-12-29: the node that holds its value ────────────────
+
+test "a value stored in its node starts on a word boundary, whatever the key's length" {
+    var c = testCache(1 << 20, 64);
+    defer c.deinit();
+    const keys = [_][]const u8{ "", "a", "ab", "abc", "abcdefg", "abcdefgh", "abcdefghi" };
+    for (keys) |k| {
+        c.put(k, "v", 0, 0, 0);
+        const v = c.get(k, 0, 0).?;
+        try testing.expectEqual(@as(usize, 0), @intFromPtr(v.ptr) % @sizeOf(usize));
+    }
+}
+
+/// What `on_evict` was shown of the value.
+const Seen = struct {
+    fired: usize = 0,
+    len: usize = 0,
+    first: u8 = 0,
+    reason: EvictReason = .cleared,
+
+    fn hook(ctx: ?*anyopaque, _: []const u8, value: []const u8, _: bool, reason: EvictReason) void {
+        const s: *Seen = @ptrCast(@alignCast(ctx.?));
+        s.fired += 1;
+        s.len = value.len;
+        s.first = if (value.len != 0) value[0] else 0;
+        s.reason = reason;
+    }
+};
+
+test "on_evict: a value too large for its node, replaced by another such value, is shown as it was" {
+    var seen = Seen{};
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .on_evict = Seen.hook, .on_evict_ctx = &seen });
+    defer c.deinit();
+    const old: [600]u8 = @splat('o');
+    const new: [700]u8 = @splat('n');
+    c.put("k", &old, 0, 0, 0);
+    c.put("k", &new, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), seen.fired);
+    try testing.expectEqual(@as(usize, 600), seen.len);
+    try testing.expectEqual(@as(u8, 'o'), seen.first);
+    try testing.expectEqual(EvictReason.replaced, seen.reason);
+    try testing.expectEqualSlices(u8, &new, c.get("k", 0, 0).?);
+    try testing.expectEqual(@as(usize, 700), c.stats.bytes);
+}
+
+test "put: a new key larger than the whole cache is not stored and costs nobody their place" {
+    var sink = Sink{};
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 100, .max_entries = 16, .on_evict = Sink.hook, .on_evict_ctx = &sink });
+    defer c.deinit();
+    c.put("a", "1234567890", 0, 0, 0);
+    c.put("b", "1234567890", 0, 0, 0);
+    const big: [101]u8 = @splat('x');
+    c.put("big", &big, 0, 0, 0);
+    try testing.expect(c.get("big", 0, 0) == null);
+    try testing.expectEqual(@as(usize, 0), sink.fired);
+    try testing.expectEqual(@as(usize, 2), c.stats.entries);
+    try testing.expectEqual(@as(usize, 20), c.stats.bytes);
+    try testing.expect(c.get("a", 0, 0) != null);
+    try testing.expect(c.get("b", 0, 0) != null);
+}
+
+test "reserve: a length over the whole cache is refused even where borrows may hold more" {
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 100, .max_entries = 16, .max_pinned_bytes = 1000 });
+    defer c.deinit();
+    try testing.expect(c.reserve("r", 101, 0, 0, 0) == null);
+    try testing.expectEqual(@as(usize, 0), c.stats.entries);
+    const f = c.reserve("r", 100, 0, 0, 0).?;
+    c.discard(f);
+}
+
+test "on_evict: a reserve over a borrowed entry says .replaced, and the borrow keeps its bytes" {
+    var sink = Sink{};
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .on_evict = Sink.hook, .on_evict_ctx = &sink });
+    defer c.deinit();
+    c.put("k", "v1", 0, 0, 0);
+    const b = c.pin("k", 0, 0).?;
+    const f = c.reserve("k", 2, 0, 0, 0).?;
+    try testing.expectEqual(@as(usize, 1), sink.fired);
+    try testing.expectEqual(EvictReason.replaced, sink.reason);
+    try testing.expectEqualStrings("v1", b.bytes);
+    @memcpy(f.bytes, "v2");
+    c.release(c.commit(f));
+    c.release(b);
+    try testing.expectEqualStrings("v2", c.get("k", 0, 0).?);
+}

@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **NO CONSUMER-VISIBLE CHANGE:** tests for the 29 mutants that were still open: 16 killed by cases built for their conditions
+  (`open13_test.zig`, hand-written chunk, stream and store cases recorded from libzstd 1.6.0), 13 shown equivalent (SPEC.md, the mutation deltas).
+  The test inputs gain `Input.script`, exact bytes at a cursor. No production line changed.
 - **2026-12-27** — **NO CONSUMER-VISIBLE CHANGE:** new tests of the libzstd 1.6.0 changes from a delta mutation run; no production line changed.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** test time. The slow test grids run a subset in Debug, and whole in an optimized build or with
   `ZSTD_LONG=1` (SPEC.md, Verification); the two `pub` functions added are test helpers.

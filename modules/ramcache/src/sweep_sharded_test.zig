@@ -10,12 +10,12 @@ const Sharded = @import("sharded.zig").Sharded;
 const linux = std.os.linux;
 const testing = std.testing;
 
-const Outcome = enum { exited_ok, exited_bad, signaled, hung };
+pub const Outcome = enum { exited_ok, exited_bad, signaled, hung };
 
 /// Run `body` in a forked child (a hang or a panic must not take the test
 /// binary with it) and report how it ended. `body` returns true for "all
 /// fine"; a child past five seconds counts as hung.
-fn runChild(comptime body: fn () bool) !Outcome {
+pub fn runChild(comptime body: fn () bool) !Outcome {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const rc = linux.fork();
     if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;

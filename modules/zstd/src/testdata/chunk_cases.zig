@@ -22,6 +22,17 @@ pub const Input = struct {
     /// Then `len` bytes copied from `src` to `dst`, in order and byte by
     /// byte (so a short distance makes a periodic run): the matches.
     copies: []const Copy = &.{},
+    /// Then exact bytes, for a case built by hand: space-separated steps at
+    /// a cursor that each of them moves on. `@N` sets the cursor, `sTEXT`
+    /// writes the text, `hHEX` the bytes, `rN*HH` byte `HH` N times,
+    /// `cSRC+LEN` copies `LEN` bytes from `SRC` byte by byte,
+    /// `kN:AA:BB` writes N groups `AA, i % 251, BB, i / 251` (half of the
+    /// bytes are two symbols, and no four bytes come twice), `mN:HH` ANDs
+    /// the next N bytes with `HH`, and `uN:LEN:M:DMAX` passes N units of
+    /// `LEN` bytes left as they are and `M` bytes copied from
+    /// `8 + (i * 7919) % min(DMAX, cursor - 8)` bytes back: one short match
+    /// per unit, at a distance that changes.
+    script: []const u8 = "",
 
     pub const Copy = struct { dst: usize, src: usize, len: usize };
 
@@ -33,8 +44,76 @@ pub const Input = struct {
         for (in.copies) |c| for (0..c.len) |i| {
             out[c.dst + i] = out[c.src + i];
         };
+        runScript(in.script, out);
     }
 };
+
+fn num(text: []const u8, base: u8) usize {
+    return std.fmt.parseInt(usize, text, base) catch unreachable;
+}
+
+fn runScript(script: []const u8, out: []u8) void {
+    var at: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, script, ' ');
+    while (it.next()) |tok| {
+        const arg = tok[1..];
+        switch (tok[0]) {
+            '@' => at = num(arg, 10),
+            's' => {
+                @memcpy(out[at..][0..arg.len], arg);
+                at += arg.len;
+            },
+            'h' => {
+                for (0..arg.len / 2) |i| out[at + i] = @intCast(num(arg[2 * i ..][0..2], 16));
+                at += arg.len / 2;
+            },
+            'r' => {
+                const star = std.mem.findScalar(u8, arg, '*').?;
+                const n = num(arg[0..star], 10);
+                @memset(out[at..][0..n], @intCast(num(arg[star + 1 ..], 16)));
+                at += n;
+            },
+            'c' => {
+                const plus = std.mem.findScalar(u8, arg, '+').?;
+                const from = num(arg[0..plus], 10);
+                const n = num(arg[plus + 1 ..], 10);
+                for (0..n) |i| out[at + i] = out[from + i];
+                at += n;
+            },
+            'k' => {
+                var f = std.mem.splitScalar(u8, arg, ':');
+                const n = num(f.next().?, 10);
+                const a: u8 = @intCast(num(f.next().?, 16));
+                const b: u8 = @intCast(num(f.next().?, 16));
+                for (0..n) |i| {
+                    out[at..][0..4].* = .{ a, @intCast(i % 251), b, @intCast(i / 251) };
+                    at += 4;
+                }
+            },
+            'm' => {
+                const colon = std.mem.findScalar(u8, arg, ':').?;
+                const n = num(arg[0..colon], 10);
+                const bits: u8 = @intCast(num(arg[colon + 1 ..], 16));
+                for (out[at..][0..n]) |*b| b.* &= bits;
+                at += n;
+            },
+            'u' => {
+                var f = std.mem.splitScalar(u8, arg, ':');
+                const n = num(f.next().?, 10);
+                const len = num(f.next().?, 10);
+                const m = num(f.next().?, 10);
+                const dmax = num(f.next().?, 10);
+                for (0..n) |i| {
+                    at += len;
+                    const back = 8 + (i * 7919) % @min(dmax, at - 8);
+                    for (0..m) |j| out[at + j] = out[at - back + j];
+                    at += m;
+                }
+            },
+            else => unreachable,
+        }
+    }
+}
 
 const Rng = struct {
     s: u64,
@@ -169,6 +248,38 @@ pub const chunks = [_]Chunks{
     .{ .name = "saved-reps-greedy-11", .input = .{ .kind = .random, .len = 700, .seed = 11, .mask = 0x1f, .copies = &.{ .{ .dst = 250, .src = 50, .len = 16 }, .{ .dst = 300, .src = 295, .len = 24 }, .{ .dst = 596, .src = 591, .len = 12 }, .{ .dst = 608, .src = 408, .len = 30 } } }, .window_log = 17, .chain_log = 12, .hash_log = 12, .min_match = 4, .target_length = 0, .strategy = .greedy, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 396:100 496:100 596:104" },
     .{ .name = "saved-reps-lazy2-3", .input = .{ .kind = .random, .len = 700, .seed = 3, .mask = 0x1f, .copies = &.{ .{ .dst = 250, .src = 50, .len = 16 }, .{ .dst = 300, .src = 295, .len = 24 }, .{ .dst = 596, .src = 591, .len = 12 }, .{ .dst = 608, .src = 408, .len = 30 } } }, .window_log = 17, .chain_log = 12, .hash_log = 12, .min_match = 4, .target_length = 0, .strategy = .lazy2, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 396:100 496:100 596:104" },
     .{ .name = "saved-reps-lazy2-11", .input = .{ .kind = .random, .len = 700, .seed = 11, .mask = 0x1f, .copies = &.{ .{ .dst = 250, .src = 50, .len = 16 }, .{ .dst = 300, .src = 295, .len = 24 }, .{ .dst = 596, .src = 591, .len = 12 }, .{ .dst = 608, .src = 408, .len = 30 } } }, .window_log = 17, .chain_log = 12, .hash_log = 12, .min_match = 4, .target_length = 0, .strategy = .lazy2, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 396:100 496:100 596:104" },
+    // Built by hand, one boundary each. The noise is 7 bits wide: it holds
+    // no match, and its blocks still compress, so the sequences show in the
+    // output (a block of 8-bit noise is stored raw whatever was found).
+    // btlazy2 with a dictionary in the other segment: `abcdEFQ` at chunk
+    // offset 899 is passed over by the search (it steps by 4 there), and it
+    // lies exactly a window after the dictionary's `abcdEFGHIJKL`, as do the
+    // two positions after it. Sorting each into the tree stops at that
+    // distance, so the search at offset 910 and the two lazy ones after it
+    // must not reach the dictionary's copy through them: 6 bytes from 11
+    // back, and the rest of the dictionary's copy only from offset 916.
+    .{ .name = "dubt-window-edge", .input = .{ .kind = .random, .len = 1300, .seed = 41, .mask = 0x7f, .script = "@75 sabcdEFGHIJKLz @1100 sabcdEFQ @1111 sabcdEFGHIJKLy" }, .window_log = 10, .chain_log = 13, .hash_log = 16, .search_log = 4, .min_match = 4, .target_length = 0, .strategy = .btlazy2, .block = false, .dict_off = 0, .dict_len = 200, .correct_often = false, .ops = "201:1024" },
+    // The row finder in two segments: 2300 bytes without a match make the
+    // search skip lazily, the match at offset 2326 ends that, and the eight
+    // positions after it are entered with hashes read from the cache, which
+    // must be refilled first: the four bytes at 2330 are found again at 2366
+    // only then (one byte later nothing matches, so no later find extends
+    // back over them).
+    .{ .name = "row-refill-ext", .input = .{ .kind = .random, .len = 3000, .seed = 44, .mask = 0x7f, .script = "@300 s0123X @2526 s0123Y @2566 c2530+4 h80" }, .window_log = 18, .chain_log = 12, .hash_log = 17, .search_log = 4, .min_match = 4, .target_length = 0, .strategy = .greedy, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:100 200:2700" },
+    // btlazy2 with a 6-bit hash: a 4-byte match 2050 (16400) bytes back, and
+    // at the next position (the one after) the tree's nearest entry shares
+    // only 3 bytes, one byte back in the same bucket (80 80 80 80 and
+    // 80 80 80 D1 hash alike). Such a find is no match, whatever it would
+    // gain; `-ext` is the same with the window in two segments.
+    .{ .name = "lazy-short-find-depth1", .input = .{ .kind = .random, .len = 3600, .seed = 45, .mask = 0x7f, .script = "@37 h01 h80808080 h02 @2087 h03 h80808080 hD1" }, .window_log = 12, .chain_log = 13, .hash_log = 6, .search_log = 7, .min_match = 4, .target_length = 0, .strategy = .btlazy2, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:256 256:256 512:256 768:256 1024:256 1280:256 1536:256 1792:256 2048:1500" },
+    .{ .name = "lazy-short-find-depth2", .input = .{ .kind = .random, .len = 17900, .seed = 48, .mask = 0x7f, .script = "@23 h01 h90808080 h02 @16423 h03 h9080808080D1" }, .window_log = 15, .chain_log = 16, .hash_log = 6, .search_log = 9, .min_match = 4, .target_length = 0, .strategy = .btlazy2, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:1024 1024:1024 2048:1024 3072:1024 4096:1024 5120:1024 6144:1024 7168:1024 8192:1024 9216:1024 10240:1024 11264:1024 12288:1024 13312:1024 14336:1024 15360:1024 16384:1500" },
+    .{ .name = "lazy-short-find-depth1-ext", .input = .{ .kind = .random, .len = 3800, .seed = 49, .mask = 0x7f, .script = "@237 h01 h80808080 h02 @2287 h03 h80808080 hD1" }, .window_log = 12, .chain_log = 13, .hash_log = 6, .search_log = 7, .min_match = 4, .target_length = 0, .strategy = .btlazy2, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:100 200:256 456:256 712:256 968:256 1224:256 1480:256 1736:256 1992:256 2248:1500" },
+    .{ .name = "lazy-short-find-depth2-ext", .input = .{ .kind = .random, .len = 18100, .seed = 50, .mask = 0x7f, .script = "@223 h01 h90808080 h02 @16623 h03 h9080808080D1" }, .window_log = 15, .chain_log = 16, .hash_log = 6, .search_log = 9, .min_match = 4, .target_length = 0, .strategy = .btlazy2, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:100 200:1024 1224:1024 2248:1024 3272:1024 4296:1024 5320:1024 6344:1024 7368:1024 8392:1024 9416:1024 10440:1024 11464:1024 12488:1024 13512:1024 14536:1024 15560:1024 16584:1500" },
+    // The optimal parser prices a literal run of a whole block: 131072 bytes
+    // in which no four bytes repeat, ending in the 9 bytes the dictionary
+    // ends in. Those are the dictionary's last entry in the tree, one byte
+    // on there is none, and nine cheap literals beat the far match.
+    .{ .name = "opt-litlen-full-block", .input = .{ .kind = .zeros, .len = 131089, .seed = 0, .script = "@0 hF0F1F2F3F4F5F6 hFEFFFFFEFFFEFEFEFF @17 k32765:FE:FF hFDFCFB hFEFFFFFEFFFEFEFEFF" }, .window_log = 18, .chain_log = 19, .hash_log = 19, .search_log = 4, .min_match = 4, .target_length = 32, .strategy = .btopt, .block = false, .dict_off = 0, .dict_len = 16, .correct_often = false, .ops = "17:131072" },
 };
 
 /// A streaming run, scheduled as `stream_test.zig` and `tools/zstream.c`
@@ -221,5 +332,19 @@ pub const streams = [_]Streamed{
     .{ .name = "ldm-21", .input = .{ .kind = .words, .len = 20000, .seed = 10, .reps = 142 }, .level = 1, .schedule = "strategy=2,enableLongDistanceMatching=1,windowLog=14,ldmHashLog=6,ldmMinMatch=64,ldmBucketSizeLog=3,ldmHashRateLog=2,e*", .dict_mode = .prefix, .dict = .{ .input = .{ .kind = .words, .len = 8, .seed = 10, .reps = 142 }, .from_src = false } },
     .{ .name = "ldm-120", .input = .{ .kind = .mix, .len = 300000, .seed = 16 }, .level = 5, .schedule = "strategy=1,enableLongDistanceMatching=1,nbWorkers=1,windowLog=14,ldmHashLog=12,ldmMinMatch=4,c20000,f500,c500,c1024,c20000,f20000,f3000,c20000,c3000,c20000,f20000,f70000,c20000,c100,c3000,f70000,c100,f8776,c*,e0", .dict_mode = .none, .dict = null },
     .{ .name = "ldm-3760", .input = .{ .kind = .mix, .len = 20000, .seed = 2, .mask = 0x0f }, .level = 5, .schedule = "strategy=3,enableLongDistanceMatching=1,nbWorkers=1,windowLog=11,ldmHashLog=7,ldmMinMatch=4,ldmHashRateLog=2,f9000,c500,c500,f9000,c1000,c*,e0", .dict_mode = .none, .full_only = true, .dict = null },
+    // Built by hand. An attached dictionary whose tree holds a run of eight
+    // `a`: the input's five `a` match five of its entries equally long, each
+    // one byte farther, and the first is 28 bytes back, where one byte more
+    // crosses a power of two. Only a longer match may replace the first.
+    .{ .name = "dms-equal-length", .input = .{ .kind = .random, .len = 100, .seed = 42, .mask = 0x1f, .script = "@7 r5*61" }, .level = 12, .schedule = "strategy=6,windowLog=17,hashLog=14,chainLog=14,searchLog=5,minMatch=4,forceAttachDict=1,e*", .dict_mode = .cdictadv, .dict = .{ .input = .{ .kind = .random, .len = 64, .seed = 43, .mask = 0x1f, .script = "@40 r8*61 sz" }, .from_src = false }, .full_only = true },
+    // LDM with a prefix of 800 bytes and a window of 1024: the first block
+    // ends exactly where the prefix is still valid, the one-byte block is
+    // not shown to LDM, and the third starts one index later, where the
+    // frequent index correction runs. It drops the prefix, so the window of
+    // the third block (800 bytes, written over the start of the stream's
+    // buffer) starts a window before that block's end, one index above the
+    // first byte the buffer still holds: the four bytes of input 801..805,
+    // copied to 1500, are that one index and must stay out of reach.
+    .{ .name = "ldm-correction-drops-prefix", .input = .{ .kind = .random, .len = 1900, .seed = 46, .mask = 0x3f, .script = "@1500 c801+4 h40" }, .level = 1, .schedule = "strategy=1,enableLongDistanceMatching=1,windowLog=10,ldmHashLog=16,ldmMinMatch=4,x,f1024,f1,f800,e*", .dict_mode = .prefix, .dict = .{ .input = .{ .kind = .random, .len = 800, .seed = 47, .mask = 0x3f }, .from_src = false } },
     .{ .name = "ldm-533", .input = .{ .kind = .skewed, .len = 20000, .seed = 4 }, .level = 5, .schedule = "strategy=2,enableLongDistanceMatching=1,nbWorkers=1,windowLog=10,ldmMinMatch=4,ldmHashRateLog=1,minMatch=3,targetLength=113,f9000,f100,c9000,c1024,c500,c376,c*,e0", .dict_mode = .none, .dict = null },
 };
