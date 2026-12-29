@@ -138,7 +138,7 @@ fn attack(k: Kind) !void {
     }
     defer if (k.late_ms != 0) late.stop();
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var some: [5]Client = undefined;
     for (&some) |*x| try x.init(s.address());
@@ -242,7 +242,7 @@ test "max_memory: a request is lost while its handler reads: what it reads is ri
     o.http.stream_request = streamed;
     o.handlers.per_connection = 8;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var c: Client = undefined;
     try c.init(s.address());
@@ -293,7 +293,7 @@ fn paused(top: u64, write_timeout_s: u64) !i64 {
     o.http.write_timeout = write_timeout_s * second;
     o.http.write_rate = 240;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var calls = [_]Call{
         .{ .fields = h.request("GET", "/ok") },
@@ -328,7 +328,7 @@ fn page(top: u64) !usize {
     var o = options(top);
     o.handlers.per_connection = 8;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer events_end.store(true, .release);
     var left: usize = 100;
@@ -384,7 +384,7 @@ const asks: Call = .{ .fields = h.request("GET", "/page"), .appetite = 0 };
 
 test "max_memory: 40 clients that were idle ask for 99 pages each at once: it is passed for a moment, and no upload is closed for it" {
     // Each had credit for its streams, and a request weighs some 1,350 octets until it is rejected.
-    try attack(.{ .name = "40 idle", .call = asks, .group = 99, .crowd = 40, .top = 4 * mib, .per_connection = 8, .beyond = 40 * 99 * 1350 });
+    try attack(.{ .name = "40 idle", .call = asks, .group = 99, .crowd = 40, .top = 4 * mib + 43 * h.extra, .per_connection = 8, .beyond = 40 * 99 * 1350 });
 }
 
 test "max_memory: 60 clients whose handlers wait more than a second for a thread keep to the ceiling, and no upload is closed" {

@@ -86,6 +86,9 @@ fn mark(l: Label) void {
     }
 }
 
+/// What a connection has more than with AES of the CPU (`endpoint_ceiling_test.zig`).
+const extra = @max(@sizeOf(quic.Connection), 8 << 10) - (8 << 10);
+
 fn Run(comptime S: type) type {
     return struct {
         const Self = @This();
@@ -346,7 +349,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .max_connections = 1 + @as(u32, @intCast(src.index(12))),
         .max_waiting = 1 + @as(u16, @intCast(src.index(4))),
         .retry_from = .{ .handshakes = @intCast(src.index(8)), .octets = @as(u64, 1) << @intCast(15 + src.index(9)) },
-        .drop_from = .{ .handshakes = 4 + @as(u32, @intCast(src.index(12))), .octets = @as(u64, 1) << @intCast(16 + src.index(6)) },
+        .drop_from = .{ .handshakes = 4 + @as(u32, @intCast(src.index(12))), .octets = (@as(u64, 1) << @intCast(16 + src.index(6))) + 4 * extra },
         .cid_len = ([_]u8{ 8, 8, 12, 20 })[src.index(4)],
         .answers_per_second = ([_]u32{ 0, 10, 100, 1000 })[src.index(4)],
         .retries_per_second = ([_]u32{ 0, 10, 10_000, 10_000 })[src.index(4)],
@@ -355,8 +358,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .pool = .{ .max_free = @intCast(src.index(4)) },
         .unix_at_zero = if (src.index(8) == 0) @bitCast(src.value(u64)) else 1_797_984_000,
         .unproved_factor = 1 + @as(u8, @intCast(src.index(3))),
-        // From where one handshake fills it to where a few connections with full buffers do.
-        .ceiling = if (src.index(2) == 0) .{ .octets = if (src.index(16) == 0) std.math.maxInt(u64) else endpoint.Ceiling.least + src.index(400_000), .close_code = 9, .shared = &r.beside } else null,
+        // From where one handshake fills it to where a few connections with full buffers do. Those are larger without AES of the CPU.
+        .ceiling = if (src.index(2) == 0) .{ .octets = if (src.index(16) == 0) std.math.maxInt(u64) else endpoint.Ceiling.least + 4 * extra + src.index(400_000), .close_code = 9, .shared = &r.beside } else null,
     };
     if (server.ceiling) |x| if (x.octets == std.math.maxInt(u64)) mark(.ceiling_without_end);
     const checked = src.index(4) == 0;

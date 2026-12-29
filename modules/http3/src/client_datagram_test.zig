@@ -137,6 +137,8 @@ test "a WebSocket has no datagrams, whatever the client and the server allow" {
 }
 
 test "sweep: a client's datagram options and handle with any lengths, before and after the tunnel ends" {
+    // Before `init` below: without TLS it knows no other error, and the `switch` does not compile.
+    if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
     const seed: u64 = 0x6467;
     errdefer std.debug.print("client datagram sweep seed {d}\n", .{seed});
     var prng: std.Random.DefaultPrng = .init(seed);

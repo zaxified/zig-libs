@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Tests: the ceilings of `endpoint_ceiling_test` and of the endpoint fuzz harness grow with `@sizeOf(Connection)`. Without AES of the CPU (`-Dcpu=x86_64`, an aarch64 model that does not name `aes`) a connection is 26 KiB, not 7.5, and five tests met refusals they did not mean. New: `Ceiling.least` has room for one connection with its handshake, with either AES.
+
 - **2026-12-28** — **BEHAVIOURAL, Fix**, `quic.Endpoint`: the ceiling (not yet released) closes nobody because the worker is late. What is too much was taken for stuck after 10 ms of the clock, also when the worker had been busy or its thread had not run, and honest uploads were closed for octets that were on their way back.
   Now all that waited for a turn have had it, and between two looks 1 ms counts at most. The 3 ms for what grows are for more than an eighth of the ceiling only (`Ceiling.waits_to`, new). While it waits `nextTimeout` is 1 ms ahead, before it was 10.
 - **2026-12-28** — **Fix**, `quic.Endpoint`: built for size (ReleaseSmall), `init` left the seed of its generator and the key that names connections on the stack below it. The clearing behind each draw is 3 KiB there, not 1, and that key is handed over by pointer. Other builds left nothing.

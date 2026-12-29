@@ -35,6 +35,10 @@ fn wide(octets: u64) endpoint.Config {
     return c;
 }
 
+/// What a connection has more than with AES of the CPU: std's portable AES keeps some 3 KiB for each key. The ceilings below are for
+/// so many connections of the small kind, and get this for each beside.
+const extra = @max(@sizeOf(quic.Connection), 8 << 10) - (8 << 10);
+
 /// Not the testing allocator, which notes where each of a million chunks came from.
 const quick = [2]?std.mem.Allocator{ std.heap.smp_allocator, std.heap.smp_allocator }; // global-alloc-ok: test only, crowds of 3000 clients
 
@@ -110,6 +114,16 @@ test "ceiling: a value that has no room for one handshake is no configuration" {
     try c.check();
     c.ceiling.?.octets -= 1;
     try testing.expectError(error.InvalidConfig, c.check());
+}
+
+test "ceiling: the least there may be has room for one connection, its handshake and its request" {
+    var r: Rig = try .init(.{ .server = under(.{ .octets = Ceiling.least }) });
+    defer r.deinit();
+    const n = try r.t.connect(0, .{ .octets = 20_000 });
+    try r.t.run(5 * second);
+    say("under the least, {d}: at most {d}", .{ Ceiling.least, r.t.server().peak });
+    try testing.expectEqual(town.End.done, r.t.ends.items[n]);
+    try testing.expectEqual(@as(u64, 0), r.server().stats().memory_closed);
 }
 
 test "ceiling: the allowance is an eighth of what is neither held nor laid aside, and what runs beside counts" {
@@ -331,7 +345,8 @@ fn rouse(r: *Rig, n: u32) void {
 }
 
 test "ceiling: a crowd that sends what nobody reads is closed for it, not the downloads beside it, nor who is read" {
-    const top = (if (try long() != null) @as(usize, 64) else 16) * mib;
+    const size = (if (try long() != null) @as(usize, 64) else 16) * mib;
+    const top = size + (size / mib * 1000 / 64 + 60) * extra; // and for those that shake hands
     var r: Rig = try .init(.{ .server = wide(top), .client = many, .clients = 2, .allocators = quick, .client_connection = .{ .streams = .{ .send_stream_cap = 1 << 20 } } });
     defer r.deinit();
     const e = r.server();
@@ -339,7 +354,7 @@ test "ceiling: a crowd that sends what nobody reads is closed for it, not the do
     for (&downloads) |*n| n.* = try r.t.connect(1, .{ .streams = 1, .octets = 600_000, .rate = 100_000, .stay = true });
     const upload = try r.t.connect(1, .{ .stay = true, .config = &lazy });
     var all: [1000]u32 = undefined;
-    const crowd = all[0 .. top / mib * 1000 / 64];
+    const crowd = all[0 .. size / mib * 1000 / 64];
     for (crowd, 0..) |*n, i| {
         n.* = try r.t.connect(0, .{ .stay = true, .octets = 1, .config = &lazy });
         if (i % 50 == 49) try r.t.run(20 * ms);
@@ -416,7 +431,7 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
         s.c.?.beside = x;
         sum += x.octets;
     }
-    // Two MiB and what the connections are above it: the most unread is enough.
+    // Two MiB, the 100,000 and what the connections are above it: the most unread is enough.
     shared.octets.store(sum, .monotonic);
     // Not at once: it may go down by itself. If nothing happens, `next` is called for it.
     look(e, r.t.now + second);
@@ -439,11 +454,12 @@ test "ceiling: closing goes by unread octets, down to the whole, not for what ot
     e.slots[0].c.?.beside.octets += 3 * mib;
     e.slots[0].c.?.beside.unsent += 3 * mib;
     // All that is unread together is not enough: then it is not they who are above the whole, and nobody goes.
+    shared.octets.store(10 * mib + 144_000 - @as(usize, @intCast(e.inUse())), .monotonic);
     for (0..60) |i| look(e, r.t.now + 3 * second + i * ms);
     try testing.expect(shared.over.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), e.stats().memory_closed);
     // Now it is.
-    _ = shared.octets.fetchSub(80_000, .monotonic);
+    _ = shared.octets.fetchSub(80_000, .monotonic); // two MiB and 64,000 above it
     try testing.expectEqual(@as(u64, 3), stays(e, r.t.now + 4 * second));
     try testing.expect(!e.slots[0].c.?.isOver() and !e.slots[4].c.?.isOver());
     shared.octets.store(0, .monotonic);
@@ -555,7 +571,7 @@ test "ceiling: who can give something back has a turn for it before anybody is c
 }
 
 test "ceiling: idle connections until new ones are refused, then each asks for a page and gets it whole" {
-    const top = 4 * mib;
+    const top = 4 * mib + 160 * extra;
     var r: Rig = try .init(.{ .server = wide(top), .client = many, .allocators = quick, .delay = 20 * ms });
     defer r.deinit();
     const e = r.server();
@@ -852,7 +868,8 @@ test "ceiling: unread counts in lots of 4 KiB and more, and a 32nd of the ceilin
         var r: Rig = try .init(.{ .server = under(.{ .octets = top, .shared = &shared }) });
         defer r.deinit();
         const e = r.server();
-        try connected(&r, 18);
+        // Not all at once: handshakes together may have an eighth of it.
+        for (0..6) |_| try connected(&r, 3);
         var parts: [17]quic.Connection.Beside = @splat(unread(4095));
         if (worth) {
             // Sixteen of 4 KiB are a 32nd, and the whole is that much above.

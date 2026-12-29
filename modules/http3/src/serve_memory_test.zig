@@ -51,7 +51,7 @@ fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
 }
 
 /// More than a connection that is over holds beside its handlers, and far less than one with bodies nobody has read.
-const connection_kept = 16_000;
+const connection_kept = 16_000 + h.extra;
 /// More than a handler that stands holds, of a request with a body: what it has for itself (`server.handlerOwn`), 4 KiB of the body
 /// that it may be reading, and the record of the request.
 const handler_kept = 36_000;
@@ -89,7 +89,7 @@ fn persist(c: *Client, address: quic.Address, comptime path: []const u8, len: us
 test "max_memory: slow clients cannot make the server hold more, others are served meanwhile, and afterwards all is as before" {
     const top = 8 * mib;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, options(top));
+    try h.begin(&s, h.steady, options(top));
     defer s.deinit();
     var c: Client = undefined;
     try c.init(s.address());
@@ -136,7 +136,7 @@ test "max_memory: of bodies that are collected the oldest stays and the others a
     var s: serve.Server = undefined;
     var o = options(8 * mib);
     o.http.max_body_bytes = 64 * mib; // of a connection
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var c: Client = undefined;
     try c.init(s.address());
@@ -240,7 +240,7 @@ fn fallSilent(comptime path: []const u8, deaf_after: usize) !void {
     var o = options(4 * mib);
     o.http.write_timeout = patience * second;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var relay: Relay = undefined;
     try relay.start(s.address().getPort(), deaf_after);
@@ -306,7 +306,8 @@ const long_head = [_]h.Field{
 
 /// `crowd` clients come while all is empty, then each asks for 99 pages, a few at a time, and takes no answer. Three honest uploads
 /// are under way meanwhile.
-fn manyWait(comptime crowd: usize, top: u64, call: Call) !void {
+fn manyWait(comptime crowd: usize, small: u64, call: Call) !void {
+    const top = small + (crowd + 3) * h.extra;
     const calls = try testing.allocator.alloc([100]Call, crowd);
     defer testing.allocator.free(calls);
     const bad = try testing.allocator.alloc(Visit, crowd);
@@ -316,7 +317,7 @@ fn manyWait(comptime crowd: usize, top: u64, call: Call) !void {
     var o = options(top);
     o.http.max_body_bytes = 64 * mib;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var c: Client = undefined;
     try c.init(s.address());
@@ -374,7 +375,7 @@ fn manyWait(comptime crowd: usize, top: u64, call: Call) !void {
 }
 
 test "max_memory: what a closed upload held is free although its handler has not returned, so no more are closed than have to be" {
-    const top = mib + mib / 2;
+    const top = mib + mib / 2 + 24 * h.extra;
     go_on.store(false, .release);
     defer go_on.store(true, .release);
     var bodies: [24][1]Call = @splat(@splat(.{ .fields = h.request("POST", "/hold"), .upload = 90_000, .go = false }));
@@ -387,7 +388,7 @@ test "max_memory: what a closed upload held is free although its handler has not
         }
     }.f;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer go_on.store(true, .release);
     var c: Client = undefined;
@@ -395,13 +396,17 @@ test "max_memory: what a closed upload held is free although its handler has not
     for (&all, &bodies) |*v, *x| v.* = .{ .client = &c, .remote = s.address(), .calls = x, .stay = true };
     defer for (&all) |*v| v.deinit();
     defer c.deinit();
-    // They come while all is empty, with the credit of that moment.
-    for (&all) |*v| try c.send(v);
-    try h.wait(&s, struct {
-        fn f(x: *serve.Server) bool {
-            return x.stats().connections == 24;
-        }
-    }.f);
+    // They come while next to nothing is held, with the credit of that moment. Six at a time: a handshake takes more than what is
+    // left of it, and all at once may be more than there is.
+    for ([_]usize{ 0, 6, 12, 18 }) |from| {
+        for (all[from..][0..6]) |*v| try c.send(v);
+        const Came = struct { s: *serve.Server, n: usize };
+        try h.wait(Came{ .s = &s, .n = from + 6 }, struct {
+            fn f(x: Came) bool {
+                return x.s.stats().connections == x.n;
+            }
+        }.f);
+    }
     try h.io.sleep(.fromMilliseconds(600), .awake);
     for (&all) |*v| c.change(v, {}, struct {
         fn f(_: void, x: *Visit) void {
@@ -409,10 +414,11 @@ test "max_memory: what a closed upload held is free although its handler has not
         }
     }.f);
     try h.io.sleep(.fromMilliseconds(1500), .awake);
-    // No handler has returned, and what each has for itself is not free. And nobody is closed for the last 32nd.
+    // No handler has returned, and what each has for itself is not free, nor its connection for a while. And nobody is closed for
+    // the last 32nd.
     const Kept = struct {
         fn to(x: serve.Stats) bool {
-            return x.transport.memory_held <= top + top / 32 + x.transport.memory_closed * 36_000;
+            return x.transport.memory_held <= top + top / 32 + x.transport.memory_closed * (handler_kept + h.extra);
         }
     };
     // On a slow machine they are still being taken and closed.
@@ -456,7 +462,7 @@ fn closedClients(comptime at_once: bool) !void {
         }
     }.f;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer go_on.store(true, .release);
     var c: Client = undefined;
@@ -576,7 +582,7 @@ test "max_memory: datagrams nobody reads keep to the ceiling, and nobody is clos
     o.http.connect_protocols = &.{"chat"};
     o.http.datagrams = .{ .queue = 2000, .octets = mib };
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer go_on.store(true, .release);
     var c: Client = undefined;
@@ -632,7 +638,7 @@ test "max_memory: beside an open event stream and an open WebSocket small reques
     o.http.websocket = true;
     o.handlers.per_connection = 4;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer go_on.store(true, .release);
     var c: Client = undefined;
@@ -698,7 +704,7 @@ test "a handler takes what the server reckons with, with a small response buffer
             }
         }.f;
         var s: serve.Server = undefined;
-        try h.begin(&s, testing.allocator, o);
+        try h.begin(&s, h.steady, o);
         defer s.deinit();
         defer go_on.store(true, .release);
         var c: Client = undefined;
@@ -767,7 +773,7 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
     const bad = try testing.allocator.alloc(Visit, crowd);
     defer testing.allocator.free(bad);
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, options(top));
+    try h.begin(&s, h.steady, options(top));
     defer s.deinit();
     var c: Client = undefined;
     try c.init(s.address());
@@ -859,7 +865,7 @@ fn untilRefused(top: u64, call: Call) !u64 {
     var s: serve.Server = undefined;
     var o = options(top);
     o.connections.max = 2000;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var some: [5]Client = undefined;
     for (&some) |*c| try c.init(s.address());
@@ -959,7 +965,7 @@ fn handlersHold(gone: bool) !void {
     var o = h.plain(busy, null);
     o.connections.max_memory = 4 * mib;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer hold.store(false, .monotonic);
     var c: Client = undefined;
@@ -1394,11 +1400,11 @@ test "a push longer than what may be left ready goes when nothing waits before i
 }
 
 test "max_memory: idle connections until new ones are refused, then each asks for a page and gets it whole" {
-    const top = 6 * mib;
+    const top = 6 * mib + 170 * h.extra;
     var s: serve.Server = undefined;
     var o = options(top);
     o.connections.max = 3000;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     var c: Client = undefined;
     try c.init(s.address());
@@ -1485,7 +1491,7 @@ test "max_memory: what a client left unread is free when it closes, while its ha
         }
     }.f;
     var s: serve.Server = undefined;
-    try h.begin(&s, testing.allocator, o);
+    try h.begin(&s, h.steady, o);
     defer s.deinit();
     defer go_on.store(true, .release);
     var c: Client = undefined;

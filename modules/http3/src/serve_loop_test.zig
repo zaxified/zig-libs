@@ -432,10 +432,12 @@ test "admission: accepted with a configuration of its own, bare, after a proof, 
     defer r.deinit();
     // `asked`: exactly for who is accepted at once, at the least for others. They are forgotten, and their first flight
     // has a second datagram, for the key share is large.
+    // What the client asks for first: AES only where the CPU has it.
+    const first = if (std.crypto.core.aes.has_hardware_support) "aes_128_gcm_sha256" else "chacha20_poly1305_sha256";
     const Case = struct { mode: Gate.Mode, text: ?[]const u8, asked: u32, proved: u32 };
     for ([_]Case{
         .{ .mode = .accept, .text = "localhost 0 aes_256_gcm_sha384 true", .asked = 1, .proved = 0 },
-        .{ .mode = .accept_bare, .text = "localhost 0 aes_128_gcm_sha256 false", .asked = 1, .proved = 0 },
+        .{ .mode = .accept_bare, .text = "localhost 0 " ++ first ++ " false", .asked = 1, .proved = 0 },
         .{ .mode = .prove, .text = "localhost 0 aes_256_gcm_sha384 true", .asked = 2, .proved = 1 },
         .{ .mode = .refuse, .text = null, .asked = 1, .proved = 0 },
     }) |case| {

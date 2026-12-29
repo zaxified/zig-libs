@@ -70,6 +70,40 @@ pub const Tickets = struct {
     }
 };
 
+/// `testing.allocator` for tests that measure what a server holds: as `std.heap.smp_allocator`, which servers run with, it makes no
+/// small block a large one in place. `testing.allocator` does so when it is the last in its bucket, and its buckets are 64 KiB on
+/// aarch64 and 8 KiB on x86: an arena that grew that way takes twice as much for its next block, now and then.
+pub const steady: Allocator = .{ .ptr = undefined, .vtable = &.{
+    .alloc = struct {
+        fn f(_: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return testing.allocator.rawAlloc(n, a, ra);
+        }
+    }.f,
+    .resize = struct {
+        fn f(_: *anyopaque, mem: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+            return !grows(mem.len, n) and testing.allocator.rawResize(mem, a, n, ra);
+        }
+    }.f,
+    .remap = struct {
+        fn f(_: *anyopaque, mem: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            return if (grows(mem.len, n)) null else testing.allocator.rawRemap(mem, a, n, ra);
+        }
+    }.f,
+    .free = struct {
+        fn f(_: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+            testing.allocator.rawFree(mem, a, ra);
+        }
+    }.f,
+} };
+
+fn grows(from: usize, to: usize) bool {
+    return from <= 4096 and to > 4096;
+}
+
+/// What a connection has more than with AES of the CPU: std's portable AES keeps some 3 KiB for each key. Ceilings in tests are for
+/// so many connections of the small kind, and get this for each beside.
+pub const extra = @max(@sizeOf(quic.Connection), 8 << 10) - (8 << 10);
+
 /// `init`, `start` and the address; a skip where there is no loopback.
 pub fn begin(s: *serve.Server, gpa: Allocator, options: serve.Options) !void {
     s.init(gpa, io, options) catch |err| return switch (err) {

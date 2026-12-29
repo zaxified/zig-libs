@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Tests: what a server holds is measured over an allocator that makes no small block a large one in place (`serve_harness.steady`), as `std.heap.smp_allocator`; `std.testing.allocator` does so on aarch64 now and then, and a handler took 22 to 54 KB. Ceilings grow with the size of a connection, which is larger without AES of the CPU. The sweep of a client's datagram options is skipped without TLS (`-Dprofile=small`), where it did not compile.
+
 - **2026-12-28** — **Fix (server, `connections.max_memory`, not yet released): the buffer of a request body doubled whatever was free,** so one piece of an upload could add 512 KiB at once, and the ceiling was passed by up to 20 % by clients that uploaded near `max_body_bytes`. It grows by a quarter of the
   allowance now, and by an eighth of itself at least. Without `max_memory` it doubles as before.
 - **2026-12-28** — Tests: a storm (`serve_storm_test`, `HTTP3_STORM=<ms>`), clients that do everything at once against a ceiling. SPEC says how far they pass it, and why.
