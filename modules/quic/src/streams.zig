@@ -17,6 +17,7 @@ const TransportError = @import("error_code.zig").TransportError;
 const Pool = @import("pool.zig").Pool;
 const recv_buffer = @import("recv_buffer.zig");
 const send_buffer = @import("send_buffer.zig");
+const ReadyHeap = @import("ready_heap.zig").ReadyHeap;
 const RecvBuffer = recv_buffer.RecvBuffer;
 const SendBuffer = send_buffer.SendBuffer;
 
@@ -226,8 +227,10 @@ pub const Stream = struct {
     reset_code: u64 = 0,
     /// The code of our STOP_SENDING, or of the peer's RESET_STREAM.
     recv_code: u64 = 0,
-    /// In a list of the scheduler.
+    /// In a list of the scheduler, or in the heap of its level's sequential streams.
     sched: Link = .{},
+    /// In that heap: the first of the streams under this one.
+    sched_child: ?*Stream = null,
     ctl: Link = .{},
     ev_next: ?*Stream = null,
 };
@@ -261,13 +264,17 @@ fn List(comptime field: []const u8) type {
     };
 }
 
+fn lowerId(a: *const Stream, b: *const Stream) bool {
+    return a.id < b.id;
+}
+
 /// One urgency of the scheduler.
 const Level = struct {
     /// Served first and in turn, whatever the connection's credit.
     resend: List("sched") = .{},
     incremental: List("sched") = .{},
-    /// Lowest id first.
-    sequential: List("sched") = .{},
+    /// Lowest id first. A heap, not a list: the peer chooses the order in which streams become ready.
+    sequential: ReadyHeap(Stream, lowerId) = .{},
     incremental_len: u32 = 0,
     /// Incremental frames since the last sequential one.
     since_sequential: u32 = 0,
@@ -667,12 +674,7 @@ pub const Streams = struct {
                     if (f.incremental) {
                         l.incremental.append(st);
                         l.incremental_len += 1;
-                    } else {
-                        // New streams have the highest ids: search from the back.
-                        var at = l.sequential.tail;
-                        while (at) |a| : (at = a.sched.prev) if (a.id < st.id) break;
-                        l.sequential.insertAfter(at, st);
-                    }
+                    } else l.sequential.insert(st);
                     s.ready |= bit;
                 },
             }

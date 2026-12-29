@@ -805,6 +805,26 @@ test "priorities: a change moves a waiting stream, a sequential stream that gets
     try testing.expectEqual(@as(u8, 0), s.ready);
 }
 
+test "priorities: sequential streams go out by id whatever order made them ready, and when some leave between" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    var id: [7]StreamId = undefined;
+    for (&id) |*i| i.* = try s.openStream(.bidi); // 0 4 8 12 16 20 24
+    // High ones first and the lowest last: in the heap streams hang under streams.
+    for ([_]usize{ 5, 2, 6, 3, 1, 4, 0 }) |i| _ = try s.write(id[i], "dd");
+    // One with streams under it leaves for another urgency; one goes to the incremental list and comes back.
+    s.setPriority(id[2], .{ .urgency = 1 });
+    s.setPriority(id[5], .{ .incremental = true });
+    s.setPriority(id[5], .{});
+    var p: Sent = .{};
+    try p.write(s, 400);
+    var got: [8]u62 = undefined;
+    try testing.expectEqualSlices(u62, &.{ 8, 0, 4, 12, 16, 20, 24 }, ids(&p, &got));
+    try testing.expectEqual(@as(u8, 0), s.ready);
+}
+
 test "tiny frames: a packet ends at 64 frames, not for lack of memory" {
     var o: One = undefined;
     o.init(testing.allocator, .client, .{});
@@ -989,14 +1009,14 @@ fn live(a: *const std.testing.FailingAllocator) usize {
     return a.allocated_bytes - a.freed_bytes;
 }
 
-test "memory: a stream is at most 256 octets of state" {
+test "memory: a stream is at most 264 octets of state" {
     var count = std.testing.FailingAllocator.init(testing.allocator, .{});
     var o: One = undefined;
     o.init(count.allocator(), .client, .{});
     defer o.deinit();
     const n = 1000;
     for (0..n) |_| _ = try o.s.openStream(.bidi);
-    try testing.expect(live(&count) <= n * 256);
+    try testing.expect(live(&count) <= n * 264);
     try testing.expectEqual(@as(usize, 0), o.pool.used);
     // A peer's stream costs nothing until it is touched.
     const before = live(&count);
@@ -1015,7 +1035,7 @@ test "memory of the whole connection: one octet at every chunk boundary of the w
     }
     try testing.expectEqual(@as(usize, 512), o.pool.used);
     // Per stream: the chunk list at 16 octets an entry, blocks of ranges, and the state.
-    try testing.expect(live(&count) <= window + 4 * (128 * 16 + 3 * 1032 + 256) + 1024);
+    try testing.expect(live(&count) <= window + 4 * (128 * 16 + 3 * 1032 + 264) + 1024);
     // The connection closes: everything goes back, the pool keeps its cap of chunks.
     o.s.deinit();
     try testing.expectEqual(@as(usize, 0), o.pool.used);
@@ -1034,7 +1054,7 @@ test "memory of the whole connection: an octet on each of the 100 streams, far i
     for (0..100) |k| try ok(&o.s, data(@intCast(4 * k), 10_000, "x", false));
     try testing.expectEqual(@as(usize, 100), o.pool.used);
     // One chunk, one chunk entry, one block of ranges and the state for each.
-    try testing.expect(live(&count) <= 100 * (2048 + 2 * 16 + 1032 + 16 * 8 + 64 + 256) + 2048);
+    try testing.expect(live(&count) <= 100 * (2048 + 2 * 16 + 1032 + 16 * 8 + 64 + 264) + 2048);
 }
 
 test "memory of the whole connection: 1000 gaps on each of the 100 streams" {
@@ -1047,7 +1067,7 @@ test "memory of the whole connection: 1000 gaps on each of the 100 streams" {
     }
     // 100 000 octets of data cost one chunk and 17 KiB of ranges per stream.
     try testing.expectEqual(@as(usize, 100), o.pool.used);
-    try testing.expect(live(&count) <= 100 * (2048 + 17 * 1032 + 32 * 8 + 2 * 16 + 256) + 1024);
+    try testing.expect(live(&count) <= 100 * (2048 + 17 * 1032 + 32 * 8 + 2 * 16 + 264) + 1024);
 }
 
 test "buffers are wiped before they are reused" {
