@@ -46,6 +46,9 @@ const End = struct {
     table_peak: usize = 0,
     ring_peak: usize = 0,
     probe_events: usize = 0,
+    /// What the sender itself learnt of its spurious losses: packets, and windows taken back.
+    late: usize = 0,
+    undone: usize = 0,
     violation: bool = false,
 
     fn deinit(e: *End, gpa: std.mem.Allocator) void {
@@ -71,6 +74,9 @@ const Setup = struct {
     seconds: u64 = 20,
     measure_from_us: u64 = 0,
     seed: u64 = 1,
+    /// `Options.undo_spurious` and `Options.adapt_reordering` of every end.
+    undo: bool = true,
+    adapt: bool = true,
 };
 
 const World = struct {
@@ -92,7 +98,7 @@ const World = struct {
             f.* = .{ .ends = undefined, .fixed_window = s.fixed_window };
             for (&f.ends, 0..) |*e, side| {
                 e.* = .{
-                    .r = .init(.{ .side = if (side == 0) .client else .server, .seed = @splat(@intCast(s.seed + i)), .algorithm = algorithm }),
+                    .r = .init(.{ .side = if (side == 0) .client else .server, .seed = @splat(@intCast(s.seed + i)), .algorithm = algorithm, .undo_spurious = s.undo, .adapt_reordering = s.adapt }),
                     .l = .{ .gpa = gpa },
                     .sender = side == 0,
                     .starts_us = if (i == 0) 0 else s.second_starts_us,
@@ -159,7 +165,9 @@ const World = struct {
                 const rest = a.bytes[@sizeOf(Header)..];
                 if (rest.len > 0 and rest[0] != 0) {
                     const parsed = try frame.parse(rest);
-                    _ = try e.r.ackReceived(w.gpa, now, .application, &parsed.frame.ack, &e.l);
+                    const out = try e.r.ackReceived(w.gpa, now, .application, &parsed.frame.ack, &e.l);
+                    e.late += out.spurious;
+                    e.undone += @intFromBool(out.undone);
                 }
             },
             .duplicate => e.duplicates += 1,
@@ -257,10 +265,9 @@ const World = struct {
         for (w.flows, 0..) |*f, i| {
             const a = &f.ends[0];
             const b = &f.ends[1];
-            std.debug.print("[{t} {d} %, sent {d}, lost {d}, spurious {d}, received {d}, dup {d}, too old {d}, ack {d} octets, table {d}/{d}, probes {d}, acks {d}] ", .{
-                a.r.algorithm, if (w.n.profile.up.rate != null) w.utilization(i) else 0, a.l.fates.items.len, a.l.count(.lost), w.spurious(i),
-                b.received,    b.duplicates,                                             b.too_old,           b.longest_ack,    a.table_peak,
-                a.ring_peak,   a.probe_events,                                           b.acks_sent,
+            std.debug.print("[{t} {d} %, sent {d}, lost {d}, spurious {d} (seen {d}, undone {d}, threshold {d}), received {d}, dup {d}, too old {d}, ack {d} octets, table {d}/{d}, probes {d}, acks {d}] ", .{
+                a.r.algorithm, if (w.n.profile.up.rate != null) w.utilization(i) else 0, a.l.fates.items.len, a.l.count(.lost), w.spurious(i), a.late,      a.undone,       a.r.current.reorder,
+                b.received,    b.duplicates,                                             b.too_old,           b.longest_ack,    a.table_peak,  a.ring_peak, a.probe_events, b.acks_sent,
             });
         }
         std.debug.print("queue peak {d}, mean {d}; dropped {d}, marked {d}\n", .{ w.queue_peak, w.queue_sum / @max(1, w.queue_seen), w.n.stats.drops(.queue), w.n.stats.marked });
@@ -293,6 +300,38 @@ test "bottleneck: NewReno and CUBIC fill the link and leave the queue in peace" 
             try testing.expect(w.n.stats.drops(.queue) * 50 < w.flows[0].ends[0].l.fates.items.len);
             try testing.expectEqual(@as(usize, 0), w.spurious(0));
         }
+    }
+}
+
+test "bottleneck: packets that are only late cost no window once the path is known" {
+    // One packet in a hundred is up to 8 ms late, which at 10 Mbit/s is up to 8 packets behind: more than the
+    // packet threshold begins with, less than the time threshold of a 40 ms path waits.
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        var used: [2]u64 = undefined;
+        var given_up: [2]usize = undefined;
+        for ([_]bool{ false, true }, &used, &given_up) |on, *u, *g| {
+            const profile = link(.{ .queue_limit = 42, .reorder_pm = 10, .reorder_us = 8_000 });
+            const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{algorithm}, .seconds = 30, .measure_from_us = 2 * sec, .undo = on, .adapt = on });
+            defer w.deinit();
+            try w.run();
+            w.say(if (on) "late packets, undo and a threshold that rises" else "late packets, the RFC's constants");
+            u.* = w.utilization(0);
+            g.* = w.spurious(0);
+            const a = &w.flows[0].ends[0];
+            // Every one of them is seen for what it was; and nothing but the queue's overflow is a true loss.
+            try testing.expectEqual(w.spurious(0), a.late);
+            if (on) {
+                try testing.expect(a.undone * 10 >= a.late * 6);
+                try testing.expect(a.r.current.reorder > 3 and a.r.current.reorder <= 12);
+            } else {
+                try testing.expectEqual(a.l.count(.lost), w.spurious(0));
+            }
+        }
+        // Measured 2026-12-29: 35 and 37 % of the link with the RFC's constants, each late packet a reduction;
+        // 99 and 100 % with the two answers, and a fifth to a third of the spurious losses.
+        try testing.expect(used[0] <= 60);
+        try testing.expect(used[1] >= 90);
+        try testing.expect(given_up[1] * 2 <= given_up[0]);
     }
 }
 
@@ -353,7 +392,8 @@ test "bottleneck: two flows share within a factor of two, also when one comes la
 test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
     // 5243 packets in flight on 100 ms: 500 Mbit/s. No queue; the controller is held at the window,
     // which no real one would keep at such a loss, so that every bound sees the worst.
-    const Case = struct { name: []const u8, up: net.Link, blackouts: []const net.Window = &.{}, spurious_pm: u64 };
+    // `spurious_pm`: with the packet threshold fixed at 3 (null: not run, it says nothing more), and with one that rises.
+    const Case = struct { name: []const u8, up: net.Link, blackouts: []const net.Window = &.{}, spurious_pm: [2]?u64 };
     const base: net.Link = .{ .delay_us = 50_000, .loss_pm = 50 };
     var jittery = base;
     jittery.reorder_pm = 20;
@@ -362,12 +402,16 @@ test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
     wild.reorder_pm = 50;
     wild.reorder_us = 60_000;
     for ([_]Case{
-        .{ .name = "in order", .up = base, .spurious_pm = 0 },
-        .{ .name = "2 % late by up to 3 ms", .up = jittery, .spurious_pm = 25 },
-        .{ .name = "5 % late by up to 60 ms", .up = wild, .spurious_pm = 60 },
-    }) |c| {
+        .{ .name = "in order", .up = base, .spurious_pm = .{ null, 0 } },
+        // Measured 2026-12-29: 17.4 per mille of what was sent with the threshold fixed, 5.3 with one that rises
+        // (to its cap: 3 ms are 156 packets here).
+        .{ .name = "2 % late by up to 3 ms", .up = jittery, .spurious_pm = .{ 25, 8 } },
+        // 41.5: so late a packet is given up by the clock, whatever the packet threshold.
+        .{ .name = "5 % late by up to 60 ms", .up = wild, .spurious_pm = .{ null, 60 } },
+    }) |c| for ([_]bool{ false, true }, c.spurious_pm) |adapt, bound| {
+        const spurious_pm = bound orelse continue;
         const profile: net.Profile = .{ .name = c.name, .up = c.up, .down = .{ .delay_us = 50_000, .loss_pm = 50 }, .blackouts = c.blackouts };
-        const w: *World = try .init(testing.allocator, &profile, .{ .fixed_window = 6 << 20, .seconds = 2 });
+        const w: *World = try .init(testing.allocator, &profile, .{ .fixed_window = 6 << 20, .seconds = 2, .adapt = adapt });
         defer w.deinit();
         try w.run();
         w.say(c.name);
@@ -378,10 +422,12 @@ test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
         try testing.expect(b.received > sent * 85 / 100 - 5300);
         try testing.expect(sent > 15 * 5000);
         // Nothing that was received stays unacknowledged except what overtaking explains.
-        try testing.expect(w.spurious(0) * 1000 <= sent * c.spurious_pm);
+        try testing.expect(w.spurious(0) * 1000 <= sent * spurious_pm);
+        // The sender never counts a loss as spurious that was none.
+        try testing.expect(a.late <= w.spurious(0));
         try testing.expectEqual(@as(usize, 0), b.too_old);
         // The table holds the window and no more.
         try testing.expect(a.table_peak <= 5243 + 700);
         try testing.expect(a.ring_peak <= 8192);
-    }
+    };
 }

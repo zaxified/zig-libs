@@ -319,6 +319,12 @@ pub const Stats = struct {
     packets_sent: u64 = 0,
     /// Packets that were lost, by the verdict of recovery.
     packets_lost: u64 = 0,
+    /// Among them: acknowledged after all, so they had arrived. As far as recovery saw it: 0-RTT and 1-RTT
+    /// packets among the last four runs given up.
+    packets_lost_spurious: u64 = 0,
+    /// Reductions of the window that were taken back, because every packet given up for them had arrived
+    /// (RFC 9438 §4.9.2).
+    reductions_undone: u64 = 0,
     /// Datagrams from an address that is not the peer's: at a client all of them, at a server those with
     /// nothing in them that the peer had made.
     dropped_address: u64 = 0,

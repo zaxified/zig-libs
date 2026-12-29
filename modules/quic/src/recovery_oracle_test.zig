@@ -442,7 +442,8 @@ const Trace = struct {
 
     fn init(gpa: std.mem.Allocator, rand: std.Random, side: @import("types.zig").Side, cov: *Coverage) !Trace {
         var t: Trace = .{
-            .s = .init(gpa, .{ .side = side, .seed = @splat(3), .algorithm = .new_reno }),
+            // DIFFERS when left on: the appendices neither take a reduction back nor raise kPacketThreshold.
+            .s = .init(gpa, .{ .side = side, .seed = @splat(3), .algorithm = .new_reno, .undo_spurious = false, .adapt_reordering = false }),
             .o = .{ .gpa = gpa, .is_server = side == .server },
             .rand = rand,
             .cov = cov,

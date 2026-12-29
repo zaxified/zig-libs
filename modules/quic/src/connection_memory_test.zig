@@ -38,7 +38,8 @@ const Budget = if (soft_aes and @sizeOf(usize) == 8)
 else if (soft_aes)
     struct { idle: usize = 17 * 1024, half_open: usize = 68 * 1024 }
 else
-    struct { idle: usize = 8 * 1024, half_open: usize = 36 * 1024 };
+    // 8 KiB and 256 octets: the 192 that recognising a spurious loss takes (2026-12-29) did not fit under 8 KiB.
+    struct { idle: usize = 8 * 1024 + 256, half_open: usize = 36 * 1024 };
 
 test "conn: memory of an idle connection, and of a server in the middle of a handshake" {
     const budget: Budget = .{};

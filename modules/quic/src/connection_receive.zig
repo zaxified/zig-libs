@@ -407,10 +407,12 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
     switch (f.*) {
         .padding, .ping => {},
         .ack => |*a| {
-            _ = c.recovery.ackReceived(c.gpa, c.now, level.space(), a, &Connection.Settled{ .c = c }) catch |err| return c.fail(switch (err) {
+            const out = c.recovery.ackReceived(c.gpa, c.now, level.space(), a, &Connection.Settled{ .c = c }) catch |err| return c.fail(switch (err) {
                 error.ProtocolViolation => .protocol_violation,
                 error.OutOfMemory => .internal_error,
             }, frame_type);
+            c.stats.packets_lost_spurious += out.spurious;
+            c.stats.reductions_undone += @intFromBool(out.undone);
             mtu.settle(c, 0);
         },
         .crypto => |x| onCrypto(c, level, x.offset, x.data),

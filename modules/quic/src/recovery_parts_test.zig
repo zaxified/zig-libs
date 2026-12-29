@@ -832,3 +832,114 @@ test "sent-packet table: room that is there is not asked for again" {
     try t.reserve(failing.allocator(), 32);
     try testing.expectError(error.OutOfMemory, t.reserve(failing.allocator(), 33));
 }
+
+/// A path after one reduction and forty acknowledgements, so that every field of its controller holds something.
+fn seasoned(algorithm: congestion.Algorithm) recovery_path.Path {
+    var p: recovery_path.Path = .init(algorithm, 1200, 50 * ms);
+    _ = p.congestionEvent(1000 * ms, 990 * ms);
+    for (0..40) |i| {
+        const now = (1100 + 10 * i) * ms;
+        p.congestion.onAcked(&.{ .now = now, .octets = 12_000, .sent = now - 50 * ms, .newest_sent = now - 50 * ms, .last_sent = now, .rtt = 50 * ms, .smoothed_rtt = 50 * ms, .idle = false, .max_datagram = 1200 });
+    }
+    return p;
+}
+
+/// Everything a reduction changes is as it was. What the divisions left over is not part of it.
+fn expectWindowAs(want: congestion.Controller, got: congestion.Controller) !void {
+    try testing.expectEqual(want.window(), got.window());
+    try testing.expectEqual(want.threshold(), got.threshold());
+    switch (want) {
+        .new_reno => {},
+        .cubic => |w| {
+            const g = got.cubic;
+            try testing.expectEqual(w.prior, g.prior);
+            try testing.expectEqual(w.max, g.max);
+            try testing.expectEqual(w.k, g.k);
+            try testing.expectEqual(w.estimate, g.estimate);
+            try testing.expectEqual(w.epoch, g.epoch);
+            try testing.expectEqual(w.paused, g.paused);
+        },
+    }
+}
+
+test "undo: a reduction for loss is taken back when all packets of its period came through, not before" {
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        var p = seasoned(algorithm);
+        var undo: ?recovery_path.Path.Undo = null;
+        const before = p.congestion;
+        const start = p.recovery_start;
+        if (algorithm == .cubic) {
+            // The test would say little with these at their defaults.
+            try testing.expect(before.cubic.prior != 0 and before.cubic.k != 0 and before.cubic.epoch != null);
+        }
+
+        try testing.expect(p.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 3));
+        const reduced = p.congestion.window();
+        try testing.expect(reduced < before.window());
+        try testing.expectEqual(@as(?u64, 2000 * ms), p.recovery_start);
+        // One more of the same period: no second reduction, one more packet to wait for.
+        try testing.expect(!p.lossEvent(&undo, 2010 * ms, 1995 * ms, 53, 1));
+        try testing.expectEqual(reduced, p.congestion.window());
+        try testing.expectEqual(@as(u32, 4), undo.?.lost);
+
+        // Numbers below the first belong to an earlier reduction.
+        try testing.expect(!p.lossTakenBack(&undo, 40, 5));
+        try testing.expect(!p.lossTakenBack(&undo, 40, 10));
+        try testing.expectEqual(@as(u32, 0), undo.?.spurious);
+        // 48 to 51: two of them count.
+        try testing.expect(!p.lossTakenBack(&undo, 48, 4));
+        try testing.expectEqual(@as(u32, 2), undo.?.spurious);
+        try testing.expectEqual(reduced, p.congestion.window());
+        try testing.expectEqual(@as(?u64, 2000 * ms), p.recovery_start);
+        // The last two.
+        try testing.expect(p.lossTakenBack(&undo, 52, 2));
+        try expectWindowAs(before, p.congestion);
+        try testing.expectEqual(start, p.recovery_start);
+        try testing.expectEqual(@as(?recovery_path.Path.Undo, null), undo);
+        // Nothing is left to take back.
+        try testing.expect(!p.lossTakenBack(&undo, 52, 2));
+    }
+}
+
+test "undo: not when the window has grown to the old one meanwhile; persistent congestion makes the path a new one" {
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        // What is now is kept (RFC 9438 §4.9.2).
+        var p = seasoned(algorithm);
+        var undo: ?recovery_path.Path.Undo = null;
+        const saved = p.congestion.window();
+        try testing.expect(p.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
+        switch (p.congestion) {
+            inline else => |*c| c.window = saved,
+        }
+        const grown = p.congestion;
+        try testing.expect(!p.lossTakenBack(&undo, 50, 1));
+        try testing.expectEqualDeep(grown, p.congestion);
+        try testing.expectEqual(@as(?u64, 2000 * ms), p.recovery_start);
+        try testing.expectEqual(@as(?recovery_path.Path.Undo, null), undo);
+
+        p.reordered(9);
+        try testing.expectEqual(@as(u16, 10), p.reorder);
+        p.persistentCongestion();
+        try testing.expectEqual(@as(u16, 3), p.reorder);
+    }
+}
+
+test "reordering: the packet threshold of a path only rises, from 3 to 128" {
+    var p: recovery_path.Path = .init(.cubic, 1200, 50 * ms);
+    try testing.expectEqual(@as(u16, 3), p.reorder);
+    // Two behind was within the threshold all along.
+    p.reordered(2);
+    try testing.expectEqual(@as(u16, 3), p.reorder);
+    p.reordered(3);
+    try testing.expectEqual(@as(u16, 4), p.reorder);
+    p.reordered(1);
+    try testing.expectEqual(@as(u16, 4), p.reorder);
+    p.reordered(126);
+    try testing.expectEqual(@as(u16, 127), p.reorder);
+    p.reordered(127);
+    try testing.expectEqual(@as(u16, 128), p.reorder);
+    p.reordered(5000);
+    try testing.expectEqual(@as(u16, 128), p.reorder);
+    p.reordered(std.math.maxInt(u64));
+    try testing.expectEqual(@as(u16, 128), p.reorder);
+}

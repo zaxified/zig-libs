@@ -125,6 +125,29 @@ pub const Path = struct {
     held_back: ?Instant = null,
     last_sent: Instant = 0,
     max_datagram: u16,
+    /// The packet threshold of this path (RFC 9002 §6.1.1): so many packets sent later must be acknowledged
+    /// before one counts as lost by its number. `Recovery` raises it when a loss proves spurious.
+    reorder: u16 = packet_threshold,
+
+    /// RFC 9002 §6.1.1, kPacketThreshold: where every path begins, and never less.
+    pub const packet_threshold = 3;
+    /// Where `reorder` stops growing. The time threshold gives up a packet 1/8 of a round trip after its
+    /// acknowledgement was due whatever this says, so a high value delays a retransmission by that much at
+    /// most; what it bounds is the work of an ACK, which walks over this many entries.
+    pub const max_packet_threshold = 128;
+
+    /// A reduction for loss, and what it would take to know that it was for nothing: every packet given up
+    /// in its recovery period acknowledged after all (RFC 9438 §4.9.2, "all of them"). Whoever holds one for
+    /// a path drops it when anything else reduces that path's window or ends the period.
+    pub const Undo = struct {
+        saved: congestion.Saved,
+        /// `recovery_start` before it.
+        recovery_start: ?Instant,
+        /// The lowest number among the packets given up; lower ones belong to an earlier reduction.
+        first: u64,
+        lost: u32,
+        spurious: u32 = 0,
+    };
 
     pub fn init(algorithm: congestion.Algorithm, max_datagram: u16, initial_rtt: u64) Path {
         var p: Path = .{
@@ -181,10 +204,44 @@ pub const Path = struct {
         return true;
     }
 
+    /// As `congestionEvent`, for `count` packets given up as lost, the newest of them sent at `sent` and
+    /// `first` the lowest number: a reduction made here is remembered in `undo`, for `lossTakenBack`.
+    pub fn lossEvent(p: *Path, undo: *?Undo, now: Instant, sent: Instant, first: u64, count: u32) bool {
+        if (p.inRecovery(sent)) {
+            // One more loss of the period that is under way.
+            if (undo.*) |*u| u.lost +|= count;
+            return false;
+        }
+        undo.* = .{ .saved = p.congestion.save(), .recovery_start = p.recovery_start, .first = first, .lost = count };
+        p.recovery_start = now;
+        p.congestion.onCongestion(p.max_datagram);
+        return true;
+    }
+
+    /// `count` packets from `first` on, given up before, were acknowledged after all. True: they were the last
+    /// of their recovery period, so the reduction is taken back and the period has not been (RFC 9438 §4.9.2).
+    pub fn lossTakenBack(p: *Path, undo: *?Undo, first: u64, count: u32) bool {
+        const u = &(undo.* orelse return false);
+        if (first +| count <= u.first) return false;
+        u.spurious +|= @intCast(@min(count, first + count - u.first));
+        if (u.spurious < u.lost) return false;
+        defer undo.* = null;
+        if (!p.congestion.restore(&u.saved)) return false;
+        p.recovery_start = u.recovery_start;
+        return true;
+    }
+
+    /// A packet given up `distance` numbers below the largest acknowledged came through after all: one that far
+    /// behind is waited for from now on.
+    pub fn reordered(p: *Path, distance: u64) void {
+        p.reorder = @intCast(@max(p.reorder, @min(distance +| 1, max_packet_threshold)));
+    }
+
     pub fn persistentCongestion(p: *Path) void {
         p.congestion.onPersistentCongestion(p.max_datagram);
         p.recovery_start = null;
         // §5.2: the path is another one now.
         p.rtt.min = p.rtt.latest;
+        p.reorder = packet_threshold;
     }
 };

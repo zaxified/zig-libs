@@ -346,6 +346,12 @@ connection, never derived from anything on the wire and not reused for tokens or
 acknowledge packets it has not seen. `r.probeTimeout()` is the PTO with `max_ack_delay`, for close, idle timeout and
 key update.
 
+A packet reported lost that is acknowledged after all is counted in what `ackReceived` returns (`spurious`), and
+the handler hears nothing more of it. By default the window reduction such packets caused is taken back when all
+of them arrived (`undone`), and the path's packet threshold rises so that the next one that late is waited for
+(`Options.undo_spurious`, `Options.adapt_reordering`); a connection counts both in `Stats.packets_lost_spurious`
+and `Stats.reductions_undone`.
+
 ## Tests and tools
 
 `scripts/modtest quic`; `QUIC_FUZZ=<runs>` for the fuzz driver; `QUIC_CONN_SEEDS=<n>` for more seeds of two
