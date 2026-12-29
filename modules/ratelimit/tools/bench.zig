@@ -29,8 +29,10 @@
 //! is the WORST ratio. Arguments filter workloads.
 //!
 //! "Fastest in the field": `tools/rust_fast_bench` (governor 0.10.4, GCRA,
-//! feature `no_std`: a direct limiter, and the keyed HashMap store behind a
-//! spinlock -- governor keeps every key forever: no cap, no LRU-like
+//! built as its defaults build it, features `std` + `dashmap`: a direct
+//! limiter, and for `keyed` the faster of its two keyed stores, std's HashMap
+//! behind a mutex and DashMap, both hashing with SipHash-1-3 under a random
+//! key as ours does -- governor keeps every key forever: no cap, no LRU-like
 //! eviction, no idle expiry) is timed the same way over the same sequence,
 //! with the clock injected through its `Clock` trait. GCRA admits what a
 //! token bucket of the same rate and burst admits, so its count must agree

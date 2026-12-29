@@ -2,17 +2,27 @@
 
 //! "Fastest in the field" side of `zig build bench-ratelimit`
 //! (modules/ratelimit/tools/bench.zig): times governor 0.10.4 (GCRA, pinned in
-//! Cargo.toml, no default features) over the request sequence the Zig program
+//! Cargo.toml, built the way its defaults build the measured path: features
+//! `std` and `dashmap`) over the request sequence the Zig program
 //! writes into the directory given as the first argument, for the one workload
 //! named by the second, through its public API only. Prints one line: name,
 //! ns/op, result count (tab-separated). One op = the whole sequence once.
 //!
 //!   bucket  one direct `RateLimiter`, `check()` at each step's time
-//!   keyed   one keyed `RateLimiter` over its HashMap store (a spinlock around
-//!           a hashbrown HashMap with its default foldhash), `check_key` --
-//!           governor keeps every key forever (no cap, no LRU, no idle
-//!           expiry unless the caller runs `retain_recent`); this module's
-//!           Limiter does all three per call.
+//!   keyed   one keyed `RateLimiter`, `check_key`, over each of the two
+//!           stores the default build has, the faster one reported: the
+//!           HashMap store (std's HashMap behind a parking_lot mutex, the
+//!           shape of this module's Limiter) and the DashMap store (what
+//!           `RateLimiter::keyed` picks). Both hash with std's RandomState,
+//!           SipHash-1-3 under a random key, as this module does. governor
+//!           keeps every key forever (no cap, no LRU, no idle expiry unless
+//!           the caller runs `retain_recent`); this module's Limiter does
+//!           all three per call.
+//!   keyed_hashmap, keyed_dashmap   one store alone, for a look by hand.
+//!
+//! Until 2026-12-29 the crate was built with `no_std`, where its HashMap
+//! store is hashbrown's with foldhash behind a spinlock: a build its users
+//! have to ask for, and a hash that does not promise what SipHash does.
 //!
 //! The clock is injected like the Zig side's `allowAt(now)`: a `Clock` whose
 //! `now()` reads a plain cell the loop sets, so neither side pays for a clock
@@ -102,7 +112,7 @@ fn main() {
     let bucket_burst: u32 = cfg[1].parse().unwrap();
     let keyed_rate: f64 = cfg[2].parse().unwrap();
     let keyed_burst: u32 = cfg[3].parse().unwrap();
-    eprintln!("governor 0.10.4 (GCRA; feature no_std: hashbrown HashMap store behind spinning_top)");
+    eprintln!("governor 0.10.4 (GCRA; features std + dashmap: std RandomState, SipHash-1-3)");
 
     let now = Rc::new(Cell::new(1_000_000_000_000u64));
     let clock = CellClock(now.clone());
@@ -123,20 +133,38 @@ fn main() {
                 n
             })
         }
-        "keyed" => {
-            let lim = RateLimiter::hashmap_with_clock(quota(keyed_rate, keyed_burst), clock);
-            time_it(|| {
-                pass += 1;
-                let base = 1_000_000_000_000 + pass * 1_000_000_000;
-                let mut n = 0;
-                for (&i, &a) in idx.iter().zip(&at) {
-                    now.set(base + a);
-                    if lim.check_key(&keys[i]).is_ok() {
-                        n += 1;
-                    }
+        "keyed" | "keyed_hashmap" | "keyed_dashmap" => {
+            // One store, timed over the whole sequence.
+            macro_rules! run {
+                ($lim:expr) => {{
+                    let lim = $lim;
+                    time_it(|| {
+                        pass += 1;
+                        let base = 1_000_000_000_000 + pass * 1_000_000_000;
+                        let mut n = 0;
+                        for (&i, &a) in idx.iter().zip(&at) {
+                            now.set(base + a);
+                            if lim.check_key(&keys[i]).is_ok() {
+                                n += 1;
+                            }
+                        }
+                        n
+                    })
+                }};
+            }
+            let q = quota(keyed_rate, keyed_burst);
+            let hashmap = if name != "keyed_dashmap" { Some(run!(RateLimiter::hashmap_with_clock(q, clock.clone()))) } else { None };
+            let dashmap = if name != "keyed_hashmap" { Some(run!(RateLimiter::dashmap_with_clock(q, clock.clone()))) } else { None };
+            match (hashmap, dashmap) {
+                (Some(h), Some(d)) => {
+                    assert_eq!(h.1, d.1, "the two stores admit different counts");
+                    eprintln!("keyed: HashMap store {:.1} ns, DashMap store {:.1} ns", h.0, d.0);
+                    if h.0 <= d.0 { h } else { d }
                 }
-                n
-            })
+                (Some(h), None) => h,
+                (None, Some(d)) => d,
+                (None, None) => unreachable!(),
+            }
         }
         _ => {
             eprintln!("unknown workload {name}");

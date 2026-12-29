@@ -6,13 +6,14 @@ publish = false
 
 # "Fastest in the field" side of `zig build bench-ratelimit`
 # (modules/ratelimit/tools/bench.zig): governor's GCRA limiter, pinned exactly,
-# without default features, with `no_std` (hashbrown + foldhash) -- a direct
-# limiter and the keyed HashMap store
-# behind its spinlock (`spinning_top`), the same shape as this module's
-# Limiter; the clock is a plain cell behind governor's `Clock` trait, injected
-# like ours (see src/main.rs).
+# built as its defaults build the measured path: `std` and `dashmap`, the two
+# of its four default features that reach the limiter (`jitter` adds an API
+# and `quanta` a clock, neither used here: the clock is a plain cell behind
+# governor's `Clock` trait, injected like ours, see src/main.rs). The keyed
+# stores then hash with std's RandomState (SipHash-1-3), as this module does.
+# Until 2026-12-29: `no_std`, hashbrown with foldhash behind a spinlock.
 [dependencies]
-governor = { version = "=0.10.4", default-features = false, features = ["no_std"] }
+governor = { version = "=0.10.4", default-features = false, features = ["std", "dashmap"] }
 
 [profile.release]
 lto = true

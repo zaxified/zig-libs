@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **NO CONSUMER-VISIBLE CHANGE:** the benchmark times governor as its defaults build it (`std` + `dashmap`: SipHash-1-3 under a random key, like ours) instead of its `no_std` build (foldhash), and takes the faster of its two keyed stores. Row `keyed`: ours is 0.81× of it (was 1.52× of the `no_std` build).
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of the store: any keys, costs, instants, reconfigurations and
   allocations that fail.
 - **2026-12-26** — **SECURITY, fix:** the limiter's store grew slower without limit while keys came and went: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so on a store that had been full for a while each new key walked the whole table under the spinlock (23 ns to 8 us at 1 000 keys, hundreds of microseconds at 100 000), and an outside client causes it by changing its address. The store is a `std.ArrayHashMap` with `swapRemove` now, whose removal leaves nothing behind. No API or behaviour change.
