@@ -1209,9 +1209,25 @@ README), `BENCH_ROUNDS`, `BENCH_PY`, `BENCH_ALT` and `BENCH_HUGE` are the other 
 block of 2 MiB or more (`src/frame.zig`).
 
 **Keys the data chooses.** Every map over column names, JSON keys and category
-values is a `keyedhash.StringMap` or `StringArrayMap` (SipHash-1-3, key from
-`keyedhash.Key.local`; `uniqueNames`, `concatByName` and `resample`'s buckets
-included). Group-by,
+values is a `keyedhash.StringMap` or `StringArrayMap` under a key from
+`keyedhash.Key.local`, SipHash-1-3 (`uniqueNames`, `concatByName` and `resample`'s
+buckets included) with one exception since 2026-12-29: the tables a reader asks once
+per cell or key, namely the object keys of `readJson`/`readNdjson` and the category
+codes of `JsonReadOptions.enums`/`CsvReadOptions.enums`, take the key's `aes()` form
+(AES rounds where the processor has them, SipHash elsewhere). That hash is keyed, so
+colliding keys cannot be built without the key, but it promises less than SipHash
+(`keyedhash` SPEC, *The second hash*); `hash_key` in the two option structs takes a
+key to use as it is. Measured (ReleaseFast, one pinned core, three runs of 6 a side,
+each the best of 9; time under AES keys over time under SipHash, run 1 / 2 / 3):
+`readCsv` of 300000 cells of an enum column with 1000 categories 0.95 / 0.94 / 0.92,
+`readJson` of 50000 records of 10 keys 0.96 / 0.98 / 0.96, `readNdjson` of the same
+records 0.95 / 0.97 / 0.98; a header and one row (CSV or NDJSON) no difference. In
+these runs every keyed map of the module was switched, the rows' own among them. A
+fourth run, of the code as it is (only the readers' tables switched, a busier
+machine), gave 0.94, 0.96 and 0.94 for the three rows and 1.00 to 1.01 for the
+one-row reads.
+The references' hashes are other classes: pandas' `khash` tables hash numbers with an
+unseeded murmur2 (`khash_python.h`), polars 2.1.0 depends on `foldhash`. Group-by,
 join, unique and `encodeCategorical` use the table of `keys.zig` instead: seeded,
 but with a hash of the Wyhash family that has collisions under every seed, so
 there the defence is its work cap (`error.TooLarge`), not the seed.

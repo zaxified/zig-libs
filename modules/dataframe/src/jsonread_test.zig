@@ -269,3 +269,19 @@ test "readJson and readNdjson read back what writeJson and writeNdjson wrote" {
     const back = try df.readNdjson(a, nd.written(), .{ .parse_dates = true });
     try testing.expect(df.equals(src, back));
 }
+
+test "hash_key: the default key and a given one read the same frames" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const enums = [_]df.EnumDecl{.{ .name = "c", .categories = &.{ "lo", "mid", "hi" } }};
+    const nd = "{\"c\":\"hi\",\"n\":{\"k\":1,\"j\":2}}\n{\"n\":{\"j\":3,\"k\":4},\"c\":\"lo\"}\n";
+    const csv = "c,n\nhi,1\nlo,2\n";
+    const given = @import("keyedhash").Key.local();
+    const j = try df.readNdjson(a, nd, .{ .enums = &enums });
+    try testing.expect(df.equals(j, try df.readNdjson(a, nd, .{ .enums = &enums, .hash_key = given })));
+    const c = try df.readCsv(a, csv, .{ .enums = &enums });
+    try testing.expect(df.equals(c, try df.readCsv(a, csv, .{ .enums = &enums, .hash_key = given })));
+    try expectCell(try df.catCodes(a, c, "c"), 0, "c", .{ .int = 2 });
+    try expectCell(try df.catCodes(a, j, "c"), 1, "c", .{ .int = 0 });
+}

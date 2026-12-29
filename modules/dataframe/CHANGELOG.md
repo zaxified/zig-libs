@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **ADDITIVE:** `JsonReadOptions.hash_key` and `CsvReadOptions.hash_key` (`?keyedhash.Key = null`): the key the reader's per-cell tables hash under; a key given is used as it is (`keyedhash.Key.local()` keeps them on SipHash).
+- **2026-12-29** — **Performance:** those tables (JSON object keys, the category codes of `enums`) now take `keyedhash.Key.aes()` by default instead of SipHash-1-3: `readCsv` with a 1000-category enum column 0.92 to 0.95, `readJson`/`readNdjson` of 10-key records 0.95 to 0.98 of the former time. Keyed, but a weaker promise than SipHash (SPEC § Performance).
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for their run time: the slow grids take every pair of their options instead of the product, and several sweeps run fewer or smaller inputs; the full forms run in an optimized build and with `DATAFRAME_FUZZ` set.
 - **2026-12-25** — **Fix:** `replace_regex` (and `replace_expr`) built the whole result before comparing it with `max_text_result`, so a long replacement over a text of many matches could ask for gigabytes; they stop at the bound now and answer `error.TooLarge`.
 - **2026-12-25** — **BREAKING:** `find`, `rfind`, `find_regex` and `find_many` return CHARACTER offsets, as polars py-2.2.0 (`str.find` / `str.find_many`), so they compose with `slice`; they returned byte offsets. To keep byte offsets, cast the column to `.binary` and use the new `bin.find` / `bin.find_many`. An ASCII cell answers as before.
