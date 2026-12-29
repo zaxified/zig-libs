@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The streams of one urgency that go out one after another, lowest id first: an intrusive pairing heap.
 //!
 //! A sorted list was here before, searched from its tail. A peer chooses the order in which our streams become ready
