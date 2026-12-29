@@ -394,7 +394,7 @@ zig build stackprobe-copies -Dburn=off                        # only the copies:
 ```
 
 ```
-STACKDEPTH  <module>  <probe>  <depth>  <size>  <margin>  top=<n>  marks=<n>  [calls=<n>]  [damaged=<n>]  [lost=<n>]  [zeros=<n>@<top>]  <mode>
+STACKDEPTH  <module>  <probe>  <depth>  <size>  <margin>  top=<n>  marks=<n>  [calls=<n>]  [damaged=<n>]  [lost=<n>]  [zeros=<n>@<top>]  [data=<n>]  <mode>
 STACKMARK   <module>  <probe>  top=<n>  size=<n>  reach=<n>                                       (both separated by tabs)
 ```
 
@@ -419,6 +419,10 @@ STACKMARK   <module>  <probe>  top=<n>  size=<n>  reach=<n>                     
   size a later frame wrote over. Each of the two gives the `STACKMARK` lines as well.
 - **zeros**: a run of at least 1024 zeros and the depth of its top. No clearing wrote it in this build, so a run as
   long as a clearing means one of a form the copy did not switch off; shorter ones are buffers the call zeroes itself.
+- **data** (only where it differs from `depth`): the depth counted over octets that are not 0xaa either. A build with
+  safety checks (ReleaseSafe) writes 0xaa over every `undefined` variable, so a large buffer the call declared and
+  barely used counts into `depth` down to its end. What the call itself wrote reaches at least `data` and at most
+  `depth`: a clearing of at least `data` and under `depth` leaves below it only octets that read as that fill.
 - A probe that hands its own snapshot to `residueOf` has the name `-` and its own message follows the line;
   `residueOfCall(label, …)` is the same call with the name given. Neither counts clearings: the probe that took the
   snapshot ran its set-up in between. Without the count a mark that is missing is not said: if the outermost one was

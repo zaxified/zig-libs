@@ -74,6 +74,10 @@ pub const clearing_off = false;
 /// analyses this import.
 const clearing_calls: ?*usize = if (clearing_off) &@import("zl_burnoff").calls else null;
 
+/// The octet a build with safety checks (Debug, ReleaseSafe) writes over an
+/// `undefined` variable.
+const undefined_fill = 0xaa;
+
 /// A run of zeros this long in a snapshot of a build with the clearings off
 /// is said on the depth line: a clearing of some form the copy did not switch
 /// off would show as one (the smallest clearing of the collection is 1 KiB;
@@ -143,6 +147,14 @@ pub const Depth = struct {
     /// clear), and the probe with the clearings on is the judge. Null with
     /// one mark or none, and with more marks than `list` keeps.
     own: ?usize = null,
+    /// Depth of the lowest dirtied octet that is not `undefined_fill` either,
+    /// the marks left out; 0 when there is none. A build with safety checks
+    /// writes that octet over every `undefined` variable, so there a large
+    /// buffer the call declared and barely used counts into `depth` down to
+    /// its end and not into this. What the call wrote lies between the two:
+    /// at least down to here, at most down to `depth`. Null for a `Depth`
+    /// not made by `snapshotDepth`.
+    data: ?usize = null,
     list: [8]Mark = undefined,
 
     /// Clearings known to have run whose mark is not in the snapshot.
@@ -186,9 +198,13 @@ pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
             i += burnoff.mark_len;
             continue;
         }
-        if (snapshot[i] != paint and d.depth == 0) d.depth = len - i;
+        if (snapshot[i] != paint) {
+            if (d.depth == 0) d.depth = len - i;
+            if (snapshot[i] != undefined_fill and d.data == null) d.data = len - i;
+        }
         i += 1;
     }
+    if (d.data == null) d.data = 0;
     const zero_run = residueRule(snapshot, paint, zero_run_min);
     d.zeros = zero_run.burn_len;
     d.zeros_top = zero_run.burn_top;
@@ -261,6 +277,10 @@ fn writeDepth(w: *std.Io.Writer, module: []const u8, label: []const u8, d: *cons
     if (d.lost() != 0) try w.print("\tlost={d}", .{d.lost()});
     if (d.own) |o| try w.print("\town={d}", .{d.outer.?.need(o)});
     if (d.zeros != 0) try w.print("\tzeros={d}@{d}", .{ d.zeros, d.zeros_top });
+    // Said only where it differs: below it the call left nothing but the fill of `undefined`.
+    if (d.data) |data| if (data != d.depth) {
+        try w.print("\tdata={d}", .{if (d.outer) |m| m.need(data) else data});
+    };
     try w.print("\t{t}", .{builtin.mode});
     if (d.several()) {
         for (d.list[0..@min(d.marks, d.list.len)]) |m| {
@@ -481,6 +501,36 @@ test "snapshotDepth: of two clearings that would have begun above the region top
     try std.testing.expectEqual(@as(usize, 831), d.depth);
     try std.testing.expectEqual(@as(usize, 4096), d.outer.?.size);
     try std.testing.expectEqual(@as(usize, 1104), d.outer.?.need(d.depth));
+}
+
+test "snapshotDepth: the fill of undefined counts into the depth and not into data" {
+    var snap: [4096]u8 = @splat(0xC7);
+    // A buffer as a build with safety checks leaves it, from 3000 up to 1001, and one write of the call above it.
+    @memset(snap[4096 - 3000 .. 4096 - 1000], 0xaa);
+    snap[4096 - 900] = 0x5a;
+    var d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expectEqual(@as(usize, 3000), d.depth);
+    try std.testing.expectEqual(@as(?usize, 900), d.data);
+    var buf: [256]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "m", "x", &d), "\tdata=900\t") != null);
+    // One octet written at the buffer's lowest place: the two agree, and the line does not say it twice.
+    snap[4096 - 3000] = 0x5a;
+    d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expectEqual(@as(?usize, 3000), d.data);
+    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "m", "x", &d), "data=") == null);
+    // Nothing but the fill: there is no data, and that is said.
+    var only: [4096]u8 = @splat(0xC7);
+    @memset(only[4096 - 200 ..], 0xaa);
+    d = snapshotDepth(&only, 0xC7);
+    try std.testing.expectEqual(@as(usize, 200), d.depth);
+    try std.testing.expectEqual(@as(?usize, 0), d.data);
+    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "m", "x", &d), "\tdata=0\t") != null);
+    // Counted from where the outermost clearing would have begun, as the depth is.
+    std.mem.writeInt(u64, snap[4096 - 3500 ..][0..8], burnoff.mark_magic, native_endian);
+    std.mem.writeInt(u64, snap[4096 - 3500 + 8 ..][0..8], 3400, native_endian);
+    snap[4096 - 3000] = 0xaa;
+    d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "m", "x", &d), "\t2900\t3400\t1.17\ttop=100\tmarks=1\tdata=800\t") != null);
 }
 
 test "formatDepth: a report that does not fit its buffer says so at its end" {
