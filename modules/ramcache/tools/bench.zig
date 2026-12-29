@@ -48,6 +48,13 @@
 //! 100 ms, best of five); the sides alternate for BENCH_ROUNDS (default 3)
 //! rounds, each keeping its best. Arguments filter workloads.
 //!
+//! Each preloaded cache of ours is filled on its own, as the Go and Rust sides
+//! fill theirs (they run one row per process). `BENCH_FILL=shared` fills the
+//! four in one loop instead, as this bench did until 2026-12-29: the entries
+//! of each cache then lie apart with those of the other three between them,
+//! which is closer to a heap shared with other allocations and not comparable
+//! with the foreign rows.
+//!
 //! Then the fastest in the field (`BENCH_FAST=0` skips it): the Rust caches of
 //! `tools/rust_fast_bench` -- quick_cache 0.6.24 and moka 0.12.16 (a Caffeine
 //! port), pinned by its Cargo.lock, built offline -- on the same six rows, ours
@@ -139,7 +146,7 @@ fn clockNs(io: std.Io) i64 {
     return @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
 }
 
-fn setup(arena: std.mem.Allocator, io: std.Io) !Data {
+fn setup(arena: std.mem.Allocator, io: std.Io, fill_shared: bool) !Data {
     var d: Data = undefined;
     d.io = io;
     d.fresh_pos = 0;
@@ -155,7 +162,12 @@ fn setup(arena: std.mem.Allocator, io: std.Io) !Data {
     d.put_update = try newCache();
     d.ttl = try newCache();
     const now = clockNs(io);
-    for (d.hot) |k| {
+    if (!fill_shared) {
+        for (d.hot) |k| d.get_hit.put(k, &d.value, 0, 0, 0);
+        for (d.hot) |k| d.get_miss.put(k, &d.value, 0, 0, 0);
+        for (d.hot) |k| d.put_update.put(k, &d.value, 0, 0, 0);
+        for (d.hot) |k| d.ttl.put(k, &d.value, now, one_hour_ns, 0);
+    } else for (d.hot) |k| {
         d.get_hit.put(k, &d.value, 0, 0, 0);
         d.get_miss.put(k, &d.value, 0, 0, 0);
         d.put_update.put(k, &d.value, 0, 0, 0);
@@ -309,7 +321,13 @@ pub fn main(init: std.process.Init) !u8 {
     const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
 
-    var d: Data = try setup(arena, io);
+    const fill = init.environ_map.get("BENCH_FILL") orelse "each";
+    const fill_shared = std.mem.eql(u8, fill, "shared");
+    if (!fill_shared and !std.mem.eql(u8, fill, "each")) {
+        std.debug.print("{s}: BENCH_FILL is \"each\" (default) or \"shared\", not \"{s}\"\n", .{ bench_name, fill });
+        return 2;
+    }
+    var d: Data = try setup(arena, io, fill_shared);
 
     if (init.environ_map.get("BENCH_SOLO")) |mode| {
         var solo_buf: [4096]u8 = undefined;

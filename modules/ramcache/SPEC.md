@@ -400,14 +400,26 @@ spread over three of its cache lines, the key bytes behind it and the value in a
 own. put evict spends its time in the same kind of load (two queue heads, four sketch lines for the
 contest) and in two allocations and two frees per insert. Closing it is the P1 item under *Roadmap*.
 
+**How the bench fills its caches (changed 2026-12-29).** Each preloaded cache of our side is filled
+on its own, as the Go and Rust sides fill theirs (one row per process). Until 2026-12-29 the four
+were filled in one loop, and every bench figure of the card and the CHANGELOG from before this
+change was taken that way, the card's `**Performance:**` line of 2026-12-29 (three shielded runs)
+included: each cache's nodes then lie 1 KiB apart with the other three between them, which
+is closer to a heap shared with other allocations and not comparable with the foreign rows. It
+cost get hit about a third (266–313 cycles against 182–185 on the code of that day) and put update
+a quarter to a third; `BENCH_FILL=shared` still runs it. The figures below are all under the new fill.
+
 The node layout of 2026-12-29 (§ Design: lookup fields in one line, key and a fitting value in the
 node's allocation) was measured with `perf stat` on one row at a time (`BENCH_SOLO`), user-space
 cycles per operation with the set-up subtracted, three alternating runs of the old and the new
-binary on fenced cores: get hit 301–315 → 258–287, put update 357–372 → 310–330, put evict
-819–844 → 740–767, the Zipf mix 523–547 → 495–549 (inside the spread), get miss 120–122 → 118–122
-(a miss never reaches a node). Cache misses of the first level per hit went from 7.8 to 5.3, of the
-last level from 0.86 to 0.29. The hit ratio on three Zipf traces with a scan mixed in is the same
-to the last hit (`BENCH_SOLO=ratio`).
+binary on fenced cores: put evict 786–839 → 696–709, the Zipf mix 490–505 → 444–464, put update
+224–239 → 216–221, get hit 182–185 → 184–195 (no gain), get miss 117–118 → 125 (a miss never
+reaches a node; the cause was not looked for, the index was replaced next). Cache misses of the
+first level per hit went from 7.6 to 5.1. So where the entries lie one behind the other, as in
+this bench, the layout buys the allocation it saves (an insert, the Zipf mix) and nothing on a
+hit; with the shared fill, where they are scattered, a hit went from 301–315 to 258–287 cycles.
+The hit ratio on three Zipf traces with a scan mixed in is the same to the last hit
+(`BENCH_SOLO=ratio`).
 
 From 2026-12-23 to 2026-12-29 the key was hashed with SipHash-1-3 by default, where it had been
 Wyhash. The row that showed it was get miss, 1.20× of otter (36 to 38 ns against 30 to 32). otter
@@ -482,7 +494,8 @@ helper `settleHits`; both also fail an assertion when run against the tests of t
 - **P1: the fastest in the field is quick_cache, 1.2 to 2.3 times faster on every row** (`zig build bench-ramcache`;
   the card has the figures). Done 2026-12-29: the hash (AES rounds, as quick_cache's) and the hit (a reference mark
   instead of a queue move and a sketch write), and the node (the fields a lookup reads in one cache line, the key
-  and a fitting value in the node's own allocation: 8 to 14 % off get hit, put update and put evict, § Performance).
+  and a fitting value in the node's own allocation: a tenth off put evict and the Zipf mix, a quarter less memory
+  per entry, nothing on get hit in this bench, § Performance).
   What is left of the data layout: (2) the eviction: the contest reads four sketch lines per insert, where quick_cache keeps a
   ghost list of hashes; (3) the map: std's keeps metadata and slots in two arrays, a group-probed table keeps the
   hash bits beside the slot. Each is a change of its own with the model-fuzz and the sweeps re-run; (1) is the
