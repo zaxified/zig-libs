@@ -394,31 +394,51 @@ zig build stackprobe-copies -Dburn=off                        # only the copies:
 ```
 
 ```
-STACKDEPTH  <module>  <probe>  <depth>  <size>  <margin>  top=<n>  marks=<n>  <mode>      (separated by tabs)
+STACKDEPTH  <module>  <probe>  <depth>  <size>  <margin>  top=<n>  marks=<n>  [calls=<n>]  [damaged=<n>]  [lost=<n>]  [zeros=<n>@<top>]  <mode>
+STACKMARK   <module>  <probe>  top=<n>  size=<n>  reach=<n>                                       (both separated by tabs)
 ```
 
-- **depth**: octets below the region top down to the lowest octet the call dirtied.
-- **size**: of the outermost clearing, the one of the probed entry point; **top**: where it would have begun; **margin**:
-  `(top + size) / depth`, how far it would have reached over the depth. Under 1.00 the clearing is too small; the size
-  that is needed is `depth - top`.
+- **depth**: what the outermost clearing has to cover: octets from where it would have begun down to the lowest octet
+  the call dirtied. This is the figure the comments in a module's `burn.zig` give for a body. The 16 octets of a mark
+  are not depth: a clearing that is large enough leaves its mark deeper than anything the call wrote. Without a mark
+  (a call that does not clear) it is counted from the region top.
+- **size**: of the outermost clearing, the one of the probed entry point; **margin**: `size / depth`. Under 1.00 the
+  clearing is too small, and `depth` is the least size that would do. **top**: where the clearing would have begun
+  below the region top, so `top + depth` is the lowest dirtied octet in the region; negative for one that would have
+  begun above the region top (the task of `runWorker`).
 - **marks**: clearings the call ran through. More than one (the entry point's own and those of what it calls) gives a
   `STACKMARK` line for each with its `top`, `size` and `reach`, because the depth is then the depth with ALL of them
   off: a deep callee that clears behind itself makes the outer margin look worse than it is, and the probe with the
   clearings on is the judge.
-- A probe that hands its own snapshot to `residueOf` has the name `-`; its own message follows the line.
+- **own** (with several marks, up to eight): the depth counted like `depth`, but only over octets no clearing but the
+  outermost would have covered. The outermost clearing needs at least `own` and `depth` is enough. Between the two a
+  snapshot cannot tell: a frame written after an inner clearing ran, inside what that clearing covers, is the outer
+  one's to clear.
+- **calls**: clearings counted while the call ran (`run` and `runWorker` only). **lost**: counted, but their mark is
+  not in the snapshot: a later frame wrote over it as a whole, or it lies below the window. **damaged**: a mark whose
+  size a later frame wrote over. Each of the two gives the `STACKMARK` lines as well.
+- **zeros**: a run of at least 1024 zeros and the depth of its top. No clearing wrote it in this build, so a run as
+  long as a clearing means one of a form the copy did not switch off; shorter ones are buffers the call zeroes itself.
+- A probe that hands its own snapshot to `residueOf` has the name `-` and its own message follows the line;
+  `residueOfCall(label, …)` is the same call with the name given. Neither counts clearings: the probe that took the
+  snapshot ran its set-up in between.
 
 How it is made, and what it refuses: `-Dburn=off` does not edit a source. build.zig roots every module of the step's
-graph in a copy of its `src/` made by `tools/burnoff.zig` (a Run step with a depfile, in the cache). In the copy each
-clearing routine (a `noinline fn … void` that declares the buffer `var buf: [<size> / @sizeOf(V)]V align(16)`)
-returns at once after writing a 16-octet mark, a magic word and `<size>`, where its buffer would have ended; and
-`stackprobe.clearing_off` is `true`, so `run`, `runWorker` and `residueOf` print instead of judging. The marks' own
-octets are not depth. The copy fails, with the file and the line, on a `burn.zig` that has no such routine, on a
-clearing buffer outside one, and on a volatile store or `secureZero` in a `burn.zig` outside one: a clearing left on
-would give a depth that is wrong and looks right. With `-Dburn=off` only `stackprobe-<m>` and `stackprobe-copies`
-exist; `test`, `test-<m>`, `check-<m>` and the default step fail with a sentence, so no suite runs on sources without
-clearing. Limits: the mark's place is computed from the routine's frame address, a few words off where the compiler
-saves registers before the buffer; a mark a later frame wrote over as a whole is not seen (one overwritten in part is
-counted as `damaged`); x86_64 ReleaseSmall and ReleaseFast only, as the probes themselves.
+graph in a copy of its `src/` made by `tools/burnoff.zig` (a Run step with a depfile, in the cache; only the modules
+the requested step reaches are copied). In the copy each clearing routine (a `noinline fn … void` that declares the
+buffer `var buf: [<size> / @sizeOf(V)]V align(16)`) returns at once after writing a 16-octet mark, a magic word and
+`<size>`, where its buffer would have ended, and raising a counter; and `stackprobe.clearing_off` is `true`, so `run`,
+`runWorker`, `residueOf` and `residueOfCall` print instead of judging. The copy fails, with the file and the line, on
+a `burn.zig` that has no such routine, on a clearing buffer outside one, and on a volatile store or `secureZero` in a
+`burn.zig` outside one: a clearing left on would give a depth that is wrong and looks right. A clearing of yet
+another form in a file that is not a `burn.zig` cannot be told from ordinary code by its text; it shows as `zeros=`.
+With `-Dburn=off` only `stackprobe-<m>` and `stackprobe-copies` exist; `test`, `test-<m>`, `check-<m>` and the default
+step fail with a sentence and every other step is unknown, so no suite runs on sources without clearing.
+
+Modes: x86_64 ReleaseSmall and ReleaseFast as the probes themselves, and with `-Dburn=off` also ReleaseSafe, where
+the probes of the shared engine run for the depth alone (the 0xaa that mode writes into `undefined` is not the
+paint); a hand-written probe decides for itself whether it runs there. Limit: the mark's place is computed from the
+routine's frame address, a few words off where the compiler saves registers before the buffer.
 
 ## Verify
 

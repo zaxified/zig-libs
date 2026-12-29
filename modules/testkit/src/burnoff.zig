@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! The rewrite behind `zig build probe-<m> -Dburn=off`: a module's sources
+//! The rewrite behind `zig build stackprobe-<m> -Dburn=off`: a module's sources
 //! with every stack clearing switched off, for measuring how deep a call
 //! dirties the stack.
 //!
@@ -19,8 +19,9 @@
 //!     `var buf: [<size> / @sizeOf(V)]V align(16) = undefined;`. It gets a
 //!     first statement that returns at once, after writing a 16-octet **mark**
 //!     (`mark_magic`, then `<size>`) where the lowest octet of the buffer
-//!     would have been. The probe finds the marks in its snapshot: where each
-//!     clearing would have ended, and its size;
+//!     would have been, and raising the count of `calls_module`. The probe
+//!     finds the marks in its snapshot: where each clearing would have ended,
+//!     and its size;
 //!   * the line `pub const clearing_off = false;` of `stackprobe.zig` becomes
 //!     `true`, so the probe knows which of the two builds it is in.
 //!
@@ -38,6 +39,11 @@ pub const mark_magic: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Octets of one mark.
 pub const mark_len = 16;
+
+/// The module every copy imports beside its own: `pub var calls: usize`, raised
+/// by each clearing routine that was switched off. build.zig makes it; a mark
+/// can be written over by a later frame, the count cannot.
+pub const calls_module = "zl_burnoff";
 
 pub const Error = error{
     /// A `burn.zig` in which no clearing routine was found.
@@ -163,6 +169,7 @@ pub fn rewrite(gpa: std.mem.Allocator, basename: []const u8, text: []const u8, l
             "    const zl_burnoff_size: usize = ",
             "    const zl_burnoff_at = (@frameAddress() -% (zl_burnoff_size / 16) * 16) & ~@as(usize, 15);",
             "    @as(*align(16) volatile [2]u64, @ptrFromInt(zl_burnoff_at)).* = .{ ",
+            "    @import(\"" ++ calls_module ++ "\").calls +%= 1;",
             "    return;",
             "}",
         };
@@ -206,6 +213,7 @@ test "rewrite: the usual clearing routine returns at once behind a mark of its s
     try std.testing.expectEqualStrings("        const zl_burnoff_size: usize = n;", it.next().?);
     _ = it.next();
     try std.testing.expectEqualStrings("        @as(*align(16) volatile [2]u64, @ptrFromInt(zl_burnoff_at)).* = .{ 0x9e3779b97f4a7c15, zl_burnoff_size };", it.next().?);
+    try std.testing.expectEqualStrings("        @import(\"zl_burnoff\").calls +%= 1;", it.next().?);
     try std.testing.expectEqualStrings("        return;", it.next().?);
     try std.testing.expectEqualStrings("    }", it.next().?);
     // The routine's own lines follow unchanged, and so does the rest.

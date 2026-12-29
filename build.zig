@@ -935,33 +935,26 @@ pub fn build(b: *std.Build) void {
         for (runs) |run| one.dependOn(&run.step);
 
         // `stackprobe-<name>`: see `-Dburn` above. The same program as
-        // `test-<name>` with the tests cut down to the probes; a root that
-        // holds only `stackprobe_test.zig` was measured and compiles no
-        // faster, because the probe file imports the module's root and with
-        // it every unnamed test block (quic and tlsserver, 2026-12-29).
+        // `test-<name>` with the tests cut down to the probes, on purpose.
+        // A root that holds only the probe file was measured (ReleaseSmall,
+        // compile alone, 2026-12-29): quic 108 s to 100 s (its probe files
+        // import the module's root, as those of 70 of 109 modules do, and
+        // with it every unnamed test block), tlsserver 116 s to 65 s and
+        // 110 s to 66 s (its probe file does not). It is not built: the
+        // program it gives is another one (tlsserver 1.6 MB instead of
+        // 2.8 MB), in which a function with one caller left may be inlined
+        // where the module's test program keeps a frame, so its depths would
+        // not be those of the probes as they run; 46 modules have several
+        // probe files and 7 keep probe tests outside them.
         {
-            // TEMP-EXPERIMENT begin
-            const probe_root = if (b.option([]const u8, b.fmt("own-root-{s}", .{m.name}), "TEMP")) |own| blk: {
-                const t = b.createModule(.{
-                    .root_source_file = b.path(b.fmt("modules/{s}/src/{s}", .{ m.name, own })),
-                    .target = target,
-                    .optimize = if (m.heavy) heavy_optimize else optimize,
-                });
-                t.addImport("zl_options", zl_options_mod);
-                for (m.deps) |dep| t.addImport(dep, mods.get(dep).?);
-                for (m.test_deps) |dep| t.addImport(dep, mods.get(dep).?);
-                break :blk t;
-            } else test_root;
-            // TEMP-EXPERIMENT end
             const probe_tests = b.addTest(.{
                 .name = m.name,
-                .root_module = probe_root,
+                .root_module = test_root,
                 .use_llvm = use_llvm,
                 .filters = probe_filters,
             });
             const probe_run = b.addRunArtifact(probe_tests);
             probe_run.has_side_effects = true;
-            b.step(b.fmt("stackprobe-build-{s}", .{m.name}), "TEMP").dependOn(&probe_tests.step); // TEMP-EXPERIMENT
             b.step(
                 b.fmt("stackprobe-{s}", .{m.name}),
                 b.fmt("Run the dead-stack probes of {s} (ReleaseSmall or ReleaseFast; -Dburn=off prints depths)", .{m.name}),
@@ -2479,18 +2472,19 @@ fn moduleHasInterop(b: *std.Build, name: []const u8) bool {
     return configureExists(b, path);
 }
 
-/// A ReleaseFast copy of module `name` with its dependency closure, memoised
-/// in `fast` -- what a bench program links, whatever -Doptimize says.
 /// The whole configuration of `-Dburn=off`: `stackprobe-<m>` for every module,
 /// over a module graph of its own in which every module is rooted in a copy of
 /// its `src/` with the stack clearings switched off. The copies are outputs of
 /// Run steps (`burnoff <src> <out> <depfile>`), so only the modules a requested
 /// step reaches are copied, the copies live in the cache, and a changed source
-/// file makes a new one.
+/// file makes a new one. Every copy imports one more module, `zl_burnoff`: a
+/// counter the switched-off clearings raise, so that the probe knows how many
+/// ran even where a later frame wrote over a mark.
 ///
 /// Every other step is left out on purpose. `test`, `test-<m>`, `check-<m>`
-/// and the default step exist only to say why; a gate or any other step is
-/// unknown to such a configuration.
+/// and the default step exist only to say why; a gate or any other step does
+/// not exist in such a configuration, and asking for it fails as an unknown
+/// step.
 fn stackprobesWithoutClearing(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -2525,6 +2519,12 @@ fn stackprobesWithoutClearing(
     // new form of clearing is found here and not in the middle of a probe run.
     const copies = b.step("stackprobe-copies", "Copy every module's sources with the clearings off (fails on a clearing of an unknown form)");
 
+    const calls_mod = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("zl_burnoff.zig", "pub var calls: usize = 0;\n"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     var roots = std.StringHashMap(std.Build.LazyPath).init(b.allocator);
     var mods = std.StringHashMap(*std.Build.Module).init(b.allocator);
     for (module_list) |m| {
@@ -2542,6 +2542,7 @@ fn stackprobesWithoutClearing(
             .optimize = if (m.heavy) heavy_optimize else optimize,
         });
         mod.addImport("zl_options", zl_options_mod);
+        mod.addImport("zl_burnoff", calls_mod);
         mods.put(m.name, mod) catch @panic("OOM");
     }
     for (module_list) |m| {
@@ -2554,6 +2555,7 @@ fn stackprobesWithoutClearing(
             .optimize = if (m.heavy) heavy_optimize else optimize,
         });
         test_root.addImport("zl_options", zl_options_mod);
+        test_root.addImport("zl_burnoff", calls_mod);
         for (m.deps) |dep| test_root.addImport(dep, mods.get(dep).?);
         for (m.test_deps) |dep| test_root.addImport(dep, mods.get(dep).?);
         const probe_tests = b.addTest(.{
@@ -2574,6 +2576,8 @@ fn stackprobesWithoutClearing(
     }
 }
 
+/// A ReleaseFast copy of module `name` with its dependency closure, memoised
+/// in `fast` -- what a bench program links, whatever -Doptimize says.
 fn fastModuleGraph(b: *std.Build, target: std.Build.ResolvedTarget, fast: *std.StringHashMap(*std.Build.Module), name: []const u8) *std.Build.Module {
     if (fast.get(name)) |existing| return existing;
     const entry = for (module_list) |e| {

@@ -49,7 +49,11 @@ const native_endian = builtin.cpu.arch.endian();
 
 /// Runtime-known, so the code after `skipUnlessOptimized` is analysed in
 /// every optimize mode (see the module doc).
-pub var enabled: bool = builtin.mode == .fast or builtin.mode == .small;
+///
+/// With the clearings off (`clearing_off`) ReleaseSafe is measured too: the
+/// depth is the lowest octet that is not paint, and the 0xaa that mode writes
+/// into `undefined` is a write like any other and not the paint.
+pub var enabled: bool = builtin.mode == .fast or builtin.mode == .small or (clearing_off and builtin.mode == .safe);
 
 pub fn skipUnlessOptimized() error{SkipZigTest}!void {
     if (!@as(*volatile bool, &enabled).*) return error.SkipZigTest;
@@ -57,13 +61,24 @@ pub fn skipUnlessOptimized() error{SkipZigTest}!void {
 
 // ── the depth report of a build with the clearings off ──────────────────────
 
-/// `true` only in the copy of this file that `zig build probe-<m> -Dburn=off`
-/// makes (`burnoff.zig` turns this one line over). In that build no stack
-/// clearing clears: each leaves a mark where it would have ended, and `run`,
-/// `runWorker` and `residueOf` print how deep the call dirtied the stack
-/// instead of judging it (`snapshotDepth`). The answer of a probe in that build is
-/// the printed line, never its pass or failure.
+/// `true` only in the copy of this file that `zig build stackprobe-<m>
+/// -Dburn=off` makes (`burnoff.zig` turns this one line over). In that build
+/// no stack clearing clears: each leaves a mark where it would have ended,
+/// and `run`, `runWorker`, `residueOf` and `residueOfCall` print how deep the
+/// call dirtied the stack instead of judging it (`snapshotDepth`). The answer
+/// of a probe in that build is the printed line, never its pass or failure.
 pub const clearing_off = false;
+
+/// The count of clearings that ran, kept by the module build.zig gives every
+/// copy (`burnoff.calls_module`). No ordinary build has that module or
+/// analyses this import.
+const clearing_calls: ?*usize = if (clearing_off) &@import("zl_burnoff").calls else null;
+
+/// A run of zeros this long in a snapshot of a build with the clearings off
+/// is said on the depth line: a clearing of some form the copy did not switch
+/// off would show as one (the smallest clearing of the collection is 1 KiB;
+/// buffers a call zeroes itself are mostly shorter).
+const zero_run_min = 1024;
 
 /// One stack clearing that did not run: where it would have ended and how
 /// much it would have cleared. Depths are octets below the region top.
@@ -73,9 +88,24 @@ pub const Mark = struct {
     /// Its size in octets, as the source gives it.
     size: usize,
 
-    /// Depth at which the clearing would have begun.
+    /// Depth at which the clearing would have begun; 0 for one that would
+    /// have begun above the region top (`begin` tells them apart).
     pub fn top(m: Mark) usize {
         return m.reach -| m.size;
+    }
+
+    /// `top` with its sign: negative for a clearing that would have begun
+    /// above the region top, as that of a worker's task does.
+    pub fn begin(m: Mark) i64 {
+        return @as(i64, @intCast(m.reach)) - @as(i64, @intCast(m.size));
+    }
+
+    /// Octets this clearing has to cover when the lowest dirtied octet lies
+    /// `depth` below the region top: from where it would have begun down to
+    /// that octet. This is the depth a module's comments give for a body.
+    /// 0 when nothing was dirtied below its beginning.
+    pub fn need(m: Mark, depth: usize) usize {
+        return (depth + m.size) -| m.reach;
     }
 };
 
@@ -84,31 +114,53 @@ pub const Depth = struct {
     /// Depth of the lowest dirtied octet, the marks' own octets left out;
     /// 0 when nothing but marks was written.
     depth: usize = 0,
-    /// Marks found. More than one: the call clears more than once (its own
-    /// clearing and those of what it calls, or two of its own); `list` has
-    /// the first `list.len` of them, deepest first.
+    /// Intact marks found. More than one: the call clears more than once (its
+    /// own clearing and those of what it calls, or two of its own); `list`
+    /// has the first `list.len` of them, deepest first.
     marks: usize = 0,
     /// Marks whose second half is no size (0, or more than the snapshot is
-    /// long): a later frame wrote over them. A mark overwritten as a whole
-    /// cannot be seen at all.
+    /// long): a later frame wrote over a part of them.
     damaged: usize = 0,
-    list: [8]Mark = undefined,
-
+    /// Clearings that ran during the call, where the probe could count them
+    /// (`run`, `runWorker`); null for a snapshot another probe handed over.
+    /// More than `marks + damaged`: a mark was written over as a whole by a
+    /// later frame, or lies outside the snapshot.
+    calls: ?usize = null,
     /// The outermost clearing: of the intact marks the one that would have
     /// begun highest, and of two such the larger. It is the clearing of the
     /// probed entry point, the last to run. Null without an intact mark.
-    pub fn outer(d: *const Depth) ?Mark {
-        var best: ?Mark = null;
-        for (d.list[0..@min(d.marks, d.list.len)]) |m| {
-            if (best == null or m.top() < best.?.top() or (m.top() == best.?.top() and m.size > best.?.size)) best = m;
-        }
-        return best;
+    outer: ?Mark = null,
+    /// The longest run of zeros of at least `zero_run_min` octets and the
+    /// depth of its top; 0 without one. No clearing wrote it in this build
+    /// unless one was left on.
+    zeros: usize = 0,
+    zeros_top: usize = 0,
+    /// With several clearings: depth of the lowest dirtied octet that no
+    /// clearing but the outermost would have covered. The outermost has to
+    /// cover at least down to here, and down to `depth` is enough; between
+    /// the two a snapshot cannot tell (a frame written after an inner
+    /// clearing ran, inside what that clearing covers, is the outer one's to
+    /// clear), and the probe with the clearings on is the judge. Null with
+    /// one mark or none, and with more marks than `list` keeps.
+    own: ?usize = null,
+    list: [8]Mark = undefined,
+
+    /// Clearings known to have run whose mark is not in the snapshot.
+    pub fn lost(d: *const Depth) usize {
+        return if (d.calls) |c| c -| (d.marks + d.damaged) else 0;
+    }
+
+    /// Whether one line would hide something: several clearings, a damaged
+    /// mark or a lost one.
+    pub fn several(d: *const Depth) bool {
+        return d.marks > 1 or d.damaged != 0 or d.lost() != 0;
     }
 };
 
 /// Reads a snapshot taken in a build with the clearings off: `snapshot[0]` is
 /// the deepest octet of the region and the last its top, painted with `paint`
-/// before the call.
+/// before the call. The 16 octets of a mark are not depth: a clearing that is
+/// large enough leaves its mark deeper than anything the call dirtied.
 pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
     var d: Depth = .{};
     const len = snapshot.len;
@@ -119,8 +171,10 @@ pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
             if (size == 0 or size > len) {
                 d.damaged += 1;
             } else {
-                if (d.marks < d.list.len) d.list[d.marks] = .{ .reach = len - i, .size = @intCast(size) };
+                const m: Mark = .{ .reach = len - i, .size = @intCast(size) };
+                if (d.marks < d.list.len) d.list[d.marks] = m;
                 d.marks += 1;
+                if (d.outer == null or m.top() < d.outer.?.top() or (m.top() == d.outer.?.top() and m.size > d.outer.?.size)) d.outer = m;
             }
             i += burnoff.mark_len;
             continue;
@@ -128,17 +182,45 @@ pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
         if (snapshot[i] != paint and d.depth == 0) d.depth = len - i;
         i += 1;
     }
+    const zero_run = residueRule(snapshot, paint, zero_run_min);
+    d.zeros = zero_run.burn_len;
+    d.zeros_top = zero_run.burn_top;
+    if (d.marks > 1 and d.marks <= d.list.len) {
+        const outer = d.outer.?;
+        d.own = 0;
+        var k: usize = 0;
+        scan: while (k < len) {
+            if (len - k >= burnoff.mark_len and std.mem.readInt(u64, snapshot[k..][0..8], native_endian) == burnoff.mark_magic) {
+                k += burnoff.mark_len;
+                continue;
+            }
+            const at = len - k;
+            k += 1;
+            if (snapshot[k - 1] == paint) continue;
+            for (d.list[0..d.marks]) |m| {
+                if (m.reach == outer.reach and m.size == outer.size) continue;
+                if (at <= m.reach and at > m.top()) continue :scan;
+            }
+            d.own = at;
+            break;
+        }
+    }
     return d;
 }
 
 /// The lines of the depth report for one probed call, without the newline of
-/// the last: `STACKDEPTH`, the module, the probe, the depth, the size of the
-/// outermost clearing, the margin (how deep that clearing would have reached,
-/// over the depth), then `top=` (where it would have begun), `marks=` and the
-/// build mode, separated by tabs. `-` stands for a size and a margin that do
-/// not exist (no mark) and for a probe without a name. A call with more than
-/// one mark, or a damaged one, gets a `STACKMARK` line for each mark kept, so
-/// that several clearings never look like one.
+/// the last: `STACKDEPTH`, the module, the probe, the depth (what the
+/// outermost clearing has to cover: from where it would have begun down to
+/// the lowest dirtied octet, `Mark.need`; without a mark, from the region
+/// top), the size of that clearing, the margin (the size over that depth),
+/// then `top=` (where it would have begun below the region top), `marks=`, where
+/// they apply `calls=` (clearings counted), `damaged=`, `lost=` (counted but
+/// without a mark in the snapshot) and `zeros=<length>@<top>` (a long run of
+/// zeros), and the build mode, separated by tabs. `-` stands for a size and a
+/// margin that do not exist (no mark, nothing dirtied) and for a probe without
+/// a name. A call with more than one mark, a damaged or a lost one gets a
+/// `STACKMARK` line for each mark kept, so that several clearings never look
+/// like one.
 pub fn formatDepth(buf: []u8, module: []const u8, label: []const u8, d: *const Depth) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     writeDepth(&w, module, label, d) catch {};
@@ -146,19 +228,30 @@ pub fn formatDepth(buf: []u8, module: []const u8, label: []const u8, d: *const D
 }
 
 fn writeDepth(w: *std.Io.Writer, module: []const u8, label: []const u8, d: *const Depth) !void {
-    try w.print("STACKDEPTH\t{s}\t{s}\t{d}\t", .{ module, label, d.depth });
-    if (d.outer()) |m| {
-        const hundredths: usize = if (d.depth == 0) 0 else m.reach * 100 / d.depth;
-        try w.print("{d}\t{d}.{d:0>2}\ttop={d}", .{ m.size, hundredths / 100, hundredths % 100, m.top() });
+    try w.print("STACKDEPTH\t{s}\t{s}\t", .{ module, label });
+    if (d.outer) |m| {
+        const need = m.need(d.depth);
+        try w.print("{d}\t{d}\t", .{ need, m.size });
+        if (need == 0) {
+            try w.writeAll("-");
+        } else {
+            const hundredths = m.size * 100 / need;
+            try w.print("{d}.{d:0>2}", .{ hundredths / 100, hundredths % 100 });
+        }
+        try w.print("\ttop={d}", .{m.begin()});
     } else {
-        try w.writeAll("-\t-\ttop=-");
+        try w.print("{d}\t-\t-\ttop=-", .{d.depth});
     }
     try w.print("\tmarks={d}", .{d.marks});
+    if (d.calls) |c| try w.print("\tcalls={d}", .{c});
     if (d.damaged != 0) try w.print("\tdamaged={d}", .{d.damaged});
+    if (d.lost() != 0) try w.print("\tlost={d}", .{d.lost()});
+    if (d.own) |o| try w.print("\town={d}", .{d.outer.?.need(o)});
+    if (d.zeros != 0) try w.print("\tzeros={d}@{d}", .{ d.zeros, d.zeros_top });
     try w.print("\t{t}", .{builtin.mode});
-    if (d.marks > 1 or d.damaged != 0) {
+    if (d.several()) {
         for (d.list[0..@min(d.marks, d.list.len)]) |m| {
-            try w.print("\nSTACKMARK\t{s}\t{s}\ttop={d}\tsize={d}\treach={d}", .{ module, label, m.top(), m.size, m.reach });
+            try w.print("\nSTACKMARK\t{s}\t{s}\ttop={d}\tsize={d}\treach={d}", .{ module, label, m.begin(), m.size, m.reach });
         }
     }
 }
@@ -191,7 +284,7 @@ test "snapshotDepth: the depth leaves the marks out; the outermost clearing begi
     var d = snapshotDepth(&snap, 0xC7);
     try std.testing.expectEqual(@as(usize, 0), d.depth);
     try std.testing.expectEqual(@as(usize, 0), d.marks);
-    try std.testing.expect(d.outer() == null);
+    try std.testing.expect(d.outer == null);
     // The usual case: the body dirtied 1000 octets, the clearing of 2048 from
     // 96 would have reached 2144. The mark lies deeper and is not depth.
     snap[4096 - 1000] = 0x11;
@@ -200,9 +293,9 @@ test "snapshotDepth: the depth leaves the marks out; the outermost clearing begi
     d = snapshotDepth(&snap, 0xC7);
     try std.testing.expectEqual(@as(usize, 1000), d.depth);
     try std.testing.expectEqual(@as(usize, 1), d.marks);
-    try std.testing.expectEqual(@as(usize, 2048), d.outer().?.size);
-    try std.testing.expectEqual(@as(usize, 2144), d.outer().?.reach);
-    try std.testing.expectEqual(@as(usize, 96), d.outer().?.top());
+    try std.testing.expectEqual(@as(usize, 2048), d.outer.?.size);
+    try std.testing.expectEqual(@as(usize, 2144), d.outer.?.reach);
+    try std.testing.expectEqual(@as(usize, 96), d.outer.?.top());
     // A mark alone is no depth either.
     var only: [4096]u8 = @splat(0xC7);
     put.mark(&only, 2144, 2048);
@@ -216,7 +309,7 @@ test "snapshotDepth: the depth leaves the marks out; the outermost clearing begi
     try std.testing.expectEqual(@as(usize, 2), d.marks);
     try std.testing.expectEqual(@as(usize, 3512), d.list[0].reach);
     try std.testing.expectEqual(@as(usize, 2144), d.list[1].reach);
-    try std.testing.expectEqual(@as(usize, 2048), d.outer().?.size);
+    try std.testing.expectEqual(@as(usize, 2048), d.outer.?.size);
     // A body deeper than the clearing: the depth is the body's.
     snap[4096 - 2500] = 0x33;
     try std.testing.expectEqual(@as(usize, 2500), snapshotDepth(&snap, 0xC7).depth);
@@ -240,25 +333,143 @@ test "snapshotDepth: the depth leaves the marks out; the outermost clearing begi
     try std.testing.expectEqual(@as(usize, 8), d.depth);
 }
 
+test "snapshotDepth: the outermost of more marks than the list keeps; a clearing left on shows as zeros" {
+    var snap: [8192]u8 = @splat(0xC7);
+    const put = struct {
+        fn mark(s: []u8, reach: usize, size: u64) void {
+            std.mem.writeInt(u64, s[s.len - reach ..][0..8], burnoff.mark_magic, native_endian);
+            std.mem.writeInt(u64, s[s.len - reach + 8 ..][0..8], size, native_endian);
+        }
+    };
+    // Ten inner clearings of 64 octets, each deeper than the last, and the
+    // entry point's own of 1024 from 32: the list keeps the eight deepest,
+    // the outermost is found all the same.
+    for (0..10) |k| put.mark(&snap, 2000 + 200 * k, 64);
+    put.mark(&snap, 1056, 1024);
+    snap[8192 - 900] = 0x11;
+    var d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expectEqual(@as(usize, 11), d.marks);
+    try std.testing.expectEqual(@as(usize, 900), d.depth);
+    try std.testing.expectEqual(@as(usize, 1024), d.outer.?.size);
+    try std.testing.expectEqual(@as(usize, 32), d.outer.?.top());
+    try std.testing.expectEqual(@as(usize, 3800), d.list[0].reach);
+    try std.testing.expect(d.several());
+    try std.testing.expectEqual(@as(usize, 0), d.zeros);
+    // Counted clearings without a mark in the snapshot are lost ones.
+    try std.testing.expectEqual(@as(usize, 0), d.lost());
+    d.calls = 11;
+    try std.testing.expectEqual(@as(usize, 0), d.lost());
+    d.calls = 13;
+    try std.testing.expectEqual(@as(usize, 2), d.lost());
+    // One mark, counted once, nothing else: one line says it all.
+    var one: [4096]u8 = @splat(0xC7);
+    put.mark(&one, 2048, 1024);
+    one[4096 - 100] = 0x22;
+    d = snapshotDepth(&one, 0xC7);
+    d.calls = 1;
+    try std.testing.expect(!d.several());
+    d.calls = 2;
+    try std.testing.expect(d.several());
+    // A run of zeros of the least length is said with where it begins; one
+    // octet shorter is not.
+    @memset(one[4096 - 2000 ..][0 .. zero_run_min - 1], 0);
+    try std.testing.expectEqual(@as(usize, 0), snapshotDepth(&one, 0xC7).zeros);
+    @memset(one[4096 - 2000 ..][0..zero_run_min], 0);
+    d = snapshotDepth(&one, 0xC7);
+    try std.testing.expectEqual(@as(usize, zero_run_min), d.zeros);
+    try std.testing.expectEqual(@as(usize, 2000 - zero_run_min), d.zeros_top);
+    try std.testing.expectEqual(@as(usize, 2000), d.depth);
+}
+
+test "snapshotDepth: with an inner clearing, what only the outermost would have covered" {
+    var snap: [8192]u8 = @splat(0xC7);
+    const put = struct {
+        fn mark(s: []u8, reach: usize, size: u64) void {
+            std.mem.writeInt(u64, s[s.len - reach ..][0..8], burnoff.mark_magic, native_endian);
+            std.mem.writeInt(u64, s[s.len - reach + 8 ..][0..8], size, native_endian);
+        }
+    };
+    // The entry point's clearing: 2048 from 96. A callee's: 2000 from 4000.
+    put.mark(&snap, 2144, 2048);
+    snap[8192 - 1500] = 0x22;
+    // One clearing: nothing to tell apart.
+    try std.testing.expect(snapshotDepth(&snap, 0xC7).own == null);
+    put.mark(&snap, 6000, 2000);
+    // The callee's frames, inside what its own clearing would have covered,
+    // its last octet included and the octet above its beginning not.
+    snap[8192 - 5000] = 0x11;
+    snap[8192 - 6000 + 16] = 0x11;
+    var d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expectEqual(@as(usize, 2), d.marks);
+    try std.testing.expectEqual(@as(usize, 5984), d.depth);
+    try std.testing.expectEqual(@as(?usize, 1500), d.own);
+    try std.testing.expectEqual(@as(usize, 2048), d.outer.?.size);
+    snap[8192 - 4001] = 0x44;
+    try std.testing.expectEqual(@as(?usize, 1500), snapshotDepth(&snap, 0xC7).own);
+    snap[8192 - 4000] = 0x44;
+    try std.testing.expectEqual(@as(?usize, 4000), snapshotDepth(&snap, 0xC7).own);
+    // Deeper than the callee's clearing would have reached: the outer one's.
+    snap[8192 - 7000] = 0x33;
+    d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expectEqual(@as(usize, 7000), d.depth);
+    try std.testing.expectEqual(@as(?usize, 7000), d.own);
+    // Only marks and what the callee covers: nothing is the outer one's own.
+    var inner_only: [8192]u8 = @splat(0xC7);
+    put.mark(&inner_only, 2144, 2048);
+    put.mark(&inner_only, 6000, 2000);
+    inner_only[8192 - 5000] = 0x11;
+    d = snapshotDepth(&inner_only, 0xC7);
+    try std.testing.expectEqual(@as(?usize, 0), d.own);
+    var buf: [512]u8 = undefined;
+    var want: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want, "STACKDEPTH\tm\tx\t4904\t2048\t0.41\ttop=96\tmarks=2\town=0\t{s}\n" ++
+            "STACKMARK\tm\tx\ttop=4000\tsize=2000\treach=6000\n" ++
+            "STACKMARK\tm\tx\ttop=96\tsize=2048\treach=2144", .{@tagName(builtin.mode)}),
+        formatDepth(&buf, "m", "x", &d),
+    );
+    inner_only[8192 - 1500] = 0x22;
+    d = snapshotDepth(&inner_only, 0xC7);
+    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "m", "x", &d), "\tmarks=2\town=1404\t") != null);
+}
+
+test "Mark: what a clearing has to cover is counted from where it would have begun" {
+    // 2048 octets from 96 below the region top, the body down to 1000.
+    const m: Mark = .{ .reach = 2144, .size = 2048 };
+    try std.testing.expectEqual(@as(usize, 96), m.top());
+    try std.testing.expectEqual(@as(i64, 96), m.begin());
+    try std.testing.expectEqual(@as(usize, 904), m.need(1000));
+    try std.testing.expectEqual(@as(usize, 1), m.need(97));
+    // Nothing dirtied below its beginning.
+    try std.testing.expectEqual(@as(usize, 0), m.need(96));
+    try std.testing.expectEqual(@as(usize, 0), m.need(0));
+    // A worker's task: the clearing would have begun 273 octets above the
+    // region top, and has those to cover as well.
+    const w: Mark = .{ .reach = 3823, .size = 4096 };
+    try std.testing.expectEqual(@as(usize, 0), w.top());
+    try std.testing.expectEqual(@as(i64, -273), w.begin());
+    try std.testing.expectEqual(@as(usize, 1104), w.need(831));
+}
+
 test "formatDepth: one line for one clearing, a line per mark for several, dashes for none" {
     var buf: [1024]u8 = undefined;
-    var d: Depth = .{ .depth = 1000, .marks = 1 };
-    d.list[0] = .{ .reach = 2144, .size = 2048 };
+    var d: Depth = .{ .depth = 1000, .marks = 1, .outer = .{ .reach = 2144, .size = 2048 } };
+    d.list[0] = d.outer.?;
     const mode = @tagName(builtin.mode);
     var want: [1024]u8 = undefined;
     try std.testing.expectEqualStrings(
-        try std.mem.print(&want, "STACKDEPTH\tjwt\tsign ES256\t1000\t2048\t2.14\ttop=96\tmarks=1\t{s}", .{mode}),
+        try std.mem.print(&want, "STACKDEPTH\tjwt\tsign ES256\t904\t2048\t2.26\ttop=96\tmarks=1\t{s}", .{mode}),
         formatDepth(&buf, "jwt", "sign ES256", &d),
     );
     // Too small: the margin is under one, with its hundredths kept.
     d.depth = 2200;
-    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "jwt", "x", &d), "\t2200\t2048\t0.97\t") != null);
+    try std.testing.expect(std.mem.find(u8, formatDepth(&buf, "jwt", "x", &d), "\t2104\t2048\t0.97\t") != null);
     // Several clearings are said, each with where it lies.
     d.marks = 2;
     d.list[0] = .{ .reach = 3512, .size = 512 };
     d.list[1] = .{ .reach = 2144, .size = 2048 };
     try std.testing.expectEqualStrings(
-        try std.mem.print(&want, "STACKDEPTH\tjwt\tx\t2200\t2048\t0.97\ttop=96\tmarks=2\t{s}\n" ++
+        try std.mem.print(&want, "STACKDEPTH\tjwt\tx\t2104\t2048\t0.97\ttop=96\tmarks=2\t{s}\n" ++
             "STACKMARK\tjwt\tx\ttop=3000\tsize=512\treach=3512\n" ++
             "STACKMARK\tjwt\tx\ttop=96\tsize=2048\treach=2144", .{mode}),
         formatDepth(&buf, "jwt", "x", &d),
@@ -269,9 +480,33 @@ test "formatDepth: one line for one clearing, a line per mark for several, dashe
         try std.mem.print(&want, "STACKDEPTH\tm\t-\t77\t-\t-\ttop=-\tmarks=0\tdamaged=1\t{s}", .{mode}),
         formatDepth(&buf, "m", "-", &none),
     );
-    // Nothing dirtied: no division by the depth.
+    // Nothing dirtied: no division by the depth, with a mark or without.
     const clean: Depth = .{};
     try std.testing.expect(std.mem.startsWith(u8, formatDepth(&buf, "m", "-", &clean), "STACKDEPTH\tm\t-\t0\t-\t-\t"));
+    const mark_only: Depth = .{ .marks = 1, .outer = .{ .reach = 2144, .size = 2048 } };
+    try std.testing.expect(std.mem.startsWith(u8, formatDepth(&buf, "m", "-", &mark_only), "STACKDEPTH\tm\t-\t0\t2048\t-\ttop=96\tmarks=1\t"));
+    // Counted clearings: as many as marks is one line; one more is a lost
+    // mark and the line of the mark that is there. A run of zeros is said.
+    var counted: Depth = .{ .depth = 1000, .marks = 1, .calls = 1, .outer = .{ .reach = 2144, .size = 2048 } };
+    counted.list[0] = counted.outer.?;
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want, "STACKDEPTH\tjwt\tx\t904\t2048\t2.26\ttop=96\tmarks=1\tcalls=1\t{s}", .{mode}),
+        formatDepth(&buf, "jwt", "x", &counted),
+    );
+    counted.calls = 2;
+    counted.zeros = 4096;
+    counted.zeros_top = 64;
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want, "STACKDEPTH\tjwt\tx\t904\t2048\t2.26\ttop=96\tmarks=1\tcalls=2\tlost=1\tzeros=4096@64\t{s}\n" ++
+            "STACKMARK\tjwt\tx\ttop=96\tsize=2048\treach=2144", .{mode}),
+        formatDepth(&buf, "jwt", "x", &counted),
+    );
+    // A worker's task: the clearing would have begun above the region top.
+    const worker: Depth = .{ .depth = 831, .marks = 1, .calls = 1, .outer = .{ .reach = 3823, .size = 4096 } };
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want, "STACKDEPTH\tm\tx (worker)\t1104\t4096\t3.71\ttop=-273\tmarks=1\tcalls=1\t{s}", .{mode}),
+        formatDepth(&buf, "m", "x (worker)", &worker),
+    );
 }
 
 test "programName: a test program is named after its module" {
@@ -408,12 +643,21 @@ test "originOf: the secret, its octets and their number" {
 ///
 /// In a build with the clearings off (`clearing_off`) nothing is judged: the
 /// depth line is printed, under the probe name `-` because this function is
-/// not told one, and the report holds the depth alone, so a caller that asks
-/// for a clearing says "none" under its own label right after the line.
+/// not told one (`residueOfCall` is), and the report holds the depth alone,
+/// so a caller that asks for a clearing says "none" under its own label right
+/// after the line.
 pub fn residueOf(snapshot: []const u8, paint: u8, min_burn: usize) Report {
+    return residueOfCall("-", snapshot, paint, min_burn);
+}
+
+/// `residueOf` for a probe that can name the call its snapshot is of: the
+/// same report, and in a build with the clearings off the depth line carries
+/// `label`. The clearings are not counted here (no `calls=`): the probe that
+/// took the snapshot ran its set-up between two of these calls.
+pub fn residueOfCall(label: []const u8, snapshot: []const u8, paint: u8, min_burn: usize) Report {
     if (clearing_off) {
         const d = snapshotDepth(snapshot, paint);
-        sayDepth("-", &d);
+        sayDepth(label, &d);
         return .{ .dirty_depth = d.depth };
     }
     return residueRule(snapshot, paint, min_burn);
@@ -652,8 +896,11 @@ pub fn Probe(comptime cfg: Config) type {
             var said: usize = 0;
             var i: usize = 0;
             while (i + W <= WINDOW and said < 8) {
-                const h = originOf(&snap, i, secrets, W);
-                if (!isNeedle(std.mem.readInt(Win, snap[i..][0..W], .little)) or h == null) {
+                // The table first: `originOf` searches every secret, and asked
+                // at each octet of a large window with a secret of some KiB it
+                // took minutes (tls13's hybrid key exchange, 2026-12-29).
+                const h = if (isNeedle(std.mem.readInt(Win, snap[i..][0..W], .little))) originOf(&snap, i, secrets, W) else null;
+                if (h == null) {
                     i += 1;
                     continue;
                 }
@@ -768,14 +1015,18 @@ pub fn Probe(comptime cfg: Config) type {
 
             const region_hi = stackHere() - PAD;
             region_lo = region_hi - WINDOW;
-            try controls();
+            // ReleaseSafe is reached only with the clearings off, for the
+            // depth: the controls say what they find there and stop nothing.
+            controls() catch |err| if (!(clearing_off and builtin.mode == .safe)) return err;
 
             var total: Report = .{};
             var off: Depth = .{};
             for (0..cfg.repeats) |_| {
+                if (clearing_calls) |c| c.* = 0;
                 measureOnce(Call.call);
                 if (clearing_off) {
-                    const d = snapshotDepth(&snap, PAINT);
+                    var d = snapshotDepth(&snap, PAINT);
+                    d.calls = clearing_calls.?.*;
                     if (d.depth >= off.depth) off = d;
                 }
                 resetNeedles();
@@ -787,7 +1038,7 @@ pub fn Probe(comptime cfg: Config) type {
                 }
                 sortNeedles();
                 const r = analyse();
-                if (r.needle_hits != 0 and !expect.quiet) sayNeedles(label, secrets);
+                if (r.needle_hits != 0 and !expect.quiet and !clearing_off) sayNeedles(label, secrets);
                 total.add(r);
                 total.unprobed_secrets = unprobed;
             }
@@ -962,11 +1213,13 @@ pub fn Probe(comptime cfg: Config) type {
             for (0..cfg.repeats) |_| {
                 try onWorker(threaded, workerPaint);
                 settle(threaded);
+                if (clearing_calls) |c| c.* = 0;
                 Call.call();
                 settle(threaded);
                 try onWorker(threaded, workerSnapshot);
                 if (clearing_off) {
-                    const d = snapshotDepth(&snap, PAINT);
+                    var d = snapshotDepth(&snap, PAINT);
+                    d.calls = clearing_calls.?.*;
                     if (d.depth >= off.depth) off = d;
                 }
                 resetNeedles();
@@ -977,7 +1230,7 @@ pub fn Probe(comptime cfg: Config) type {
                     if (!expect.quiet) std.debug.print("\n=== STACKPROBE {s} ({t}): the worker's stack was dirtied only as deep as an idle gap ({d} B): the call ran nothing on the worker ===\n", .{ label, builtin.mode, idle_depth });
                     return error.WorkerDidNotRun;
                 }
-                if (r.needle_hits != 0 and !expect.quiet) sayNeedles(label, secrets);
+                if (r.needle_hits != 0 and !expect.quiet and !clearing_off) sayNeedles(label, secrets);
                 total.add(r);
             }
             if (worker_failed) return error.WorkerChanged;
