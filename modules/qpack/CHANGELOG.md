@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Performance: a decoder with nothing kept takes its string
+  storage and its list of fields at once, by the size of the section: four
+  allocations for a request's section where there were seven. An embedder
+  that makes a decoder for each section (HTTP/3 without a dynamic table) paid
+  that for every request.
 - **2026-12-27** — Fix: `SectionReader.finish` called again after it had
   returned a result reached `unreachable`; it is `StreamCancelled` now.
 - **2026-12-27** — Performance: encoding takes 0.41–0.83× the cycles of ls-qpack

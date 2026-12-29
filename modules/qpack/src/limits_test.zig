@@ -1463,3 +1463,56 @@ fn churnInFlight(cancelled: bool) !void {
     try testing.expect(maxMissProbes(u64, &e.name_index) < e.name_index.capacity() * 3 / 4);
     try testing.expect(maxMissProbes(u62, &e.streams) < e.streams.capacity() * 3 / 4);
 }
+
+test "decoder: a new decoder takes its working buffers at once, four allocations for a request" {
+    // What an embedder without a dynamic table may do for each HEADERS frame: a decoder for that section alone.
+    var e: Encoder = .init(gpa, .{ .policy = .static_only });
+    defer e.deinit();
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    const fields = [_]qpack.Field{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost:18443" },
+        .{ .name = ":path", .value = "/small" },
+        .{ .name = "accept", .value = "*/*" },
+        .{ .name = "accept-encoding", .value = "gzip, compress, deflate, br" },
+        .{ .name = "user-agent", .value = "a-client/1.2.3" },
+    };
+    try e.encodeSection(0, &fields, &section, &ins);
+
+    var counting = testing.FailingAllocator.init(gpa, .{});
+    const a = counting.allocator();
+    var d: Decoder = .init(a, .{});
+    defer d.deinit();
+    var first = try d.decodeSection(0, section.items);
+    try expectSame(&fields, first.fields);
+    first.fields.deinit(a);
+    // The strings, the list of fields, and the two blocks of the result: seven before, the first two growing step by step.
+    try testing.expectEqual(4, counting.allocations);
+    // The next section finds both kept.
+    var second = try d.decodeSection(4, section.items);
+    second.fields.deinit(a);
+    try testing.expectEqual(6, counting.allocations);
+
+    // A section of many fields still grows its list, and one of long strings its storage.
+    var many: [200]qpack.Field = @splat(.{ .name = "x-a", .value = "0123456789abcdef0123456789abcdef" });
+    many[0] = .{ .name = ":method", .value = "GET" };
+    section.clearRetainingCapacity();
+    try e.encodeSection(8, &many, &section, &ins);
+    var big: Decoder = .init(a, .{});
+    defer big.deinit();
+    var third = try big.decodeSection(8, section.items);
+    defer third.fields.deinit(a);
+    try expectSame(&many, third.fields);
+}
+
+fn expectSame(want: []const qpack.Field, got: qpack.HeaderList) !void {
+    try testing.expectEqual(want.len, got.fields.len);
+    for (want, got.fields) |w, g| {
+        try testing.expectEqualStrings(w.name, g.name);
+        try testing.expectEqualStrings(w.value, g.value);
+    }
+}

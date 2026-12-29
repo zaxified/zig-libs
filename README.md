@@ -440,7 +440,7 @@ Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`matrix-client`](modules/matrix-client/README.md) | 3 (S,P) | Matrix client-server API: requests, login (password, OAuth 2.0) and token renewal, /sync parsing, room state with display names; a driver over http. | any | http, matrix-json, oauthdevice, wipealloc, keyedhash |
 | [`metrics`](modules/metrics/README.md) | 1 | Prometheus registry (counter/gauge/histogram) + `/metrics` + request middleware with a per-request hook (access logging: `accesslog`) | posix | router, http, procnet, clock, keyedhash |
 | [`openapi`](modules/openapi/README.md) | 1 | OpenAPI 3.1 spec generated from the route table + `/openapi.json` | any | router, http, jsontext |
-| [`qpack`](modules/qpack/README.md) | 2 (S,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
+| [`qpack`](modules/qpack/README.md) | 2 (S,A,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
 | [`quic`](modules/quic/README.md) | 2 (S,A,P) | QUIC (RFC 9000, 9001, 9002, 9369), client and server, without I/O — an endpoint for many connections with Retry, tokens, Version Negotiation and stateless resets; a connection with TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; the server follows a peer that moves, a client migrates on request; connection IDs of the caller's layout. | any | quic-crypto, tlsserver, tlsclient, keyedhash, chachapoly |
 | [`ratelimit`](modules/ratelimit/README.md) | 1 | Token-bucket per-client rate limit → 429 + Retry-After; per-user connection-rate limit for `on_connect` | any | router, http, netaddr, clock, keyedhash |
 | [`rbac`](modules/rbac/README.md) | 3 (S,P) | Authorization decision engine — NIST RBAC (hierarchical + static SoD) and a depth-bounded ABAC condition-tree evaluator with structural default-deny | any | keyedhash |
@@ -804,7 +804,7 @@ Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`decimal`](modules/decimal/README.md) *(storage)* | 2 (S,E,P) | Exact i128 fixed-point decimal for money math with IEEE/GDA rounding modes and rescale — float-free arithmetic, f64 only at an explicit fromFloat/toFloat boundary. | any | — |
 | [`http`](modules/http/README.md) *(web)* | 2 (A) | HTTP/1.1 client **and** server, hardened for direct exposure (slowloris caps, gzip, multipart, Range, negotiation); also speaks HTTP/2 (h2c/h2 client+server). Not `std.http`. | any | netaddr, datefmt, tlsclient, crc32, b64ct, proxyproto, tlsserver, deadline |
 | [`keyedhash`](modules/keyedhash/README.md) *(storage)* | 3? (A,P) | Keyed-hash contexts for `HashMap`/`ArrayHashMap` whose keys come from outside: SipHash-1-3, or `ahash`'s AES rounds for a table on a hot path — no seed-independent collisions, unlike a seeded Wyhash | any | — |
-| [`qpack`](modules/qpack/README.md) *(web)* | 2 (S,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
+| [`qpack`](modules/qpack/README.md) *(web)* | 2 (S,A,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
 
 ### Host / OS / agent — process, sandboxing, IPC, and the agent-side glue
 
