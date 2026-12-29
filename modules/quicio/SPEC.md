@@ -182,10 +182,20 @@ before it. Datagrams that come between the two wait in the kernel.
 | phase | until | what happens |
 |---|---|---|
 | open | `stop` | |
-| draining | the grace is over, or the worker has no connection | `Group.draining` is true and each connection gets a turn to see it; new clients are refused, `connect` gives `Closing` |
+| draining | the grace is over, or no connection is left that a grace waits for (below) | `Group.draining` is true and each connection gets a turn to see it; new clients are refused, `connect` gives `Closing` |
 | closing | no connection is left that waiting is of use to (below), at most `close_ns` | a CONNECTION_CLOSE to each |
 | leaving | all workers have come here | datagrams for the others are still handed over |
 | emptying | `App.idle` says true (without it: at once) | every `Conn` is `gone`; tasks run, the socket is not looked at |
+
+**What a grace waits for.** A connection whose handshake is done at this end (it has the keys to read application data) and that
+has not ended: the same kind the closing phase waits for. One that the App has closed itself is waited for until its three probe
+timeouts are over, or the grace is. One in the middle of its handshake is not waited for: it may never finish, anybody can leave
+such a connection behind, and a server under a flood of first packets always has some, each there until its handshake times out.
+It stays while the worker drains, and one that finishes its handshake in that time is waited for like the others; it does not
+keep the worker draining by itself. One that the peer has closed is not waited for either, although its place is kept for three
+probe timeouts and although the App may not have said `done` to it: it gets `gone` in the emptying phase, maybe before the grace
+is over. What is left when draining ends is closed as below: each gets one CONNECTION_CLOSE, and those still in their handshake
+are not waited for there either.
 
 **What the closing phase waits for.** A connection that ends stays for three probe timeouts (RFC 9000 section 10.2), so that packets that
 come late are not taken for something new. The socket is closed right after, which section 10.2 names as a reason to be

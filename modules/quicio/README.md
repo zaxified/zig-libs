@@ -249,6 +249,9 @@ that thread call `stop`: then there is only that thread to wait for.
 - **`stop` takes as long as `grace_ns + close_ns`** at the most (less when no
   peer is there any more, SPEC "Start and stop"), and what `gone` takes: an
   App that waits in `gone` holds the thread, and nothing here can end it.
+- **A grace waits for connections whose handshake is done** and that have not
+  ended, not for those in the middle of it: they get the close with the others
+  when the last of the first kind has gone, or when the grace is over.
 - **A fatal error of one worker stops the group.** Its socket would go on
   getting its share of all new clients, and nobody would answer them. `wait`
   returns the error.
