@@ -1107,6 +1107,7 @@ pub fn curve25519KexServerAs(
     host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
+    try checkHostKeyHalves(host.key);
     return burn.run(burn.kex_x25519_burn, transport.TransportError!void, curve25519KexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
@@ -1241,6 +1242,7 @@ pub fn ecdhNistKexServerAs(
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
+    try checkHostKeyHalves(host.key);
     return burn.run(burn.kex_ecdh_burn, transport.TransportError!void, ecdhNistKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name });
 }
 
@@ -1332,6 +1334,7 @@ pub fn dhGroupKexServerAs(
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
+    try checkHostKeyHalves(host.key);
     return burn.run(burn.kex_dh_burn, transport.TransportError!void, dhGroupKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name });
 }
 
@@ -1461,6 +1464,7 @@ fn dhGexKexServerDigest(
     host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
+    try checkHostKeyHalves(host.key);
     return burn.run(burn.kex_gex_burn, transport.TransportError!void, dhGexKexServerBody, .{ d, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
@@ -1572,6 +1576,7 @@ pub fn mlkem768x25519KexServerAs(
     host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
+    try checkHostKeyHalves(host.key);
     return burn.run(burn.kex_mlkem_burn, transport.TransportError!void, mlkem768x25519KexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
@@ -1713,6 +1718,7 @@ fn mlkemNistKexServerAs(
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
+    try checkHostKeyHalves(host.key);
     return burn.run(burn.kex_mlkem_burn, transport.TransportError!void, mlkemNistKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name });
 }
 
@@ -2202,6 +2208,34 @@ test "HostKey type compiles" {
     try t.expectEqualStrings("rsa-sha2-512", rsa_hk512.algorithmName());
 
     _ = &seed;
+}
+
+test "every per-method kex entry point refuses a host key whose halves do not match" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const one = try Ed25519.KeyPair.generateDeterministic(@splat(1));
+    const two = try Ed25519.KeyPair.generateDeterministic(@splat(2));
+    const key: HostKey = .{ .ed25519 = .{ .public_key = two.public_key, .secret_key = one.secret_key } };
+
+    const Method = enum { x25519, p256, group14, gex, mlkem768x25519, mlkem768nistp256 };
+    for (std.enums.values(Method)) |method| {
+        // Nothing to read and room to write: the refusal comes before either.
+        var r: std.Io.Reader = .fixed("");
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var none: transport.CipherState = .plaintext;
+        var kr: transport.KexResult = .{};
+        const res = switch (method) {
+            .x25519 => curve25519KexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &key, gpa),
+            .p256 => ecdhNistKexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &key, gpa, "ecdh-sha2-nistp256"),
+            .group14 => dhGroupKexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &key, gpa, "diffie-hellman-group14-sha256"),
+            .gex => dhGexKexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &key, gpa),
+            .mlkem768x25519 => mlkem768x25519KexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &key, gpa),
+            .mlkem768nistp256 => mlkemNistKexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &key, gpa, "mlkem768nistp256-sha256"),
+        };
+        try t.expectError(error.UnsupportedAlgorithm, res);
+        try t.expectEqual(@as(usize, 0), w.end);
+    }
 }
 
 test "serverHandshake refuses a host key whose halves do not match, before any byte" {

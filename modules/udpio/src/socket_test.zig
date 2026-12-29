@@ -496,6 +496,7 @@ test "every send errno has its error" {
         .{ .PROTO, error.ProtocolError },
         .{ .NOBUFS, error.SystemResources },
         .{ .NOMEM, error.SystemResources },
+        .{ .OPNOTSUPP, error.HostUnreachable },
         .{ .BADMSG, error.Unexpected },
     }) |case| {
         tx.gso_fault = case[0];
@@ -850,6 +851,8 @@ test "every receive errno of an ICMP report has its error" {
         .{ .ACCES, error.AccessDenied },
         .{ .HOSTUNREACH, error.HostUnreachable },
         .{ .HOSTDOWN, error.HostUnreachable },
+        // ICMP "source route failed" (`icmp_err_convert`, code 5).
+        .{ .OPNOTSUPP, error.HostUnreachable },
         .{ .NETUNREACH, error.NetworkUnreachable },
         .{ .NONET, error.NetworkUnreachable },
         .{ .MSGSIZE, error.MessageOversize },
@@ -1314,6 +1317,41 @@ test "transmit timestamps: only of marked messages, with the id asked" {
 
     const again = Socket.wrap(tx.net, .{});
     try testing.expect(again.stamps and again.own_wait);
+}
+
+test "transmit timestamps: a message sent in pieces is stamped once a piece, the id repeated" {
+    var rx = try bind(ip4(1, 0), roomy);
+    defer rx.close(io);
+    var plain = try bind(ip4(1, 0), .{ .tx_timestamps = true, .recv_errors = true, .gso = false });
+    defer plain.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    var out: [8]root.Queued = undefined;
+    const data: [3000]u8 = @splat(1);
+
+    // Segment by segment: three datagrams, three stamps.
+    plain.send(io, .{ .to = &to, .data = &data, .segment_size = 1000, .tx_timestamp = .{ .id = 7 } }) catch |err| switch (err) {
+        error.Rejected => return testkit.skip("no SCM_TS_OPT_ID (Linux 6.13)", .{}),
+        else => return err,
+    };
+    var got = try plain.takeQueued(&out);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got) |q| try testing.expectEqual(@as(u32, 7), q.sent.id);
+
+    // The kernel's own count moves by one a piece.
+    try plain.send(io, .{ .to = &to, .data = &data, .segment_size = 1000, .tx_timestamp = .{} });
+    got = try plain.takeQueued(&out);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqual(got[0].sent.id +% 1, got[1].sent.id);
+    try testing.expectEqual(got[0].sent.id +% 2, got[2].sent.id);
+
+    // More segments than one GSO call takes: at least one stamp a call.
+    var gso = try bind(ip4(1, 0), .{ .tx_timestamps = true, .recv_errors = true });
+    defer gso.close(io);
+    const many: [2000]u8 = @splat(2); // 200 segments of 10
+    try gso.send(io, .{ .to = &to, .data = &many, .segment_size = 10, .tx_timestamp = .{ .id = 9 } });
+    got = try gso.takeQueued(&out);
+    try testing.expect(got.len >= 2);
+    for (got) |q| try testing.expectEqual(@as(u32, 9), q.sent.id);
 }
 
 /// A port of `ip` nothing is bound to (bound once, then closed).
