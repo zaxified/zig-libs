@@ -30,9 +30,24 @@ pub fn main(init: std.process.Init) !void {
     const cwd = std.Io.Dir.cwd();
     var src = try cwd.openDir(io, src_path, .{ .iterate = true });
     defer src.close(io);
+    const out_was_there = if (cwd.access(io, out_path, .{})) |_| true else |_| false;
     try cwd.createDirPath(io, out_path);
     var out = try cwd.openDir(io, out_path, .{});
     defer out.close(io);
+
+    // The copy never goes where the sources are: written there, it would be
+    // the sources with their clearings off. Neither directory may be the
+    // other or lie inside it, whatever links the two paths go through.
+    var src_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const src_real = src_buf[0..try src.realPath(io, &src_buf)];
+    const out_real = out_buf[0..try out.realPath(io, &out_buf)];
+    if (within(src_real, out_real) or within(out_real, src_real)) {
+        std.debug.print("burnoff: {s} and {s}: the copy must lie outside the sources, and the sources outside the copy\n", .{ src_path, out_path });
+        // Leave nothing behind in the sources: the directory made a moment ago is empty.
+        if (!out_was_there) cwd.deleteDir(io, out_path) catch {};
+        std.process.exit(2);
+    }
 
     var deps: std.ArrayList(u8) = .empty;
     defer deps.deinit(gpa);
@@ -102,6 +117,12 @@ pub fn main(init: std.process.Init) !void {
     const first = try std.mem.print(&head, "{s}\t{d} burn.zig\t{d} clearing routines off\t{d} skips of ReleaseSafe opened\n", .{ src_path, burn_files, routines, safe_lines });
     try done.insertSlice(gpa, 0, first);
     try out.writeFile(io, .{ .sub_path = summary_name, .data = done.items });
+}
+
+/// Whether the directory `inner` is `outer` or lies inside it; both are real paths.
+fn within(inner: []const u8, outer: []const u8) bool {
+    if (!std.mem.startsWith(u8, inner, outer)) return false;
+    return inner.len == outer.len or outer[outer.len - 1] == '/' or inner[outer.len] == '/';
 }
 
 /// The summary written into the copy. No module has a source of this name.

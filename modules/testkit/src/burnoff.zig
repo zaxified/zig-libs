@@ -27,9 +27,13 @@
 //!
 //! It refuses instead of guessing: a copy left with a clearing on would report
 //! a depth that is wrong and looks right. A `burn.zig` without a clearing
-//! routine, a clearing buffer outside a routine of the known form, and a
-//! volatile store or `secureZero` in a `burn.zig` outside such a routine are
-//! errors, and the build fails with the file and the line.
+//! routine, a clearing buffer outside a routine of the known form (under any
+//! name, with or without a comment after it), a second such buffer in one
+//! routine, and a volatile store, `secureZero` or `@memset` in a `burn.zig`
+//! outside such a routine are errors, and the build fails with the file and
+//! the line. What it cannot see: a clearing of another form in a file that is
+//! not a `burn.zig`. Such a one stays on and shows as `zeros=` on the depth
+//! line if it clears 1 KiB or more.
 
 const std = @import("std");
 
@@ -66,7 +70,9 @@ pub const Result = struct {
     switched: bool,
 };
 
-const buffer_tail = " / @sizeOf(V)]V align(16) = undefined;";
+// In two halves, so that this line does not itself hold a clearing buffer's
+// text: this file is rewritten too, in testkit's own copy.
+const buffer_tail = " / @sizeOf(V)]V" ++ " align(16) = undefined;";
 const buffer_head = "var buf: [";
 const switch_line = "pub const clearing_off = false;";
 
@@ -90,8 +96,18 @@ fn bufferSize(line: []const u8) ?[]const u8 {
     return if (size.len == 0) null else size;
 }
 
+/// `rest` is a line from its first octet that is not a space: the brace that
+/// closes a routine, alone or before a comment.
+fn closesRoutine(rest: []const u8) bool {
+    if (rest.len == 0 or rest[0] != '}') return false;
+    const after = std.mem.trimStart(u8, rest[1..], " ");
+    return after.len == 0 or std.mem.startsWith(u8, after, "//");
+}
+
+/// A comment line, or a line of a multiline string literal: not code.
 fn isComment(line: []const u8) bool {
-    return std.mem.startsWith(u8, std.mem.trim(u8, line, " \r"), "//");
+    const t = std.mem.trim(u8, line, " \r");
+    return std.mem.startsWith(u8, t, "//") or std.mem.startsWith(u8, t, "\\\\");
 }
 
 /// `text` with its clearing routines switched off. `basename` decides the
@@ -120,16 +136,30 @@ pub fn rewrite(gpa: std.mem.Allocator, basename: []const u8, text: []const u8, l
     while (i < lines.items.len) : (i += 1) {
         if (!isRoutineHead(lines.items[i])) continue;
         const indent = indentOf(lines.items[i]);
-        // The routine ends at the first `}` at the head's own indent.
+        // The routine ends at the first `}` at the head's own indent; a comment
+        // may follow the brace. Any other line at that indent or left of it
+        // before the end is a form this rewrite does not understand: the
+        // routine is then not a known one, and a buffer in it is refused below.
         var end = i + 1;
+        var understood = false;
         while (end < lines.items.len) : (end += 1) {
             const l = std.mem.trimEnd(u8, lines.items[end], " \r");
-            if (l.len == indent + 1 and indentOf(l) == indent and l[indent] == '}') break;
+            if (l.len == 0 or indentOf(l) > indent) continue;
+            understood = indentOf(l) == indent and closesRoutine(l[indent..]);
+            break;
         }
-        if (end == lines.items.len) continue; // no end found: not a routine this rewrite understands
-        const size = for (lines.items[i + 1 .. end]) |l| {
-            if (bufferSize(l)) |s| break s;
-        } else continue;
+        if (!understood) continue;
+        // Exactly one buffer: the mark carries one size.
+        var found: ?[]const u8 = null;
+        for (lines.items[i + 1 .. end], i + 1..) |l, k| {
+            const s = bufferSize(l) orelse continue;
+            if (found != null) {
+                line_out.* = k + 1;
+                return error.UnknownClearing;
+            }
+            found = s;
+        }
+        const size = found orelse continue;
         insert[i] = size;
         @memset(inside[i .. end + 1], true);
         routines += 1;
@@ -142,8 +172,10 @@ pub fn rewrite(gpa: std.mem.Allocator, basename: []const u8, text: []const u8, l
         if (std.mem.find(u8, l, "pub const clearing_off") != null) names_switch = true;
         if (std.mem.eql(u8, std.mem.trim(u8, l, " \r"), switch_line)) switched += 1;
         if (inside[k] or isComment(l)) continue;
-        const stray_buffer = bufferSize(l) != null;
-        const stray_store = is_burn and (std.mem.find(u8, l, "volatile") != null or std.mem.find(u8, l, "secureZero") != null);
+        // The buffer under any name and with anything after it on the line.
+        const stray_buffer = std.mem.find(u8, l, buffer_tail) != null;
+        const stray_store = is_burn and (std.mem.find(u8, l, "volatile") != null or
+            std.mem.find(u8, l, "secureZero") != null or std.mem.find(u8, l, "@memset") != null);
         if (stray_buffer or stray_store) {
             line_out.* = k + 1;
             return error.UnknownClearing;
@@ -388,6 +420,95 @@ test "rewrite refuses a burn.zig it cannot switch off as a whole" {
     const ok = try rewrite(gpa, "root.zig", second_volatile, &line);
     defer gpa.free(ok.text);
     try std.testing.expectEqual(@as(usize, 1), ok.routines);
+    // A second clearing that zeroes with `@memset`.
+    const second_memset = usual ++
+        \\pub noinline fn wipe2(comptime n: usize) void {
+        \\    var b: [n]u8 = undefined;
+        \\    @memset(&b, 0);
+        \\    std.mem.doNotOptimizeAway(&b);
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.UnknownClearing, rewrite(gpa, "burn.zig", second_memset, &line));
+    try std.testing.expectEqual(@as(usize, 12), line);
+}
+
+test "rewrite: a comment after the closing brace ends the routine, so the next one is switched off too" {
+    const gpa = std.testing.allocator;
+    const text =
+        \\pub noinline fn a(comptime n: usize) void {
+        \\    const V = @Vector(2, u64);
+        \\    var buf: [n / @sizeOf(V)]V align(16) = undefined;
+        \\    const p: [*]align(16) volatile V = &buf;
+        \\    for (0..buf.len) |i| p[i] = @splat(0);
+        \\} // end of a
+        \\pub noinline fn b(comptime n: usize) void {
+        \\    const V = @Vector(2, u64);
+        \\    var buf: [2 * n / @sizeOf(V)]V align(16) = undefined;
+        \\    const p: [*]align(16) volatile V = &buf;
+        \\    for (0..buf.len) |i| p[i] = @splat(0);
+        \\}
+        \\
+    ;
+    var line: usize = 0;
+    const r = try rewrite(gpa, "burn.zig", text, &line);
+    defer gpa.free(r.text);
+    try std.testing.expectEqual(@as(usize, 2), r.routines);
+    try std.testing.expect(std.mem.find(u8, r.text, "        const zl_burnoff_size: usize = n;\n") != null);
+    try std.testing.expect(std.mem.find(u8, r.text, "        const zl_burnoff_size: usize = 2 * n;\n") != null);
+}
+
+test "rewrite refuses a clearing buffer in a form it does not know, in any file" {
+    const gpa = std.testing.allocator;
+    var line: usize = 0;
+    // Two buffers in one routine: the mark could carry only one of the sizes.
+    const two =
+        \\pub noinline fn stack(comptime n: usize) void {
+        \\    const V = @Vector(2, u64);
+        \\    if (small) {
+        \\        var buf: [2 * n / @sizeOf(V)]V align(16) = undefined;
+        \\        clear(&buf);
+        \\        return;
+        \\    }
+        \\    var buf: [n / @sizeOf(V)]V align(16) = undefined;
+        \\    clear(&buf);
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.UnknownClearing, rewrite(gpa, "burn.zig", two, &line));
+    try std.testing.expectEqual(@as(usize, 8), line);
+    // The buffer with a comment after it, and under another name.
+    const commented =
+        \\noinline fn burnStack() void {
+        \\    const V = @Vector(2, u64);
+        \\    var buf: [mul_burn / @sizeOf(V)]V align(16) = undefined; // scratch
+        \\    clear(&buf);
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.UnknownClearing, rewrite(gpa, "root.zig", commented, &line));
+    try std.testing.expectEqual(@as(usize, 3), line);
+    const renamed =
+        \\noinline fn burnStack() void {
+        \\    const V = @Vector(2, u64);
+        \\    var pad: [mul_burn / @sizeOf(V)]V align(16) = undefined;
+        \\    clear(&pad);
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.UnknownClearing, rewrite(gpa, "root.zig", renamed, &line));
+    try std.testing.expectEqual(@as(usize, 3), line);
+    // A body line at the head's own indent: the end of the routine cannot be told, so it is not a known one.
+    const unformatted =
+        \\pub noinline fn stack(comptime n: usize) void {
+        \\const V = @Vector(2, u64);
+        \\    var buf: [n / @sizeOf(V)]V align(16) = undefined;
+        \\    clear(&buf);
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.UnknownClearing, rewrite(gpa, "root.zig", unformatted, &line));
+    try std.testing.expectEqual(@as(usize, 3), line);
 }
 
 test "rewrite turns the probe's switch over, and refuses when its line has changed" {
@@ -398,6 +519,8 @@ test "rewrite turns the probe's switch over, and refuses when its line has chang
     try std.testing.expect(r.switched);
     try std.testing.expectEqualStrings("const a = 1;\npub const clearing_off = true;\nconst b = 2;\n", r.text);
     try std.testing.expectError(error.SwitchLineChanged, rewrite(gpa, "stackprobe.zig", "pub const clearing_off: bool = false;\n", &line));
+    // The line twice: which of them the probe reads is not for this rewrite to guess.
+    try std.testing.expectError(error.SwitchLineChanged, rewrite(gpa, "stackprobe.zig", "pub const clearing_off = false;\npub const clearing_off = false;\n", &line));
     // Another file may say the same words: it is not the switch.
     const other = try rewrite(gpa, "notes.zig", "// pub const clearing_off is in stackprobe.zig\n", &line);
     defer gpa.free(other.text);

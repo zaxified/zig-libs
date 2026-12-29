@@ -161,6 +161,12 @@ pub const Depth = struct {
 /// the deepest octet of the region and the last its top, painted with `paint`
 /// before the call. The 16 octets of a mark are not depth: a clearing that is
 /// large enough leaves its mark deeper than anything the call dirtied.
+///
+/// What it cannot see is what the call wrote where a mark now stands. A call
+/// whose lowest write lies in the last 16 octets of its clearing reads as
+/// shallow as its next write above them. The size it has is then enough as it
+/// is; a smaller one chosen from the figure is not, and the same run with
+/// that size shows it, because the mark moves with the size.
 pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
     var d: Depth = .{};
     const len = snapshot.len;
@@ -174,7 +180,8 @@ pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
                 const m: Mark = .{ .reach = len - i, .size = @intCast(size) };
                 if (d.marks < d.list.len) d.list[d.marks] = m;
                 d.marks += 1;
-                if (d.outer == null or m.top() < d.outer.?.top() or (m.top() == d.outer.?.top() and m.size > d.outer.?.size)) d.outer = m;
+                // By `begin`, not `top`: two that would have begun above the region top both have top 0.
+                if (d.outer == null or m.begin() < d.outer.?.begin() or (m.begin() == d.outer.?.begin() and m.size > d.outer.?.size)) d.outer = m;
             }
             i += burnoff.mark_len;
             continue;
@@ -223,7 +230,13 @@ pub fn snapshotDepth(snapshot: []const u8, paint: u8) Depth {
 /// like one.
 pub fn formatDepth(buf: []u8, module: []const u8, label: []const u8, d: *const Depth) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    writeDepth(&w, module, label, d) catch {};
+    writeDepth(&w, module, label, d) catch {
+        // The report did not fit: say so in its last octets, so that a figure cut short is not read as a smaller one.
+        const n = w.buffered().len;
+        const note = "\tCUT SHORT";
+        if (n >= note.len) @memcpy(buf[n - note.len .. n], note);
+        return buf[0..n];
+    };
     return w.buffered();
 }
 
@@ -449,6 +462,35 @@ test "Mark: what a clearing has to cover is counted from where it would have beg
     try std.testing.expectEqual(@as(usize, 0), w.top());
     try std.testing.expectEqual(@as(i64, -273), w.begin());
     try std.testing.expectEqual(@as(usize, 1104), w.need(831));
+}
+
+test "snapshotDepth: of two clearings that would have begun above the region top, the outermost is the one that begins higher" {
+    var snap: [16384]u8 = @splat(0xC7);
+    const put = struct {
+        fn mark(s: []u8, reach: usize, size: u64) void {
+            std.mem.writeInt(u64, s[s.len - reach ..][0..8], burnoff.mark_magic, native_endian);
+            std.mem.writeInt(u64, s[s.len - reach + 8 ..][0..8], size, native_endian);
+        }
+    };
+    // The one of 4096 would have begun 273 octets above the region top, the one of 8192 ten: both tops are 0.
+    put.mark(&snap, 3823, 4096);
+    put.mark(&snap, 8182, 8192);
+    snap[snap.len - 831] = 0x22;
+    const d = snapshotDepth(&snap, 0xC7);
+    try std.testing.expectEqual(@as(usize, 2), d.marks);
+    try std.testing.expectEqual(@as(usize, 831), d.depth);
+    try std.testing.expectEqual(@as(usize, 4096), d.outer.?.size);
+    try std.testing.expectEqual(@as(usize, 1104), d.outer.?.need(d.depth));
+}
+
+test "formatDepth: a report that does not fit its buffer says so at its end" {
+    var d: Depth = .{ .depth = 1000, .marks = 2, .outer = .{ .reach = 2144, .size = 2048 } };
+    d.list[0] = .{ .reach = 3512, .size = 512 };
+    d.list[1] = d.outer.?;
+    var short: [96]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, formatDepth(&short, "jwt", "x", &d), "\tCUT SHORT"));
+    var whole: [1024]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, formatDepth(&whole, "jwt", "x", &d), "CUT SHORT") == null);
 }
 
 test "formatDepth: one line for one clearing, a line per mark for several, dashes for none" {
