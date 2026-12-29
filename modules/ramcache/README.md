@@ -4,9 +4,9 @@ Bounded in-memory cache with **two independent freshness axes**: TTL (wall-time)
 and **generation** (logical invalidation — bump one counter to invalidate every
 generation-tied entry at once; stale entries drop **lazily on the next `get`**,
 no sweep). Byte-cap + entry-cap, **W-TinyLFU** admission and eviction (an already-expired
-entry is always the first victim; otherwise a window candidate takes the main
-region's least-recently-used victim's slot only if its estimated recent
-frequency wins).
+entry is always the first victim; otherwise a window candidate takes the slot of
+the main region's victim, its oldest entry not used since it was queued, only if
+its estimated recent frequency wins).
 
 Provenance: original work of the zig-libs authors (MIT) — the TTL +
 generation-invalidation + byte/entry-cap cache. The W-TinyLFU

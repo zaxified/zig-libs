@@ -394,7 +394,7 @@ pub const Sharded = struct {
         /// A hit whose value does not fit `buf`; payload is the value's
         /// length, so the caller can size a buffer and retry. Nothing was
         /// written to `buf`. NOTE: the underlying lookup already happened —
-        /// it counted as a hit and refreshed the entry's recency.
+        /// it counted as a hit and marked the entry as used.
         buffer_too_small: usize,
     };
 
@@ -563,7 +563,7 @@ pub const Sharded = struct {
     ///
     /// Semantics of `key`/`now_ns`/`cur_gen` are `Cache.get`'s, unchanged: a
     /// TTL-expired or generation-stale entry is dropped in passing, and every
-    /// hit records the key in that shard's frequency sketch.
+    /// hit counts on the entry for that shard's admission contest.
     ///
     /// Deliberately NOT returning a borrowed slice — see the module doc.
     pub fn getBuf(self: *Sharded, key: []const u8, now_ns: i64, cur_gen: u64, buf: []u8) GetResult {

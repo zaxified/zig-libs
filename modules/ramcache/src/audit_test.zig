@@ -71,16 +71,30 @@ const Blocker = struct {
 
 // ── sketch ──────────────────────────────────────────────────────────────────
 
-test "sketch: every access is a sample, and the aging reset fires at exactly sample_limit" {
+test "aging: inserts and hits together are the sample; the insert that reaches sample_limit halves the sketch and the entries' own counts" {
     var c = testCache(1 << 20, 16);
     defer c.deinit();
-    c.put("a", "v", 0, 0, 0); // sample 1
+    c.put("a", "v", 0, 0, 0); // sample 1, an insert: in the sketch
     try testing.expectEqual(@as(u64, 1), c.sketch.?.samples);
     try testing.expectEqual(@as(u64, 160), c.sketch.?.sample_limit); // 10 x 16
-    for (0..158) |_| _ = c.get("a", 0, 0); // samples 2..159
-    try testing.expectEqual(@as(u64, 159), c.sketch.?.samples);
-    _ = c.get("a", 0, 0); // sample 160 = the limit: halve at once
-    try testing.expectEqual(@as(u64, 80), c.sketch.?.samples);
+    for (0..157) |_| _ = c.get("a", 0, 0); // samples 2..158, hits: on the cache and the node
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.samples);
+    try testing.expectEqual(@as(u64, 157), c.hit_samples);
+    const a = c.lru[0].head.?;
+    try testing.expectEqual(@as(u8, 15), a.freq); // saturates
+    c.put("b", "v", 0, 0, 0); // sample 159: one short
+    try testing.expectEqual(@as(u16, 0), c.freq_epoch);
+    try testing.expectEqual(@as(u64, 2), c.sketch.?.samples);
+    c.put("c", "v", 0, 0, 0); // sample 160 = the limit: halve at once
+    try testing.expectEqual(@as(u16, 1), c.freq_epoch);
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.samples); // 3 / 2
+    try testing.expectEqual(@as(u64, 78), c.hit_samples); // 157 / 2
+    // The node's count is halved when it is next read or hit, not walked to.
+    try testing.expectEqual(@as(u8, 15), a.freq);
+    try testing.expectEqual(@as(u16, 0), a.freq_epoch);
+    _ = c.get("a", 0, 0);
+    try testing.expectEqual(@as(u8, 8), a.freq); // 15 / 2 + this hit
+    try testing.expectEqual(@as(u16, 1), a.freq_epoch);
 }
 
 test "sketch: all sixteen nibbles of a counter word are in use" {
@@ -90,7 +104,8 @@ test "sketch: all sixteen nibbles of a counter word are in use" {
     for (0..400) |i| {
         const k = std.mem.print(&buf, "key{d}", .{i}) catch unreachable;
         c.put(k, "v", 0, 0, 0);
-        _ = c.get(k, 0, 0); // second sighting passes the doorkeeper into the counters
+        try testing.expect(c.remove(k));
+        c.put(k, "v", 0, 0, 0); // second insert passes the doorkeeper into the counters
     }
     var high = false;
     for (c.sketch.?.counters) |w| {
@@ -99,19 +114,32 @@ test "sketch: all sixteen nibbles of a counter word are in use" {
     try testing.expect(high);
 }
 
-test "sketch: put, pin hit and reserve each record a sample; a miss records none" {
+test "samples: an insert and a reserve go to the sketch; a get hit, a pin hit and a write over a resident key go to the node; a miss counts nowhere" {
     var c = testCache(1 << 20, 16);
     defer c.deinit();
     c.put("a", "1", 0, 10, 0);
+    const a = c.lru[0].head.?;
     try testing.expectEqual(@as(u64, 1), c.sketch.?.samples);
+    try testing.expectEqual(@as(u8, 0), a.freq);
     try testing.expect(c.pin("zz", 0, 0) == null);
+    try testing.expect(c.get("zz", 0, 0) == null);
     try testing.expectEqual(@as(u64, 1), c.sketch.?.samples);
+    try testing.expectEqual(@as(u64, 0), c.hit_samples);
     const b = c.pin("a", 5, 0).?;
     c.release(b);
-    try testing.expectEqual(@as(u64, 2), c.sketch.?.samples);
+    try testing.expectEqual(@as(u8, 1), a.freq);
+    _ = c.get("a", 5, 0).?;
+    try testing.expectEqual(@as(u8, 2), a.freq);
+    c.put("a", "2", 5, 10, 0); // same size
+    try testing.expectEqual(@as(u8, 3), a.freq);
+    c.put("a", "three", 5, 10, 0); // another size
+    try testing.expectEqual(@as(u8, 4), a.freq);
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.samples);
+    try testing.expectEqual(@as(u64, 4), c.hit_samples);
     const f = c.reserve("r", 2, 0, 0, 0).?;
     c.discard(f);
-    try testing.expectEqual(@as(u64, 3), c.sketch.?.samples);
+    try testing.expectEqual(@as(u64, 2), c.sketch.?.samples);
+    try testing.expectEqual(@as(u64, 4), c.hit_samples);
 }
 
 test "sketch OOM: the failed allocation is tried once, and the cache admits like a plain LRU" {
@@ -142,16 +170,23 @@ test "a zero-entry cache has a zero window; the hill climber starts by shrinking
     try testing.expect(c.hc_step < 0);
 }
 
-test "get: a hit moves the entry to its region's most-recent end" {
+test "get: a hit leaves the queues as they are and marks the node" {
     var c = testCache(1 << 20, 1000);
     defer c.deinit();
     c.put("a", "1", 0, 0, 0);
     c.put("b", "2", 0, 0, 0);
     c.put("c", "3", 0, 0, 0);
     try testing.expectEqualStrings("c", c.lru[0].tail.?.key);
+    const a = c.lru[0].head.?;
+    try testing.expectEqual(false, a.referenced);
     _ = c.get("a", 0, 0);
-    try testing.expectEqualStrings("a", c.lru[0].tail.?.key);
-    try testing.expectEqualStrings("b", c.lru[0].head.?.key);
+    try testing.expectEqualStrings("c", c.lru[0].tail.?.key);
+    try testing.expectEqual(a, c.lru[0].head.?);
+    try testing.expectEqualStrings("a", a.key);
+    try testing.expectEqual(true, a.referenced);
+    try testing.expectEqual(@as(u8, 1), a.freq);
+    try testing.expectEqual(false, a.next.?.referenced);
+    try testing.expectEqual(@as(u8, 0), a.next.?.freq);
 }
 
 test "replace stores the new generation; the old one is stale" {
@@ -276,7 +311,8 @@ test "discard counts a removal; a doomed (borrowed) removal fires the hook, coun
 
     c.put("a", "xy", 0, 0, 0);
     c.put("b", "z", 0, 0, 0); // a moves to probation
-    _ = c.get("a", 0, 0); // a is protected
+    _ = c.get("a", 0, 0); // a is protected, once the hit is settled
+    root.test_steps.settleHits(&c);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
     const before = c.removals;
     const b = c.pin("a", 0, 0).?;
@@ -358,6 +394,7 @@ test "adaptive window: a falling hit rate grows the window by the step, from pro
     fillKeys(&c, 102);
     var buf: [16]u8 = undefined;
     for (0..80) |i| _ = c.get(std.mem.print(&buf, "k{d}", .{i}) catch unreachable, 0, 0);
+    root.test_steps.settleHits(&c);
     try testing.expectEqual(@as(usize, 80), c.protected_count);
     try testing.expectEqual(@as(f64, -6.375), c.hc_step);
 
@@ -423,6 +460,7 @@ test "adaptive window: the part of a step that cannot be realised is not added t
         var buf: [8]u8 = undefined;
         _ = c.get(std.mem.print(&buf, "k{d}", .{i}) catch unreachable, 0, 0);
     }
+    root.test_steps.settleHits(&c);
     try testing.expectEqual(@as(usize, 4), c.protected_count);
     sampleTo(&c, 900);
     _ = c.get("absent", 0, 0);
