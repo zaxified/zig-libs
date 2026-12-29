@@ -18,7 +18,7 @@ whole programs for common jobs, to start from when the task matches.
 ## Where things are for a module `<name>`
 
 - `modules/<name>/README.md`: what it is, the API with examples
-- `modules/<name>/example/main.zig`: runnable example
+- `modules/<name>/example/main.zig`: a short runnable example of that one module (almost every module has one)
 - `modules/<name>/src/root.zig`: public API
 - `modules/<name>/SPEC.md`: limits, and what is deliberately not done
 - `modules/<name>/CHANGELOG.md`: BREAKING entries
