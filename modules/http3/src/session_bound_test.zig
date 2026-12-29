@@ -995,9 +995,10 @@ test "the headers of many DATA frames share one block, and none stays" {
         defer bytes.deinit(gpa);
         const id = try rawRequest(T, &h, try head(&bytes, &get), true);
         const s = h.ses(.server);
+        // Before the head: its block stays for the first frame's header, and goes with that call.
+        const before = counting;
         try s.sendHead(h.t(.server), id, &ok, false, h.now);
         try h.run();
-        const before = counting;
         var at: usize = 0;
         var turns: usize = 0;
         var most: usize = 0;
@@ -1013,6 +1014,72 @@ test "the headers of many DATA frames share one block, and none stays" {
         // Some call wrote more than one header.
         try testing.expect(most > 16 * 1024);
         try testing.expectEqual(before.held, counting.held);
+    }
+}
+
+test "the header of a body's first frame goes into the block of its head, a large head's block does not stay" {
+    const long: [400]u8 = @splat('v');
+    const large = ok ++ [_]Field{field("x-long", &long)};
+    inline for (both) |T| {
+        for ([_]bool{ false, true }) |big| {
+            var counting: Counting = .{ .inner = gpa };
+            var h: Harness(T) = undefined;
+            var config: T.Config = .{};
+            if (@hasField(T.Config, "luck")) config.luck = false;
+            try h.init(gpa, .{ .client = null, .session_gpa = counting.allocator(), .config = config });
+            defer h.deinit();
+            _ = try h.control(.client);
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            const id = try rawRequest(T, &h, try head(&bytes, &get), true);
+            const s = h.ses(.server);
+            const idle = counting;
+            try s.sendHead(h.t(.server), id, if (big) &large else &ok, false, h.now);
+            const sent = counting;
+            // What stays between the head and the body is a small head's block, and nothing of a large one.
+            if (big) {
+                try testing.expectEqual(idle.held, sent.held);
+            } else {
+                try testing.expect(sent.held > idle.held and sent.held - idle.held <= 256);
+            }
+            try testing.expectEqual(@as(usize, 4), try s.sendData(h.t(.server), id, "down", true, h.now));
+            try testing.expectEqual(sent.calls + @intFromBool(big), counting.calls);
+            try testing.expectEqual(idle.held, counting.held);
+            try h.run();
+            const raw = h.raw(.client, id);
+            try testing.expect(raw.fin);
+            try testing.expect(std.mem.endsWith(u8, raw.octets.items, "\x00\x04down"));
+        }
+    }
+}
+
+test "a head's block that stayed goes with trailers, with an end without a body, and with the stream" {
+    const Way = enum { trailers, end, reset };
+    inline for (both) |T| {
+        for ([_]Way{ .trailers, .end, .reset }) |way| {
+            var counting: Counting = .{ .inner = gpa };
+            var h: Harness(T) = undefined;
+            var config: T.Config = .{};
+            if (@hasField(T.Config, "luck")) config.luck = false;
+            try h.init(gpa, .{ .client = null, .session_gpa = counting.allocator(), .config = config });
+            defer h.deinit();
+            _ = try h.control(.client);
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            const id = try rawRequest(T, &h, try head(&bytes, &get), true);
+            const s = h.ses(.server);
+            const q = h.t(.server);
+            const idle = counting;
+            try s.sendHead(q, id, &ok, false, h.now);
+            try testing.expect(counting.held > idle.held);
+            switch (way) {
+                .trailers => try s.sendTrailers(q, id, &.{field("x-sum", "1")}, h.now),
+                .end => try testing.expectEqual(@as(usize, 0), try s.sendData(q, id, "", true, h.now)),
+                .reset => s.abort(q, id, code.internal_error),
+            }
+            try testing.expectEqual(idle.held, counting.held);
+            try h.run();
+        }
     }
 }
 
