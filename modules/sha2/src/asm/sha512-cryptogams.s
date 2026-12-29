@@ -2,7 +2,7 @@
 # CRYPTOGAMS sha512-x86_64.pl @ 4acc4a308eab6049d1cf1c7ba61b353a36ce0e2d (https://github.com/dot-asm/cryptogams),
 # Copyright (c) 2006, CRYPTOGAMS by <appro@openssl.org>; BSD-style licence,
 # full text and the list of changes in modules/sha2/NOTICE.
-.text
+.section	.text.zl_sha2_sha512,"ax",@progbits
 .align 64
 .type	.Lzl_sha512_K512,@object
 .Lzl_sha512_K512:

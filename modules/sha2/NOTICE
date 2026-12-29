@@ -31,6 +31,8 @@ CHANGES made to the CRYPTOGAMS output (2026-10-26), all by the recipe:
   - the `.note.gnu.property` section is dropped, and a `.align 64` is
     restated before each table (upstream it precedes the table's `.type`
     line);
+  - each file's code and table are in a section of their own,
+    `.text.zl_sha2_sha256` / `.text.zl_sha2_sha512`, not in `.text`;
   - a four-line provenance header is added to each file.
 The instructions themselves are unchanged.
 

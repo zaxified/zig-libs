@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Fix (size): the CRYPTOGAMS code is in sections of its own (`.text.zl_sha2_sha256`, `.text.zl_sha2_sha512`), so the linker drops it from an optimized program that imports the module and never hashes. In `.text` it stayed: Zig emits module-level assembly always, and since `tlsclient` hashes with this module a plain-HTTP client of `http` carried it (found by `check-http-sizeprobe`). The instructions are unchanged.
+
 - **2026-12-04** — **New:** `expandMessageXof(Xof, k_bits, len_in_bytes, parts, dst)`, `expandMessageXofInto(Xof, k_bits, out, parts, dst)` (run-time length) and `reduceOversizeDst` (`xof.zig`, also `sha2.xof`): RFC 9380 §5.3.2 `expand_message_xof` over a std SHAKE type, the XOF twin of `expandMessageXmd` and the collection's one copy (ed448, decaf448, bls12_381 and voprf each had their own). Any DST length (over 255 bytes reduced per §5.3.3 to `ceil(2k/8)`), hasher state wiped before returning. Tests: RFC 9380 Appendix K.4, K.5 (256-byte DST) and K.6. Additive.
 
 - **2026-11-26** — Fix (secret residue): `expandMessageXmd` wipes every hasher state and the `b_0 XOR b_(i-1)` blocks before returning. The first hasher's state equals `b_0` after `final` and stayed on the dead stack (a ReleaseFast stack probe found it 400 B deep); hash-to-curve feeds this function secret messages (OPAQUE passwords, VOPRF inputs). New `src/stackprobe_test.zig` (needles: the message, `b_0`, `b_0` as state words).

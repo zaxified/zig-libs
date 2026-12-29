@@ -69,7 +69,9 @@ for bits in 256 512; do
         echo "# CRYPTOGAMS sha512-x86_64.pl @ $commit (https://github.com/dot-asm/cryptogams),"
         echo "# Copyright (c) 2006, CRYPTOGAMS by <appro@openssl.org>; BSD-style licence,"
         echo "# full text and the list of changes in modules/sha2/NOTICE."
-        echo ".text"
+        # A section of its own, so that the linker drops the code from a
+        # program that never hashes (Zig emits module assembly always).
+        printf '.section\t.text.zl_sha2_sha%s,"ax",@progbits\n' "$bits"
         # The constant table: from its .type line up to the next function.
         # Its `.align 64` precedes the .type line upstream: vmovdqa loads
         # from it need the alignment.
