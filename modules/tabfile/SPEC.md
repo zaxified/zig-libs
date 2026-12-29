@@ -159,8 +159,9 @@ empties `output` with cancelation blocked.
 
 ## Backlog / deferred
 
-- **Out of memory while a text file is opened is told as `ReadFailed`** (2026-12-25): `Source.textReader` passes on only
-  `InvalidDialect` of what `csvstream.StreamReader.init` returns; `Error` has `OutOfMemory`. Size: S.
+- Closed 2026-12-29, no change: `Source.textReader` cannot lose an `OutOfMemory`. `csvstream.StreamReader.init`
+  allocates nothing and its error set has no `OutOfMemory` (the compiler refuses a prong for it); the reader's later
+  allocations pass it on, which `options: an allocation that fails at any point` checks.
 
 A guard apostrophe of a CSV export is not taken off (decided 2026-12-25): `csvsafe` writes `=1+2` and a
 typed `'=1+2` as the same bytes (README, *Not provided*).
