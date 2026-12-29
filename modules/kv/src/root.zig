@@ -1321,12 +1321,14 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
 // ── Db ───────────────────────────────────────────────────────────────────────
 
 pub const Options = struct {
-    /// The key the keydir hashes under. Null (the default) draws one per `Db`,
-    /// from `Storage.io` where there is one, and takes its `aes()` form: AES
-    /// rounds where the processor has them, SipHash-1-3 where not (what that
-    /// trades, on `keyedhash.Key.aes`). A key given here is used as it is, so
-    /// `keyedhash.Key.random(io)` keeps the keydir on SipHash. Whoever knows
-    /// a given key can search for keys that share one map slot.
+    /// The key the keydir hashes under. Null (the default) draws a SipHash-1-3
+    /// key per `Db`, from `Storage.io` where there is one. A key given here is
+    /// used as it is: `keyedhash.Key.random(io).aes()` hashes with AES rounds
+    /// where the processor has them, which made `get` and `open` about 5 %
+    /// faster on 100 000 keys and promises less against keys chosen to
+    /// collide (what that trades, on `keyedhash.Key.aes`; record keys often
+    /// come from the network, so it is not the default). Whoever knows a
+    /// given key can search for keys that share one map slot.
     hash_key: ?keyedhash.Key = null,
 
     /// Re-verify the whole record's CRC on every `get` (never serve corrupt
@@ -1464,12 +1466,11 @@ pub const BatchError = MutateError || error{
     BatchTooLarge,
 };
 
-/// An empty keydir under `given` (`Options.hash_key`), or else under a key of
-/// this `Db` that hashes with AES rounds where the processor has them.
+/// An empty keydir under `given` (`Options.hash_key`), or else under a
+/// SipHash-1-3 key of this `Db`.
 fn emptyKeydir(store: Storage, given: ?keyedhash.Key) keyedhash.StringMap(Db.Entry) {
     if (given) |key| return .initKey(key);
-    const drawn = if (store.io) |io| keyedhash.Key.random(io) else keyedhash.Key.local();
-    return .initKey(drawn.aes());
+    return if (store.io) |io| .initKey(.random(io)) else .empty;
 }
 
 /// Embedded crash-consistent KV store. See the module doc for the durability
@@ -10382,17 +10383,18 @@ test "hash flooding: keys chosen to collide stay cheap, live and on replay" {
     try testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 4 * n);
 }
 
-test "keydir key: AES form by default, a given key as it is, across a reader's refresh" {
+test "keydir key: SipHash by default, a given key as it is, across a reader's refresh" {
     const gpa = testing.allocator;
     var sim = SimStorage.init(gpa);
     defer sim.deinit();
     {
         var db = try Db.open(gpa, sim.storage(), "db", .{});
         defer db.close();
-        try testing.expectEqual(keyedhash.has_aes, db.keydir.key.kind == .aes);
         try db.put("k", "v");
+        try testing.expectEqual(keyedhash.Key.Kind.siphash13, db.keydir.key.kind);
     }
-    const given = keyedhash.Key.local();
+    // The AES form where the processor has it, else the SipHash key it hands back.
+    const given = keyedhash.Key.local().aes();
     for ([_]bool{ false, true }) |read_only| {
         var db = try Db.open(gpa, sim.storage(), "db", .{ .hash_key = given, .read_only = read_only });
         defer db.close();
