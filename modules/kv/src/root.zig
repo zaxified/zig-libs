@@ -10404,3 +10404,26 @@ test "keydir key: SipHash by default, a given key as it is, across a reader's re
         try testing.expect(db.exists("k"));
     }
 }
+
+test "keydir key: a reader that retries its open keeps the given key" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    {
+        var w = try Db.open(testing.allocator, sim.storage(), "db", .{ .max_file_size = 100 });
+        defer w.close();
+        try w.put("a", v30);
+        try w.put("b", v30);
+        try w.put("c", v30);
+        try w.put("d", v30); // four records of over 30 octets do not fit one file of 100
+        try testing.expect(w.files.items.len >= 2);
+    }
+    const given = keyedhash.Key.local().aes();
+    // The reader loses file 1 once: its second attempt starts from `resetState`.
+    var fl: FlakyStorage = .{ .inner = sim.storage(), .fail_name = "db.1.data", .fails_left = 1 };
+    var r = try Db.open(testing.allocator, fl.storage(), "db", .{ .hash_key = given, .read_only = true });
+    defer r.close();
+    try testing.expectEqual(@as(usize, 2), fl.attempts);
+    try testing.expectEqual(given.kind, r.keydir.key.kind);
+    try testing.expectEqualSlices(u8, &given.bytes, &r.keydir.key.bytes);
+    try testing.expect(r.exists("a") and r.exists("d"));
+}
