@@ -1136,6 +1136,16 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **The server has no option for `quic`'s `Config.used_tokens`** (2026-12-29): with it the first use of a token of an
+  earlier visit proves the client's address, so a first flight of more than three datagrams (a long chain, post-quantum
+  keys) does not wait a round trip. Needs the table made once for all workers of `serve`, a size in the options, and a
+  word on `Admission.Client.proved`, which today means "back from a Retry, address and port": a fresh token proves the
+  host, for IPv6 the /64. Size: S.
+- **Test `serve_memory_test` "max_memory: of bodies that are collected the oldest stays …" failed once under load**
+  (2026-12-29, one of three runs while another build ran beside it; line 171: `transport.memory_closed` was 0 right
+  after the client had seen the close with `excessive_load`). The test seems to read the sum of the workers' counters
+  before the worker has published its own. Load-flaky; passed before and after with the same source.
+
 - **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
   profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
   (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to

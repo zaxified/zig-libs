@@ -27,6 +27,7 @@ const pool_mod = @import("pool.zig");
 const routes_mod = @import("endpoint_routes.zig");
 const answers = @import("endpoint_answers.zig");
 const token_mod = @import("token.zig");
+pub const UsedTokens = @import("used_tokens.zig").UsedTokens;
 const burn = @import("burn.zig");
 const KeyRing = @import("keys.zig").KeyRing;
 const TimerHeap = @import("timer_heap.zig").TimerHeap;
@@ -192,6 +193,12 @@ pub const Config = struct {
     /// read once for each `receive`, so its owner may store another one at any time, on any
     /// thread, for all endpoints that share it. Clients that are in keep what they came in with.
     address_check: ?*const AddressCheck.Shared = null,
+    /// Server: a memory of the NEW_TOKEN tokens that were shown, the same one for all endpoints of the process. With
+    /// it the first use of a token given out with it proves the client's address as a Retry does: no limit of
+    /// `unproved_factor`, so a first flight of more than three datagrams goes out at once (RFC 9000 §8.1.4). Any
+    /// later use, a token of another process or of a server without one, and a first use for which the memory has no
+    /// room spare the Retry and nothing more, as without it. Null: no token lifts the limit.
+    used_tokens: ?*const UsedTokens = null,
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
     drop_from: Load = .{ .handshakes = 4000, .octets = 128 << 20 },
@@ -300,14 +307,28 @@ pub const Incoming = struct {
     local: Address,
     remote: Address,
     version: Version,
-    /// Has it shown that it receives at `remote`?
-    validated: enum { no, retry, new_token },
+    /// Has it shown that it receives at `remote`? `retry`: it came back from a Retry. `new_token`: it brought the
+    /// token of an earlier visit, which whoever saw it can bring again: it is spared the Retry, and its address is not
+    /// proved. `fresh_token`: such a token, shown for the first time (`Config.used_tokens`): proved, as with a Retry.
+    validated: Validated,
     came: Instant,
     /// The connection IDs of its Initial.
     dcid: Cid,
     scid: Cid,
     /// What its first Initial was addressed to, before a Retry.
     original_dcid: Cid,
+
+    pub const Validated = enum {
+        no,
+        retry,
+        new_token,
+        fresh_token,
+
+        /// Its address counts as proved from the first packet on.
+        pub fn proved(v: Validated) bool {
+            return v == .retry or v == .fresh_token;
+        }
+    };
 };
 
 pub const Accept = struct {
@@ -367,6 +388,8 @@ pub const Stats = struct {
     established: u64 = 0,
     token_clients: u64 = 0,
     retry_clients: u64 = 0,
+    /// Initials whose token was shown for the first time and so proved their address (`Config.used_tokens`).
+    fresh_tokens: u64 = 0,
     /// From addresses that proved nothing, for no connection that is here, and what they were answered (`retries`,
     /// `negotiations`, `resets`, `refusals`): UDP payload, and with an `unproved_factor` below 3 the headers of IP and UDP too,
     /// as the limit counts. The connections count their own: `connection.Stats` has the same two. Together the second is never
@@ -754,7 +777,7 @@ pub const Endpoint = struct {
                 if (e.findFirst(hash, h.dcid, &d.remote)) |ref| switch (ref.row) {
                     .waiting => {
                         const w = &e.waiting[ref.slot];
-                        if (w.incoming.validated == .retry) e.counters.unproved_octets_received -= e.weight(d);
+                        if (w.incoming.validated.proved()) e.counters.unproved_octets_received -= e.weight(d);
                         e.keep(w, d);
                         return null;
                     },
@@ -1080,7 +1103,16 @@ pub const Endpoint = struct {
                 in.original_dcid = original;
                 e.counters.unproved_octets_received -= e.weight(d);
             },
-            .new_token => in.validated = .new_token,
+            .new_token => |t| {
+                in.validated = .new_token;
+                // Shown for the first time, to the memory that it was given out with: nobody can have copied it
+                // from an earlier Initial, so it says as much as the token of a Retry (RFC 9000 §8.1.4).
+                if (e.cfg.used_tokens) |m| if (t.issuer == m.id and m.firstUse(p.token[1..25], t.expiry, e.unix(now))) {
+                    in.validated = .fresh_token;
+                    e.counters.fresh_tokens += 1;
+                    e.counters.unproved_octets_received -= e.weight(d);
+                };
+            },
             .bad_retry => {
                 const t = e.refusal(now, &in, .invalid_token, reply) orelse return null;
                 e.counters.bad_tokens += 1;
@@ -1210,8 +1242,8 @@ pub const Endpoint = struct {
             .original_dcid = in.original_dcid,
             .retry_scid = if (in.validated == .retry) in.dcid else null,
             // A token of NEW_TOKEN can be used again by whoever saw it, from its address (RFC 9000 §8.1.4): it
-            // spares the Retry, and the limit against amplification stays.
-            .address_validated = in.validated == .retry,
+            // spares the Retry, and the limit against amplification stays, except at its first use.
+            .address_validated = in.validated.proved(),
             .unproved_factor = w.factor,
             .reset_token = &token,
             .unread_most = @max(e.pool.allowance, Ceiling.aside),
@@ -1219,7 +1251,7 @@ pub const Endpoint = struct {
         for (w.kept[0..w.count]) |x| {
             const bytes = x.chunk[0..x.len];
             // The connection counts it from here on, by its own factor.
-            if (in.validated != .retry) e.counters.unproved_octets_received -= x.weight;
+            if (!in.validated.proved()) e.counters.unproved_octets_received -= x.weight;
             e.feedHalfOpen(c, now, e.half_open.octets + (e.inUse() -| before), &.{ .local = in.local, .remote = in.remote, .ecn = x.ecn, .bytes = bytes });
         }
         const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
@@ -1242,7 +1274,7 @@ pub const Endpoint = struct {
         e.half_open.handshakes += 1;
         e.half_open.octets += @intCast(@max(0, octets));
         e.counters.accepted += 1;
-        e.counters.token_clients += @intFromBool(by == .new_token);
+        e.counters.token_clients += @intFromBool(by == .new_token or by == .fresh_token);
         e.counters.retry_clients += @intFromBool(by == .retry);
         return handleOf(e, i);
     }
@@ -1278,7 +1310,7 @@ pub const Endpoint = struct {
         e.counters.refusals += 1;
         const own = e.drawCid();
         const said = answers.close(reply, in.version, &in.dcid, &in.scid, &own, code);
-        if (in.validated == .retry) return replyTo(in.local, in.remote, said);
+        if (in.validated.proved()) return replyTo(in.local, in.remote, said);
         return e.answer(in.local, in.remote, said).reply;
     }
 
@@ -1579,7 +1611,7 @@ pub const Endpoint = struct {
         var nonce: token_mod.Nonce = undefined;
         e.draw(&nonce);
         var token: [token_mod.new_token_len]u8 = undefined;
-        token_mod.sealNewToken(&token, e.tokenKeys().now, &nonce, &c.path.remote, e.unix(c.now));
+        token_mod.sealNewToken(&token, e.tokenKeys().now, &nonce, &c.path.remote, e.unix(c.now), if (e.cfg.used_tokens) |m| m.id else 0);
         // A client without a token is a client all the same.
         c.sendNewToken(&token) catch {};
     }

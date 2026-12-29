@@ -151,7 +151,7 @@ fn endpoint() !void {
         wire(&retry);
         const a = token.verify(&retry, k, &from, &cid, 1001);
         var new: [token.new_token_len]u8 = undefined;
-        token.sealNewToken(&new, &own_keys[0], &@splat(3), &from, 1000);
+        token.sealNewToken(&new, &own_keys[0], &@splat(3), &from, 1000, 0);
         wire(&new);
         const b = token.verify(&new, k, &from, &cid, 1001);
         if ((a == .retry) != (i < 2) or (b == .new_token) != (i < 2)) return error.WrongVerdict;

@@ -1191,7 +1191,8 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 **What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`) that endpoints of all threads share and
 its owner may store anew at any time. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
 `retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
-Retry (its host was proved within the day), and has the limit of 1 all the same.
+Retry (its host was proved within the day), and has the limit of 1 all the same, unless the server remembers which tokens were shown
+(`Config.used_tokens`) and this one is shown for the first time: then its address is proved (→ *Tokens*).
 
 **The ceiling** (`Config.ceiling`, 2026-12-27; null, the default: none). Each bound above is one connection's, and `max_connections` times the most that one may hold is more than a machine has: `max_waiting`,
 `retry_from` and `drop_from` count handshakes only. A ceiling is a number of octets for everything the endpoint's connections hold. **A connection may hold an eighth of what is free, its allowance**, and nobody is judged by what it does. Free is
@@ -1262,9 +1263,20 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   not, because the last packet was a copy or came from another port, or because Initial packets had gone to two addresses, the endpoint owes it (`Connection.token_owed`) until an address is proved.
 - **The address in a NEW_TOKEN token** is a whole IPv4 address, also when a socket for both families writes it as `::ffff:a.b.c.d`, or the first 64 bits of an IPv6
   address, because clients change the rest (RFC 8981). In a Retry token it is the whole address and the port.
-- **NEW_TOKEN tokens can be used again** within their day, from the same address. No memory is kept to forbid it, so a copy is good for
+- **NEW_TOKEN tokens can be used again** within their day, from the same address. By default no memory is kept to forbid it, so a copy is good for
   whoever saw an Initial with it, also with a forged source address. RFC 9000 §8.1.4 demands that this be limited: such a token spares the Retry and nothing else. The address
-  counts as proved only after a Retry or with a Handshake packet, and until then a client gets three times what it sent (→ *Backlog* for the first use).
+  counts as proved only after a Retry or with a Handshake packet, and until then a client gets three times what it sent.
+- **The first use of a NEW_TOKEN token proves the address, with `Config.used_tokens`** (null by default; RFC 9000 §8.1.4 allows it where replays are prevented). `UsedTokens`
+  (`used_tokens.zig`) is a table the caller gives memory for, shared by the endpoints of all threads of a process: buckets of one cache line with eight entries of 64 bits, each 55 bits of
+  the token's nonce and the hour the token ends in (modulo 256). Nobody but the server chooses a nonce, so nobody can aim at a bucket. No entry is ever taken out: one whose hour is over
+  is a free place. A token is new once: the place is taken with a compare-and-swap, and a thread that then sees the same token in another place of the bucket is not the first either
+  (two threads with one token, a third entry between their looks), so of them at most one is. A full bucket, or a place lost four times in a row, says "used": that client has the limit as
+  before, and nothing else happens. `bucketsFor(n)` gives the size at which `n` tokens fill half: 16 octets for each client that comes back within 25 hours. **Hosts do not share the table,**
+  so a token names the table its use is remembered in: three octets of its sealed body are `UsedTokens.id` (drawn for each process, never 0), five the time it ends at. Only at the
+  process that gave it out does the first use count; at another host with the same key, after a restart, or from a server without a table (the three octets are 0, which is what the
+  eight octets of time were before) it spares the Retry as ever. The memory is looked up when the Initial arrives, so a client whose first Initial is refused or forgotten has used its
+  token up. `Stats.fresh_tokens` counts the first uses, `Incoming.validated` says `fresh_token`. What it buys: a first flight of more than three datagrams (a chain of several
+  certificates, ML-KEM and ML-DSA) goes out at once to a client that was here within the day, where it waited a round trip for the client's Handshake packet. Not measured.
 - **Clocks.** Hosts that share a key may differ by 5 s either way; a token from further ahead is not taken. `Config.unix_at_zero` wrong, whatever it says:
   tokens are not taken or outlive their time; routing, connections and a Retry of the same process go on.
 - **A bad token.** One of a Retry that is spoiled, late or from elsewhere: INVALID_TOKEN at once, because its client does not follow a second Retry. A NAT that changes the port between the two does that too; the client has to begin again. Any other: as if there were none.
@@ -1598,8 +1610,9 @@ not change.
 - **A client's probes with Handshake packets, padded to 1200 octets** until an ACK of one or HANDSHAKE_DONE says that its server believes its address. Tried on the 7 KB handshakes with two hosts
   (→ *Paths*): 0 instead of 1 of 1400 fail with 10 % loss, 6 instead of 8 with 20 %, and with a change of host after 25 or 40 ms and no loss it takes 248 ms instead of 1010. It cures too little of
   the losses to be worth two large datagrams a probe for every client. What is left was not traced; look at the back-off of both ends first.
-- **The first use of a NEW_TOKEN token** could lift the 3x limit, as RFC 9000 §8.1.4 allows if replays are prevented: a server with a certificate chain over three datagrams would
-  save a round trip. Needs a memory of the tokens used within their 24 hours, shared by the workers and hosts that share the key; a filter that forgets by the hour is enough, since a wrong "seen" costs only the round trip.
+- **The first use of a NEW_TOKEN token at another host** (2026-12-29): `Config.used_tokens` is a memory of one process, so a client that comes back to another host of the service, or
+  after a restart, waits the round trip as before. A memory that hosts share needs a store between them; one that outlives a restart needs the table and its `id` kept in a file or in shared memory
+  and a way to take them up again (`init` empties the table and takes a new `id`). Size: M. Also not done: how much the first use saves was not measured with a real chain.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.
 - **Half-open server in 24 KiB** instead of 32.8: once the ClientHello is answered the joiner of TLS (9,220 octets) waits

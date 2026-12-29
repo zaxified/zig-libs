@@ -190,7 +190,7 @@ fn retryToken(client: *const Address, scid: *const Cid, unix: i64) [token.retry_
 }
 fn newToken(client: *const Address, unix: i64) [token.new_token_len]u8 {
     var out: [token.new_token_len]u8 = undefined;
-    token.sealNewToken(&out, &key_a, &@splat(4), client, unix);
+    token.sealNewToken(&out, &key_a, &@splat(4), client, unix, 0);
     return out;
 }
 const Said = @typeInfo(token.Verdict).@"union".tag_type.?;
@@ -330,6 +330,33 @@ test "token: the layout, sealed with a second implementation of the AEAD" {
     want6[1..25].* = @splat(4);
     std.crypto.aead.chacha_poly.XChaCha20Poly1305.encrypt(want6[25..33], want6[33..49], &end, &ad6, @splat(4), key_a);
     try testing.expectEqualSlices(u8, &want6, &newToken(&v6(six, 5000), noon));
+}
+
+test "token: of NEW_TOKEN, which memory of used tokens it names, before a time of five octets" {
+    const client = v4(7, 5000);
+    const none = try Cid.init("whatever");
+    var t: [token.new_token_len]u8 = undefined;
+    token.sealNewToken(&t, &key_a, &@splat(4), &client, noon, 0x010203);
+    const v = token.verify(&t, .{ .now = &key_a }, &client, &none, noon);
+    try testing.expectEqual(@as(u24, 0x010203), v.new_token.issuer);
+    try testing.expectEqual(noon + 24 * 3600, v.new_token.expiry);
+    var ad: [18]u8 = @splat(0);
+    ad[0..2].* = .{ 2, 4 };
+    ad[2..6].* = .{ 192, 0, 2, 7 };
+    var body: [8]u8 = .{ 1, 2, 3, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u40, body[3..8], @intCast(noon + 24 * 3600), .big);
+    var want: [49]u8 = undefined;
+    want[0] = 2;
+    want[1..25].* = @splat(4);
+    std.crypto.aead.chacha_poly.XChaCha20Poly1305.encrypt(want[25..33], want[33..49], &body, &ad, @splat(4), key_a);
+    try testing.expectEqualSlices(u8, &want, &t);
+    // One of a server without such a memory names none, and is what it was when eight octets were the time.
+    const plain = token.verify(&newToken(&client, noon), .{ .now = &key_a }, &client, &none, noon);
+    try testing.expectEqual(@as(u24, 0), plain.new_token.issuer);
+    try testing.expectEqual(noon + 24 * 3600, plain.new_token.expiry);
+    // A clock from before the count of seconds began makes tokens that end at 0, which nobody takes then.
+    token.sealNewToken(&t, &key_a, &@splat(4), &client, -200_000, 5);
+    try testing.expectEqual(Said.none, said(&t, .{ .now = &key_a }, client, &none, -200_000));
 }
 
 test "token: a reset token is HMAC-SHA256 of the connection ID, cut to 16 octets" {

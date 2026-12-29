@@ -87,6 +87,16 @@ while (e.next(now)) |h| {
 - **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
   host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a
   connection reaches its own host.
+- **A first flight of more than three datagrams** (a long certificate chain, post-quantum keys) costs a client that
+  comes back a round trip, because a token of an earlier visit does not prove its address: whoever saw it can show it
+  again. Give `Config.used_tokens` a memory of the tokens that were shown, one for all workers of the process, and the
+  first use of each does prove it:
+
+  ```zig
+  const buckets = try gpa.alloc(quic.endpoint.UsedTokens.Bucket, quic.endpoint.UsedTokens.bucketsFor(100_000));
+  var used: quic.endpoint.UsedTokens = .init(buckets, random_u32); // 16 octets a client that comes back within a day
+  config.used_tokens = &used;
+  ```
 - **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first
   octet of every connection ID names its worker, for a socket filter to steer by; what comes to the wrong one all
   the same is handed over once, also in the middle of a handshake, so workers may come and go.
