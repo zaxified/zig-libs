@@ -22,6 +22,9 @@ authors' other projects depend on it, not the reverse.
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
 
+**Coding agents:** start with [`llms.txt`](llms.txt), one line per module, and the skill in
+[`skills/zig-libs/`](skills/zig-libs/SKILL.md). The catalog below is the same information in full.
+
 > ### ⚠ Written by an AI agent. Read this before a sensitive deployment.
 >
 > Every module here was implemented by an LLM agent working under human direction, then
@@ -219,6 +222,8 @@ CHANGELOG.md   # per-release changes, grouped by module
 CONVENTIONS.md # naming + `meta` tag vocabulary + provenance/SPDX + versioning rules
 SURVEY-PLAYBOOK.md # how a module is surveyed against other implementations before it ships an example
 NEW-MODULES.md # accepted ideas for modules that do not exist yet
+llms.txt       # index for coding agents: one line per module, generated (`zig build gen-llms`)
+skills/zig-libs/SKILL.md     # skill for agents that consume the collection
 modules/<name>/src/root.zig  # `// SPDX-License-Identifier: MIT`, `pub const meta`, API, tests
 modules/<name>/README.md     # what it is + a Provenance line
 modules/<name>/SPEC.md       # wire format, limits, anchoring, what is deliberately not done

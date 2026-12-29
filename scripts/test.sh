@@ -1794,6 +1794,7 @@ cmd_changed() {
     [[ -n "$files" ]] && step "check-portable-table" zig build check-portable-table
     [[ -n "$files" ]] && step "check-libs-table" zig build check-libs-table
     [[ -n "$files" ]] && step "check-catalog-table" zig build check-catalog-table
+    [[ -n "$files" ]] && step "check-llms" zig build check-llms
     # build.zig's `fingerprint_exempt` must still be exactly the declarations
     # no module wiring reaches: a stale name would hide a re-key. ~0.1 s.
     (( trigger_catalog )) && step "check-fingerprint-exempt" ./scripts/checks/fingerprint-exempt.py
@@ -2074,6 +2075,7 @@ phase_checks_fast_tail() {
     step "check-portable-table" zig build check-portable-table
     step "check-libs-table" zig build check-libs-table
     step "check-catalog-table" zig build check-catalog-table
+    step "check-llms" zig build check-llms
 }
 
 # The slow ones (5 s .. 2 min each, ~3 min together), after every cheap check

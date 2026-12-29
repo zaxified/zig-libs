@@ -25,7 +25,7 @@ if (( sends )) && [[ "${ZIGLIBS_SKIP_PREPUSH:-0}" != 1 ]]; then
     # pushed commit: 2026-11-14 the benchkit catalog row was regenerated and
     # left out of the commit (push CI 43643897430 + full CI 43643944806 red).
     # For these files the tree and the commit must agree, so refuse.
-    stale_generated="$(git status --porcelain --untracked-files=no -- README.md 'modules/*/SPEC.md' \
+    stale_generated="$(git status --porcelain --untracked-files=no -- README.md llms.txt 'modules/*/SPEC.md' \
         scripts/checks/ctgrind-expected.tsv scripts/checks/ct-compare-expected.tsv | cut -c4-)"
     if [[ -n "$stale_generated" ]]; then
         echo "pre-push: generated/pinned files differ from HEAD -- commit them (or restore them) first:" >&2

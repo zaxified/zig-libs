@@ -29,6 +29,12 @@ directory.
 
 ### Collection-wide notes (belong to no single module)
 
+- **`llms.txt` (2026-12-29):** a compact index for coding agents at the repository root, shipped in the package:
+  how to add the collection, then one line per module (grade, what it does, platform). The module lines are
+  generated from the same sources as the README catalog (`zig build gen-llms`; `check-llms` fails when stale).
+- **`skills/zig-libs/` (2026-12-29):** a skill for coding agents that consume the collection, shipped in the
+  package: where the index is, how to add the dependency, in which order to read a module's documentation,
+  what the grades mean. It holds no copy of the index.
 - **No-panic sweep of 2026-12-20..22: every module was covered.** The serious findings are listed in the
   Security section of the release that carries the fixes, each with the tags that have the defect; whoever
   pins an earlier tag should move.
