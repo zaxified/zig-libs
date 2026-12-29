@@ -561,7 +561,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
             // Packets given up that arrived after all. `largest_acked` is still what it was before this frame:
             // how far behind the late packet came.
-            if (space == .application and r.gone.len != 0) {
+            // A packet that was truly lost stays remembered for good, and its connection goes on: the usual frame,
+            // one range above everything given up, must not walk the runs each time.
+            if (space == .application and r.gone.len != 0 and (ack.tail.len != 0 or ack.largest -| ack.first_range <= r.gone.top())) {
                 // A CE mark that this frame is the first to report came in the period too: its reduction stays,
                 // whether `checkEcn` below gets to count the mark or not.
                 if (ack.ecn) |c| if (c.ce > s.ce_seen) {

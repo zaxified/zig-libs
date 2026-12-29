@@ -26,6 +26,13 @@ pub const LostRuns = struct {
         return m.runs[0..m.len];
     }
 
+    /// The highest number remembered, 0 with none: an acknowledgement of higher numbers only finds nothing here.
+    pub fn top(m: *const LostRuns) u64 {
+        var highest: u64 = 0;
+        for (m.slice()) |run| highest = @max(highest, run.first + (run.count - 1));
+        return highest;
+    }
+
     /// A packet was given up. It joins the newest run if it is the next number on the same path.
     pub fn add(m: *LostRuns, pn: u64, path: u1) void {
         if (m.len > 0) {
@@ -98,6 +105,14 @@ const testing = std.testing;
 
 test "lost runs: packets given up in a row are one run, and a late acknowledgement takes them out once" {
     var m: LostRuns = .{};
+    try testing.expectEqual(@as(u64, 0), m.top());
+    for (10..15) |pn| m.add(pn, 0);
+    try testing.expectEqual(@as(u64, 14), m.top());
+    // The other path may give up a lower number later: the highest is not always the newest.
+    m.add(20, 1);
+    m.add(15, 1);
+    try testing.expectEqual(@as(u64, 20), m.top());
+    m = .{};
     for (10..15) |pn| m.add(pn, 0);
     m.add(15, 1);
     m.add(20, 1);
