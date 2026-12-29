@@ -189,6 +189,23 @@ outside the root.
 - **No XML 1.1** (`version` must be `1.` and digits, `1.1` itself and anything else is `UnsupportedVersion`; every other `1.x` is read as 1.0, like libxml2). Only libxml2 and an optional normalisation switch of quick-xml implement it; expat, roxmltree, Go's `encoding/xml` and the Zig parsers read 1.0 only, and 1.1 documents are rare (its only visible changes are the extra name and line-end characters). An opt-in `1.1` reading would be the owner's call.
 - **Entities with markup in their replacement text** — libxml2 and expat re-enter the parser on a replacement text, with amplification limits; roxmltree, quick-xml, Go's `encoding/xml` and the Zig parsers do not expand such entities. Every consumer here (`xmldsig`, `saml`, `xmlenc`, `netconf`, `iec61850`) reads untrusted input where a DTD entity is the classic XXE / billion-laughs hazard, so the refusal (an entity whose replacement text holds markup, `<`, is is `UnsupportedEntity`; see *Encodings, internal entities, writer*) is the behaviour kept.
 - **No XPath** — the `xmldsig`/`saml` layers navigate the tree directly.
+- **The AES hash (`keyedhash.Key.aes`) for the parser's and reader's tables** — measured 2026-12-29 and not
+  taken; the tables stay on SipHash-1-3, which costs this much. ReleaseFast, one pinned core, two runs of 6 a side
+  (each the best of 7); time under AES over time under SipHash, run 1 / run 2:
+
+  | row | SipHash, run 1 / run 2 | AES / SipHash |
+  |---|---|---|
+  | `parse`, 1000 elements of 20 namespace declarations each | 8.13 / 8.13 ms | 0.94 / 0.97 |
+  | `parse`, 20000 `xml:id` | 17.05 / 16.93 ms | 0.95 / 0.97 |
+  | `Reader`, 20000 elements under 32 bindings | 5.22 / 5.29 ms | 0.96 / 0.98 |
+  | `parse`, the same document | 14.93 / 14.98 ms | 0.99 / 1.01 |
+  | `parse` of a 17-octet document (run 2 only) | 439 ns | 1.05 |
+
+  The ranges of the two sides overlap on every row when the runs are pooled, so no gain of 3 % stands. The small
+  document loses because every parse derives the AES key from the drawn one (`Key.aes`: four more SipHash calls)
+  whether or not a table is ever filled; whoever reopens this starts with deriving the key only when a table is.
+  The reference, libxml2 2.15.4, hashes with a seeded non-cryptographic function (`dict.c`, `xmlDictHashName`);
+  libexpat 2.8.5, which `tools/bench_reader.zig` times the reader against, with SipHash-2-4 (`lib/xmlparse.c`).
 - **Encodings beyond UTF-8/UTF-16/ISO-8859-1/US-ASCII** are rejected
   (`UnsupportedEncoding`); those four are transcoded to UTF-8.
 - **No external resource access of any kind** — by construction, not by config.
