@@ -50,8 +50,10 @@ const Blocker = struct {
     fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Blocker = @ptrCast(@alignCast(ctx));
         // The sketch's counters: whole 64-byte blocks. A node is aligned the
-        // same way, but its length in these tests is no multiple of 64.
-        if (a.toByteUnits() >= 64 and len % 64 == 0) {
+        // same way, but its length in these tests is no multiple of 64; the
+        // index's buckets are whole blocks too, two of them (128 bytes) in
+        // the caches of these tests, where the smallest sketch has four.
+        if (a.toByteUnits() >= 64 and len % 64 == 0 and len >= 256) {
             self.blocked += 1;
             return null;
         }
@@ -302,13 +304,13 @@ test "reserve: generation, dirty bit and stats are set before commit" {
     try testing.expect(c.get("r", 0, 8) == null);
 }
 
-test "discard counts a removal; a doomed (borrowed) removal fires the hook, counts, and parks key-less" {
+test "discard fires no hook; a doomed (borrowed) removal fires the hook and parks key-less" {
     var sink = Sink{};
     var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 100, .on_evict = Sink.hook, .on_evict_ctx = &sink });
     defer c.deinit();
     const f = c.reserve("r", 2, 0, 0, 0).?;
     c.discard(f);
-    try testing.expectEqual(@as(u32, 1), c.removals);
+    try testing.expectEqual(@as(u32, 0), c.map.count());
     try testing.expectEqual(@as(usize, 0), sink.fired);
 
     c.put("a", "xy", 0, 0, 0);
@@ -316,10 +318,10 @@ test "discard counts a removal; a doomed (borrowed) removal fires the hook, coun
     _ = c.get("a", 0, 0); // a is protected, once the hit is settled
     root.test_steps.settleHits(&c);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
-    const before = c.removals;
+    const before = c.map.count();
     const b = c.pin("a", 0, 0).?;
     try testing.expect(c.remove("a"));
-    try testing.expectEqual(before + 1, c.removals);
+    try testing.expectEqual(before - 1, c.map.count());
     try testing.expectEqual(@as(usize, 1), sink.fired);
     try testing.expectEqual(EvictReason.evicted, sink.reason);
     try testing.expectEqual(@as(usize, 0), c.protected_count);
@@ -513,35 +515,29 @@ test "adaptive window: off, or a zero-capacity cache, never samples or climbs" {
     try testing.expectEqual(@as(u64, 0), z.climbs);
 }
 
-// ── index tombstones ────────────────────────────────────────────────────────
+// ── the index under removals ────────────────────────────────────────────────
 
-fn firstRebuildAt(live: usize) !struct { removals: u32, cap: u32 } {
+test "removals leave the index as it was: no rebuild, no growth, no bucket still marked as passed by" {
     var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 4096 });
     defer c.deinit();
     var buf: [16]u8 = undefined;
-    for (0..live + 1) |i| c.put(std.mem.print(&buf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
-    _ = c.remove("k0");
+    for (0..300) |i| c.put(std.mem.print(&buf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
     const cap = c.map.capacity();
-    for (0..2000) |it| {
-        const r = c.removals;
-        const before = c.stats.rehashes;
-        c.put(std.mem.print(&buf, "k{d}", .{live + 1 + it}) catch unreachable, "v", 0, 0, 0);
-        if (c.stats.rehashes > before) {
-            try testing.expectEqual(@as(u32, 0), c.removals);
-            return .{ .removals = r, .cap = cap };
-        }
-        _ = c.remove(std.mem.print(&buf, "k{d}", .{1 + it}) catch unreachable);
+    const epoch = c.map_epoch;
+    // A removal and an insert, 4000 times over: the old index was rebuilt
+    // every capacity/4 removals to shed their tombstones.
+    for (0..4000) |it| {
+        try testing.expect(c.remove(std.mem.print(&buf, "k{d}", .{it}) catch unreachable));
+        c.put(std.mem.print(&buf, "k{d}", .{300 + it}) catch unreachable, "v", 0, 0, 0);
     }
-    return error.NeverRebuilt;
-}
-
-test "the index is rebuilt once removals reach max(32, capacity/4), not before and not later" {
-    const small = try firstRebuildAt(10);
-    try testing.expect(small.cap / 4 < 32);
-    try testing.expectEqual(@as(u32, 32), small.removals);
-    const large = try firstRebuildAt(300);
-    try testing.expect(large.cap / 4 > 32);
-    try testing.expectEqual(@as(u32, large.cap / 4), large.removals);
+    try testing.expectEqual(cap, c.map.capacity());
+    try testing.expectEqual(epoch, c.map_epoch);
+    try testing.expectEqual(@as(u64, 0), c.stats.rehashes);
+    try testing.expectEqual(@as(u32, 300), c.map.count());
+    for (4000..4300) |i| try testing.expect(c.get(std.mem.print(&buf, "k{d}", .{i}) catch unreachable, 0, 0) != null);
+    // With every entry gone, no bucket remembers one that passed it by.
+    for (4000..4300) |i| try testing.expect(c.remove(std.mem.print(&buf, "k{d}", .{i}) catch unreachable));
+    try testing.expectEqual(@as(usize, 0), c.map.passedBy());
 }
 
 // ── Sharded ─────────────────────────────────────────────────────────────────

@@ -150,12 +150,26 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   per-insert entry-visit count of the eviction path does not grow with capacity.
 - **One hash per operation.** `Cache.Key` carries the one keyed hash of the key
   (`Cache.hash_key`, from `Options.hash_key`; `Sharded` passes one key to every shard); the node stores it
-  (`Node.hash`, the map rehashes from it), the shard is bits 32 and up of it, and the frequency
+  (`Node.hash`, the index re-files from it when it grows), the shard is bits 32 and up of it, and the frequency
   sketch re-mixes it (`FrequencySketch.hashPair`, a splitmix finalizer) instead of hashing the
   key bytes again; a test pins the spread of a shard's keys over map slots, fingerprints,
   doorkeeper bits and sketch blocks. The sketch uses Caffeine's block layout (the key's four
   counters in one 64-byte block). A miss records nothing anywhere (Caffeine and otter
-  record on hits and writes only). The key map is kept at most half full (std's default is 80 %).
+  record on hits and writes only).
+- **The key index is a table of one-line buckets (2026-12-29, `src/bucket_map.zig`).** A bucket is 64
+  bytes: seven tags (seven bits of the key's hash from its top, 0 = free), a count of the entries
+  that found it full and lie in a later bucket, and the seven node pointers. The bucket is chosen
+  by the low bits of the hash (the shard by bits 32 and up, so the three share none). A lookup
+  compares the seven tags in one word operation, follows the pointers of equal tags and goes on to
+  the next bucket only while the count says some entry passed this one by; it ends after one round
+  at the latest. A removal clears its slot and takes its counts back, so there is no tombstone and
+  the table is never rebuilt for removals: under churn its walks are those of a freshly built one.
+  (A count that reached 255 stays until the table grows or is cleared; it takes 255 entries past
+  one full bucket at a time, which the keyed hash does not give an outsider.) The table doubles
+  before it would be more than half full; nodes are re-filed from `Node.hash`, no key is hashed
+  again. Entries move only then, so a `scan` restarts only on growth. Until 2026-12-29 the index
+  was `std.HashMapUnmanaged` (tag bytes and slots in two arrays, a tombstone per removal, rebuilt
+  by this module every capacity/4 removals); `Stats.rehashes` counted those rebuilds and is 0 now.
 
 ## Borrow seam — `pin` / `reserve` / `release`
 
@@ -316,6 +330,16 @@ threads, everything else injects `now_ns`/generation, so no real clock), `zig bu
   queue place, expiry slot, stamps and hit count, shows `on_evict` the old bytes, may be written
   from a slice of the old value, and drops the key when its allocation is refused, with every
   earlier byte freed (failing allocator).
+- **The key index (2026-12-29).** `bucket_map.zig` has tests of its own on nodes with chosen hashes:
+  a bucket is 64 bytes and the empty table answers without an allocation; growth before half full
+  with every entry found after each; a refused growth changes nothing; which slots a lookup
+  compares (by counting the key compares: equal tags only, no other bucket unless one was passed
+  by); an entry behind a full bucket, the wrap at the table's end, and the counts taken back
+  exactly by removals; a lookup of an absent key that ends although every bucket was passed by; a
+  count that sticks at 255; the iterators' slot order and start index. On the cache: 4 000
+  removals and inserts neither grow nor rebuild the index and leave no bucket marked, a `scan`
+  goes on across removals and inserts and shows an entry present throughout exactly once, and a
+  key's slot is the same after its bucket neighbours left.
 - **Time-to-idle, adaptive window, `getOrLoad`.** Idle expiry: hit/put refresh, the strict
   boundary, the earlier of write TTL and idle deadline, `Stats.expired`, eviction taking an idle-expired entry
   before the frequency contest, a hit re-filing the entry in the expiry heap, `pin` as an access,
@@ -421,6 +445,15 @@ hit; with the shared fill, where they are scattered, a hit went from 301–315 t
 The hit ratio on three Zipf traces with a scan mixed in is the same to the last hit
 (`BENCH_SOLO=ratio`).
 
+The bucket index of 2026-12-29 (§ Design), measured the same way against the node layout alone:
+get miss 125 → 82–84 cycles, put evict 696–709 → 479–492, the Zipf mix 444–464 → 410–431, put
+update 216–221 → 206–212, get hit 184–195 → 180–191 (no change; with the shared fill it was 3 to
+5 % slower in each of three sittings). A miss reads one line of the table and stops; an insert
+that evicts no longer pays for the rebuild that shed tombstones nor for the probes over them.
+Hit ratios unchanged again. A profile of get hit after it (`perf`): 39 % in the lookup, 18 % in
+the shard's `getBuf` with its lock, 11 % in the hash; of put evict: 21 % in `putKey`, 20 % in the
+admission contest's two sketch reads (`frequency`), 13 % in the removal of the victim.
+
 From 2026-12-23 to 2026-12-29 the key was hashed with SipHash-1-3 by default, where it had been
 Wyhash. The row that showed it was get miss, 1.20× of otter (36 to 38 ns against 30 to 32). otter
 runs on Go's map hash (AES rounds) and quick_cache on `ahash`; with the same kind of hash as the
@@ -470,13 +503,20 @@ that back.
 - **`getOrLoad` stamping the load's completion.** The cache owns no clock; the stamp is the call's `now_ns`.
 - **`Sharded.Options.io`** (the shard lock and the single-flight wait as `std.Io` waits): the callbacks and loaders must not
   suspend, which is documented, and no in-tree callback does; no reference cache has an `Io`.
+- **A preferred slot in the home bucket of the index** (2026-12-29): the hash names one of the seven slots, an insert
+  takes it when it is free and a lookup tries it before it compares all seven tags, so that the node's address does not
+  wait for that comparison. Measured against the index without it (user cycles per operation, three alternating runs):
+  get hit 188–194 against 189–196 (288–302 against 291–309 with the shared fill: no gain either way), get miss 93–97
+  against 87–89 (7 % slower), put update 331–422 against 309–313 (shared fill). Removed.
 - **A differential oracle against `karlseguin/cache.zig`.** That cache is a plain LRU with TTL and ref-counted entries; this
   module evicts by W-TinyLFU, so the two disagree on the hit and miss sequence as soon as the capacity bites, and without
   capacity pressure there is nothing but TTL arithmetic left to compare, which the injected-clock model-fuzz already covers.
 
 ## Backlog / deferred
 
-None open.
+- Remove `Stats.rehashes` at the next BREAKING change: it counted the rebuilds of the index that shed tombstones and
+  is always 0 since the bucket index of 2026-12-29 (the field is kept so that no consumer breaks; it gets no other
+  meaning).
 
 2026-12-29, delta mutation of the hit path (a mark and a count on the node, settled at the queue head), the same-size
 replace and the default hash key: 103 mutants, 96 killed, 7 equivalent, 0 open; no defect in the code. Eight tests
@@ -495,11 +535,10 @@ helper `settleHits`; both also fail an assertion when run against the tests of t
   the card has the figures). Done 2026-12-29: the hash (AES rounds, as quick_cache's) and the hit (a reference mark
   instead of a queue move and a sketch write), and the node (the fields a lookup reads in one cache line, the key
   and a fitting value in the node's own allocation: a tenth off put evict and the Zipf mix, a quarter less memory
-  per entry, nothing on get hit in this bench, § Performance).
-  What is left of the data layout: (2) the eviction: the contest reads four sketch lines per insert, where quick_cache keeps a
-  ghost list of hashes; (3) the map: std's keeps metadata and slots in two arrays, a group-probed table keeps the
-  hash bits beside the slot. Each is a change of its own with the model-fuzz and the sweeps re-run; (1) is the
-  largest part of a hit. Owner's decision pending (2026-12-29): whether quick_cache becomes the reference of the
+  per entry, nothing on get hit in this bench, § Performance), and the map (one-line buckets with the hash bits
+  beside the slots and no tombstones: a third off get miss and off put evict). What is left of the data layout: the
+  eviction: the contest reads four sketch lines per insert, where quick_cache keeps a ghost list of hashes; that
+  changes which entries are admitted, so it is a decision about the hit ratio first. Owner's decision pending (2026-12-29): whether quick_cache becomes the reference of the
   card now (the module then stays at "over 1.1× the reference" until this item is done) or once it is.
 
 ## Anchoring

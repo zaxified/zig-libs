@@ -103,6 +103,7 @@ const builtin = @import("builtin");
 /// full contract — the value handoff, the per-shard eviction semantics, and
 /// what the aggregate operations do and do not guarantee.
 pub const Sharded = @import("sharded.zig").Sharded;
+const BucketMap = @import("bucket_map.zig").BucketMap;
 
 /// Private steps of `Cache` that this module's other test files drive; empty
 /// outside a test build.
@@ -139,7 +140,8 @@ pub const Stats = struct {
     hits: u64 = 0,
     misses: u64 = 0,
     evictions: u64 = 0,
-    /// Times the index was rebuilt to shed tombstones (see `Cache.removals`).
+    /// Always 0 since 2026-12-29. It counted the rebuilds of the index that
+    /// shed the tombstones of removed entries; the index has none any more.
     rehashes: u64 = 0,
     expired: u64 = 0,
     /// Candidates that won the W-TinyLFU frequency contest against the main
@@ -697,37 +699,25 @@ pub const Cache = struct {
         return .{ .bytes = n.key(), .hash = n.hash };
     }
 
-    /// The map hashes a node by its stored hash and compares its key bytes.
-    const NodeContext = struct {
-        pub fn hash(_: NodeContext, n: *Node) u64 {
-            return n.hash;
-        }
-        pub fn eql(_: NodeContext, a: *Node, b: *Node) bool {
-            keyedhash.countCompare();
-            return std.mem.eql(u8, a.keyBytes(), b.keyBytes());
-        }
-    };
-
-    /// Looks a node up by a caller's `Key`.
+    /// Looks a node up by a caller's `Key`: the index files a node under
+    /// `Node.hash` and asks this whether the key bytes are the same.
     const KeyAdapter = struct {
-        pub fn hash(_: KeyAdapter, k: Key) u64 {
-            return k.hash;
-        }
-        pub fn eql(_: KeyAdapter, k: Key, n: *Node) bool {
+        pub inline fn eql(_: KeyAdapter, k: Key, n: *Node) bool {
             keyedhash.countCompare();
             return std.mem.eql(u8, k.bytes, n.keyBytes());
         }
     };
 
     alloc: std.mem.Allocator,
-    /// Kept at most half full (std's default is 80 %): a miss probes until a
-    /// free slot, and at 80 % those runs were the part of a miss that was
-    /// ours to cut -- get_miss 37.1 → 34.2 ns, put_evict 258 → 197 ns,
-    /// zipf_mixed 145 → 131 ns (`bench-ramcache`, 2026-10-25), for ~7 bytes
-    /// more per entry (a slot is a pointer plus a metadata byte).
-    map: std.HashMapUnmanaged(*Node, void, NodeContext, 50) = .empty,
-    /// Bumped whenever the index relocates its slots (a grow, a rebuild):
-    /// `scan` restarts a walk whose cursor predates it.
+    /// The key index (`bucket_map.zig`): buckets of seven node pointers with
+    /// seven hash bits beside each, one cache line a bucket, at most half
+    /// full. A removal leaves no tombstone, so the index is never rebuilt to
+    /// shed them; until 2026-12-29 this was `std.HashMapUnmanaged`, rebuilt
+    /// once per capacity/4 removals, which was a fifth of an insert that
+    /// evicts.
+    map: BucketMap(Node) = .empty,
+    /// Bumped whenever the index relocates its slots (a grow): `scan`
+    /// restarts a walk whose cursor predates it.
     map_epoch: u32 = 0,
     bytes: usize = 0,
     options: Options,
@@ -785,18 +775,6 @@ pub const Cache = struct {
     /// 1, the map's slot count per scan in pass 2). Linear in the cache size per call; the sweep
     /// RC-6 regression test reads this counter rather than a clock.
     match_visits: u64 = 0,
-    /// Entries removed from `map` since its last rebuild. ⛔ std's open-addressing
-    /// map leaves a TOMBSTONE per removal and hands the slot back to `available`
-    /// (`removeByIndex`: `available += 1`), so a remove-then-insert workload --
-    /// which is what a cache under miss pressure IS -- never triggers the grow
-    /// that would clear them. The table fills with tombstones until it has no
-    /// free slot left, and from then on every lookup of an ABSENT key (the `pin`
-    /// before every `reserve`) walks the whole table. Measured on pagecache over
-    /// a flat backend, 4 KiB pages, 93 % misses: 700 000 instructions per access
-    /// at a 1 024-entry budget, 92 % of them in the map's probe loop; the same
-    /// probe with the rebuild below: see the CHANGELOG. `maintain` rebuilds the
-    /// index once this passes a quarter of the capacity.
-    removals: u32 = 0,
     /// Current admission-window size in entries while `Options.adaptive_window`
     /// is on (otter `windowMaximum`); unused otherwise (`windowCap` then
     /// derives the fixed ~1 %).
@@ -1405,7 +1383,6 @@ pub const Cache = struct {
         // itself be empty).
         const removed = self.map.removeAdapted(keyOf(n), KeyAdapter{});
         std.debug.assert(removed);
-        self.removals +|= 1;
         switch (n.bits.region) {
             .window => self.window_count -= 1,
             .probation => self.probation_count -= 1,
@@ -1557,8 +1534,8 @@ pub const Cache = struct {
     ///
     /// Weakly consistent, as Caffeine's `asMap()` views and otter's `Range`: an
     /// entry present for the whole walk is visited at least once, exactly once
-    /// unless the index was rebuilt between two calls (a grow, a tombstone
-    /// shed), in which case the walk starts again from the beginning and
+    /// unless the index grew between two calls (removals never move an
+    /// entry), in which case the walk starts again from the beginning and
     /// may show entries twice; an entry inserted or removed during the walk may
     /// or may not be seen. A `scan` neither counts as an access (no hit, no
     /// frequency, no idle refresh, no promotion) nor removes an expired entry.
@@ -1778,7 +1755,6 @@ pub const Cache = struct {
                 return true;
             }
             self.map.removeByPtr(slot);
-            self.removals +|= 1;
             // The hits it collected go to the sketch, where they outlive it.
             if (reason == .evicted) if (self.sketch) |*s| s.add(n.hash, self.nodeFreq(n));
             self.lruRemove(n.bits.region, n);
@@ -1834,7 +1810,6 @@ pub const Cache = struct {
     /// snapshot it was given.
     fn doomEntry(self: *Cache, k: Key, reason: ?EvictReason) void {
         const n = self.map.fetchRemoveAdapted(k, KeyAdapter{}).?.key;
-        self.removals +|= 1;
         std.debug.assert(n.pins > 0);
         // A `null` reason means "unlink it, but tell nobody" — `discard`'s
         // case, where the bytes were never written and handing a caller's
@@ -2137,7 +2112,6 @@ pub const Cache = struct {
         }
         self.shrinkWindow();
         self.enforceProtectedCap();
-        self.shedTombstones();
     }
 
     /// Window overflow without global pressure: the main region has room
@@ -2251,23 +2225,6 @@ pub const Cache = struct {
         }
         n.bits.region = .window;
         self.window_count += 1;
-    }
-
-    /// Rebuild the index once removals since the last rebuild pass a quarter
-    /// of its capacity, so a lookup never probes more than that many
-    /// tombstones. O(capacity) once per capacity/4 removals -- a few
-    /// instructions per removal, against a whole-table walk per lookup
-    /// without it. Only here, at the end of `maintain`: nothing in this
-    /// module holds an `*Entry` across it (borrows hold `*Node`, which the
-    /// rebuild does not move), and every insert passes through `maintain`.
-    fn shedTombstones(self: *Cache) void {
-        const cap = self.map.capacity();
-        if (cap == 0) return;
-        if (self.removals < @max(32, cap / 4)) return;
-        self.map.rehash(NodeContext{});
-        self.map_epoch +%= 1;
-        self.removals = 0;
-        self.stats.rehashes += 1;
     }
 
     /// Settles at once every hit the main region still owes: promotes each
@@ -2395,6 +2352,7 @@ pub const Cache = struct {
 // file's tests into the test binary.
 test {
     _ = @import("sharded.zig");
+    _ = @import("bucket_map.zig");
     _ = @import("audit_test.zig");
     _ = @import("sweep_test.zig");
     _ = @import("sweep_sharded_test.zig");
@@ -2679,21 +2637,28 @@ test "clear frees everything but keeps cumulative counters" {
 
 // ── borrow seam ─────────────────────────────────────────────────────────────
 
-test "miss churn sheds the index's tombstones: the map is rebuilt, every live key still answers" {
-    // Every miss on a full cache is a remove plus an insert. std's map keeps
-    // a tombstone per remove and never rebuilds on its own (a remove hands
-    // the slot back to `available`), so without `shedTombstones` this loop
-    // ends with a table that has no free slot and a probe that walks all of
-    // it. RED without the rebuild: `rehashes` stays 0.
+test "miss churn leaves the index as large as it was, and a lookup of an absent key stays short" {
+    // Every miss on a full cache is a remove plus an insert. The index
+    // takes a removal back completely (`bucket_map.zig`), so 4096 of them
+    // neither grow it nor lengthen a walk; the std map this replaced kept
+    // a tombstone per removal and was rebuilt to shed them.
     var c = testCache(1 << 20, 64);
     defer c.deinit();
     var k: [16]u8 = undefined;
-    for (0..4096) |i| {
+    for (0..64) |i| c.put(std.mem.print(&k, "key{d}", .{i}) catch unreachable, "v", 0, 0, 0);
+    const cap = c.map.capacity();
+    for (64..4096) |i| {
         c.put(std.mem.print(&k, "key{d}", .{i}) catch unreachable, "v", 0, 0, 0);
     }
-    try testing.expect(c.stats.rehashes >= 1);
-    try testing.expect(c.stats.rehashes <= 4096 / 32);
-    // The rebuild kept the live set intact: the newest keys are resident.
+    try testing.expectEqual(cap, c.map.capacity());
+    try testing.expectEqual(@as(u64, 0), c.stats.rehashes);
+    // 64 entries in 32 buckets: the entries that passed a bucket by are
+    // few, whatever came and went before.
+    try testing.expect(c.map.passedBy() <= 4);
+    keyedhash.test_compares = 0;
+    for (0..1000) |i| try testing.expect(c.get(std.mem.print(&k, "absent{d}", .{i}) catch unreachable, 0, 0) == null);
+    try testing.expect(keyedhash.test_compares < 100); // a key compare needs an equal 7-bit tag
+    // The live set is intact: the newest keys are resident.
     var live: usize = 0;
     for (4096 - 8..4096) |i| {
         if (c.get(std.mem.print(&k, "key{d}", .{i}) catch unreachable, 0, 0)) |v| {
@@ -4473,7 +4438,7 @@ test "mutation 2026-11-25: scan: a grow late in the walk restarts it, and misses
     }
 }
 
-test "mutation 2026-11-25: scan: an in-place rehash (tombstones shed) late in the walk restarts it, and misses no entry that was there throughout" {
+test "scan: removals and inserts that do not grow the index leave the walk where it stands, and an entry there throughout is shown exactly once" {
     var c = testCache(1 << 24, 100_000);
     defer c.deinit();
     var buf: [16]u8 = undefined;
@@ -4491,20 +4456,25 @@ test "mutation 2026-11-25: scan: an in-place rehash (tombstones shed) late in th
     try scanPastSeventyPercent(&c, &cur, &col);
     const epoch = c.map_epoch;
     const cap = c.map.capacity();
-    const rehashes = c.stats.rehashes;
-    // Enough removals that the next insert sheds the tombstones in place: the slots move, the capacity does not.
+    const slot = cur.slot;
+    // 300 removals and as many inserts: no entry that stays is moved (the index this replaced
+    // was rebuilt after capacity/4 removals, which restarted the walk and showed entries twice).
     for (0..300) |i| {
         const k = std.fmt.bufPrint(&buf, "f{d}", .{i}) catch unreachable;
         try testing.expect(c.remove(k));
     }
-    c.put("z", "z", 0, 0, 0);
-    try testing.expectEqual(rehashes + 1, c.stats.rehashes);
+    for (0..300) |i| {
+        const k = std.fmt.bufPrint(&buf, "z{d}", .{i}) catch unreachable;
+        c.put(k, k, 0, 0, 0);
+    }
     try testing.expectEqual(cap, c.map.capacity());
-    try testing.expect(c.map_epoch != epoch);
+    try testing.expectEqual(epoch, c.map_epoch);
+    try testing.expect(!c.scan(&cur, 0, 0, 1, ScanCollector.hook, &col));
+    try testing.expect(cur.slot > slot); // it went on, not back to the start
     while (!c.scan(&cur, 0, 0, 1000, ScanCollector.hook, &col)) {}
     for (0..40) |j| {
         const k = std.fmt.bufPrint(&buf, "s{d}", .{j}) catch unreachable;
-        try testing.expect(col.count(k) >= 1);
+        try testing.expectEqual(@as(usize, 1), col.count(k));
     }
 }
 
@@ -4525,7 +4495,7 @@ fn slotOf(c: *const Cache, key: []const u8) ?usize {
     return null;
 }
 
-test "mutation 2026-11-25: scan: a shed of tombstones moves a key to a slot behind the cursor, and the restarted walk still shows it" {
+test "scan: the removal of a key's bucket neighbour does not move the key: its slot is the same before and after" {
     var c = testCache(1 << 24, 100_000);
     defer c.deinit();
     var buf: [24]u8 = undefined;
@@ -4534,61 +4504,19 @@ test "mutation 2026-11-25: scan: a shed of tombstones moves a key to a slot behi
         c.put(k, k, 0, 0, 0);
     }
     const cap = c.map.capacity();
-    // Three keys with the same home slot H, in a stretch of the index nothing else uses: they
-    // sit in H, H+1, H+2, in insertion order.
-    const used = try testing.allocator.alloc(bool, cap);
-    defer testing.allocator.free(used);
-    @memset(used, false);
-    {
-        var it = c.map.iterator();
-        while (it.next()) |_| used[it.index - 1] = true;
+    var slots: [40]usize = undefined;
+    for (&slots, 0..) |*s, i| s.* = slotOf(&c, std.fmt.bufPrint(&buf, "f{d}", .{i}) catch unreachable).?;
+    // Every second key goes; a slot it leaves is taken by whatever comes next into that bucket.
+    for (0..20) |i| try testing.expect(c.remove(std.fmt.bufPrint(&buf, "f{d}", .{2 * i}) catch unreachable));
+    for (0..20) |i| {
+        const k = std.fmt.bufPrint(&buf, "n{d}", .{i}) catch unreachable;
+        c.put(k, k, 0, 0, 0);
     }
-    const home: usize = for (1..cap - 6) |h| {
-        if (!std.mem.containsAtLeast(bool, used[h - 1 .. h + 5], 1, &.{true})) break h;
-    } else return error.SkipZigTest;
-    var names: [3][24]u8 = undefined;
-    var lens: [3]usize = undefined;
-    var found: usize = 0;
-    var n: usize = 0;
-    while (found < 3) : (n += 1) {
-        try testing.expect(n < 200_000);
-        const k = std.fmt.bufPrint(&buf, "x{d}", .{n}) catch unreachable;
-        if (c.keyFor(k).hash & (cap - 1) != home) continue;
-        @memcpy(names[found][0..k.len], k);
-        lens[found] = k.len;
-        found += 1;
-    }
-    for (0..3) |i| c.put(names[i][0..lens[i]], names[i][0..lens[i]], 0, 0, 0);
     try testing.expectEqual(cap, c.map.capacity());
-    for (0..3) |i| try testing.expectEqual(home + i, slotOf(&c, names[i][0..lens[i]]).?);
-
-    // The walk has just shown the first of them: the cursor stands at H + 1.
-    var col: ScanCollector = .{};
-    defer col.deinit();
-    var cur: Cache.ScanCursor = .{};
-    var guard: usize = 0;
-    while (cur.slot <= home) : (guard += 1) {
-        try testing.expect(!c.scan(&cur, 0, 0, 1, ScanCollector.hook, &col));
-        try testing.expect(guard < 1000);
+    for (0..20) |i| {
+        const k = std.fmt.bufPrint(&buf, "f{d}", .{2 * i + 1}) catch unreachable;
+        try testing.expectEqual(slots[2 * i + 1], slotOf(&c, k).?);
     }
-    try testing.expectEqual(home + 1, @as(usize, cur.slot));
-    try testing.expectEqual(@as(usize, 1), col.count(names[0][0..lens[0]]));
-
-    // Remove it and enough fillers for the next insert to shed the tombstones in place:
-    // the second key moves back to H, behind the cursor.
-    const rehashes = c.stats.rehashes;
-    try testing.expect(c.remove(names[0][0..lens[0]]));
-    for (0..35) |i| {
-        const k = std.fmt.bufPrint(&buf, "f{d}", .{i}) catch unreachable;
-        _ = c.remove(k);
-    }
-    c.put("z", "z", 0, 0, 0);
-    try testing.expectEqual(rehashes + 1, c.stats.rehashes);
-    try testing.expectEqual(cap, c.map.capacity());
-    try testing.expectEqual(home, slotOf(&c, names[1][0..lens[1]]).?);
-    while (!c.scan(&cur, 0, 0, 1000, ScanCollector.hook, &col)) {}
-    try testing.expect(col.count(names[1][0..lens[1]]) >= 1);
-    try testing.expect(col.count(names[2][0..lens[2]]) >= 1);
 }
 
 test "drainDirty visits exactly the dirty entries, skipping clean ones" {

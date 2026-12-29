@@ -1913,7 +1913,6 @@ test "stats() sums admissions, rejections, expired and evictions too -- with non
     try testing.expect(agg.rejections > 0);
     try testing.expect(agg.expired > 0);
     try testing.expect(agg.evictions > 0);
-    try testing.expect(agg.rehashes > 0); // the field the aggregator once dropped
     try testing.expect(agg.entries > 0 and agg.bytes > 0);
     inline for (@typeInfo(Stats).@"struct".field_names) |fname| {
         try testing.expectEqual(@field(sum, fname), @field(agg, fname));
