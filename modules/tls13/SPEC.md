@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 libssl (observable TLS 1.3 handshake building blocks; key schedule as its public `EVP_KDF` TLS13-KDF), against Go 1.26 `crypto/tls` and rustls (surveyed 2026-10-31; new releases re-read 2026-12-25; gap closed 2026-10-31: SecP256r1MLKEM768 and SecP384r1MLKEM1024; gap closed 2026-11-01: secp521r1 and the pure MLKEM512/768 groups; gap closed 2026-11-01 (owner: full parity with OpenSSL): FFDHE ffdhe2048..ffdhe8192, RFC 7919)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-28 (220/246, 26 eq) · src ff62a20637175cb5
+**Audit:** review 2026-11-01 · mutation 2026-12-29 (227/253, 26 eq) · src 67fd640fb2e6f6d4
 
 
 **Hardening:** fuzz 2026-10-31 (`certverify.verify` 320,000 runs 2026-10-20; `kex` over all 10 groups incl. secp521r1, MLKEM512/768 and the NIST hybrids, 20,000 runs clean 2026-11-01, TLS13_FUZZ; planted mutants caught) · ct 2026-10-31 (own ctgrind harness: key schedule SHA-256/384, kex shared/server per group, CertificateVerify signers; re-pinned 2026-11-01 after the switch to the `mlkem` module: the ML-KEM rows went from 17–65 in-file contexts (std's rejection sampling over public rho and its FO `ctneq`) to 0; nonzero contexts attributed — the NIST rejection-sampling verdict on a discarded draw (P-256 rows), FFDHE's zero-exponent rejection (ffdhe*_shared 1, ffdhe*_server 2: reveals only x == 0, p ≤ 2^-225), sibling modules' own rows) · panic 2026-10-28 (independent sweep of every pub entry point: `HkdfLabel` bounds checked in every mode, exporter bounds are errors, u24 transcript length checked; hybrids 2026-10-31 reviewed blind, 0 findings in kex)
@@ -262,7 +262,8 @@ inside a handshake.
 `certverify.verifyStackRequirement(scheme)` state the stack each entry point needs below its caller,
 burns included (ReleaseFast depths, ~1.15x): from 16 KiB (an Ed25519 signature) to 304 KiB (ML-KEM-1024)
 and 560 KiB (an ML-DSA-87 verification); a worker or fiber stack must be sized for the groups and
-schemes it enables. `stackprobe_test.zig` fails when an entry point outgrows its figure.
+schemes it enables. `stackprobe_test.zig` fails when an entry point outgrows its figure (ReleaseFast and
+ReleaseSmall; the ML-DSA signer and verifier in ReleaseSafe too).
 
 Dead stack (`CONVENTIONS.md` §2.1.1): secrets in by `*const`, out through out-pointers;
 `expandLabel`, `earlySecret`, `pskBinder`, `verifyPskBinder`, `deriveHandshakeSecret`,
@@ -406,6 +407,22 @@ benchmark `zig build bench-tls13` (see *Performance*), the example `zig build ru
   and ReleaseSmall only).
 - **Delta mutation 2026-12-28, second** (the test that `burn.kex_hybrid_burn` leaves a quarter to spare): 1 mutant, 44 KiB,
   rebuilt: 1 killed, 0 open, red in ReleaseFast and ReleaseSafe; green with 45 and 56.
+- **One ML-DSA clearing size for every build mode, 2026-12-29:** the depth run with the clearings off
+  (`zig build stackprobe-tls13 -Doptimize=<mode> -Dburn=off`, x86_64) gives for signing, as ReleaseSmall / ReleaseFast /
+  ReleaseSafe, ML-DSA-44 124,080 / 96,496 / 132,336 octets below where the clearing begins, ML-DSA-65 176,304 / 166,000 /
+  206,992 and ML-DSA-87 247,584 / 262,752 / 257,648; for verifying 137,624 / 134,512 / 130,448, 218,824 / 221,824 / 225,696
+  and 355,304 / 365,472 / 377,792. The 128 KiB of ML-DSA-44 signing was 1,264 octets short in ReleaseSafe, so
+  `burn.mldsa_sign_burn.mldsa44` is 176 KiB in every mode (1.36 times the deepest); the other five sizes hold everywhere
+  (1.11 to 1.55 times) and stay. `certverify.signStackRequirement(.mldsa44)` follows: 208 KiB, was 160 (the call reaches
+  177.5 KiB below its caller in ReleaseFast). No probe judged ReleaseSafe; `stackprobe_test.zig` has a test now that asks
+  the residue rule there for the six clearings and holds each call to its stated requirement. With the clearings on
+  (`zig build stackprobe-tls13 -Doptimize=<mode>`): ReleaseSafe 3 passed, 11 skipped; ReleaseSmall and ReleaseFast 13
+  passed, 1 skipped. **Delta mutation** (comptime sizes, by hand): 7 mutants, 7 killed, 0 open. The six sizes cut below
+  the ReleaseSafe depth in one build (128, 192, 248 KiB for signing, 120, 216, 360 KiB for verifying): the new test is red
+  for each, 2,889 to 23,124 octets below the clearing. The requirement left at 160 KiB: the requirement test is red in
+  ReleaseSmall and ReleaseFast ("mldsa44: 181247 B deep, stated requirement 163840 B"). **arm64**
+  (`-Dtarget=aarch64-linux -Dcpu=neoverse_n2`, the probe binary under `qemu-aarch64 -cpu max`), ReleaseSafe, clearings on:
+  3 passed, 11 skipped, the new test among the passed. ReleaseSmall and ReleaseFast were not run there, nor the depths.
 
 ## What is deliberately not done
 

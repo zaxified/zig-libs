@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — six tokens golang-jwt v5.3.1 accepts and this module refuses, each on an RFC rule: a `crit` naming an extension the recipient does not process, a `crit` naming a registered parameter, an empty `crit` (RFC 7515 §4.1.11), a signature and a payload segment whose unused base64url bits are set (RFC 7515 §2 with RFC 4648 §3.5: two strings for one token), and duplicate claim names (RFC 7519 §4: reject or take the last; golang-jwt takes the last, this module rejects); out of 81 rows `zig build interop-jwt` judges against golang-jwt, the other 75 agree (test `lead: crit, non-canonical base64url and duplicate claims -- golang-jwt v5.3.1 accepts six tokens this module refuses`, `src/go_oracle_vectors.zig`) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-29 (1606/1704, 98 eq) · src 86d0f8384f54edbf
+**Audit:** review 2026-12-25 · mutation 2026-12-29 (1609/1707, 98 eq) · src 2dec9e622d916d90
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JWT_FUZZ) · ct 2026-10-13 (ctgrind: HMAC secrets HS256/384/512 sign + verify accept/reject, ES256/ES384/ES512/EdDSA signing keys, RS256/PS256 rsa secret members tainted; hmac 0 in-file, ec 9 in-file = ES256 8 delegated p256/std signer contexts (9 until 2026-10-13, when p256's `rejectIdentity` went from two jumps to one) (ES384 via p384 and ES512 via p521: 0) + 1 jwt-own `rejectIdentity` on R in the EdDSA signer, rsa 3 in-file = the rsa module's F3 fault-check verdict, one per signature, plus PS256's blinding redraw verdict (rsa, since 2026-10-14); itemised in scripts/checks/ctgrind-expected.tsv) · panic 2026-10-28 (independent sweep of every pub entry point: token length cap, `crit` list cap, failed-refresh throttle, total `Claims.claim`, `Provider.init` with no key source is `error.NoKeySource`, a `VerifiedCache` used after deinit is a miss, not a panic)
 
@@ -477,6 +477,18 @@ and that the token endpoint binds what it issues: that is the authorization serv
   (delta mutation 2026-11-27). With the clearings on: 6 of 6 probes green in ReleaseSmall. `scripts/modtest jwt --fresh`: 333 passed, 11 skipped;
   with `JWT_FUZZ=20000` 338 passed, 6 skipped. `scripts/checks/ctgrind.sh --check jwt` (native): the three rows count what they counted (in-file 0, 9
   and 3); their source digest moved and was re-pinned the same day. Not run: arm64 (see Backlog).
+- **One ML-DSA clearing size for every build mode, 2026-12-29 (replaces the sizes of the two entries above):** the depth run repeated in
+  ReleaseFast and ReleaseSafe (`-Dburn=off`, x86_64) gives, as ReleaseSmall / ReleaseFast / ReleaseSafe, ML-DSA-44 124,512 / 96,416 / 132,256
+  octets, ML-DSA-65 176,736 / 165,920 / 206,912 and ML-DSA-87 248,016 / 262,672 / 257,568. So 112 KiB was short for ML-DSA-44 in ReleaseSafe as
+  well, and 192 KiB for ML-DSA-65 there. `mldsa44_burn` is 176 KiB, `mldsa65_burn` 224 KiB and `mldsa87_burn` 288 KiB in every mode (1.36, 1.11
+  and 1.12 times the deepest mode); the condition on the build mode is gone. No probe judged ReleaseSafe, where `undefined` is filled and the
+  needle probes skip; `stackprobe_test.zig` has a test now that asks the residue rule alone there for the three sets. With the clearings on
+  (`zig build stackprobe-jwt -Doptimize=<mode>`): ReleaseSafe 2 passed, 5 skipped; ReleaseSmall and ReleaseFast 6 passed, 1 skipped.
+  **Delta mutation** (comptime sizes, by hand, one build for the three): 3 mutants, 3 killed, 0 open. With 112, 192 and 248 KiB the new test
+  is red in ReleaseSafe for each set: 10,036, 7,660 and 2,639 octets below the clearing. Not mutated: one KiB less of a size (equivalent, as
+  on 2026-12-29 above). **arm64** (`-Dtarget=aarch64-linux -Dcpu=neoverse_n2`, the probe binaries run under `qemu-aarch64 -cpu max`), clearings
+  on: ReleaseSmall and ReleaseFast 6 passed, 1 skipped; ReleaseSafe 2 passed, 5 skipped. The depths were not printed there (`-Dburn=off`), so
+  the margins on arm64 are not known, only that the sizes hold.
 - **Source re-pin 2026-12-14 (no run):** the only change under `src/` is the doc comment of `Lock` (its example uses `std.Io.Mutex`).
 - **Delta audit 2026-12-04 (ML-DSA keys borrowed, 1e7530b88; `form.escapeComponent` for the token-endpoint body, e4c29c548):** own review of the production diff: no consumer-reachable panic (every slice in `akpKey` and `pem.fromParsed` is behind a length check or the keycodec-pinned length; `appendPercentEncoded` restores the caller's list on every path), no constant-time change (public keys only). 17 mutants: `akpKey` (the length guard dropped and relaxed to `<`, the error of a failed key, the unsupported-set arm, the arena allocation replaced by a stack temporary, the set taken from the JWK versus fixed to ML-DSA-44), the three `mlDsa*FromBytes` (the expanded key not written to `out`), the three ML-DSA arms of `pem.fromParsed` (refused), `verifyMlDsa`'s length guard and the swallowed verify error, and `appendPercentEncoded` (the list not handed back, an empty value, the raw bytes unescaped). 16 killed, 1 equivalent, 0 open; no new test needed (the borrowed-key arena test, the PEM per-set tests and the form-body tests killed them all). Equivalent: the `catch error.InvalidKeyMaterial` of `make(...)` in `akpKey`, because std's `ml_dsa.PublicKey.fromBytes` has no failing path (it unpacks `t1`, expands `A` and hashes; any `encoded_length` bytes are a key), so the arm is unreachable. Not mutated, by the arid rule: `jwks_burn` (the constant is pinned by the ReleaseFast stack probe measured at 28.9 KiB), `SigningKey.publicKey`'s `&kp.public_key`.
 
@@ -521,8 +533,9 @@ the figures and is authoritative.
 - **`Ed25519` as an `alg` name (RFC 9864)** for tokens and JWKs: `Alg` knows `EdDSA` only. DPoP proofs take both.
 - **`dpop_signing_alg_values_supported` (RFC 9449 §5.1)** in `Metadata`: a client cannot read from discovery which
   algorithms the server takes for proofs; the `algs` of a challenge says it.
-- **The stack probes on arm64 in ReleaseSmall** with the ML-DSA-44 size of 2026-12-29 (176 KiB in that build): owed to a
-  native arm64 runner. The size was measured on x86_64 only. Size: S.
+- **The depth of the ML-DSA signer on arm64** (`zig build stackprobe-jwt -Dburn=off` for that target, three modes): the
+  sizes of 2026-12-29 were measured on x86_64; on arm64 the probes with the clearings on pass, the margin is not known.
+  Size: S.
 
 ## Roadmap
 

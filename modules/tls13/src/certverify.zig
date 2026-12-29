@@ -447,14 +447,16 @@ comptime {
 /// A worker or fiber whose stack has less overflows on a peer that asks for
 /// the scheme. Measured (`stackprobe_test.zig`, ReleaseFast, 2026-11-21):
 /// RSA-PSS 161.5 (`rsa`'s private-op burn), ECDSA P-256 / P-384 / P-521
-/// 19.2 / 26.0 / 26.2, Ed25519 9.4, ML-DSA-44 / 65 / 87 129.4 / 225.4 /
-/// 353.4 KiB; ~1.15x, rounded up. Debug frames are larger.
+/// 19.2 / 26.0 / 26.2, Ed25519 9.4, ML-DSA-44 / 65 / 87 177.5 / 225.4 /
+/// 353.4 KiB; ~1.15x, rounded up. Debug frames are larger. ML-DSA-44 was
+/// 129.4 KiB (stated: 160) until its clearing grew to the depth of
+/// ReleaseSafe (2026-12-29, `burn.mldsa_sign_burn`).
 pub fn signStackRequirement(scheme: SignatureScheme) usize {
     return switch (scheme) {
         .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 => 192 * 1024,
         .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384, .ecdsa_secp521r1_sha512 => 40 * 1024,
         .ed25519 => 16 * 1024,
-        .mldsa44 => 160 * 1024,
+        .mldsa44 => 208 * 1024,
         .mldsa65 => 272 * 1024,
         .mldsa87 => 416 * 1024,
         _ => 0,

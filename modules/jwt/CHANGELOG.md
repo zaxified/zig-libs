@@ -5,9 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-29** — **Fix** (secrets, no API change): in a build for size (ReleaseSmall), signing with ML-DSA-44 clears 176 KiB of stack instead of 112 KiB. std's frames reach
-  124,512 octets there (x86_64) and its polynomials were left below the cleared part; whether secret ones were among them was not shown, and only a reader of the process's
-  memory could have seen them. Such a build needs that much more stack for an ML-DSA-44 signature. Other builds are unchanged. One more `key_ops` test case (`verify` listed first).
+- **2026-12-29** — **Fix** (secrets, no API change): signing with ML-DSA-44 clears 176 KiB of stack instead of 112 KiB, and with ML-DSA-65 224 KiB instead of 192 KiB, in
+  every build mode. How deep std's frames reach depends on the mode (x86_64, ML-DSA-44: 96,416 octets in ReleaseFast, 124,512 in ReleaseSmall, 132,256 in ReleaseSafe;
+  ML-DSA-65: 165,920, 176,736 and 206,912), and its polynomials were left below the cleared part in ReleaseSmall and ReleaseSafe (ML-DSA-44) and in ReleaseSafe (ML-DSA-65);
+  whether secret ones were among them was not shown, and only a reader of the process's memory could have seen them. The size is now one for every mode, the largest any of
+  them needs. **A thread that signs needs that much stack:** about 183 KiB for ML-DSA-44 and 231 KiB for ML-DSA-65 below the call, where ReleaseFast used 120 and 199 KiB
+  before. The clearing costs about 1.6 µs more per ML-DSA-44 signature and 0.8 µs per ML-DSA-65 one (25 ns per KiB, measured alone). ML-DSA-87 is unchanged (288 KiB holds
+  in every mode). Tests: a stack probe judges the three ML-DSA clearings in ReleaseSafe too; one more `key_ops` test case (`verify` listed first).
 - **2026-12-26** — **Fix** (secrets, no API change; since the change of 2026-12-25, in no release): in ReleaseFast for x86-64-v3 `parseJwks` left about
   100 bytes of its frames below the stack it overwrites, where an `oct` secret is decoded. RSA and EC keys are built in frames of their own now, so it stays well above.
 - **2026-12-25** — **NEW (additive):** `jwt.dpop`, DPoP (RFC 9449). Client: `createProof`, `authorizationValue`, `responseNonce`, `challengeWantsNonce`, `oauthErrorWantsNonce`, `NonceJar`, `thumbprint` (RFC 7638), `generateEs256`, `generateEd25519`.

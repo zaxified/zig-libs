@@ -8,8 +8,6 @@
 //! land above the body's locals. `stackprobe_test.zig` goes red when a body
 //! outgrows its burn.
 
-const builtin = @import("builtin");
-
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -52,18 +50,26 @@ pub const ec_burn = 16 * 1024;
 
 /// ML-DSA signing, per parameter set: the signer's matrices and polynomial
 /// vectors live in the body's frame. Dirtied 96.6 KiB (44), 166.2 KiB (65)
-/// and 262.9 KiB (87) in ReleaseFast (2026-10-09), rounded up by ~10-18 %.
+/// and 262.9 KiB (87) in ReleaseFast (2026-10-09).
 /// Sized per set because a burn deeper than the body is stack the caller may
 /// not have (a worker thread with a small stack that runs ML-DSA-44 fits;
 /// 288 KiB of burn on top of it need not).
 ///
-/// In a build for size ML-DSA-44 reaches deeper than in the others: 124,512 octets below where the
-/// clearing begins (x86_64 ReleaseSmall, 2026-12-29, `zig build stackprobe-jwt -Dburn=off`), past
-/// 112 KiB, and std's polynomials were left there; whether secret ones was not shown. 176 KiB is
-/// 1.45 times that depth. The two larger sets stay covered in that build (176,736 and 248,016
-/// octets, 1.11 and 1.18 times).
-pub const mldsa44_burn = if (builtin.mode == .small) 176 * 1024 else 112 * 1024;
-pub const mldsa65_burn = 192 * 1024;
+/// One size for every build mode, the largest any of them needs (2026-12-29): the depth is not
+/// the same in each, and a size that holds in one mode left std's polynomials below the cleared
+/// part in another; whether secret ones was not shown. Measured with the clearings off
+/// (`zig build stackprobe-jwt -Doptimize=<mode> -Dburn=off`, x86_64), octets below where the
+/// clearing begins, ReleaseSmall / ReleaseFast / ReleaseSafe:
+///
+///   ML-DSA-44   124,512 /  96,416 / 132,256   cleared 176 KiB, 1.36 times the deepest
+///   ML-DSA-65   176,736 / 165,920 / 206,912   cleared 224 KiB, 1.11 times
+///   ML-DSA-87   248,016 / 262,672 / 257,568   cleared 288 KiB, 1.12 times
+///
+/// Before, ML-DSA-44 cleared 112 KiB (short in ReleaseSmall and ReleaseSafe) and ML-DSA-65
+/// 192 KiB (short in ReleaseSafe). The needle probes judge ReleaseSmall and ReleaseFast; in
+/// ReleaseSafe a test of `stackprobe_test.zig` asks the residue rule for these three sizes.
+pub const mldsa44_burn = 176 * 1024;
+pub const mldsa65_burn = 224 * 1024;
 pub const mldsa87_burn = 288 * 1024;
 
 /// `PrivateKey.fromPem` (`pem.zig`): the 16 KiB DER buffer (wiped by its

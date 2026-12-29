@@ -72,7 +72,20 @@ pub const ed25519_burn = 4 * 1024;
 /// matrix A by value. ReleaseFast depths from `stackprobe_test.zig`
 /// (2026-10-21), sign / verify: ML-DSA-44 95.9 / 153.4 KiB, ML-DSA-65
 /// 163.8 / 217.0 KiB, ML-DSA-87 258.3 / 337.3 KiB; each burn ~1.3x.
-pub const mldsa_sign_burn = .{ .mldsa44 = 128 * 1024, .mldsa65 = 224 * 1024, .mldsa87 = 352 * 1024 };
+///
+/// One size for every build mode, the largest any of them needs (2026-12-29).
+/// With the clearings off (`zig build stackprobe-tls13 -Doptimize=<mode>
+/// -Dburn=off`, x86_64) signing reaches, in octets below where the clearing
+/// begins, ReleaseSmall / ReleaseFast / ReleaseSafe: ML-DSA-44 124,080 /
+/// 96,496 / 132,336, ML-DSA-65 176,304 / 166,000 / 206,992, ML-DSA-87
+/// 247,584 / 262,752 / 257,648; verifying 137,624 / 134,512 / 130,448,
+/// 218,824 / 221,824 / 225,696 and 355,304 / 365,472 / 377,792. ML-DSA-44
+/// signing cleared 128 KiB, 1,264 octets short in ReleaseSafe and 1.06 times
+/// the depth in ReleaseSmall; it clears 176 KiB now (1.36 times the deepest).
+/// The other five hold in every mode (1.11 to 1.55 times). The needle probes
+/// skip ReleaseSafe; a test of `stackprobe_test.zig` asks the residue rule
+/// there for these six sizes.
+pub const mldsa_sign_burn = .{ .mldsa44 = 176 * 1024, .mldsa65 = 224 * 1024, .mldsa87 = 352 * 1024 };
 pub const mldsa_verify_burn = .{ .mldsa44 = 208 * 1024, .mldsa65 = 288 * 1024, .mldsa87 = 448 * 1024 };
 
 /// `signRsaPss`: the frames above `rsa.signPss` (key by pointer, no copy) are

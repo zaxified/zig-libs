@@ -2216,7 +2216,7 @@ acme	ReleaseFast	anykey	1	15	f880f8cfa43629ac	7dff1d27c302259e
 # (timing_safe.eql in verifyHmac) yields a tainted verdict that reaches only the
 # harness printer (67 witness); no branch or load of root.zig / encode.zig takes
 # the secret. Needs no declassification: the verdict is public by design.
-jwt	ReleaseFast	hmac	1	0	1ebb7152e766ba4e	82c3cf6208c0b9d8
+jwt	ReleaseFast	hmac	1	0	b32e48072f8ad966	82c3cf6208c0b9d8
 # ec 10 = ES256 9 + EdDSA 1. Every ES context carries encode.zig `signInput`
 # (signEc) in its stack, so the pattern attributes the DELEGATED signer to jwt,
 # exactly as acme's p256 contexts; none is a branch in jwt's own code and p256 /
@@ -2233,7 +2233,7 @@ jwt	ReleaseFast	hmac	1	0	1ebb7152e766ba4e	82c3cf6208c0b9d8
 #   Left as is (std's basePoint.mul has the same refusal); FINDING for the
 #   coordinator, not fixed here.
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
-jwt	ReleaseFast	ec	1	9	1ebb7152e766ba4e	6c14c21a4454880c
+jwt	ReleaseFast	ec	1	9	b32e48072f8ad966	6c14c21a4454880c
 # rsa 2 = RS256 1 + PS256 1: rsa/src/root.zig privateOpCrtPtr, the F3
 # Bellcore fault-check verdict `if (!eql(m^e, c)) return error.FaultDetected`
 # (the rsa module's own `crt` row, 2, documents the same verdict). Delegated to
@@ -2243,7 +2243,7 @@ jwt	ReleaseFast	ec	1	9	1ebb7152e766ba4e	6c14c21a4454880c
 # blinding verdict (root.zig makeBlinding): since CRT-domain blinding the
 # r⁻¹ checks run mod the secret p, q, folded into ONE branch-once verdict that
 # is false only for r ≡ 0 mod p or q (~2^-1023) and only causes a redraw.
-jwt	ReleaseFast	rsa	1	3	1ebb7152e766ba4e	f2bee89c3c58cdaf
+jwt	ReleaseFast	rsa	1	3	b32e48072f8ad966	f2bee89c3c58cdaf
 # minisign (2026-10-20). Every in-file context is std's, attributed because a
 # minisign frame (root.zig edSignBody / sealSecretKeyBody / openSecretKeyBody)
 # is on its stack; read from --stacks, none is a minisign branch on a secret
@@ -2317,38 +2317,38 @@ aaa-gate	ReleaseFast	basic	2	2	b4a3bfed595cfe47	3e1202ab86ba6261
 # the `timing_safe.eql` derived-public-key == stored-public-key check, which reveals only that
 # the key is inconsistent). rsa 2: rsa module's blinding pair redraw verdict
 # (~2^-1023) and its Bellcore fault-check verdict `m^e == c`; both are the rsa module's.
-tls13	ReleaseFast	ks256	1	0	f79bac808d2c37b5	18a96cec5170f807
-tls13	ReleaseFast	ks384	1	0	f79bac808d2c37b5	db1fe2ab079078cc
-tls13	ReleaseFast	x25519_shared	1	0	2632587bc927f81e	d94c3e5680258153
-tls13	ReleaseFast	x25519_server	1	0	2632587bc927f81e	a919bb6546cae368
-tls13	ReleaseFast	p256_shared	1	3	2632587bc927f81e	5a6d8909c5c9f606
-tls13	ReleaseFast	p256_server	1	6	2632587bc927f81e	67961397c7d98630
-tls13	ReleaseFast	p384_shared	1	0	2632587bc927f81e	45045869c00fe557
-tls13	ReleaseFast	p384_server	1	2	2632587bc927f81e	26b0ae6910184a6a
-tls13	ReleaseFast	p521_shared	1	0	2632587bc927f81e	9ec5a4f021d54e9f
-tls13	ReleaseFast	p521_server	1	2	2632587bc927f81e	6e20f5c6c27ede32
-tls13	ReleaseFast	x25519mlkem768_shared	1	0	2632587bc927f81e	6b26c450a8a3715f
-tls13	ReleaseFast	x25519mlkem768_server	1	0	2632587bc927f81e	3335c00d4dcdf9e5
-tls13	ReleaseFast	p256mlkem768_shared	1	3	2632587bc927f81e	0562298b6b4ed1d7
-tls13	ReleaseFast	p256mlkem768_server	1	6	2632587bc927f81e	6ad88ed04597333d
-tls13	ReleaseFast	p384mlkem1024_shared	1	0	2632587bc927f81e	bcd570a3852296cd
-tls13	ReleaseFast	p384mlkem1024_server	1	2	2632587bc927f81e	6d80f51094ad54d8
-tls13	ReleaseFast	mlkem1024_shared	1	0	2632587bc927f81e	6a1d3611f8476fd8
-tls13	ReleaseFast	mlkem1024_server	1	0	2632587bc927f81e	19e46831cc1a1cf5
-tls13	ReleaseFast	mlkem512_shared	1	0	2632587bc927f81e	a9ce49823000523b
-tls13	ReleaseFast	mlkem512_server	1	0	2632587bc927f81e	9472e04fd5f89f9f
-tls13	ReleaseFast	mlkem768_shared	1	0	2632587bc927f81e	7792a1c40c30279b
-tls13	ReleaseFast	mlkem768_server	1	0	2632587bc927f81e	8b8273e3bd568f8c
-tls13	ReleaseFast	ffdhe2048_shared	1	1	f1aaae5e8ac64ca9	d26f953a2378a42e
-tls13	ReleaseFast	ffdhe2048_server	1	2	f1aaae5e8ac64ca9	1e89b555c395bc7c
-tls13	ReleaseFast	ffdhe3072_shared	1	1	f1aaae5e8ac64ca9	10318e7476d44855
-tls13	ReleaseFast	ffdhe3072_server	1	2	f1aaae5e8ac64ca9	727fe78e6b3b4f10
+tls13	ReleaseFast	ks256	1	0	b594c7b53812670a	18a96cec5170f807
+tls13	ReleaseFast	ks384	1	0	b594c7b53812670a	db1fe2ab079078cc
+tls13	ReleaseFast	x25519_shared	1	0	1d7c47fe8e8f3eab	d94c3e5680258153
+tls13	ReleaseFast	x25519_server	1	0	1d7c47fe8e8f3eab	a919bb6546cae368
+tls13	ReleaseFast	p256_shared	1	3	1d7c47fe8e8f3eab	5a6d8909c5c9f606
+tls13	ReleaseFast	p256_server	1	6	1d7c47fe8e8f3eab	67961397c7d98630
+tls13	ReleaseFast	p384_shared	1	0	1d7c47fe8e8f3eab	45045869c00fe557
+tls13	ReleaseFast	p384_server	1	2	1d7c47fe8e8f3eab	26b0ae6910184a6a
+tls13	ReleaseFast	p521_shared	1	0	1d7c47fe8e8f3eab	9ec5a4f021d54e9f
+tls13	ReleaseFast	p521_server	1	2	1d7c47fe8e8f3eab	6e20f5c6c27ede32
+tls13	ReleaseFast	x25519mlkem768_shared	1	0	1d7c47fe8e8f3eab	6b26c450a8a3715f
+tls13	ReleaseFast	x25519mlkem768_server	1	0	1d7c47fe8e8f3eab	3335c00d4dcdf9e5
+tls13	ReleaseFast	p256mlkem768_shared	1	3	1d7c47fe8e8f3eab	0562298b6b4ed1d7
+tls13	ReleaseFast	p256mlkem768_server	1	6	1d7c47fe8e8f3eab	6ad88ed04597333d
+tls13	ReleaseFast	p384mlkem1024_shared	1	0	1d7c47fe8e8f3eab	bcd570a3852296cd
+tls13	ReleaseFast	p384mlkem1024_server	1	2	1d7c47fe8e8f3eab	6d80f51094ad54d8
+tls13	ReleaseFast	mlkem1024_shared	1	0	1d7c47fe8e8f3eab	6a1d3611f8476fd8
+tls13	ReleaseFast	mlkem1024_server	1	0	1d7c47fe8e8f3eab	19e46831cc1a1cf5
+tls13	ReleaseFast	mlkem512_shared	1	0	1d7c47fe8e8f3eab	a9ce49823000523b
+tls13	ReleaseFast	mlkem512_server	1	0	1d7c47fe8e8f3eab	9472e04fd5f89f9f
+tls13	ReleaseFast	mlkem768_shared	1	0	1d7c47fe8e8f3eab	7792a1c40c30279b
+tls13	ReleaseFast	mlkem768_server	1	0	1d7c47fe8e8f3eab	8b8273e3bd568f8c
+tls13	ReleaseFast	ffdhe2048_shared	1	1	56b78c3a1a336463	d26f953a2378a42e
+tls13	ReleaseFast	ffdhe2048_server	1	2	56b78c3a1a336463	1e89b555c395bc7c
+tls13	ReleaseFast	ffdhe3072_shared	1	1	56b78c3a1a336463	10318e7476d44855
+tls13	ReleaseFast	ffdhe3072_server	1	2	56b78c3a1a336463	727fe78e6b3b4f10
 # 2026-11-01 — sign_p256 23 -> 10: p256 `fromStd` declassifies r/s (the published signature), so the toDer / memcpy / trimStart contexts on the signature length are gone. Left (--stacks): 5 Scalar.fromBytes (std pcurves common.zig `fromBytes`, deterministicScalar range loop), 2 finalizePrehashed r/s == 0 verdicts (ecdsa.zig), 1 comb group.zig, 2 p256 sign.zig (scalarInRange verdict on the key).
-tls13	ReleaseFast	sign_p256	1	10	684dc0a16d00cb9d	8a465d8b96fa4da8
-tls13	ReleaseFast	sign_p384	1	0	684dc0a16d00cb9d	13a390049cce9da1
-tls13	ReleaseFast	sign_p521	1	0	684dc0a16d00cb9d	08857000a3012635
-tls13	ReleaseFast	sign_ed25519	1	0	684dc0a16d00cb9d	8b5e38c1062658b2
-tls13	ReleaseFast	sign_rsa	1	2	684dc0a16d00cb9d	15b034e3d63aca72
+tls13	ReleaseFast	sign_p256	1	10	c0c151752e79a863	8a465d8b96fa4da8
+tls13	ReleaseFast	sign_p384	1	0	c0c151752e79a863	13a390049cce9da1
+tls13	ReleaseFast	sign_p521	1	0	c0c151752e79a863	08857000a3012635
+tls13	ReleaseFast	sign_ed25519	1	0	c0c151752e79a863	8b5e38c1062658b2
+tls13	ReleaseFast	sign_rsa	1	2	c0c151752e79a863	15b034e3d63aca72
 
 # mlkem — added 2026-11-01. d‖z (keygen), m (encaps), dk + ciphertext (decaps)
 # tainted; every in-file count is an exact 0. rho is declassified inside
@@ -2731,10 +2731,10 @@ tlsserver	ReleaseFast	hs	1	22	e872d9fbcc624f8b	18b712e147be54c3	cpu=x86_64
 tlsserver	ReleaseFast	ech	1	477	e872d9fbcc624f8b	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	c5614de4129d4449	40f18e84501394fa	cpu=x86_64
 wireguard	ReleaseFast	tunnel	1	14	c5614de4129d4449	8f458611fc103bea	cpu=x86_64
-tls13	ReleaseFast	x25519_shared	1	1	2632587bc927f81e	d94c3e5680258153	cpu=x86_64
-tls13	ReleaseFast	x25519_server	1	1	2632587bc927f81e	a919bb6546cae368	cpu=x86_64
-tls13	ReleaseFast	x25519mlkem768_shared	1	1	2632587bc927f81e	6b26c450a8a3715f	cpu=x86_64
-tls13	ReleaseFast	x25519mlkem768_server	1	1	2632587bc927f81e	3335c00d4dcdf9e5	cpu=x86_64
+tls13	ReleaseFast	x25519_shared	1	1	1d7c47fe8e8f3eab	d94c3e5680258153	cpu=x86_64
+tls13	ReleaseFast	x25519_server	1	1	1d7c47fe8e8f3eab	a919bb6546cae368	cpu=x86_64
+tls13	ReleaseFast	x25519mlkem768_shared	1	1	1d7c47fe8e8f3eab	6b26c450a8a3715f	cpu=x86_64
+tls13	ReleaseFast	x25519mlkem768_server	1	1	1d7c47fe8e8f3eab	3335c00d4dcdf9e5	cpu=x86_64
 #
 # S -- code shape, same verdicts at one more or fewer site (portable vs native --stacks diff,
 # 2026-11-18): acme keycodec der.zig `expect`/parseEcInner +1..2, scalarInRange -4; webhooksig encodeMac

@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **Fix; CONSUMER-VISIBLE (stack):** a CertificateVerify signed with ML-DSA-44 clears 176 KiB of stack instead of 128 KiB (`burn.mldsa_sign_burn`), in every
+  build mode. std's frames reach 132,336 octets in ReleaseSafe (x86_64; 96,496 in ReleaseFast, 124,080 in ReleaseSmall), 1,264 past the cleared part there; whether the
+  octets left were secret was not shown, and only a reader of the process's memory could have seen them. **`certverify.signStackRequirement(.mldsa44)` is 208 KiB instead of
+  160 KiB:** the call reaches 177.5 KiB below its caller, where it reached 129.4 KiB. A worker or fiber stack sized by that function follows by itself; one sized by a
+  literal for an ML-DSA-44 key has to grow. About 1.2 µs more per such signature (25 ns per KiB, measured alone). The other five ML-DSA sizes hold in every mode and are
+  unchanged. Tests: a stack probe judges the six ML-DSA clearings and their stated requirements in ReleaseSafe too.
 - **2026-12-28** — **Changed:** `kex.stackRequirement` for X25519MLKEM768 is 72 KiB on x86_64 instead of 192 KiB (the deepest entry point uses 59.8 KiB since the smaller burn, ReleaseFast); other CPUs and Debug keep 192 KiB. Tests: a stack probe now demands a quarter to spare in `burn.kex_hybrid_burn` (also in ReleaseSafe); the ctgrind key-schedule rows run on `sha2`, as the TLS modules do.
 - **2026-12-28** — **Performance:** on x86_64 an X25519MLKEM768 key exchange clears 56 KiB of stack below itself instead of 160 (`burn.kex_hybrid_burn`). The size dated from std's ML-KEM; `mlkem` clears its own frames, and what this module leaves above them reaches 35.6 KiB below the burn's start at the deepest (stack probe in ReleaseFast and ReleaseSmall, which fails when the burn no longer covers it). Other CPUs keep 160 KiB, not measured there.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** the stack probe of the key schedule runs with the hashes of `sha2` as well as std's; the burns hold for both.

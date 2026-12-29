@@ -155,6 +155,39 @@ test "STACKPROBE: no key residue after certverify sign/verify, P-521 and ML-DSA"
     try probeMlDsa("mldsa87", mldsa.MLDSA87, .mldsa87);
 }
 
+// The probes above judge ReleaseFast and ReleaseSmall. One size serves every
+// build mode (`burn.mldsa_sign_burn`, `burn.mldsa_verify_burn`), and std's
+// ML-DSA is deepest in ReleaseSafe for most of the six, so that mode is judged
+// too: nothing but zeros and paint below the clearing, and the whole call
+// within the stated stack requirement. No needles: there `undefined` is
+// filled with 0xaa, a write the residue rule counts like any other.
+test "STACKPROBE: the ML-DSA clearings reach below std's signer and verifier in ReleaseSafe" {
+    if (builtin.mode != .safe or sp.clearing_off) return error.SkipZigTest;
+    var short: usize = 0; // every size is judged, not only the first that fails
+    inline for (.{ .{ mldsa.MLDSA44, .mldsa44 }, .{ mldsa.MLDSA65, .mldsa65 }, .{ mldsa.MLDSA87, .mldsa87 } }) |m| {
+        const name = @tagName(m[1]);
+        const scheme: certverify.SignatureScheme = m[1];
+        const kp = try std.heap.page_allocator.create(m[0].KeyPair); // global-alloc-ok: probe fixture, freed below
+        defer std.heap.page_allocator.destroy(kp); // global-alloc-ok: the fixture above
+        kp.* = try m[0].KeyPair.generateDeterministic(@splat(0x3d));
+        const sk = @unionInit(certverify.SecretKey, name, &kp.secret_key);
+        // The signature the verifier below checks; a probe that fails may not have left one.
+        try signInto(scheme, sk);
+        if (PSig.run(name ++ " sign (safe)", signInto, .{ scheme, sk }, &.{}, .{})) |r| {
+            requireUnder(name ++ " sign (safe)", r, certverify.signStackRequirement(scheme)) catch {
+                short += 1;
+            };
+        } else |_| short += 1;
+        const pk_bytes = kp.public_key.toBytes();
+        if (PSig.run(name ++ " verify (safe)", verifyIt, .{ scheme, @unionInit(certverify.PublicKey, name, &pk_bytes) }, &.{}, .{})) |r| {
+            requireUnder(name ++ " verify (safe)", r, certverify.verifyStackRequirement(scheme)) catch {
+                short += 1;
+            };
+        } else |_| short += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), short);
+}
+
 // ── certverify: Ed25519 (burned in `ct25519`: `signEd25519Checked`, `Ed25519Signer`) ──
 
 var ed_signer: certverify.Ed25519Signer = undefined;

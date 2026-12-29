@@ -277,7 +277,8 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
 }
 
 /// ReleaseSafe runs only in the build with the clearings off (`zig build stackprobe-jwt -Dburn=off`), which
-/// prints depths and judges nothing: the 0xaa that mode writes into `undefined` is not the paint.
+/// prints depths and judges nothing: the 0xaa that mode writes into `undefined` is not the paint. (The ML-DSA
+/// clearings alone are judged there, by a test of their own without needles.)
 fn skipUnlessOptimized() !void {
     if (builtin.mode == .debug) return error.SkipZigTest;
     if (builtin.mode == .safe and !@import("testkit").stackprobe.clearing_off) return error.SkipZigTest;
@@ -701,6 +702,35 @@ test "STACKPROBE: no key, nonce or MAC-state residue on the dead stack after jwt
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+// The probe above judges ReleaseFast and ReleaseSmall. One size serves every build mode
+// (`burn.mldsa44_burn`, `mldsa65_burn`, `mldsa87_burn`), and std's ML-DSA signer is deepest in
+// ReleaseSafe for two of the three sets, so that mode is judged too, by the residue rule alone:
+// nothing but zeros and paint below the clearing. No needles: there `undefined` is filled with
+// 0xaa, a write the rule counts like any other.
+test "STACKPROBE: the ML-DSA clearings reach below std's signer in ReleaseSafe" {
+    if (builtin.mode != .safe or @import("testkit").stackprobe.clearing_off) return error.SkipZigTest;
+    heap_fba = .init(&heap_buf);
+    const seed = caseSeed(0);
+    cur_ml44 = try root.MlDsa44.KeyPair.generateDeterministic(seed);
+    cur_ml65 = try root.MlDsa65.KeyPair.generateDeterministic(seed);
+    cur_ml87 = try root.MlDsa87.KeyPair.generateDeterministic(seed);
+    region_hi = stackHere() - PAD;
+    region_lo = region_hi - WINDOW;
+    var short: usize = 0;
+    inline for (.{ .{ "ML-DSA-44", callMl44 }, .{ "ML-DSA-65", callMl65 }, .{ "ML-DSA-87", callMl87 } }) |c| {
+        scrubCalleeSaved();
+        paint();
+        shim(c[1]);
+        snapshot();
+        const r = @import("testkit").stackprobe.residueOfCall("encodeJson " ++ c[0] ++ " (safe)", &snap, 0xC7, 512);
+        if (r.burn_len == 0 or r.residue_bytes != 0) {
+            short += 1;
+            std.debug.print("\n=== STACKPROBE jwt (safe): {s}: {d} B below the clearing ({d} B from {d} B, deepest {d} B) ===\n", .{ c[0], r.residue_bytes, r.burn_len, r.burn_top, r.residue_deepest });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), short);
 }
 
 // ── key loading: `PrivateKey.fromPem` and `VerifiedCache.init` ──────────────
