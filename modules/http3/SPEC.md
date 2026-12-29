@@ -1136,6 +1136,12 @@ over a kernel's QUIC sockets has to answer these.
 
 - **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
   count of what was taken before it (`server.zig`, `session.zig`). Size: S.
+- **A handler whose `detach` came too late is not told** (2026-12-29, from a consumer's review). When the stream ended
+  between the handler's last flush and its return, `detach` is refused and the response is finished as any other
+  (`http` `mux.detachJob`, `server.detach`): `on_detached` hears neither `open` nor `gone`, so what the handler noted
+  for the stream (a place among a connection's subscriptions) stays until the connection ends. The consumer bounds
+  it by the connection (8 places, then 503 for that client's events). Wanted: one more `DetachedEvent` tag for an
+  answer that was asked to stay open and did not, told once. Size: S, in `http` and here.
 - **The server has no option for `quic`'s `retries_per_second`** (2026-12-28; 100,000 a second for each worker): who wants fewer
   Retry packets sent to forged addresses cannot say so. It would stand in `AddressCheck`. Size: S.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
