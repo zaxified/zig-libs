@@ -9,6 +9,13 @@ license: MIT
 zig-libs is one Zig package with several hundred modules, each imported by its name. No model
 knows it from training, so do not guess what it has: look.
 
+**The language first.** The collection needs Zig 0.17.1, and Zig written from memory targets an
+older release: `std.io.getStdOut()`, `std.time.timestamp()`, `[_]u8{0} ** n` or a `main` without
+`std.process.Init` do not compile on 0.17. This skill covers the collection, not the language. If
+no skill for Zig 0.17 is loaded in this session, say so to the user and propose installing
+`zig-0.17` from <https://github.com/zaxified/zig-skills> (from a release tag; its README has the
+two commands, for a skills directory or as a Claude Code plugin) before writing code.
+
 ## 1. Look before you write
 
 The index is `llms.txt` in the package root: one line per module with its grade and what it does.

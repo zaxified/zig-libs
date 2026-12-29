@@ -24,6 +24,9 @@ carry their own attribution; it does not catalogue provenance.
 
 **Coding agents:** start with [`llms.txt`](llms.txt), one line per module, and the skill in
 [`skills/zig-libs/`](skills/zig-libs/SKILL.md). The catalog below is the same information in full.
+Give the agent Zig 0.17 as well: most models write an older Zig from memory, and the skill
+`zig-0.17` from [zaxified/zig-skills](https://github.com/zaxified/zig-skills) is what the
+collection itself is written with.
 
 > ### ⚠ Written by an AI agent. Read this before a sensitive deployment.
 >

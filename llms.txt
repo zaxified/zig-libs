@@ -28,6 +28,10 @@ runs it. When the task matches one, start from its `src/` and `build.zig`.
 A skill for coding agents that says the same in more detail is in `skills/zig-libs/`; copy that
 directory into the project's `.claude/skills/` to have it loaded when it applies.
 
+For the language itself: Zig 0.17 differs from what most models write from memory. The skill
+`zig-0.17` of [zig-skills](https://github.com/zaxified/zig-skills) has the current std and build
+APIs; install it beside this one.
+
 ## Grades
 
 `g<n>` below: 1 ahead of the reference implementation, 2 parity, 3 core with the gaps listed in `SPEC.md`,
