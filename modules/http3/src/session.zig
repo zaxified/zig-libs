@@ -1701,12 +1701,22 @@ pub fn Session(comptime T: type) type {
             st.out.shrinkRetainingCapacity(start + head.len + body.len);
         }
 
+        /// The largest block of a head that stays for the header of the body's first frame.
+        const kept_out = 256;
+
         /// Writes what is queued for `st`, and the FIN behind it.
         fn flush(s: *Self, q: *T, st: *Stream) void {
+            s.flushKeeping(q, st, false);
+        }
+
+        /// `flush`. With `keep`, after a head that more follows: a small block that went out whole stays, so
+        /// that an answer of one frame takes one block for its framing and not two. The next `sendPart` or
+        /// `sendTrailers` frees it, or the end of the writing.
+        fn flushKeeping(s: *Self, q: *T, st: *Stream, keep: bool) void {
             if (st.write_over or st.waiting or s.closed != null) return;
             if (st.out.items.len != 0) {
                 if (!s.writeOut(q, st)) return;
-                st.out.clearAndFree(s.gpa);
+                if (!keep or st.out.capacity > kept_out) st.out.clearAndFree(s.gpa);
             }
             if (st.fin_wanted and !st.fin_sent and st.data_left == 0) {
                 q.finish(st.id) catch |err| switch (err) {
@@ -1799,7 +1809,7 @@ pub fn Session(comptime T: type) type {
             st.datagrams = datagramsOf(m.protocol);
             s.setPriority(q, st, m.priority orelse .{});
             s.flushOwn(q);
-            s.flush(q, st);
+            s.flushKeeping(q, st, !end);
             return id;
         }
 
@@ -1815,7 +1825,7 @@ pub fn Session(comptime T: type) type {
             if (m.status >= 300 and st.datagrams == .open) st.datagrams = .refused;
             st.fin_wanted = end;
             s.flushOwn(q);
-            s.flush(q, st);
+            s.flushKeeping(q, st, !end);
         }
 
         pub fn sendTrailers(s: *Self, q: *T, id: StreamId, fields: []const Field, now: u64) SendError!void {

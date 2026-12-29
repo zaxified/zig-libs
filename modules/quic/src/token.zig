@@ -51,10 +51,18 @@ pub const Verdict = union(enum) {
     /// addressed to.
     retry: Cid,
     /// The client was at this address when it got the token.
-    new_token,
+    new_token: NewToken,
     /// It looks like the token of a Retry of ours and is not good: the client will not follow a
     /// second Retry (RFC 9000 §8.1.2).
     bad_retry,
+};
+
+/// What a token of NEW_TOKEN says besides the address.
+pub const NewToken = struct {
+    /// Which memory of used tokens its server had (`UsedTokens.id`), 0: none.
+    issuer: u24,
+    /// Until when it is good, in seconds.
+    expiry: i64,
 };
 
 /// The address as it is authenticated. A whole IPv4 address, also when a socket for both families
@@ -104,10 +112,14 @@ pub fn sealRetry(out: *[retry_len]u8, key: *const Key, nonce: *const Nonce, clie
     seal(out, .retry, &body, &context, nonce, key);
 }
 
-/// A token for the next connections of `client`.
-pub fn sealNewToken(out: *[new_token_len]u8, key: *const Key, nonce: *const Nonce, client: *const Address, unix: i64) void {
+/// A token for the next connections of `client`. `issuer`: `UsedTokens.id` of a server that remembers
+/// which tokens were used, else 0. The body is three octets of it and five of the time the token ends
+/// at, so with 0 it is what it was when the eight were the time (enough until the year 36812).
+pub fn sealNewToken(out: *[new_token_len]u8, key: *const Key, nonce: *const Nonce, client: *const Address, unix: i64, issuer: u24) void {
     var body: [new_body]u8 = undefined;
-    std.mem.writeInt(i64, &body, unix +| new_token_seconds, .big);
+    const end: u40 = @intCast(std.math.clamp(unix +| new_token_seconds, 0, std.math.maxInt(u40)));
+    std.mem.writeInt(u24, body[0..3], issuer, .big);
+    std.mem.writeInt(u40, body[3..8], end, .big);
     var context: [new_context]u8 = undefined;
     newContext(&context, client);
     seal(out, .new_token, &body, &context, nonce, key);
@@ -155,8 +167,9 @@ pub fn verify(token: []const u8, keys: Keys, client: *const Address, dcid: *cons
         newContext(&context, client);
         var body: [new_body]u8 = undefined;
         if (!open(&body, token, &context, keys)) return .none;
-        if (!inTime(std.mem.readInt(i64, &body, .big), new_token_seconds, unix)) return .none;
-        return .new_token;
+        const expiry: i64 = std.mem.readInt(u40, body[3..8], .big);
+        if (!inTime(expiry, new_token_seconds, unix)) return .none;
+        return .{ .new_token = .{ .issuer = std.mem.readInt(u24, body[0..3], .big), .expiry = expiry } };
     }
     return .none;
 }

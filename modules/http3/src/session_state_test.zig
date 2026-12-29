@@ -1834,8 +1834,11 @@ test "sendData says that it found no memory when it took nothing" {
         defer h.deinit();
         const id = try h.ses(.client).request(h.t(.client), &post, false, h.now);
         try h.run();
+        // The header of the first frame goes into the block of the head, which is gone after that call.
+        try testing.expectEqual(@as(usize, 1), try h.ses(.client).sendData(h.t(.client), id, "b", false, h.now));
         failing.left = 0;
-        try testing.expectError(error.OutOfMemory, h.ses(.client).sendData(h.t(.client), id, "body", true, h.now));
+        try testing.expectError(error.OutOfMemory, h.ses(.client).sendData(h.t(.client), id, "ody", true, h.now));
+        try testing.expect(failing.failed);
     }
 }
 

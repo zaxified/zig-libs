@@ -367,7 +367,10 @@ With `unread_timeout` 0 the clock stands as long as octets are left lying. What 
 
 Octets of a response are zeroed before the memory the server staged them in goes back or serves another stream. The
 buffer a handler writes through and its header values belong to `http.mux`, which wipes the bodies and the field lists of
-requests only, over HTTP/2 as well; the encoded head of a message in the session is not wiped either.
+requests only, over HTTP/2 as well; the encoded head of a message in the session is not wiped either. A head of at most
+256 octets that a body follows lies in its block until the body's first frame, trailers or the end of the stream
+(2026-12-30: the block stays for the frame header), not in freed memory: for a client that is a request head, with its
+`authorization` or cookie, for as long as a tunnel or a request of datagrams alone lasts.
 
 No clock runs on a handler, on a detached response nobody pushes to, or on a tunnel nobody uses: the application's
 deadlines are its own. A client that takes one octet every 59 s keeps its response, as over HTTP/2.
@@ -1136,6 +1139,21 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **The server has no option for `quic`'s `Config.used_tokens`** (2026-12-29): with it the first use of a token of an
+  earlier visit proves the client's address, so a first flight of more than three datagrams (a long chain, post-quantum
+  keys) does not wait a round trip. Needs the table made once for all workers of `serve`, a size in the options, and a
+  word on `Admission.Client.proved`, which today means "back from a Retry, address and port": a fresh token proves the
+  host, for IPv6 the /64. Size: S.
+
+- **Test `serve_memory_test` "max_memory: what a closed upload held is free although its handler has not returned …"
+  failed once** (2026-12-30, line 438: after its five seconds either nobody was closed for memory or more was held
+  than the bound allows; the figures were not printed). It was a run that compiled the module first; four runs after
+  it passed, three of them beside the same suite of another tree, and so did that tree. Cause not known: on a repeat
+  run with `HTTP3_STATS=1`, which prints ceiling, held, closed and connections. Size: S.
+- **Tests of `client_find_test` that put the HTTP/3 server on the TCP origin's port number can find it taken**
+  (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
+  four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another
+  origin when the number is taken. Size: S.
 - **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
   profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
   (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to

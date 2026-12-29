@@ -133,6 +133,7 @@ test {
     _ = @import("connection_fuzz_test.zig");
     _ = @import("connection_stackprobe_test.zig");
     _ = endpoint;
+    _ = @import("used_tokens.zig");
     _ = @import("endpoint_test.zig");
     _ = @import("endpoint_parts_test.zig");
     _ = @import("endpoint_rules_test.zig");

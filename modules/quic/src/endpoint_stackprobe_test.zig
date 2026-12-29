@@ -41,7 +41,7 @@ fn callRetry() void {
     token.sealRetry(&retry, &key, &@splat(9), &from, &cid, &cid, 1000);
 }
 fn callNew() void {
-    token.sealNewToken(&new, &key, &@splat(9), &from, 1000);
+    token.sealNewToken(&new, &key, &@splat(9), &from, 1000, 0);
 }
 fn callVerify(what: []const u8) void {
     verdict = token.verify(what, .{ .now = &other, .before = &key }, &from, &cid, 1001);
