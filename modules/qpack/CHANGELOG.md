@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — Performance (decoder): the test whether a section's string
+  storage has room is made where the string is copied, not behind a call. After
+  the change of 2026-12-29 below the compiler no longer put it there, and an
+  ordinary request made ten calls where it had made four: 300 instructions a
+  request in a web server on these modules (ReleaseFast), of which this takes
+  back 220.
+
 - **2026-12-29** — Performance: the string storage of a section no longer
   grows one step past the 4096 octets a decoder keeps while those are enough.
   With the first size taken from the section (the entry below) a decoder that

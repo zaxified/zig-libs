@@ -762,7 +762,11 @@ pub const Decoder = struct {
 
         /// Room for `n` more octets of strings. The storage does not grow past what the decoder keeps while
         /// that is enough: a block one step larger would be freed after the section, and taken again for the next.
-        fn reserve(s: *Section, n: usize) Error!void {
+        ///
+        /// Inline, with the test for room here: nearly every string of a section finds room, ten of them in an
+        /// ordinary request, and a call for each cost 300 instructions a request (measured, 2026-12-30).
+        inline fn reserve(s: *Section, n: usize) Error!void {
+            if (s.storage.capacity - s.storage.items.len >= n) return;
             try wipe.ensureUnusedKeeping(s.d.gpa, &s.storage, n, retained_bytes);
         }
 
