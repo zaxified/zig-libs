@@ -1226,8 +1226,12 @@ these runs every keyed map of the module was switched, the rows' own among them.
 fourth run, of the code as it is (only the readers' tables switched, a busier
 machine), gave 0.94, 0.96 and 0.94 for the three rows and 1.00 to 1.01 for the
 one-row reads.
-The references' hashes are other classes: pandas' `khash` tables hash numbers with an
-unseeded murmur2 (`khash_python.h`), polars 2.1.0 depends on `foldhash`. Group-by,
+Why the readers take it by default: neither reference pays for SipHash here. pandas'
+`khash` tables hash with an unseeded murmur2 (`khash_python.h`), polars 2.1.0 builds
+its tables on `foldhash`, seeded and fast, with no proof behind it either; the `aes()`
+form is the hash of that class this collection has. Which hash their JSON readers use
+for object keys was not looked up. Every other keyed map of the module stays on
+SipHash-1-3 because no measured row spends its time there. Group-by,
 join, unique and `encodeCategorical` use the table of `keys.zig` instead: seeded,
 but with a hash of the Wyhash family that has collisions under every seed, so
 there the defence is its work cap (`error.TooLarge`), not the seed.
