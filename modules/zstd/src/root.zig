@@ -729,6 +729,7 @@ test {
     _ = @import("chunk_test.zig");
     _ = @import("opt_open_test.zig");
     _ = @import("open12_test.zig");
+    _ = @import("open13_test.zig");
     _ = @import("frame_writer.zig");
     _ = @import("stream_writer.zig");
     _ = @import("stream.zig");
