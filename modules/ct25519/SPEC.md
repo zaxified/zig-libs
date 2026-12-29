@@ -338,7 +338,7 @@ compiled path to std.
 - **No secrets are held.** The module allocates nothing, keeps no state and
   has no RNG; the only secret-derived values are the caller's scalar (a
   by-value parameter) and the running `q`.
-  A caller can wipe its own variable but can neither see nor reach the copy the ABI makes on `mul`'s frame, so the module does it: every entry point that takes the scalar by value (`mul`, `mulBase`, `mulRistretto`, `mulRistrettoBase`) copies it into a local and `defer`s `std.crypto.secureZero` on that copy (`root.zig`, `:328`, `:380`, `:1884`). A painted-stack probe (`src/stackprobe_test.zig`) with its own negative and positive controls scans the dead frame after each call for the scalar and the shared secret; a PUBLIC needle driven through the same call is wiped too, because the mechanism is "argument passed by value", not "secret". The wipe adds no secret-dependent branch (the ctgrind rows are unchanged by it).
+  A caller can wipe its own variable but can neither see nor reach the copy the ABI makes on `mul`'s frame, so the module does it: every entry point that takes the scalar by value (`mul`, `mulBase`, `mulRistretto`, `mulRistrettoBase`) copies it into a local and `defer`s `std.crypto.secureZero` on that copy (`root.zig`, `:328`, `:380`, `:1884`). A painted-stack probe (`src/stackprobe_test.zig`) with its own negative and positive controls scans the dead frame after each call for the scalar and the shared secret; a PUBLIC needle driven through the same call is wiped too, because the mechanism is "argument passed by value", not "secret". The wipe adds no secret-dependent branch (the ctgrind rows are unchanged by it). Where the compiler keeps the by-value argument in the frame of the CALLER instead (`mulBase` and `mulRistrettoBase` in a build for size: 32 octets, 111 to 127 below the caller's entry on x86_64 ReleaseSmall, 2026-12-29), that copy is the caller's: the module can neither see nor reach it, and the probe leaves the caller's own frame out for these two calls in that build (it measures the frame's length at run time). A caller that must not leave it uses the forms that take the secret by pointer: `X25519.recoverPublicKeyInto` and `scalarmultInto` leave no copy; for `mulBase` and `mulRistrettoBase` such forms are in the Backlog.
 
 ## Verification
 
@@ -526,6 +526,22 @@ for the property the module is named after.** Re-run it after any change to
 **Delta audit 2026-12-28** (`verify_vectors.zig`, its test and the line that imports it): tests and vectors only, no
 production line changed behaviour, so there is no mutant; `scripts/modtest ct25519`: 58 passed, 11 skipped. The `src`
 pin moves, the counts stay.
+
+**Stack probes and ZIP-215, 2026-12-29** (tests and the probe only; no production line changed, so there is no
+mutant). The depth report (`zig build stackprobe-ct25519 -Doptimize=ReleaseSmall -Dburn=off`, x86_64) gives what each
+call dirties below the place its clearing starts from, against the size cleared: `mulMulti` 31,304 of 32,768 octets
+in ReleaseSmall (1.04) and 28,936 in ReleaseFast (1.13), `mul` 8,528 and 8,400, `mulBase` 2,416 and 2,240 of 4,096,
+`recoverPublicKeyInto` 2,976, `scalarmultInto` 664. With `msm_burn` set to 30 KiB the probe of `mulMulti` goes red
+at the octet the report names (474 octets below the clearing), so the sizes are held by the probe, not by a mutant
+per size. In ReleaseSmall the probes of `mulBase` and `mulRistrettoBase` leave their caller's own frame out of the
+scan (320 octets from the region top, measured by the call and printed in every run; "No secrets are held" says
+whose copy it is); with it in, both were red at 111 to 127 octets. With the clearings on: 5 of 5 probes green in
+ReleaseSmall. One more test, `verifyEd25519Zip215: the hash takes R as it was sent`: the same point R in its
+canonical and its non-canonical encoding gives two signatures that both verify and are not each other's.
+`scripts/modtest ct25519 --fresh`: 59 passed, 11 skipped, the same with `-Dprofile=small`; with `CT25519_FUZZ=20000`
+60 passed, 10 skipped. `scripts/checks/ctgrind.sh --check ct25519` (native): the eight rows count what they counted
+(in-file 0, the std control 1); seven source digests moved with the test and wait for `--update-digests`. Not run:
+the probes on arm64 (Backlog) and a mutation run. The `src` pin moves, the counts stay.
 
 ## P7 — X25519 shared secret: ladder order and ADX squaring
 
@@ -797,6 +813,12 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## Backlog / deferred
 
+- **`mulBase` and `mulRistrettoBase` by pointer.** In a build for size their by-value scalar stays in the caller's frame
+  (stack probe, x86_64 ReleaseSmall, 2026-12-29; "No secrets are held" above). Forms that take `*const [32]u8`, as
+  `X25519.recoverPublicKeyInto` does, would leave no copy. Size: S.
+- **The stack probes on arm64 in ReleaseSmall**: owed to a native arm64 runner. The probe leaves the caller's frame out
+  by its measured length since 2026-12-29 (before, a fixed 160 octets were tried and arm64 needed 276); not run there
+  since. Size: S.
 - **X25519 in a handshake reads 3 to 6 us behind aws-lc** (2026-12-29, from the key exchange audit; key pair and ladder, an
   estimate from whole handshakes, not probed). The likely difference is s2n-bignum's `curve25519_x25519base`. Profile
   first. Size: M.

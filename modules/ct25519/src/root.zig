@@ -3119,6 +3119,37 @@ test "verifyEd25519Zip215: honest signatures, a changed message, S not below L, 
     try testing.expectError(error.InvalidEncoding, verifyEd25519Zip215(sig, "message", off_curve));
 }
 
+test "verifyEd25519Zip215: the hash takes R as it was sent, not its canonical encoding" {
+    // R = the identity, once as y = 1 and once as y = p + 1. Then [S]B = [k]A, so S = k * a for the k over exactly
+    // these octets; a verifier that hashed the canonical encoding would compute another k for the second one.
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(12));
+    const pk = kp.public_key.toBytes();
+    var az: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash(&kp.secret_key.seed(), &az, .{});
+    var a = az[0..32].*;
+    Edwards25519.scalar.clamp(&a);
+    var sigs: [2][64]u8 = undefined;
+    for ([_][]const u8{
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    }, &sigs) |encoding, *sig| {
+        var r: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&r, encoding);
+        var h = std.crypto.hash.sha2.Sha512.init(.{});
+        h.update(&r);
+        h.update(&pk);
+        h.update("message");
+        const k = Edwards25519.scalar.reduce64(h.finalResult());
+        const s = Edwards25519.scalar.mul(k, a);
+        sig.* = r ++ s;
+        try verifyEd25519Zip215(sig.*, "message", pk);
+    }
+    // The two encodings give two different S: with the S of the one and the octets of the other it fails.
+    try testing.expect(!std.mem.eql(u8, sigs[0][32..], sigs[1][32..]));
+    const crossed: [64]u8 = sigs[1][0..32].* ++ sigs[0][32..].*;
+    try testing.expectError(error.SignatureVerificationFailed, verifyEd25519Zip215(crossed, "message", pk));
+}
+
 test "mulMulti (Edwards): one term equals mul; zero terms are the identity; no error set" {
     const id_bytes = Edwards25519.identityElement.toBytes();
     try testing.expectEqualSlices(u8, &id_bytes, &mulMulti(&.{}, &.{}).toBytes());

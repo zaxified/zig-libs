@@ -134,6 +134,14 @@ noinline fn snapshot() void {
 var hit_min_depth: usize = 0;
 var hit_max_depth: usize = 0;
 
+/// `mulBase` and `mulRistrettoBase` take the scalar by value. A build for size keeps the copy it passes in the frame
+/// of the CALLER (`callMulBase`, `callMulRistrettoBase` here): 32 octets, 111..127 below the region top on x86_64
+/// (ReleaseSmall, 2026-12-29). That copy is the caller's, the module cannot reach it (SPEC, "No secrets are held"),
+/// so in that build `scan` leaves the caller's own frame out for these two calls. Its length is not a constant per
+/// target: the call measures it (`caller_frame`: from the region top to the first frame below its own).
+var leave_out_caller: bool = false;
+var caller_frame: usize = 0;
+
 fn scan(needles: *const Needles) Hits {
     var hits: Hits = @splat(0);
     hit_min_depth = 0;
@@ -142,6 +150,7 @@ fn scan(needles: *const Needles) Hits {
     var i: usize = 0;
     while (i + W <= WINDOW) : (i += 1) {
         if (i < skip_until) continue;
+        if (leave_out_caller and WINDOW - i <= caller_frame) break;
         if (needles.find(std.mem.readInt(u128, snap[i..][0..W], .little))) |id| {
             hits[id] += 1;
             const d = WINDOW - i;
@@ -208,6 +217,8 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
 
     const neg = measure(callInnocent, n);
     const pos = measure(callLeaky, n);
+    leave_out_caller = builtin.mode == .small and (call == &callMulBase or call == &callMulRistrettoBase);
+    defer leave_out_caller = false;
 
     var total: Hits = @splat(0);
     var shallowest: usize = 0;
@@ -238,14 +249,23 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
         }
         if (sum != 0) std.debug.print("    hits {d}..{d} B below the region top\n", .{ shallowest, deepest });
     }
+    // What the scan leaves out is said in every run, green or red. It is one
+    // small frame of this file, never a part of the module's.
+    if (leave_out_caller) {
+        std.debug.print("STACKPROBE ct25519: {s}: the caller's own frame is left out of the scan: {d} B at the region top\n", .{ label, caller_frame });
+        try std.testing.expect(caller_frame < 512);
+    }
     try std.testing.expectEqual(@as(usize, 0), neg_sum);
     try std.testing.expect(pos_sum >= 1); // the scan can see a parked secret
     residueCheck(label);
     return sum;
 }
 
+/// ReleaseSafe runs only in the build with the clearings off (`zig build stackprobe-ct25519 -Dburn=off`), which
+/// prints depths and judges nothing: the 0xaa that mode writes into `undefined` is not the paint.
 fn skipUnlessOptimized() !void {
-    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    if (builtin.mode == .safe and !@import("testkit").stackprobe.clearing_off) return error.SkipZigTest;
 }
 
 // ── the probed calls (all `noinline`, secrets read from static memory) ──────
@@ -265,6 +285,7 @@ noinline fn callMul() void {
     std.mem.doNotOptimizeAway(&q);
 }
 noinline fn callMulBase() void {
+    caller_frame = region_hi - stackHere();
     const q = ct.mulBase(cur_s);
     std.mem.doNotOptimizeAway(&q);
 }
@@ -273,6 +294,7 @@ noinline fn callMulRistretto() void {
     std.mem.doNotOptimizeAway(&q);
 }
 noinline fn callMulRistrettoBase() void {
+    caller_frame = region_hi - stackHere();
     const q = ct.mulRistrettoBase(cur_s);
     std.mem.doNotOptimizeAway(&q);
 }
@@ -364,7 +386,7 @@ test "STACKPROBE: no scalar or shared-secret residue on the dead stack after the
 // and are asserted by the last test in this file.
 var residue_failures: usize = 0;
 fn residueCheck(label: []const u8) void {
-    const r = @import("testkit").stackprobe.residueOf(&snap, 0xC7, 512);
+    const r = @import("testkit").stackprobe.residueOfCall(label, &snap, 0xC7, 512);
     // Burn presence (2026-11-26): a snapshot with no zero run is "not judged" by the residue rule, so a
     // removed entry-point burn passed this probe unless a named needle survived (dtls 1.3, whole-module
     // mutation run). Every measured call must burn.
