@@ -6,11 +6,11 @@
 
 **Scope:** parity — Caffeine 3.3.0 (W-TinyLFU) (surveyed 2026-09-30, gaps closed 2026-10-11)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-29 (592/625, 33 eq) · src f3b7cbed496a54b0
+**Audit:** review 2026-11-01 · mutation 2026-12-29 (839/878, 39 eq) · src 641ad7285a1d2365
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, RAMCA_E_FUZZ) · ct n/a — in-memory cache (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + 2 blind reviews: max_key_len 4096 + max_pinned_bytes (= max_bytes) limits, hook re-entrancy UAF → checked panic, hook get no longer corrupts the window queues or drops stale entries, linear removeMatching, Sharded same-thread getOrLoad re-entry → LoadFailed, callback self-lock → panic, max_shards clamp; delta audit Cache 34/37 + 3 eq, Sharded 17/17)
 
-**Performance:** ref 0.22–1.01× maypok86/otter v2.3.0 · fastest 2.28× quick_cache 0.6.24 (get_hit, 1.57–2.28× over three runs; put_evict 2.13×, put_update 1.71×, get_miss 1.37×, zipf_mixed 1.32×; moka 0.12.16 slower than ours on every row) (measured 2026-12-29)
+**Performance:** ref 0.11–0.75× maypok86/otter v2.3.0 · fastest 1.39× quick_cache 0.6.24 (put_evict, 1.33–1.39× over three runs; get_hit 1.31×, zipf_mixed 1.20×, get_miss 1.01×, put_update 0.85×; moka 0.12.16 slower than ours on every row) (measured 2026-12-29)
 
 **Evidence:** model-fuzz — the seam harness (`RAMCACHE_FUZZ`, 400 seeds in every run) compares every step against an independent per-key model of the contract (value bytes, TTL/idle stamps and expiry instants, borrows unevictable and byte-stable, drops only where eviction may run, caps after eviction), besides the structural invariants; three planted defects (idle stamp, TTL `>=`, in-place insert stamp) each fail within 20 seeds
 **Model:** src/root.zig:ModelEntry
@@ -394,7 +394,8 @@ threads, everything else injects `now_ns`/generation, so no real clock), `zig bu
 - **Sweeps and audit tests.** `sweep_test.zig` and `sweep_sharded_test.zig` (no-panic sweep: one
   test per finding), `audit_test.zig` (tests added by the mutation and review audits: sketch
   sampling and aging, adaptive-window arithmetic, expiry-heap membership, saturating clock
-  arithmetic, uncommitted reservations).
+  arithmetic, uncommitted reservations, the node that holds its value), `misuse_test.zig` (the checked
+  panics of the borrow seam, each in a forked child that has to end by a signal).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 28 mutants, 28 killed (three as hangs), 0 open. The epoch compare is killed only by a
@@ -405,17 +406,26 @@ threads, everything else injects `now_ns`/generation, so no real clock), `zig bu
 
 **Delta mutation 2026-12-23** (the functions that take the key from `Options.hash_key` or `Key.local`), ReleaseSafe: 8 mutants, 8 killed, 0 equivalent, 0 open. Source `c67a8917df6cf564` → `4e99aa0bc410d107`.
 
+**Delta mutation 2026-12-29** (the node layout and the bucket index: every function of `bucket_map.zig`, and in `root.zig` the node's accessors, `createNode`, `destroyNode`, `resizeValue`, `putKey`, `reserve`, `commit`, `discard`, `release`, `parkNode`, `doomEntry`, `freeDoomed`, `scan`), ReleaseSafe, schemata: 253 mutants, 247 killed (8 by hang), 6 equivalent or unobservable, 0 open. Each mutant ran against the tests of its file first and a survivor against the whole suite; 20 survived that, and 14 of them are killed by twelve new tests (the binary was built again with them and the 20 run once more). What the suite had not asked: a table of the same size made anew for a reservation that fits (the entries change slots, which a walk by slot number would not notice), a pass-by count of 254 taken back, the table after `deinit`; the hook when a value outside its node is replaced by another outside it, and its reason when a `reserve` lands on a borrowed entry; a new key larger than the whole cache, by `put` and by `reserve` where `max_pinned_bytes` is larger than `max_bytes`; the alignment of a value in its node; and the checked panics of `commit`, `discard` and `release`, which had no test at all (now in a forked child each). Equivalent: seven other bits of the hash as the tag; the `<=` of `Node.fits` at the limit (the other operand is false there); `reserve` over an entry with one borrow going through `dropKeyReason`, which dooms it by the same call; `discard`'s short path for a sole owner against the general one (same counters, no hook); `scan`'s `started` flag for a cursor the type makes. Unobservable: the check for another cache's `Borrow` in `release`, where Debug and ReleaseSafe trap two statements later on the same call; it is there for the modes that do not. Three kills are weak: `Node.fits` with its two halves joined by `or`, forced true and forced false is seen only by the fuzz harness's reach check (a script then never meets a value outside its node, or only such values); no test states of a given key and value where the value lies.
+
 ## Performance
 
 `zig build bench-ramcache` (`tools/bench.zig`; ReleaseFast): `Sharded` against maypok86/otter v2.3.0 (a Go port
 of Caffeine; `tools/go_bench/`), one thread, 64-byte values, rows get hit, get miss, TTL get
 hit, put update, put evict and a Zipf mix; the fastest-in-field side (`tools/rust_fast_bench/`:
 quick_cache and moka, pinned by `Cargo.lock`; `BENCH_FAST=0` skips it) on the same rows. The
-card's `**Performance:**` line is the authoritative figure set (2026-12-29: three shielded runs on a
-machine where another session's test jobs ran beside the fenced cores; the bench flagged all three as
-noisy, with spreads of 5 to 40 % on single rows, so the card carries the worst figure of the three
-per row; get hit of ours read 56 to 92 ns across them, otter's 81 to 84, quick_cache's 36 to 40). Where it is not first: quick_cache is faster on
-every row it has, 1.2 to 2.3 times. Since 2026-12-29 a hit of ours does what its hit does for the
+card's `**Performance:**` line is the authoritative figure set (2026-12-29, after the node layout and
+the bucket index below, under the bench's new fill: three shielded sittings of three rounds each with
+no build or test job beside the fenced cores; the bench still flagged each sitting, a spread over 5 %
+on some row and 44 % on the Zipf mix in one, so the card carries the worst figure of the three per
+row. Three sittings an hour earlier, with test jobs running beside, read within 0.06 of these on every
+row, but for one put evict that a disturbance doubled. get hit of ours read 43 to 45 ns, otter's 71
+to 73, quick_cache's 34 to 38). Where it is not first: quick_cache is faster on get hit (1.25 to
+1.31 times), put evict (1.33 to 1.39) and the Zipf mix (1.13 to 1.20), level on get miss (0.93 to
+1.01), and slower on put update (ours 0.84 to 0.85 of it). The line before it (ref 0.22–1.01×,
+fastest 2.28×, the same day) was taken on the old node and under the old fill: the two changes are
+not told apart by the card, the paragraphs below do that row by row.
+Since 2026-12-29 a hit of ours does what its hit does for the
 policy (a mark on the entry, no queue move, no sketch write), and that took 15 to 20 % off get hit,
 put update and the Zipf mix; the rest of the distance is memory, not policy. A profile of get hit
 (`perf`, 2026-12-29) has 40 % of the lookup in three dependent loads (the map's metadata byte, its
@@ -427,7 +437,7 @@ contest) and in two allocations and two frees per insert. Closing it is the P1 i
 **How the bench fills its caches (changed 2026-12-29).** Each preloaded cache of our side is filled
 on its own, as the Go and Rust sides fill theirs (one row per process). Until 2026-12-29 the four
 were filled in one loop, and every bench figure of the card and the CHANGELOG from before this
-change was taken that way, the card's `**Performance:**` line of 2026-12-29 (three shielded runs)
+change was taken that way, the card's first `**Performance:**` line of 2026-12-29 (ref 0.22–1.01×)
 included: each cache's nodes then lie 1 KiB apart with the other three between them, which
 is closer to a heap shared with other allocations and not comparable with the foreign rows. It
 cost get hit about a third (266–313 cycles against 182–185 on the code of that day) and put update
