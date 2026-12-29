@@ -1136,6 +1136,17 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
+  profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
+  (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to
+  16 such pairs, and `Held.add`/`sub` were 5.6 % of the worker's time. Wanted: one counter on the path of an
+  allocation (the connection's own), the worker's sum brought up to date where the worker already is (its turn of
+  that connection), or another form with one locked instruction. The bound is for the idle and the hostile; an
+  ordinary request should not pay 5 % for it. Size: M.
+- **The fields of a request are checked twice** (2026-12-29, the same profile): `session.Session.section` checks the
+  decoded fields (`message.check`, 2.2 % of the worker) and `http`'s `mux.checkHead` checks them again on the
+  handler's side (3.3 %). Wanted: one check, or the second told what the first established. Whether HTTP/2 has a
+  second check before `mux.checkHead` was not looked at. Size: M.
 - **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
   count of what was taken before it (`server.zig`, `session.zig`). Size: S.
 - **A handler whose `detach` came too late is not told** (2026-12-29, from a consumer's review). When the stream ended
