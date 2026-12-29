@@ -119,8 +119,12 @@ orders; the array-map contexts; the two key sources. `test_compares` counts
 comparisons in test builds for the owners of tables.
 
 The AES tests skip on a target without the instructions: there the code is not
-compiled. Not verified: AArch64 (the same source through `std`'s ARM rounds; no
-run on that architecture yet), and big-endian targets.
+compiled. Run 2026-12-29 beside the native run: x86-64 without AES
+(`-Dcpu=x86_64`) and AArch64 `neoverse_n2`, which has no AES for Zig (19 pass, the
+two AES tests skip, `aes()` hands back the SipHash key), and AArch64 with the AES
+extension (`-Dcpu=neoverse_n2+aes` under qemu-user with its `max` CPU: all 21
+pass, so the port gives the crate's x86 answers through `std`'s ARM rounds).
+Not verified: AArch64 hardware (the run is an emulator's), and big-endian targets.
 
 ## Backlog / deferred
 
