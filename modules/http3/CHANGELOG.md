@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — Performance (session): the block of a head that a body follows stays for the header of the body's first DATA frame, when it is at most 256 octets. An answer of one frame allocated twice for its framing (the head, then the header of the body); now once. The block goes with the first `sendData` or `sendPart`, with trailers, or when the writing ends; a stream whose head is out and whose body has not begun (a tunnel, a stream of events before its first) holds up to 256 octets more until then.
+
 - **2026-12-29** — Performance (server and client session): a field section of at most 1,024 octets that comes in one piece is decoded from the stack, so a request's head takes no block of its own; and `tellDetached` takes the connection's gate once a round to learn that no stream is detached, where it took it once for each stream. With the `qpack` change of the same day a GET of 480 octets takes 2.6 % fewer instructions and 3.4 % fewer cycles in user space (a web server on these modules, one worker, 32 connections with 8 requests each; 14 allocations a request where there were 18).
 
 - **2026-12-29** — Tests: what a server holds is measured over an allocator that makes no small block a large one in place (`serve_harness.steady`), as `std.heap.smp_allocator`; `std.testing.allocator` does so on aarch64 now and then, and a handler took 22 to 54 KB. Ceilings grow with the size of a connection, which is larger without AES of the CPU. The sweep of a client's datagram options is skipped without TLS (`-Dprofile=small`), where it did not compile.
