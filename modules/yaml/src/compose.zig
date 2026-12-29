@@ -2391,6 +2391,19 @@ test "hash flooding: mapping keys, anchors and %TAG handles chosen to collide st
     try testing.expect(try floodCompares(src.items) < n / 4);
 }
 
+test "mapping keys that are integers or floats are spread by their value" {
+    const gpa = testing.allocator;
+    const n = 2000;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    // A hash that left the number out would file all of them in one chain: about n * n / 2 compares.
+    for (0..n) |i| try src.print(gpa, "{d}: 1\n", .{i});
+    try testing.expect(try floodCompares(src.items) < n / 4);
+    src.clearRetainingCapacity();
+    for (0..n) |i| try src.print(gpa, "{d}.5: 1\n", .{i});
+    try testing.expect(try floodCompares(src.items) < n / 4);
+}
+
 test "hash flooding: collection keys are hashed under the composer's key" {
     const gpa = testing.allocator;
     var steps: usize = 0;
