@@ -873,6 +873,8 @@ pub const Decoder = struct {
     /// one big section does not stay with an idle connection.
     const retained_bytes = 4096;
     const retained_spans = 128;
+    /// The least the string storage begins with.
+    const first_bytes = 256;
 
     /// Wipe what a section decoded and keep its buffers for the next one.
     fn giveBack(d: *Decoder, s: *Section) void {
@@ -892,6 +894,10 @@ pub const Decoder = struct {
         std.mem.swap(std.ArrayList(u8), &s.storage, &d.field_storage);
         std.mem.swap(std.ArrayList(Span), &s.spans, &d.spans);
         defer d.giveBack(&s);
+        // A decoder with nothing kept (a new one, as an embedder without a dynamic table makes for each section) would
+        // grow both step by step, three and two allocations for an ordinary request. One each, by the size of the section.
+        if (s.storage.capacity == 0) try wipe.ensureUnused(d.gpa, &s.storage, @min(retained_bytes, @max(first_bytes, body.len *| 4)));
+        if (s.spans.capacity == 0) try s.spans.ensureTotalCapacityPrecise(d.gpa, @min(retained_spans, body.len / 8 + 8));
         try s.run();
         return d.emit(stream_id, required, &s);
     }
