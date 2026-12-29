@@ -6,7 +6,7 @@
 
 **Scope:** parity — libzstd 1.6.0 (surveyed 2026-09-30 at 1.5.7; brought to 1.6.0 on 2026-12-25)
 
-**Audit:** review 2026-09-26 · mutation 2026-12-27 (3763/4375, 583 eq) · src 4dd4463b55259501
+**Audit:** review 2026-09-26 · mutation 2026-12-29 (3779/4375, 596 eq) · src 45ca0891f55857d9
 
 **Hardening:** fuzz 2026-10-07 (2,000–40,000 runs clean per target, 6 targets, ZSTD_FUZZ; found the stale raw-block underflow, fixed) · ct n/a — compression only (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point, decoder and encoder + dictionaries, + blind review: caller sequence offsets and `stable_in_buffer` positions refused, crafted dictionaries no longer drive negative shifts, ring-wrap copies and zero-byte `decompressContinue` writes stay inside dst; empty writer buffers total; a `decompress` whose src starts before dst and overlaps it a checked panic)
 
