@@ -352,7 +352,7 @@ ocsp	ReleaseFast	pair	1	0	d7a2e0a89668e124	a44f0aa25d213744
 # "one witness context, zero in-file", never as "one expected context in
 # ct25519's own code" — that reading would describe the fragile
 # single-context pin this module deliberately does not have.
-ct25519	ReleaseFast	ct25519	1	0	64126d3aba5fc4ff	4e5e08fafcda58f8
+ct25519	ReleaseFast	ct25519	1	0	8bd0e825f4f53026	4e5e08fafcda58f8
 ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 # ct25519 targets added 2026-09-16, first pinned 2026-09-15 (A1 ct25519 C3/C4,
 # bulletproofs B9). All four claim zero in-file contexts, 2 witness each
@@ -364,10 +364,10 @@ ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 #               the same point as the `ct25519` row, so its output pin equals
 #               that row's.
 #   msm         `mulMultiRistretto` over 9 terms (B9).
-ct25519	ReleaseFast	comb	1	0	64126d3aba5fc4ff	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladderbase	1	0	64126d3aba5fc4ff	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladder	1	0	64126d3aba5fc4ff	4e5e08fafcda58f8
-ct25519	ReleaseFast	msm	1	0	64126d3aba5fc4ff	09aa32de83cec03a
+ct25519	ReleaseFast	comb	1	0	8bd0e825f4f53026	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladderbase	1	0	8bd0e825f4f53026	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladder	1	0	8bd0e825f4f53026	4e5e08fafcda58f8
+ct25519	ReleaseFast	msm	1	0	8bd0e825f4f53026	09aa32de83cec03a
 # x25519 (added 2026-09-28, pinned 2026-09-29 with P6): `X25519.recoverPublicKey`
 # (comb + Edwards->Montgomery map) and then `X25519.scalarmult` of the same
 # tainted key against RFC 7748 §6.1 Bob's public key -- the shared-secret
@@ -377,10 +377,10 @@ ct25519	ReleaseFast	msm	1	0	64126d3aba5fc4ff	09aa32de83cec03a
 # shape is declassified (a function of the public point only, SPEC.md § P6);
 # positive controls in SPEC.md § P6: without the declassify 1 in-file at that
 # line, a branching cswap 1 in-file at the swap (native and -mcpu=x86_64_v3).
-ct25519	ReleaseFast	x25519	1	0	8a458faef68e2fee	8af2fe8213b778aa
+ct25519	ReleaseFast	x25519	1	0	003bb524dfc597b1	8af2fe8213b778aa
 # ct25519 sign (2026-11-25): signEd25519 with the seed tainted; 0 in-file (the R = O verdict is declassified, R is the
 # returned signature's public half; without the declassify that branch is 1 in-file context, measured).
-ct25519	ReleaseFast	sign	1	0	64126d3aba5fc4ff	d582fbce54fcf8d1
+ct25519	ReleaseFast	sign	1	0	8bd0e825f4f53026	d582fbce54fcf8d1
 decaf448	ReleaseFast	scalarmul	1	0	201ab16070d1082e	77a1bd1038ca1053
 decaf448	ReleaseFast	invert	1	0	333e931e1c4f8d5f	3108a171dc3725b6
 # ecvrf prove 3 -> 0 (4db1e627): the three contexts were try-and-increment
@@ -2216,7 +2216,7 @@ acme	ReleaseFast	anykey	1	15	f880f8cfa43629ac	7dff1d27c302259e
 # (timing_safe.eql in verifyHmac) yields a tainted verdict that reaches only the
 # harness printer (67 witness); no branch or load of root.zig / encode.zig takes
 # the secret. Needs no declassification: the verdict is public by design.
-jwt	ReleaseFast	hmac	1	0	6be642d7f946c963	82c3cf6208c0b9d8
+jwt	ReleaseFast	hmac	1	0	1ebb7152e766ba4e	82c3cf6208c0b9d8
 # ec 10 = ES256 9 + EdDSA 1. Every ES context carries encode.zig `signInput`
 # (signEc) in its stack, so the pattern attributes the DELEGATED signer to jwt,
 # exactly as acme's p256 contexts; none is a branch in jwt's own code and p256 /
@@ -2233,7 +2233,7 @@ jwt	ReleaseFast	hmac	1	0	6be642d7f946c963	82c3cf6208c0b9d8
 #   Left as is (std's basePoint.mul has the same refusal); FINDING for the
 #   coordinator, not fixed here.
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
-jwt	ReleaseFast	ec	1	9	6be642d7f946c963	6c14c21a4454880c
+jwt	ReleaseFast	ec	1	9	1ebb7152e766ba4e	6c14c21a4454880c
 # rsa 2 = RS256 1 + PS256 1: rsa/src/root.zig privateOpCrtPtr, the F3
 # Bellcore fault-check verdict `if (!eql(m^e, c)) return error.FaultDetected`
 # (the rsa module's own `crt` row, 2, documents the same verdict). Delegated to
@@ -2243,7 +2243,7 @@ jwt	ReleaseFast	ec	1	9	6be642d7f946c963	6c14c21a4454880c
 # blinding verdict (root.zig makeBlinding): since CRT-domain blinding the
 # r⁻¹ checks run mod the secret p, q, folded into ONE branch-once verdict that
 # is false only for r ≡ 0 mod p or q (~2^-1023) and only causes a redraw.
-jwt	ReleaseFast	rsa	1	3	6be642d7f946c963	f2bee89c3c58cdaf
+jwt	ReleaseFast	rsa	1	3	1ebb7152e766ba4e	f2bee89c3c58cdaf
 # minisign (2026-10-20). Every in-file context is std's, attributed because a
 # minisign frame (root.zig edSignBody / sealSecretKeyBody / openSecretKeyBody)
 # is on its stack; read from --stacks, none is a minisign branch on a secret
@@ -2714,7 +2714,7 @@ opaque	ReleaseFast	serverke2_x25519	1	4	7e60eaec41dce5e4	28c4b4c908b2e302	cpu=x8
 # variable-time addAffineVt (mulPublic on the PUBLIC composite scalars) reads 6 contexts without the
 # amd64 MULX field core (4 with it); nothing outside the documented classes.
 voprf	ReleaseFast	p521-server	1	26	cb05adcb109658e1	5a0178ab968c5fe9	cpu=x86_64
-ct25519	ReleaseFast	x25519	1	1	8a458faef68e2fee	8af2fe8213b778aa	cpu=x86_64
+ct25519	ReleaseFast	x25519	1	1	003bb524dfc597b1	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	18e634330c74dbaf	a1bdb379c24261c4	cpu=x86_64

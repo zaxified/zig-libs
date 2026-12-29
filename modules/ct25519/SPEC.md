@@ -6,7 +6,7 @@
 
 **Scope:** parity — curve25519-dalek 5.0 (secret-scalar group operations), not a full curve25519 library: point and scalar types are `std`'s (surveyed 2026-10-10)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-27 (311/363, 52 eq) · src 11b53a509ce25889
+**Audit:** review 2026-09-15 · mutation 2026-12-29 (311/363, 52 eq) · src 9d0d38df42c413d1
 
 **Hardening:** fuzz 2026-11-01 (160,000 runs clean, CT25519_FUZZ, 8 jobs × 20,000, every reach label hit) · ct 2026-09-29 (ctgrind) · panic 2026-10-30 (sweep + blind review: nothing to fix (fixed-size inputs, mulMulti already a checked panic); stack minimum in Backlog)
 
@@ -540,8 +540,8 @@ ReleaseSmall. One more test, `verifyEd25519Zip215: the hash takes R as it was se
 canonical and its non-canonical encoding gives two signatures that both verify and are not each other's.
 `scripts/modtest ct25519 --fresh`: 59 passed, 11 skipped, the same with `-Dprofile=small`; with `CT25519_FUZZ=20000`
 60 passed, 10 skipped. `scripts/checks/ctgrind.sh --check ct25519` (native): the eight rows count what they counted
-(in-file 0, the std control 1); seven source digests moved with the test and wait for `--update-digests`. Not run:
-the probes on arm64 (Backlog) and a mutation run. The `src` pin moves, the counts stay.
+(in-file 0, the std control 1); seven source digests moved with the test and were re-pinned the same day. Not run:
+the probes on arm64 (Backlog) and a mutation run. The `src` pin moves, the counts stay (source re-pin, no run).
 
 ## P7 — X25519 shared secret: ladder order and ADX squaring
 

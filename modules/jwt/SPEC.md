@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — six tokens golang-jwt v5.3.1 accepts and this module refuses, each on an RFC rule: a `crit` naming an extension the recipient does not process, a `crit` naming a registered parameter, an empty `crit` (RFC 7515 §4.1.11), a signature and a payload segment whose unused base64url bits are set (RFC 7515 §2 with RFC 4648 §3.5: two strings for one token), and duplicate claim names (RFC 7519 §4: reject or take the last; golang-jwt takes the last, this module rejects); out of 81 rows `zig build interop-jwt` judges against golang-jwt, the other 75 agree (test `lead: crit, non-canonical base64url and duplicate claims -- golang-jwt v5.3.1 accepts six tokens this module refuses`, `src/go_oracle_vectors.zig`) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-26 (1604/1700, 96 eq) · src 05eca0f0c978fade
+**Audit:** review 2026-12-25 · mutation 2026-12-29 (1606/1704, 98 eq) · src 86d0f8384f54edbf
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JWT_FUZZ) · ct 2026-10-13 (ctgrind: HMAC secrets HS256/384/512 sign + verify accept/reject, ES256/ES384/ES512/EdDSA signing keys, RS256/PS256 rsa secret members tainted; hmac 0 in-file, ec 9 in-file = ES256 8 delegated p256/std signer contexts (9 until 2026-10-13, when p256's `rejectIdentity` went from two jumps to one) (ES384 via p384 and ES512 via p521: 0) + 1 jwt-own `rejectIdentity` on R in the EdDSA signer, rsa 3 in-file = the rsa module's F3 fault-check verdict, one per signature, plus PS256's blinding redraw verdict (rsa, since 2026-10-14); itemised in scripts/checks/ctgrind-expected.tsv) · panic 2026-10-28 (independent sweep of every pub entry point: token length cap, `crit` list cap, failed-refresh throttle, total `Claims.claim`, `Provider.init` with no key source is `error.NoKeySource`, a `VerifiedCache` used after deinit is a miss, not a panic)
 
@@ -460,7 +460,13 @@ and that the token endpoint binds what it issues: that is the authorization serv
   method, the replay store's time and expiry under `time = .nonce`, a `jwk` naming `Ed25519`, RSA integers with a
   leading zero octet, a short `jkt`, realms with CR/LF/NUL, spaces after the scheme, a long query, an absolute-form
   target without a path, the key of a granted access and the context the middleware leaves behind.
-- **Dead-stack sizes 2026-12-29 (depth report in ReleaseSmall, x86_64; no mutation run):** `zig build stackprobe-jwt -Doptimize=ReleaseSmall -Dburn=off`
+- **Delta mutation 2026-12-29 (the one changed line, `mldsa44_burn`; a comptime size, so by hand and one build per
+  mutant that can differ):** 4 mutants, 2 killed, 2 equivalent or unobservable, 0 open. Killed: the condition on the
+  build mode negated, and the new size dropped to the old one; in ReleaseSmall both are the program that clears
+  112 KiB there, run once: `zig build stackprobe-jwt -Doptimize=ReleaseSmall` is red, "encodeJson ML-DSA-44: 8518 B
+  below the burn", 5 of 6 tests passed. Equivalent: one KiB less of the 176 (the depth is 124,512, no test holds a
+  margin to the KiB). Unobservable: 176 KiB in every build (more stack and time, which no test bounds from above).
+- **Dead-stack sizes 2026-12-29 (depth report in ReleaseSmall, x86_64):** `zig build stackprobe-jwt -Doptimize=ReleaseSmall -Dburn=off`
   prints, with every clearing off, how many octets each probed call dirties below the point where its clearing begins: HS256/384/512 signing and
   verification 1,376 to 2,752 (cleared: 4 KiB); ES256, ES384 and Ed25519 signing 3,680 to 4,496 (16 KiB); ML-DSA-44 124,512, which is more than the
   112 KiB it had, so that build clears 176 KiB now (1.45 times); ML-DSA-65 176,736 (192 KiB, 1.11 times); ML-DSA-87 248,016 (288 KiB, 1.18 times);
@@ -470,7 +476,7 @@ and that the token endpoint binds what it issues: that is the authorization serv
   check finds no octet of an `oct` key after `parseJwks` in this build; what guards that clearing is the burn-presence check of the residue rule
   (delta mutation 2026-11-27). With the clearings on: 6 of 6 probes green in ReleaseSmall. `scripts/modtest jwt --fresh`: 333 passed, 11 skipped;
   with `JWT_FUZZ=20000` 338 passed, 6 skipped. `scripts/checks/ctgrind.sh --check jwt` (native): the three rows count what they counted (in-file 0, 9
-  and 3); their source digest moved and waits for `--update-digests`. Not run: arm64 (see Backlog).
+  and 3); their source digest moved and was re-pinned the same day. Not run: arm64 (see Backlog).
 - **Source re-pin 2026-12-14 (no run):** the only change under `src/` is the doc comment of `Lock` (its example uses `std.Io.Mutex`).
 - **Delta audit 2026-12-04 (ML-DSA keys borrowed, 1e7530b88; `form.escapeComponent` for the token-endpoint body, e4c29c548):** own review of the production diff: no consumer-reachable panic (every slice in `akpKey` and `pem.fromParsed` is behind a length check or the keycodec-pinned length; `appendPercentEncoded` restores the caller's list on every path), no constant-time change (public keys only). 17 mutants: `akpKey` (the length guard dropped and relaxed to `<`, the error of a failed key, the unsupported-set arm, the arena allocation replaced by a stack temporary, the set taken from the JWK versus fixed to ML-DSA-44), the three `mlDsa*FromBytes` (the expanded key not written to `out`), the three ML-DSA arms of `pem.fromParsed` (refused), `verifyMlDsa`'s length guard and the swallowed verify error, and `appendPercentEncoded` (the list not handed back, an empty value, the raw bytes unescaped). 16 killed, 1 equivalent, 0 open; no new test needed (the borrowed-key arena test, the PEM per-set tests and the form-body tests killed them all). Equivalent: the `catch error.InvalidKeyMaterial` of `make(...)` in `akpKey`, because std's `ml_dsa.PublicKey.fromBytes` has no failing path (it unpacks `t1`, expands `A` and hashes; any `encoded_length` bytes are a key), so the arm is unreachable. Not mutated, by the arid rule: `jwks_burn` (the constant is pinned by the ReleaseFast stack probe measured at 28.9 KiB), `SigningKey.publicKey`'s `&kp.public_key`.
 

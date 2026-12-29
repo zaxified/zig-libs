@@ -138,7 +138,10 @@ var hit_max_depth: usize = 0;
 /// of the CALLER (`callMulBase`, `callMulRistrettoBase` here): 32 octets, 111..127 below the region top on x86_64
 /// (ReleaseSmall, 2026-12-29). That copy is the caller's, the module cannot reach it (SPEC, "No secrets are held"),
 /// so in that build `scan` leaves the caller's own frame out for these two calls. Its length is not a constant per
-/// target: the call measures it (`caller_frame`: from the region top to the first frame below its own).
+/// target: the call measures it (`caller_frame`: from the region top to `stackHere`'s local, which lies in the first
+/// frame below its own). That local sits a few octets under the caller's frame, so the part left out also takes in
+/// the slot of the return address of the probed call and up to the first octets pushed after it; no local of the
+/// module's lies there.
 var leave_out_caller: bool = false;
 var caller_frame: usize = 0;
 
@@ -250,7 +253,7 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
         if (sum != 0) std.debug.print("    hits {d}..{d} B below the region top\n", .{ shallowest, deepest });
     }
     // What the scan leaves out is said in every run, green or red. It is one
-    // small frame of this file, never a part of the module's.
+    // small frame of this file and the return-address slot under it, never a local of the module's.
     if (leave_out_caller) {
         std.debug.print("STACKPROBE ct25519: {s}: the caller's own frame is left out of the scan: {d} B at the region top\n", .{ label, caller_frame });
         try std.testing.expect(caller_frame < 512);
