@@ -639,11 +639,17 @@ system that refuses OFD locks). New assertions in the existing tests: each byte-
 mapping, the simulator's refusals, a crash dropping byte locks on a file that survives it, and the direct
 `tryLockShared`, `syncData` and `list` calls under a pending cancel. Source → `71aa55788c3e023d`.
 
-**Keys chosen to collide.** The keydir hashes with keyed SipHash
+**Keys chosen to collide.** The keydir hashes under a key of its own
 (`keyedhash`): a random key from `Storage.io`, else one drawn from `Key.local`
-(its limits there). `std`'s maps hash with a fixed seed, and
-seeding the same hash does not help (some keys collide under every seed). The
-keydir's order therefore differs between runs; `merge` and `compact` sort by
+(its limits there), in its `Key.aes` form. `std`'s maps hash with a fixed seed,
+and seeding the same hash does not help (some keys collide under every seed).
+Where the processor has AES instructions the hash is the AES hash of `ahash`
+(since 2026-12-29), elsewhere SipHash-1-3. Both are keyed, so colliding keys
+cannot be built without the key, but the AES hash promises less than SipHash:
+it is not a pseudorandom function and has no proof or published analysis
+(`keyedhash` SPEC, *The second hash*). `Options.hash_key = .random(io)` keeps a
+keydir on SipHash. The
+keydir's order differs between runs; `merge` and `compact` sort by
 data file and offset, so what reaches the storage does not depend on it (the
 fault simulator relies on that).
 
@@ -662,6 +668,14 @@ put is a write plus an `fsync` on every side). Measured 2026-12-08 (shield, one 
 `Options.preallocate = 1 MiB` (§ Optional preallocation; 2026-12-11, ABAB, two invocations) the same 100 puts take about
 104 ms against rosedb's 314-321 ms (ours/rosedb 0.32-0.33; 0.995-0.999 without it). The card's row stays on the default
 options (preallocation off); the option is the documented way to the lead.
+
+**The keydir's hash** (measured 2026-12-29, shield, one pinned core, `bench-kv` rows alternated between the
+two builds, 13 runs a side): AES key over SipHash-1-3, mean time per batch `get_hit` 10.57 against 11.15 ms
+(0.95), `open_100k` 54.1 against 57.7 ms (0.94); `put_new_1k` and `update_1k` no difference. In the one quiet
+run of three (three a side) `get_hit` was 10.81–11.01 against 11.32–11.62 ms, ranges apart; in the other two
+single runs of one side varied by up to 20 %. None of the references hashes record keys at all (rosedb
+indexes them in a `google/btree` tree, prologic/bitcask in an adaptive radix tree, nutsdb in a tree per
+bucket), so the switch rests on this measurement, not on what a reference does.
 
 ## What is deliberately not done
 
