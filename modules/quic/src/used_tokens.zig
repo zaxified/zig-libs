@@ -10,7 +10,8 @@
 //! happens. A token is never called new twice, also when two threads see it at one moment.
 //!
 //! Hosts do not share the table, so a token says in which one its use is remembered (`id`): the first
-//! use lifts the limit only at the process that gave the token out, and not after a restart of it.
+//! use lifts the limit only at the process that gave the token out, and not after a restart of it
+//! (but for two tables that drew the same 24 bits: one use at each).
 
 const std = @import("std");
 const token = @import("token.zig");
@@ -31,8 +32,10 @@ pub const UsedTokens = struct {
     const hours_live = 26;
     const tries = 4;
 
-    /// How many buckets hold `tokens` of them half full: so many clients may come back with a token
-    /// within 25 hours before some of them wait the round trip all the same. 16 octets a token.
+    /// How many buckets hold `tokens` of them at most half full on average, for so many clients that
+    /// come back with a token within 25 hours: 16 to 32 octets a token, since the count is a power of
+    /// two. About one token in a hundred finds its bucket full even so, and its client waits the round
+    /// trip.
     pub fn bucketsFor(tokens: usize) usize {
         return std.math.ceilPowerOfTwo(usize, @max(1, tokens / (slots / 2))) catch unreachable;
     }
@@ -66,11 +69,14 @@ pub const UsedTokens = struct {
             }
             const i = free orelse return false;
             // Somebody took the place meanwhile, perhaps for this very token: look again.
-            if (bucket[i].cmpxchgStrong(was, mine, .acq_rel, .acquire) != null) continue;
-            // Two threads with one token may have found different places (another entry came between
-            // their looks). Whoever sees the other is not the first, so at most one is.
+            if (bucket[i].cmpxchgStrong(was, mine, .seq_cst, .seq_cst) != null) continue;
+            // Threads that agree on the hour agree on which places are free, so one of them loses the
+            // exchange above. At the turn of an hour they may not: a place is over for the one and not yet
+            // for the other, and each takes its own. Whoever then sees the other is not the first. Each
+            // writes its place and reads the other's, which only `seq_cst` orders: with less, both could
+            // read what was there before (not on x86-64, where the exchange is a full barrier).
             for (bucket, 0..) |*entry, j| {
-                if (j != i and entry.load(.acquire) == mine) return false;
+                if (j != i and entry.load(.seq_cst) == mine) return false;
             }
             return true;
         }

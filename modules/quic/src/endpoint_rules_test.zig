@@ -632,6 +632,75 @@ test "endpoint: with a memory of used tokens the first use of a token proves the
     try testing.expectEqual(after.token_clients + 3, e.stats().token_clients);
 }
 
+test "endpoint: a client that shows its token for the first time connects, and is not sent a Retry when asked for" {
+    var buckets: [4]endpoint.UsedTokens.Bucket = undefined;
+    const memory: endpoint.UsedTokens = .init(&buckets, 7);
+    var r: Rig = try .init(.{ .server = .{ .connection = undefined, .server = true, .max_connections = 400, .unix_at_zero = 1_797_984_000, .used_tokens = &memory } });
+    defer r.deinit();
+    const e = r.server();
+    _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    // The whole handshake, over the town's network: nothing a client checks is different from one without a Retry.
+    const n = try r.t.connect(0, .{ .token = true });
+    try r.t.run(5 * second);
+    try testing.expectEqual(town.End.done, r.t.ends.items[n]);
+    try testing.expectEqual([4]u64{ 1, 1, 0, 2 }, .{ e.stats().fresh_tokens, e.stats().token_clients, e.stats().retries, e.stats().established });
+
+    // Its owner cannot send it back for a proof it has given: a Retry would count as sent to an address that proved
+    // nothing, where nothing was counted as received from one. (A host of the town keeps the token it has now and
+    // then; without one it takes the next.)
+    r.t.hosts[1].token_len = 0;
+    _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    const before = e.stats();
+    const id = r.hit(e, r.t.hosts[1].address, try r.initial(.{ .token = true })).?.incoming;
+    try testing.expect(e.incoming(id).?.validated == .fresh_token);
+    try testing.expect(e.retry(r.t.now, id, &r.reply) == null);
+    try testing.expect(e.incoming(id) != null);
+    try testing.expectEqual(before.unproved_octets_sent, e.stats().unproved_octets_sent);
+    try testing.expectEqual(before.retries, e.stats().retries);
+    e.ignore(id);
+}
+
+test "endpoint: a token that was used stays used for its day, whatever comes after it" {
+    // One bucket, so every token meets every other in it.
+    var buckets: [1]endpoint.UsedTokens.Bucket = undefined;
+    const memory: endpoint.UsedTokens = .init(&buckets, 7);
+    var r: Rig = try .init(.{ .server = .{ .connection = undefined, .server = true, .max_connections = 400, .unix_at_zero = 1_797_984_000, .used_tokens = &memory } });
+    defer r.deinit();
+    const e = r.server();
+    const h = &r.t.hosts[1];
+    _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    var first: [token.new_token_len]u8 = undefined;
+    first = h.token[0..h.token_len][0..token.new_token_len].*;
+    const id = r.hit(e, h.address, try r.initial(.{ .token = true })).?.incoming;
+    try testing.expect(e.incoming(id).?.validated == .fresh_token);
+    e.ignore(id);
+
+    // Three hours on eight more clients come back, each with a token of its own: seven places are left.
+    r.t.now += 3 * 3600 * second;
+    for (0..8) |k| {
+        // A host of the town keeps the token it has now and then; without one it takes the next.
+        h.token_len = 0;
+        _ = try r.t.connect(0, .{});
+        try r.t.run(second);
+        var who = h.address;
+        who.ip4.port = @intCast(3000 + k);
+        const next = r.hit(e, who, try r.initial(.{ .token = true })).?.incoming;
+        try testing.expectEqual(k < 7, e.incoming(next).?.validated == .fresh_token);
+        e.ignore(next);
+    }
+    // The first token again, from another port: its place was not given away.
+    h.token[0..token.new_token_len].* = first;
+    h.token_len = token.new_token_len;
+    var who = h.address;
+    who.ip4.port = 4000;
+    const again = r.hit(e, who, try r.initial(.{ .token = true })).?.incoming;
+    try testing.expect(e.incoming(again).?.validated == .new_token);
+    e.ignore(again);
+}
+
 test "endpoint: only the memory a token was given out with makes its first use count" {
     var buckets: [2][4]endpoint.UsedTokens.Bucket = undefined;
     const memory: endpoint.UsedTokens = .init(&buckets[0], 0xa1b2c3);
@@ -651,6 +720,8 @@ test "endpoint: only the memory a token was given out with makes its first use c
         .{ .gives = &other, .takes = &other, .fresh = true },
     }, 0..) |case, k| {
         cfg.used_tokens = case.gives;
+        // A host of the town keeps the token it has now and then; without one it takes the next.
+        h.token_len = 0;
         _ = try r.t.connect(0, .{});
         try r.t.run(second);
         cfg.used_tokens = case.takes;

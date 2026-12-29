@@ -1268,14 +1268,20 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   counts as proved only after a Retry or with a Handshake packet, and until then a client gets three times what it sent.
 - **The first use of a NEW_TOKEN token proves the address, with `Config.used_tokens`** (null by default; RFC 9000 §8.1.4 allows it where replays are prevented). `UsedTokens`
   (`used_tokens.zig`) is a table the caller gives memory for, shared by the endpoints of all threads of a process: buckets of one cache line with eight entries of 64 bits, each 55 bits of
-  the token's nonce and the hour the token ends in (modulo 256). Nobody but the server chooses a nonce, so nobody can aim at a bucket. No entry is ever taken out: one whose hour is over
-  is a free place. A token is new once: the place is taken with a compare-and-swap, and a thread that then sees the same token in another place of the bucket is not the first either
-  (two threads with one token, a third entry between their looks), so of them at most one is. A full bucket, or a place lost four times in a row, says "used": that client has the limit as
-  before, and nothing else happens. `bucketsFor(n)` gives the size at which `n` tokens fill half: 16 octets for each client that comes back within 25 hours. **Hosts do not share the table,**
+  the token's nonce and the hour the token ends in (modulo 256). No entry is ever taken out: one whose hour is over
+  is a free place. A token is new once. The place is taken with a compare-and-swap; threads that agree on the hour agree on which places are free, so one of them loses it and looks
+  again. At the turn of an hour they may differ, and each may take a place of its own: so a thread that then sees the same token in another place of the bucket is not the first either,
+  and of them at most one is (both orderings `seq_cst`: each writes its place and reads the other's). A full bucket, or a place lost four times in a row, says "used": that client has
+  the limit as before, and nothing else happens. `bucketsFor(n)` gives the size at which `n` tokens fill at most half: 16 to 32 octets for each client that comes back within 25 hours,
+  and about one in a hundred of them finds its bucket full even so. Nobody but the server makes a nonce, but it is sent in clear: a client that collects tokens over many handshakes can
+  pick eight for one bucket, or fill the table with its own. Others then wait the round trip, which is how it is without a table. **Hosts do not share the table,**
   so a token names the table its use is remembered in: three octets of its sealed body are `UsedTokens.id` (drawn for each process, never 0), five the time it ends at. Only at the
-  process that gave it out does the first use count; at another host with the same key, after a restart, or from a server without a table (the three octets are 0, which is what the
-  eight octets of time were before) it spares the Retry as ever. The memory is looked up when the Initial arrives, so a client whose first Initial is refused or forgotten has used its
-  token up. `Stats.fresh_tokens` counts the first uses, `Incoming.validated` says `fresh_token`. What it buys: a first flight of more than three datagrams (a chain of several
+  process that gave it out does the first use count (two tables that drew the same 24 bits: once at each); at another host with the same key, after a restart, or from a server
+  without a table (the three octets are 0, which is what the eight octets of time were before) it spares the Retry as ever. The memory is looked up when the Initial arrives, so a
+  client whose first Initial is refused or forgotten has used its token up. `Stats.fresh_tokens` counts the first uses, `Incoming.validated` says `fresh_token`, and `retry` gives
+  such a client none. **What is proved is what the token names:** the IPv4 address or the /64 of the IPv6 address, at any port, where a Retry proves address and port. So whoever
+  holds a token it never used (its own, of one handshake each, good for a day) can have one first flight, with its repeats until the handshake times out, sent to another port of its
+  IPv4 address or to another host of its /64, and to nobody else. What it buys: a first flight of more than three datagrams (a chain of several
   certificates, ML-KEM and ML-DSA) goes out at once to a client that was here within the day, where it waited a round trip for the client's Handshake packet. Not measured.
 - **Clocks.** Hosts that share a key may differ by 5 s either way; a token from further ahead is not taken. `Config.unix_at_zero` wrong, whatever it says:
   tokens are not taken or outlive their time; routing, connections and a Retry of the same process go on.

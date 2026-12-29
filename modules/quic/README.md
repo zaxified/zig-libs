@@ -90,11 +90,11 @@ while (e.next(now)) |h| {
 - **A first flight of more than three datagrams** (a long certificate chain, post-quantum keys) costs a client that
   comes back a round trip, because a token of an earlier visit does not prove its address: whoever saw it can show it
   again. Give `Config.used_tokens` a memory of the tokens that were shown, one for all workers of the process, and the
-  first use of each does prove it:
+  first use of each does prove where its client is (the IPv4 address or the IPv6 /64, at any port):
 
   ```zig
   const buckets = try gpa.alloc(quic.endpoint.UsedTokens.Bucket, quic.endpoint.UsedTokens.bucketsFor(100_000));
-  var used: quic.endpoint.UsedTokens = .init(buckets, random_u32); // 16 octets a client that comes back within a day
+  var used: quic.endpoint.UsedTokens = .init(buckets, random_u32); // 2 MiB: 16 to 32 octets a client that comes back within a day
   config.used_tokens = &used;
   ```
 - **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first

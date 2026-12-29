@@ -194,10 +194,11 @@ pub const Config = struct {
     /// thread, for all endpoints that share it. Clients that are in keep what they came in with.
     address_check: ?*const AddressCheck.Shared = null,
     /// Server: a memory of the NEW_TOKEN tokens that were shown, the same one for all endpoints of the process. With
-    /// it the first use of a token given out with it proves the client's address as a Retry does: no limit of
-    /// `unproved_factor`, so a first flight of more than three datagrams goes out at once (RFC 9000 §8.1.4). Any
-    /// later use, a token of another process or of a server without one, and a first use for which the memory has no
-    /// room spare the Retry and nothing more, as without it. Null: no token lifts the limit.
+    /// it the first use of a token given out with it proves where the client is: no limit of `unproved_factor`, so a
+    /// first flight of more than three datagrams goes out at once (RFC 9000 §8.1.4). What is proved is what a token
+    /// names, the client's host: its IPv4 address or the /64 of its IPv6 address, at any port. A Retry proves address
+    /// and port. Any later use, a token of another process or of a server without one, and a first use for which the
+    /// memory has no room spare the Retry and nothing more, as without it. Null: no token lifts the limit.
     used_tokens: ?*const UsedTokens = null,
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
@@ -309,7 +310,8 @@ pub const Incoming = struct {
     version: Version,
     /// Has it shown that it receives at `remote`? `retry`: it came back from a Retry. `new_token`: it brought the
     /// token of an earlier visit, which whoever saw it can bring again: it is spared the Retry, and its address is not
-    /// proved. `fresh_token`: such a token, shown for the first time (`Config.used_tokens`): proved, as with a Retry.
+    /// proved. `fresh_token`: such a token, shown for the first time (`Config.used_tokens`): its host is proved, which
+    /// lifts the limit as a Retry does.
     validated: Validated,
     came: Instant,
     /// The connection IDs of its Initial.
@@ -1289,12 +1291,13 @@ pub const Endpoint = struct {
     }
 
     /// Sends a client that waits a Retry, and forgets it: it comes back with proof of its address.
-    /// Null: it is gone, the rate allows no answer now, or it has come back from one already, and then
-    /// it still waits.
+    /// Null: it is gone, the rate allows no answer now, or its address is proved already (it has come back
+    /// from a Retry, or shown a token for the first time), and then it still waits.
     pub fn retry(e: *Endpoint, now: Instant, id: WaitingId, reply: *[max_reply]u8) ?Transmit {
         e.settle();
         const w = e.waitingAt(id) orelse return null;
-        if (w.incoming.validated == .retry) return null;
+        // What it sent is not counted as from an unproved address, so a Retry must not count as sent to one.
+        if (w.incoming.validated.proved()) return null;
         defer e.forget(id.index);
         return e.retryTo(now, &w.incoming, reply);
     }
