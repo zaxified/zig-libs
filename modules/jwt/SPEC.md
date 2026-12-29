@@ -460,6 +460,17 @@ and that the token endpoint binds what it issues: that is the authorization serv
   method, the replay store's time and expiry under `time = .nonce`, a `jwk` naming `Ed25519`, RSA integers with a
   leading zero octet, a short `jkt`, realms with CR/LF/NUL, spaces after the scheme, a long query, an absolute-form
   target without a path, the key of a granted access and the context the middleware leaves behind.
+- **Dead-stack sizes 2026-12-29 (depth report in ReleaseSmall, x86_64; no mutation run):** `zig build stackprobe-jwt -Doptimize=ReleaseSmall -Dburn=off`
+  prints, with every clearing off, how many octets each probed call dirties below the point where its clearing begins: HS256/384/512 signing and
+  verification 1,376 to 2,752 (cleared: 4 KiB); ES256, ES384 and Ed25519 signing 3,680 to 4,496 (16 KiB); ML-DSA-44 124,512, which is more than the
+  112 KiB it had, so that build clears 176 KiB now (1.45 times); ML-DSA-65 176,736 (192 KiB, 1.11 times); ML-DSA-87 248,016 (288 KiB, 1.18 times);
+  `parseJwks` 24,004 (32 KiB); `PrivateKey.fromPem` 27,720 to 29,048 for EC and Ed25519 keys (48 KiB; an RSA key goes through `rsa`'s own clearing).
+  With 112 KiB the probes with the clearings on are red in that build (`encodeJson ML-DSA-44`: 8,518 octets below the cleared part, the lowest at
+  the very octet the depth report names) and with 176 KiB green: this takes the place of one mutant per size. With the clearings off the needle
+  check finds no octet of an `oct` key after `parseJwks` in this build; what guards that clearing is the burn-presence check of the residue rule
+  (delta mutation 2026-11-27). With the clearings on: 6 of 6 probes green in ReleaseSmall. `scripts/modtest jwt --fresh`: 333 passed, 11 skipped;
+  with `JWT_FUZZ=20000` 338 passed, 6 skipped. `scripts/checks/ctgrind.sh --check jwt` (native): the three rows count what they counted (in-file 0, 9
+  and 3); their source digest moved and waits for `--update-digests`. Not run: arm64 (see Backlog).
 - **Source re-pin 2026-12-14 (no run):** the only change under `src/` is the doc comment of `Lock` (its example uses `std.Io.Mutex`).
 - **Delta audit 2026-12-04 (ML-DSA keys borrowed, 1e7530b88; `form.escapeComponent` for the token-endpoint body, e4c29c548):** own review of the production diff: no consumer-reachable panic (every slice in `akpKey` and `pem.fromParsed` is behind a length check or the keycodec-pinned length; `appendPercentEncoded` restores the caller's list on every path), no constant-time change (public keys only). 17 mutants: `akpKey` (the length guard dropped and relaxed to `<`, the error of a failed key, the unsupported-set arm, the arena allocation replaced by a stack temporary, the set taken from the JWK versus fixed to ML-DSA-44), the three `mlDsa*FromBytes` (the expanded key not written to `out`), the three ML-DSA arms of `pem.fromParsed` (refused), `verifyMlDsa`'s length guard and the swallowed verify error, and `appendPercentEncoded` (the list not handed back, an empty value, the raw bytes unescaped). 16 killed, 1 equivalent, 0 open; no new test needed (the borrowed-key arena test, the PEM per-set tests and the form-body tests killed them all). Equivalent: the `catch error.InvalidKeyMaterial` of `make(...)` in `akpKey`, because std's `ml_dsa.PublicKey.fromBytes` has no failing path (it unpacks `t1`, expands `A` and hashes; any `encoded_length` bytes are a key), so the arm is unreachable. Not mutated, by the arid rule: `jwks_burn` (the constant is pinned by the ReleaseFast stack probe measured at 28.9 KiB), `SigningKey.publicKey`'s `&kp.public_key`.
 
@@ -504,6 +515,8 @@ the figures and is authoritative.
 - **`Ed25519` as an `alg` name (RFC 9864)** for tokens and JWKs: `Alg` knows `EdDSA` only. DPoP proofs take both.
 - **`dpop_signing_alg_values_supported` (RFC 9449 §5.1)** in `Metadata`: a client cannot read from discovery which
   algorithms the server takes for proofs; the `algs` of a challenge says it.
+- **The stack probes on arm64 in ReleaseSmall** with the ML-DSA-44 size of 2026-12-29 (176 KiB in that build): owed to a
+  native arm64 runner. The size was measured on x86_64 only. Size: S.
 
 ## Roadmap
 

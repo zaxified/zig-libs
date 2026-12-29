@@ -5899,6 +5899,7 @@ test "JWKS: a key whose key_ops lacks verify is not selected" {
         .{ .member = "", .usable = true },
         .{ .member = ",\"key_ops\":[\"verify\"]", .usable = true },
         .{ .member = ",\"key_ops\":[\"sign\",\"verify\"],\"use\":\"sig\"", .usable = true },
+        .{ .member = ",\"key_ops\":[\"verify\",\"sign\"]", .usable = true },
         .{ .member = ",\"key_ops\":[\"verify\"],\"use\":\"enc\"", .usable = false },
         .{ .member = ",\"key_ops\":[\"sign\"]", .usable = false },
         .{ .member = ",\"key_ops\":[\"encrypt\",\"Verify\"],\"use\":\"sig\"", .usable = false },

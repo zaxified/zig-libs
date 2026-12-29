@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **Fix** (secrets, no API change): in a build for size (ReleaseSmall), signing with ML-DSA-44 clears 176 KiB of stack instead of 112 KiB. std's frames reach
+  124,512 octets there (x86_64) and its polynomials were left below the cleared part; whether secret ones were among them was not shown, and only a reader of the process's
+  memory could have seen them. Such a build needs that much more stack for an ML-DSA-44 signature. Other builds are unchanged. One more `key_ops` test case (`verify` listed first).
 - **2026-12-26** — **Fix** (secrets, no API change; since the change of 2026-12-25, in no release): in ReleaseFast for x86-64-v3 `parseJwks` left about
   100 bytes of its frames below the stack it overwrites, where an `oct` secret is decoded. RSA and EC keys are built in frames of their own now, so it stays well above.
 - **2026-12-25** — **NEW (additive):** `jwt.dpop`, DPoP (RFC 9449). Client: `createProof`, `authorizationValue`, `responseNonce`, `challengeWantsNonce`, `oauthErrorWantsNonce`, `NonceJar`, `thumbprint` (RFC 7638), `generateEs256`, `generateEd25519`.

@@ -8,6 +8,8 @@
 //! land above the body's locals. `stackprobe_test.zig` goes red when a body
 //! outgrows its burn.
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -54,7 +56,13 @@ pub const ec_burn = 16 * 1024;
 /// Sized per set because a burn deeper than the body is stack the caller may
 /// not have (a worker thread with a small stack that runs ML-DSA-44 fits;
 /// 288 KiB of burn on top of it need not).
-pub const mldsa44_burn = 112 * 1024;
+///
+/// In a build for size ML-DSA-44 reaches deeper than in the others: 124,512 octets below where the
+/// clearing begins (x86_64 ReleaseSmall, 2026-12-29, `zig build stackprobe-jwt -Dburn=off`), past
+/// 112 KiB, and std's polynomials were left there; whether secret ones was not shown. 176 KiB is
+/// 1.45 times that depth. The two larger sets stay covered in that build (176,736 and 248,016
+/// octets, 1.11 and 1.18 times).
+pub const mldsa44_burn = if (builtin.mode == .small) 176 * 1024 else 112 * 1024;
 pub const mldsa65_burn = 192 * 1024;
 pub const mldsa87_burn = 288 * 1024;
 

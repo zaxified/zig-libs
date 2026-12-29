@@ -276,8 +276,11 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
     return sum;
 }
 
+/// ReleaseSafe runs only in the build with the clearings off (`zig build stackprobe-jwt -Dburn=off`), which
+/// prints depths and judges nothing: the 0xaa that mode writes into `undefined` is not the paint.
 fn skipUnlessOptimized() !void {
-    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    if (builtin.mode == .safe and !@import("testkit").stackprobe.clearing_off) return error.SkipZigTest;
 }
 
 /// Distinct byte values in a window: below 8 it is padding or a zero run.
@@ -868,7 +871,7 @@ fn burnsByDesign(label: []const u8) bool {
     return true;
 }
 fn residueCheck(label: []const u8) void {
-    const r = @import("testkit").stackprobe.residueOf(&snap, 0xC7, 512);
+    const r = @import("testkit").stackprobe.residueOfCall(label, &snap, 0xC7, 512);
     // Burn presence (2026-11-26): a snapshot with no zero run is "not judged" by the residue rule, so a
     // removed entry-point burn passed this probe unless a named needle survived (dtls 1.3, whole-module
     // mutation run). Every measured call must burn.
