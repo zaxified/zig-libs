@@ -2361,6 +2361,7 @@ test {
     _ = @import("audit_test.zig");
     _ = @import("sweep_test.zig");
     _ = @import("sweep_sharded_test.zig");
+    _ = @import("misuse_test.zig");
 }
 
 const testing = std.testing;

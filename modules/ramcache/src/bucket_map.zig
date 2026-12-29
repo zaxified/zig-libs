@@ -522,3 +522,47 @@ test "bucket map: the iterators show every full slot once, in slot order, and ta
     try testing.expectEqual(@as(u32, 4), m.count());
     try testing.expect(find(&m, &nodes[0]) == null);
 }
+
+test "bucket map: a reservation that fits moves nothing, and a table given back reads empty" {
+    var m: TestMap = .empty;
+    var nodes: [7]TestNode = undefined;
+    for (&nodes, 0..) |*n, i| n.* = .{ .hash = hashAt(@intCast(i), 1), .id = @intCast(i) };
+    try m.ensureUnusedCapacity(testing.allocator, 1);
+    // The first table is two buckets: seven entries before it grows.
+    try testing.expectEqual(@as(u32, 14), m.capacity());
+    const table = m.ptr;
+    for (&nodes) |*n| {
+        // Up to the limit itself no new table is made. One of the same size would not show in `capacity`, and
+        // it would put the entries in other slots behind the back of whoever walks them by slot number.
+        try m.ensureUnusedCapacity(testing.allocator, 1);
+        try testing.expectEqual(table, m.ptr);
+        m.putAssumeCapacityNoClobber(n, {});
+    }
+    try m.ensureUnusedCapacity(testing.allocator, 0);
+    try testing.expectEqual(table, m.ptr);
+    m.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), m.capacity());
+    try testing.expectEqual(@as(u32, 0), m.count());
+    try testing.expect(find(&m, &nodes[0]) == null);
+    // Again is allowed: nothing is left to free.
+    m.deinit(testing.allocator);
+}
+
+test "bucket map: a pass-by count under its ceiling is taken back by a removal" {
+    var m: TestMap = .empty;
+    defer m.deinit(testing.allocator);
+    // Seven at home and 254 that had to pass it: the count of bucket 0 stands one under where it sticks.
+    var nodes: [7 + 254]TestNode = undefined;
+    try m.ensureUnusedCapacity(testing.allocator, nodes.len);
+    for (&nodes, 0..) |*n, i| {
+        n.* = .{ .hash = hashAt(0, @intCast(i % 128)), .id = @intCast(i) };
+        m.putAssumeCapacityNoClobber(n, {});
+    }
+    try testing.expectEqual(@as(u8, 254), m.ptr[0].passed);
+    const last = &nodes[nodes.len - 1];
+    try testing.expect(drop(&m, last));
+    // Left at 254 it would be one too many from here on, and stick at the ceiling one entry early.
+    try testing.expectEqual(@as(u8, 253), m.ptr[0].passed);
+    try testing.expect(find(&m, last) == null);
+    for (nodes[0 .. nodes.len - 1]) |*n| try testing.expectEqual(n, find(&m, n).?);
+}
