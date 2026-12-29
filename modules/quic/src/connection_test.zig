@@ -250,7 +250,10 @@ test "connection: any datagram of the handshake lost, or two neighbours, and it 
         try l.run(w);
         for ([_]u1{ 0, 1 }) |from| for ([_]usize{ 1, 2 }) |count| {
             var first: usize = 0;
-            while (true) : (first += 1) {
+            // Debug loses pairs from every second datagram on: each is still lost, alone and
+            // in a pair. Optimized builds lose every pair of neighbours.
+            const step: usize = if (testkit.longForm("QUIC_FUZZ")) 1 else count;
+            while (true) : (first += step) {
                 l.* = .{ .how = how, .server = !how.retry, .from = from, .first = first, .count = count };
                 errdefer std.debug.print("{any}: {d} datagrams of {d} from {d} on lost\n", .{ how, count, from, first });
                 try l.run(w);
