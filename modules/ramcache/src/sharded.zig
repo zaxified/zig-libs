@@ -106,8 +106,9 @@
 //!
 //! ## Adversarial key distribution — a liveness problem, not a hashing one
 //!
-//! The one hash is SipHash-1-3 under a secret key (`Options.hash_key`), so keys
-//! that land on one shard or one map slot cannot be worked out from the source.
+//! The one hash is keyed (`Options.hash_key`: by default AES rounds where the
+//! processor has them, SipHash-1-3 where not), so keys that land on one shard
+//! or one map slot cannot be worked out from the source.
 //! Here such keys would also pick a *lock*:
 //!
 //!   * usable capacity — the other N−1 shards stay empty, so the cache holds
@@ -118,9 +119,9 @@
 //!
 //! Two things answer it:
 //!
-//!   1. The key is secret. The default is `keyedhash.Key.local`
-//!      (its limits there); pass `.random(io)`
-//!      where an `Io` is at hand.
+//!   1. The key is secret. The default is `keyedhash.Key.local().aes()`
+//!      (its limits on `Key.local` and `Key.aes`); pass `.random(io)` where
+//!      an `Io` is at hand and the hash should stay SipHash.
 //!   2. `lockAcquire` yields after a bounded spin, so the funnelled case
 //!      degrades to queueing rather than to N cores spinning at 100 % across
 //!      an eviction loop, an allocation or a caller callback. This holds even
@@ -352,10 +353,11 @@ pub const Sharded = struct {
         /// more shards buy less contention and cost admission quality.
         shards: usize = 16,
         /// Secret of the key hash, per `Cache.Options.hash_key`; every shard
-        /// hashes under it. `null` (the default) takes one from `keyedhash.Key.local`
-        /// (). Set it to `.random(io)` where an
-        /// `Io` is at hand, or to a fixed value when shard placement has to be
-        /// reproducible (a test); a literal in public code is no secret.
+        /// hashes under it. `null` (the default) takes `keyedhash.Key.local().aes()`.
+        /// Set it to `.random(io)` where an `Io` is at hand (SipHash; add
+        /// `.aes()` for the faster hash), or to a fixed value when shard
+        /// placement has to be reproducible (a test); a literal in public code
+        /// is no secret.
         hash_key: ?keyedhash.Key = null,
         /// Longest key a shard stores, per `Cache.Options.max_key_len`: a
         /// longer key is refused by `put` and misses on `get`. Key bytes are
@@ -392,7 +394,7 @@ pub const Sharded = struct {
         /// A hit whose value does not fit `buf`; payload is the value's
         /// length, so the caller can size a buffer and retry. Nothing was
         /// written to `buf`. NOTE: the underlying lookup already happened —
-        /// it counted as a hit and refreshed the entry's recency.
+        /// it counted as a hit and marked the entry as used.
         buffer_too_small: usize,
     };
 
@@ -457,8 +459,8 @@ pub const Sharded = struct {
     alloc: Allocator,
     shards: []Shard,
     mask: u64,
-    /// `Options.hash_key`, or the one `init` took from the address of the
-    /// shard array. Every shard's `Cache` hashes under it, so the one hash that
+    /// `Options.hash_key`, or the one `init` took from `Key.local().aes()`.
+    /// Every shard's `Cache` hashes under it, so the one hash that
     /// picks the shard is the one the shard's map and sketch use.
     hash_key: keyedhash.Key,
     /// The per-shard caps actually handed to each `Cache` — exposed because
@@ -488,7 +490,7 @@ pub const Sharded = struct {
         const per_entries = options.max_entries / n;
 
         const shards = try alloc.alloc(Shard, n);
-        const hash_key = options.hash_key orelse keyedhash.Key.local();
+        const hash_key = options.hash_key orelse keyedhash.Key.local().aes();
         for (shards) |*s| {
             s.* = .{
                 .cache = Cache.init(alloc, .{
@@ -561,7 +563,7 @@ pub const Sharded = struct {
     ///
     /// Semantics of `key`/`now_ns`/`cur_gen` are `Cache.get`'s, unchanged: a
     /// TTL-expired or generation-stale entry is dropped in passing, and every
-    /// hit records the key in that shard's frequency sketch.
+    /// hit counts on the entry for that shard's admission contest.
     ///
     /// Deliberately NOT returning a borrowed slice — see the module doc.
     pub fn getBuf(self: *Sharded, key: []const u8, now_ns: i64, cur_gen: u64, buf: []u8) GetResult {

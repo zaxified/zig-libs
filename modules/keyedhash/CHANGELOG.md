@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-29** — **ADDITIVE:** `Key.aes()`, the key for a table on a hot path: on a processor with AES instructions (`has_aes`) it hashes with the AES hash of the Rust crate `ahash` 0.8.12, checked against the crate, and a lookup of a short key then costs what it does under Wyhash, about half of SipHash's; elsewhere it returns the key and the table stays on SipHash. `Key` gains the fields `more` and `kind` (defaults keep `.{ .bytes = … }` a SipHash key) and is 33 octets, not 16. The default hash does not change.
+
 - **2026-12-26** — **ADDITIVE:** `Key.hashTagged(tag, bytes)`, the one-pass hash of a number and a name (a key inside a numbered group): what `Key.hasher` gives for the tag's eight octets and then the bytes.
 - **2026-12-23** — **ADDITIVE:** `StringArrayMap.swapRemove` and `fetchSwapRemove`.
 - **2026-12-23** — `Key.local` hands out (k0 + n, k1) from two words derived once per process, as Rust's `RandomState` does: a call costs a few nanoseconds, and a party who learns one key of a process knows the others.

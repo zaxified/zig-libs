@@ -21,8 +21,9 @@
 //!     time/global dependency and every test is deterministic.
 //!   * Bounded by both entry count and total value bytes. Eviction is
 //!     **W-TinyLFU**: new entries land in a small admission *window* (~1% of
-//!     capacity, plain LRU) that feeds a segmented-LRU main region (probation
-//!     + protected, hits promote probation → protected). Under pressure the
+//!     capacity, first in, first out) that feeds a segmented main region
+//!     (probation + protected, a hit promotes probation → protected). Under
+//!     pressure the
 //!     window's LRU *candidate* contends with the main region's LRU *victim*
 //!     and is admitted only if its recent access frequency is higher —
 //!     otherwise the candidate is dropped and the proven-hot victim stays.
@@ -31,10 +32,21 @@
 //!     doorkeeper bit set and periodic halving ("aging", every ~10× capacity
 //!     samples) so it tracks *recent* frequency, not all-time. TTL-expired
 //!     entries are always evicted first (a free win before any frequency
-//!     logic). Recency order is an **intrusive doubly linked queue per
-//!     region** (Caffeine's access-order deque; a min-heap over TTL deadlines
-//!     beside it), so picking a victim is O(1) to look at and O(1) to
-//!     maintain (the expiry heap O(log n)) — never a scan. It used to be a
+//!     logic). Each region is an **intrusive doubly linked queue** (a
+//!     min-heap over TTL deadlines beside it), so picking a victim is O(1)
+//!     to look at and O(1) to maintain (the expiry heap O(log n)) — never a
+//!     scan.
+//!   * **A hit writes to its own node and nothing else** (2026-12-29): a
+//!     mark that the entry was used and a 4-bit count of its hits. No queue
+//!     move, no sketch write. The queues settle the marks when an eviction
+//!     looks at a head of the main region: a marked probation head is
+//!     promoted, a marked protected head goes to the back (CLOCK's second
+//!     chance, at most 8 per look), and the count is what the entry brings
+//!     to the admission contest on top of the sketch's estimate for its key
+//!     (and goes into the sketch when the entry leaves). Until then a hit
+//!     moved the entry in its queue and recorded it in the sketch: writes to
+//!     two neighbouring nodes and two sketch lines per lookup, a quarter of
+//!     a hit's time. The victim scan used to be a
 //!     full-map scan per region, run up to three times per insert, which made one insert O(max_entries): the audited
 //!     `pagecache` cost 93.5 us per 4 KiB page fill at a 4096-page pool,
 //!     more CPU than the NVMe read it was avoiding, against 0.8 us now.
@@ -91,6 +103,14 @@ const builtin = @import("builtin");
 /// full contract — the value handoff, the per-shard eviction semantics, and
 /// what the aggregate operations do and do not guarantee.
 pub const Sharded = @import("sharded.zig").Sharded;
+
+/// Private steps of `Cache` that this module's other test files drive; empty
+/// outside a test build.
+pub const test_steps = if (builtin.is_test) struct {
+    pub fn settleHits(c: *Cache) void {
+        c.settleHits();
+    }
+} else struct {};
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -234,10 +254,14 @@ pub const Options = struct {
     /// `Cache.climbIfDue`. The step is `int(0.0625 x max_entries)` entries
     /// first, so a cache under ~16 entries never moves its window.
     adaptive_window: bool = false,
-    /// Secret of the one key hash (`Cache.keyFor`, SipHash-1-3) that the map,
-    /// the frequency sketch and `Sharded`'s shard choice share. `null` (the
-    /// default) takes `keyedhash.Key.local()` (read its limits there). Where an
-    /// `Io` is at hand, pass `.random(io)`. A fixed key makes placement and admission
+    /// Secret of the one key hash (`Cache.keyFor`) that the map, the frequency
+    /// sketch and `Sharded`'s shard choice share. `null` (the default) takes
+    /// `keyedhash.Key.local().aes()`: a key of the process's own (read its
+    /// limits on `Key.local`) that hashes with AES rounds where the processor
+    /// has them and with SipHash-1-3 where not (what that trades, on
+    /// `Key.aes`). A key given here is used as it is: `.random(io)` where an
+    /// `Io` is at hand keeps the cache on SipHash, `Key.random(io).aes()`
+    /// takes the faster hash. A fixed key makes placement and admission
     /// reproducible (tests), and whoever knows it can search for keys that
     /// share one map slot.
     hash_key: ?keyedhash.Key = null,
@@ -366,6 +390,27 @@ const FrequencySketch = struct {
         if (self.samples >= self.sample_limit) self.reset();
     }
 
+    /// Credit `count` accesses of `key` at once: the hits an entry collected
+    /// on its node, handed over when it leaves the cache, so a key that comes
+    /// back is remembered. Not a sample: the hits were counted towards aging
+    /// when they happened.
+    fn add(self: *FrequencySketch, key_hash: u64, count: u8) void {
+        const h = hashPair(key_hash);
+        var left: u64 = count;
+        const dk_idx: usize = @intCast(h[0] & (self.dk_bits - 1));
+        const dk_mask = @as(u64, 1) << @intCast(dk_idx & 63);
+        if (left != 0 and self.doorkeeper[dk_idx >> 6] & dk_mask == 0) {
+            self.doorkeeper[dk_idx >> 6] |= dk_mask;
+            left -= 1;
+        }
+        if (left == 0) return;
+        for (0..depth) |i| {
+            const word, const shift = self.slot(h, i);
+            const cur = (self.counters[word] >> shift) & 0xF;
+            self.counters[word] += @min(left, 15 - cur) << shift;
+        }
+    }
+
     /// Estimated recent frequency of `key` (never underestimates within the
     /// CMS error bounds; capped at 15 + 1 doorkeeper bit).
     fn estimate(self: *const FrequencySketch, key_hash: u64) u64 {
@@ -451,6 +496,22 @@ pub const Cache = struct {
         prev: ?*Node = null,
         next: ?*Node = null,
         queued: bool = false,
+        /// Hit since the node was last appended to its queue (`lruPush`
+        /// clears it). A hit sets this and moves nothing; in the main region
+        /// the queue's head pays for it when it is next looked at as the
+        /// region's oldest entry (`regionLru`): a referenced head is re-filed
+        /// instead of taken. That is CLOCK's second chance in place of an LRU
+        /// move per hit, which wrote to two neighbouring nodes every time.
+        referenced: bool = false,
+        /// Hits while resident, 0 to 15, halved once per aging period
+        /// (`freq_epoch` says as of which): the entry's own share of the
+        /// frequency the admission contest compares. The sketch holds the
+        /// rest (what the key collected as inserts, and before it was last
+        /// evicted). A hit used to write the sketch instead: two cache lines
+        /// away from everything else a lookup touches.
+        freq: u8 = 0,
+        /// `Cache.freq_epoch` when `freq` was last brought up to date.
+        freq_epoch: u16 = 0,
         /// W-TinyLFU segment the entry lives in. On the node, not the map
         /// `Entry`, so moving a queue head between regions never looks the
         /// key up again (it used to: one hash per SLRU demotion).
@@ -472,7 +533,7 @@ pub const Cache = struct {
         ///     prevents it.
         ///   * *Eviction still terminates* is the unlinking itself. A node
         ///     that stays in a heap after it is doomed has `key = &.{}`
-        ///     (`parkNode`), so `regionLruKey`/`findExpiredKey` hand
+        ///     (`parkNode`), so `regionLru`/`findExpiredKey` hand
         ///     `evictStep` a key the map does not hold and nothing is
         ///     removed. Until `evictStep` grew its progress guard that was an
         ///     unbounded loop in `maintain`; with the guard it is a cache
@@ -545,7 +606,7 @@ pub const Cache = struct {
         hash: u64,
     };
 
-    /// The `Key` of `bytes` for this cache: one SipHash-1-3 pass under
+    /// The `Key` of `bytes` for this cache: one pass of the keyed hash under
     /// `hash_key`.
     pub fn keyFor(self: *const Cache, bytes: []const u8) Key {
         return .{ .bytes = bytes, .hash = self.hash_key.hash(bytes) };
@@ -589,14 +650,21 @@ pub const Cache = struct {
     map_epoch: u32 = 0,
     bytes: usize = 0,
     options: Options,
-    /// `Options.hash_key`, or the one `init` took from `Key.local`.
+    /// `Options.hash_key`, or the one `init` took from `Key.local().aes()`.
     hash_key: keyedhash.Key,
     stats: Stats = .{},
     tick: u64 = 0, // logical clock, bumped on every region-queue append
     window_count: usize = 0,
     probation_count: usize = 0,
     protected_count: usize = 0,
-    sketch: ?FrequencySketch = null, // lazily allocated on first access
+    sketch: ?FrequencySketch = null, // lazily allocated on the first insert
+    /// Aging periods so far (halvings of the sketch); `Node.freq` is halved
+    /// lazily against it.
+    freq_epoch: u16 = 0,
+    /// Hits counted towards the next aging period (the sketch counts the
+    /// inserts): hits and inserts together make the sample, as when every
+    /// hit was recorded in the sketch.
+    hit_samples: u64 = 0,
     sketch_failed: bool = false, // OOM on sketch alloc → degrade to plain LRU
     prng: u64 = 0x9E3779B97F4A7C15, // deterministic LCG for tie-break admission
     /// One intrusive doubly linked queue per region (Caffeine's access-order
@@ -625,7 +693,7 @@ pub const Cache = struct {
     /// Value bytes of every entry with `pins > 0`, live or doomed (added on the
     /// 0 -> 1 pin / at `reserve`, subtracted on the last release / `discard`).
     pinned_bytes: usize = 0,
-    /// Instrumentation: entries examined by `regionLruKey` + `findExpiredKey`,
+    /// Instrumentation: entries examined by `regionLru` + `findExpiredKey`,
     /// the two functions that used to walk the whole map on every insert.
     /// After this fix each call examines exactly one, so the count per `put`
     /// is flat in `max_entries`; a regression to a linear scan makes it grow
@@ -684,7 +752,7 @@ pub const Cache = struct {
         return .{
             .alloc = alloc,
             .options = options,
-            .hash_key = options.hash_key orelse .local(),
+            .hash_key = options.hash_key orelse keyedhash.Key.local().aes(),
             .window_adapt = baseWindow(options.max_entries),
             .hc_step = -hill_step_percent * @as(f64, @floatFromInt(options.max_entries)),
         };
@@ -709,12 +777,13 @@ pub const Cache = struct {
     /// entry is dropped in passing so its memory is reclaimed (lazy drop — the
     /// only reclamation besides eviction; there is no sweep). `null` = miss
     /// (caller fetches). Pass `cur_gen = 0` for TTL-only lookups.
-    /// A hit records the key in the frequency sketch, as every `put` does,
-    /// so repeatedly used keys build up admission credit. A miss records
-    /// nothing (Caffeine and otter do the same): in the read-through shape the
-    /// `put` that follows the miss counts the request once, and a key that is
-    /// never stored has no use for credit. Until 2026-10-11 a miss recorded
-    /// too — a sketch write per miss, the larger part of a miss's cost.
+    /// A hit counts on the entry itself (`Node.freq`) and marks it as used
+    /// (`Node.referenced`), so repeatedly used keys build up admission
+    /// credit and keep their place; neither the queues nor the sketch are
+    /// written. A miss records nothing (Caffeine and otter do the same): in
+    /// the read-through shape the `put` that follows the miss counts the
+    /// request once, in the sketch, and a key that is never stored has no
+    /// use for credit.
     /// The returned slice borrows the cache's storage: valid until this key is
     /// replaced, evicted, or the cache is cleared.
     pub fn get(self: *Cache, key: []const u8, now_ns: i64, cur_gen: u64) ?[]const u8 {
@@ -740,24 +809,13 @@ pub const Cache = struct {
             if (!self.in_hook) _ = self.dropKey(k);
             return null;
         }
-        self.noteAccess(k.hash);
+        // The whole of a hit's bookkeeping is on the node the lookup already
+        // loaded: no queue move, no sketch write. Recency and the SLRU
+        // promotion are settled when the entry reaches its queue's head
+        // (`regionLru`).
+        self.noteHit(e.node);
         self.noteOutcome(true);
         self.touchIdle(e, now_ns);
-        // A borrowed node is out of the queues entirely (Node.pins), so it
-        // has no position to move and no region membership to change; it
-        // re-enters its queue at the tail on `release`.
-        if (e.node.pins == 0) {
-            if (e.node.region == .probation) {
-                // SLRU promotion: a re-referenced main entry is proven hot
-                self.lruMove(e.node, .probation, .protected);
-                e.node.region = .protected;
-                self.probation_count -= 1;
-                self.protected_count += 1;
-                self.enforceProtectedCap();
-            } else {
-                self.lruTouched(e.node.region, e.node);
-            }
-        }
         self.stats.hits += 1;
         return e.value;
     }
@@ -778,7 +836,6 @@ pub const Cache = struct {
         const key = k.bytes;
         self.noHook();
         if (key.len > self.options.max_key_len) return; // sweep RC-4: keys are not in max_bytes
-        self.noteAccess(k.hash);
         if (self.entryOf(k)) |e| replace: {
             if (value.len > self.options.max_bytes) {
                 // Same single-item ceiling a fresh insert enforces below. It
@@ -808,7 +865,30 @@ pub const Cache = struct {
                 self.doomEntry(k, .replaced);
                 break :replace;
             }
-            // replace value in place, keep the stored key.
+            const node = e.node; // survives the rewrite: same key, same slot
+            // An entry can only be replaced in place when nothing borrows it,
+            // and an unfilled reservation is borrowed by definition (`pins`
+            // is 1 from birth), so this path never inherits `filled == false`.
+            std.debug.assert(node.filled);
+            // A write over a resident key is a use of it, like a hit.
+            self.noteHit(node);
+            if (value.len == e.value.len) {
+                // Same size: the bytes go into the storage the entry has. No
+                // allocation, so nothing here can fail. The hook sees the old
+                // bytes first. `value` may be the slice a `get` returned.
+                self.fireOnEvict(node, key, e.value, e.dirty, .replaced);
+                if (value.ptr != e.value.ptr) @memcpy(e.value, value);
+                e.inserted_ns = now_ns;
+                e.ttl_ns = ttl_ns;
+                e.gen = gen;
+                e.dirty = true; // a fresh write, not yet known to be persisted
+                e.last_access_ns = now_ns;
+                self.expUpdate(node, self.deadlineFor(now_ns, ttl_ns, now_ns));
+                self.maintain(now_ns);
+                self.syncStats();
+                return;
+            }
+            // Another size: a new buffer, keep the stored key.
             //
             // A `catch return` here would leave the OLD value in the map and
             // report nothing -- exactly the stale-hit class the `max_bytes`
@@ -821,14 +901,9 @@ pub const Cache = struct {
                 _ = self.dropKey(k);
                 return;
             };
-            self.fireOnEvict(e.node, key, e.value, e.dirty, .replaced);
+            self.fireOnEvict(node, key, e.value, e.dirty, .replaced);
             self.bytes -= e.value.len;
             self.alloc.free(e.value);
-            const node = e.node; // survives the rewrite: same key, same slot
-            // An entry can only be replaced in place when nothing borrows it,
-            // and an unfilled reservation is borrowed by definition (`pins`
-            // is 1 from birth), so this path never inherits `filled == false`.
-            std.debug.assert(node.filled);
             e.* = .{
                 .value = vdup,
                 .inserted_ns = now_ns,
@@ -838,7 +913,6 @@ pub const Cache = struct {
                 .node = node,
                 .last_access_ns = now_ns,
             };
-            self.lruTouched(e.node.region, node);
             self.expUpdate(node, self.deadlineFor(now_ns, ttl_ns, now_ns));
             self.bytes += vdup.len;
             // A replace can push `bytes` over the cap just as an insert can
@@ -850,6 +924,7 @@ pub const Cache = struct {
             return;
         }
         if (value.len > self.options.max_bytes) return; // never cache an item larger than the whole cache
+        self.noteAccess(k.hash);
         const vdup = self.alloc.dupe(u8, value) catch return;
         const node = self.createNode(k) orelse {
             self.alloc.free(vdup);
@@ -1127,7 +1202,7 @@ pub const Cache = struct {
             self.noteOutcome(false);
             return null;
         }
-        self.noteAccess(k.hash);
+        self.noteHit(e.node);
         self.noteOutcome(true);
         // The node just left the expiry heap (`pinEntry`), so only the stamp
         // moves; `release` files it again under the deadline this implies.
@@ -1535,7 +1610,47 @@ pub const Cache = struct {
                 self.sketch_failed = true;
             }
         }
-        if (self.sketch) |*s| s.record(key_hash);
+        const s = if (self.sketch) |*sk| sk else return;
+        const before = s.samples;
+        s.record(key_hash);
+        if (s.samples <= before) {
+            self.aged(); // `record` closed a period itself
+        } else if (s.samples +| self.hit_samples >= s.sample_limit) {
+            s.reset();
+            self.aged();
+        }
+    }
+
+    /// One aging period ended (the sketch was just halved): the nodes' own
+    /// counts halve with it, each when it is next read.
+    fn aged(self: *Cache) void {
+        self.freq_epoch +%= 1;
+        self.hit_samples >>= 1;
+    }
+
+    /// `n.freq` as of the current aging period.
+    fn nodeFreq(self: *const Cache, n: *const Node) u8 {
+        const periods = self.freq_epoch -% n.freq_epoch;
+        return if (periods >= 4) 0 else n.freq >> @intCast(periods);
+    }
+
+    /// A hit on `n` (a lookup, a borrow, a write over it): one more use for
+    /// the admission contest, and a mark for the queue it sits in. Touches
+    /// the node and this struct only.
+    inline fn noteHit(self: *Cache, n: *Node) void {
+        if (n.freq_epoch != self.freq_epoch) {
+            n.freq = self.nodeFreq(n);
+            n.freq_epoch = self.freq_epoch;
+        }
+        n.freq += @intFromBool(n.freq < 15);
+        n.referenced = true;
+        self.hit_samples += 1;
+    }
+
+    /// What the admission contest compares: the sketch's estimate for the
+    /// key plus the hits the entry collected while resident.
+    fn frequency(self: *const Cache, s: *const FrequencySketch, n: *const Node) u64 {
+        return s.estimate(n.hash) + self.nodeFreq(n);
     }
 
     /// Returns `true` if `key` was present and removed, `false` if it was
@@ -1547,17 +1662,18 @@ pub const Cache = struct {
 
     fn dropKeyReason(self: *Cache, k: Key, reason: EvictReason) bool {
         self.noHook();
-        if (self.entryOf(k)) |e| {
-            if (e.node.pins > 0) {
+        const found = if (self.map.getKeyPtrAdapted(k, KeyAdapter{})) |slot| blk: {
+            const n = slot.*;
+            if (n.pins > 0) {
                 // Borrowed: unlink it (no stale hit can follow) but leave the
                 // bytes alive for the borrower — see `doomEntry`.
                 self.doomEntry(k, reason);
                 return true;
             }
-        }
-        const found = if (self.map.fetchRemoveAdapted(k, KeyAdapter{})) |kv| blk: {
-            const n = kv.key;
+            self.map.removeByPtr(slot);
             self.removals +|= 1;
+            // The hits it collected go to the sketch, where they outlive it.
+            if (reason == .evicted) if (self.sketch) |*s| s.add(n.hash, self.nodeFreq(n));
             self.lruRemove(n.region, n);
             self.expRemove(n);
             switch (n.region) {
@@ -1711,6 +1827,7 @@ pub const Cache = struct {
         q.tail = n;
         q.len += 1;
         n.queued = true;
+        n.referenced = false;
     }
 
     fn lruRemove(self: *Cache, region: Region, n: *Node) void {
@@ -1844,17 +1961,58 @@ pub const Cache = struct {
         }
     }
 
-    /// Key of the least-recently-used entry within `region`, or null.
-    /// O(1): the queue head. Was a full-map scan.
-    fn regionLruKey(self: *Cache, region: Region) ?Key {
-        return keyOf(self.regionLru(region) orelse return null);
-    }
+    /// Heads re-filed per `regionLru` call before it takes the head as it
+    /// is. Bounds one call's work whatever the hits before it; a run of this
+    /// many referenced heads means the region is all in use, where the
+    /// choice matters least.
+    const second_chances = 8;
 
-    /// The node behind `regionLruKey`, for moves that need no map entry.
+    /// The entry `region` gives up first: its queue's head, once the hits
+    /// that heads collected have been settled. In the main region a head hit
+    /// since it was queued (`Node.referenced`) is not the oldest entry in
+    /// use: in protected it goes back to the tail, in probation it is
+    /// promoted to protected (the SLRU promotion, made here instead of at
+    /// the hit). At most `second_chances` of them per call.
+    ///
+    /// The window is first in, first out: its oldest entry is the admission
+    /// candidate whether it was hit or not, and its hits speak for it in the
+    /// contest (`frequency`). A second chance there would make the newest
+    /// insert the candidate instead, before it had a window's length to
+    /// collect any.
     fn regionLru(self: *Cache, region: Region) ?*Node {
-        const head = self.lru[@backingInt(region)].head orelse return null;
-        self.maintenance_visits += 1;
-        return head;
+        const q = &self.lru[@backingInt(region)];
+        if (region == .window) {
+            const head = q.head orelse return null;
+            self.maintenance_visits += 1;
+            return head;
+        }
+        var chances: usize = second_chances;
+        var promoted = false;
+        while (true) {
+            const head = q.head orelse {
+                if (!promoted) return null;
+                // Probation emptied into protected: let the cap hand back.
+                promoted = false;
+                self.enforceProtectedCap();
+                if (q.head == null) return null;
+                continue;
+            };
+            self.maintenance_visits += 1;
+            if (!head.referenced or chances == 0) {
+                if (promoted) self.enforceProtectedCap();
+                return q.head;
+            }
+            chances -= 1;
+            if (region == .probation) {
+                self.lruMove(head, .probation, .protected);
+                head.region = .protected;
+                self.probation_count -= 1;
+                self.protected_count += 1;
+                promoted = true;
+            } else {
+                self.lruTouched(.protected, head);
+            }
+        }
     }
 
     /// Key of a TTL-expired entry, or null (expired entries are free wins —
@@ -2010,6 +2168,19 @@ pub const Cache = struct {
         self.stats.rehashes += 1;
     }
 
+    /// Settles at once every hit the main region still owes: promotes each
+    /// probation entry at the head of its queue that was hit, then enforces
+    /// the protected cap. Eviction does the same a few entries at a time, so
+    /// nothing depends on this being called; the tests use it to bring the
+    /// regions to the state they then measure.
+    fn settleHits(self: *Cache) void {
+        while (self.lru[@backingInt(Region.probation)].head) |h| {
+            if (!h.referenced) break;
+            _ = self.regionLru(.probation);
+        }
+        self.enforceProtectedCap();
+    }
+
     /// Demote protected LRU entries back to probation while over the cap.
     fn enforceProtectedCap(self: *Cache) void {
         const cap = self.protectedCap();
@@ -2028,10 +2199,10 @@ pub const Cache = struct {
     /// deterministic ~1/128 coin so a rotating population cannot stall
     /// forever; cold candidates (one-hit wonders) are always rejected, which
     /// is what makes the cache scan-resistant.
-    fn admit(self: *Cache, cand: Key, victim: Key) bool {
+    fn admit(self: *Cache, cand: *const Node, victim: *const Node) bool {
         const s = if (self.sketch) |*sk| sk else return true; // no sketch → plain LRU
-        const cf = s.estimate(cand.hash);
-        const vf = s.estimate(victim.hash);
+        const cf = self.frequency(s, cand);
+        const vf = self.frequency(s, victim);
         if (cf > vf) return true;
         if (cf >= 6) {
             self.prng = self.prng *% 6364136223846793005 +% 1442695040888963407;
@@ -2052,7 +2223,7 @@ pub const Cache = struct {
     /// `maintain` loops on this answer, so "true" has to mean *an entry was
     /// actually removed*, never "a branch was taken". The two are not the same
     /// thing: a node left in a region or expiry heap after it was doomed
-    /// carries `key = &.{}` (`parkNode`), so `regionLruKey`/`findExpiredKey`
+    /// carries `key = &.{}` (`parkNode`), so `regionLru`/`findExpiredKey`
     /// hand back a key `dropKey` cannot find and every branch below would
     /// still report an eviction. That is an unbounded loop in `maintain` — a
     /// hang, which surfaces as a CI timeout rather than a failing test, and is
@@ -2079,36 +2250,36 @@ pub const Cache = struct {
             _ = self.dropKey(k);
             return true;
         }
-        const cand = self.regionLruKey(.window) orelse {
+        const cand = self.regionLru(.window) orelse {
             // no window entries — evict straight from the main region
-            const vk = self.regionLruKey(.probation) orelse
-                self.regionLruKey(.protected) orelse return false;
-            _ = self.dropKey(vk);
+            const v = self.regionLru(.probation) orelse
+                self.regionLru(.protected) orelse return false;
+            _ = self.dropKey(keyOf(v));
             return true;
         };
-        const victim = self.regionLruKey(.probation) orelse
-            self.regionLruKey(.protected) orelse {
+        const victim = self.regionLru(.probation) orelse
+            self.regionLru(.protected) orelse {
             // main region empty — plain LRU within the window
-            _ = self.dropKey(cand);
+            _ = self.dropKey(keyOf(cand));
             return true;
         };
         if (self.admit(cand, victim)) {
-            _ = self.dropKey(victim);
+            _ = self.dropKey(keyOf(victim));
             // Invariant: `cand` is the window head, a resident unborrowed node
             // distinct from `victim`; dropping `victim` runs `on_evict`, which
-            // cannot remove it (`in_hook` makes every structural call panic).
-            const e = self.entryOf(cand).?;
+            // cannot remove it (`in_hook` makes every structural call panic),
+            // and looking for the victim never touches the window queue.
             // Defensive (sweep REV-RC-1): only move a node still in the window
             // queue; `in_hook` already keeps the climber from relocating it.
-            if (e.node.region == .window and e.node.queued) {
-                self.lruMove(e.node, .window, .probation);
-                e.node.region = .probation;
+            if (cand.region == .window and cand.queued) {
+                self.lruMove(cand, .window, .probation);
+                cand.region = .probation;
                 self.window_count -= 1;
                 self.probation_count += 1;
             }
             self.stats.admissions += 1;
         } else {
-            _ = self.dropKey(cand);
+            _ = self.dropKey(keyOf(cand));
             self.stats.rejections += 1;
         }
         return true;
@@ -2214,6 +2385,18 @@ test "Cache and Sharded hash under Options.hash_key when one is given" {
     var d2 = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1 });
     defer d2.deinit();
     try testing.expect(!std.mem.eql(u8, &d1.hash_key.bytes, &d2.hash_key.bytes));
+    // It is the AES kind where the target has the instructions, and a given
+    // key keeps the kind it came with.
+    try testing.expectEqual(keyedhash.has_aes, d1.hash_key.kind == .aes);
+    try testing.expectEqual(keyedhash.Key.Kind.siphash13, c.hash_key.kind);
+    var sd = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 10, .max_entries = 16, .shards = 2 });
+    defer sd.deinit();
+    try testing.expectEqual(keyedhash.has_aes, sd.hash_key.kind == .aes);
+    try testing.expectEqual(sd.hash_key, sd.shards[1].cache.hash_key);
+    const fast = key.aes();
+    var cf = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1, .hash_key = fast });
+    defer cf.deinit();
+    try testing.expectEqual(fast.hash("k"), cf.keyFor("k").hash);
 }
 
 test "hit then miss" {
@@ -3145,10 +3328,12 @@ test "a replace whose value dupe fails drops the key rather than serving pre-wri
         c.put("bystander", "B", 0, 0, 0);
         fa.fail_index = fa.alloc_index + n;
 
-        c.put("page", "NEWNEWNEW", 0, 0, 0);
+        // Another length than the old value: a same-size rewrite goes into
+        // the storage the entry has and cannot fail (its own test below).
+        c.put("page", "NEW-AND-LONGER", 0, 0, 0);
         if (c.get("page", 0, 0)) |v| {
             // Present: it must be the value we just wrote, never the old one.
-            try testing.expectEqualStrings("NEWNEWNEW", v);
+            try testing.expectEqualStrings("NEW-AND-LONGER", v);
             hits += 1;
         } else {
             // Absent is the correct degradation: a miss re-reads media.
@@ -3478,6 +3663,51 @@ fn expectRegionQueuesAgree(c: *Cache) !void {
     }
 }
 
+test "a same-size replace writes into the entry's storage: no allocation, the hook sees the old bytes, the slice of a get may be passed back" {
+    const Seen = struct {
+        old: [3]u8 = undefined,
+        fired: usize = 0,
+        dirty: bool = false,
+        fn hook(ctx: ?*anyopaque, _: []const u8, value: []const u8, dirty: bool, reason: EvictReason) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (reason != .replaced) return;
+            self.fired += 1;
+            @memcpy(&self.old, value);
+            self.dirty = dirty;
+        }
+    };
+    var seen: Seen = .{};
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .on_evict = Seen.hook, .on_evict_ctx = &seen });
+    defer c.deinit();
+    c.put("k", "old", 5, 100, 7);
+    try testing.expect(c.markClean("k"));
+    const storage = c.get("k", 5, 7).?.ptr;
+    const allocations = fa.allocations;
+    fa.fail_index = fa.alloc_index; // every allocation from here on fails
+
+    c.put("k", "new", 50, 0, 9);
+    try testing.expectEqual(allocations, fa.allocations);
+    try testing.expectEqual(@as(usize, 1), seen.fired);
+    try testing.expectEqualStrings("old", &seen.old);
+    try testing.expectEqual(false, seen.dirty); // the replaced value had been flushed
+    // The entry is the new write in every field: bytes, TTL (the old one
+    // ended long before this lookup), generation (the old one was 7), dirty.
+    const v = c.get("k", 1_000_000, 9).?;
+    try testing.expectEqualStrings("new", v);
+    try testing.expectEqual(storage, v.ptr);
+    try testing.expect(c.isDirty("k"));
+    try testing.expectEqual(@as(usize, 3), c.stats.bytes);
+    try testing.expectEqual(@as(usize, 0), c.exp.items.len); // ttl 0: out of the expiry heap
+
+    // The caller's slice may be the one `get` returned: nothing is copied onto itself.
+    c.put("k", c.get("k", 1_000_000, 9).?, 60, 0, 9);
+    try testing.expectEqualStrings("new", c.get("k", 1_000_000, 9).?);
+    try testing.expectEqual(@as(usize, 2), seen.fired);
+    try testing.expectEqualStrings("new", &seen.old);
+    try testing.expectEqual(true, seen.dirty);
+}
+
 test "borrow: release re-files the entry into its OWN region queue, from every region" {
     // `release` re-files an ended borrow with `lruPush(e.node.region, n)`. Pushing
     // it into a fixed region instead is a plausible refactor and a real bug —
@@ -3508,8 +3738,9 @@ test "borrow: release re-files the entry into its OWN region queue, from every r
     c.release(c.pin("a", 0, 0).?);
     try expectRegionQueuesAgree(&c);
 
-    // .protected — promoted by the SLRU re-reference rule in `get`.
+    // .protected — promoted by the SLRU re-reference rule, once the hit is settled.
     _ = c.get("b", 0, 0).?;
+    c.settleHits();
     try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("b")).?.node.region);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
     c.release(c.pin("b", 0, 0).?);
@@ -3530,7 +3761,8 @@ test "borrow: a released protected entry keeps its SLRU standing, so demotion ta
     c.put("new", "N", 0, 0, 0);
     c.put("win", "W", 0, 0, 0);
 
-    _ = c.get("old", 0, 0).?; // probation → protected
+    _ = c.get("old", 0, 0).?; // probation → protected, once settled
+    c.settleHits();
     try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("old")).?.node.region);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
 
@@ -3539,6 +3771,7 @@ test "borrow: a released protected entry keeps its SLRU standing, so demotion ta
     // "new" is re-referenced and promoted, which puts the protected region one
     // over its cap and forces exactly one demotion.
     _ = c.get("new", 0, 0).?;
+    c.settleHits();
     try testing.expectEqual(@as(usize, 1), c.protected_count);
 
     // The victim must be "old" (protected the longest ago), not the bystander
@@ -3565,10 +3798,14 @@ test "borrow: a released probation entry is still the region's eviction candidat
 
     c.release(c.pin("lru", 0, 0).?); // the borrow under test
 
-    // The pin refreshed "lru"'s tick, so re-write the neighbour to put the
-    // ordering back: "lru" is the probation LRU again, hence the victim.
+    // The release filed "lru" behind its neighbour, as the region's most
+    // recent entry. Re-write the neighbour: that marks it as used, so when
+    // the eviction below looks at probation it promotes "mru" and finds
+    // "lru", used longest ago, as the victim.
+    try testing.expect(c.entryOf(c.keyFor("mru")).?.node.tick < c.entryOf(c.keyFor("lru")).?.node.tick);
     c.put("mru", "M2", 0, 0, 0);
-    try testing.expect(c.entryOf(c.keyFor("lru")).?.node.tick < c.entryOf(c.keyFor("mru")).?.node.tick);
+    try testing.expect(c.entryOf(c.keyFor("mru")).?.node.referenced);
+    try testing.expect(!c.entryOf(c.keyFor("lru")).?.node.referenced);
 
     // Borrow the sole window entry so the window heap is empty. That takes the
     // admission gate out of the eviction path entirely: with no candidate,
@@ -4633,10 +4870,146 @@ test "region sizes: the window is ~1% and the protected segment 80% of the main 
     while (i < 100) : (i += 1) d.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
     i = 0;
     while (i < 100) : (i += 1) _ = d.get(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, 1, 0);
+    // A hit moves nothing: the regions are as the inserts left them.
+    try testing.expectEqual(@as(usize, 0), d.protected_count);
+    try testing.expectEqual(@as(usize, 99), d.probation_count);
+    d.settleHits();
     // window 1, main 99, protected cap 99 * 4 / 5 = 79; the rest demoted to probation.
     try testing.expectEqual(@as(usize, 1), d.window_count);
     try testing.expectEqual(@as(usize, 79), d.protected_count);
     try testing.expectEqual(@as(usize, 20), d.probation_count);
+}
+
+test "a hit is settled at the head of the main region: a hit probation head is promoted, the window stays first in, first out, and the entry's own hits count in the contest" {
+    var c = testCache(1 << 20, 5); // window 1, main 4, protected cap 3
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
+    // window {e}, probation a b c d
+    _ = c.get("a", 0, 0).?;
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.node.region);
+
+    // Over the cap. The probation head "a" was hit: it is promoted, not taken,
+    // and "b" is the victim. Candidate "e" (seen once) does not beat it.
+    c.put("f", "v", 0, 0, 0);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("a")).?.node.region);
+    try testing.expectEqual(false, c.entryOf(c.keyFor("a")).?.node.referenced);
+    try testing.expectEqual(@as(usize, 1), c.protected_count);
+    try testing.expectEqual(@as(usize, 3), c.probation_count);
+    try testing.expectEqual(@as(u64, 1), c.stats.rejections);
+    try testing.expect(c.entryOf(c.keyFor("e")) == null);
+    try testing.expect(c.entryOf(c.keyFor("b")) != null);
+
+    // "f" is hit in the window. It is still the window's oldest entry and so
+    // the next candidate, and the hit is what wins it the contest: sketch 1
+    // plus one hit against "b"'s 1.
+    _ = c.get("f", 0, 0).?;
+    c.put("g", "v", 0, 0, 0);
+    try testing.expectEqual(@as(u64, 1), c.stats.admissions);
+    try testing.expect(c.entryOf(c.keyFor("b")) == null);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("f")).?.node.region);
+    try testing.expectEqual(Cache.Region.window, c.entryOf(c.keyFor("g")).?.node.region);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "a hit protected head goes round instead of being demoted" {
+    var c = testCache(1 << 20, 5); // window 1, main 4, protected cap 3
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |k| _ = c.get(k, 0, 0).?;
+    c.settleHits();
+    // All four promoted, the cap of 3 handed the oldest back: protected b c d.
+    try testing.expectEqual(@as(usize, 3), c.protected_count);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.node.region);
+    try testing.expectEqualStrings("b", c.lru[@backingInt(Cache.Region.protected)].head.?.key);
+
+    _ = c.get("b", 0, 0).?; // the protected head is in use
+    _ = c.get("a", 0, 0).?; // and "a" earns its way back: one demotion is due
+    c.settleHits();
+    try testing.expectEqual(@as(usize, 3), c.protected_count);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("b")).?.node.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("c")).?.node.region);
+    // "b" went to the back of its queue and its mark is spent.
+    try testing.expectEqualStrings("b", c.lru[@backingInt(Cache.Region.protected)].tail.?.key);
+    try testing.expectEqualStrings("d", c.lru[@backingInt(Cache.Region.protected)].head.?.key);
+    try testing.expectEqual(false, c.entryOf(c.keyFor("b")).?.node.referenced);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "second chances are bounded: the ninth hit head in a row is taken as it is" {
+    var c = testCache(1 << 20, 100); // window 1
+    defer c.deinit();
+    var kbuf: [8]u8 = undefined;
+    for (0..11) |i| c.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
+    for (0..10) |i| _ = c.get(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, 0, 0).?;
+    try testing.expectEqual(@as(usize, 10), c.probation_count);
+    const visits = c.maintenance_visits;
+    const head = c.regionLru(.probation).?;
+    try testing.expectEqualStrings("k8", head.key);
+    try testing.expectEqual(true, head.referenced);
+    try testing.expectEqual(Cache.Region.probation, head.region);
+    try testing.expectEqual(@as(usize, Cache.second_chances), c.protected_count);
+    try testing.expectEqual(@as(usize, 2), c.probation_count);
+    try testing.expectEqual(visits + Cache.second_chances + 1, c.maintenance_visits);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "an entry that leaves takes its hits to the sketch; a cleared one does not" {
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    c.put("b", "v", 0, 0, 0);
+    c.put("x", "v", 0, 0, 0);
+    const hb = c.keyFor("b").hash;
+    const hx = c.keyFor("x").hash;
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(hb)); // the insert: the doorkeeper bit
+    for (0..3) |_| _ = c.get("b", 0, 0).?;
+    for (0..3) |_| _ = c.get("x", 0, 0).?;
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(hb)); // hits are on the node
+    const samples = c.sketch.?.samples;
+    try testing.expect(c.remove("b"));
+    try testing.expectEqual(@as(u64, 4), c.sketch.?.estimate(hb));
+    try testing.expectEqual(samples, c.sketch.?.samples); // counted as samples when they happened
+    c.clear();
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(hx));
+}
+
+test "nodeFreq: an entry's hits halve once per aging period and are gone after four" {
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    var n = standIn(&c, "k");
+    n.freq = 12;
+    const want = [_]u8{ 12, 6, 3, 1, 0, 0 };
+    for (want, 0..) |w, periods| {
+        c.freq_epoch = @intCast(periods);
+        try testing.expectEqual(w, c.nodeFreq(&n));
+    }
+    // The period counter wraps; the difference is what counts.
+    n.freq_epoch = std.math.maxInt(u16);
+    c.freq_epoch = 0;
+    try testing.expectEqual(@as(u8, 6), c.nodeFreq(&n));
+    // In the contest: the sketch's estimate plus what is left of the hits.
+    c.noteAccess(n.hash);
+    try testing.expectEqual(@as(u64, 1 + 6), c.frequency(&c.sketch.?, &n));
+}
+
+test "sketch add: the doorkeeper takes the first, the counters the rest, up to 15, and it is no sample" {
+    var s = try FrequencySketch.init(testing.allocator, 16);
+    defer s.deinit(testing.allocator);
+    const h = sketchHash("credited");
+    s.add(h, 0);
+    try testing.expectEqual(@as(u64, 0), s.estimate(h));
+    s.add(h, 1);
+    try testing.expectEqual(@as(u64, 1), s.estimate(h));
+    s.add(h, 3);
+    try testing.expectEqual(@as(u64, 4), s.estimate(h));
+    s.add(h, 15);
+    try testing.expectEqual(@as(u64, 16), s.estimate(h)); // 3 + 15 stops at 15, plus the doorkeeper
+    try testing.expectEqual(@as(u64, 0), s.samples);
+    try testing.expectEqual(@as(u64, 0), s.estimate(sketchHash("another")));
+}
+
+/// A node for `key` that was never hit while resident: what `admit` reads of one.
+fn standIn(c: *const Cache, key: []const u8) Cache.Node {
+    return .{ .key = key, .key_len = key.len, .hash = c.keyFor(key).hash, .entry = undefined, .tick = 0 };
 }
 
 test "admit: a frequency tie is broken by a ~1/128 coin, and only for candidates with estimate >= 6" {
@@ -4665,8 +5038,8 @@ test "admit: a frequency tie is broken by a ~1/128 coin, and only for candidates
     var cool_wins: usize = 0;
     i = 0;
     while (i < 64_000) : (i += 1) {
-        if (c.admit(c.keyFor("warm-cand"), c.keyFor("warm-vict"))) warm_wins += 1;
-        if (c.admit(c.keyFor("cool-cand"), c.keyFor("cool-vict"))) cool_wins += 1;
+        if (c.admit(&standIn(&c, "warm-cand"), &standIn(&c, "warm-vict"))) warm_wins += 1;
+        if (c.admit(&standIn(&c, "cool-cand"), &standIn(&c, "cool-vict"))) cool_wins += 1;
     }
     try testing.expectEqual(@as(usize, 0), cool_wins);
     // Expected 64000 / 128 = 500, sd ~22: a 1/64 or 1/256 coin lands far outside.
@@ -5201,4 +5574,110 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "aging: a period that inserts alone complete ages the entries' counts too" {
+    var c = testCache(1 << 20, 16); // sample_limit 160
+    defer c.deinit();
+    var kbuf: [8]u8 = undefined;
+    for (0..159) |i| c.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
+    try testing.expectEqual(@as(u16, 0), c.freq_epoch);
+    c.put("last", "v", 0, 0, 0); // the sketch halves inside this insert's record
+    try testing.expectEqual(@as(u16, 1), c.freq_epoch);
+}
+
+test "hits go to the sketch only from an entry that is evicted or removed, as aged as they are" {
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    c.put("r", "v", 0, 0, 0);
+    const h = c.keyFor("r").hash;
+    for (0..3) |_| _ = c.get("r", 0, 0).?;
+    // A reservation over the key replaces the entry: only its own insert is
+    // recorded, the old entry's hits are not handed over.
+    const f = c.reserve("r", 1, 0, 0, 0).?;
+    try testing.expectEqual(@as(u64, 2), c.sketch.?.estimate(h));
+    c.discard(f);
+
+    c.put("s", "v", 0, 0, 0);
+    const hs = c.keyFor("s").hash;
+    for (0..4) |_| _ = c.get("s", 0, 0).?;
+    c.freq_epoch = 1; // one aging period later: the four hits count as two
+    try testing.expect(c.remove("s"));
+    try testing.expectEqual(@as(u64, 1 + 2), c.sketch.?.estimate(hs));
+}
+
+test "a stale get or pin counts no hit" {
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    c.put("g", "v", 0, 10, 0);
+    c.put("p", "v", 0, 10, 0);
+    try testing.expect(c.get("g", 11, 0) == null);
+    try testing.expect(c.pin("p", 11, 0) == null);
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(c.keyFor("g").hash));
+    try testing.expectEqual(@as(u64, 1), c.sketch.?.estimate(c.keyFor("p").hash));
+    try testing.expectEqual(@as(u64, 0), c.hit_samples);
+}
+
+test "probation that empties into protected takes back what the cap hands it, and is returned" {
+    var c = testCache(1 << 20, 5); // window 1, main 4, protected cap 3
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |k| _ = c.get(k, 0, 0).?;
+    const head = c.regionLru(.probation).?;
+    try testing.expectEqualStrings("a", head.key);
+    try testing.expectEqual(@as(usize, 3), c.protected_count);
+    try testing.expectEqual(@as(usize, 1), c.probation_count);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "a look at an empty probation that promotes nothing moves nothing" {
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 5, .adaptive_window = true });
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |k| _ = c.get(k, 0, 0).?;
+    c.settleHits();
+    try testing.expect(c.remove("a")); // probation is empty, protected b c d
+    c.window_adapt = 3; // the protected cap drops to 1, nothing enforced it yet
+    try testing.expectEqual(null, c.regionLru(.probation));
+    try testing.expectEqual(@as(usize, 3), c.protected_count);
+}
+
+test "promotions on the way to a probation victim leave the protected cap enforced" {
+    var c = testCache(1 << 20, 10); // window 1, main 9, protected cap 7
+    defer c.deinit();
+    var kbuf: [8]u8 = undefined;
+    for (0..10) |i| c.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
+    for (0..8) |i| _ = c.get(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, 0, 0).?;
+    const head = c.regionLru(.probation).?;
+    try testing.expectEqualStrings("k8", head.key);
+    try testing.expectEqual(@as(usize, 7), c.protected_count);
+    try testing.expectEqual(@as(usize, 2), c.probation_count);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "an admitted candidate moves to probation even when the window is not over its size" {
+    var c = testCache(4, 100); // window 1, four bytes
+    defer c.deinit();
+    c.put("a", "v", 0, 0, 0);
+    c.put("b", "v", 0, 0, 0); // window b, probation a
+    for (0..2) |_| _ = c.get("b", 0, 0).?;
+    c.put("a", "vvvv", 0, 0, 0); // over the byte cap: "b" (3) beats "a" (2)
+    try testing.expectEqual(@as(u64, 1), c.stats.admissions);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("b")).?.node.region);
+    try testing.expectEqual(@as(usize, 0), c.window_count);
+    try expectRegionQueuesAgree(&c);
+}
+
+test "a same-size replace enforces the caps that a released borrow left exceeded" {
+    var c = testCache(1 << 20, 1);
+    defer c.deinit();
+    c.put("a", "v", 0, 0, 0);
+    const b = c.pin("a", 0, 0).?;
+    const f = c.reserve("b", 1, 0, 0, 0).?; // both borrowed: nothing to evict
+    c.release(b);
+    try testing.expectEqual(@as(usize, 2), c.map.count());
+    c.put("a", "w", 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), c.map.count());
+    try testing.expectEqual(@as(u64, 1), c.stats.evictions);
+    c.discard(f);
 }

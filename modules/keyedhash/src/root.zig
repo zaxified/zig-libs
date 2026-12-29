@@ -21,18 +21,23 @@
 //!
 //! A table that stores its context (`std.HashMap(K, V, keyedhash.StringContext,
 //! 80).initContext(gpa, .{ .key = key })`) takes it once.
+//!
+//! A table on a hot path may trade SipHash's standing for speed: `key.aes()`
+//! is the same key hashing with AES rounds, the construction of the Rust crate
+//! `ahash`, where the processor has AES instructions, and with SipHash where it
+//! has none. See `Key.aes` for what each of the two promises.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
 pub const meta = .{
-    .doc = "SipHash-1-3 keyed contexts for `HashMap`/`ArrayHashMap` whose keys come from outside — no seed-independent collisions, unlike a seeded Wyhash",
+    .doc = "Keyed-hash contexts for `HashMap`/`ArrayHashMap` whose keys come from outside: SipHash-1-3, or `ahash`'s AES rounds for a table on a hot path — no seed-independent collisions, unlike a seeded Wyhash",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
     .role = .util,
     .concurrency = .reentrant,
-    .model_after = "Rust std `HashMap` (`RandomState` + SipHash-1-3); CPython's `str` hash",
+    .model_after = "Rust std `HashMap` (`RandomState` + SipHash-1-3); CPython's `str` hash; the Rust crate `ahash` 0.8 (its AES hash) for `Key.aes`",
     .deps = .{},
 };
 
@@ -95,6 +100,120 @@ inline fn sipOneShot(key: *const [16]u8, tag: ?u64, msg: []const u8) u64 {
     return v[0] ^ v[1] ^ v[2] ^ v[3];
 }
 
+/// Whether `Key.aes` hashes with AES rounds on this target: x86-64 with AES and
+/// AVX, AArch64 with the AES extension. Elsewhere it stays on SipHash.
+pub const has_aes = std.crypto.core.aes.has_hardware_support;
+
+const AesBlock = std.crypto.core.aes.Block;
+
+/// A 128-bit value of the AES hash as two 64-bit lanes, the low one first.
+const Lanes = @Vector(2, u64);
+
+/// One AES encryption round of `value` (SubBytes, ShiftRows, MixColumns), then
+/// xor with `xor`: x86 `aesenc`.
+inline fn aesenc(value: Lanes, xor: Lanes) Lanes {
+    return (AesBlock{ .repr = value }).encrypt(.{ .repr = xor }).repr;
+}
+
+/// One AES decryption round of `value`, then xor with `xor`: x86 `aesdec`.
+inline fn aesdec(value: Lanes, xor: Lanes) Lanes {
+    return (AesBlock{ .repr = value }).decrypt(.{ .repr = xor }).repr;
+}
+
+/// Sixteen octets as lanes, little-endian.
+inline fn lanes(p: *const [16]u8) Lanes {
+    return @bitCast(@as(@Vector(16, u8), p.*));
+}
+
+/// Octet i of the result is octet `aes_shuffle[i]` of the operand: ahash's
+/// `SHUFFLE_MASK`, the x86 one, used here on every target.
+const aes_shuffle: @Vector(16, i32) = .{ 4, 11, 9, 6, 8, 13, 15, 5, 14, 3, 1, 12, 0, 7, 10, 2 };
+
+/// `base` with its octets permuted, plus `add`, lane by lane.
+inline fn shuffleAdd(base: Lanes, add: Lanes) Lanes {
+    const shuffled: Lanes = @bitCast(@shuffle(u8, @as(@Vector(16, u8), @bitCast(base)), undefined, aes_shuffle));
+    return shuffled +% add;
+}
+
+/// The state of ahash's AES hasher (`AHasher` of `aes_hash.rs`, ahash 0.8.12).
+const AesState = struct {
+    enc: Lanes,
+    sum: Lanes,
+    key: Lanes,
+
+    inline fn in(s: *AesState, v: Lanes) void {
+        s.enc = aesdec(s.enc, v);
+        s.sum = shuffleAdd(s.sum, v);
+    }
+
+    inline fn finish(s: *const AesState) u64 {
+        const combined = aesenc(s.sum, s.enc);
+        return aesdec(aesdec(combined, s.key), combined)[0];
+    }
+
+    /// A message of more than 64 octets: its last 64 start four lanes and two
+    /// sums, every 64 from the front go into them, and all six into the state.
+    fn long(s: *AesState, msg: []const u8) void {
+        const tail = msg[msg.len - 64 ..][0..64];
+        var current: [4]Lanes = @splat(s.key);
+        current[0] = aesenc(current[0], lanes(tail[0..16]));
+        current[1] = aesdec(current[1], lanes(tail[16..32]));
+        current[2] = aesenc(current[2], lanes(tail[32..48]));
+        current[3] = aesdec(current[3], lanes(tail[48..64]));
+        var sum: [2]Lanes = .{ s.key, ~s.key };
+        sum[0] +%= lanes(tail[0..16]);
+        sum[1] +%= lanes(tail[16..32]);
+        sum[0] = shuffleAdd(sum[0], lanes(tail[32..48]));
+        sum[1] = shuffleAdd(sum[1], lanes(tail[48..64]));
+        var rest = msg;
+        while (rest.len > 64) : (rest = rest[64..]) {
+            const blocks: [4]Lanes = .{ lanes(rest[0..16]), lanes(rest[16..32]), lanes(rest[32..48]), lanes(rest[48..64]) };
+            for (&current, blocks) |*c, b| c.* = aesdec(c.*, b);
+            sum[0] = shuffleAdd(sum[0], blocks[0]);
+            sum[1] = shuffleAdd(sum[1], blocks[1]);
+            sum[0] = shuffleAdd(sum[0], blocks[2]);
+            sum[1] = shuffleAdd(sum[1], blocks[3]);
+        }
+        for (current) |c| s.in(c);
+        for (sum) |x| s.in(x);
+    }
+};
+
+/// ahash's AES hash of a whole message under the 32 octets `k1`, `k2`: what its
+/// `Hasher::write` and `finish` give for the key words read from them
+/// little-endian. With a `tag`, `write_u64(tag)` comes first. The length goes
+/// into the state before the octets, so a message and its prefix differ; up to
+/// 64 octets the message is read as overlapping words from both ends.
+inline fn aesOneShot(k1: *const [16]u8, k2: *const [16]u8, tag: ?u64, msg: []const u8) u64 {
+    var s: AesState = .{ .enc = lanes(k1), .sum = lanes(k2), .key = lanes(k1) ^ lanes(k2) };
+    if (tag) |t| s.in(.{ t, 0 });
+    const n = msg.len;
+    s.enc +%= Lanes{ n, 0 };
+    if (n <= 8) {
+        s.in(if (n >= 4)
+            .{ std.mem.readInt(u32, msg[0..4], .little), std.mem.readInt(u32, msg[n - 4 ..][0..4], .little) }
+        else if (n >= 2)
+            .{ std.mem.readInt(u16, msg[0..2], .little), msg[n - 1] }
+        else if (n == 1)
+            .{ msg[0], msg[0] }
+        else
+            .{ 0, 0 });
+    } else if (n <= 16) {
+        s.in(.{ std.mem.readInt(u64, msg[0..8], .little), std.mem.readInt(u64, msg[n - 8 ..][0..8], .little) });
+    } else if (n <= 32) {
+        s.in(lanes(msg[0..16]));
+        s.in(lanes(msg[n - 16 ..][0..16]));
+    } else if (n <= 64) {
+        s.in(lanes(msg[0..16]));
+        s.in(lanes(msg[16..32]));
+        s.in(lanes(msg[n - 32 ..][0..16]));
+        s.in(lanes(msg[n - 16 ..][0..16]));
+    } else {
+        s.long(msg);
+    }
+    return s.finish();
+}
+
 /// Calls of `Key.local` so far.
 var local_calls: std.atomic.Value(usize) = .init(0);
 
@@ -107,12 +226,25 @@ var local_ready: std.atomic.Value(bool) = .init(false);
 /// The secret a table is hashed under. One key per table, or per object that
 /// owns tables; it need not outlive them and is never written anywhere.
 pub const Key = struct {
+    /// The SipHash key. Under `.aes`, the first half of the AES hash's key.
     bytes: [Sip.key_length]u8,
+    /// Under `.aes`, the second half of the key; unused otherwise.
+    more: [16]u8 = @splat(0),
+    /// Which hash `hash` and `hashTagged` compute. Set by `aes`, not by hand.
+    kind: Kind = .siphash13,
+
+    pub const Kind = enum(u8) {
+        /// SipHash-1-3: a pseudorandom function, the hash of Rust's and
+        /// CPython's tables. The default.
+        siphash13,
+        /// AES rounds as the Rust crate `ahash` runs them; see `aes`.
+        aes,
+    };
 
     /// A key from `io`. Use this wherever an `Io` is at hand. `io.random`, not
     /// `randomSecure`: the key guards processing time, not data.
     pub fn random(io: std.Io) Key {
-        var k: Key = undefined;
+        var k: Key = .{ .bytes = undefined };
         io.random(&k.bytes);
         return k;
     }
@@ -196,20 +328,57 @@ pub const Key = struct {
         return k;
     }
 
+    /// This key for a table on a hot path: where the processor has AES
+    /// instructions (`has_aes`), a key that hashes with AES rounds, under
+    /// which a lookup of a short key costs about half of what it does under
+    /// SipHash (figures in the README); elsewhere the key itself, so the
+    /// table stays on SipHash. A given key always gives the same one.
+    ///
+    /// The hash is the AES hash of the Rust crate `ahash` (0.8.12, as on
+    /// x86-64), checked against the crate. Its 32 key octets are SipHash
+    /// outputs under this key (of the octets 2, 3, 4 and 5).
+    ///
+    /// What is given up: SipHash is a pseudorandom function that has stood
+    /// public analysis since 2012. This hash is keyed and its authors design it
+    /// against chosen-collision input and promise to repair a flaw found, but
+    /// they call it not cryptographically secure, and there is no proof and no
+    /// published analysis behind it. Take it where a lookup is the hot path
+    /// and a table that degrades costs time, not correctness; stay on the
+    /// default where the bound has to hold.
+    pub fn aes(key: Key) Key {
+        if (!has_aes or key.kind == .aes) return key;
+        const under: Key = .{ .bytes = key.bytes };
+        var out: Key = .{ .bytes = undefined, .more = undefined, .kind = .aes };
+        std.mem.writeInt(u64, out.bytes[0..8], under.hash(&.{2}), .little);
+        std.mem.writeInt(u64, out.bytes[8..16], under.hash(&.{3}), .little);
+        std.mem.writeInt(u64, out.more[0..8], under.hash(&.{4}), .little);
+        std.mem.writeInt(u64, out.more[8..16], under.hash(&.{5}), .little);
+        return out;
+    }
+
     /// The hash of `bytes` under this key.
     pub fn hash(key: *const Key, bytes: []const u8) u64 {
+        if (has_aes) {
+            if (key.kind == .aes) return aesOneShot(&key.bytes, &key.more, null, bytes);
+        }
         return sipOneShot(&key.bytes, null, bytes);
     }
 
     /// The hash of `tag` (eight octets, little-endian) followed by `bytes`, for
     /// a key that is a name inside a numbered group: what `hasher` gives for
-    /// the two parts, in one pass.
+    /// the two parts, in one pass. Under an `aes` key: the tag as one word,
+    /// then the message.
     pub fn hashTagged(key: *const Key, tag: u64, bytes: []const u8) u64 {
+        if (has_aes) {
+            if (key.kind == .aes) return aesOneShot(&key.bytes, &key.more, tag, bytes);
+        }
         return sipOneShot(&key.bytes, tag, bytes);
     }
 
     /// A streaming state under this key, for a context over a key of several
     /// parts: `update` each, then `finalInt`. Delimit parts of variable length.
+    /// Always SipHash, under the key's first sixteen octets: for an `aes` key
+    /// it does not agree with `hash`.
     pub fn hasher(key: *const Key) Sip {
         return Sip.init(&key.bytes);
     }
@@ -607,6 +776,89 @@ test "SipHash-1-3 agrees with CPython" {
     }
 }
 
+const ahash_vectors = @import("ahash_vectors.zig");
+
+/// The key the vectors of `ahash_vectors.zig` were made under: octets 0 to 31.
+fn ahashVectorKey() Key {
+    var key: Key = .{ .bytes = undefined, .more = undefined, .kind = .aes };
+    for (&key.bytes, 0..) |*b, i| b.* = @intCast(i);
+    for (&key.more, 16..) |*b, i| b.* = @intCast(i);
+    return key;
+}
+
+test "the AES hash agrees with the crate ahash at every length class, plain and tagged" {
+    if (!has_aes) return error.SkipZigTest;
+    const key = ahashVectorKey();
+    var msg: [300]u8 = undefined;
+    for (&msg, 0..) |*b, i| b.* = @truncate(i * 7 + 3);
+    var seen_long: usize = 0;
+    for (ahash_vectors.vectors) |v| {
+        try testing.expectEqual(v.hash, key.hash(msg[0..v.len]));
+        try testing.expectEqual(v.tagged, key.hashTagged(ahash_vectors.tag, msg[0..v.len]));
+        if (v.len > 192) seen_long += 1;
+    }
+    // Every length to 80, and messages that take the 64-octet loop 1 to 5 times.
+    try testing.expect(ahash_vectors.vectors.len >= 89 and seen_long >= 3);
+}
+
+test "the AES hash: every octet of a message and every octet of the key reaches it" {
+    if (!has_aes) return error.SkipZigTest;
+    const key = ahashVectorKey();
+    var msg: [200]u8 = undefined;
+    for (&msg, 0..) |*b, i| b.* = @truncate(i * 7 + 3);
+    for (0..msg.len + 1) |len| {
+        const base = key.hash(msg[0..len]);
+        for (0..len) |i| {
+            msg[i] ^= 0x10;
+            try testing.expect(key.hash(msg[0..len]) != base);
+            msg[i] ^= 0x10;
+        }
+        if (len != 0) try testing.expect(key.hash(msg[0 .. len - 1]) != base);
+    }
+    for ([_]usize{ 0, 5, 12, 20, 40, 100 }) |len| {
+        const base = key.hash(msg[0..len]);
+        for (0..32) |i| {
+            var other = key;
+            (if (i < 16) &other.bytes[i] else &other.more[i - 16]).* ^= 1;
+            try testing.expect(other.hash(msg[0..len]) != base);
+            try testing.expect(other.hashTagged(7, msg[0..len]) != key.hashTagged(7, msg[0..len]));
+        }
+        try testing.expect(key.hashTagged(7, msg[0..len]) != key.hashTagged(8, msg[0..len]));
+        try testing.expect(key.hashTagged(0, msg[0..len]) != base);
+    }
+}
+
+test "Key.aes: SipHash of 2 to 5 under the key where there is AES, the key itself where not" {
+    const plain: Key = .{ .bytes = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".* };
+    const fast = plain.aes();
+    if (!has_aes) {
+        try testing.expectEqual(plain, fast);
+        try testing.expectEqual(plain.hash("name"), fast.hash("name"));
+        return;
+    }
+    try testing.expectEqual(Key.Kind.aes, fast.kind);
+    // From CPython 3 under PYTHONHASHSEED=42, whose hash secret the key above
+    // is: `hash(bytes([b]))` for b = 2, 3, 4, 5.
+    const words = [4]u64{ 0x018fddab94c9edc7, 0xa2e9c2254e5dc5e3, 0x0409f8d66596b944, 0x92744a63d4c6fe7e };
+    for (words, 0..) |w, i| {
+        const half = if (i < 2) &fast.bytes else &fast.more;
+        try testing.expectEqual(w, std.mem.readInt(u64, half[8 * (i % 2) ..][0..8], .little));
+    }
+    try testing.expectEqual(fast, fast.aes());
+    try testing.expectEqual(fast, plain.aes());
+    try testing.expect(fast.hash("name") != plain.hash("name"));
+    try testing.expect(fast.hashTagged(1, "name") != plain.hashTagged(1, "name"));
+    // The stream stays SipHash, under the first sixteen octets.
+    var h = fast.hasher();
+    h.update("name");
+    try testing.expectEqual((Key{ .bytes = fast.bytes }).hash("name"), h.finalInt());
+    // Two tables of one process: unrelated keys, not ones a known amount apart.
+    const a = Key.local().aes();
+    const b = Key.local().aes();
+    try testing.expect(!std.mem.eql(u8, a.bytes[8..], b.bytes[8..]));
+    try testing.expect(!std.mem.eql(u8, &a.more, &b.more));
+}
+
 /// 16-octet strings that `std.hash.Wyhash` maps to one value under any seed:
 /// octets 0..4 and 8..12 are the halves of the constant that the first round
 /// xors them with.
@@ -630,21 +882,24 @@ test "keys a seeded Wyhash cannot tell apart stay apart, and fill a table cheapl
         for (keys) |*k| try testing.expectEqual(std.hash.Wyhash.hash(seed, &keys[0]), std.hash.Wyhash.hash(seed, k));
     }
 
-    const ctx: StringContext = .{ .key = .local() };
-    var map: StringHashMap(u32) = .empty;
-    defer map.deinit(gpa);
-    var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer hashes.deinit(gpa);
-    test_compares = 0;
-    for (keys, 0..) |*k, i| {
-        try map.putContext(gpa, k, @intCast(i), ctx);
-        try hashes.put(gpa, ctx.hash(k), {});
+    // Under SipHash, and under the AES hash where the target has it.
+    for ([_]Key{ .local(), Key.local().aes() }) |table_key| {
+        const ctx: StringContext = .{ .key = table_key };
+        var map: StringHashMap(u32) = .empty;
+        defer map.deinit(gpa);
+        var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer hashes.deinit(gpa);
+        test_compares = 0;
+        for (keys, 0..) |*k, i| {
+            try map.putContext(gpa, k, @intCast(i), ctx);
+            try hashes.put(gpa, ctx.hash(k), {});
+        }
+        try testing.expectEqual(@as(u32, n), hashes.count());
+        for (keys, 0..) |*k, i| try testing.expectEqual(@as(?u32, @intCast(i)), map.getContext(k, ctx));
+        // One comparison per successful lookup, and the rare 7-bit fingerprint
+        // coincidence; a single chain would need about n^2 / 2.
+        try testing.expect(test_compares >= n and test_compares < 2 * n);
     }
-    try testing.expectEqual(@as(u32, n), hashes.count());
-    for (keys, 0..) |*k, i| try testing.expectEqual(@as(?u32, @intCast(i)), map.getContext(k, ctx));
-    // One comparison per successful lookup, and the rare 7-bit fingerprint
-    // coincidence; a single chain would need about n^2 / 2.
-    try testing.expect(test_compares >= n and test_compares < 2 * n);
 }
 
 test "two keys order the same entries differently" {

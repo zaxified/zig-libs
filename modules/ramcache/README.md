@@ -4,9 +4,9 @@ Bounded in-memory cache with **two independent freshness axes**: TTL (wall-time)
 and **generation** (logical invalidation — bump one counter to invalidate every
 generation-tied entry at once; stale entries drop **lazily on the next `get`**,
 no sweep). Byte-cap + entry-cap, **W-TinyLFU** admission and eviction (an already-expired
-entry is always the first victim; otherwise a window candidate takes the main
-region's least-recently-used victim's slot only if its estimated recent
-frequency wins).
+entry is always the first victim; otherwise a window candidate takes the slot of
+the main region's victim, its oldest entry not used since it was queued, only if
+its estimated recent frequency wins).
 
 Provenance: original work of the zig-libs authors (MIT) — the TTL +
 generation-invalidation + byte/entry-cap cache. The W-TinyLFU
@@ -140,7 +140,7 @@ var sc = try ramcache.Sharded.init(gpa, .{
     .max_bytes = 32 << 20,  // AGGREGATE budget — divided by the shard count
     .max_entries = 4096,    // ditto
     .shards = 16,           // rounded up to a power of two, clamped (see below)
-    // .hash_key = null,    // default: keyedhash.Key.local(); where there is an Io, `.random(io)`
+    // .hash_key = null,    // default: keyedhash.Key.local().aes(); where there is an Io, `Key.random(io).aes()`
 });
 defer sc.deinit();
 
@@ -176,10 +176,12 @@ instead of corrupting memory under load.
   `max_entries` are floor-divided per shard, so a hot shard evicts while a cold
   one has room, and a single value must fit `max_bytes / N` — on an overwrite of
   an existing key as much as on a fresh insert.
-- **Attacker-chosen keys.** Both types hash with SipHash-1-3 under a secret key
-  (`Options.hash_key`; `keyedhash.Key.local()` by default, `.random(io)` where there is
-  an `Io`), so keys that share a map slot or a shard cannot be worked out from
-  the source. On `Sharded` such keys would also pick a *lock*, so a waiter
+- **Attacker-chosen keys.** Both types hash under a secret key
+  (`Options.hash_key`), so keys that share a map slot or a shard cannot be
+  worked out from the source. The default, `keyedhash.Key.local().aes()`, hashes
+  with AES rounds (the hash of the Rust crate `ahash`) where the processor has
+  them and with SipHash-1-3 where not; a key passed without `.aes()` keeps the
+  cache on SipHash, the stronger and slower of the two (`keyedhash` README). On `Sharded` such keys would also pick a *lock*, so a waiter
   yields after a bounded spin: even with a known key the funnelled case degrades
   to queueing instead of pinning a core per writer.
 - **Aggregate operations are not atomic across shards.** `stats()` is an

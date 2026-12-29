@@ -1,0 +1,16 @@
+[package]
+name = "ahash_kat"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Known answers for keyedhash's `.aes` construction: the `ahash` crate itself,
+# pinned exactly, asked through its public API (`RandomState::with_seeds`,
+# `Hasher::write`, `finish`). Build with the AES path of the crate selected:
+#   RUSTFLAGS="-C target-feature=+aes,+ssse3" cargo run --release --offline
+# and paste the output over src/ahash_vectors.zig.
+[dependencies]
+ahash = { version = "=0.8.12", default-features = false }
+
+# Not part of any enclosing Cargo workspace.
+[workspace]
