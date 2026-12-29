@@ -149,6 +149,10 @@ with `acceptStream`.
   one with the lowest id take turns, the whole non-incremental group counting as one. Lost octets and a lone FIN
   go first at their urgency. Without connection credit a stream with only new data keeps its place in the ring and
   is passed over: a MAX_DATA frame costs no operation per stream, and credit that comes in drops is shared.
+  The non-incremental streams of an urgency are a pairing heap through fields of the stream (`ready_heap.zig`), not
+  a sorted list: the peer chooses the order in which our streams become ready, and no order costs more than a
+  logarithmic number of comparisons a stream (tested with 4 096 streams in five orders; the list took n²/2 steps
+  for the descending one).
 - **Writers waiting for room:** a write cut short (a cap, or no memory) is followed by `writable`; streams held
   back by `send_conn_cap` are woken in the order they came, each keeping its place until it wrote something.
 - **A share for each stream:** `send_stream_share` (16 KiB) may be held by any stream even when the others have filled
@@ -190,7 +194,8 @@ with state (at most `max_streams_bidi` + `max_streams_uni` of the peer's, and th
   1 KiB. An insert moves at most one block. A frame of under 128 octets that opens a range is marked, counted by
   `takeTinyFragments` for the connection to charge as a glitch. One packet of 200 one-octet frames each opening
   the front range of a full table takes about 21 µs (median; `bench-quic -- gap_flood`).
-- **Stream state:** at most 256 octets per stream (tested), and none for a stream opened only implicitly.
+- **Stream state:** at most 264 octets per stream (tested; 256 before the scheduler's heap, which took one more
+  pointer), and none for a stream opened only implicitly.
 - **Sent data:** copied octets at most `send_conn_cap` and `send_stream_share` for each open stream (4 MiB and
   100 x 16 KiB = 5.6 MiB for the streams a peer may open by default; those we open are ours to count), in chunks filled one after the other also when borrowed
   pieces come between, so at most that plus two chunks per stream; the ranges of acknowledged and lost octets grow
@@ -348,7 +353,7 @@ again). Equivalent: guards and flag clearings that a later check repeats (most o
 whose final size is known), costs only (chunk search, waking waiters), and clamps that cannot be reached.
 
 **Review 2026-12-23 of the stream layer** (one high, three medium and seven low findings, all fixed; of L4 the
-MAX_DATA part, the sorted list is in the backlog). Its new tests include a pair with a window of 6 MiB and 5 to
+MAX_DATA part; the sorted list became a heap on 2026-12-29). Its new tests include a pair with a window of 6 MiB and 5 to
 10 % loss, rejected and accepted 0-RTT, and failed allocations in both directions.
 
 **Mutation 2026-12-23, delta over what the review changed (85 mutants):** 79 killed (one of them a hang), 6
@@ -1543,9 +1548,6 @@ not change.
   undo; `packet_threshold` becomes a field of `Path`.
 - **RTT from an ACK whose largest number is ACK-only** (§5.1) — a small ring per space of number and send time of the
   last such packets, sampled when `ack.largest` matches one and something ack-eliciting is newly acknowledged.
-- **Sequential ready streams are a sorted list:** making a stream ready walks from the tail, so a peer that
-  opens stream credit in descending id order costs n²/2 steps (10 000 waiting streams: 5e7 a round). Nothing to
-  see at 100 streams; a heap or a bitmap when a connection is configured for thousands.
 - **Spurious loss: take the data out of the retransmission queue.** An acknowledgement for a record already
   reported lost is ignored: correct, and the octets go out again for nothing if they have not yet. Building it
   means keeping a lost record's descriptors until recovery forgets the packet. Measure first, over a
