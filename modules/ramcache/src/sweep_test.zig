@@ -239,8 +239,8 @@ fn expectStructure(c: *Cache) !void {
         var count: usize = 0;
         while (cur) |n| : (cur = n.next) {
             try testing.expect(count < 100_000);
-            try testing.expect(n.queued);
-            try testing.expectEqual(@as(usize, r), @as(usize, @backingInt(n.region)));
+            try testing.expect(n.bits.queued);
+            try testing.expectEqual(@as(usize, r), @as(usize, @backingInt(n.bits.region)));
             try testing.expect(n.prev == prev);
             prev = n;
             count += 1;

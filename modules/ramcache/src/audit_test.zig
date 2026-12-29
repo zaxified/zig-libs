@@ -49,7 +49,9 @@ const Blocker = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Blocker = @ptrCast(@alignCast(ctx));
-        if (a.toByteUnits() >= 64) {
+        // The sketch's counters: whole 64-byte blocks. A node is aligned the
+        // same way, but its length in these tests is no multiple of 64.
+        if (a.toByteUnits() >= 64 and len % 64 == 0) {
             self.blocked += 1;
             return null;
         }
@@ -132,8 +134,8 @@ test "samples: an insert and a reserve go to the sketch; a get hit, a pin hit an
     try testing.expectEqual(@as(u8, 2), a.freq);
     c.put("a", "2", 5, 10, 0); // same size
     try testing.expectEqual(@as(u8, 3), a.freq);
-    c.put("a", "three", 5, 10, 0); // another size
-    try testing.expectEqual(@as(u8, 4), a.freq);
+    c.put("a", "three", 5, 10, 0); // another size: a new node, with the old one's count
+    try testing.expectEqual(@as(u8, 4), c.lru[0].head.?.freq);
     try testing.expectEqual(@as(u64, 1), c.sketch.?.samples);
     try testing.expectEqual(@as(u64, 4), c.hit_samples);
     const f = c.reserve("r", 2, 0, 0, 0).?;
@@ -176,16 +178,16 @@ test "get: a hit leaves the queues as they are and marks the node" {
     c.put("a", "1", 0, 0, 0);
     c.put("b", "2", 0, 0, 0);
     c.put("c", "3", 0, 0, 0);
-    try testing.expectEqualStrings("c", c.lru[0].tail.?.key);
+    try testing.expectEqualStrings("c", c.lru[0].tail.?.key());
     const a = c.lru[0].head.?;
-    try testing.expectEqual(false, a.referenced);
+    try testing.expectEqual(false, a.bits.referenced);
     _ = c.get("a", 0, 0);
-    try testing.expectEqualStrings("c", c.lru[0].tail.?.key);
+    try testing.expectEqualStrings("c", c.lru[0].tail.?.key());
     try testing.expectEqual(a, c.lru[0].head.?);
-    try testing.expectEqualStrings("a", a.key);
-    try testing.expectEqual(true, a.referenced);
+    try testing.expectEqualStrings("a", a.key());
+    try testing.expectEqual(true, a.bits.referenced);
     try testing.expectEqual(@as(u8, 1), a.freq);
-    try testing.expectEqual(false, a.next.?.referenced);
+    try testing.expectEqual(false, a.next.?.bits.referenced);
     try testing.expectEqual(@as(u8, 0), a.next.?.freq);
 }
 
@@ -323,9 +325,9 @@ test "discard counts a removal; a doomed (borrowed) removal fires the hook, coun
     try testing.expectEqual(@as(usize, 0), c.protected_count);
     try testing.expectEqual(@as(usize, 1), c.stats.entries); // only "b" left, stats already synced
     try testing.expectEqual(@as(usize, 1), c.doomed.items.len);
-    try testing.expectEqual(@as(usize, 0), c.doomed.items[0].key.len);
-    try testing.expectEqual(@as(usize, 0), c.doomed.items[0].entry.value.len);
-    try testing.expectEqual(@as(usize, 2), c.doomed.items[0].owned.len);
+    try testing.expectEqual(@as(usize, 0), c.doomed.items[0].key().len);
+    try testing.expectEqual(@as(usize, 2), c.doomed.items[0].value_len);
+    try testing.expectEqual(b.bytes.ptr, c.doomed.items[0].value().ptr);
     try testing.expectEqualStrings("xy", b.bytes);
     c.release(b);
     try testing.expectEqual(@as(usize, 0), c.doomed.items.len);

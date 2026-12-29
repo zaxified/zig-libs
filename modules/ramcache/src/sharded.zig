@@ -897,15 +897,15 @@ fn expectInvariants(sc: *Sharded) !void {
         var protected: usize = 0;
         var it = s.cache.map.keyIterator();
         while (it.next()) |kv| {
-            bytes += kv.*.entry.value.len;
-            switch (kv.*.entry.node.region) {
+            bytes += kv.*.value_len;
+            switch (kv.*.bits.region) {
                 .window => window += 1,
                 .probation => probation += 1,
                 .protected => protected += 1,
             }
             // No entry may live in a shard other than the one its key hashes
             // to — otherwise `get` would look in the wrong shard's lock.
-            try testing.expectEqual(i, sc.shardIndex(kv.*.key));
+            try testing.expectEqual(i, sc.shardIndex(kv.*.key()));
         }
         try testing.expectEqual(bytes, s.cache.bytes);
         try testing.expectEqual(bytes, s.cache.stats.bytes);

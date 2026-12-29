@@ -67,6 +67,19 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Ownership:** keys/values are duped into the cache's allocator on `put`, freed on
   evict/replace/clear; a `get` slice borrows cache storage, valid only until that key is next
   replaced/evicted/cleared. `bytes` accounts value payloads only.
+- **An entry is one allocation where it fits (2026-12-29).** The node is 120 bytes in two cache lines:
+  the first holds what eviction and the queues read (hash, tick, deadline, queue links, expiry slot),
+  the second what a lookup reads (value length, key length, stamps, generation, borrow count, hit
+  count, flags). The key bytes follow at byte 120, so a short key shares the lookup line. The value
+  follows the key, 8-aligned, when node, key and value together are at most 512 bytes
+  (`Cache.inline_limit`); a larger value has an allocation of its own, because one allocation for a
+  1 KiB or 4 KiB value would fall into the next power-of-two size class and double its memory. A
+  write of another size therefore moves the entry to a new node when either value is in the node:
+  the new node takes the old one's place in the map slot, its queue and the expiry heap, and keeps
+  its region, stamps and hit count; when that allocation fails the key is dropped, as before. A
+  borrowed entry is never moved (a write over it parks it). Per entry with a 64-byte value and a
+  10-byte key: 192 bytes in one allocation, where it was 253 in two; with a 1 KiB value 1152 in two,
+  where it was 1213 in two (`BENCH_SOLO=bytes`).
 - **Never-fatal degradation:** `put` silently no-ops on OOM (a miss is never fatal); if the
   frequency sketch itself can't allocate, the cache degrades to plain LRU (gate always admits).
 - **Write-behind seam (opt-in), for a caller-driven persistence layer built on top:** every entry
@@ -130,9 +143,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Victim selection is O(1).** An intrusive doubly linked queue per region (Caffeine's
   access-order deque, head = least recently used; a hit, an insert, a move between regions and
   a `release` all append at the tail) plus a binary min-heap over deadlines, so `regionLruKey` and
-  `findExpiredKey` read a queue head or heap root instead of walking the map. Each entry carries
-  a small stable index node (a separate allocation, because a hash map moves its values on
-  rehash) that holds its region (`Node.region`); queue maintenance is O(1) and allocation-free,
+  `findExpiredKey` read a queue head or heap root instead of walking the map. Each entry is a
+  node of a stable address (the map holds `*Node`, because a hash map moves its slots on
+  rehash) that holds its region (`Node.bits.region`); queue maintenance is O(1) and allocation-free,
   the expiry heap's O(log n), neither hashes. A counter-based regression test asserts the
   per-insert entry-visit count of the eviction path does not grow with capacity.
 - **One hash per operation.** `Cache.Key` carries the one keyed hash of the key
@@ -177,8 +190,9 @@ Two invariants make this safe without asking the caller to be careful:
 2. **Anything that would destroy a borrowed entry parks it instead.** `put` over
    the key, `remove`, `clear`, and lazy TTL/generation expiry all unlink the
    entry from the map immediately (no stale hit is possible, and `clear()` still
-   leaves nothing findable) while moving the value bytes onto the node, which
-   owns them until the last `release`. Freeing them instead is a use-after-free;
+   leaves nothing findable) while the node, now out of the map and without a
+   key to show, keeps its value bytes until the last `release` (a write over
+   the key builds a new node beside it). Freeing them instead is a use-after-free;
    *refusing* the write instead is a stale hit. The parking list's capacity is
    reserved at pin time, one slot per borrowed entry, so parking is infallible —
    it must never be forced to free memory a caller is reading.
@@ -295,6 +309,13 @@ threads, everything else injects `now_ns`/generation, so no real clock), `zig bu
   replace keeps the value's address, fires `on_evict` with the old bytes and allocates nothing (a
   failing allocator), a replace of another size allocates. Tests that need the queues settled
   without an eviction call `Cache.test_steps.settleHits`, which exists in test builds only.
+- **The node layout (2026-12-29).** The field offsets are compile-time assertions (the lookup fields
+  start at byte 64, the node is 120 bytes). Tests: a value that fits lies behind its key in the
+  node's allocation and a larger one outside it; the limit counts the key; a write of another size
+  (in the node to in the node, into and out of an allocation of its own) keeps the entry's region,
+  queue place, expiry slot, stamps and hit count, shows `on_evict` the old bytes, may be written
+  from a slice of the old value, and drops the key when its allocation is refused, with every
+  earlier byte freed (failing allocator).
 - **Time-to-idle, adaptive window, `getOrLoad`.** Idle expiry: hit/put refresh, the strict
   boundary, the earlier of write TTL and idle deadline, `Stats.expired`, eviction taking an idle-expired entry
   before the frequency contest, a hit re-filing the entry in the expiry heap, `pin` as an access,
@@ -340,7 +361,10 @@ threads, everything else injects `now_ns`/generation, so no real clock), `zig bu
 - **Model-fuzz** (`RAMCACHE_FUZZ`, deterministic driver, never `zig build --fuzz`): the seam
   harness compares every step against an independent per-key model of the contract (value bytes,
   TTL/idle stamps and expiry instants, borrows unevictable and byte-stable, drops only where
-  eviction may run, caps after eviction) besides the structural invariants; a config byte
+  eviction may run, caps after eviction, and since 2026-12-29 the cap on borrowed bytes: a first
+  borrow or a reservation past `max_pinned_bytes` must be refused and one under it granted, and
+  the cache's count of borrowed bytes equals the model's after every step) besides the structural
+  invariants; a config byte
   runs half of the scripts with idle expiry, with a reach label for a lookup that finds an entry
   expired by idleness alone.
 - **Sweeps and audit tests.** `sweep_test.zig` and `sweep_sharded_test.zig` (no-panic sweep: one
@@ -371,10 +395,19 @@ every row it has, 1.2 to 2.3 times. Since 2026-12-29 a hit of ours does what its
 policy (a mark on the entry, no queue move, no sketch write), and that took 15 to 20 % off get hit,
 put update and the Zipf mix; the rest of the distance is memory, not policy. A profile of get hit
 (`perf`, 2026-12-29) has 40 % of the lookup in three dependent loads (the map's metadata byte, its
-slot, the node) and a tenth in the shard lock; the node is 184 bytes with the fields a hit reads
+slot, the node) and a tenth in the shard lock; the node was 184 bytes with the fields a hit reads
 spread over three of its cache lines, the key bytes behind it and the value in an allocation of its
 own. put evict spends its time in the same kind of load (two queue heads, four sketch lines for the
 contest) and in two allocations and two frees per insert. Closing it is the P1 item under *Roadmap*.
+
+The node layout of 2026-12-29 (§ Design: lookup fields in one line, key and a fitting value in the
+node's allocation) was measured with `perf stat` on one row at a time (`BENCH_SOLO`), user-space
+cycles per operation with the set-up subtracted, three alternating runs of the old and the new
+binary on fenced cores: get hit 301–315 → 258–287, put update 357–372 → 310–330, put evict
+819–844 → 740–767, the Zipf mix 523–547 → 495–549 (inside the spread), get miss 120–122 → 118–122
+(a miss never reaches a node). Cache misses of the first level per hit went from 7.8 to 5.3, of the
+last level from 0.86 to 0.29. The hit ratio on three Zipf traces with a scan mixed in is the same
+to the last hit (`BENCH_SOLO=ratio`).
 
 From 2026-12-23 to 2026-12-29 the key was hashed with SipHash-1-3 by default, where it had been
 Wyhash. The row that showed it was get miss, 1.20× of otter (36 to 38 ns against 30 to 32). otter
@@ -448,10 +481,9 @@ helper `settleHits`; both also fail an assertion when run against the tests of t
 
 - **P1: the fastest in the field is quick_cache, 1.2 to 2.3 times faster on every row** (`zig build bench-ramcache`;
   the card has the figures). Done 2026-12-29: the hash (AES rounds, as quick_cache's) and the hit (a reference mark
-  instead of a queue move and a sketch write). What is left is the data layout, in the order the profile gives it
-  (§ Performance): (1) the node: the fields a lookup reads into its first cache line, and the value in the node's
-  own allocation where it fits (one load and one allocation less per entry; the borrow and doomed-entry rules hold
-  a `*Node` already); (2) the eviction: the contest reads four sketch lines per insert, where quick_cache keeps a
+  instead of a queue move and a sketch write), and the node (the fields a lookup reads in one cache line, the key
+  and a fitting value in the node's own allocation: 8 to 14 % off get hit, put update and put evict, § Performance).
+  What is left of the data layout: (2) the eviction: the contest reads four sketch lines per insert, where quick_cache keeps a
   ghost list of hashes; (3) the map: std's keeps metadata and slots in two arrays, a group-probed table keeps the
   hash bits beside the slot. Each is a change of its own with the model-fuzz and the sweeps re-run; (1) is the
   largest part of a hit. Owner's decision pending (2026-12-29): whether quick_cache becomes the reference of the

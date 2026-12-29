@@ -465,60 +465,77 @@ pub const Cache = struct {
     /// key copy, the map's value slot, then the node): on a resident
     /// `pagecache` scan each was a cache and TLB miss per leaf, the largest
     /// part of a borrow (kvtree scan vs bbolt, 2026-10-11).
-    const Node = struct {
-        /// The trailing key bytes while the entry is in the map; `&.{}` once
-        /// it is doomed (`parkNode`), so a stale queue or heap reference can
-        /// never name a key the map holds again.
-        key: []const u8,
-        /// Length of the trailing key bytes, for `destroyNode` (`key` is
-        /// emptied when the node is doomed, the allocation is not).
-        key_len: usize,
+    ///
+    /// Layout (2026-12-29), fixed by `extern` so that it does not follow the
+    /// compiler's field order: bytes 0 to 63 are the queue line (hash, queue
+    /// links, expiry heap, doom list: what eviction and the borrow seam
+    /// read), bytes 64 to 119 the lookup line (lengths, times, generation,
+    /// borrow count, hit count and flags: everything a hit reads or writes),
+    /// the key bytes follow at 120 and the value behind them on a word
+    /// boundary when node, key and value fit in `inline_limit` bytes
+    /// (`Node.fits`). The allocation is aligned to a cache line, so a hit on
+    /// a key of at most 8 bytes with a 64-byte value reads two lines of the
+    /// node and nothing else of the entry. Until then the node was 184 bytes
+    /// with a hit's fields over three of its lines, the key on a fourth and
+    /// the value in an allocation of its own.
+    const Node = extern struct {
         /// The key's hash under `Cache.hash_key` (`Cache.keyFor`), computed
         /// once when the key arrives: the map, the sketch and (in `Sharded`)
         /// the shard choice all read it, and a rehash or an admission contest
         /// never passes over the key bytes again.
         hash: u64,
-        /// The entry's fields. `entry.node` points back here, so code holding
-        /// an `*Entry` reaches its links without another lookup.
-        entry: Entry,
         /// Logical time of the node's last append to its region queue
         /// (`lruPush`); ticks rise strictly from a queue's head to its tail.
         /// The queue order itself is the recency order — `tick` is what the
         /// tests check it against.
-        tick: u64,
+        tick: u64 = 0,
         /// Effective expiry instant (`Cache.deadlineFor`: the earlier of the
         /// write-TTL deadline and the idle deadline) — the ordering key of the
         /// expiry heap. Meaningful only while `exp_idx != not_queued`.
         deadline: i64 = 0,
         /// Links in `Cache.lru[@backingInt(region)]`, meaningful
-        /// only while `queued`. Not queued while the entry is deliberately out
-        /// of the index (borrowed — see `pins` — or doomed).
+        /// only while `bits.queued`. Not queued while the entry is deliberately
+        /// out of the index (borrowed — see `pins` — or doomed).
         prev: ?*Node = null,
         next: ?*Node = null,
-        queued: bool = false,
-        /// Hit since the node was last appended to its queue (`lruPush`
-        /// clears it). A hit sets this and moves nothing; in the main region
-        /// the queue's head pays for it when it is next looked at as the
-        /// region's oldest entry (`regionLru`): a referenced head is re-filed
-        /// instead of taken. That is CLOCK's second chance in place of an LRU
-        /// move per hit, which wrote to two neighbouring nodes every time.
-        referenced: bool = false,
-        /// Hits while resident, 0 to 15, halved once per aging period
-        /// (`freq_epoch` says as of which): the entry's own share of the
-        /// frequency the admission contest compares. The sketch holds the
-        /// rest (what the key collected as inserts, and before it was last
-        /// evicted). A hit used to write the sketch instead: two cache lines
-        /// away from everything else a lookup touches.
-        freq: u8 = 0,
-        /// `Cache.freq_epoch` when `freq` was last brought up to date.
-        freq_epoch: u16 = 0,
-        /// W-TinyLFU segment the entry lives in. On the node, not the map
-        /// `Entry`, so moving a queue head between regions never looks the
-        /// key up again (it used to: one hash per SLRU demotion).
-        region: Region = .window,
         /// Position in `Cache.exp`, or `not_queued` for an entry with no
         /// deadline (no TTL and no idle TTL) or while borrowed.
         exp_idx: u32 = not_queued,
+        /// Position in `Cache.doomed`, or `not_queued` when the node is a
+        /// live map entry. A *doomed* node is one whose entry was
+        /// overwritten, removed, cleared or expired while a borrow was still
+        /// outstanding: it is unlinked from the map (so it can never be
+        /// served again, no stale hits) but its allocation, with the value in
+        /// it or beside it, lives until the last `release`, so the borrower
+        /// reads its snapshot rather than freed memory.
+        doom_idx: u32 = not_queued,
+        /// The expiry deadline `release` files the node under when its last
+        /// borrow ends (`deadlineFor` of the entry's times), valid while
+        /// `bits.pin_timed`; read and written through `pinDeadline` and
+        /// `setPinDeadline`. Meaningful only while `pins > 0`. Kept current
+        /// by everything that changes those times while the entry is
+        /// borrowed -- `pin`, `reserve` and `touchIdle` (an overwrite of a
+        /// borrowed entry dooms it instead) -- so `release` re-files the node
+        /// without looking its key up again: that second hash lookup was a
+        /// fifth of a resident `pagecache` borrow (kvtree scan profile,
+        /// 2026-10-11).
+        pin_deadline: i64 = 0,
+        /// The value's bytes while `bits.external`: a value that does not
+        /// fit in the node's allocation (`fits`) has one of its own.
+        ext: [*]u8 = undefined,
+
+        // ── the lookup line starts here, at byte 64 ──
+
+        /// Length of the value (`value`).
+        value_len: usize,
+        /// Length of the key bytes behind the node (`keyBytes`).
+        key_len: usize,
+        inserted_ns: i64 = 0,
+        ttl_ns: i64 = 0, // <= 0 → never expire by time
+        /// Last read or write, for `Options.idle_ttl_ns`. Written even when
+        /// idle expiry is off (one store per hit), so no mode switch exists.
+        last_access_ns: i64 = 0,
+        gen: u64 = 0, // 0 → not generation-tied (TTL only)
         /// Live borrow count: `pin`/`reserve` increment it, `release`
         /// decrements it. A node with `pins > 0` is taken out of its region
         /// and expiry heaps, and victim selection only ever reads a heap
@@ -545,17 +562,100 @@ pub const Cache = struct {
         /// the shape; `borrow: a doomed TTL node must not stall eviction`
         /// reaches it, and that test fails when the unlinking goes.
         pins: u32 = 0,
-        /// Position in `Cache.doomed`, or `not_queued` when the node is a
-        /// live map entry. A *doomed* node is one whose entry was
-        /// overwritten, removed, cleared or expired while a borrow was still
-        /// outstanding: it is unlinked from the map (so it can never be
-        /// served again, no stale hits) but keeps owning `owned` until the
-        /// last `release`, so the borrower reads its snapshot rather than
-        /// freed memory.
-        doom_idx: u32 = not_queued,
-        /// Value bytes this node owns while doomed (`doom_idx != not_queued`);
-        /// otherwise the value belongs to the map `Entry` and this is empty.
-        owned: []u8 = &.{},
+        /// `Cache.freq_epoch` when `freq` was last brought up to date.
+        freq_epoch: u16 = 0,
+        /// Hits while resident, 0 to 15, halved once per aging period
+        /// (`freq_epoch` says as of which): the entry's own share of the
+        /// frequency the admission contest compares. The sketch holds the
+        /// rest (what the key collected as inserts, and before it was last
+        /// evicted). A hit used to write the sketch instead: two cache lines
+        /// away from everything else a lookup touches.
+        freq: u8 = 0,
+        bits: Bits = .{},
+
+        const not_queued: u32 = std.math.maxInt(u32);
+
+        comptime {
+            if (@sizeOf(usize) == 8) {
+                std.debug.assert(@offsetOf(Node, "value_len") == 64);
+                std.debug.assert(@sizeOf(Node) == 120);
+            }
+        }
+
+        /// Where a value stored in the node starts: behind the key bytes, on
+        /// a word boundary.
+        fn valueOffset(key_len: usize) usize {
+            return std.mem.alignForward(usize, @sizeOf(Node) + key_len, @sizeOf(usize));
+        }
+
+        /// Whether a value of `value_len` bytes lives in the allocation of a
+        /// node with a key of `key_len` bytes. Decided by the two lengths
+        /// alone, so a node's allocation is known from its fields
+        /// (`allocLen`) and a value is inline exactly when it could be.
+        fn fits(key_len: usize, value_len: usize) bool {
+            return value_len <= inline_limit and valueOffset(key_len) <= inline_limit - value_len;
+        }
+
+        /// Bytes of the node's allocation.
+        fn allocLen(n: *const Node) usize {
+            return valueOffset(n.key_len) + if (n.bits.external) @as(usize, 0) else n.value_len;
+        }
+
+        /// The key bytes behind the node, whatever its state: what the map
+        /// compares (it holds no doomed node).
+        inline fn keyBytes(n: *const Node) []const u8 {
+            const p: [*]const u8 = @ptrCast(n);
+            return p[@sizeOf(Node)..][0..n.key_len];
+        }
+
+        /// The key while the entry is in the map; empty once the node is
+        /// doomed (`parkNode`), so a stale queue or heap reference can never
+        /// name a key the map holds again.
+        pub fn key(n: *const Node) []const u8 {
+            return if (n.doom_idx != not_queued) &.{} else n.keyBytes();
+        }
+
+        /// The value's bytes: in the node's allocation, or in their own.
+        pub inline fn value(n: *Node) []u8 {
+            if (n.bits.external) return n.ext[0..n.value_len];
+            const p: [*]u8 = @ptrCast(n);
+            return p[valueOffset(n.key_len)..][0..n.value_len];
+        }
+
+        /// The deadline `release` files the node under; null = none.
+        fn pinDeadline(n: *const Node) ?i64 {
+            return if (n.bits.pin_timed) n.pin_deadline else null;
+        }
+
+        fn setPinDeadline(n: *Node, deadline_ns: ?i64) void {
+            n.bits.pin_timed = deadline_ns != null;
+            if (deadline_ns) |d| n.pin_deadline = d;
+        }
+    };
+
+    /// Largest node allocation that holds its value: node, key bytes and
+    /// value together, eight cache lines. A value that does not fit gets an
+    /// allocation of its own, as every value had until 2026-12-29. The bound
+    /// keeps what an allocator with power-of-two size classes rounds up to
+    /// no larger than the node and the value took apart before (at 4 KiB,
+    /// a page cache's value, the node's 120 bytes would double the class).
+    const inline_limit = 512;
+
+    /// The node's flags: one byte of its lookup line.
+    const Bits = packed struct(u8) {
+        /// W-TinyLFU segment the entry lives in. On the node, so moving a
+        /// queue head between regions never looks the key up again (it used
+        /// to: one hash per SLRU demotion).
+        region: Region = .window,
+        /// Hit since the node was last appended to its queue (`lruPush`
+        /// clears it). A hit sets this and moves nothing; in the main region
+        /// the queue's head pays for it when it is next looked at as the
+        /// region's oldest entry (`regionLru`): a referenced head is re-filed
+        /// instead of taken. That is CLOCK's second chance in place of an LRU
+        /// move per hit, which wrote to two neighbouring nodes every time.
+        referenced: bool = false,
+        /// In its region's queue (`Node.prev`, `Node.next`).
+        queued: bool = false,
         /// False between `reserve` and `commit`: the entry is in the map, but
         /// its bytes are uninitialized, so `get`, `pin` and `drainDirty` treat
         /// it as absent (`lookupFilled`), and `on_evict` stays silent for it
@@ -565,34 +665,15 @@ pub const Cache = struct {
         /// itself. Every other way of creating an entry writes its value
         /// before publishing it, hence the `true` default.
         filled: bool = true,
-        /// The expiry deadline `release` files the node under when its last
-        /// borrow ends (`deadlineFor` of the entry's times; `null` = none).
-        /// Meaningful only while `pins > 0`. Kept current by everything that
-        /// changes those times while the entry is borrowed -- `pin`, `reserve`
-        /// and `touchIdle` (an overwrite of a borrowed entry dooms it instead)
-        /// -- so `release` re-files the node without looking its key up again:
-        /// that second hash lookup was a fifth of a resident `pagecache` borrow
-        /// (kvtree scan profile, 2026-10-11).
-        pin_deadline: ?i64 = null,
-
-        const not_queued: u32 = std.math.maxInt(u32);
-    };
-
-    const Entry = struct {
-        value: []u8,
-        inserted_ns: i64,
-        ttl_ns: i64, // <= 0 → never expire by time
-        /// Last read or write, for `Options.idle_ttl_ns`. Written even when
-        /// idle expiry is off (one store per hit), so no mode switch exists.
-        last_access_ns: i64,
-        gen: u64, // 0 → not generation-tied (TTL only)
         /// Write-behind dirty bit: `put` sets it (a write not yet known to
         /// be persisted); the coordinator clears it via `markClean` once it
-        /// has durably persisted `value`. Unused by the cache itself —
+        /// has durably persisted the value. Unused by the cache itself —
         /// purely a passenger bit for the caller.
         dirty: bool = false,
-        /// The node this entry lives in (`Node.entry`).
-        node: *Node,
+        /// The value has an allocation of its own (`Node.ext`).
+        external: bool = false,
+        /// `Node.pin_deadline` holds a deadline (`Node.pinDeadline`).
+        pin_timed: bool = false,
     };
 
     /// Key bytes and their hash under this cache's `hash_key` —
@@ -613,7 +694,7 @@ pub const Cache = struct {
     }
 
     fn keyOf(n: *const Node) Key {
-        return .{ .bytes = n.key, .hash = n.hash };
+        return .{ .bytes = n.key(), .hash = n.hash };
     }
 
     /// The map hashes a node by its stored hash and compares its key bytes.
@@ -623,7 +704,7 @@ pub const Cache = struct {
         }
         pub fn eql(_: NodeContext, a: *Node, b: *Node) bool {
             keyedhash.countCompare();
-            return std.mem.eql(u8, a.key, b.key);
+            return std.mem.eql(u8, a.keyBytes(), b.keyBytes());
         }
     };
 
@@ -634,7 +715,7 @@ pub const Cache = struct {
         }
         pub fn eql(_: KeyAdapter, k: Key, n: *Node) bool {
             keyedhash.countCompare();
-            return std.mem.eql(u8, k.bytes, n.key);
+            return std.mem.eql(u8, k.bytes, n.keyBytes());
         }
     };
 
@@ -762,10 +843,7 @@ pub const Cache = struct {
         self.clear();
         // Tearing the cache down with borrows still outstanding is a caller
         // bug, but leaking their bytes would only turn it into a second one.
-        for (self.doomed.items) |n| {
-            self.alloc.free(n.owned);
-            self.destroyNode(n);
-        }
+        for (self.doomed.items) |n| self.destroyNode(n);
         self.doomed.deinit(self.alloc);
         self.map.deinit(self.alloc);
         self.exp.deinit(self.alloc);
@@ -778,7 +856,7 @@ pub const Cache = struct {
     /// only reclamation besides eviction; there is no sweep). `null` = miss
     /// (caller fetches). Pass `cur_gen = 0` for TTL-only lookups.
     /// A hit counts on the entry itself (`Node.freq`) and marks it as used
-    /// (`Node.referenced`), so repeatedly used keys build up admission
+    /// (`Node.bits.referenced`), so repeatedly used keys build up admission
     /// credit and keep their place; neither the queues nor the sketch are
     /// written. A miss records nothing (Caffeine and otter do the same): in
     /// the read-through shape the `put` that follows the miss counts the
@@ -813,11 +891,11 @@ pub const Cache = struct {
         // loaded: no queue move, no sketch write. Recency and the SLRU
         // promotion are settled when the entry reaches its queue's head
         // (`regionLru`).
-        self.noteHit(e.node);
+        self.noteHit(e);
         self.noteOutcome(true);
         self.touchIdle(e, now_ns);
         self.stats.hits += 1;
-        return e.value;
+        return e.value();
     }
 
     /// Insert or replace `key` (both key and value are duped into the cache's
@@ -854,7 +932,7 @@ pub const Cache = struct {
                 _ = self.dropKey(k);
                 return;
             }
-            if (e.node.pins > 0) {
+            if (e.pins > 0) {
                 // Somebody is reading the current bytes. Freeing them here is
                 // the `ocspcache` use-after-free shape verbatim, and *refusing*
                 // the write would leave the cache serving pre-write bytes —
@@ -865,59 +943,46 @@ pub const Cache = struct {
                 self.doomEntry(k, .replaced);
                 break :replace;
             }
-            const node = e.node; // survives the rewrite: same key, same slot
+            var node = e; // survives a rewrite of the same size: same key, same slot
             // An entry can only be replaced in place when nothing borrows it,
             // and an unfilled reservation is borrowed by definition (`pins`
             // is 1 from birth), so this path never inherits `filled == false`.
-            std.debug.assert(node.filled);
+            std.debug.assert(node.bits.filled);
             // A write over a resident key is a use of it, like a hit.
             self.noteHit(node);
-            if (value.len == e.value.len) {
+            if (value.len == node.value_len) {
                 // Same size: the bytes go into the storage the entry has. No
                 // allocation, so nothing here can fail. The hook sees the old
                 // bytes first. `value` may be the slice a `get` returned.
-                self.fireOnEvict(node, key, e.value, e.dirty, .replaced);
-                if (value.ptr != e.value.ptr) @memcpy(e.value, value);
-                e.inserted_ns = now_ns;
-                e.ttl_ns = ttl_ns;
-                e.gen = gen;
-                e.dirty = true; // a fresh write, not yet known to be persisted
-                e.last_access_ns = now_ns;
-                self.expUpdate(node, self.deadlineFor(now_ns, ttl_ns, now_ns));
-                self.maintain(now_ns);
-                self.syncStats();
-                return;
+                const old = node.value();
+                self.fireOnEvict(node, key, old, node.bits.dirty, .replaced);
+                if (value.ptr != old.ptr) @memcpy(old, value);
+            } else {
+                // Another size: storage of the new size, the stored key and
+                // the entry's place kept (`resizeValue`; `e` is stale after it).
+                //
+                // A `catch return` here would leave the OLD value in the map
+                // and report nothing -- exactly the stale-hit class the
+                // `max_bytes` branch above refuses by name, arrived at through
+                // the allocator instead. `pagecache`'s write-through refresh
+                // calls this after the durable write has already landed, so
+                // the resident copy would then be pre-write bytes served as a
+                // hit, forever. Absent is a miss; stale is corruption. Drop
+                // the key instead.
+                node = self.resizeValue(k, node, value) orelse {
+                    _ = self.dropKey(k);
+                    return;
+                };
             }
-            // Another size: a new buffer, keep the stored key.
-            //
-            // A `catch return` here would leave the OLD value in the map and
-            // report nothing -- exactly the stale-hit class the `max_bytes`
-            // branch above refuses by name, arrived at through the allocator
-            // instead. `pagecache`'s write-through refresh calls this after
-            // the durable write has already landed, so the resident copy
-            // would then be pre-write bytes served as a hit, forever. Absent
-            // is a miss; stale is corruption. Drop the key instead.
-            const vdup = self.alloc.dupe(u8, value) catch {
-                _ = self.dropKey(k);
-                return;
-            };
-            self.fireOnEvict(node, key, e.value, e.dirty, .replaced);
-            self.bytes -= e.value.len;
-            self.alloc.free(e.value);
-            e.* = .{
-                .value = vdup,
-                .inserted_ns = now_ns,
-                .ttl_ns = ttl_ns,
-                .gen = gen,
-                .dirty = true, // a fresh write, not yet known to be persisted
-                .node = node,
-                .last_access_ns = now_ns,
-            };
+            node.inserted_ns = now_ns;
+            node.ttl_ns = ttl_ns;
+            node.gen = gen;
+            node.bits.dirty = true; // a fresh write, not yet known to be persisted
+            node.last_access_ns = now_ns;
             self.expUpdate(node, self.deadlineFor(now_ns, ttl_ns, now_ns));
-            self.bytes += vdup.len;
             // A replace can push `bytes` over the cap just as an insert can
             // (a bigger value for the same key), so it owes the same eviction
-            // pass. `e` may be dangling once this returns — `maintain` can
+            // pass. `node` may be dangling once this returns — `maintain` can
             // evict the entry just written — so nothing below may touch it.
             self.maintain(now_ns);
             self.syncStats();
@@ -925,11 +990,8 @@ pub const Cache = struct {
         }
         if (value.len > self.options.max_bytes) return; // never cache an item larger than the whole cache
         self.noteAccess(k.hash);
-        const vdup = self.alloc.dupe(u8, value) catch return;
-        const node = self.createNode(k) orelse {
-            self.alloc.free(vdup);
-            return;
-        };
+        const node = self.createNode(k, value.len) orelse return;
+        @memcpy(node.value(), value);
         // Reserve the expiry slot BEFORE the map insert, so that once the
         // entry exists it is guaranteed to be reachable from the index. An
         // entry the index does not know about could never be chosen as a
@@ -942,18 +1004,13 @@ pub const Cache = struct {
         };
         if (!reserved) {
             self.destroyNode(node);
-            self.alloc.free(vdup);
             return;
         }
-        node.entry = .{
-            .value = vdup,
-            .inserted_ns = now_ns,
-            .ttl_ns = ttl_ns,
-            .gen = gen,
-            .dirty = true, // a fresh write, not yet known to be persisted
-            .node = node,
-            .last_access_ns = now_ns,
-        };
+        node.inserted_ns = now_ns;
+        node.ttl_ns = ttl_ns;
+        node.gen = gen;
+        node.bits.dirty = true; // a fresh write, not yet known to be persisted
+        node.last_access_ns = now_ns;
         self.map.putAssumeCapacityNoClobber(node, {});
         // Capacity was reserved above, so this cannot fail. Called for effect
         // in every build mode; the assert only checks the reservation held.
@@ -963,7 +1020,7 @@ pub const Cache = struct {
             std.debug.assert(queued);
         }
         self.window_count += 1;
-        self.bytes += vdup.len;
+        self.bytes += value.len;
         self.maintain(now_ns);
         self.syncStats();
     }
@@ -1014,7 +1071,7 @@ pub const Cache = struct {
             var hit = self.map.keyIterator();
             while (hit.next()) |np| {
                 const n = np.*;
-                self.fireOnEvict(n, n.key, n.entry.value, n.entry.dirty, .cleared);
+                self.fireOnEvict(n, n.key(), n.value(), n.bits.dirty, .cleared);
             }
         }
         var it = self.map.keyIterator();
@@ -1025,10 +1082,9 @@ pub const Cache = struct {
                 // really leave nothing findable — that is what pagecache's
                 // six invalidation guards rest on) but hand the bytes to the
                 // borrower rather than freeing them under it.
-                self.parkNode(n, n.entry.value);
+                self.parkNode(n);
                 continue;
             }
-            self.alloc.free(n.entry.value);
             self.destroyNode(n);
         }
         self.map.clearRetainingCapacity();
@@ -1096,7 +1152,8 @@ pub const Cache = struct {
             while (cur) |n| {
                 cur = n.next;
                 self.match_visits += 1;
-                if (n.key.len < prefix.len or !std.mem.eql(u8, n.key[0..prefix.len], prefix)) continue;
+                const nk = n.key();
+                if (nk.len < prefix.len or !std.mem.eql(u8, nk[0..prefix.len], prefix)) continue;
                 if (self.dropKey(keyOf(n))) removed += 1;
             }
         }
@@ -1111,7 +1168,7 @@ pub const Cache = struct {
             self.match_visits += self.map.capacity(); // a scan walks every slot
             var it = self.map.keyIterator();
             while (it.next()) |np| {
-                const k = np.*.key;
+                const k = np.*.key();
                 if (k.len < prefix.len) continue;
                 if (!std.mem.eql(u8, k[0..prefix.len], prefix)) continue;
                 batch[n] = keyOf(np.*);
@@ -1196,21 +1253,21 @@ pub const Cache = struct {
             if (!self.in_hook) _ = self.dropKey(k);
             return null;
         }
-        const value = e.value;
+        const value = e.value();
         if (!self.pinEntry(e)) {
             self.stats.misses += 1;
             self.noteOutcome(false);
             return null;
         }
-        self.noteHit(e.node);
+        self.noteHit(e);
         self.noteOutcome(true);
         // The node just left the expiry heap (`pinEntry`), so only the stamp
         // moves; `release` files it again under the deadline this implies.
         e.last_access_ns = now_ns;
-        e.node.pin_deadline = self.deadlineFor(e.inserted_ns, e.ttl_ns, now_ns);
+        e.setPinDeadline(self.deadlineFor(e.inserted_ns, e.ttl_ns, now_ns));
         self.stats.hits += 1;
         self.syncStats();
-        return .{ .bytes = value, .node = e.node };
+        return .{ .bytes = value, .node = e };
     }
 
     /// Insert `key` with `len` bytes of **uninitialized** cache storage and
@@ -1251,30 +1308,23 @@ pub const Cache = struct {
         // drops with `.evicted`, because nothing takes the entry's place.)
         self.doomed.ensureTotalCapacity(self.alloc, self.pinned_entries + 1) catch return null;
         self.reserveMapSlot() catch return null;
-        const vbuf = self.alloc.alloc(u8, len) catch return null;
-        const node = self.createNode(k) orelse {
-            self.alloc.free(vbuf);
-            return null;
-        };
+        const node = self.createNode(k, len) orelse return null;
+        const vbuf = node.value();
         // Nothing below this line can fail.
         if (self.entryOf(k)) |e| {
             // Same reasoning as `put`: an existing entry is either freed or,
             // if borrowed, parked — never left findable with old bytes.
-            if (e.node.pins > 0) self.doomEntry(k, .replaced) else _ = self.dropKeyReason(k, .replaced);
+            if (e.pins > 0) self.doomEntry(k, .replaced) else _ = self.dropKeyReason(k, .replaced);
         }
         // Born borrowed, so out of the queue until `release` appends it.
         node.pins = 1;
-        node.filled = false;
-        node.pin_deadline = self.deadlineFor(now_ns, ttl_ns, now_ns);
-        node.entry = .{
-            .value = vbuf,
-            .inserted_ns = now_ns,
-            .ttl_ns = ttl_ns,
-            .gen = gen,
-            .dirty = true,
-            .node = node,
-            .last_access_ns = now_ns,
-        };
+        node.bits.filled = false;
+        node.setPinDeadline(self.deadlineFor(now_ns, ttl_ns, now_ns));
+        node.inserted_ns = now_ns;
+        node.ttl_ns = ttl_ns;
+        node.gen = gen;
+        node.bits.dirty = true;
+        node.last_access_ns = now_ns;
         self.map.putAssumeCapacityNoClobber(node, {});
         // Deliberately NOT pushed into the window heap or the expiry heap:
         // `pins == 1`, and a pinned node is out of the index (see `Node.pins`).
@@ -1304,8 +1354,8 @@ pub const Cache = struct {
         _ = self;
         // Checked (not `assert`: a second commit would silently skew the pin
         // count in a release build -- sweep RC-2).
-        if (f.node.pins == 0 or f.node.filled) @panic("ramcache: commit of a Fill that is not an outstanding reservation");
-        f.node.filled = true;
+        if (f.node.pins == 0 or f.node.bits.filled) @panic("ramcache: commit of a Fill that is not an outstanding reservation");
+        f.node.bits.filled = true;
         return .{ .bytes = f.bytes, .node = f.node };
     }
 
@@ -1318,13 +1368,13 @@ pub const Cache = struct {
     pub fn discard(self: *Cache, f: Fill) void {
         const n = f.node;
         self.noHook();
-        if (n.pins == 0 or n.filled) @panic("ramcache: discard of a Fill that is not an outstanding reservation");
+        if (n.pins == 0 or n.bits.filled) @panic("ramcache: discard of a Fill that is not an outstanding reservation");
         if (n.doom_idx != Node.not_queued) {
             // Something already unlinked it (a put/remove/clear/TTL drop on
             // the same key between `reserve` and here). It is out of the map
             // already and its bytes are parked, so an ordinary release — which
             // frees them if ours is the last — is exactly right.
-            n.filled = true; // no longer a reservation: `release` refuses unfilled nodes
+            n.bits.filled = true; // no longer a reservation: `release` refuses unfilled nodes
             self.release(.{ .bytes = f.bytes, .node = n });
             return;
         }
@@ -1344,7 +1394,7 @@ pub const Cache = struct {
             // `n.key`, but the bytes live in the node, which outlives the
             // call, so the slice passed here stays readable throughout.)
             self.doomEntry(keyOf(n), null);
-            n.filled = true;
+            n.bits.filled = true;
             self.release(.{ .bytes = f.bytes, .node = n });
             return;
         }
@@ -1356,14 +1406,13 @@ pub const Cache = struct {
         const removed = self.map.removeAdapted(keyOf(n), KeyAdapter{});
         std.debug.assert(removed);
         self.removals +|= 1;
-        switch (n.region) {
+        switch (n.bits.region) {
             .window => self.window_count -= 1,
             .probation => self.probation_count -= 1,
             .protected => self.protected_count -= 1,
         }
-        self.bytes -= n.entry.value.len;
-        self.pinned_bytes -= n.entry.value.len;
-        self.alloc.free(n.entry.value);
+        self.bytes -= n.value_len;
+        self.pinned_bytes -= n.value_len;
         self.destroyNode(n);
         self.pinned_entries -= 1;
         self.syncStats();
@@ -1394,20 +1443,20 @@ pub const Cache = struct {
         if (n.pins != 0) return;
         // A Borrow forged from a `Fill` (`.bytes`/`.node` copied before `commit`)
         // would serve uninitialized bytes after the entry is re-filed.
-        if (!n.filled) @panic("ramcache: release of a Borrow forged from a Fill");
-        self.pinned_bytes -= if (n.doom_idx != Node.not_queued) n.owned.len else n.entry.value.len;
+        if (!n.bits.filled) @panic("ramcache: release of a Borrow forged from a Fill");
+        self.pinned_bytes -= n.value_len;
         self.pinned_entries -= 1;
         if (n.doom_idx != Node.not_queued) {
             self.freeDoomed(n);
             self.syncStats();
             return;
         }
-        if (builtin.mode == .debug) std.debug.assert(self.entryOf(keyOf(n)).?.node == n);
+        if (builtin.mode == .debug) std.debug.assert(self.entryOf(keyOf(n)).? == n);
         // Back in at the tail: the borrow was a use, so the entry is the
         // region's most recent one (Caffeine has no borrows; this is the
         // order its read of the same entry would leave).
-        self.lruPush(n.region, n);
-        if (n.pin_deadline) |d| _ = self.expPush(n, d);
+        self.lruPush(n.bits.region, n);
+        if (n.pinDeadline()) |d| _ = self.expPush(n, d);
         self.syncStats();
     }
 
@@ -1421,7 +1470,7 @@ pub const Cache = struct {
     /// `Stats.pinned` is the count that still includes doomed entries.
     pub fn isPinned(self: *Cache, key: []const u8) bool {
         const e = self.entryOf(self.keyFor(key)) orelse return false;
-        return e.node.pins > 0;
+        return e.pins > 0;
     }
 
     // ── write-behind seam: dirty-set ────────────────────────────────────────
@@ -1438,7 +1487,7 @@ pub const Cache = struct {
     /// behind, and `markCleanIf` compared uninitialized bytes).
     pub fn isDirty(self: *Cache, key: []const u8) bool {
         const e = self.lookupFilled(self.keyFor(key)) orelse return false;
-        return e.dirty;
+        return e.bits.dirty;
     }
 
     /// Clear the dirty bit for `key` — the write-behind coordinator's ack
@@ -1449,7 +1498,7 @@ pub const Cache = struct {
     /// touch).
     pub fn markClean(self: *Cache, key: []const u8) bool {
         const e = self.lookupFilled(self.keyFor(key)) orelse return false;
-        e.dirty = false;
+        e.bits.dirty = false;
         return true;
     }
 
@@ -1461,8 +1510,8 @@ pub const Cache = struct {
     /// `false` if `key` is absent or its value differs.
     pub fn markCleanIf(self: *Cache, key: []const u8, flushed: []const u8) bool {
         const e = self.lookupFilled(self.keyFor(key)) orelse return false;
-        if (!std.mem.eql(u8, e.value, flushed)) return false;
-        e.dirty = false;
+        if (!std.mem.eql(u8, e.value(), flushed)) return false;
+        e.bits.dirty = false;
         return true;
     }
 
@@ -1482,7 +1531,7 @@ pub const Cache = struct {
             const n = np.*;
             // A reservation is dirty from birth and its bytes are garbage
             // until `commit`: there is nothing to write behind yet.
-            if (n.entry.dirty and n.filled) cb(ctx, n.key, n.entry.value);
+            if (n.bits.dirty and n.bits.filled) cb(ctx, n.key(), n.value());
         }
     }
 
@@ -1531,10 +1580,10 @@ pub const Cache = struct {
                 return true;
             };
             const n = e.key_ptr.*;
-            if (!n.filled) continue;
-            if (self.timeExpired(&n.entry, now_ns)) continue;
-            if (n.entry.gen != 0 and n.entry.gen != cur_gen) continue;
-            cb(ctx, n.key, n.entry.value);
+            if (!n.bits.filled) continue;
+            if (self.timeExpired(n, now_ns)) continue;
+            if (n.gen != 0 and n.gen != cur_gen) continue;
+            cb(ctx, n.key(), n.value());
             seen += 1;
         }
         cursor.slot = it.index;
@@ -1552,31 +1601,89 @@ pub const Cache = struct {
 
     /// The entry for `key` if it holds a value -- a reservation that has not
     /// been `commit`ted yet does not (see `reserve`), and reads as a miss.
-    fn lookupFilled(self: *Cache, k: Key) ?*Entry {
+    fn lookupFilled(self: *Cache, k: Key) ?*Node {
         const n = self.map.getKeyAdapted(k, KeyAdapter{}) orelse return null;
-        return if (n.filled) &n.entry else null;
+        return if (n.bits.filled) n else null;
     }
 
     /// The map entry for `key`, filled or not.
-    fn entryOf(self: *Cache, k: Key) ?*Entry {
-        const n = self.map.getKeyAdapted(k, KeyAdapter{}) orelse return null;
-        return &n.entry;
+    fn entryOf(self: *Cache, k: Key) ?*Node {
+        return self.map.getKeyAdapted(k, KeyAdapter{});
     }
 
-    /// One allocation: the node, then `key`'s bytes. `entry` is left for the
-    /// caller to fill before the node is published in the map.
-    fn createNode(self: *Cache, k: Key) ?*Node {
-        const mem = self.alloc.alignedAlloc(u8, .of(Node), @sizeOf(Node) + k.bytes.len) catch return null;
+    /// One allocation, aligned to a cache line: the node, `k`'s bytes and,
+    /// where the three fit (`Node.fits`), room for a value of `value_len`
+    /// bytes behind them; a value that does not fit gets a second
+    /// allocation. The value bytes are the caller's to write and every other
+    /// field has its default, before the node is published in the map.
+    fn createNode(self: *Cache, k: Key, value_len: usize) ?*Node {
+        const external = !Node.fits(k.bytes.len, value_len);
+        const head = Node.valueOffset(k.bytes.len);
+        const mem = self.alloc.alignedAlloc(u8, .@"64", head + if (external) @as(usize, 0) else value_len) catch return null;
         const n: *Node = @ptrCast(mem.ptr);
-        const kbytes = mem[@sizeOf(Node)..];
-        @memcpy(kbytes, k.bytes);
-        n.* = .{ .key = kbytes, .key_len = k.bytes.len, .hash = k.hash, .entry = undefined, .tick = 0 };
+        n.* = .{ .hash = k.hash, .key_len = k.bytes.len, .value_len = value_len };
+        @memcpy(mem[@sizeOf(Node)..][0..k.bytes.len], k.bytes);
+        if (external) {
+            const ext = self.alloc.alloc(u8, value_len) catch {
+                self.alloc.free(mem);
+                return null;
+            };
+            n.ext = ext.ptr;
+            n.bits.external = true;
+        }
         return n;
     }
 
+    /// Free the node's allocation and, if the value has one, the value's.
     fn destroyNode(self: *Cache, n: *Node) void {
-        const base: [*]align(@alignOf(Node)) u8 = @ptrCast(n);
-        self.alloc.free(base[0 .. @sizeOf(Node) + n.key_len]);
+        if (n.bits.external) self.alloc.free(n.ext[0..n.value_len]);
+        const base: [*]align(64) u8 = @ptrCast(@alignCast(n));
+        self.alloc.free(base[0..n.allocLen()]);
+    }
+
+    /// A write of another size over `old`, a resident entry nobody borrows:
+    /// the value moves to storage of the new size, after `on_evict` has seen
+    /// the old bytes. Returns the entry's node. That is `old` when neither
+    /// value fits in a node (the value's own allocation is replaced);
+    /// otherwise a new node, which takes `old`'s place in the index, in its
+    /// region's queue and in the expiry heap with every field `old` had, and
+    /// `old` is freed: a value is in its node exactly when it fits
+    /// (`Node.fits`), so no node carries room it does not use. Null when
+    /// the allocator refuses, with nothing changed and no hook fired.
+    fn resizeValue(self: *Cache, k: Key, old: *Node, value: []const u8) ?*Node {
+        std.debug.assert(old.pins == 0 and old.doom_idx == Node.not_queued);
+        if (old.bits.external and !Node.fits(old.key_len, value.len)) {
+            const vdup = self.alloc.dupe(u8, value) catch return null;
+            self.fireOnEvict(old, k.bytes, old.value(), old.bits.dirty, .replaced);
+            self.bytes -= old.value_len;
+            self.alloc.free(old.value());
+            old.ext = vdup.ptr;
+            old.value_len = vdup.len;
+            self.bytes += vdup.len;
+            return old;
+        }
+        // `value` may lie in `old`'s storage (a slice `get` returned): the
+        // copy is made while `old` is whole.
+        const new = self.createNode(k, value.len) orelse return null;
+        @memcpy(new.value(), value);
+        self.fireOnEvict(old, k.bytes, old.value(), old.bits.dirty, .replaced);
+        // The hook may have read `old` (a hit marks it): copy it afterwards.
+        const ext = new.ext;
+        const external = new.bits.external;
+        new.* = old.*;
+        new.ext = ext;
+        new.bits.external = external;
+        new.value_len = value.len;
+        self.map.getKeyPtrAdapted(k, KeyAdapter{}).?.* = new;
+        if (new.bits.queued) {
+            const q = &self.lru[@backingInt(new.bits.region)];
+            if (new.prev) |p| p.next = new else q.head = new;
+            if (new.next) |x| x.prev = new else q.tail = new;
+        }
+        if (new.exp_idx != Node.not_queued) self.exp.items[new.exp_idx] = new;
+        self.bytes = self.bytes - old.value_len + value.len;
+        self.destroyNode(old);
+        return new;
     }
 
     fn syncStats(self: *Cache) void {
@@ -1643,7 +1750,7 @@ pub const Cache = struct {
             n.freq_epoch = self.freq_epoch;
         }
         n.freq += @intFromBool(n.freq < 15);
-        n.referenced = true;
+        n.bits.referenced = true;
         self.hit_samples += 1;
     }
 
@@ -1674,19 +1781,18 @@ pub const Cache = struct {
             self.removals +|= 1;
             // The hits it collected go to the sketch, where they outlive it.
             if (reason == .evicted) if (self.sketch) |*s| s.add(n.hash, self.nodeFreq(n));
-            self.lruRemove(n.region, n);
+            self.lruRemove(n.bits.region, n);
             self.expRemove(n);
-            switch (n.region) {
+            switch (n.bits.region) {
                 .window => self.window_count -= 1,
                 .probation => self.probation_count -= 1,
                 .protected => self.protected_count -= 1,
             }
-            // The hook reads `node.filled` and the key bytes the node holds,
+            // The hook reads `node.bits.filled` and the key bytes the node holds,
             // so the node outlives it. It is already out of the map and out of
             // both heaps by now, so nothing can reach it either way.
-            self.fireOnEvict(n, n.key, n.entry.value, n.entry.dirty, reason);
-            self.bytes -= n.entry.value.len;
-            self.alloc.free(n.entry.value);
+            self.fireOnEvict(n, n.key(), n.value(), n.bits.dirty, reason);
+            self.bytes -= n.value_len;
             self.destroyNode(n);
             break :blk true;
         } else false;
@@ -1702,16 +1808,15 @@ pub const Cache = struct {
     /// nothing else. False on OOM reserving the parking slot, in which case
     /// nothing changed and the caller must fall back to copying: better a
     /// missed optimisation than a borrow whose destruction path can fail.
-    fn pinEntry(self: *Cache, e: *Entry) bool {
-        const n = e.node;
+    fn pinEntry(self: *Cache, n: *Node) bool {
         if (n.pins == 0) {
             self.noHook();
-            if (self.pinned_bytes +| e.value.len > self.pinCap()) return false;
+            if (self.pinned_bytes +| n.value_len > self.pinCap()) return false;
             self.doomed.ensureTotalCapacity(self.alloc, self.pinned_entries + 1) catch return false;
-            self.lruRemove(e.node.region, n);
+            self.lruRemove(n.bits.region, n);
             self.expRemove(n);
             self.pinned_entries += 1;
-            self.pinned_bytes += e.value.len;
+            self.pinned_bytes += n.value_len;
         } else if (n.pins == std.math.maxInt(u32)) {
             // 2^32 - 1 live borrows of one entry (a leaking caller): refuse the
             // next one like a failed bookkeeping allocation -- the caller
@@ -1734,28 +1839,26 @@ pub const Cache = struct {
         // A `null` reason means "unlink it, but tell nobody" — `discard`'s
         // case, where the bytes were never written and handing a caller's
         // hook uninitialized memory would be a disclosure, not a hook.
-        if (reason) |r| self.fireOnEvict(n, n.key, n.entry.value, n.entry.dirty, r);
-        switch (n.region) {
+        if (reason) |r| self.fireOnEvict(n, n.key(), n.value(), n.bits.dirty, r);
+        switch (n.bits.region) {
             .window => self.window_count -= 1,
             .probation => self.probation_count -= 1,
             .protected => self.protected_count -= 1,
         }
-        self.bytes -= n.entry.value.len;
-        self.parkNode(n, n.entry.value);
+        self.bytes -= n.value_len;
+        self.parkNode(n);
         self.syncStats();
     }
 
-    /// Shared tail of `doomEntry` and `clear`: empty the node's key (its
-    /// bytes stay in the node's allocation until `freeDoomed`) and move the
-    /// value onto the node. `doomed`'s capacity was reserved when the first
-    /// borrow was taken (`pinEntry`/`reserve`), one slot per borrowed entry,
-    /// so this append cannot fail.
-    fn parkNode(self: *Cache, n: *Node, value: []u8) void {
+    /// Shared tail of `doomEntry` and `clear`: put the node on the doomed
+    /// list. From here its `key` reads empty, and its allocation, with the
+    /// value in it or beside it, lives until `freeDoomed`. `doomed`'s
+    /// capacity was reserved when the first borrow was taken
+    /// (`pinEntry`/`reserve`), one slot per borrowed entry, so this append
+    /// cannot fail.
+    fn parkNode(self: *Cache, n: *Node) void {
         std.debug.assert(n.pins > 0);
         std.debug.assert(n.doom_idx == Node.not_queued);
-        n.key = &.{}; // no longer a key the map can hold
-        n.entry.value = &.{};
-        n.owned = value;
         self.doomed.appendAssumeCapacity(n);
         n.doom_idx = @intCast(self.doomed.items.len - 1);
     }
@@ -1769,7 +1872,6 @@ pub const Cache = struct {
             self.doomed.items[i] = last;
             last.doom_idx = @intCast(i);
         }
-        self.alloc.free(n.owned);
         self.destroyNode(n);
     }
 
@@ -1777,7 +1879,7 @@ pub const Cache = struct {
     /// caller-visible value memory for `key` is freed.
     ///
     /// Silent for an entry that is still between `reserve` and `commit`
-    /// (`!node.filled`). Its bytes are uninitialized heap, and every way such
+    /// (`!node.bits.filled`). Its bytes are uninitialized heap, and every way such
     /// an entry can die — `put` over it, `remove`, `clear`, a lazy TTL drop —
     /// would otherwise pass that memory straight to a caller's callback.
     /// `discard` refuses to do exactly this ("a disclosure, not a hook"), and
@@ -1785,7 +1887,7 @@ pub const Cache = struct {
     /// how such an entry usually dies. The hook is a write-behind signal, and
     /// there is nothing to write behind — the value never existed.
     fn fireOnEvict(self: *Cache, node: *const Node, key: []const u8, value: []const u8, dirty: bool, reason: EvictReason) void {
-        if (!node.filled) return;
+        if (!node.bits.filled) return;
         if (self.options.on_evict) |cb| {
             const prev = self.in_hook;
             self.in_hook = true;
@@ -1817,7 +1919,7 @@ pub const Cache = struct {
 
     /// Append `n` at `region`'s tail as its most recent entry.
     fn lruPush(self: *Cache, region: Region, n: *Node) void {
-        std.debug.assert(!n.queued);
+        std.debug.assert(!n.bits.queued);
         const q = &self.lru[@backingInt(region)];
         self.tick += 1;
         n.tick = self.tick;
@@ -1826,24 +1928,24 @@ pub const Cache = struct {
         if (q.tail) |t| t.next = n else q.head = n;
         q.tail = n;
         q.len += 1;
-        n.queued = true;
-        n.referenced = false;
+        n.bits.queued = true;
+        n.bits.referenced = false;
     }
 
     fn lruRemove(self: *Cache, region: Region, n: *Node) void {
-        if (!n.queued) return; // borrowed/doomed: not indexed
+        if (!n.bits.queued) return; // borrowed/doomed: not indexed
         const q = &self.lru[@backingInt(region)];
         if (n.prev) |p| p.next = n.next else q.head = n.next;
         if (n.next) |x| x.prev = n.prev else q.tail = n.prev;
         n.prev = null;
         n.next = null;
-        n.queued = false;
+        n.bits.queued = false;
         q.len -= 1;
     }
 
     /// A hit or a rewrite: move `n` to its region's tail.
     fn lruTouched(self: *Cache, region: Region, n: *Node) void {
-        if (!n.queued) return; // borrowed/doomed: not indexed
+        if (!n.bits.queued) return; // borrowed/doomed: not indexed
         self.lruRemove(region, n);
         self.lruPush(region, n);
     }
@@ -1926,7 +2028,7 @@ pub const Cache = struct {
     /// by write TTL (`now - inserted > ttl`) or by idleness
     /// (`now - last access > idle_ttl_ns`). Strict `>` on both, so an entry is
     /// still fresh at exactly its TTL, matching the heap's `now > deadline`.
-    fn timeExpired(self: *const Cache, e: *const Entry, now_ns: i64) bool {
+    fn timeExpired(self: *const Cache, e: *const Node, now_ns: i64) bool {
         if (e.ttl_ns > 0 and (now_ns -| e.inserted_ns) > e.ttl_ns) return true;
         return self.options.idle_ttl_ns > 0 and (now_ns -| e.last_access_ns) > self.options.idle_ttl_ns;
     }
@@ -1934,14 +2036,14 @@ pub const Cache = struct {
     /// A hit at `now_ns`: refresh the idle stamp and, when idle expiry is on,
     /// re-file the entry under its new deadline. A borrowed node is not in the
     /// expiry heap (`Node.pins`); it only gets the stamp.
-    fn touchIdle(self: *Cache, e: *Entry, now_ns: i64) void {
+    fn touchIdle(self: *Cache, e: *Node, now_ns: i64) void {
         e.last_access_ns = now_ns;
-        if (e.node.pins > 0) {
-            e.node.pin_deadline = self.deadlineFor(e.inserted_ns, e.ttl_ns, now_ns);
+        if (e.pins > 0) {
+            e.setPinDeadline(self.deadlineFor(e.inserted_ns, e.ttl_ns, now_ns));
             return;
         }
         if (self.options.idle_ttl_ns <= 0) return;
-        self.expUpdate(e.node, self.deadlineFor(e.inserted_ns, e.ttl_ns, now_ns));
+        self.expUpdate(e, self.deadlineFor(e.inserted_ns, e.ttl_ns, now_ns));
     }
 
     /// Re-file `n` after a rewrite or a hit changed its deadline (in either
@@ -1969,7 +2071,7 @@ pub const Cache = struct {
 
     /// The entry `region` gives up first: its queue's head, once the hits
     /// that heads collected have been settled. In the main region a head hit
-    /// since it was queued (`Node.referenced`) is not the oldest entry in
+    /// since it was queued (`Node.bits.referenced`) is not the oldest entry in
     /// use: in protected it goes back to the tail, in probation it is
     /// promoted to protected (the SLRU promotion, made here instead of at
     /// the hit). At most `second_chances` of them per call.
@@ -1998,14 +2100,14 @@ pub const Cache = struct {
                 continue;
             };
             self.maintenance_visits += 1;
-            if (!head.referenced or chances == 0) {
+            if (!head.bits.referenced or chances == 0) {
                 if (promoted) self.enforceProtectedCap();
                 return q.head;
             }
             chances -= 1;
             if (region == .probation) {
                 self.lruMove(head, .probation, .protected);
-                head.region = .protected;
+                head.bits.region = .protected;
                 self.probation_count -= 1;
                 self.protected_count += 1;
                 promoted = true;
@@ -2044,7 +2146,7 @@ pub const Cache = struct {
         while (self.window_count > self.windowCap()) {
             const n = self.regionLru(.window) orelse break;
             self.lruMove(n, .window, .probation);
-            n.region = .probation;
+            n.bits.region = .probation;
             self.window_count -= 1;
             self.probation_count += 1;
         }
@@ -2140,14 +2242,14 @@ pub const Cache = struct {
 
     /// Re-file a main-region entry as the window's most recent one.
     fn moveToWindow(self: *Cache, n: *Node) void {
-        const from = n.region;
+        const from = n.bits.region;
         self.lruMove(n, from, .window);
         switch (from) {
             .window => unreachable,
             .probation => self.probation_count -= 1,
             .protected => self.protected_count -= 1,
         }
-        n.region = .window;
+        n.bits.region = .window;
         self.window_count += 1;
     }
 
@@ -2175,7 +2277,7 @@ pub const Cache = struct {
     /// regions to the state they then measure.
     fn settleHits(self: *Cache) void {
         while (self.lru[@backingInt(Region.probation)].head) |h| {
-            if (!h.referenced) break;
+            if (!h.bits.referenced) break;
             _ = self.regionLru(.probation);
         }
         self.enforceProtectedCap();
@@ -2187,7 +2289,7 @@ pub const Cache = struct {
         while (self.protected_count > cap) {
             const n = self.regionLru(.protected) orelse break;
             self.lruMove(n, .protected, .probation);
-            n.region = .probation;
+            n.bits.region = .probation;
             self.protected_count -= 1;
             self.probation_count += 1;
         }
@@ -2271,9 +2373,9 @@ pub const Cache = struct {
             // and looking for the victim never touches the window queue.
             // Defensive (sweep REV-RC-1): only move a node still in the window
             // queue; `in_hook` already keeps the climber from relocating it.
-            if (cand.region == .window and cand.queued) {
+            if (cand.bits.region == .window and cand.bits.queued) {
                 self.lruMove(cand, .window, .probation);
-                cand.region = .probation;
+                cand.bits.region = .probation;
                 self.window_count -= 1;
                 self.probation_count += 1;
             }
@@ -2907,9 +3009,9 @@ const SeamHarness = struct {
                 self.forget(ki);
                 continue;
             };
-            if (got.node.filled != m.filled) return error.ModelFilledDiffers;
-            if (m.filled and !m.bytesEql(got.value)) return error.ModelValueDiffers;
-            if (got.value.len != m.len) return error.ModelValueDiffers;
+            if (got.bits.filled != m.filled) return error.ModelFilledDiffers;
+            if (m.filled and !m.bytesEql(got.value())) return error.ModelValueDiffers;
+            if (got.value_len != m.len) return error.ModelValueDiffers;
             if (got.inserted_ns != m.inserted or got.ttl_ns != m.ttl) return error.ModelStampDiffers;
             if (got.last_access_ns != m.last) return error.ModelIdleStampDiffers;
         }
@@ -2965,6 +3067,22 @@ const SeamHarness = struct {
         self.c.deinit();
     }
 
+    /// The value bytes under borrow, as `Options.max_pinned_bytes` counts
+    /// them: every borrowed entry once, however many borrows it has and
+    /// whether it is still the key's entry or a doomed one, and an open
+    /// reservation. Counted from what the harness holds (a `Borrow` names
+    /// its entry by `node`), not read from the cache.
+    fn pinnedBytes(self: *const SeamHarness) usize {
+        var total: usize = if (self.fill) |f| f.bytes.len else 0;
+        for (self.borrows, 0..) |b, i| if (b) |bw| {
+            const first = for (self.borrows[0..i]) |o| {
+                if (o != null and o.?.node == bw.node) break false;
+            } else true;
+            if (first) total += bw.bytes.len;
+        };
+        return total;
+    }
+
     /// Keep `b` with what it must keep reading; a full table releases it at
     /// once (and the model unpins).
     fn store(self: *SeamHarness, b: Cache.Borrow, ki: usize, current: bool) void {
@@ -3008,7 +3126,7 @@ const SeamHarness = struct {
         if (self.idle_ns > 0 and (op % op_count == op_get or op % op_count == op_pin)) {
             if (self.c.entryOf(self.c.keyFor(k))) |e| {
                 const ttl_dead = e.ttl_ns > 0 and (self.now - e.inserted_ns) > e.ttl_ns;
-                if (e.node.filled and !ttl_dead and (self.now - e.last_access_ns) > self.idle_ns) mark(.idled);
+                if (e.bits.filled and !ttl_dead and (self.now - e.last_access_ns) > self.idle_ns) mark(.idled);
             }
         }
         var may_evict = false;
@@ -3031,21 +3149,47 @@ const SeamHarness = struct {
                 } else if (got != null) return error.ModelHitOnDeadEntry;
             },
             op_pin => {
+                const last_before = if (self.model[ki]) |m| m.last else 0;
+                const borrowed = self.pinnedBytes();
                 const want = self.expectLookup(ki);
                 const got = self.c.pin(k, self.now, 0);
                 if (want) |m| {
-                    const b = got orelse return error.ModelMissedLiveEntry;
-                    if (!m.bytesEql(b.bytes)) return error.ModelValueDiffers;
-                    mark(.pinned);
-                    self.model[ki].?.pins += 1;
-                    self.store(b, ki, true);
+                    if (m.pins == 0 and borrowed + m.len > self.c.options.max_bytes) {
+                        // The first borrow of an entry past `max_pinned_bytes`
+                        // is refused: a miss that is no access.
+                        if (got) |b| {
+                            self.c.release(b);
+                            return error.ModelPinOverPinCap;
+                        }
+                        self.model[ki].?.last = last_before;
+                    } else {
+                        const b = got orelse return error.ModelMissedLiveEntry;
+                        if (!m.bytesEql(b.bytes)) return error.ModelValueDiffers;
+                        mark(.pinned);
+                        self.model[ki].?.pins += 1;
+                        self.store(b, ki, true);
+                    }
                 } else if (got) |b| {
                     self.c.release(b);
                     return error.ModelHitOnDeadEntry;
                 }
             },
             op_reserve => if (self.fill == null) {
-                const f = self.c.reserve(k, len, self.now, ttl, 0) orelse return error.ModelReserveRefused;
+                const borrowed = self.pinnedBytes();
+                const reserved = self.c.reserve(k, len, self.now, ttl, 0);
+                if (borrowed + len > self.c.options.max_bytes) {
+                    // Past `max_pinned_bytes`: refused, and a refused
+                    // reservation leaves the cache exactly as it was.
+                    if (reserved) |f| {
+                        self.c.discard(f);
+                        return error.ModelReserveOverPinCap;
+                    }
+                    if (self.c.doomed.items.len > 0) mark(.parked);
+                    try self.reconcile(false);
+                    try self.check();
+                    return;
+                }
+                const f = reserved orelse return error.ModelReserveRefused;
                 self.forget(ki);
                 self.model[ki] = .{ .len = len, .zs = true, .inserted = self.now, .ttl = ttl, .last = self.now, .filled = false, .pins = 1 };
                 self.fill = f;
@@ -3093,8 +3237,10 @@ const SeamHarness = struct {
         // was parked with a borrower, not one a discarded reservation held.
         var total: usize = 0;
         var it = self.c.map.keyIterator();
-        while (it.next()) |kv| total += kv.*.entry.value.len;
+        while (it.next()) |kv| total += kv.*.value_len;
         try testing.expectEqual(total, self.c.bytes);
+        // The cache's count of the bytes under borrow is the harness's own.
+        try testing.expectEqual(self.pinnedBytes(), self.c.pinned_bytes);
         // The region counters partition the live map.
         try testing.expectEqual(
             @as(usize, self.c.map.count()),
@@ -3160,12 +3306,12 @@ test "seam scripts: parked values released out of order, and reservations that d
 test "seam scripts: a live release re-files window, probation AND protected borrows" {
     // Every borrow released above is released *doomed* — parked by an
     // intervening remove/put-over/clear, so `release` takes its `freeDoomed`
-    // branch. The other branch, `self.lruPush(e.node.region, n)` (re-filing a
+    // branch. The other branch, `self.lruPush(e.bits.region, n)` (re-filing a
     // still-resident entry into its OWN region's heap), never runs above —
     // for any region, not just a non-window one. That branch is exactly
     // where `release: release re-files the entry into its OWN region queue,
     // from every region` (below) pins a real historical bug: a refactor that
-    // re-files into a fixed region instead of `e.node.region`. This script drives
+    // re-files into a fixed region instead of `e.region`. This script drives
     // that branch through the harness's own op vocabulary — not a
     // hand-written assertion beside it — so `check()`'s generic
     // `expectRegionQueuesAgree` is what catches a regression, the same way it
@@ -3226,18 +3372,18 @@ fn seamHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void 
 fn expectExpiryAgrees(c: *Cache) !void {
     var it = c.map.keyIterator();
     while (it.next()) |kv| {
-        const e = &kv.*.entry;
-        if (e.node.pins > 0) {
-            try testing.expectEqual(Cache.Node.not_queued, e.node.exp_idx);
+        const e = kv.*;
+        if (e.pins > 0) {
+            try testing.expectEqual(Cache.Node.not_queued, e.exp_idx);
             // `release` files the node under this without a lookup.
-            try testing.expectEqual(c.deadlineFor(e.inserted_ns, e.ttl_ns, e.last_access_ns), e.node.pin_deadline);
+            try testing.expectEqual(c.deadlineFor(e.inserted_ns, e.ttl_ns, e.last_access_ns), e.pinDeadline());
             continue;
         }
         if (c.deadlineFor(e.inserted_ns, e.ttl_ns, e.last_access_ns)) |d| {
-            try testing.expect(e.node.exp_idx != Cache.Node.not_queued);
-            try testing.expectEqual(d, e.node.deadline);
+            try testing.expect(e.exp_idx != Cache.Node.not_queued);
+            try testing.expectEqual(d, e.deadline);
         } else {
-            try testing.expectEqual(Cache.Node.not_queued, e.node.exp_idx);
+            try testing.expectEqual(Cache.Node.not_queued, e.exp_idx);
         }
     }
 }
@@ -3392,8 +3538,12 @@ test "borrow: a reserve that fails leaves the caller's existing entry alone" {
     // on every rung — a refused reservation must not also evict, because the
     // caller is told "use the copying path" and has no way to notice that its
     // previous value left with the refusal.
+    // Both shapes of a value: 8 bytes live in the node's allocation, 600 in
+    // one of their own (a rung more: the node is freed when it fails).
     var failures: usize = 0;
-    for (0..6) |n| {
+    for (0..12) |round| {
+        const n = round % 6;
+        const want: usize = if (round < 6) 8 else 600;
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
         var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
         defer c.deinit();
@@ -3401,7 +3551,7 @@ test "borrow: a reserve that fails leaves the caller's existing entry alone" {
         c.put("bystander", "B", 0, 0, 0);
         fa.fail_index = fa.alloc_index + n; // the n-th allocation from here on fails
 
-        if (c.reserve("k", 8, 0, 0, 0)) |f| {
+        if (c.reserve("k", want, 0, 0, 0)) |f| {
             // This rung's allocation was not one `reserve` had to make.
             @memset(f.bytes, 'x');
             c.release(c.commit(f));
@@ -3417,9 +3567,9 @@ test "borrow: a reserve that fails leaves the caller's existing entry alone" {
     }
     // Guard against the whole sweep quietly becoming a no-op: several rungs
     // must really have failed for the assertions above to have meant anything.
-    // Three since 2026-10-11 (parking slot, value, node with its key): the key
-    // copy no longer is an allocation of its own.
-    try testing.expect(failures >= 3);
+    // Two for the small value since 2026-12-29 (parking slot, node with its
+    // key and value) and three for the large one (the value's allocation).
+    try testing.expect(failures >= 5);
 }
 
 test "on-evict: reserve over an existing key replaces it, and says so" {
@@ -3641,10 +3791,10 @@ fn expectRegionQueuesAgree(c: *Cache) !void {
     var indexed = [_]usize{ 0, 0, 0 }; // ...of those, the ones a heap must hold
     var it = c.map.keyIterator();
     while (it.next()) |kv| {
-        const r = @backingInt(kv.*.entry.node.region);
+        const r = @backingInt(kv.*.bits.region);
         live[r] += 1;
         // A borrowed node is deliberately out of both heaps (see `Node.pins`).
-        if (kv.*.entry.node.pins == 0) indexed[r] += 1;
+        if (kv.*.pins == 0) indexed[r] += 1;
     }
     try testing.expectEqual(live[0], c.window_count);
     try testing.expectEqual(live[1], c.probation_count);
@@ -3654,9 +3804,9 @@ fn expectRegionQueuesAgree(c: *Cache) !void {
         var walked: usize = 0;
         var it_n = q.head;
         while (it_n) |n| : (it_n = n.next) {
-            try testing.expect(n.queued);
+            try testing.expect(n.bits.queued);
             const e = c.entryOf(Cache.keyOf(n)) orelse return error.QueueHoldsAnUnmappedNode;
-            try testing.expectEqual(@as(usize, r), @backingInt(e.node.region));
+            try testing.expectEqual(@as(usize, r), @backingInt(e.bits.region));
             walked += 1;
         }
         try testing.expectEqual(q.len, walked);
@@ -3709,7 +3859,7 @@ test "a same-size replace writes into the entry's storage: no allocation, the ho
 }
 
 test "borrow: release re-files the entry into its OWN region queue, from every region" {
-    // `release` re-files an ended borrow with `lruPush(e.node.region, n)`. Pushing
+    // `release` re-files an ended borrow with `lruPush(e.bits.region, n)`. Pushing
     // it into a fixed region instead is a plausible refactor and a real bug —
     // heap membership diverging from the region the entry is *counted* in —
     // and it used to be invisible here: only `pagecache` failed, i.e. the rule
@@ -3729,19 +3879,19 @@ test "borrow: release re-files the entry into its OWN region queue, from every r
     try expectRegionQueuesAgree(&c);
 
     // .window — the newest insert, still in the admission window.
-    try testing.expectEqual(Cache.Region.window, c.entryOf(c.keyFor("c")).?.node.region);
+    try testing.expectEqual(Cache.Region.window, c.entryOf(c.keyFor("c")).?.bits.region);
     c.release(c.pin("c", 0, 0).?);
     try expectRegionQueuesAgree(&c);
 
     // .probation — demoted out of the window by `maintain`.
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.node.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.bits.region);
     c.release(c.pin("a", 0, 0).?);
     try expectRegionQueuesAgree(&c);
 
     // .protected — promoted by the SLRU re-reference rule, once the hit is settled.
     _ = c.get("b", 0, 0).?;
     c.settleHits();
-    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("b")).?.node.region);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("b")).?.bits.region);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
     c.release(c.pin("b", 0, 0).?);
     try expectRegionQueuesAgree(&c);
@@ -3763,7 +3913,7 @@ test "borrow: a released protected entry keeps its SLRU standing, so demotion ta
 
     _ = c.get("old", 0, 0).?; // probation → protected, once settled
     c.settleHits();
-    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("old")).?.node.region);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("old")).?.bits.region);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
 
     c.release(c.pin("old", 0, 0).?); // the borrow under test
@@ -3778,8 +3928,8 @@ test "borrow: a released protected entry keeps its SLRU standing, so demotion ta
     // that just earned its place. Note both entries are still resident either
     // way, and both counters still partition the map either way — only *which*
     // entry was demoted differs.
-    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("new")).?.node.region);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("old")).?.node.region);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("new")).?.bits.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("old")).?.bits.region);
     try expectRegionQueuesAgree(&c);
 }
 
@@ -3793,8 +3943,8 @@ test "borrow: a released probation entry is still the region's eviction candidat
     c.put("lru", "L", 0, 0, 0);
     c.put("mru", "M", 0, 0, 0);
     c.put("win", "W", 0, 0, 0);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("lru")).?.node.region);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("mru")).?.node.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("lru")).?.bits.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("mru")).?.bits.region);
 
     c.release(c.pin("lru", 0, 0).?); // the borrow under test
 
@@ -3802,10 +3952,10 @@ test "borrow: a released probation entry is still the region's eviction candidat
     // recent entry. Re-write the neighbour: that marks it as used, so when
     // the eviction below looks at probation it promotes "mru" and finds
     // "lru", used longest ago, as the victim.
-    try testing.expect(c.entryOf(c.keyFor("mru")).?.node.tick < c.entryOf(c.keyFor("lru")).?.node.tick);
+    try testing.expect(c.entryOf(c.keyFor("mru")).?.tick < c.entryOf(c.keyFor("lru")).?.tick);
     c.put("mru", "M2", 0, 0, 0);
-    try testing.expect(c.entryOf(c.keyFor("mru")).?.node.referenced);
-    try testing.expect(!c.entryOf(c.keyFor("lru")).?.node.referenced);
+    try testing.expect(c.entryOf(c.keyFor("mru")).?.bits.referenced);
+    try testing.expect(!c.entryOf(c.keyFor("lru")).?.bits.referenced);
 
     // Borrow the sole window entry so the window heap is empty. That takes the
     // admission gate out of the eviction path entirely: with no candidate,
@@ -4370,7 +4520,7 @@ test "mutation 2026-11-25: reserve: the map growing under it counts as a relocat
 fn slotOf(c: *const Cache, key: []const u8) ?usize {
     var it = c.map.iterator();
     while (it.next()) |e| {
-        if (std.mem.eql(u8, e.key_ptr.*.key, key)) return it.index - 1;
+        if (std.mem.eql(u8, e.key_ptr.*.key(), key)) return it.index - 1;
     }
     return null;
 }
@@ -4886,13 +5036,13 @@ test "a hit is settled at the head of the main region: a hit probation head is p
     for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
     // window {e}, probation a b c d
     _ = c.get("a", 0, 0).?;
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.node.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.bits.region);
 
     // Over the cap. The probation head "a" was hit: it is promoted, not taken,
     // and "b" is the victim. Candidate "e" (seen once) does not beat it.
     c.put("f", "v", 0, 0, 0);
-    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("a")).?.node.region);
-    try testing.expectEqual(false, c.entryOf(c.keyFor("a")).?.node.referenced);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("a")).?.bits.region);
+    try testing.expectEqual(false, c.entryOf(c.keyFor("a")).?.bits.referenced);
     try testing.expectEqual(@as(usize, 1), c.protected_count);
     try testing.expectEqual(@as(usize, 3), c.probation_count);
     try testing.expectEqual(@as(u64, 1), c.stats.rejections);
@@ -4906,8 +5056,8 @@ test "a hit is settled at the head of the main region: a hit probation head is p
     c.put("g", "v", 0, 0, 0);
     try testing.expectEqual(@as(u64, 1), c.stats.admissions);
     try testing.expect(c.entryOf(c.keyFor("b")) == null);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("f")).?.node.region);
-    try testing.expectEqual(Cache.Region.window, c.entryOf(c.keyFor("g")).?.node.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("f")).?.bits.region);
+    try testing.expectEqual(Cache.Region.window, c.entryOf(c.keyFor("g")).?.bits.region);
     try expectRegionQueuesAgree(&c);
 }
 
@@ -4919,19 +5069,19 @@ test "a hit protected head goes round instead of being demoted" {
     c.settleHits();
     // All four promoted, the cap of 3 handed the oldest back: protected b c d.
     try testing.expectEqual(@as(usize, 3), c.protected_count);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.node.region);
-    try testing.expectEqualStrings("b", c.lru[@backingInt(Cache.Region.protected)].head.?.key);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("a")).?.bits.region);
+    try testing.expectEqualStrings("b", c.lru[@backingInt(Cache.Region.protected)].head.?.key());
 
     _ = c.get("b", 0, 0).?; // the protected head is in use
     _ = c.get("a", 0, 0).?; // and "a" earns its way back: one demotion is due
     c.settleHits();
     try testing.expectEqual(@as(usize, 3), c.protected_count);
-    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("b")).?.node.region);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("c")).?.node.region);
+    try testing.expectEqual(Cache.Region.protected, c.entryOf(c.keyFor("b")).?.bits.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("c")).?.bits.region);
     // "b" went to the back of its queue and its mark is spent.
-    try testing.expectEqualStrings("b", c.lru[@backingInt(Cache.Region.protected)].tail.?.key);
-    try testing.expectEqualStrings("d", c.lru[@backingInt(Cache.Region.protected)].head.?.key);
-    try testing.expectEqual(false, c.entryOf(c.keyFor("b")).?.node.referenced);
+    try testing.expectEqualStrings("b", c.lru[@backingInt(Cache.Region.protected)].tail.?.key());
+    try testing.expectEqualStrings("d", c.lru[@backingInt(Cache.Region.protected)].head.?.key());
+    try testing.expectEqual(false, c.entryOf(c.keyFor("b")).?.bits.referenced);
     try expectRegionQueuesAgree(&c);
 }
 
@@ -4944,9 +5094,9 @@ test "second chances are bounded: the ninth hit head in a row is taken as it is"
     try testing.expectEqual(@as(usize, 10), c.probation_count);
     const visits = c.maintenance_visits;
     const head = c.regionLru(.probation).?;
-    try testing.expectEqualStrings("k8", head.key);
-    try testing.expectEqual(true, head.referenced);
-    try testing.expectEqual(Cache.Region.probation, head.region);
+    try testing.expectEqualStrings("k8", head.key());
+    try testing.expectEqual(true, head.bits.referenced);
+    try testing.expectEqual(Cache.Region.probation, head.bits.region);
     try testing.expectEqual(@as(usize, Cache.second_chances), c.protected_count);
     try testing.expectEqual(@as(usize, 2), c.probation_count);
     try testing.expectEqual(visits + Cache.second_chances + 1, c.maintenance_visits);
@@ -5009,7 +5159,7 @@ test "sketch add: the doorkeeper takes the first, the counters the rest, up to 1
 
 /// A node for `key` that was never hit while resident: what `admit` reads of one.
 fn standIn(c: *const Cache, key: []const u8) Cache.Node {
-    return .{ .key = key, .key_len = key.len, .hash = c.keyFor(key).hash, .entry = undefined, .tick = 0 };
+    return .{ .hash = c.keyFor(key).hash, .key_len = 0, .value_len = 0 };
 }
 
 test "admit: a frequency tie is broken by a ~1/128 coin, and only for candidates with estimate >= 6" {
@@ -5090,22 +5240,19 @@ test "replacing a TTL entry with ttl 0 removes it from the expiry heap (it never
 test "eviction terminates even when the chosen victim key is not in the map (progress guard)" {
     // `evictStep` doc: "true has to mean an entry was actually removed" -- a
     // node whose key the map does not hold must end the loop, not spin it.
-    // Corrupt a window node's key on purpose; without the guard `maintain`
+    // Corrupt a window node's hash on purpose; without the guard `maintain`
     // loops forever (the harness kills a hang at 20 s).
     var c = testCache(1 << 20, 4);
     defer c.deinit();
     c.put("a", "1", 0, 0, 0);
     c.put("b", "2", 0, 0, 0); // a -> probation, b stays in the window
     c.options.max_entries = 1;
-    const node = c.entryOf(c.keyFor("b")).?.node;
-    const real_key = node.key;
+    const node = c.entryOf(c.keyFor("b")).?;
     const real_hash = node.hash;
-    // Both halves of the key: the map finds a node by its stored hash, then
-    // compares bytes, so an emptied key alone would still match itself.
-    node.key = &.{};
+    // The map finds a node by its stored hash before it compares bytes, so
+    // a lookup under the wrong hash misses the node the queue still names.
     node.hash = ~real_hash;
     c.maintain(0);
-    node.key = real_key;
     node.hash = real_hash;
     try testing.expectEqual(@as(usize, 2), c.map.count()); // nothing was removable
 }
@@ -5131,7 +5278,7 @@ fn expectQueuesOrdered(c: *Cache) !void {
         var it_n = q.head;
         var walked: usize = 0;
         while (it_n) |n| : (it_n = n.next) {
-            try testing.expect(n.queued);
+            try testing.expect(n.bits.queued);
             try testing.expectEqual(prev, n.prev);
             if (prev) |p| try testing.expect(p.tick < n.tick);
             prev = n;
@@ -5261,7 +5408,7 @@ test "idle ttl: pin counts as an access and release re-files the entry under the
     try expectExpiryAgrees(&c); // borrowed: not in the heap
     c.release(b);
     try expectExpiryAgrees(&c); // back, at 90 + 100
-    try testing.expectEqual(@as(i64, 190), c.entryOf(c.keyFor("k")).?.node.deadline);
+    try testing.expectEqual(@as(i64, 190), c.entryOf(c.keyFor("k")).?.deadline);
     try testing.expect(c.get("k", 180, 0) != null); // 90 since the pin; 180 since the write
     // And a borrow held across the deadline does not make the entry immortal:
     const b2 = c.pin("k", 200, 0).?;
@@ -5276,7 +5423,7 @@ test "idle ttl: off by default, and a non-positive value is off exactly like def
         c.put("k", "v", 0, 0, 0);
         try testing.expect(c.get("k", 1 << 50, 0) != null);
         try testing.expectEqual(@as(u64, 0), c.stats.expired);
-        try testing.expectEqual(Cache.Node.not_queued, c.entryOf(c.keyFor("k")).?.node.exp_idx);
+        try testing.expectEqual(Cache.Node.not_queued, c.entryOf(c.keyFor("k")).?.exp_idx);
     }
 }
 
@@ -5624,7 +5771,7 @@ test "probation that empties into protected takes back what the cap hands it, an
     for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| c.put(k, "v", 0, 0, 0);
     for ([_][]const u8{ "a", "b", "c", "d" }) |k| _ = c.get(k, 0, 0).?;
     const head = c.regionLru(.probation).?;
-    try testing.expectEqualStrings("a", head.key);
+    try testing.expectEqualStrings("a", head.key());
     try testing.expectEqual(@as(usize, 3), c.protected_count);
     try testing.expectEqual(@as(usize, 1), c.probation_count);
     try expectRegionQueuesAgree(&c);
@@ -5649,7 +5796,7 @@ test "promotions on the way to a probation victim leave the protected cap enforc
     for (0..10) |i| c.put(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
     for (0..8) |i| _ = c.get(std.mem.print(&kbuf, "k{d}", .{i}) catch unreachable, 0, 0).?;
     const head = c.regionLru(.probation).?;
-    try testing.expectEqualStrings("k8", head.key);
+    try testing.expectEqualStrings("k8", head.key());
     try testing.expectEqual(@as(usize, 7), c.protected_count);
     try testing.expectEqual(@as(usize, 2), c.probation_count);
     try expectRegionQueuesAgree(&c);
@@ -5663,7 +5810,7 @@ test "an admitted candidate moves to probation even when the window is not over 
     for (0..2) |_| _ = c.get("b", 0, 0).?;
     c.put("a", "vvvv", 0, 0, 0); // over the byte cap: "b" (3) beats "a" (2)
     try testing.expectEqual(@as(u64, 1), c.stats.admissions);
-    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("b")).?.node.region);
+    try testing.expectEqual(Cache.Region.probation, c.entryOf(c.keyFor("b")).?.bits.region);
     try testing.expectEqual(@as(usize, 0), c.window_count);
     try expectRegionQueuesAgree(&c);
 }
@@ -5680,4 +5827,171 @@ test "a same-size replace enforces the caps that a released borrow left exceeded
     try testing.expectEqual(@as(usize, 1), c.map.count());
     try testing.expectEqual(@as(u64, 1), c.stats.evictions);
     c.discard(f);
+}
+
+// ── node layout (2026-12-29): the value in the node's allocation ────────────
+
+test "layout: a value that fits lives in its node's allocation behind the key, a larger one in its own" {
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
+    defer c.deinit();
+    c.put("warm", "x", 0, 0, 0); // the sketch and the index are allocated here
+    const small = @as([64]u8, @splat('s'));
+    const before = fa.allocations;
+    c.put("k", &small, 0, 0, 0);
+    try testing.expectEqual(before + 1, fa.allocations);
+    const n = c.entryOf(c.keyFor("k")).?;
+    try testing.expectEqual(@as(usize, 0), @intFromPtr(n) % 64);
+    try testing.expect(!n.bits.external);
+    try testing.expectEqualStrings("k", n.key());
+    try testing.expectEqual(@intFromPtr(n) + Cache.Node.valueOffset(1), @intFromPtr(c.get("k", 0, 0).?.ptr));
+    try testing.expectEqualStrings(&small, c.get("k", 0, 0).?);
+
+    const big = @as([600]u8, @splat('b'));
+    const before_big = fa.allocations;
+    c.put("big", &big, 0, 0, 0);
+    try testing.expectEqual(before_big + 2, fa.allocations);
+    const nb = c.entryOf(c.keyFor("big")).?;
+    try testing.expect(nb.bits.external);
+    const at = c.get("big", 0, 0).?;
+    try testing.expectEqualStrings(&big, at);
+    try testing.expect(@intFromPtr(at.ptr) < @intFromPtr(nb) or @intFromPtr(at.ptr) >= @intFromPtr(nb) + nb.allocLen());
+    // The same size again goes into the storage it has, wherever that is.
+    c.put("big", &big, 0, 0, 0);
+    try testing.expectEqual(at.ptr, c.get("big", 0, 0).?.ptr);
+    try testing.expectEqual(before_big + 2, fa.allocations);
+    // A doomed node keeps its value, in the node or beside it, for the borrower.
+    const bb = c.pin("big", 0, 0).?;
+    const bk = c.pin("k", 0, 0).?;
+    try testing.expect(c.remove("big"));
+    c.put("k", "other", 0, 0, 0);
+    try testing.expectEqualStrings(&big, bb.bytes);
+    try testing.expectEqualStrings(&small, bk.bytes);
+    try testing.expectEqualStrings("other", c.get("k", 0, 0).?);
+    c.release(bb);
+    c.release(bk);
+    try testing.expectEqual(@as(usize, 0), c.doomed.items.len);
+}
+
+test "layout: what fits is decided by the allocation's size, the key included" {
+    const N = Cache.Node;
+    const head = N.valueOffset(3);
+    try testing.expect(N.fits(3, 0));
+    try testing.expect(N.fits(3, Cache.inline_limit - head));
+    try testing.expect(!N.fits(3, Cache.inline_limit - head + 1));
+    try testing.expect(!N.fits(Cache.inline_limit, 0));
+    try testing.expect(!N.fits(0, std.math.maxInt(usize)));
+
+    var c = testCache(1 << 20, 16);
+    defer c.deinit();
+    const bytes = @as([Cache.inline_limit]u8, @splat('v'));
+    c.put("abc", bytes[0 .. Cache.inline_limit - head], 0, 0, 0);
+    try testing.expect(!c.entryOf(c.keyFor("abc")).?.bits.external);
+    try testing.expectEqual(@as(usize, Cache.inline_limit), c.entryOf(c.keyFor("abc")).?.allocLen());
+    c.put("abd", bytes[0 .. Cache.inline_limit - head + 1], 0, 0, 0);
+    try testing.expect(c.entryOf(c.keyFor("abd")).?.bits.external);
+    try testing.expectEqual(head, c.entryOf(c.keyFor("abd")).?.allocLen());
+    // A key that leaves no room: even an empty value is outside the node.
+    const long_key = @as([Cache.inline_limit]u8, @splat('k'));
+    c.put(&long_key, "", 0, 0, 0);
+    try testing.expect(c.entryOf(c.keyFor(&long_key)).?.bits.external);
+    try testing.expectEqual(@as(usize, 0), c.get(&long_key, 0, 0).?.len);
+    c.put(&long_key, "now with bytes", 0, 0, 0);
+    try testing.expectEqualStrings("now with bytes", c.get(&long_key, 0, 0).?);
+}
+
+test "layout: a write of another size keeps the entry's region, queue place, expiry slot and hit count" {
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 400 });
+    defer c.deinit();
+    // A window of four: a to d go on to probation, e to h stay.
+    const keys = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    for (keys, 0..) |k, i| c.put(k, "12345678", 0, @intCast(1000 + i), 0);
+    try testing.expectEqual(@as(usize, 4), c.window_count);
+    _ = c.get("b", 0, 0);
+    // In the node and smaller, in it and larger, out of it, out of it at
+    // another size, back into it, and to the size it started with.
+    const sizes = [_]usize{ 3, 40, 600, 700, 9, 8 };
+    var buf: [700]u8 = undefined;
+    for (sizes, 0..) |size, round| {
+        for (keys, 0..) |k, i| {
+            const before = c.entryOf(c.keyFor(k)).?;
+            const region = before.bits.region;
+            const tick = before.tick;
+            const freq = before.freq;
+            const prev = before.prev;
+            const next = before.next;
+            const exp_idx = before.exp_idx;
+            const was_external = before.bits.external;
+            @memset(buf[0..size], @intCast('a' + (round * 8 + i) % 26));
+            c.put(k, buf[0..size], 0, @intCast(1000 + i), 0);
+            const after = c.entryOf(c.keyFor(k)).?;
+            try testing.expectEqual(!Cache.Node.fits(k.len, size), after.bits.external);
+            // The node itself stays only when the value was and is outside it.
+            try testing.expectEqual(was_external and after.bits.external, before == after);
+            try testing.expectEqual(region, after.bits.region);
+            try testing.expectEqual(tick, after.tick);
+            try testing.expectEqual(freq + 1, after.freq);
+            try testing.expectEqual(prev, after.prev);
+            try testing.expectEqual(next, after.next);
+            try testing.expectEqual(exp_idx, after.exp_idx);
+            try testing.expectEqual(after, c.exp.items[after.exp_idx]);
+            try testing.expect(after.bits.dirty);
+            try testing.expectEqualStrings(buf[0..size], after.value());
+        }
+        try testing.expectEqual(keys.len * size, c.bytes);
+        try expectQueuesOrdered(&c);
+        try expectRegionQueuesAgree(&c);
+        try expectExpiryAgrees(&c);
+    }
+    try testing.expectEqual(keys.len, c.map.count());
+    try testing.expectEqual(@as(u8, 1 + sizes.len), c.entryOf(c.keyFor("b")).?.freq);
+}
+
+test "layout: a write of another size shows on_evict the old bytes, may come from the old value, and drops the key when refused" {
+    var sink: EvictSink = .{};
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .on_evict = EvictSink.hook, .on_evict_ctx = &sink });
+    defer c.deinit();
+    c.put("k", "old", 0, 0, 0);
+    c.put("k", "newer", 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), sink.len);
+    try testing.expectEqualStrings("old", sink.recs[0].val());
+    try testing.expectEqual(EvictReason.replaced, sink.recs[0].reason);
+    // Part of the bytes a `get` returned: copied before their node is freed.
+    const got = c.get("k", 0, 0).?;
+    try testing.expectEqualStrings("newer", got);
+    c.put("k", got[1..4], 0, 0, 0);
+    try testing.expectEqualStrings("ewe", c.get("k", 0, 0).?);
+
+    // The new node is refused: the key is absent, not left at its old value.
+    sink.len = 0;
+    fa.fail_index = fa.alloc_index;
+    c.put("k", "four", 0, 0, 0);
+    fa.fail_index = std.math.maxInt(usize);
+    try testing.expect(c.get("k", 0, 0) == null);
+    try testing.expectEqual(@as(usize, 1), sink.len);
+    try testing.expectEqualStrings("ewe", sink.recs[0].val());
+    try testing.expectEqual(EvictReason.evicted, sink.recs[0].reason);
+
+    // The node is granted and the value's own allocation refused: the node
+    // is given back (the leak check of the test allocator) and the key dropped.
+    c.put("big", "small", 0, 0, 0);
+    const big = @as([600]u8, @splat('b'));
+    fa.fail_index = fa.alloc_index + 1;
+    c.put("big", &big, 0, 0, 0);
+    fa.fail_index = std.math.maxInt(usize);
+    try testing.expect(c.get("big", 0, 0) == null);
+    try testing.expectEqual(@as(usize, 0), c.map.count());
+    try testing.expectEqual(@as(usize, 0), c.bytes);
+
+    // Outside the node at both sizes: the allocation of the value alone is
+    // refused, and the key is dropped the same way. (No hook from here: the
+    // sink's buffer is smaller than this value.)
+    c.options.on_evict = null;
+    c.put("big", &big, 0, 0, 0);
+    fa.fail_index = fa.alloc_index;
+    c.put("big", big[0..599], 0, 0, 0);
+    fa.fail_index = std.math.maxInt(usize);
+    try testing.expect(c.get("big", 0, 0) == null);
+    try testing.expectEqual(@as(usize, 0), c.bytes);
 }
