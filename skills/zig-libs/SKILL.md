@@ -18,10 +18,12 @@ ls zig-pkg/                                  # the fetched package: zig_libs-<ve
 rg -i 'mqtt|csv|jsonpath' zig-pkg/zig_libs-*/llms.txt
 ```
 
-The index begins with **recipes**: whole programs for common jobs in `recipes/` (an HTTP API with
-storage and a rate limit, a webhook receiver, a PostgreSQL service, an HTTPS static site, an MQTT
-collector, and others). When the task matches one, start from that file: it shows the modules
-working together, which no single module's README does.
+The index begins with **example applications**: whole programs in `example-apps/` (an HTTP API
+behind a middleware chain, a PostgreSQL service, an HTTPS static site, an MQTT collector, an SSH
+client and server, a replicated key-value store, and others). Each is a project of its own with a
+`build.zig`, a `src/` and a `smoke.sh` that runs it. When the task matches one, start from it: it
+shows the modules working together, which no single module's README does.
+`example-apps/README.md` says what each one shows.
 
 Search the index by what you need (a protocol name, a format, a verb), not only by a module name
 you expect. If nothing matches, read the section "Non-goals" of the package's `README.md`: it lists
@@ -32,9 +34,10 @@ the package to use instead.
 
 The project needs a `build.zig` before the fetch works. Start a new project with `zig init`: it
 writes a `build.zig.zon` with a valid `.fingerprint`. Do not invent or omit one: when it is wrong
-or missing, Zig's error message prints the value to use. `recipes/build.zig` in the package is a
-complete build file for several programs over the collection; its `.use_llvm = true` line belongs
-in a copy.
+or missing, Zig's error message prints the value to use. `example-apps/pg-service/build.zig` in the package
+is a complete build file of a program over the collection; its `use_llvm` lines belong in a copy.
+(In an example app's `build.zig.zon` the dependency is a URL with a hash; `zig fetch --save` writes
+the same two lines into yours.)
 
 ```
 zig fetch --save "git+https://github.com/zaxified/zig-libs#<tag>"

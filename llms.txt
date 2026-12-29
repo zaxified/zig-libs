@@ -2,8 +2,9 @@
 
 > Pure-Zig modules for Zig 0.17.1, MIT licensed, shipped as one package. Every module is imported by its name.
 
-Look here before writing a protocol, format or algorithm by hand. The list begins with recipes:
-whole programs for common jobs, to start from when the task matches.
+Look here before writing a protocol, format or algorithm by hand. The list begins with example
+applications: whole programs in `example-apps/`, each a project of its own with a smoke test that
+runs it. When the task matches one, start from its `src/` and `build.zig`.
 
 ## Add it to a project
 
@@ -22,6 +23,7 @@ whole programs for common jobs, to start from when the task matches.
 - `modules/<name>/src/root.zig`: public API
 - `modules/<name>/SPEC.md`: limits, and what is deliberately not done
 - `modules/<name>/CHANGELOG.md`: BREAKING entries
+- `example-apps/README.md`: what each example application shows and when to start from it
 
 A skill for coding agents that says the same in more detail is in `skills/zig-libs/`; copy that
 directory into the project's `.claude/skills/` to have it loaded when it applies.
@@ -39,16 +41,19 @@ which names the package to use instead.
 
 <!-- BEGIN GENERATED: check-llms (source: build.zig module_list `.libs` + each module's `meta` and maturity card; regenerate with `zig build gen-llms`; do not hand-edit) -->
 
-## Recipes
+## Example applications
 
-- [csv-report](recipes/csv-report.zig): CSV report: exact decimal sums of `amount` per month and category. · uses csvstream, datefmt, decimal
-- [https-json-get](recipes/https-json-get.zig): HTTPS GET of a JSON document and one value out of it, chosen by JSONPath. · uses http, jsonshape
-- [https-static-site](recipes/https-static-site.zig): HTTPS static site: files over TLS 1.3 with security headers and gzip. · uses http, router, staticfiles, security-headers, tlsserver, entropy
-- [mqtt-to-timeseries](recipes/mqtt-to-timeseries.zig): MQTT subscriber that keeps readings in a time series on disk, last hour over HTTP. · uses mqtt, tsdb, kvtree, http, router, jsontext
-- [postgres-service](recipes/postgres-service.zig): Notes service on PostgreSQL: migrations at start, a pool, CRUD over HTTP. · uses http, router, pg, pgpool, pgmigrate
-- [url-shortener](recipes/url-shortener.zig): URL shortener: a REST API whose links survive a restart, rate limited per client. · uses http, router, ratelimit, filestore
-- [webhook-receiver](recipes/webhook-receiver.zig): Webhook receiver: checks the HMAC signature and appends each event to a file. · uses http, router, webhooksig, jsontext
-- [zstd-file](recipes/zstd-file.zig): Compress and decompress a file with Zstandard, and check the round trip. · uses zstd
+- [ssh-demo](example-apps/ssh-demo/README.md): An SSH-2.0 client and server in one binary, with real `known_hosts` and `authorized_keys` handling. · uses ssh
+- [mls-chat](example-apps/mls-chat/README.md): End-to-end encrypted group chat over RFC 9420 (MLS) — delivery service and client in one binary. · uses mls, framing, lockfree
+- [timecapsule](example-apps/timecapsule/README.md): Encrypt a file openable only AFTER a chosen time (drand timelock) and only BY a chosen recipient (HQC post-quantum KEM) — two locks, both required. · uses timelock_envelope, drand, hqc, http, datefmt
+- [raft-kv](example-apps/raft-kv/README.md): Replicated KV store over the raft module's model-checked kernel — survives leader kill, catches up after restart, refuses writes without a majority. · uses raft, kv, framing, lockfree
+- [zstd-cli](example-apps/zstd-cli/README.md): The `zstd` command, ported from libzstd 1.6.0's `programs/` — the same frames, byte for byte, and the same messages as the C command, checked against it by `smoke.sh`. · uses zstd
+- [tiny-mtr](example-apps/tiny-mtr/README.md): A continuous traceroute with a live table, in the manner of `mtr`: ICMP, UDP and TCP probes without root, names in the background, a key answered at once whatever a round is doing. · uses traceroute, dns, netaddr
+- [matrix-chat](example-apps/matrix-chat/README.md): A Matrix client for the terminal: encrypted rooms, verification by emoji, encrypted key backup. It logs in with a browser (OAuth 2.0) or a password. Its smoke test runs three people with five devices against a small homeserver. · uses matrix-client, matrix-crypto, matrix-backup, matrix-json, http, kv, tz, unitext, wipealloc
+- [http-service](example-apps/http-service/README.md): A hardened task-tracking JSON API — API-key and HMAC-signed webhook clients, behind the composed middleware chain. · uses http, router, cors, security-headers, ratelimit, requestid, health, throttle, abuseguard, aaa-gate, idempotency, tracecontext, webhooksig, openapi, ramcache, accesslog, metrics, netaddr
+- [pg-service](example-apps/pg-service/README.md): A notes API on PostgreSQL: migrations embedded in the binary and applied at start, a connection pool, parameterised queries, CRUD over HTTP. Its smoke test runs it against a real PostgreSQL server. · uses http, router, pg, pgpool, pgmigrate
+- [tls-static-site](example-apps/tls-static-site/README.md): A directory of files over HTTPS: TLS 1.3 with HTTP/2 and HTTP/1.1, gzip, security headers, a certificate read from PEM. No OpenSSL in the binary. · uses http, router, staticfiles, security-headers, tlsserver, entropy
+- [mqtt-collector](example-apps/mqtt-collector/README.md): An MQTT subscriber that keeps sensor readings as time series on disk and answers "the last hour" over HTTP; a small broker and a publisher are in the same binary. It reconnects when the broker goes away. · uses mqtt, tsdb, kvtree, http, router, jsontext
 
 ## web
 

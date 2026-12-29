@@ -16,7 +16,10 @@
         "README.md",
         "llms.txt",
         "skills",
-        "recipes",
+        // Whole applications a consumer (or their coding agent) starts from;
+        // `llms.txt` lists them. Each is a project of its own with its own
+        // manifest, which nothing in this package builds.
+        "example-apps",
         "CHANGELOG.md",
         "CONVENTIONS.md",
         "LICENSE",
