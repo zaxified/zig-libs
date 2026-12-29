@@ -168,6 +168,12 @@ test "max_memory: of bodies that are collected the oldest stays and the others a
     defer w.deinit();
     try c.run(&w);
     try testing.expectEqual(@as(?@TypeOf(w.closed.?), .{ .application = code.excessive_load }), w.closed);
+    // The worker publishes its counters after the turn that sent the close: the client may have read it first.
+    try h.wait(&s, struct {
+        fn f(x: *serve.Server) bool {
+            return x.stats().transport.memory_closed != 0;
+        }
+    }.f);
     try testing.expectEqual(@as(u64, 1), s.stats().transport.memory_closed);
     try testing.expect(!idle.over());
     c.leave(&idle);

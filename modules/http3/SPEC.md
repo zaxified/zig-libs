@@ -1141,11 +1141,12 @@ over a kernel's QUIC sockets has to answer these.
   keys) does not wait a round trip. Needs the table made once for all workers of `serve`, a size in the options, and a
   word on `Admission.Client.proved`, which today means "back from a Retry, address and port": a fresh token proves the
   host, for IPv6 the /64. Size: S.
-- **Test `serve_memory_test` "max_memory: of bodies that are collected the oldest stays …" failed once under load**
-  (2026-12-29, one of three runs while another build ran beside it; line 171: `transport.memory_closed` was 0 right
-  after the client had seen the close with `excessive_load`). The test seems to read the sum of the workers' counters
-  before the worker has published its own. Load-flaky; passed before and after with the same source.
 
+- **Test `serve_memory_test` "max_memory: what a closed upload held is free although its handler has not returned …"
+  failed once** (2026-12-30, line 438: after its five seconds either nobody was closed for memory or more was held
+  than the bound allows; the figures were not printed). It was a run that compiled the module first; four runs after
+  it passed, three of them beside the same suite of another tree, and so did that tree. Cause not known: on a repeat
+  run with `HTTP3_STATS=1`, which prints ceiling, held, closed and connections. Size: S.
 - **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
   profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
   (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to
