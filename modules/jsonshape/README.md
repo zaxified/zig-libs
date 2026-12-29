@@ -130,6 +130,24 @@ honoring the column's declared `ColumnType`, including JSON's
   parse tree living in the caller's allocator (normally an arena) — free
   everything at once via that arena, same memory model as `dataframe` itself.
 
+## One value by JSONPath
+
+No frame and no `ShapeSpec`: parse once, compile the path, ask for the first node.
+
+```zig
+var arena = std.heap.ArenaAllocator.init(gpa);
+defer arena.deinit(); // frees the tree, the path and the results together
+const a = arena.allocator();
+
+const root = try jsonshape.parseDocument(a, bytes, .{}); // error.BadJson, a limit, OutOfMemory
+const path = try jsonshape.compile(a, "$.store.items[0].price", null); // error.InvalidPath
+if (try jsonshape.queryFirst(a, root, path, .{})) |value| {
+    // a std.json.Value: switch on it, the input decides its type
+} // null: the path selects nothing
+```
+
+`query` takes the same arguments and returns every selected node.
+
 ## API
 
 Custom functions and located-node helpers (2026-12-12): `compileWith(a, text, diag, fns)` takes `[]const Function` (`name`, `params: []const FnType`, `result`, `ctx`, `call`); types `value`/`logical`/`nodes` as in RFC 9535 §2.4, checked when the path is compiled. `sortLocated`, `deduplicateLocated(a, list)` and `compareNormalizedPaths` order and dedupe `queryLocated` results as theory/jsonpath does. See SPEC *Custom functions*.

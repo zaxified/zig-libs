@@ -1,0 +1,12 @@
+.{
+    .name = .zig_libs_recipes,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x9c36a98970e23c04,
+    .dependencies = .{
+        // In your own project, replace `.path` with `.url` and `.hash`
+        // (`zig fetch --save`, see README.md).
+        .zig_libs = .{ .path = ".." },
+    },
+    .paths = .{""},
+}

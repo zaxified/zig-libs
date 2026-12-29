@@ -47,6 +47,9 @@ behavior. The full spec list and the design-reference record are in
 
 ## Client API
 
+A program whose entry point is `main(init: std.process.Init)` passes `init.io` to `Client.init` and
+needs no `std.Io.Threaded` of its own; the snippet below builds one for code that has no `Io` yet.
+
 ```zig
 const http = @import("http");
 
@@ -327,6 +330,26 @@ try server.serve();                   // accept loop; or server.listen() = bind+
 // From another thread: server.shutdown() → serve() drains and returns;
 // server.activeConnections() = admitted, not-yet-closed connections.
 ```
+
+### Query parameters
+
+`req.query` is the raw query string, still encoded, without the `?`. `http.url` reads it:
+
+```zig
+// The first `page` parameter, percent-decoded into `buf` (`+` is a space); null when absent.
+var buf: [256]u8 = undefined;
+const page = try http.url.param(req.query, "page", &buf); // or error.MalformedEscape, error.NoSpaceLeft
+
+// Every pair in order, for repeated keys. Keys and values come out still encoded:
+// compare with `http.url.keyEquals`, decode with `http.url.decodeComponent`.
+var it = http.url.QueryIterator.init(req.query);
+while (it.next()) |pair| {
+    if (http.url.keyEquals(pair.key, "tag")) addTag(try http.url.decodeComponent(&buf, pair.value));
+}
+```
+
+In a `router` handler the same string is `ctx.req.query`. To decode a whole query into a typed
+struct, see `validate.parseQueryLeaky`.
 
 **Graceful shutdown (Go's `Shutdown`/`Close`).** `server.shutdownGraceful(timeout_ms)`
 stops accepting, runs the `registerOnShutdown` hooks, closes idle keep-alive

@@ -29,6 +29,9 @@ directory.
 
 ### Collection-wide notes (belong to no single module)
 
+- **`recipes/` (2026-12-29):** eight complete programs for common jobs, each composed from several modules,
+  shipped in the package. `llms.txt` now begins its generated block with their list, and `check-llms` refuses a
+  recipe without a `//!` summary, with an import that is no module, or that `recipes/build.zig` does not build.
 - **`llms.txt` (2026-12-29):** a compact index for coding agents at the repository root, shipped in the package:
   how to add the collection, then one line per module (grade, what it does, platform). The module lines are
   generated from the same sources as the README catalog (`zig build gen-llms`; `check-llms` fails when stale).

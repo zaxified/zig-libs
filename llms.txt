@@ -2,7 +2,8 @@
 
 > Pure-Zig modules for Zig 0.17.1, MIT licensed, shipped as one package. Every module is imported by its name.
 
-Look here before writing a protocol, format or algorithm by hand.
+Look here before writing a protocol, format or algorithm by hand. The list begins with recipes:
+whole programs for common jobs, to start from when the task matches.
 
 ## Add it to a project
 
@@ -37,6 +38,17 @@ TOML, structured logging, SQLite, Redis, S3 and more: see [README.md](README.md)
 which names the package to use instead.
 
 <!-- BEGIN GENERATED: check-llms (source: build.zig module_list `.libs` + each module's `meta` and maturity card; regenerate with `zig build gen-llms`; do not hand-edit) -->
+
+## Recipes
+
+- [csv-report](recipes/csv-report.zig): CSV report: exact decimal sums of `amount` per month and category. · uses csvstream, datefmt, decimal
+- [https-json-get](recipes/https-json-get.zig): HTTPS GET of a JSON document and one value out of it, chosen by JSONPath. · uses http, jsonshape
+- [https-static-site](recipes/https-static-site.zig): HTTPS static site: files over TLS 1.3 with security headers and gzip. · uses http, router, staticfiles, security-headers, tlsserver, entropy
+- [mqtt-to-timeseries](recipes/mqtt-to-timeseries.zig): MQTT subscriber that keeps readings in a time series on disk, last hour over HTTP. · uses mqtt, tsdb, kvtree, http, router, jsontext
+- [postgres-service](recipes/postgres-service.zig): Notes service on PostgreSQL: migrations at start, a pool, CRUD over HTTP. · uses http, router, pg, pgpool, pgmigrate
+- [url-shortener](recipes/url-shortener.zig): URL shortener: a REST API whose links survive a restart, rate limited per client. · uses http, router, ratelimit, filestore
+- [webhook-receiver](recipes/webhook-receiver.zig): Webhook receiver: checks the HMAC signature and appends each event to a file. · uses http, router, webhooksig, jsontext
+- [zstd-file](recipes/zstd-file.zig): Compress and decompress a file with Zstandard, and check the round trip. · uses zstd
 
 ## web
 

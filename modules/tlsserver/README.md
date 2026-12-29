@@ -30,16 +30,18 @@ rest are disabled with a reason; `SPEC.md`).
 
 ```zig
 const tlsserver = @import("tlsserver");
+const entropy = @import("entropy"); // a module of its own: add it to your imports
 
 var pair: tlsserver.CertKeyPair = undefined;
 try pair.fromPem(gpa, chain_pem, key_pem); // KeyMismatch if the key is not the leaf's
 defer pair.deinit(gpa);
 const ck = pair.certifiedKey();
 
+var source: entropy.SecureSource = .{ .io = io }; // must outlive `config`
 const config: tlsserver.Config = .{
     .certificate = .{ .fixed = &ck },
     .alpn_protocols = &.{ "h2", "http/1.1" },
-    .random = csprng.random(), // MUST be a CSPRNG
+    .random = source.interface(), // MUST be a CSPRNG; see "Randomness" below
 };
 try config.check(); // what every handshake would refuse with internal_error, once, up front
 
@@ -72,6 +74,13 @@ try conn.handshake();
 while (try conn.read()) |data| try conn.writeAll(data); // echo until close_notify
 try conn.close();
 ```
+
+**Randomness.** `Config.random` draws the server random, the ephemeral key-exchange secret and
+signing randomness, and every connection built on that `Config` calls it. `entropy.SecureSource`
+keeps no state besides the `Io`, so connection threads can share it; each draw is a system call,
+and it panics rather than return weak bytes. A `std.Random.DefaultCsprng` has unsynchronised state:
+give one to a `Config` only if a single thread uses it, for example a copy of the `Config` per
+connection with its own generator seeded from `io.randomSecure` (what `http`'s TLS listener does).
 
 **Cipher suite order.** By default the client's order decides. `.server_suite_order = true` takes
 the first of `cipher_suites` the client offers instead; `.prioritize_chacha = true` does that too,

@@ -100,8 +100,15 @@ const clf = comptime accesslog.LogFormat.comptimeParse("%h %l %u %t \"%r\" %>s %
 const mine = try accesslog.LogFormat.parse("%h %{tenant}x %>s %D \"%{User-Agent}i\"");
 try mine.write(entry, w); // one line, every value escaped like Combined
 
-// Logger: one line per request from a router chain; the clock is injected.
-var logger = accesslog.Logger{ .sink = &sink, .clock = .{ .now_ns = myNowNs } };
+// Logger: one line per request from a router chain; the clock is injected:
+// nanoseconds since the Unix epoch. `context` is handed back to `now_ns`.
+fn myNowNs(context: ?*anyopaque) i64 {
+    const io: *const std.Io = @ptrCast(@alignCast(context.?));
+    return @intCast(std.Io.Clock.real.now(io.*).toNanoseconds());
+}
+
+var clock_io = io; // `context` is a mutable pointer
+var logger = accesslog.Logger{ .sink = &sink, .clock = .{ .context = &clock_io, .now_ns = myNowNs } };
 try router.use(logger.middleware());
 ```
 

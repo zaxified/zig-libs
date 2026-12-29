@@ -223,6 +223,7 @@ CONVENTIONS.md # naming + `meta` tag vocabulary + provenance/SPDX + versioning r
 SURVEY-PLAYBOOK.md # how a module is surveyed against other implementations before it ships an example
 NEW-MODULES.md # accepted ideas for modules that do not exist yet
 llms.txt       # index for coding agents: one line per module, generated (`zig build gen-llms`)
+recipes/       # complete programs composed from several modules, listed in llms.txt
 skills/zig-libs/SKILL.md     # skill for agents that consume the collection
 modules/<name>/src/root.zig  # `// SPDX-License-Identifier: MIT`, `pub const meta`, API, tests
 modules/<name>/README.md     # what it is + a Provenance line
