@@ -1142,6 +1142,18 @@ over a kernel's QUIC sockets has to answer these.
   for the stream (a place among a connection's subscriptions) stays until the connection ends. The consumer bounds
   it by the connection (8 places, then 503 for that client's events). Wanted: one more `DetachedEvent` tag for an
   answer that was asked to stay open and did not, told once. Size: S, in `http` and here.
+- **No limit of answers a second for one client address** (2026-12-29; nginx and Google's servers have one): the limits are
+  for a worker. A list of refused addresses can be built on `Options.admission` today. Size: M.
+- **`Server.peerOf` over a transport of the caller's own** (2026-12-29): it casts whatever `connectionOf` gives
+  (`user_engine.zig`), so a request that did not come over this server's connections is undefined; only a doc comment says
+  so. The check needs `http.mux` to publish its mark of a session. Size: S.
+- **The ceiling against the free space when a client arrives** (2026-12-29; a design question of the ceiling's report):
+  smaller first windows for a client that arrives while little is free, instead of closing the largest later. Not decided.
+- **Seen once, cause unknown** (2026-12-29, all on a loaded machine): a page visit stood still for 20 s (on a repeat record
+  the client's `packets_received`, its next deadline and the server's `Stats.resets`); the test "admission: a token of an
+  earlier visit proves nothing" failed (only the crash on its failure was repaired); three honest uploads of three were lost,
+  none closed for memory, beside 1,223 clients at `max_memory` 64 MiB (before the repair of a late worker, not run since).
+  Size: S each, when one comes back.
 - **The server has no option for `quic`'s `retries_per_second`** (2026-12-28; 100,000 a second for each worker): who wants fewer
   Retry packets sent to forged addresses cannot say so. It would stand in `AddressCheck`. Size: S.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP

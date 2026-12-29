@@ -447,6 +447,10 @@ run, 8 in each lane; `QUICIO_WALKS`). A test that failed once without a mutant h
 
 ## Backlog / deferred
 
+- **After a `move` that failed** (2026-12-29): new connections of the client still begin on the newest socket, though
+  nothing was proved there, until the next `move`. To consider: go back to the socket that was proved. Size: S.
+- **Admission under overload** (2026-12-29, an idea, not measured): a worker that is short of CPU takes no new client while
+  what waits in its queue is older than clients wait, so those it has are served ("What this cannot help"). Size: M.
 - **`udpio.sendMany` for the answers of one turn** (2026-12-25): `Worker.turn` makes one system call for each datagram that
   is not part of a GSO run. Measure first. Size: S.
 - **Deciding about a client later**: `incoming` answers at once. For an App that has to ask somebody else first.

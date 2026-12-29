@@ -797,7 +797,9 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## Backlog / deferred
 
-None open.
+- **X25519 in a handshake reads 3 to 6 us behind aws-lc** (2026-12-29, from the key exchange audit; key pair and ladder, an
+  estimate from whole handshakes, not probed). The likely difference is s2n-bignum's `curve25519_x25519base`. Profile
+  first. Size: M.
 
 ## Roadmap
 

@@ -416,6 +416,9 @@ benchmark `zig build bench-tls13` (see *Performance*), the example `zig build ru
 
 ## Backlog / deferred
 
+- **Speed left by the key exchange repairs** (2026-12-29): `prf12` and `certverify` still hash with std, not `sha2`; the
+  HMAC pads are made again for each call (keeping them needs a public type, and the secret lives longer). Gain not
+  measured. Size: S.
 - **`kex_hybrid_burn` on arm64** is still the 160 KiB of std's ML-KEM (x86_64: 56, 2026-12-28). Under qemu-aarch64 the depth
   probe in ReleaseFast gives the same 36.5 KiB; in ReleaseSmall it did not end within five minutes. To close it: that
   probe on a real arm64 machine, both modes. Saves about 2 µs an exchange. Size: S.

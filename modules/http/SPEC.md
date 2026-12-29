@@ -1298,6 +1298,11 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **Body limits cannot differ for one route** (2026-12-29; `h2_server` `Waits`/`body_rate`, and `http3`): a route whose
+  client may be quiet (a stream in both directions) makes the consumer turn `body_seconds` off for the whole server. Size: M.
+- **A CONNECT's `head.content_length` is not held to the octets received** (2026-12-29, a review): a handler that passes it
+  on to an HTTP/1.1 upstream must not trust it. To document. Size: S.
+- **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side); not in 180 runs since, cause unknown.
 - **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
   delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
   `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.
