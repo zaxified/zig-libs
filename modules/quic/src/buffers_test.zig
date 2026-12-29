@@ -15,7 +15,7 @@ const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const space = 9000;
 
 test "receive buffer against an octet array: any order, overlaps, the first octet wins" {
-    try receiveModel(testing.allocator, 600);
+    try receiveModel(testing.allocator, if (@import("testkit").longForm("QUIC_FUZZ")) 600 else 300);
     var near: Neighbours = .init(testing.allocator);
     defer near.deinit();
     // The second pass is for what neighbouring chunks change, not for new orders.
@@ -253,7 +253,8 @@ fn sendModel(gpa: std.mem.Allocator) !void {
     var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 4 });
     defer pool.deinit();
     var source: [space]u8 = undefined;
-    for (0..600) |seed| {
+    const seeds: usize = if (@import("testkit").longForm("QUIC_FUZZ")) 600 else 300;
+    for (0..seeds) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         const r = prng.random();
         r.bytes(&source);

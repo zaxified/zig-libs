@@ -616,7 +616,7 @@ pub fn Worker(comptime App: type) type {
                 // Each has a turn to see it.
                 for (w.entries) |slot| if (slot) |entry| w.e.wake(entry.h);
             }
-            if (w.phase == .draining and (w.live == 0 or stop_at <= w.now)) {
+            if (w.phase == .draining and (stop_at <= w.now or !w.served())) {
                 w.phase = .closing;
                 w.e.close(w.now, s.close_ns, s.close_code, s.close_reason);
             }
@@ -627,6 +627,23 @@ pub fn Worker(comptime App: type) type {
             // Until then what arrives here for the others goes on to them. This one has not arrived before
             // `.leaving`, but has entered.
             return s.arrived.load(.acquire) >= s.entered.load(.acquire);
+        }
+
+        /// Whether a connection is left that the grace of a stop is for: its handshake is done and it has not ended. The
+        /// same kind the closing phase waits for (`told`). One in the middle of its handshake has nothing in flight, and
+        /// a server under a flood of first packets has a hundred of them at any moment, each there until its handshake
+        /// times out: counting them made every stop take the whole grace. One that the peer has closed has nothing in
+        /// flight either, though its place is kept for three probe timeouts.
+        /// Asked only while the worker drains, so the walk over the entries costs a running server nothing.
+        fn served(w: *Self) bool {
+            if (w.live == 0) return false;
+            for (w.entries) |slot| if (slot) |entry| {
+                const c = w.e.get(entry.h).?;
+                if (c.state == .draining or c.finished()) continue;
+                // These keys are the last a handshake brings.
+                if (c.keys.has(.read, .application)) return true;
+            };
+            return false;
         }
 
         /// The closing phase is over: its time is, or waiting is of no use to anybody. The three probe timeouts of a
@@ -661,7 +678,7 @@ pub fn Worker(comptime App: type) type {
                 // The last connection went in this turn: nobody will wake it for the next phase.
                 switch (w.phase) {
                     .draining => {
-                        if (w.live == 0) return .again;
+                        if (!w.served()) return .again;
                         x.until = @min(x.until orelse Shared.never, w.shared.stop_at.load(.acquire));
                     },
                     .closing => if (w.told(now)) return .again,

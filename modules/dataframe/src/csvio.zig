@@ -148,6 +148,12 @@ pub const CsvReadOptions = struct {
     /// `dtype=CategoricalDtype(categories, ordered)`): the dictionary is the list, in its order,
     /// and a value outside it is `error.BadValue`. Applied after `types`.
     enums: []const catfn.EnumDecl = &.{},
+    /// The key the category lookups of `enums` hash under (one per cell of such a column). Null
+    /// (the default) draws one per read and takes its `aes()` form: AES rounds where the
+    /// processor has them, SipHash-1-3 where not (what that trades, on `keyedhash.Key.aes`).
+    /// A key given here is used as it is, so `keyedhash.Key.local()` keeps the lookups on
+    /// SipHash.
+    hash_key: ?keyedhash.Key = null,
     /// Cells equal to one of these (before any trimming) are null. The default is polars': the empty
     /// field only (SPEC § Reference roles); `pandas_na_values` is pandas' list, `NaN` among them.
     null_values: []const []const u8 = &polars_na_values,
@@ -866,7 +872,7 @@ pub fn readCsv(a: std.mem.Allocator, bytes: []const u8, opts: CsvReadOptions) Cs
     var o = opts;
     if (opts.enums.len != 0) o.types = try enumTypes(a, opts.enums, opts.types);
     const f0 = try encodeRead(a, try readCsvImpl(a, bytes, o, true));
-    const f = catfn.applyEnums(a, f0, opts.enums) catch |e| return switch (e) {
+    const f = catfn.applyEnums(a, f0, opts.enums, opts.hash_key) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooManyRows,
         error.BadValue => error.BadValue,

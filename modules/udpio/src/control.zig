@@ -43,6 +43,11 @@ pub const sof = struct {
 const scm_ts_opt_id = 81;
 
 /// Asks for a transmit timestamp of one message (`Options.tx_timestamps`).
+///
+/// One marked message can yield several stamps: a segmented one that goes as
+/// several GSO calls, or segment by segment (without GSO, or after the kernel
+/// refused it), is stamped once for each piece. An explicit `id` is then
+/// repeated, and the kernel's count moves by more than one.
 pub const TxRequest = struct {
     /// What `TxTimestamp.id` will say (Linux 6.13 or later; an older kernel
     /// refuses the send). Null: the kernel's own count, see `TxTimestamp.id`.

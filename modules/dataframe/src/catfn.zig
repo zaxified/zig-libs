@@ -87,9 +87,14 @@ pub const Encoded = struct { data: ColumnData, lost: bool };
 /// (polars `cast(Enum)`: an error with `strict`, null without; pandas `astype` gives NaN).
 /// `cats` must be unique, else `error.BadCategories`.
 pub fn encodeWith(a: std.mem.Allocator, col: ColumnData, len: usize, cats: []const []const u8, ordered: bool) CatError!Encoded {
+    return encodeKeyed(a, col, len, cats, ordered, null);
+}
+
+/// `encodeWith`, the cell lookups hashed under `key` (null: a SipHash key of the map's own).
+fn encodeKeyed(a: std.mem.Allocator, col: ColumnData, len: usize, cats: []const []const u8, ordered: bool, key: ?keyedhash.Key) CatError!Encoded {
     if (len > std.math.maxInt(u32) or cats.len > std.math.maxInt(u32)) return error.TooLarge;
     try requireUnique(a, cats);
-    var map: keyedhash.StringMap(u32) = .empty;
+    var map: keyedhash.StringMap(u32) = if (key) |k| .initKey(k) else .empty;
     defer map.deinit(a);
     for (cats, 0..) |t, i| try map.put(a, t, @intCast(i));
     const out = try a.alloc(u32, len);
@@ -410,14 +415,16 @@ pub const EnumDecl = struct {
 /// only through `astype`, which gives NaN; the reader takes the strict reading. A category twice
 /// is `error.BadValue`; the readers name a column that does not exist `error.NoSuchColumn`, as for
 /// `types`.
-pub fn applyEnums(a: std.mem.Allocator, f: Frame, decls: []const EnumDecl) error{ OutOfMemory, TooLarge, BadValue }!Frame {
+pub fn applyEnums(a: std.mem.Allocator, f: Frame, decls: []const EnumDecl, hash_key: ?keyedhash.Key) error{ OutOfMemory, TooLarge, BadValue }!Frame {
     if (decls.len == 0) return f;
+    // A reader's lookup per cell: the AES form of a key unless the caller gave one.
+    const key = hash_key orelse keyedhash.Key.local().aes();
     const cols = try a.dupe(Column, f.columns);
     const data = try a.alloc(ColumnData, cols.len);
     for (data, 0..) |*d, i| d.* = f.columnAt(i);
     for (decls) |dc| {
         const ci = f.columnIndex(dc.name) orelse continue;
-        const enc = encodeWith(a, f.columnAt(ci), f.len, dc.categories, dc.ordered) catch |e| return switch (e) {
+        const enc = encodeKeyed(a, f.columnAt(ci), f.len, dc.categories, dc.ordered, key) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
             else => error.BadValue,
