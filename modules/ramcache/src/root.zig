@@ -1326,8 +1326,9 @@ pub const Cache = struct {
     /// freed there is nothing left to ask. The `filled` flag catches the half
     /// that is still detectable — a second `commit`, or a `discard` after a
     /// `commit` whose borrow is still outstanding — as a Debug assert here.
-    /// Using a `Fill` after the entry it named has been freed is undetectable
-    /// by construction and is the caller's rule to keep.
+    /// Using a `Fill` after the node it named has been freed is undetectable
+    /// by construction and is the caller's rule to keep. A node is freed by
+    /// eviction, by removal, and by a `put` of another size over its key.
     pub fn commit(self: *Cache, f: Fill) Borrow {
         _ = self;
         // Checked (not `assert`: a second commit would silently skew the pin
@@ -1405,10 +1406,14 @@ pub const Cache = struct {
     /// releasing one borrow able to invalidate an unrelated `get` slice.
     pub fn release(self: *Cache, b: Borrow) void {
         const n = b.node;
-        // A second release of a borrow whose entry is still alive finds
+        // A second release of a borrow whose node is still alive finds
         // `pins == 0`: ignored (total), instead of wrapping the count (sweep
-        // RC-2). Once the entry has been freed there is nothing left to ask --
-        // that stale copy stays the caller's rule (see `commit`).
+        // RC-2). Once the node has been freed there is nothing left to ask --
+        // that stale copy stays the caller's rule (see `commit`). A node is
+        // freed when its entry is evicted or removed, and since 2026-12-29
+        // also by a `put` of another size over the key (`resizeValue` moves
+        // the entry to a new node), so the window in which a second release
+        // is harmless ends there too.
         if (n.pins == 0) return;
         if (n.pins == 1) {
             self.noHook();
