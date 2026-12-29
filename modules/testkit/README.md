@@ -381,6 +381,45 @@ silently mean "never verbose" forever. The decision *logic* is tested
 (`verboseEnabled`); the name is held only by `scripts/test.sh` and the docs
 using the same spelling. Grep before renaming.
 
+## How deep a call dirties the stack: the probes with the clearings off
+
+A probe with the clearings on says whether a clearing is large enough, not by how much: the depth the call reached
+lies under the zeros. Sizing a clearing therefore took one build per candidate size. One build with the clearings off
+answers it for every probed call of a module:
+
+```
+zig build stackprobe-<m> -Doptimize=ReleaseSmall              # the probes as tests (the STACKPROBE tests of test-<m>)
+zig build stackprobe-<m> -Doptimize=ReleaseSmall -Dburn=off   # the depths; the step fails by design, read the lines
+zig build stackprobe-copies -Dburn=off                        # only the copies: is every clearing of a known form?
+```
+
+```
+STACKDEPTH  <module>  <probe>  <depth>  <size>  <margin>  top=<n>  marks=<n>  <mode>      (separated by tabs)
+```
+
+- **depth**: octets below the region top down to the lowest octet the call dirtied.
+- **size**: of the outermost clearing, the one of the probed entry point; **top**: where it would have begun; **margin**:
+  `(top + size) / depth`, how far it would have reached over the depth. Under 1.00 the clearing is too small; the size
+  that is needed is `depth - top`.
+- **marks**: clearings the call ran through. More than one (the entry point's own and those of what it calls) gives a
+  `STACKMARK` line for each with its `top`, `size` and `reach`, because the depth is then the depth with ALL of them
+  off: a deep callee that clears behind itself makes the outer margin look worse than it is, and the probe with the
+  clearings on is the judge.
+- A probe that hands its own snapshot to `residueOf` has the name `-`; its own message follows the line.
+
+How it is made, and what it refuses: `-Dburn=off` does not edit a source. build.zig roots every module of the step's
+graph in a copy of its `src/` made by `tools/burnoff.zig` (a Run step with a depfile, in the cache). In the copy each
+clearing routine (a `noinline fn … void` that declares the buffer `var buf: [<size> / @sizeOf(V)]V align(16)`)
+returns at once after writing a 16-octet mark, a magic word and `<size>`, where its buffer would have ended; and
+`stackprobe.clearing_off` is `true`, so `run`, `runWorker` and `residueOf` print instead of judging. The marks' own
+octets are not depth. The copy fails, with the file and the line, on a `burn.zig` that has no such routine, on a
+clearing buffer outside one, and on a volatile store or `secureZero` in a `burn.zig` outside one: a clearing left on
+would give a depth that is wrong and looks right. With `-Dburn=off` only `stackprobe-<m>` and `stackprobe-copies`
+exist; `test`, `test-<m>`, `check-<m>` and the default step fail with a sentence, so no suite runs on sources without
+clearing. Limits: the mark's place is computed from the routine's frame address, a few words off where the compiler
+saves registers before the buffer; a mark a later frame wrote over as a whole is not seen (one overwritten in part is
+counted as `damaged`); x86_64 ReleaseSmall and ReleaseFast only, as the probes themselves.
+
 ## Verify
 
 ```

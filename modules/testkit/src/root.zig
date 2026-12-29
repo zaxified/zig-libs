@@ -64,6 +64,7 @@ test {
     _ = @import("golden.zig");
     _ = @import("snapshot.zig");
     _ = stackprobe;
+    _ = @import("burnoff.zig");
     _ = guard;
     _ = child;
     _ = @import("shrink.zig");

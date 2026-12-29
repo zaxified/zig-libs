@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+
+//! `burnoff <src dir> <out dir> <depfile>`: a copy of a module's `src/` with
+//! every stack clearing switched off (`src/burnoff.zig` says what that means
+//! and what is refused). Run by build.zig for `probe-<m> -Dburn=off`, never by
+//! hand: the copy lives in the build cache and the depfile names every file
+//! read, so a changed source makes a new copy.
+//!
+//! Test files (`*_test.zig`) and everything that is not Zig are copied as they
+//! are. Any refusal ends the run with the file, the line and exit code 1; no
+//! file is ever passed through because the rewrite did not understand it.
+
+const std = @import("std");
+const burnoff = @import("burnoff");
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var args = try init.minimal.args.iterateAllocator(gpa);
+    defer args.deinit();
+    _ = args.skip();
+    const src_path = args.next() orelse return usage();
+    const out_path = args.next() orelse return usage();
+    const dep_path = args.next() orelse return usage();
+    if (args.next() != null) return usage();
+
+    const cwd = std.Io.Dir.cwd();
+    var src = try cwd.openDir(io, src_path, .{ .iterate = true });
+    defer src.close(io);
+    try cwd.createDirPath(io, out_path);
+    var out = try cwd.openDir(io, out_path, .{});
+    defer out.close(io);
+
+    var deps: std.ArrayList(u8) = .empty;
+    defer deps.deinit(gpa);
+    try deps.print(gpa, "{s}:", .{out_path});
+
+    var done: std.ArrayList(u8) = .empty;
+    defer done.deinit(gpa);
+    var routines: usize = 0;
+    var burn_files: usize = 0;
+    var walker = try src.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        switch (e.kind) {
+            .directory => {
+                try out.createDirPath(io, e.path);
+                continue;
+            },
+            .file => {},
+            else => {
+                std.debug.print("burnoff: {s}/{s}: neither a file nor a directory\n", .{ src_path, e.path });
+                std.process.exit(1);
+            },
+        }
+        const data = try src.readFileAlloc(io, e.path, gpa, .limited(1 << 30));
+        defer gpa.free(data);
+        try deps.print(gpa, " \\\n  {s}/{s}", .{ src_path, e.path });
+        if (std.fs.path.dirname(e.path)) |d| try out.createDirPath(io, d);
+
+        const zig_source = std.mem.endsWith(u8, e.basename, ".zig") and !std.mem.endsWith(u8, e.basename, "_test.zig");
+        if (!zig_source) {
+            try out.writeFile(io, .{ .sub_path = e.path, .data = data });
+            continue;
+        }
+        var line: usize = 0;
+        const r = burnoff.rewrite(gpa, e.basename, data, &line) catch |err| {
+            const why = switch (err) {
+                error.NoClearingRoutine => "a burn.zig without a clearing routine of the known form",
+                error.UnknownClearing => "a clearing outside a routine of the known form (it would stay on)",
+                error.SwitchLineChanged => "names clearing_off, but not on the line `pub const clearing_off = false;`",
+                error.OutOfMemory => "out of memory",
+            };
+            std.debug.print("burnoff: {s}/{s}:{d}: {s}\n", .{ src_path, e.path, line, why });
+            std.process.exit(1);
+        };
+        defer gpa.free(r.text);
+        routines += r.routines;
+        if (std.mem.eql(u8, e.basename, "burn.zig")) burn_files += 1;
+        if (r.routines != 0 or r.switched) try done.print(gpa, "{s}/{s}\t{d}\t{s}\n", .{ src_path, e.path, r.routines, if (r.switched) "clearing_off = true" else "" });
+        try out.writeFile(io, .{ .sub_path = e.path, .data = r.text });
+    }
+    try deps.append(gpa, '\n');
+    try cwd.writeFile(io, .{ .sub_path = dep_path, .data = deps.items });
+
+    // What was done, beside the copy: one line for the directory (the number
+    // of `burn.zig` files and of clearing routines switched off), then one per
+    // file that was changed.
+    var head: [1024]u8 = undefined;
+    const first = try std.mem.print(&head, "{s}\t{d} burn.zig\t{d} clearing routines off\n", .{ src_path, burn_files, routines });
+    try done.insertSlice(gpa, 0, first);
+    try out.writeFile(io, .{ .sub_path = summary_name, .data = done.items });
+}
+
+/// The summary written into the copy. No module has a source of this name.
+const summary_name = "BURNOFF.tsv";
+
+fn usage() void {
+    std.debug.print("usage: burnoff <src dir> <out dir> <depfile>\n", .{});
+    std.process.exit(2);
+}

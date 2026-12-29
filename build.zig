@@ -760,6 +760,31 @@ pub fn build(b: *std.Build) void {
     // fingerprint-exempt: end
     zl_options_mod = zl_options.createModule();
 
+    // `stackprobe-<m>` — the module's dead-stack probes alone (the tests named
+    // STACKPROBE), run every time. They judge only in ReleaseSmall and
+    // ReleaseFast: `zig build stackprobe-jwt -Doptimize=ReleaseSmall`.
+    //
+    // `-Dburn=off` — the same step over sources in which no stack clearing
+    // clears: how deep each probed call dirties the stack, one `STACKDEPTH`
+    // line per probe (module, probe, depth, size of its clearing, margin; see
+    // `testkit/src/stackprobe.zig`). A clearing's size is then arithmetic
+    // instead of one mutant build per size. The sources are not edited: each
+    // module of the step's graph is built from a copy of its `src/` in the
+    // cache, made by `testkit/tools/burnoff.zig`, which fails the build on a
+    // clearing it does not know how to switch off. Nothing else exists in
+    // such a configuration (see `stackprobesWithoutClearing`): no suite can
+    // run green on sources without clearing.
+    const burn = b.option(
+        enum { on, off },
+        "burn",
+        "Stack clearings: on (default) | off (only stackprobe-<m>: prints the depth each probed call dirties)",
+    ) orelse .on;
+    const probe_filters: []const []const u8 = if (test_filters.len != 0) test_filters else &.{"STACKPROBE"};
+    if (burn == .off) {
+        stackprobesWithoutClearing(b, target, optimize, heavy_optimize, use_llvm, probe_filters, test_step);
+        return;
+    }
+
     // Gate for the "a body nothing references is never analysed" class — see
     // the `force_mod` block in pass 2 for what it compiles and why.
     const check_pubfn_reach = b.step("check-pubfn-reach", "Analyse every non-generic public declaration, including the ones no test reaches");
@@ -908,6 +933,40 @@ pub fn build(b: *std.Build) void {
         // Per-module test step: `zig build test-<name>`.
         const one = b.step(b.fmt("test-{s}", .{m.name}), b.fmt("Test the {s} module", .{m.name}));
         for (runs) |run| one.dependOn(&run.step);
+
+        // `stackprobe-<name>`: see `-Dburn` above. The same program as
+        // `test-<name>` with the tests cut down to the probes; a root that
+        // holds only `stackprobe_test.zig` was measured and compiles no
+        // faster, because the probe file imports the module's root and with
+        // it every unnamed test block (quic and tlsserver, 2026-12-29).
+        {
+            // TEMP-EXPERIMENT begin
+            const probe_root = if (b.option([]const u8, b.fmt("own-root-{s}", .{m.name}), "TEMP")) |own| blk: {
+                const t = b.createModule(.{
+                    .root_source_file = b.path(b.fmt("modules/{s}/src/{s}", .{ m.name, own })),
+                    .target = target,
+                    .optimize = if (m.heavy) heavy_optimize else optimize,
+                });
+                t.addImport("zl_options", zl_options_mod);
+                for (m.deps) |dep| t.addImport(dep, mods.get(dep).?);
+                for (m.test_deps) |dep| t.addImport(dep, mods.get(dep).?);
+                break :blk t;
+            } else test_root;
+            // TEMP-EXPERIMENT end
+            const probe_tests = b.addTest(.{
+                .name = m.name,
+                .root_module = probe_root,
+                .use_llvm = use_llvm,
+                .filters = probe_filters,
+            });
+            const probe_run = b.addRunArtifact(probe_tests);
+            probe_run.has_side_effects = true;
+            b.step(b.fmt("stackprobe-build-{s}", .{m.name}), "TEMP").dependOn(&probe_tests.step); // TEMP-EXPERIMENT
+            b.step(
+                b.fmt("stackprobe-{s}", .{m.name}),
+                b.fmt("Run the dead-stack probes of {s} (ReleaseSmall or ReleaseFast; -Dburn=off prints depths)", .{m.name}),
+            ).dependOn(&probe_run.step);
+        }
 
         // ⭐ INTEROP PROGRAMS LIVE OUTSIDE THE MODULE, AND OUTSIDE ITS TESTS.
         //
@@ -2422,6 +2481,99 @@ fn moduleHasInterop(b: *std.Build, name: []const u8) bool {
 
 /// A ReleaseFast copy of module `name` with its dependency closure, memoised
 /// in `fast` -- what a bench program links, whatever -Doptimize says.
+/// The whole configuration of `-Dburn=off`: `stackprobe-<m>` for every module,
+/// over a module graph of its own in which every module is rooted in a copy of
+/// its `src/` with the stack clearings switched off. The copies are outputs of
+/// Run steps (`burnoff <src> <out> <depfile>`), so only the modules a requested
+/// step reaches are copied, the copies live in the cache, and a changed source
+/// file makes a new one.
+///
+/// Every other step is left out on purpose. `test`, `test-<m>`, `check-<m>`
+/// and the default step exist only to say why; a gate or any other step is
+/// unknown to such a configuration.
+fn stackprobesWithoutClearing(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    heavy_optimize: std.builtin.OptimizeMode,
+    use_llvm: ?bool,
+    filters: []const []const u8,
+    test_step: *std.Build.Step,
+) void {
+    const refusal = "-Dburn=off builds sources without stack clearing: only stackprobe-<module> may be built with it";
+    const refuse = &b.addFail(refusal).step;
+    b.getInstallStep().dependOn(refuse);
+    test_step.dependOn(refuse);
+
+    // The tool in the mode the gate tool has: ReleaseSafe, Debug under `-Dselfhosted`.
+    const tool_optimize: std.builtin.OptimizeMode = if (use_llvm == null) .debug else .safe;
+    const logic = b.createModule(.{
+        .root_source_file = b.path("modules/testkit/src/burnoff.zig"),
+        .target = b.graph.host,
+        .optimize = tool_optimize,
+    });
+    const tool_root = b.createModule(.{
+        .root_source_file = b.path("modules/testkit/tools/burnoff.zig"),
+        .target = b.graph.host,
+        .optimize = tool_optimize,
+    });
+    tool_root.addImport("burnoff", logic);
+    const tool = b.addExecutable(.{ .name = "burnoff", .root_module = tool_root, .use_llvm = use_llvm });
+
+    // `stackprobe-copies`: the copy of every module, nothing compiled from
+    // them. It fails on the first clearing the tool cannot switch off, so a
+    // new form of clearing is found here and not in the middle of a probe run.
+    const copies = b.step("stackprobe-copies", "Copy every module's sources with the clearings off (fails on a clearing of an unknown form)");
+
+    var roots = std.StringHashMap(std.Build.LazyPath).init(b.allocator);
+    var mods = std.StringHashMap(*std.Build.Module).init(b.allocator);
+    for (module_list) |m| {
+        const copy = b.addRunArtifact(tool);
+        copy.setName(b.fmt("burnoff {s}", .{m.name}));
+        copy.addDirectoryArg(b.path(b.fmt("modules/{s}/src", .{m.name})));
+        const src = copy.addOutputDirectoryArg("src");
+        _ = copy.addDepFileOutputArg("src.d");
+        copies.dependOn(&copy.step);
+        const root = src.path(b, "root.zig");
+        roots.put(m.name, root) catch @panic("OOM");
+        const mod = b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = if (m.heavy) heavy_optimize else optimize,
+        });
+        mod.addImport("zl_options", zl_options_mod);
+        mods.put(m.name, mod) catch @panic("OOM");
+    }
+    for (module_list) |m| {
+        const mod = mods.get(m.name).?;
+        for (m.deps) |dep| mod.addImport(dep, mods.get(dep).?);
+
+        const test_root = b.createModule(.{
+            .root_source_file = roots.get(m.name).?,
+            .target = target,
+            .optimize = if (m.heavy) heavy_optimize else optimize,
+        });
+        test_root.addImport("zl_options", zl_options_mod);
+        for (m.deps) |dep| test_root.addImport(dep, mods.get(dep).?);
+        for (m.test_deps) |dep| test_root.addImport(dep, mods.get(dep).?);
+        const probe_tests = b.addTest(.{
+            .name = m.name,
+            .root_module = test_root,
+            .use_llvm = use_llvm,
+            .filters = filters,
+        });
+        const probe_run = b.addRunArtifact(probe_tests);
+        probe_run.has_side_effects = true;
+        b.step(
+            b.fmt("stackprobe-{s}", .{m.name}),
+            b.fmt("Print the depth each probed call of {s} dirties, its stack clearings off", .{m.name}),
+        ).dependOn(&probe_run.step);
+
+        b.step(b.fmt("test-{s}", .{m.name}), "Refused with -Dburn=off").dependOn(refuse);
+        b.step(b.fmt("check-{s}", .{m.name}), "Refused with -Dburn=off").dependOn(refuse);
+    }
+}
+
 fn fastModuleGraph(b: *std.Build, target: std.Build.ResolvedTarget, fast: *std.StringHashMap(*std.Build.Module), name: []const u8) *std.Build.Module {
     if (fast.get(name)) |existing| return existing;
     const entry = for (module_list) |e| {
