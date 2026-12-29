@@ -496,6 +496,7 @@ test "every send errno has its error" {
         .{ .PROTO, error.ProtocolError },
         .{ .NOBUFS, error.SystemResources },
         .{ .NOMEM, error.SystemResources },
+        .{ .OPNOTSUPP, error.HostUnreachable },
         .{ .BADMSG, error.Unexpected },
     }) |case| {
         tx.gso_fault = case[0];
@@ -850,6 +851,8 @@ test "every receive errno of an ICMP report has its error" {
         .{ .ACCES, error.AccessDenied },
         .{ .HOSTUNREACH, error.HostUnreachable },
         .{ .HOSTDOWN, error.HostUnreachable },
+        // ICMP "source route failed" (`icmp_err_convert`, code 5).
+        .{ .OPNOTSUPP, error.HostUnreachable },
         .{ .NETUNREACH, error.NetworkUnreachable },
         .{ .NONET, error.NetworkUnreachable },
         .{ .MSGSIZE, error.MessageOversize },

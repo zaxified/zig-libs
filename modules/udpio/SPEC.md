@@ -174,8 +174,6 @@ that is not permitted.
 - **One marked message can yield several transmit stamps** (2026-12-27): one that goes as several GSO calls, or
   segment by segment after a refusal, repeats an explicit `TxRequest.id`, and the kernel's count moves by more than
   one. Say so at `TxRequest`, or ask for the stamp on one piece only. Size: S.
-- **`OPNOTSUPP` from an ICMP message is `Unexpected`** (2026-12-28), on a connected socket without `recv_errors`: `drain` and
-  `sendErrno` have no name for it. Size: S.
 
 ## Anchoring
 
