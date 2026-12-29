@@ -311,6 +311,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     var d: Data = try setup(arena, io);
 
+    if (init.environ_map.get("BENCH_SOLO")) |mode| {
+        var solo_buf: [4096]u8 = undefined;
+        var solo_out = std.Io.File.stdout().writerStreaming(io, &solo_buf);
+        try solo(&solo_out.interface, arena, &d, mode, filters);
+        try solo_out.interface.flush();
+        return 0;
+    }
+
     const exe = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = go_dir, .abs = abs });
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
@@ -449,6 +457,195 @@ pub fn main(init: std.process.Init) !u8 {
     try w.print("card: **Performance:** ref {d:.2}–{d:.2}× {s} · fastest {d:.2}× {s} ({s}) (measured <today>)\n", .{ best, worst, ref_card, worst_fast, worst_who, worst_row });
     try w.flush();
     return 0;
+}
+
+// ---- BENCH_SOLO: our side alone ----
+//
+// For a profiler and for the figures the comparison does not print; no
+// foreign program is built or run.
+//   BENCH_SOLO=<n>     each workload the arguments select: one warm-up pass,
+//                      then n timed passes (a fixed amount of work, so
+//                      `perf stat` divides into instructions per operation)
+//   BENCH_SOLO=ratio   hit totals of a read-through trace (a lookup that
+//                      stores on a miss) over a Zipf population, s = 0.8, 1.0
+//                      and 1.2, with a scan mixed in: every fifth operation
+//                      is the next key of a stream that never repeats
+//   BENCH_SOLO=bytes   bytes the cache holds per entry, for 64-byte and
+//                      1 KiB values
+
+fn solo(w: *std.Io.Writer, arena: std.mem.Allocator, d: *Data, mode: []const u8, filters: []const [:0]const u8) !void {
+    if (std.mem.eql(u8, mode, "ratio")) {
+        for ([_]f64{ 0.8, 1.0, 1.2 }) |s| try soloRatio(w, arena, d, s);
+        return;
+    }
+    if (std.mem.eql(u8, mode, "bytes")) {
+        try soloBytes(w, 64);
+        try soloBytes(w, 1024);
+        return;
+    }
+    const passes = try std.fmt.parseInt(usize, mode, 10);
+    for (names, 0..) |name, wi| {
+        if (filters.len > 0) {
+            // The whole name here, so that one row can be measured alone.
+            var hit = false;
+            for (filters) |f| hit = hit or std.mem.eql(u8, name, f);
+            if (!hit) continue;
+        }
+        var sum: u64 = once(d, wi);
+        const t0 = clockNs(d.io);
+        for (0..passes) |_| sum +%= once(d, wi);
+        const t1 = clockNs(d.io);
+        const ops = passes * pass_ops[wi];
+        try w.print("{s:<14} {d:>8.1} ns/op  ({d} ops, count {d})\n", .{ name, @as(f64, @floatFromInt(t1 - t0)) / @as(f64, @floatFromInt(ops)), ops, sum });
+        try w.flush();
+    }
+}
+
+const ratio_ops = 400_000;
+
+/// One trace, replayed on a `Cache` and on the `Sharded` of the comparison.
+fn soloRatio(w: *std.Io.Writer, arena: std.mem.Allocator, d: *Data, s: f64) !void {
+    const cdf = try arena.alloc(f64, zipf_universe);
+    var total: f64 = 0;
+    for (cdf, 0..) |*slot, i| {
+        total += 1.0 / std.math.pow(f64, @floatFromInt(i + 1), s);
+        slot.* = total;
+    }
+    var single = ramcache.Cache.init(std.heap.smp_allocator, .{
+        .max_bytes = 1 << 30,
+        .max_entries = capacity,
+        .hash_key = (keyedhash.Key{ .bytes = "ramcache--bench!".* }).aes(),
+    });
+    defer single.deinit();
+    var sharded = try newCache();
+    defer sharded.deinit();
+    var buf: [value_len]u8 = undefined;
+    var state: u64 = zipf_seed;
+    var scan_next: u64 = 0;
+    var lookups: u64 = 0;
+    var hits_single: u64 = 0;
+    var hits_sharded: u64 = 0;
+    for (0..ratio_ops) |_| {
+        var kb: [24]u8 = undefined;
+        const scan = splitmix(&state) % 5 == 0;
+        const k: []const u8 = if (scan) blk: {
+            scan_next += 1;
+            break :blk std.mem.print(&kb, "s{d}", .{scan_next}) catch unreachable;
+        } else blk: {
+            const u = @as(f64, @floatFromInt(splitmix(&state) >> 11)) * 0x1p-53 * total;
+            var lo: usize = 0;
+            var hi: usize = zipf_universe - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (cdf[mid] < u) lo = mid + 1 else hi = mid;
+            }
+            break :blk d.zipf_keys[lo];
+        };
+        if (!scan) lookups += 1;
+        if (single.get(k, 0, 0) != null) {
+            hits_single += @intFromBool(!scan);
+        } else single.put(k, &d.value, 0, 0, 0);
+        switch (sharded.getBuf(k, 0, 0, &buf)) {
+            .ok => hits_sharded += @intFromBool(!scan),
+            .miss => sharded.put(k, &d.value, 0, 0, 0),
+            .buffer_too_small => unreachable,
+        }
+    }
+    const of: f64 = @floatFromInt(lookups);
+    try w.print("zipf s={d:.1} + 20 % scan, {d} lookups of the population: Cache {d} hits ({d:.2} %), Sharded {d} hits ({d:.2} %)\n", .{
+        s,
+        lookups,
+        hits_single,
+        100.0 * @as(f64, @floatFromInt(hits_single)) / of,
+        hits_sharded,
+        100.0 * @as(f64, @floatFromInt(hits_sharded)) / of,
+    });
+    try w.flush();
+}
+
+/// Live bytes by request and by the size class a power-of-two allocator
+/// (`std.heap.smp_allocator`) rounds them to; `tables` are the allocations
+/// of 8 KiB and more (the index, the frequency sketch), the rest is per entry.
+const Counting = struct {
+    inner: std.mem.Allocator,
+    live: usize = 0,
+    live_class: usize = 0,
+    live_allocs: usize = 0,
+    tables: usize = 0,
+
+    const table_min = 8 << 10;
+
+    fn class(len: usize, a: std.mem.Alignment) usize {
+        const n = @max(len, a.toByteUnits(), @sizeOf(usize));
+        return if (n <= 32 << 10) std.math.ceilPowerOfTwoAssert(usize, n) else std.mem.alignForward(usize, n, 4096);
+    }
+    fn note(self: *Counting, len: usize, a: std.mem.Alignment, sign: enum { add, sub }) void {
+        if (len >= table_min) {
+            if (sign == .add) self.tables += len else self.tables -= len;
+            return;
+        }
+        if (sign == .add) {
+            self.live += len;
+            self.live_class += class(len, a);
+            self.live_allocs += 1;
+        } else {
+            self.live -= len;
+            self.live_class -= class(len, a);
+            self.live_allocs -= 1;
+        }
+    }
+    fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.inner.rawAlloc(len, a, ra) orelse return null;
+        self.note(len, a, .add);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!self.inner.rawResize(mem, a, new_len, ra)) return false;
+        self.note(mem.len, a, .sub);
+        self.note(new_len, a, .add);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.inner.rawRemap(mem, a, new_len, ra) orelse return null;
+        self.note(mem.len, a, .sub);
+        self.note(new_len, a, .add);
+        return p;
+    }
+    fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.note(mem.len, a, .sub);
+        self.inner.rawFree(mem, a, ra);
+    }
+};
+
+fn soloBytes(w: *std.Io.Writer, len: usize) !void {
+    var counting: Counting = .{ .inner = std.heap.smp_allocator };
+    var c = ramcache.Cache.init(counting.allocator(), .{ .max_bytes = 1 << 30, .max_entries = capacity });
+    defer c.deinit();
+    const value = try std.heap.smp_allocator.alloc(u8, len);
+    defer std.heap.smp_allocator.free(value);
+    @memset(value, 'v');
+    for (0..capacity) |i| {
+        var kb: [24]u8 = undefined;
+        c.put(std.mem.print(&kb, "k{d}", .{i}) catch unreachable, value, 0, 0, 0);
+    }
+    const n: f64 = @floatFromInt(c.stats.entries);
+    try w.print("{d}-byte values, {d} entries, keys k0..k{d}: {d:.1} bytes per entry requested, {d:.1} in power-of-two size classes, {d:.2} allocations per entry; tables (index, sketch) {d:.1} bytes per entry\n", .{
+        len,
+        c.stats.entries,
+        capacity - 1,
+        @as(f64, @floatFromInt(counting.live)) / n,
+        @as(f64, @floatFromInt(counting.live_class)) / n,
+        @as(f64, @floatFromInt(counting.live_allocs)) / n,
+        @as(f64, @floatFromInt(counting.tables)) / n,
+    });
+    try w.flush();
 }
 
 /// The field: otter (the Go reference program) and the Rust caches.
