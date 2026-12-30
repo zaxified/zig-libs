@@ -131,6 +131,17 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
         if (window < 2 * @as(u64, p.max_datagram) or window > @import("congestion.zig").max_window) return error.WindowOutOfRange;
         if (p.pacer.tokens > p.pacer.capacity) return error.PacerOverfull;
     }
+    // A BBR path that has sent has the model of its place, and its window is the model's.
+    for (both, r.models, in_flight) |maybe, model, n| {
+        const p = maybe orelse continue;
+        switch (p.congestion) {
+            .bbr => |*b| if (b.model) |m| {
+                if (m != model) return error.ModelOfAnotherPath;
+                if (m.window != b.window) return error.WindowNotTheModels;
+            } else if (n != 0) return error.InFlightWithoutModel,
+            else => {},
+        }
+    }
     // Nothing in flight: no acknowledgment will come, so the sender must not wait for one.
     for (both) |maybe| {
         const p = maybe orelse continue;

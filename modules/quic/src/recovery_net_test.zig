@@ -476,6 +476,83 @@ test "bottleneck: two flows share within a factor of two, also when one comes la
     }
 }
 
+test "bottleneck: BBR fills the link, keeps the queue short however long it may get, and holds on where loss is not congestion" {
+    // Measured 2026-12-30, BBR and beside it CUBIC on the same link, percent of the link and the mean length of
+    // the queue in packets:
+    //   queue of one BDP        98 % and 5      100 % and 31
+    //   a quarter BDP           98 % and 1       95 % and 4     (219 and 41 packets dropped, of some 30,000)
+    //   ten BDP                 98 % and 5      100 % and 350   (none and 87 dropped)
+    //   CE marks from 20 on     98 % and 3       99 % and 11
+    //   one BDP, 0.1 % lost     96 %             92 %
+    //   one BDP, 1 % lost       82 %             27 %
+    //   one BDP, 2 % lost       54 %             19 %
+    //   one BDP, 5 % lost       30 %             10 %
+    // From 2 % on loss is what BBR takes for too much in flight, which is where it gives way.
+    const Case = struct { name: []const u8, l: net.Link, least: u64, queue: u64 = 10, dropped_pm: u64 = 2 };
+    for ([_]Case{
+        .{ .name = "bbr, queue of one BDP", .l = .{ .queue_limit = 42 }, .least = 95 },
+        .{ .name = "bbr, queue of a quarter BDP", .l = .{ .queue_limit = 10 }, .least = 95, .dropped_pm = 10 },
+        .{ .name = "bbr, queue of ten BDP", .l = .{ .queue_limit = 420 }, .least = 95, .dropped_pm = 0 },
+        .{ .name = "bbr, marks", .l = .{ .queue_limit = 1_000_000, .mark_at = 20 }, .least = 95, .dropped_pm = 0 },
+        .{ .name = "bbr, one BDP, 0.1 % loss", .l = .{ .queue_limit = 42, .loss_pm = 1 }, .least = 92 },
+        .{ .name = "bbr, one BDP, 1 % loss", .l = .{ .queue_limit = 42, .loss_pm = 10 }, .least = 75 },
+        .{ .name = "bbr, one BDP, 2 % loss", .l = .{ .queue_limit = 42, .loss_pm = 20 }, .least = 45 },
+        .{ .name = "bbr, one BDP, 5 % loss", .l = .{ .queue_limit = 42, .loss_pm = 50 }, .least = 22 },
+    }) |c| {
+        const profile = link(c.l);
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{.bbr}, .seconds = 30, .measure_from_us = 2 * sec });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        try testing.expect(w.utilization(0) >= c.least);
+        try testing.expect(w.queue_sum / w.queue_seen <= c.queue);
+        try testing.expect(w.n.stats.drops(.queue) * 1000 <= w.flows[0].ends[0].l.fates.items.len * c.dropped_pm);
+        try testing.expectEqual(@as(usize, 0), w.spurious(0));
+        const m = w.flows[0].ends[0].r.path().congestion.bbr.model.?;
+        errdefer std.debug.print("{s}: {d} % of the link, rate {d}, round trip {d} us, {t}\n", .{ c.name, w.utilization(0), m.max_bw, m.min_rtt / 1000, m.state });
+        try testing.expect(m.full_bw_reached);
+        // The model has the round trip of the link: 40 ms, and the time of one packet on it.
+        try testing.expect(m.min_rtt >= 40 * ms and m.min_rtt < 45 * ms);
+        // And its rate, where loss leaves the samples whole (at 1 % lost it has 92 % of it).
+        if (c.l.loss_pm <= 1) try testing.expect(m.max_bw >= 1_250_000 * 95 / 100 and m.max_bw <= 1_250_000 * 102 / 100);
+    }
+}
+
+test "bottleneck: two BBR flows share evenly, also when one comes later; beside CUBIC neither starves" {
+    // Measured 2026-12-30 (two runs each, a queue of one BDP unless said): BBR and BBR 49 and 50 %, 49 and 49 %;
+    // the second one ten seconds late 49 and 49 %, 50 and 48 %; BBR and CUBIC 69 and 30 %, 65 and 33 %; CUBIC and
+    // a BBR ten seconds late 31 and 68 %, 29 and 70 %; with a queue of ten BDP 52 and 47 %, 56 and 43 %; with a
+    // quarter BDP 53 and 44 %, 63 and 35 %. BBR takes the larger share where the queue is about one BDP: CUBIC
+    // backs off at each overflow, BBR at none of them.
+    const Case = struct { a: congestion.Algorithm, b: congestion.Algorithm, late: u64, queue: u32 = 42, within: u64 };
+    for ([_]Case{
+        .{ .a = .bbr, .b = .bbr, .late = 0, .within = 125 },
+        .{ .a = .bbr, .b = .bbr, .late = 10, .within = 125 },
+        .{ .a = .bbr, .b = .cubic, .late = 0, .within = 300 },
+        .{ .a = .cubic, .b = .bbr, .late = 10, .within = 300 },
+        .{ .a = .bbr, .b = .cubic, .late = 0, .queue = 420, .within = 150 },
+        .{ .a = .bbr, .b = .cubic, .late = 0, .queue = 10, .within = 175 },
+    }) |c| {
+        var shares: [2]u64 = .{ 0, 0 };
+        // A single run can lock two deterministic flows into step.
+        for (0..2) |i| {
+            const profile = link(.{ .queue_limit = c.queue, .jitter_us = 200 * (i + 1) });
+            const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{ c.a, c.b }, .second_starts_us = c.late * sec, .seconds = 45, .measure_from_us = 20 * sec, .seed = i + 1 });
+            defer w.deinit();
+            try w.run();
+            w.say("two flows, bbr");
+            const x = w.utilization(0);
+            const y = w.utilization(1);
+            try testing.expect(x + y >= 90);
+            shares[0] += x;
+            shares[1] += y;
+        }
+        errdefer std.debug.print("{t} and {t}, {d} s apart, queue {d}: {any}\n", .{ c.a, c.b, c.late, c.queue, shares });
+        // `within`: the larger share in percent of the smaller.
+        try testing.expect(shares[0] * 100 <= shares[1] * c.within and shares[1] * 100 <= shares[0] * c.within);
+    }
+}
+
 test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
     // 5243 packets in flight on 100 ms: 500 Mbit/s. No queue; the controller is held at the window,
     // which no real one would keep at such a loss, so that every bound sees the worst.

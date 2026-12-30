@@ -49,7 +49,7 @@ the project's public reputation, not read or measured.
 | connection IDs of the caller's format, for a load balancer that routes by them (QUIC-LB): ngtcp2 `get_new_connection_id`, quinn `ConnectionIdGenerator`, quic-go `ConnectionIDGenerator` | done: `endpoint.Config.cid_generator` (section "Connection IDs of the caller"); the layout and its encryption are the caller's |
 | keying material exporter (RFC 5705) of a connection: quinn `export_keying_material`; `tlsclient.quic` and `tlsserver` have the call, `Connection` does not reach it | missing, nobody would (S, both) |
 | `preferred_address`: parsed (`transport_params.zig:100`), never offered, not acted on. No stack offers it without being configured *(verified)* | missing, nobody would |
-| BBR. **Not the default anywhere checked**: ngtcp2 CUBIC (`ngtcp2_settings.c:47`), quinn CUBIC, quiche CUBIC, nginx CUBIC only, curl keeps ngtcp2's, quic-go NewReno and has no BBR *(all verified)*; msquic and s2n-quic CUBIC *(inferred)* | missing, nobody would |
+| BBR. **Not the default anywhere checked**: ngtcp2 CUBIC (`ngtcp2_settings.c:47`), quinn CUBIC, quiche CUBIC, nginx CUBIC only, curl keeps ngtcp2's, quic-go NewReno and has no BBR *(all verified)*; msquic and s2n-quic CUBIC *(inferred)* | done, off by default: `Config.algorithm = .bbr`, version 3 as ngtcp2 has it (section "BBR") |
 | ACK_FREQUENCY (draft): quinn sends `min_ack_delay` by default and asks for nothing unless configured; ngtcp2 has none *(verified)* | done, as quinn: `min_ack_delay` is sent by default and a peer's frames are obeyed; nothing is asked unless `Config.ack_frequency.ask_packets` is set (section "How often packets are acknowledged"). The codepoints are those of draft 14; which draft quinn speaks was not checked |
 | multipath: none of ngtcp2, quinn, quiche, quic-go in these versions *(verified by search)* | nobody does |
 | reliable stream reset (quic-go, off by default; for WebTransport drafts) | missing, nobody would |
@@ -380,7 +380,7 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 
 **Shape.**
 
-- **Sent packets: a ring in ascending order**, 32 octets each, the number in the entry. Only packets in flight
+- **Sent packets: a ring in ascending order**, 32 octets each (72 with BBR, → *BBR*), the number in the entry. Only packets in flight
   have a place: those with nothing but an ACK, and numbers left out, take none, so one old packet cannot hold a
   table of ACKs open. The ring doubles, and halves its way back when an eighth of it is in use.
 - **Work of an ACK:** two binary searches per range (over as many places as numbers are missing) plus what is
@@ -410,9 +410,9 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 - **An ACK is refused before it is used.** All ranges are checked first, so a `ProtocolViolation` changed nothing.
   An `OutOfMemory` of the handler is reported after everything was done and told.
 
-`@sizeOf(Recovery(u64))` is about 2.8 KiB (2,872 octets), 1 KiB of it the bitmap, 336 what recognising a spurious
+`@sizeOf(Recovery(u64))` is about 2.8 KiB (2,888 octets), 1 KiB of it the bitmap, 336 what recognising a spurious
 loss takes. The ring comes on top, 32 octets per packet in
-flight, 256 octets at least.
+flight, 256 octets at least; with BBR 72 octets per packet and the model of 512.
 
 **Constants.**
 
@@ -578,9 +578,61 @@ its reduction taken back): the clock of that path waits 14/8 and 12/8 of the rou
 Two flows of one kind share within a factor of 1.4, also when one comes 10 s later; CUBIC beside NewReno takes
 about 57 %.
 
-**What BBR would need.** Three more fields per packet (octets delivered and when, first send of the sample: 16 to 24
-octets, so the entry grows to 56), a rate sampler fed from `ackReceived`, a pacing rate that comes from the
-controller instead of window / RTT, and a third arm of `congestion.Controller`. The calls stay.
+**BBR** (version 3, draft-ietf-ccwg-bbr; `Config.algorithm = .bbr`, off by default). The third arm of
+`congestion.Controller`. `congestion_bbr.zig` is the model and `delivery_rate.zig` its samples, both ported from
+ngtcp2 v1.27.0 (MIT, see NOTICE) so that the two can be compared sample by sample; what ties them to a connection is
+written here:
+
+- **The model is a separate piece of memory**, 512 octets, that only a path running BBR has. The arm itself is a
+  window and a pointer (16 octets), so a connection with CUBIC grew by 16 octets (the `models` of `Recovery`). The
+  model comes with the first packet sent (`packetSent` returns `OutOfMemory` and has changed nothing if there is
+  none), is begun anew in place when another path takes its index or a Retry starts the connection again, and is
+  freed with the connection. One model serves all three packet number spaces.
+- **A packet in flight is 72 octets instead of 32**: the 40 octets of its `delivery_rate.Snapshot` (what was
+  delivered and when, at the moment it left) lie behind the entries of `SentPackets` in the same allocation, and
+  only when the controller samples (`sampled`).
+- **The pacing rate is the controller's** (`Controller.pacingRate` → `Pacer.setRate`) instead of window / round
+  trip. The bucket stays this module's (ten datagrams), not BBR's send quantum.
+- **Out of data.** A rate measured while the application had nothing to send says nothing about the path.
+  `connection_send.datagram` calls `Recovery.outOfData` when no level has anything left, and the sampler marks the
+  samples up to the packets in flight as limited by the application; only when neither the window nor the pacer
+  holds the sender back, so a sender that is held back is never taken for an idle one.
+- **Loss** reaches the model per packet (`onPacketLost`), a recovery period begins as for the others, and a loss
+  that turns out to be none gives back the window and the model's bounds (`undo`). Persistent congestion leaves
+  what is in flight and one datagram, no less than four.
+- **CE marks begin no recovery period.** They lower what may be in flight to 70 % of the window before the frame,
+  once per round trip (`Path.markEvent` → `Bbr.onMark`). ngtcp2 does the same; the draft's DCTCP-style reaction to
+  the share of marked packets is not in it and not here.
+- **The waits between probes are random** (2 to 3 s), from a PCG32 seeded with SipHash of the path's index and the
+  time under the seed of the recovery: flows that probed at the same moment would take each other's probes for the
+  path. Not a secret.
+
+On the simulated bottleneck (10 Mbit/s, 40 ms, 30 s; share of the link, mean queue in packets, packets dropped):
+
+| | BBR | CUBIC |
+|---|--:|--:|
+| queue of one bandwidth delay product | 98 %, 5, 15 | 100 %, 31, 131 |
+| a quarter of it | 98 %, 1, 219 | 95 %, 4, 41 |
+| ten products | 98 %, 5, 0 | 100 %, 350, 87 |
+| CE marks from 20 packets on, endless queue | 98 %, 3 | 99 %, 11 |
+| one product, 0.1 % random loss | 96 % | 92 % |
+| one product, 1 % random loss | 82 % | 27 % |
+| one product, 2 % random loss | 54 % | 19 % |
+| one product, 5 % random loss | 30 % | 10 % |
+
+Two BBR flows share 49 to 50 % each, also when one comes 10 s later (48 to 50 %). Beside CUBIC at a queue of one
+product BBR takes 65 to 70 %, whichever came first; at ten products 52 to 56 %; at a quarter 53 to 63 %. That
+and the drops at a short queue (Startup overflows it before the model knows the rate) are why it is not the
+default.
+
+`congestion_bbr_vectors_test` holds the model against ngtcp2 on seven scripted links (steady, a short queue, a
+rate that falls, one that rises, a pause of the application, drops, marks; `tools/ngtcp2-bbr` writes
+`src/bbr_vectors.zig`): 693 samples, every one in ngtcp2's state, 675 with its window and its pacing rate to the
+octet and 18 under 0.01 % off (the two keep the rate in different units, so the last digits of a send time
+differ); the bound is 0.1 %. `congestion_bbr_test` is the model on a scripted link, state by state;
+`recovery_bbr_test` the model inside `Recovery` (memory, paths, Retry, loss, undo, marks, the pause); two tests of
+`recovery_net_test` hold the table above within bounds; both fuzz harnesses choose BBR a third of the time, and
+`recovery_check` holds after every step that a path's window is its model's and its model its own.
 
 **Verification of this part.** `recovery_oracle_test` carries the pseudo-code of RFC 9002 appendices A and B as a
 second, naive implementation and compares after each of 1200 steps of 300 random traces, with the differences above
@@ -864,10 +916,10 @@ connections of an endpoint and are not in the numbers.
 
 | | Octets | Of these |
 |---|--:|---|
-| idle, client | 8,667 | the object 8,112; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
-| idle, server | 8,516 | the same without a certificate |
+| idle, client | 8,683 | the object 8,128; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
+| idle, server | 8,532 | the same without a certificate |
 | **bound held by a test** | **8,704** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
-| server, half open | 34,247 | TLS: joiner 9,220, flight 3,859, object 3,360; the object 8,112; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 296 |
+| server, half open | 34,263 | TLS: joiner 9,220, flight 3,859, object 3,360; the object 8,128; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 296 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
 | server, before the first octet | 28 KB | |
@@ -1886,7 +1938,13 @@ not change.
   since 2026-12-30.) Also not taken back: a collapse after which a packet sent before it is given up, which is a
   reduction of its own by RFC 9002 B.8 and ends the slow start that had just begun; treating such a packet as
   part of the collapse would cure both.
-- **BBR** — see *What BBR would need*.
+- **BBR** — done 2026-12-30 (→ *BBR*), not the default. What is left, none of it begun: (a) it was measured on
+  simulated links only; no run against a real network or beside another stack's BBR. (b) Beside CUBIC at a queue
+  of one bandwidth delay product it takes 65 to 70 % of the link, and its Startup drops 219 packets in 30 s at a
+  queue of a quarter (CUBIC 41); both are BBR version 3 as ngtcp2 has it, and a change would leave the oracle.
+  (c) The pacer's bucket is ten datagrams whatever the rate; BBR's send quantum (smaller at low rates) is not
+  used. (d) CE marks are a bound of 70 % once per round trip, as in ngtcp2; the reaction to the share of marked
+  packets (DCTCP style, for L4S) is not there.
 - **ACK_FREQUENCY** (draft 14) — done 2026-12-30 (→ *How often packets are acknowledged*). What is left, none of
   it begun: (a) a shorter delay is never asked, though on a path of a few milliseconds the peer's 25 ms are many
   round trips; it needs §7 of the draft (the probe timeout takes the larger of the delay in use and the one in

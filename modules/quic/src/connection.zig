@@ -400,8 +400,11 @@ pub const Info = struct {
     congestion_window: u64,
     /// Octets sent and neither acknowledged nor given up.
     bytes_in_flight: u64,
-    /// In octets; null while there is none, which is before the first congestion.
+    /// In octets; null while there is none, which is before the first congestion, and with BBR always.
     slow_start_threshold: ?u64,
+    /// Octets per second that the path was seen to deliver. Only BBR measures it: null with the other
+    /// controllers, and until something was acknowledged.
+    delivery_rate: ?u64 = null,
     /// The largest UDP payload sent on this path now (RFC 9000 §14).
     max_datagram: u16,
     /// The counters of the whole connection, all paths.
@@ -1671,6 +1674,7 @@ pub const Connection = struct {
             .congestion_window = p.congestion.window(),
             .bytes_in_flight = p.in_flight,
             .slow_start_threshold = if (threshold == congestion.no_threshold) null else threshold,
+            .delivery_rate = p.congestion.deliveryRate(),
             .max_datagram = c.max_datagram,
             .stats = c.stats,
         };

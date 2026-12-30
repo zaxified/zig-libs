@@ -25,7 +25,7 @@ the caller's, or that of a driver.
 | `quic.qlog` | what a connection does, as events for a sink or a qlog file |
 | `quic.recv_buffer`, `quic.send_buffer`, `quic.flow`, `quic.pool` | the parts of the stream layer; `recv_buffer` also serves CRYPTO data |
 | `quic.recovery` | loss detection, probe timeouts, congestion control, pacing and ECN validation of a connection (RFC 9002), without I/O or a clock |
-| `quic.congestion` | the controllers it uses: NewReno, CUBIC with HyStart++ |
+| `quic.congestion` | the controllers it uses: NewReno, CUBIC with HyStart++, BBR version 3 |
 | `quic.ack_tracker` | duplicates, and the ACK frame for what was received |
 | `StreamId`, `Side`, `Dir`, `Ecn`, `Cid`, `TransportError`, `Instant`, `Address` | the shared types |
 
@@ -243,6 +243,29 @@ The file is `qlog_version` 0.3 as JSON text sequences, which [qvis](https://qvis
 No event holds a key, a token, a reset token or an octet of a stream, CRYPTO or datagram. Frames are told up to 32 a packet.
 The sink is called from inside the connection and must not call it back. Off (null) costs a branch.
 
+## The congestion controller
+
+```zig
+var config: quic.connection.Config = .{ .algorithm = .bbr }; // .cubic is the default; .new_reno
+```
+
+CUBIC fills the queue of the bottleneck until a packet is dropped. BBR (version 3, draft-ietf-ccwg-bbr) measures how
+fast the path delivers and paces at that rate, so the queue stays short and a loss that is not congestion costs
+little. On a simulated link of 10 Mbit/s and 40 ms, 30 s each:
+
+| Link | BBR | CUBIC |
+|---|---|---|
+| queue of ten round trips | 98 % of the link, 5 packets queued on average | 100 %, 350 queued |
+| queue of one round trip | 98 %, 5 queued | 100 %, 31 queued |
+| queue of a quarter round trip | 98 %, 219 packets dropped | 95 %, 41 dropped |
+| 1 % of packets lost at random | 82 % | 27 % |
+
+Choose it for a path that loses without being full (radio, a tunnel over one) or one with a deep queue where delay
+matters. It is not the default: beside a CUBIC flow at a queue of one round trip it takes about two thirds of the
+link, its first second overflows a short queue, and it was measured on simulated links only. It costs 512 octets a
+path from the first packet sent and 72 octets instead of 32 for a packet in flight. `Info.delivery_rate` is the rate
+it measured.
+
 ## Statistics of a connection
 
 ```zig
@@ -405,9 +428,11 @@ up to 7/8 of a round trip later than the RFC's constants would find it.
 connections over the simulated networks. `zig build interop-quic` runs both sides against quic-go over UDP
 (`tools/quicgo-peer`, needs Go and quic-go in the module cache). `tools/quicgo-vectors` rewrites
 `src/quicgo_vectors.zig` (needs Go and quic-go in the module cache); `tools/ngtcp2-cubic` prints the
-window curves of `src/cubic_vectors.zig` (needs a C compiler and an ngtcp2 checkout); `tools/bench.zig` is
+window curves of `src/cubic_vectors.zig` and `tools/ngtcp2-bbr` the states, windows and rates of
+`src/bbr_vectors.zig` (both need a C compiler and an ngtcp2 checkout); `tools/bench.zig` is
 `zig build bench-quic`.
 
-Provenance: written from RFC 8999, 9000, 9001, 9002, 9221, 9368, 9369, 9406 and 9438; no third-party source ported.
-quic-go wrote the test vectors and ngtcp2 and quinn-proto are the named references, see
-[`NOTICE`](NOTICE).
+Provenance: written from RFC 8999, 9000, 9001, 9002, 9221, 9368, 9369, 9406 and 9438, except the BBR controller:
+`src/congestion_bbr.zig` and `src/delivery_rate.zig` are source ported from ngtcp2 (MIT; its generator is PCG, MIT),
+whose notices [`NOTICE`](NOTICE) reproduces and which must stay with the module. quic-go and ngtcp2 wrote the test
+vectors, and ngtcp2 and quinn-proto are the named references.

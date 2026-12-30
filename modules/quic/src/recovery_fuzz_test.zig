@@ -342,7 +342,7 @@ fn fuzzRecovery(comptime Source: type, src: *Source, gpa: std.mem.Allocator) !vo
         .r = .init(.{
             .side = if (src.index(2) == 0) .client else .server,
             .seed = seed,
-            .algorithm = if (src.index(2) == 0) .new_reno else .cubic,
+            .algorithm = ([_]@import("congestion.zig").Algorithm{ .new_reno, .cubic, .bbr })[src.index(3)],
             .max_datagram = if (src.index(4) == 0) src.value(u16) else 1200,
             .initial_rtt = if (src.index(8) == 0) number(src, u64) else 333 * ms,
             .max_ack_delay = if (src.index(8) == 0) number(src, u64) else 25 * ms,

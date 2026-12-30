@@ -8,6 +8,9 @@ const std = @import("std");
 const types = @import("types.zig");
 const Instant = types.Instant;
 pub const Cubic = @import("congestion_cubic.zig").Cubic;
+pub const bbr = @import("congestion_bbr.zig");
+pub const Bbr = bbr.Bbr;
+const delivery_rate = @import("delivery_rate.zig");
 
 /// Every product of windows and datagram sizes fits 64 bits below this: 4 GiB, 340 ms at 100 Gbit/s.
 pub const max_window: u64 = 1 << 32;
@@ -43,6 +46,17 @@ pub const Acked = struct {
     /// Nothing is in flight any more.
     idle: bool,
     max_datagram: u16,
+
+    // What a controller that measures the delivery rate goes by; the others leave it alone.
+
+    /// All octets this frame acknowledges on the path, whatever the window was doing.
+    delivered: u64 = 0,
+    /// The packet among them that was sent last.
+    newest: ?delivery_rate.Newest = null,
+    /// What is in flight after this frame.
+    in_flight: u64 = 0,
+    /// The shortest round trip seen on the path; `maxInt(u64)` while there is no sample.
+    min_rtt: u64 = std.math.maxInt(u64),
 };
 
 /// What a reduction changes, kept to take it back when the loss behind it proves spurious (RFC 9438 §4.9.2: cwnd,
@@ -58,16 +72,20 @@ pub const Saved = struct {
     paused: ?Instant = null,
 };
 
-pub const Algorithm = enum { new_reno, cubic };
+/// `bbr`: the controller keeps a model of the path and needs memory for it, which `recovery` gets
+/// with the first packet; see `congestion_bbr`.
+pub const Algorithm = enum { new_reno, cubic, bbr };
 
 pub const Controller = union(Algorithm) {
     new_reno: NewReno,
     cubic: Cubic,
+    bbr: Bbr,
 
     pub fn init(algorithm: Algorithm, max_datagram: u16) Controller {
         return switch (algorithm) {
             .new_reno => .{ .new_reno = .{ .window = initialWindow(max_datagram) } },
             .cubic => .{ .cubic = .{ .window = initialWindow(max_datagram) } },
+            .bbr => .{ .bbr = .{ .window = initialWindow(max_datagram) } },
         };
     }
 
@@ -77,14 +95,20 @@ pub const Controller = union(Algorithm) {
         };
     }
 
+    /// `no_threshold` with BBR, which has none.
     pub fn threshold(c: *const Controller) u64 {
         return switch (c.*) {
+            .bbr => no_threshold,
             inline else => |*x| x.threshold,
         };
     }
 
+    /// With BBR: in Startup.
     pub fn inSlowStart(c: *const Controller) bool {
-        return c.window() < c.threshold();
+        return switch (c.*) {
+            .bbr => |*x| x.inStartup(),
+            else => c.window() < c.threshold(),
+        };
     }
 
     pub fn onAcked(c: *Controller, a: *const Acked) void {
@@ -98,6 +122,7 @@ pub const Controller = union(Algorithm) {
     /// flight that would ever open it.
     pub fn raiseToMinimum(c: *Controller, max_datagram: u16) void {
         switch (c.*) {
+            .bbr => |*x| x.raiseToMinimum(max_datagram),
             inline else => |*x| {
                 x.window = @max(x.window, minimumWindow(max_datagram));
                 x.threshold = @max(x.threshold, minimumWindow(max_datagram));
@@ -105,23 +130,47 @@ pub const Controller = union(Algorithm) {
         }
     }
 
-    /// Loss or an ECN mark on a packet sent outside the recovery period; a new period begins.
-    pub fn onCongestion(c: *Controller, max_datagram: u16) void {
+    /// Loss or an ECN mark on a packet sent outside the recovery period; a new period begins. BBR
+    /// hears of marks through `Bbr.onMark` and of losses here.
+    pub fn onCongestion(c: *Controller, now: Instant, max_datagram: u16) void {
         switch (c.*) {
+            .bbr => |*x| x.onCongestion(now),
             inline else => |*x| x.onCongestion(max_datagram),
         }
     }
 
-    /// Persistent congestion (RFC 9002 §7.6), after `onCongestion`.
-    pub fn onPersistentCongestion(c: *Controller, max_datagram: u16) void {
+    /// Persistent congestion (RFC 9002 §7.6), after `onCongestion`. `in_flight`: what is left
+    /// under way.
+    pub fn onPersistentCongestion(c: *Controller, max_datagram: u16, in_flight: u64) void {
         switch (c.*) {
+            .bbr => |*x| x.onPersistentCongestion(max_datagram, in_flight),
             inline else => |*x| x.onPersistentCongestion(max_datagram),
         }
     }
 
-    /// For `restore`; take it before `onCongestion`.
+    /// Octets per second for the pacer, from a controller that has a rate of its own. Null: the
+    /// pacer spreads the window over the round trip.
+    pub fn pacingRate(c: *const Controller) ?u64 {
+        return switch (c.*) {
+            .bbr => |*x| x.pacingRate(),
+            else => null,
+        };
+    }
+
+    /// Octets per second that the path was seen to deliver, from a controller that measures it; null
+    /// from the others, and before anything was acknowledged.
+    pub fn deliveryRate(c: *const Controller) ?u64 {
+        return switch (c.*) {
+            .bbr => |*x| x.deliveryRate(),
+            else => null,
+        };
+    }
+
+    /// For `restore`; take it before `onCongestion`. BBR keeps what a loss changes itself
+    /// (`Bbr.lossBegins`).
     pub fn save(c: *const Controller) Saved {
         return switch (c.*) {
+            .bbr => |*x| .{ .window = x.window, .threshold = no_threshold },
             .new_reno => |*x| .{ .window = x.window, .threshold = x.threshold },
             .cubic => |*x| .{
                 .window = x.window,
@@ -141,8 +190,10 @@ pub const Controller = union(Algorithm) {
     /// flight. The stage of congestion avoidance that comes back has not seen that begin (§5.8), because
     /// between the reduction and now there was no stage.
     pub fn restore(c: *Controller, s: *const Saved, idle: ?Instant) bool {
-        if (c.window() > s.window) return false;
+        if (c.* != .bbr and c.window() > s.window) return false;
         switch (c.*) {
+            // Each bound goes back to the higher of then and now, so there is nothing to refuse.
+            .bbr => |*x| x.spurious(),
             .new_reno => |*x| {
                 x.window = s.window;
                 x.threshold = s.threshold;

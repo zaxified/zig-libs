@@ -593,6 +593,54 @@ test "connection: info gives nothing for the round trip before a sample, then wh
     try testing.expectEqual(c.inspect().bytes_in_flight, lost.bytes_in_flight);
 }
 
+test "connection: with BBR info has the rate that was measured, and the model hears when the data ends" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w, .config = .{ .max_datagram = 1200, .algorithm = .bbr } } });
+    defer d.deinit();
+    const c = d.client();
+    try testing.expectEqual(@as(?u64, null), c.info().delivery_rate);
+    try d.connect();
+    const m = c.recovery.path().congestion.bbr.model.?;
+
+    const id = try c.openStream(.bidi);
+    const chunk: [20_000]u8 = @splat('b');
+    var written: usize = 0;
+    // A path of 40 ms.
+    var rounds: usize = 0;
+    errdefer std.debug.print("{d} rounds, {d} octets written, window {d}, {d} in flight\n", .{ rounds, written, c.info().congestion_window, c.info().bytes_in_flight });
+    while (written < 40_000 or c.info().bytes_in_flight != 0) : (rounds += 1) {
+        try testing.expect(rounds < 100);
+        // More than the first windows hold; what the peer's flow control leaves waiting is no data to send either.
+        if (written < 100_000) written += try c.write(id, &chunk);
+        _ = try d.send(0);
+        // The handshake ended with nothing more to send, and what left before that is acknowledged counts
+        // for no rate.
+        if (rounds == 0) try testing.expect(m.sampler.app_limited != 0);
+        d.now += 20 * ms;
+        try d.deliver(1);
+        _ = try d.send(1);
+        d.now += 20 * ms;
+        try d.deliver(0);
+        // All of that is acknowledged now, and more is waiting: the mark is gone.
+        if (rounds == 0) try testing.expectEqual(@as(u64, 0), m.sampler.app_limited);
+    }
+    try testing.expect(rounds >= 2);
+    const info = c.info();
+    try testing.expect(info.stats.packets_lost == 0);
+    try testing.expectEqual(@as(?u64, null), info.slow_start_threshold);
+    // The first ten datagrams came acknowledged 40 ms after they left: 300,000 octets a second at the least.
+    try testing.expect(info.delivery_rate.? >= 250_000 and info.delivery_rate.? < 5_000_000);
+    try testing.expectEqual(m.bw, info.delivery_rate.?);
+    // What the pacer still holds leaves, and then there is nothing more: from here on a sample says how much
+    // there was to send.
+    try d.wait(500 * ms);
+    try testing.expectEqual(@as(u64, 0), c.info().bytes_in_flight);
+    try testing.expect(m.sampler.app_limited != 0);
+}
+
 test "connection: a packet given up that arrives after all is counted, and so is the reduction taken back" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

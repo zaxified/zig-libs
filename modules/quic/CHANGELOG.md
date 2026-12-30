@@ -5,6 +5,29 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED**, BBR version 3 (draft-ietf-ccwg-bbr) as a third congestion controller:
+  `Config.algorithm = .bbr` (`congestion.Algorithm.bbr`). Off by default; with CUBIC or NewReno nothing changes on
+  the wire, and a connection is 16 octets larger. BBR models the path (the highest delivery rate seen and the
+  shortest round trip) and paces at that rate instead of filling the queue until a packet is dropped. On the
+  simulated bottleneck (10 Mbit/s, 40 ms, 30 s) it carries 98 % of the link with a mean queue of 5 packets where
+  the queue may hold ten round trips (CUBIC 100 %, 350 packets), 82 % at 1 % random loss (CUBIC 27 %) and 96 % at
+  0.1 % (CUBIC 92 %). Two BBR flows share evenly; beside one CUBIC flow at a queue of one round trip it takes 65
+  to 70 %, and at a queue of a quarter round trip its Startup drops 219 packets where CUBIC drops 41: the reasons
+  it is not the default. Cost: 512 octets a path from the first packet sent, and 72 octets instead of 32 for a
+  packet in flight. New: `congestion.bbr` (`Model`, `Bbr`, `State`, `Pcg32`), `Controller.pacingRate` and
+  `deliveryRate`, `Pacer.setRate`, `Recovery.outOfData`, `Path.windowHeldBack` and `markEvent`,
+  `SentPackets.sampled` and `snapshot`, and `Info.delivery_rate` (octets per second that the path was seen to
+  deliver; null with the other controllers). **Changed signatures** (`quic.congestion`, for callers that drive a
+  controller themselves): `Controller.onCongestion(now, max_datagram)` and
+  `onPersistentCongestion(max_datagram, in_flight)`; `Acked` has `delivered`, `newest`, `in_flight` and `min_rtt`.
+  **Provenance changed:** `src/congestion_bbr.zig` and `src/delivery_rate.zig` are ported from ngtcp2 v1.27.0
+  (MIT), so `NOTICE` is now a third-party attribution that must stay with the module (ngtcp2's notice and PCG's).
+  The model is held against ngtcp2 on seven scripted links (`tools/ngtcp2-bbr`, `src/bbr_vectors.zig`): 693
+  samples, every one in its state, 675 with its window and pacing rate to the octet, 18 under 0.01 % off. Both fuzz
+  harnesses now choose BBR a third of the time. Found on the way, in the connection fuzz harness and not in the
+  library: its count of what a server may send to an unproved address did not see a PATH_CHALLENGE answered on the
+  client's former path (seed 1515, `Amplification`); it does now.
+
 - **2026-12-30** — Fix, of the entry below (not released), from its review; that entry describes the result. Where a
   peer asked that gaps wait, more ranges than an ACK frame names (32) could become new before an ACK was due and the
   oldest packets were never acknowledged: an ACK leaves as well after 15 packets that each may have begun a range.
