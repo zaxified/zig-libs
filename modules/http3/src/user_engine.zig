@@ -230,7 +230,8 @@ const App = struct {
         var tell = false;
         if (a.admission) |x| {
             // Not `.new_token`: whoever saw that token can send it for a day, with the address on the packet that it is for.
-            const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated == .retry };
+            // Its first use (`.fresh_token`, with `Options.remembered_tokens`) nobody can have copied.
+            const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated.proved() };
             switch (x.admit(x.ctx, a.index, &client)) {
                 .accept => |y| {
                     how = y;
@@ -430,6 +431,8 @@ pub const Engine = struct {
     loops: bool,
     /// Derived from `Options.host_key`, where there is one; the endpoints borrow them.
     keys: struct { token: [32]u8, reset: [32]u8 } = undefined,
+    /// With `Options.remembered_tokens`: which tokens were shown, for all workers. The endpoints borrow it.
+    used: ?quic.endpoint.UsedTokens = null,
     /// With `Driver.loops`: how many workers loops have, and the two marks. `wait` sleeps on it.
     attached: std.atomic.Value(u32) = .init(0),
     group: Group,
@@ -467,6 +470,15 @@ pub const Engine = struct {
             Hkdf.expand(&e.keys.reset, "stateless reset", prk);
         }
         errdefer gpa.free(e.apps);
+        if (o.remembered_tokens != 0) {
+            const UsedTokens = quic.endpoint.UsedTokens;
+            // Drawn anew for each process: a token says with it whose memory has its use.
+            var random: [4]u8 = undefined;
+            io.randomSecure(&random) catch return error.EntropyUnavailable;
+            const buckets = try gpa.alloc(UsedTokens.Bucket, UsedTokens.bucketsFor(o.remembered_tokens));
+            e.used = .init(buckets, std.mem.readInt(u32, &random, .little));
+        }
+        errdefer if (e.used) |m| gpa.free(m.buckets);
         const s = &e.config.streams;
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
         s.max_streams_uni = n.max_streams_uni;
@@ -522,6 +534,8 @@ pub const Engine = struct {
                     break :retry_from load;
                 },
                 .unproved_factor = o.address_check.unproved_factor,
+                .retries_per_second = retriesOf(o.address_check),
+                .used_tokens = if (e.used) |*m| m else null,
                 .ceiling = if (n.max_memory == 0) null else .{ .octets = n.max_memory, .close_code = code.excessive_load },
                 // What is null the group draws.
                 .keys = if (o.host_key == null) .{} else .{ .token = &e.keys.token, .reset = &e.keys.reset },
@@ -552,6 +566,7 @@ pub const Engine = struct {
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
         }
         e.gpa.free(e.apps);
+        if (e.used) |m| e.gpa.free(m.buckets);
         e.* = undefined;
     }
 
@@ -613,7 +628,11 @@ pub const Engine = struct {
     }
 
     pub fn setAddressCheck(e: *Engine, check: serve.AddressCheck) void {
-        e.group.setAddressCheck(.{ .retry_from = check.retry_from, .unproved_factor = check.unproved_factor });
+        e.group.setAddressCheck(.{ .retry_from = check.retry_from, .unproved_factor = check.unproved_factor, .retries_per_second = retriesOf(check) });
+    }
+
+    fn retriesOf(check: serve.AddressCheck) u24 {
+        return std.math.lossyCast(u24, check.retries_per_second);
     }
 
     pub fn now(e: *const Engine) u64 {
@@ -688,6 +707,7 @@ pub const Engine = struct {
             t.resets += w.resets;
             t.bad_tokens += w.bad_tokens;
             t.token_handshakes += w.token_clients;
+            t.fresh_tokens += w.fresh_tokens;
             t.retry_handshakes += w.retry_clients;
             t.unproved_octets_received += w.unproved_octets_received;
             t.unproved_octets_sent += w.unproved_octets_sent;

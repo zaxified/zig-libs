@@ -70,7 +70,9 @@ pub const AddressCheck = packed struct(u64) {
     retry_from: u32 = 1000,
     /// As `Config.unproved_factor`. What is out of its range counts as the nearest that is not.
     unproved_factor: u8 = paths.max_factor,
-    _: u24 = 0,
+    /// As `Config.retries_per_second`, for each endpoint that reads the value. No more than 16,777,215, which is
+    /// far above what an endpoint gets done.
+    retries_per_second: u24 = 100_000,
 
     pub const Shared = std.atomic.Value(AddressCheck);
 };
@@ -189,8 +191,8 @@ pub const Config = struct {
     /// Server: `connection.Options.unproved_factor` of each client: how many times what came from an address goes
     /// there before it is proved, 1 to 3.
     unproved_factor: u8 = paths.max_factor,
-    /// Server: then `retry_from.handshakes` and `unproved_factor` are those of this value and not the ones above. It is
-    /// read once for each `receive`, so its owner may store another one at any time, on any
+    /// Server: then `retry_from.handshakes`, `unproved_factor` and `retries_per_second` are those of this value and not
+    /// the ones of this configuration. It is read once for each `receive`, so its owner may store another one at any time, on any
     /// thread, for all endpoints that share it. Clients that are in keep what they came in with.
     address_check: ?*const AddressCheck.Shared = null,
     /// Server: a memory of the NEW_TOKEN tokens that were shown, the same one for all endpoints of the process. With
@@ -681,7 +683,11 @@ pub const Endpoint = struct {
     /// dropped shows in `stats` only.
     pub fn receive(e: *Endpoint, now: Instant, batch: *Batch, reply: *[max_reply]u8) ?Outcome {
         e.settle();
-        e.check = if (e.cfg.address_check) |x| x.load(.monotonic) else .{ .retry_from = e.cfg.retry_from.handshakes, .unproved_factor = e.cfg.unproved_factor };
+        e.check = if (e.cfg.address_check) |x| x.load(.monotonic) else .{
+            .retry_from = e.cfg.retry_from.handshakes,
+            .unproved_factor = e.cfg.unproved_factor,
+            .retries_per_second = std.math.lossyCast(u24, e.cfg.retries_per_second),
+        };
         e.check.unproved_factor = std.math.clamp(e.check.unproved_factor, 1, paths.max_factor);
         e.weigh(now);
         while (batch.take()) |d| {
@@ -1318,7 +1324,7 @@ pub const Endpoint = struct {
     }
 
     fn retryTo(e: *Endpoint, now: Instant, in: *const Incoming, reply: *[max_reply]u8) ?Transmit {
-        if (!e.allowed(&e.retries, now, e.cfg.retries_per_second)) return null;
+        if (!e.allowed(&e.retries, now, e.check.retries_per_second)) return null;
         e.counters.retries += 1;
         const scid = e.drawCid();
         var nonce: token_mod.Nonce = undefined;

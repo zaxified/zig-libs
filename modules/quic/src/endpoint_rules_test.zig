@@ -248,6 +248,39 @@ test "endpoint: Retries at their own rate, each with a nonce and a connection ID
     try testing.expectEqual([3]u64{ 8, 1, 0 }, [3]u64{ s.retries, s.unsaid, s.waiting });
 }
 
+test "endpoint: with a shared address check the rate of Retries is that of the value, and changes with it" {
+    var live: endpoint.AddressCheck.Shared = .init(.{ .retry_from = 0, .retries_per_second = 0 });
+    var cfg = serverWith(.{ .retries_per_second = 80 });
+    cfg.address_check = &live;
+    var r: Rig = try .init(.{ .server = cfg });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    r.t.now += second;
+    // None, whatever the configuration has beside it.
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    try testing.expectEqual([2]u64{ 0, 1 }, [2]u64{ e.stats().retries, e.stats().unsaid });
+    // A tenth of a second's worth at once: two of twenty.
+    live.store(.{ .retry_from = 0, .retries_per_second = 20 }, .monotonic);
+    for (0..2) |_| try testing.expect(r.hit(e, from(1), r.copy(sent)).? == .reply);
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    try testing.expectEqual([2]u64{ 2, 2 }, [2]u64{ e.stats().retries, e.stats().unsaid });
+    // The most the value can say is still a rate.
+    live.store(.{ .retry_from = 0, .retries_per_second = std.math.maxInt(u24) }, .monotonic);
+    r.t.now += second;
+    for (0..100) |_| try testing.expect(r.hit(e, from(1), r.copy(sent)).? == .reply);
+}
+
+test "endpoint: the highest rate of Retries a configuration may name is taken, though a shared value could not hold it" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .retries_per_second = 1_000_000_000 }) });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    r.t.now += second;
+    for (0..100) |_| try testing.expect(r.hit(e, from(1), r.copy(sent)).? == .reply);
+    try testing.expectEqual([2]u64{ 100, 0 }, [2]u64{ e.stats().retries, e.stats().unsaid });
+}
+
 test "endpoint: a place among those that wait is good for ten seconds when others want it" {
     var r: Rig = try .init(.{ .server = serverWith(.{ .max_waiting = 3 }) });
     defer r.deinit();

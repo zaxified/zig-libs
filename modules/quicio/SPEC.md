@@ -275,7 +275,7 @@ A connection that is finished holds its place until the App says `.done`, or for
 | | |
 |---|---|
 | workers | 256, the octet of a connection ID the kernel steers by |
-| octets to an address that proved nothing | `unproved_factor` (3) times what came from there, and from `retry_from.handshakes` (1000) on a Retry first. `Group` has one value of both for all workers, in one atomic word that their endpoints read once for each new client; `setAddressCheck` stores another at any time. So `Options.endpoint.address_check` has to be null |
+| octets to an address that proved nothing | `unproved_factor` (3) times what came from there, and from `retry_from.handshakes` (1000) on a Retry first. `Group` has one value of both, and of `retries_per_second` (what a worker sends of Retry packets; at most 16,777,215 in the value), for all workers, in one atomic word that their endpoints read once for each `receive`; `setAddressCheck` stores another at any time. So `Options.endpoint.address_check` has to be null. `Options.endpoint.used_tokens` is the caller's table and goes to every worker; `Stats.fresh_tokens` counts the first uses |
 | connections | `max_connections` for each worker; a connection counts until its App is done with it |
 | memory of all connections | `endpoint.ceiling` for each worker, none by default (`quic` SPEC, "The ceiling"). What the App holds for them is in it if the App has a `ceiling`; not in it are the worker's record of a connection, receive slots, the unsent batch and the kernel's socket buffers |
 | datagrams waiting for another worker | `handed` (256), the next one is dropped and counted: nobody waits for a slow worker |

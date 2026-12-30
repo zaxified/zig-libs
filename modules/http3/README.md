@@ -312,6 +312,13 @@ workers and growing for as long as the server lives: packets and octets both way
 `server.setAddressCheck(…)` changes it while the server runs, from any thread. A high `retry_from` does not turn the question off: from 2000 on everybody is asked,
 and from 4000 on nobody new is answered. `stats().transport` shows `unproved_octets_received` and `unproved_octets_sent`, counted as the limit counts (with a factor below 3
 headers too), so the second is never more than the factor times the first, `retries` (asked) and `retry_handshakes` (came back).
+`address_check.retries_per_second` (100,000 for each worker, more than it gets done) is how many Retry packets go out: lower it where a flood of forged first packets
+should not have a worker's time or that many answers; a client that finds none left sends its first packet again. `setAddressCheck` takes all three members: one left out is its default.
+
+**A client that comes back** brings the token of its last visit and is not asked again, but the token proves nothing: whoever saw it can show it for a day. So a first
+flight of more than three datagrams (a long certificate chain, post-quantum keys) costs it a round trip. With `remembered_tokens = 100_000` (2 MiB, one table for all workers;
+0 by default) the server remembers which tokens were shown, and the first use of each proves where its client is: nothing waits, and `Admission.Client.proved` is true for it.
+It proves the host (the IPv4 address or the IPv6 /64, at any port), in this process, until a restart; `stats().transport.fresh_tokens` counts them beside `token_handshakes`.
 
 **Other switches of the transport:** `connections.migration = false` where something in front spreads datagrams by address (a client that goes to another network connects anew),
 `engine.user.gso = false` for a network driver that is bad at batches.

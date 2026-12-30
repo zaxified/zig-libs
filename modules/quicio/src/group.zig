@@ -19,8 +19,9 @@ pub const Options = struct {
     address: ?Address = null,
     /// What each worker's endpoint gets; `max_connections` and the loads are for each of them. `worker`,
     /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn. `address_check` has
-    /// to be null: the group has one value for all of its workers, which begins with `retry_from.handshakes` and
-    /// `unproved_factor`, and `Group.setAddressCheck` changes it.
+    /// to be null: the group has one value for all of its workers, which begins with `retry_from.handshakes`,
+    /// `unproved_factor` and `retries_per_second`, and `Group.setAddressCheck` changes it. `used_tokens` is the caller's, one
+    /// table for all workers.
     /// `keys.reset` with several workers that have a port each: every worker uses a key of its own derived from it, by its index.
     /// Borrowed is what it points to, until `Group.deinit`.
     endpoint: quic.endpoint.Config,
@@ -197,7 +198,11 @@ pub fn Group(comptime App: type) type {
                 .workers = &.{},
                 .threads = &.{},
                 .keys = undefined,
-                .address_check = .init(.{ .retry_from = o.endpoint.retry_from.handshakes, .unproved_factor = o.endpoint.unproved_factor }),
+                .address_check = .init(.{
+                    .retry_from = o.endpoint.retry_from.handshakes,
+                    .unproved_factor = o.endpoint.unproved_factor,
+                    .retries_per_second = std.math.lossyCast(u24, o.endpoint.retries_per_second),
+                }),
             };
             errdefer std.crypto.secureZero(u8, std.mem.asBytes(&g.keys));
             io.randomSecure(std.mem.asBytes(&g.keys)) catch return error.EntropyUnavailable;
@@ -408,8 +413,9 @@ pub fn Group(comptime App: type) type {
         }
 
         /// Any thread, at any time: how clients that come from now on have to prove their address, and how much goes there
-        /// before (`quic.endpoint.AddressCheck`). Of those whose first packet is here nothing changes. A worker sees it with the
-        /// next new client. A factor out of its range counts as the nearest that is not.
+        /// before (`quic.endpoint.AddressCheck`), and how many Retry packets each worker sends in a second. Of those whose first
+        /// packet is here nothing changes. A worker sees it with the next datagram. A factor out of its range counts as the
+        /// nearest that is not. **All three members are stored**: one that is left out is its default, not what it was.
         pub fn setAddressCheck(g: *Self, check: quic.endpoint.AddressCheck) void {
             g.address_check.store(check, .monotonic);
         }

@@ -1199,8 +1199,8 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
 | — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
 
-**What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`) that endpoints of all threads share and
-its owner may store anew at any time. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
+**What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`, and since 2026-12-30 `retries_per_second` in 24 bits: one word of 64, so one atomic load) that endpoints of all threads share and
+its owner may store anew at any time. With it the three are the value's and not the configuration's, so a `store` that leaves one out sets its default. The rate of Retries is each endpoint's own, read with the value: a lower one holds from the next datagram on. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
 `retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
 Retry (its host was proved within the day), and has the limit of 1 all the same, unless the server remembers which tokens were shown
 (`Config.used_tokens`) and this one is shown for the first time: then its address is proved (→ *Tokens*).

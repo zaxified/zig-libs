@@ -45,6 +45,14 @@ pub const Options = struct {
     admission: ?Admission = null,
     /// How clients prove their address, and how much goes there before. `Server.setAddressCheck` changes it.
     address_check: AddressCheck = .{},
+    /// So many clients that come back within a day with the token of an earlier visit are remembered, and then the first
+    /// use of a token proves where its client is, as a return from a Retry does: what goes to it has no limit of
+    /// `AddressCheck.unproved_factor`, so a first flight of more than three datagrams (a long chain, post-quantum keys) does
+    /// not wait a round trip, and `Admission.Client.proved` is true for it. What a token proves is the host: an IPv4
+    /// address, or the /64 of an IPv6 address, at any port. One table for all workers, made at `init`, 16 to 32 octets for
+    /// each token. A token that is used again, one of before a restart or of another process, and one for which the table
+    /// has no room spare the Retry and prove nothing, as with 0. 0: no token proves anything.
+    remembered_tokens: u32 = 0,
     /// Null: none is taken.
     early_data: ?EarlyData = null,
     engine: Engine = .{ .user = .{} },
@@ -176,6 +184,12 @@ pub const AddressCheck = struct {
     /// section 8.1 allows. Below that the headers of IP and UDP are counted too. Less costs time: a handshake without a Retry waits
     /// for the client once or twice more when the certificates are long, and a new address is proved later.
     unproved_factor: u8 = 3,
+    /// Retry packets each worker sends in a second; a client whose first packet finds none left hears nothing and sends it
+    /// again. The default is above what a worker gets done (some 50,000 a second), so its time is the bound. Lower it where
+    /// a flood of forged first packets should not have that time, or that many answers sent to addresses that never
+    /// asked: a Retry is shorter than what it answers, but it is a packet. Above 16,777,215 counts as that. 0: none, so
+    /// with `retry_from` 0 nobody new gets in but who brings a token.
+    retries_per_second: u32 = 100_000,
 };
 
 /// Decides about each new client before there is anything of a connection. All of it is called on the worker's
@@ -195,8 +209,8 @@ pub const Admission = struct {
     /// For limits by address that do not cost everybody the round trip of a `.prove`: a client that was accepted with
     /// `Client.proved` false has now proved the address in `client`. From here on it can be held against that address.
     ///
-    /// **It is one of two places to count in.** A client that came back from a Retry has `Client.proved` true in `admit`: count
-    /// it there, this is not called for it. That happens without any `.prove` of yours: the server sends a Retry itself when many
+    /// **It is one of two places to count in.** A client that came back from a Retry (or, with `Options.remembered_tokens`,
+    /// shows a token for the first time) has `Client.proved` true in `admit`: count it there, this is not called for it. That happens without any `.prove` of yours: the server sends a Retry itself when many
     /// handshakes are under way, or to everybody (`AddressCheck.retry_from`). So each accepted client is counted once, in
     /// `admit` when `proved` is true there, and here when it was not.
     ///
@@ -218,6 +232,11 @@ pub const Admission = struct {
         /// it receives at `address`; `Admission.proved` is not called for it. False: anybody may have written that
         /// address on the packet, so nothing should be held against it yet. False also for a client that brings a
         /// token of an earlier visit: whoever saw it can use it for a day, from elsewhere.
+        ///
+        /// With `Options.remembered_tokens` it is true as well for the first use of such a token, which nobody can have
+        /// copied. That proves less than a Retry: the client was at this host within the last day, where the host is the IPv4
+        /// address or the /64 of the IPv6 address, and the port is what the packet says. So count clients of IPv6 by their
+        /// /64, which is one customer's network anyway.
         proved: bool,
     };
 
@@ -368,6 +387,10 @@ pub const Traffic = struct {
     /// came with the token of an earlier connection (NEW_TOKEN).
     bad_tokens: u64 = 0,
     token_handshakes: u64 = 0,
+    /// Tokens of an earlier connection that were shown for the first time and so proved their client's address
+    /// (`Options.remembered_tokens`). Many `token_handshakes` and few of these: the table is too small, or the clients come
+    /// back after a restart.
+    fresh_tokens: u64 = 0,
     /// Handshakes of clients that came back from a Retry with their address proved. A client is asked (`retries`)
     /// once for each datagram of its first flight, and a forged address never comes back.
     retry_handshakes: u64 = 0,
@@ -577,7 +600,8 @@ pub const Server = struct {
     }
 
     /// Any thread, at any time, also before `start`: `Options.address_check` for the clients that come from now on. Those that
-    /// are in, or whose first datagram is, stay as they are. A factor below 1 counts as 1, one above 3 as 3.
+    /// are in, or whose first datagram is, stay as they are. A factor below 1 counts as 1, one above 3 as 3. All of `how` is
+    /// taken: a member that is left out is its default, not what it was.
     pub fn setAddressCheck(s: *Server, how: AddressCheck) void {
         switch (s.engine) {
             inline else => |*e| e.setAddressCheck(how),

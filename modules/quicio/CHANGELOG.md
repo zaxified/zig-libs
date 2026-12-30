@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED:** the group's address check carries `quic`'s new `AddressCheck.retries_per_second`: it
+  begins with `Options.endpoint.retries_per_second` (as before, 100,000 for each worker) and `Group.setAddressCheck`
+  changes it while the group runs. `Stats.fresh_tokens`: first uses of a token that proved an address
+  (`Options.endpoint.used_tokens`). **CHANGED:** `setAddressCheck` stores all three members, so a call that names two
+  sets the rate of Retries to its default.
+
 - **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests for `Options.icmp` from its mutation run (`icmp_test.zig`): which
   ICMP and ICMPv6 types count as "nobody is there", the bound of eight looks when many reports wait at once, a report
   about a server that has answered (counted, ends nothing), the App hearing in the turn of the report, and reports at

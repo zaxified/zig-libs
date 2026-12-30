@@ -437,7 +437,7 @@ test "address check: changed while the group runs, and it holds for the clients 
     try p.init(.{ .servers = 2, .clients = 8 });
     defer p.deinit();
     const AddressCheck = quic.endpoint.AddressCheck;
-    try testing.expectEqual(AddressCheck{ .retry_from = 1000, .unproved_factor = 3 }, p.server.addressCheck());
+    try testing.expectEqual(AddressCheck{ .retry_from = 1000, .unproved_factor = 3, .retries_per_second = 100_000 }, p.server.addressCheck());
     try p.start();
     var jobs: [8]Job = undefined;
     var asked: u64 = 0;
@@ -471,6 +471,28 @@ test "address check: a value of the caller's own is refused, as the group has on
     o.endpoint.address_check = null;
     o.endpoint.unproved_factor = 4;
     try testing.expectError(error.InvalidConfig, g.init(testing.allocator, app.io, &apps, o));
+}
+
+test "address check: the group's value begins with the rate of Retries of its options, and every worker has the caller's memory of tokens" {
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var buckets: [4]quic.endpoint.UsedTokens.Bucket = undefined;
+    const memory: quic.endpoint.UsedTokens = .init(&buckets, 7);
+    // The second is the most a configuration may say, and more than the value holds.
+    for ([_][2]u32{ .{ 500, 500 }, .{ 1_000_000_000, std.math.maxInt(u24) } }) |x| {
+        var g: Group = undefined;
+        var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true) };
+        o.endpoint.retries_per_second = x[0];
+        o.endpoint.used_tokens = &memory;
+        try app.make(&g, testing.allocator, &apps, o);
+        defer g.deinit();
+        try testing.expectEqual(x[1], g.addressCheck().retries_per_second);
+        for (g.workers) |*w| try testing.expectEqual(&memory, w.cfg.used_tokens.?);
+        // What an endpoint counts of first uses is in its worker's figures after a turn.
+        g.workers[1].e.counters.fresh_tokens = 3;
+        try turnAll(&.{&g}, 1);
+        try testing.expectEqual([2]u64{ 0, 3 }, [2]u64{ g.stats(0).fresh_tokens, g.stats(1).fresh_tokens });
+    }
 }
 
 test "icmp: refused where several workers share a port, as the kernel gives a report to any of them" {
