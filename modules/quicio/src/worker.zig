@@ -853,16 +853,7 @@ pub fn Worker(comptime App: type) type {
             var looks: u32 = 8;
             for (0..8) |_| {
                 const got = socket.takeErrors(&room) catch return;
-                for (got) |*r| {
-                    // Not what this machine refused itself (a probe above the interface's MTU).
-                    if (r.origin != .icmp and r.origin != .icmp6) continue;
-                    w.count("icmp_reports", 1);
-                    if (!saysUnreachable(r)) continue;
-                    const to = r.destination orelse continue;
-                    if (looks == 0) continue;
-                    looks -= 1;
-                    w.unreachableAt(socket, wildcard, to);
-                }
+                takeReports(w, socket, wildcard, got, &looks);
                 // More than that at once: the socket stays readable, and the next look goes on.
                 if (got.len < room.len) return;
             }
@@ -885,16 +876,6 @@ pub fn Worker(comptime App: type) type {
                 // Its App hears of it in its turn.
                 w.e.wake(entry.h);
             }
-        }
-
-        /// "Destination unreachable" of ICMP and ICMPv6, but for "fragmentation needed": that is about a
-        /// datagram's size, not about who is there. Not "time exceeded" or "parameter problem" either.
-        fn saysUnreachable(r: *const udpio.QueuedError) bool {
-            return switch (r.origin) {
-                .icmp => r.icmp_type == 3 and r.icmp_code != 4,
-                .icmp6 => r.icmp_type == 1,
-                else => false,
-            };
         }
 
         fn receiveFailed(w: *Self, err: udpio.TryReceiveError) RunError!void {
@@ -1644,6 +1625,33 @@ const Reach = enum {
         };
     }
 };
+
+/// What the error queue of `socket` held, for a `Worker`: each report of the network is counted, and one that says
+/// "nobody is there" ends the connections that wait for that address, for `looks.*` of them at most. Public for
+/// the tests: a loopback makes "port unreachable" and nothing else.
+pub fn takeReports(w: anytype, socket: *const udpio.Socket, wildcard: bool, got: []const udpio.QueuedError, looks: *u32) void {
+    for (got) |*r| {
+        // Not what this machine refused itself (a probe above the interface's MTU).
+        if (r.origin != .icmp and r.origin != .icmp6) continue;
+        w.count("icmp_reports", 1);
+        if (!saysUnreachable(r)) continue;
+        const to = r.destination orelse continue;
+        if (looks.* == 0) continue;
+        looks.* -= 1;
+        w.unreachableAt(socket, wildcard, to);
+    }
+}
+
+/// "Destination unreachable" of ICMP and ICMPv6, but for "fragmentation needed": that is about a
+/// datagram's size, not about who is there. Not "time exceeded" or "parameter problem" either.
+/// Public for the tests: a loopback makes "port unreachable" and nothing else.
+pub fn saysUnreachable(r: *const udpio.QueuedError) bool {
+    return switch (r.origin) {
+        .icmp => r.icmp_type == 3 and r.icmp_code != 4,
+        .icmp6 => r.icmp_type == 1,
+        else => false,
+    };
+}
 
 /// Whether `a`, the label of a path or the local address of a datagram, is at `socket`. A wildcard socket is
 /// told by its port: the address of a datagram is one of the machine's.

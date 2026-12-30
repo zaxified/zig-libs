@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests only, from the mutation run over this week's changes (a spurious
+  loss taken back, the memory of used tokens, the stream table): a Handshake acknowledgement says nothing of 1-RTT
+  packets given up, the packet threshold grows by the distance to the largest acknowledged before the late packet's
+  frame, the pacer follows a window that comes back, a Retry forgets the packets given up before it, and what a client
+  with a fresh token sends while it waits is not counted as from an unproved address, nor is the refusal sent to it; a
+  path waits for as many packets as it has learned itself, not the path beside it. For `peerUnreachable`: a server
+  that has heard nothing refuses it too, and `qlog` tells its `connection_closed` without an initiator.
+
 - **2026-12-30** — **ADDED:** `Connection.peerUnreachable()`, for an owner of the socket that hears ICMP "destination
   unreachable" about a connection's datagrams: a client that has heard nothing of its server yet (and no Retry) is over
   at once, nothing more is sent, and `closed` says the new `Closed.peer_unreachable`. Later the call does nothing, so a

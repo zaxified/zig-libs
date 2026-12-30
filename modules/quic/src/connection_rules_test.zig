@@ -1693,6 +1693,9 @@ test "conn: a word of the network that nobody is there ends a client that has he
     {
         var b: Bench = try .init(plain, null);
         defer b.deinit();
+        // It has heard nothing either, but who it waits for is a client: ICMP about a client's address ends nothing.
+        try testing.expect(!b.d.server().heard);
+        try testing.expect(!b.d.server().peerUnreachable() and !b.d.server().isOver());
         _ = try b.d.send(0);
         try b.d.deliver(1);
         try testing.expect(!b.d.server().peerUnreachable() and !b.d.server().isOver());

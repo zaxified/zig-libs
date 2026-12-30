@@ -32,6 +32,11 @@ const Stub = struct {
     ck: tlsserver.CertifiedKey,
     mode: Mode = .answer,
     alpn: []const u8 = "doq",
+    /// The Message ID of `Mode.nonzero_id`, and the application code of `Mode.close`.
+    reply_id: u16 = 0x1234,
+    close_code: u62 = 0x4,
+    /// What the server sends leaves from this socket instead: another port than the one the client asked.
+    alt: ?net.Socket = null,
     /// Of its connections; the client's is the smaller of the two.
     idle_ms: u32 = 30_000,
     stop: std.atomic.Value(bool) = .init(false),
@@ -66,13 +71,21 @@ const Stub = struct {
         large,
         /// A length of 200, ten octets, the end of the stream.
         short_frame,
+        /// As `short_frame`, with the end of the stream in a packet of its own, later.
+        short_then_fin,
+        /// One octet, the end of the stream.
+        one_octet,
+        /// A length of 0, the end of the stream.
+        zero_length,
         /// A length of 12, then the whole answer.
         long_frame,
-        /// The answer under Message ID 0x1234.
+        /// The answer under Message ID `reply_id`.
         nonzero_id,
         /// RESET_STREAM with DOQ_EXCESSIVE_LOAD.
         reset,
-        /// CONNECTION_CLOSE with DOQ_EXCESSIVE_LOAD.
+        /// As `answer` for the first query, as `reset` for every later one.
+        reset_later,
+        /// CONNECTION_CLOSE with the application code `close_code` (DOQ_EXCESSIVE_LOAD).
         close,
         /// No reply at all.
         silent,
@@ -80,6 +93,8 @@ const Stub = struct {
         forget,
         /// A stream window of `stall_window` octets that never grows: the query is not read, so it cannot come whole.
         stall,
+        /// The client may open no stream.
+        no_streams,
     };
 
     const stall_window = 16;
@@ -96,8 +111,14 @@ const Stub = struct {
         pending: std.ArrayList(Pending) = .empty,
         drip: ?Drip = null,
         forget: ?struct { h: quic.endpoint.Handle, at: quic.Instant } = null,
+        /// A stream to end then.
+        late_fin: ?struct { h: quic.endpoint.Handle, id: quic.StreamId, at: quic.Instant } = null,
         now: quic.Instant = 0,
     };
+
+    fn send(st: *Stub, to: *const net.IpAddress, bytes: []const u8) !void {
+        try (st.alt orelse st.sock).send(st.io, to, bytes);
+    }
 
     fn run(st: *Stub) void {
         st.serve() catch |err| {
@@ -115,7 +136,11 @@ const Stub = struct {
         const conn_config: quic.connection.Config = .{
             .max_datagram = 1200,
             .idle_timeout_ms = st.idle_ms,
-            .streams = if (st.mode == .stall) .{ .stream_data_bidi_remote = stall_window } else .{},
+            .streams = switch (st.mode) {
+                .stall => .{ .stream_data_bidi_remote = stall_window },
+                .no_streams => .{ .max_streams_bidi = 0 },
+                else => .{},
+            },
         };
         const config: quic.endpoint.Config = .{ .connection = &conn_config, .server = true, .max_connections = 8, .unix_at_zero = 1_797_984_000 };
         const seed: [32]u8 = @splat(7);
@@ -148,7 +173,7 @@ const Stub = struct {
                         },
                         .reply => |t| {
                             _ = st.unknown.fetchAdd(1, .release);
-                            try st.sock.send(io, &t.remote, reply[0..t.len]);
+                            try st.send(&t.remote, reply[0..t.len]);
                         },
                         .other_worker => unreachable,
                     };
@@ -162,6 +187,13 @@ const Stub = struct {
                 e.release(f.h);
                 loop.forget = null;
                 _ = st.forgotten.fetchAdd(1, .release);
+            };
+            if (loop.late_fin) |f| if (loop.now >= f.at) {
+                if (e.get(f.h)) |c| {
+                    try c.finish(f.id);
+                    e.wake(f.h);
+                }
+                loop.late_fin = null;
             };
             if (loop.drip) |*d| if (e.get(d.h)) |c| {
                 const n = @min(d.len - d.at, @as(usize, if (d.at == 0) 1 else 3));
@@ -179,7 +211,7 @@ const Stub = struct {
                 if (c.transmit(loop.now, out, 8)) |t| {
                     const size: usize = @max(t.segment_size, 1);
                     var at: usize = 0;
-                    while (at < t.len) : (at += size) try st.sock.send(io, &t.remote, out[at..@min(t.len, at + size)]);
+                    while (at < t.len) : (at += size) try st.send(&t.remote, out[at..@min(t.len, at + size)]);
                     e.wake(h);
                 }
                 e.rearm(h, null);
@@ -251,7 +283,7 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
     const is_a = std.mem.readInt(u16, q[end - 4 ..][0..2], .big) == 1;
     var out: [2 + 512]u8 = undefined;
     var w: std.Io.Writer = .fixed(out[2..]);
-    try w.writeInt(u16, if (st.mode == .nonzero_id) 0x1234 else 0, .big);
+    try w.writeInt(u16, if (st.mode == .nonzero_id) st.reply_id else 0, .big);
     try w.writeInt(u16, 0x8180, .big);
     try w.writeInt(u16, 1, .big);
     try w.writeInt(u16, @intFromBool(is_a), .big);
@@ -262,7 +294,11 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
     std.mem.writeInt(u16, out[0..2], @intCast(len), .big);
     const reply = out[0 .. 2 + len];
 
-    switch (st.mode) {
+    const mode: Stub.Mode = switch (st.mode) {
+        .reset_later => if (st.queries.load(.acquire) == 1) .answer else .reset,
+        else => |m| m,
+    };
+    switch (mode) {
         .answer, .nonzero_id, .forget => {
             _ = try c.write(id, reply);
             try c.finish(id);
@@ -285,10 +321,18 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
             if (try c.write(id, big) != big.len) return error.ShortWrite;
             try c.finish(id);
         },
-        .short_frame => {
+        .short_frame, .short_then_fin => {
             var short: [12]u8 = @splat(0xab);
             std.mem.writeInt(u16, short[0..2], 200, .big);
             _ = try c.write(id, &short);
+            if (mode == .short_frame) try c.finish(id) else loop.late_fin = .{ .h = h, .id = id, .at = loop.now + 30 * std.time.ns_per_ms };
+        },
+        .one_octet => {
+            _ = try c.write(id, "\x00");
+            try c.finish(id);
+        },
+        .zero_length => {
+            _ = try c.write(id, "\x00\x00");
             try c.finish(id);
         },
         .long_frame => {
@@ -297,10 +341,12 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
             try c.finish(id);
         },
         .reset => c.reset(id, doq.code.excessive_load),
-        .close => c.close(doq.code.excessive_load, ""),
+        .close => c.close(st.close_code, ""),
         .silent => {},
         // No query comes whole.
-        .stall => unreachable,
+        .stall, .no_streams => unreachable,
+        // Resolved above.
+        .reset_later => unreachable,
     }
 }
 
@@ -320,6 +366,8 @@ const Rig = struct {
         trusted: bool = true,
         reuse: bool = false,
         timeout_ms: u32 = 5000,
+        /// The server answers from another port than the one it is asked at.
+        other_port: bool = false,
     };
 
     fn init(rig: *Rig, io: std.Io, s: Setup) !void {
@@ -350,6 +398,7 @@ const Rig = struct {
             }),
         };
         rig.stub.ck = rig.pair.certifiedKey();
+        if (s.other_port) rig.stub.alt = loopback.bind(io, .{ .mode = .dgram }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
         // `scanned` keeps the system store out, trusted or not.
         const ca = &rig.r.dot_ca;
         if (s.trusted) {
@@ -370,6 +419,7 @@ const Rig = struct {
         rig.pair.deinit(testing.allocator);
         rig.plain.close(io);
         rig.stub.sock.close(io);
+        if (rig.stub.alt) |a| a.close(io);
     }
 
     /// Ends the server's thread, which until then has ended by itself only with an error: a test's last look.
@@ -502,10 +552,24 @@ test "DoQ: a reply shorter or longer than its length, or under another Message I
     defer threaded.deinit();
     const io = threaded.io();
 
-    for ([_]Stub.Mode{ .short_frame, .long_frame, .nonzero_id }) |mode| {
+    const Case = struct { mode: Stub.Mode, id: u16 = 0 };
+    for ([_]Case{
+        .{ .mode = .short_frame },
+        // The end of the stream alone, after octets that were not enough.
+        .{ .mode = .short_then_fin },
+        // Not even a length; a length that leaves no room for a Message ID.
+        .{ .mode = .one_octet },
+        .{ .mode = .zero_length },
+        .{ .mode = .long_frame },
+        // Either octet of the ID.
+        .{ .mode = .nonzero_id, .id = 0x1234 },
+        .{ .mode = .nonzero_id, .id = 0x0100 },
+        .{ .mode = .nonzero_id, .id = 0x0001 },
+    }) |case| {
         var rig: Rig = undefined;
-        try rig.init(io, .{ .mode = mode });
+        try rig.init(io, .{ .mode = case.mode });
         defer rig.deinit(io);
+        rig.stub.reply_id = case.id;
         try rig.start(io);
         try testing.expectError(error.MalformedResponse, rig.r.query("example.com", .a));
         try expectSoon(io, &rig.stub.closed_with, doq.code.protocol_error + 1);
@@ -520,10 +584,13 @@ test "DoQ: a server that resets the stream or closes the connection is NetworkFa
     defer threaded.deinit();
     const io = threaded.io();
 
-    for ([_]Stub.Mode{ .reset, .close }) |mode| {
+    const Case = struct { mode: Stub.Mode, code: u62 = doq.code.excessive_load };
+    // The third: an application code in the range where a transport code would be an alert of TLS.
+    for ([_]Case{ .{ .mode = .reset }, .{ .mode = .close }, .{ .mode = .close, .code = 0x100 } }) |case| {
         var rig: Rig = undefined;
-        try rig.init(io, .{ .mode = mode });
+        try rig.init(io, .{ .mode = case.mode });
         defer rig.deinit(io);
+        rig.stub.close_code = case.code;
         try rig.start(io);
         try testing.expectError(error.NetworkFailed, rig.r.query("example.com", .a));
         try testing.expectEqual(@as(u32, 1), rig.stub.queries.load(.acquire));
@@ -550,6 +617,59 @@ test "DoQ: a server that never replies costs the attempt's time, and the query i
     try expectSoon(io, &rig.stub.stopped_with, doq.code.request_cancelled + 1);
     try expectSoon(io, &rig.stub.closed_with, doq.code.no_error + 1);
     try rig.expectServerSound(io);
+}
+
+test "DoQ: a connection that idles out under a query is Timeout, long before the attempt's deadline" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // The second: no deadline at all, so QUIC's own timers are the only bound.
+    for ([_]u32{ 5000, 0 }) |timeout_ms| {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .mode = .silent, .timeout_ms = timeout_ms });
+        defer rig.deinit(io);
+        rig.stub.idle_ms = 150;
+        try rig.start(io);
+        const t0 = Clock.Timestamp.now(io, .awake);
+        try testing.expectError(error.Timeout, rig.r.query("example.com", .a));
+        try testing.expect(elapsedMs(io, t0) < 3000);
+        try testing.expectEqual(@as(u32, 1), rig.stub.queries.load(.acquire));
+        try rig.expectServerSound(io);
+    }
+}
+
+test "DoQ: a server that grants no stream costs the attempt's time, and answers from another port are nobody's" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .mode = .no_streams, .timeout_ms = 300 });
+        defer rig.deinit(io);
+        try rig.start(io);
+        const t0 = Clock.Timestamp.now(io, .awake);
+        // The query waits for a stream until its deadline; it is not an error of the network.
+        try testing.expectError(error.Timeout, rig.r.query("example.com", .a));
+        try testing.expect(elapsedMs(io, t0) >= 250);
+        try testing.expectEqual(@as(u32, 1), rig.stub.conns.load(.acquire));
+        try testing.expectEqual(@as(u32, 0), rig.stub.queries.load(.acquire));
+        try rig.expectServerSound(io);
+    }
+    {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .timeout_ms = 300, .other_port = true });
+        defer rig.deinit(io);
+        try rig.start(io);
+        // The handshake's answers come from an address that was not asked: they are dropped, not taken for the
+        // server's.
+        try testing.expectError(error.Timeout, rig.r.query("example.com", .a));
+        try testing.expectEqual(@as(u32, 0), rig.stub.queries.load(.acquire));
+        try rig.expectServerSound(io);
+    }
 }
 
 test "DoQ: a port where nobody answers the handshake costs the attempt's time, not QUIC's ten seconds" {
@@ -662,6 +782,88 @@ test "DoQ: a kept connection is to one server: a query for another closes it and
     try expectSoon(io, &rig.stub.closed_with, doq.code.no_error + 1);
     try testing.expectEqual(@as(u32, 1), rig.stub.queries.load(.acquire));
     try rig.expectServerSound(io);
+}
+
+test "DoQ: a kept connection that fails is replaced once: the failure of the new one is the error" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .mode = .reset_later, .reuse = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    var msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    // Reset on the kept connection, asked again on a new one, reset there: no third try.
+    try testing.expectError(error.NetworkFailed, rig.r.query("example.com", .a));
+    try testing.expectEqual(@as(u32, 3), rig.stub.queries.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), rig.stub.conns.load(.acquire));
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: a strict query to one server loads the trust anchors itself" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .trusted = false, .timeout_ms = 2000 });
+    defer rig.deinit(io);
+    try rig.start(io);
+    rig.r.dot_ca.scanned = false;
+    // Whatever the system's store holds, it does not hold the stub's certificate.
+    try testing.expectError(error.TlsFailed, rig.r.query("example.com", .a));
+    // On a system without a store there is nothing to load, and the load says so.
+    if (!rig.r.dot_ca.scanned) try testing.expectError(error.CertificateBundleLoadFailure, rig.r.dot_ca.load(testing.allocator, io));
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: a cancel is the caller's: at the bind, at the look whether a kept connection lives, and while one says its last words" {
+    if (!enabled) return error.SkipZigTest;
+    const Body = struct {
+        fn bind(on: std.Io) !void {
+            var rig: Rig = undefined;
+            try rig.init(testing.io, .{});
+            defer rig.deinit(testing.io);
+            try rig.start(testing.io);
+            rig.r.io = on;
+            defer rig.r.io = testing.io;
+            try testing.expectError(error.Canceled, rig.r.query("example.com", .a));
+            try testing.expectEqual(@as(u32, 0), rig.stub.conns.load(.acquire));
+        }
+        // The first receive of the second query is the look at the kept connection.
+        fn alive(rig: *Rig) !void {
+            try testing.expectError(error.Canceled, rig.r.query("example.com", .a));
+        }
+        // The first send of this query closes the connection kept to the other server.
+        fn lastWords(rig: *Rig) !void {
+            rig.r.options.servers = &.{.{ .v4 = .{ 127, 0, 0, 2 } }};
+            rig.r.options.timeout_ms = 300;
+            try testing.expectError(error.Canceled, rig.r.query("example.com", .a));
+        }
+    };
+    const Bind = testkit.cancel.At("netBindIp");
+    try Bind.arrivesAt(0, true, Body.bind, .{Bind.io()});
+
+    const Receive = testkit.cancel.At("batchAwaitConcurrent");
+    const Send = testkit.cancel.At("operate");
+    inline for (.{ .{ Receive, Body.alive }, .{ Send, Body.lastWords } }) |case| {
+        var rig: Rig = undefined;
+        try rig.init(testing.io, .{ .reuse = true });
+        defer rig.deinit(testing.io);
+        try rig.start(testing.io);
+        // The connection keeps the Io it was made with: the one where the cancel will arrive.
+        rig.r.io = case[0].io();
+        defer rig.r.io = testing.io;
+        var msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try case[0].arrivesAt(0, true, case[1], .{&rig});
+        // No second handshake was made in place of the cancel.
+        try testing.expectEqual(@as(u32, 1), rig.stub.conns.load(.acquire));
+    }
 }
 
 test "DoQ: a query the server's window does not let out whole is given up with RESET_STREAM and DOQ_REQUEST_CANCELLED" {

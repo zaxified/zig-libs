@@ -6971,6 +6971,47 @@ test "encodeFor: no COOKIE over DoH, no padding over plain transports, option co
     }
 }
 
+test "encodeFor: an edns-tcp-keepalive option is refused over .quic and carried over every other transport" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var r = auditResolver(threaded.io(), .{ .edns_udp_size = 1232 });
+    var buf: [message.max_query_len]u8 = undefined;
+    const bare_len = (try r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1)).len;
+    r.options.edns_options = &.{.{ .code = tcp_keepalive_option, .data = "" }};
+    // RFC 7828 is about TCP and TLS; RFC 9250 section 5.5.2 forbids the option on a DoQ connection only.
+    for ([_]Transport{ .auto, .tcp, .tls }) |t| {
+        r.options.transport = t;
+        try testing.expectEqual(bare_len + 4, (try r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1)).len);
+    }
+    r.options.transport = .quic;
+    try testing.expectError(error.InvalidOptions, r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1));
+}
+
+test "DoH: Options.doh_round_tripper carries the request, in place of a connection of the client's own" {
+    if (!doh_enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const Hop = struct {
+        var calls: u32 = 0;
+        fn roundTrip(_: ?*anyopaque, _: *http.Client, _: http.Client.RoundTripRequest) http.Client.Error!http.Client.Response {
+            calls += 1;
+            return error.ConnectFailed;
+        }
+    };
+    Hop.calls = 0;
+    // Nothing listens at the URL's port: a request that left by a connection would fail as well, uncounted.
+    var r = Resolver.init(threaded.io(), testing.allocator, .{
+        .doh_url = "http://127.0.0.1:9/dns-query",
+        .doh_round_tripper = .{ .round_trip = Hop.roundTrip },
+        .timeout_ms = 2000,
+        .use_hosts = false,
+        .use_search = false,
+    });
+    defer r.deinit();
+    try testing.expectError(error.DohFailed, r.query("example.com", .a));
+    try testing.expect(Hop.calls >= 1);
+}
+
 test "routeFor: of equally long domains the first listed wins" {
     const a = [_]netaddr.Ip{audit_lo1};
     const b = [_]netaddr.Ip{audit_lo2};
