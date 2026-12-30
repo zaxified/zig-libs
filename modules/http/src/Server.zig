@@ -1980,7 +1980,10 @@ fn connMain(s: *Server, stream: net.Stream) void {
         tls_h2 = if (alpn) |p| std.mem.eql(u8, p, http.alpn_h2) else false;
         if (comptime tls_enabled) if (tls_h2 and o.h2_dispatcher != null) t.share();
     }
-    defer if (tls_sess) |t| t.close();
+    var tls_closed = false;
+    defer if (tls_sess) |t| {
+        if (!tls_closed) t.close();
+    };
 
     // h2c (opt-in): a connection that opens with the HTTP/2 client preface
     // is served as HTTP/2 with the same handler; anything else falls
@@ -2077,6 +2080,19 @@ fn connMain(s: *Server, stream: net.Stream) void {
     sum_end = s.connEnd(&tr, &tw);
     sum_phase = timeoutPhase(&tr, &tw, false);
     sum_requests = control.requests.load(.monotonic);
+    // The connection ends by our choice, with a request the client may still
+    // be sending. Not one that is lost or timed out, and not while the
+    // server stops: `enterIdle` refuses then, and a shutdown that begins
+    // meanwhile finds the connection idle and ends its read
+    // (`closeConnections`), so no `shutdownGraceful` waits for this.
+    if (control.unread and sum_end == .normal and !s.ended.load(.seq_cst) and control.enterIdle()) {
+        // The end of TLS first: what follows our FIN is not looked at.
+        if (tls_sess) |t| {
+            t.close();
+            tls_closed = true;
+        }
+        lingerUnread(s.io, stream, &tr);
+    }
 }
 
 /// How a served connection ended, from what its reader and writer recorded.
@@ -2133,8 +2149,38 @@ const max_linger_drain = 64 * 1024;
 /// PING: "connection reset by peer"). The h1 loop's equivalent is its bounded
 /// unread-body drain.
 fn lingerClose(io: std.Io, stream: net.Stream, in: *Reader) void {
+    return lingerFor(io, stream, in, max_linger_drain);
+}
+
+/// How long, and for how many octets, an HTTP/1.1 connection that ends with
+/// a request unread goes on reading after its last answer (`lingerUnread`).
+/// nginx reads for up to 30 s (`lingering_time`), Go sleeps half a second
+/// and reads nothing. Enough for a client to see the answer and stop; a
+/// client that sends on gets its reset after this.
+const unread_linger_ms = 1000;
+const max_unread_linger = 1024 * 1024;
+
+/// `lingerClose` for an HTTP/1.1 connection that ends while its client may
+/// still be sending (`ConnControl.unread`): an answer that went out ahead of
+/// the request's end (a 413, a handler that read nothing) is followed by our
+/// FIN, and the client's octets are read and dropped for a while. Closing at
+/// once, with octets unread or more of them on their way, makes the kernel
+/// send a reset: it drops what of the answer was not sent yet, and on some
+/// systems what the client has not read yet. Needs the `Reaper` for its
+/// clock: without one a silent client would hold the connection for ever, so
+/// nothing is waited for then.
+fn lingerUnread(io: std.Io, stream: net.Stream, tr: *TimeoutReader) void {
+    if (tr.watch == null) return;
+    tr.deadline_ns = 0;
+    tr.keep_alive_wait = false;
+    tr.phase = .body;
+    tr.phase_deadline_ns = tr.afterMs(unread_linger_ms);
+    lingerFor(io, stream, &tr.reader, max_unread_linger);
+}
+
+fn lingerFor(io: std.Io, stream: net.Stream, in: *Reader, most: usize) void {
     stream.shutdown(io, .send) catch return;
-    var left: usize = max_linger_drain;
+    var left: usize = most;
     while (left != 0) {
         const n = in.discard(.limited(left)) catch return; // EOF, reset or stall: done
         if (n == 0) return;
@@ -2640,6 +2686,12 @@ pub const ConnControl = struct {
     /// The connection's TLS session, once its handshake is through
     /// (`Upgraded.share`).
     tls: ?*TlsSession = null,
+    /// HTTP/1.1: the client may still be sending the request that is served
+    /// now, or that was served last and ended the connection. Its head was
+    /// refused before it was understood, or it has a body, which nobody is
+    /// known to have read to its end. A close then waits for the client first
+    /// (`lingerUnread`). Written and read by the connection's own task.
+    unread: bool = false,
     node: std.DoublyLinkedList.Node = .{},
 
     pub const Probe = struct {
@@ -2948,7 +3000,9 @@ pub fn serveStep(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuf
         break :blk lent orelse {
             // Nothing to lend: this is backpressure, and it is answered
             // rather than dropped. A connection closed without a word
-            // looks like a crash from the other end.
+            // looks like a crash from the other end. Its request is not
+            // read at all.
+            if (opts.control) |c| c.unread = true;
             _ = respondError(opts, out, null, 503, false);
             return .close;
         };
@@ -3057,6 +3111,9 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     var date_buf: [http_date_len]u8 = undefined;
     const date: ?[]const u8 = if (opts.now) |n| httpDateInto(n, &date_buf) else null;
 
+    // Until its head says otherwise: a head that is refused has an end
+    // nobody looked for.
+    if (opts.control) |c| c.unread = true;
     const block = h1.readHead(in, bufs.head) catch |err| switch (err) {
         error.HeadTooLarge => return respondError(opts, out, date, 431, false),
         error.MalformedHead => return respondError(opts, out, date, 400, false),
@@ -3078,6 +3135,10 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         error.UnsupportedVersion => 505,
         error.MalformedHead => 400,
     }, false);
+
+    // A request without a body is all here. One with a body counts as unread
+    // until the connection is kept (the end of this function).
+    if (opts.control) |c| c.unread = head.has_transfer_encoding or (head.content_length orelse 0) != 0;
 
     // From here the method is known, and the server's own answers follow it.
     const is_head = std.mem.eql(u8, head.method, "HEAD");
@@ -3392,6 +3453,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         drained += n;
         if (drained > max_unread_body_drain) return .close;
     }
+    if (opts.control) |c| c.unread = false;
     return .keep_alive;
 }
 
@@ -9898,6 +9960,81 @@ test "integration: read_header_timeout_ms cuts a head that arrives a line at a t
     const started_ns = nowNs(io);
     try testing.expectError(error.EndOfStream, sr.interface.take(1));
     try testing.expect((nowNs(io) - started_ns) / std.time.ns_per_ms < 5_000);
+}
+
+test "integration: an HTTP/1.1 connection that ends with a request unread is closed after our FIN and a while of reading, not with a reset" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Case = struct { name: []const u8, max_body: ?u64, declared: usize, first: usize, status: []const u8, ends: bool = true, stops: bool = false };
+    for ([_]Case{
+        // The handler reads nothing; more than the 256 KiB that are read for
+        // it lie behind its answer.
+        .{ .name = "unread body", .max_body = null, .declared = 400_000, .first = 300_000, .status = "HTTP/1.1 200 " },
+        // Refused at its head: nothing of the body was looked at.
+        .{ .name = "413", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 413 " },
+        // A client that neither sends the rest nor closes is waited for
+        // about a second, not for the read timeout.
+        .{ .name = "silent", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 413 ", .ends = false },
+        // A server that is asked to stop meanwhile does not wait for it.
+        .{ .name = "silent, the server stops", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 413 ", .ends = false, .stops = true },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var server = init(io, testing.allocator, .{
+            .handler = testHandler,
+            .read_timeout_ms = 20_000,
+            .request_timeout_ms = 20_000,
+            .max_body_bytes = c.max_body,
+        });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [256]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        const octets = try testing.allocator.alloc(u8, c.declared);
+        defer testing.allocator.free(octets);
+        @memset(octets, 'u');
+        try sw.interface.print("POST /hello HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{c.declared});
+        try sw.interface.writeAll(octets[0..c.first]);
+        try sw.interface.flush();
+        const began_ns = nowNs(io);
+        // The answer is out and the server is done with the request.
+        try sleepMs(io, 100);
+        if (c.ends) {
+            // What a client that did not look yet still sends: all of it is
+            // taken, where a reset would fail one of the writes or the read.
+            const rest = octets[c.first..];
+            try sw.interface.writeAll(rest[0 .. rest.len / 2]);
+            try sw.interface.flush();
+            try sleepMs(io, 30);
+            try sw.interface.writeAll(rest[rest.len / 2 ..]);
+            try sw.interface.flush();
+            try stream.shutdown(io, .send);
+        }
+        // The connection reads for most of a second still: half of one is
+        // enough only when the shutdown ends that.
+        if (c.stops) try server.shutdownGraceful(500);
+        var got: [1024]u8 = undefined;
+        var w: Writer = .fixed(&got);
+        // The whole answer, then an end: `error.ReadFailed` is a reset.
+        _ = try sr.interface.streamRemaining(&w);
+        try testing.expect(std.mem.startsWith(u8, w.buffered(), c.status));
+        try waitNoConns(io, &server);
+        if (!c.ends and !c.stops) {
+            const ms = (nowNs(io) - began_ns) / std.time.ns_per_ms;
+            // The wait began after the request's last octets left here.
+            try testing.expect(ms >= unread_linger_ms - 100);
+            try testing.expect(ms < 5_000);
+        }
+    }
 }
 
 /// Read one `testHandler` `/hello` answer: a 200 head, then its 5-byte body.

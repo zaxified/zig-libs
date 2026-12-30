@@ -5,6 +5,28 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **CHANGED** (server, HTTP/1.1): a connection that ends while its client may still be sending is
+  closed as an HTTP/2 one is: our FIN (the close_notify first under TLS), then what the client sends is read and
+  dropped until it closes, 1 s and 1 MiB at the most. That is a request whose head was refused (431, 400, 414, 505) or
+  one with a body after which the connection is not kept (a handler that read nothing with more than 256 KiB to come,
+  a 413, `Connection: close`), or one answered 503 for want of buffers. Closing at once made the kernel send a reset,
+  which drops what of the answer was not sent yet and on some systems what the client had not read. A request without
+  a body never waits; nothing is waited for on a server without any timeout, and a server that is stopping ends the
+  wait (`shutdownGraceful` keeps its deadline). A worker is held up to a second longer for a client that neither
+  sends nor closes, and `on_conn_state`'s `.closed` comes before that wait.
+
+- **2026-12-30** — **FIXED** (client, HTTP/2): three ways an answer was lost, each a POST that ended in
+  `error.RequestLost` (or a PUT sent twice) though the server had answered. A request without a body whose task went on
+  to send for others and failed there is asked whether it was answered, as one with a body was. A write that fails
+  while another call reads the connection waits for that reader, 100 ms at the most, before the session is ended. A
+  pooled connection that carries nothing is looked at before a request goes to it (its socket is read without
+  waiting until it has nothing more, as on HTTP/1.1; up to 50 ms for a record or a frame that came in part): one the
+  server ended, with a GOAWAY or without, also behind a PING, is not given the request.
+
+- **2026-12-30** — **ADDITIVE** (`h2_client.Session`, for a caller that keeps a shared session itself):
+  `isQuiet()`, `lost()` and `pollFor(ms)`, the three steps of the look at a session that carries nothing; the field
+  `rest_ms` (100), how long a write that failed waits for the answer that made it fail.
+
 - **2026-12-30** — **ADDITIVE** (server, a tunnel over HTTP/1.1 and TLS): `Server.Upgraded.share()`. A handler that reads
   on one task and writes on another calls it before it starts the second, and a write that waits for the client no
   longer stops the reads. Without it the two took turns at the connection's lock, which a write holds while it waits, so
