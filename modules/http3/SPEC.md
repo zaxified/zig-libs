@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-28 (1701/1784, 82 eq) · src c09bee7c7304ffe2
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (1788/1887, 98 eq) · src c205759aa4c01fc1
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -835,9 +835,12 @@ addresses to `lo`, 20 ms apart, and wants one question for them, no move, and th
 changes nothing and is skipped). It is skipped in the ordinary run and in CI, whose namespace gives the tests no privilege; run by hand
 that day: `unshare -rn zig build test-http3 -Dfresh-run -Dtest-filter="an address that comes"`, passed. Never tested: a real change of
 network with a server on another machine (the source address that changes, a move that follows from the watch alone); a second move
-with a retired connection that still has a request; a rule that changes alone; `init` where netlink is forbidden. Known to survive, by
-the review's reading (`pl.link.wake()` in `stayed` removed, `.cancel` for `.leave` there, `o.at = 0`, a group dropped from the watch's
-mask, `settle_max_ms`, `drain` that does nothing, the mapping of errors in `follow`): for the mutation run of this change.
+with a retired connection that still has a request; a rule that changes alone; `init` where netlink is forbidden. What the review
+read as surviving went into the mutation run of this change (Verification, "Mutation 2026-12-30"), and has tests since: the wake in
+`stayed`, the address an attempt is begun again at, `settle_max_ms` and the drain (both in the namespace test: the question comes
+within 700 ms of a burst's last message, and during 70 changes 20 ms apart), an error of a worker in `follow` (no descriptor to be
+had). That run found one defect, fixed the same day: a connection the server had retired with a GOAWAY and that then stayed at a
+move called the address useless when it was lost.
 
 **The seam.** `client_engine.zig` alone imports `quicio`. An engine gets a `client.Setup` and has `init`, `start`,
 `mailbox`, `finish`, `deinit` and `counts`; the pool asks of it `connect`, `now` and a carrier. Which one runs is a field,
@@ -1193,6 +1196,26 @@ over a kernel's QUIC sockets has to answer these.
   35 killed, 11 equivalent or unobservable, 0 open. Equivalent: cost only (a look more, the capacity of a buffer: five
   places), and conditions that another one covers (four). Unobservable: a race of a request with `deinit`, and a wipe
   that safe builds overwrite anyway.
+- **Mutation 2026-12-30, delta of the week's changes (103 mutants: the client and a change of network in
+  `client_watch`, `client_engine`, `client_pool`, `client`; the count of a connection's octets in two parts in
+  `user_engine` and `server`; the block of a head and the small field section in `session`; the ICMP cause in
+  `carrier`):** 87 killed (5 of them by a hang), 16 equivalent or unobservable, 0 open. The first run left 32 alive.
+  Sixteen of them have tests since, named in the changelog of that day, and the test for one showed a defect, fixed:
+  `Pool.stayed` did nothing for a connection that was retired already, so one that the server's GOAWAY had retired,
+  that stayed at a move and was lost with a request unanswered called the address useless (the test failed before the
+  change; mutant 102 is the old order, by hand). A worker's error in `moveIfChanged` is reached by a limit of descriptors at the lowest free
+  one (at zero the worker's own wait is refused, which is no finding). The watch thread is reached only by the test
+  that needs a network namespace of its own: its mutants ran under `unshare -rn`, a namespace per run, and the ordinary
+  suite does not hold them.
+  Equivalent: a `.quit` passed over at the first wait (the next one returns it); the IPv4 address group of the watch
+  (an address on an interface that is up changes a route too: the kernel's behaviour, not this code's); a place that is
+  up and not retired is the current one; a settle after the workers have left; `Own.set`, which only tests call; cost
+  only (the pre-check of detached streams twice, a section of exactly 1024 octets by the long way, a skipped frame copied
+  and wiped). Unobservable: the guard of the watch's deadline (it decides only for a message in the last millisecond; the
+  ceiling itself is held, mutant 103 by hand), a drain before the call, POLLHUP on the netlink socket, a settle that
+  comes one callback later (two places), the second look of `Own.load` without a writer in between, the wipe of a stack
+  copy. Lines of the change without a mutant: the mapping of errors, defaults, field declarations, comptime constants.
+  Not in this run: `http`'s `mux.zig` (the fields scanned once), which is that module's.
 - **Source re-pin 2026-12-29 (no run, `a291e9b2dfde6576` → `c09bee7c7304ffe2`):** tests only: a shorter idle timeout in one Debug case that waits it out.
 - **Source re-pin 2026-12-29 (no run, `9f35ca9ba99668d2` → `a291e9b2dfde6576`):** tests only: ceilings for connections without AES of the CPU, a steady allocator, a sweep skipped without TLS.
 - **Source re-pin 2026-12-28 (no run, `886266f8362f20c9` → `9f35ca9ba99668d2`):** tests only, two of the memory ceiling on a loaded machine.
