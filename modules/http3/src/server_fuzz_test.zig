@@ -774,7 +774,7 @@ fn Hostile(comptime Src: type) type {
         r: Rig(StreamsTransport),
         src: *Src,
         shared: @import("quic").endpoint.Ceiling.Shared,
-        own: std.atomic.Value(usize),
+        own: server.Own,
         soon_all: std.atomic.Value(usize),
         soon: server.Soon,
         rejected: std.atomic.Value(u64),
@@ -853,7 +853,7 @@ fn Hostile(comptime Src: type) type {
                 1 => s.shared.pressed.store(chance(src, 2), .monotonic),
                 2 => s.shared.over.store(chance(src, 2), .monotonic),
                 // A count of allocated octets: not one that no allocator can reach.
-                3 => s.own.store(extreme(src, u48, 100_000), .monotonic),
+                3 => s.own.set(extreme(src, u48, 100_000)),
                 4 => {
                     s.soon.take(extreme(src, usize, 100_000));
                     markExtra(.soon_taken);

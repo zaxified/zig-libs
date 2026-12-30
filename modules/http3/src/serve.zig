@@ -522,7 +522,9 @@ pub const Server = struct {
     /// One turn of an attached worker: takes what has arrived, drives connections, sends. It never blocks, and is
     /// bounded: some milliseconds, whatever comes. Only the few turns that end a worker go over all of its connections
     /// at once. No handler runs in it, unless the dispatcher does that. Always the
-    /// same thread. From `attach` on it has to be called until it says `.left`, or `wait` waits for ever and
+    /// same thread: with `Connections.max_memory` the worker counts what that thread allocates for connections without a
+    /// lock and adds it up here, so a turn on another thread is no danger to memory, and the sum that `max_memory` bounds
+    /// is no longer whole when the endpoint looks at it. From `attach` on it has to be called until it says `.left`, or `wait` waits for ever and
     /// the other workers never leave. A loop that cannot wait any more calls `stop`, and then this without waiting.
     pub fn turn(s: *Server, worker: usize) Turn {
         // Checked in every mode: such a worker would reject every request, and `wait` would not know of it.

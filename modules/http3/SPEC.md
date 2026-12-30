@@ -532,7 +532,9 @@ clients or event streams wants more threads, a `dispatcher` with fibers, or answ
 hold a record of the connection and no thread.
 
 **The memory of all connections** (`connections.max_memory`, 2026-12-27). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
-its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. **A connection may hold an eighth of what is free, its
+its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. The worker's own thread, which makes nearly all of these allocations (all of them where handlers are fibers of a loop), counts without a locked instruction and
+adds its part to the sum of all before the endpoint weighs it again: at the end of each of its callbacks, and with `Driver.loops` at the start of `turn`, for what handlers on the loop's thread did since. So the sum is whole at every look, as when
+every thread added to it at once (2026-12-30; `user_engine.App.settle`). It rests on a worker having one thread for life, which `attach` and `turn` ask for: a turn on another thread is no danger to memory, and makes the sum late. **A connection may hold an eighth of what is free, its
 allowance;** 16 KiB are laid aside for each until it holds as much. What keeps to it here, beside what `quic` does:
 
 - *Requests begin* while what the connection holds, what its handlers may leave and what each takes for itself (`handlerOwn`: writer, buffers, arena, 28 KB with the `response_buffer_size` of 4 KiB) is within the allowance. Past it one at a time: the next one when the client has taken the answer before it, or, when that handler takes longer than a second, has all there is of it;
@@ -1168,13 +1170,12 @@ over a kernel's QUIC sockets has to answer these.
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another
   origin when the number is taken. Size: S.
-- **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
-  profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
-  (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to
-  16 such pairs, and `Held.add`/`sub` were 5.6 % of the worker's time. Wanted: one counter on the path of an
-  allocation (the connection's own), the worker's sum brought up to date where the worker already is (its turn of
-  that connection), or another form with one locked instruction. The bound is for the idle and the hostile; an
-  ordinary request should not pay 5 % for it. Size: M.
+- **What is laid aside for a handler still costs two locked instructions an allocation** (2026-12-30, what is left of
+  "counting a connection's memory costs four locked instructions an allocation": the worker's thread now counts
+  without any, see "The memory of all connections"). While a handler has not used up what was laid aside for it
+  (`server.Soon.running`), each of its allocations takes its part out with a compare-and-swap there and a subtraction
+  from `Ceiling.Shared.soon`, on whatever thread. Wanted: the subtraction from the shared number joins what the
+  worker's thread settles, and `running` gets a part the owner writes alone. Size: S.
 - **The fields of a request are checked twice** (2026-12-29, the same profile): `session.Session.section` checks the
   decoded fields (`message.check`, 2.2 % of the worker) and `http`'s `mux.checkHead` checks them again on the
   handler's side (3.3 %). Wanted: one check, or the second told what the first established. Whether HTTP/2 has a

@@ -55,10 +55,20 @@ const Peer = struct {
     held: Held = undefined,
 
     /// Adds what goes through it to a number of its own and to one of the worker.
+    ///
+    /// Nearly every allocation of a connection is made by the thread that drives it: all of them where handlers are
+    /// fibers of a loop, the session's and the decoder's with a pool. That thread, `owner`, counts without a locked
+    /// instruction: its part of `own`, and the worker's `unsettled`, which `App.settle` adds to `all` before the
+    /// endpoint looks there again. Every other thread counts with two, as all did before. Which of the two it is, is
+    /// asked of the thread each time and taken from nothing else: a callback of the worker on a thread that is not
+    /// `owner` counts as any other thread.
     const Held = struct {
         child: Allocator,
         all: *std.atomic.Value(usize),
-        own: std.atomic.Value(usize) = .init(0),
+        /// `App.unsettled`: `owner` alone reads and writes it.
+        unsettled: *usize,
+        owner: std.Thread.Id,
+        own: server.Own = .{},
         /// Its `running` is written on any thread, the rest with the gate held.
         soon: server.Soon,
 
@@ -66,15 +76,24 @@ const Peer = struct {
             return .{ .ptr = x, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
         }
 
+        /// `n` octets more, or `-% n` fewer.
+        inline fn count(x: *Held, n: usize) void {
+            if (std.Thread.getCurrentId() == x.owner) {
+                x.own.addMine(n);
+                x.unsettled.* +%= n;
+            } else {
+                x.own.addOthers(n);
+                _ = x.all.fetchAdd(n, .monotonic);
+            }
+        }
+
         fn add(x: *Held, n: usize) void {
-            _ = x.own.fetchAdd(n, .monotonic);
-            _ = x.all.fetchAdd(n, .monotonic);
+            x.count(n);
             x.soon.take(n);
         }
 
         fn sub(x: *Held, n: usize) void {
-            _ = x.own.fetchSub(n, .monotonic);
-            _ = x.all.fetchSub(n, .monotonic);
+            x.count(0 -% n);
         }
 
         fn change(x: *Held, from: usize, to: usize) void {
@@ -171,11 +190,39 @@ const App = struct {
     counts: bool = false,
     /// Handlers write to it on their threads, so it has a cache line of its own.
     shared: quic.endpoint.Ceiling.Shared align(std.atomic.cache_line) = .{},
+    /// With `counts`: the thread of the worker, from its first connection on. One for life: the worker's own, or
+    /// with `Driver.loops` that of its loop.
+    owner: ?std.Thread.Id = null,
+    /// With `counts`: octets `owner` took for connections, and gave back (it wraps), that are not in
+    /// `shared.octets` yet: `settle`. Nobody else reads or writes it, and it begins a cache line that `shared` is
+    /// not in.
+    unsettled: usize align(std.atomic.cache_line) = 0,
 
     pub const Conn = *Peer;
 
     pub fn ceiling(a: *App) *quic.endpoint.Ceiling.Shared {
         return &a.shared;
+    }
+
+    /// Adds what the worker's thread counted for itself to what the endpoint weighs. The endpoint weighs before each
+    /// turn of a connection (`Endpoint.receive`, `next`), on this thread, so it is called wherever this thread has
+    /// allocated and goes back there: at the end of each callback that allocates or frees, and with `Driver.loops`
+    /// before the worker's turn, for what handlers on the loop's thread did since the last one. The sum is then
+    /// whole at every look. On another thread it does nothing.
+    fn settle(a: *App) void {
+        if (!a.counts or a.owner != std.Thread.getCurrentId()) return;
+        if (a.unsettled == 0) return;
+        _ = a.shared.octets.fetchAdd(a.unsettled, .monotonic);
+        a.unsettled = 0;
+    }
+
+    /// In a callback of the worker: it is on its one thread. Where it is not, the contract of `serve.attach` and
+    /// `turn` is broken; nothing is unsafe then, and what `max_memory` counts is no longer the worker's whole sum
+    /// at every look.
+    fn onOwner(a: *App) void {
+        if (!a.counts) return;
+        const here = std.Thread.getCurrentId();
+        if (a.owner) |owner| std.debug.assert(owner == here) else a.owner = here;
     }
 
     pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
@@ -231,11 +278,13 @@ const App = struct {
         o.wake = Peer.wake;
         o.wake_ctx = p;
         if (a.counts) {
-            p.held = .{ .child = a.gpa, .all = &a.shared.octets, .soon = .{ .all = &a.shared.soon } };
+            a.onOwner();
+            p.held = .{ .child = a.gpa, .all = &a.shared.octets, .unsettled = &a.unsettled, .owner = a.owner.?, .soon = .{ .all = &a.shared.soon } };
             o.ceiling = &a.shared;
             o.own = &p.held.own;
             o.soon = &p.held.soon;
         }
+        defer a.settle();
         try p.h3.init(if (a.counts) p.held.allocator() else a.gpa, o);
         conn.* = p;
         _ = a.opened.fetchAdd(1, .release);
@@ -256,6 +305,8 @@ const App = struct {
 
     pub fn drive(a: *App, conn: *Conn, c: *Connection, now: quic.Instant) quicio.Turn {
         const h3 = &conn.*.h3;
+        a.onOwner();
+        defer a.settle();
         if (conn.*.unproved and !c.isOver()) if (c.provedAddress()) |address| {
             conn.*.unproved = false;
             if (!a.tellProved(conn.*, address)) h3.close(&conn.*.carrier, code.excessive_load);
@@ -263,7 +314,7 @@ const App = struct {
         const turn = h3.drive(&conn.*.carrier, now);
         // What a handler still has after `.done` is no longer the connection's to give back.
         comptime std.debug.assert(server.waiting_aside == quic.endpoint.Ceiling.aside);
-        if (a.counts) c.beside = if (turn == .done) .{} else beside(@sizeOf(Peer) + conn.*.held.own.load(.monotonic), h3.queued());
+        if (a.counts) c.beside = if (turn == .done) .{} else beside(@sizeOf(Peer) + conn.*.held.own.load(), h3.queued());
         return switch (turn) {
             .again => .again,
             .wait => .{ .wait = h3.nextDeadline() },
@@ -287,6 +338,7 @@ const App = struct {
 
     pub fn gone(a: *App, conn: *Conn) void {
         const p = conn.*;
+        defer a.settle();
         // First: a handler that ends from here on may be the last.
         p.orphan.store(true, .release);
         p.h3.abandon();
@@ -335,6 +387,7 @@ const App = struct {
 
     fn reap(task: *Group.Task, _: *Group.Worker) void {
         const a: *App = @alignCast(@fieldParentPtr("reaper", task));
+        defer a.settle();
         // Before the list is looked at: who ends behind this look asks for another one. And who found the
         // flag set has the gate until it is done, so this look waits for it there.
         _ = a.asked.swap(false, .acq_rel);
@@ -494,6 +547,9 @@ pub const Engine = struct {
             std.debug.assert(a.leaving == null);
             // Every handler that was handed over has taken what was laid aside for it, or it was given back.
             std.debug.assert(a.shared.soon.load(.monotonic) == 0);
+            // And every octet that was counted for a connection is counted back, on whatever thread: together, because
+            // a handler that outlived its worker on the worker's thread has nobody who settles for it.
+            std.debug.assert(a.shared.octets.load(.monotonic) +% a.unsettled == 0);
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
         }
         e.gpa.free(e.apps);
@@ -521,6 +577,8 @@ pub const Engine = struct {
     }
 
     pub fn turn(e: *Engine, worker: usize) serve.Turn {
+        // What handlers on this thread took and gave back since the last turn, before the endpoint weighs it.
+        e.apps[worker].settle();
         // `wait` has the error.
         switch (e.group.turn(worker) catch .left) {
             .again => return .again,
@@ -600,11 +658,15 @@ pub const Engine = struct {
         };
         const ended = e.group.wait();
         // Only of workers that `dismiss` ended: the others stay until the last handler is out.
-        for (e.apps) |*a| while (a.leaving) |p| {
-            a.leaving = p.next;
-            // Waits for its handlers.
-            a.free(p);
-        };
+        for (e.apps) |*a| {
+            while (a.leaving) |p| {
+                a.leaving = p.next;
+                // Waits for its handlers.
+                a.free(p);
+            }
+            // This may be the thread of a loop whose worker has left.
+            a.settle();
+        }
         ended catch return error.NetworkFailed;
     }
 
@@ -648,22 +710,121 @@ pub const Engine = struct {
 test "what goes through a connection's allocator counts for it and for all, and comes off what was laid aside" {
     var all: std.atomic.Value(usize) = .init(5);
     var aside: std.atomic.Value(usize) = .init(1000);
-    var x: Peer.Held = .{ .child = std.testing.allocator, .all = &all, .soon = .{ .all = &aside } };
+    // On a thread that is not the owner's: every number at once.
+    var unsettled: usize = 0;
+    var x: Peer.Held = .{ .child = std.testing.allocator, .all = &all, .unsettled = &unsettled, .owner = std.Thread.getCurrentId() +% 1, .soon = .{ .all = &aside } };
     x.soon.running.store(1000, .monotonic);
     const memory = try x.allocator().alloc(u8, 100);
-    try std.testing.expectEqual(@as(usize, 100), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 100), x.own.load());
     try std.testing.expectEqual(@as(usize, 105), all.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 900), aside.load(.monotonic));
     // Grown and shrunk in place: by the difference.
     x.change(100, 300);
-    try std.testing.expectEqual(@as(usize, 300), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 300), x.own.load());
     try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
     x.change(300, 100);
-    try std.testing.expectEqual(@as(usize, 100), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 100), x.own.load());
     x.allocator().free(memory);
-    try std.testing.expectEqual(@as(usize, 0), x.own.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), x.own.load());
     try std.testing.expectEqual(@as(usize, 5), all.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 700), aside.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), unsettled);
+}
+
+test "the owner's thread counts for itself: the connection's number at once, the worker's when it settles" {
+    const t = std.testing;
+    var a: App = undefined;
+    a.counts = true;
+    a.owner = std.Thread.getCurrentId();
+    a.unsettled = 0;
+    a.shared = .{};
+    a.shared.octets.store(5, .monotonic);
+    var x: Peer.Held = .{ .child = t.allocator, .all = &a.shared.octets, .unsettled = &a.unsettled, .owner = a.owner.?, .soon = .{ .all = &a.shared.soon } };
+    a.shared.soon.store(1000, .monotonic);
+    x.soon.running.store(1000, .monotonic);
+    const memory = try x.allocator().alloc(u8, 100);
+    try t.expectEqual(@as(usize, 100), x.own.load());
+    try t.expectEqual(@as(usize, 100), x.own.mine.load(.monotonic));
+    // What was laid aside for a handler goes as before.
+    try t.expectEqual(@as(usize, 900), a.shared.soon.load(.monotonic));
+    try t.expectEqual(@as(usize, 5), a.shared.octets.load(.monotonic));
+    a.settle();
+    try t.expectEqual(@as(usize, 105), a.shared.octets.load(.monotonic));
+    try t.expectEqual(@as(usize, 0), a.unsettled);
+
+    // Freed by another thread: that one's numbers go down at once, and the two parts of the connection's cancel.
+    const Other = struct {
+        fn free(held: *Peer.Held, octets: []u8) void {
+            held.allocator().free(octets);
+        }
+    };
+    const other = try std.Thread.spawn(.{}, Other.free, .{ &x, memory });
+    other.join();
+    try t.expectEqual(@as(usize, 0), x.own.load());
+    try t.expectEqual(@as(usize, 100), x.own.mine.load(.monotonic));
+    try t.expectEqual(@as(usize, 5), a.shared.octets.load(.monotonic));
+
+    // Taken and given back between two settles: nothing to add, and a free alone settles downwards.
+    const more = try x.allocator().alloc(u8, 300);
+    a.settle();
+    try t.expectEqual(@as(usize, 305), a.shared.octets.load(.monotonic));
+    x.allocator().free(more);
+    try t.expectEqual(@as(usize, 305), a.shared.octets.load(.monotonic));
+    a.settle();
+    try t.expectEqual(@as(usize, 5), a.shared.octets.load(.monotonic));
+    try t.expectEqual(@as(usize, 0), x.own.load());
+
+    // A thread that is not the owner settles nothing, whatever calls it.
+    a.unsettled = 7;
+    const Stranger = struct {
+        fn settle(app: *App) void {
+            app.settle();
+        }
+    };
+    const stranger = try std.Thread.spawn(.{}, Stranger.settle, .{&a});
+    stranger.join();
+    try t.expectEqual(@as(usize, 7), a.unsettled);
+    try t.expectEqual(@as(usize, 5), a.shared.octets.load(.monotonic));
+}
+
+test "the owner and other threads count through one allocator at once, and nothing is lost or seen below zero" {
+    const t = std.testing;
+    var all: std.atomic.Value(usize) = .init(0);
+    var aside: std.atomic.Value(usize) = .init(0);
+    var unsettled: usize = 0;
+    var x: Peer.Held = .{ .child = t.allocator, .all = &all, .unsettled = &unsettled, .owner = std.Thread.getCurrentId(), .soon = .{ .all = &aside } };
+    const rounds = 20_000;
+    const Work = struct {
+        /// Blocks the owner took, for others to free, and the other way round.
+        const Box = struct { slot: std.atomic.Value(?[*]u8) = .init(null) };
+
+        fn run(held: *Peer.Held, mine: *Box, theirs: *Box, wrong: *std.atomic.Value(bool)) void {
+            const gpa = held.allocator();
+            for (0..rounds) |i| {
+                const own_block = gpa.alloc(u8, 64) catch return wrong.store(true, .monotonic);
+                // Every other one goes to the other side, which frees it; the rest is freed here.
+                if (i % 2 == 0) {
+                    if (mine.slot.swap(own_block.ptr, .acq_rel)) |left| gpa.free(left[0..64]);
+                } else gpa.free(own_block);
+                if (theirs.slot.swap(null, .acq_rel)) |got| gpa.free(got[0..64]);
+                // Sixteen blocks are out at most: three in the hands of each thread, one in each box. A reader may be off by
+                // what moved between its loads, and never by a number that passed below zero or by the sum of an hour.
+                if (held.own.load() > 64 * 64) wrong.store(true, .monotonic);
+            }
+        }
+    };
+    var boxes: [4]Work.Box = @splat(.{});
+    var wrong: std.atomic.Value(bool) = .init(false);
+    var threads: [3]std.Thread = undefined;
+    for (&threads, 1..) |*th, i| th.* = try std.Thread.spawn(.{}, Work.run, .{ &x, &boxes[i], &boxes[(i + 1) % boxes.len], &wrong });
+    Work.run(&x, &boxes[0], &boxes[1], &wrong);
+    for (threads) |th| th.join();
+    for (&boxes) |*b| if (b.slot.swap(null, .acq_rel)) |left| x.allocator().free(left[0..64]);
+    try t.expect(!wrong.load(.monotonic));
+    try t.expectEqual(@as(usize, 0), x.own.load());
+    // The owner's part of the worker's sum is still its own.
+    try t.expectEqual(@as(usize, 0), all.load(.monotonic) +% unsettled);
+    try t.expectEqual(@as(usize, 0), x.own.mine.load(.monotonic) +% x.own.others.load(.monotonic));
 }
 
 test "the endpoint is told what a connection holds, and each part of it by its name" {

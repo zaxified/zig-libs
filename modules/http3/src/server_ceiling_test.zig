@@ -35,7 +35,7 @@ fn outRecord(comptime T: type) u64 {
 const Stand = struct {
     shared: quic.endpoint.Ceiling.Shared = .{},
     /// What the connection holds.
-    held: std.atomic.Value(usize) = .init(0),
+    held: server.Own = .{},
     soon: server.Soon = undefined,
     detached: ?http.mux.Detached = null,
     read: u64 = 0,
@@ -148,7 +148,7 @@ test "ceiling: handlers begin while what each may leave and takes for itself is 
         try r.init(.{ .options = o });
         defer r.deinit();
         still(&r);
-        x.held.store(12_345, .monotonic);
+        x.held.set(12_345);
         x.free(12_345 + case.free);
         try testing.expectEqual(case.begin, try begins(&r, 8));
     };
@@ -161,7 +161,7 @@ test "ceiling: within half of it handlers begin whatever else is held, to the oc
         try r.init(.{ .options = x.options(), .max_handlers = 12 });
         defer r.deinit();
         still(&r);
-        x.held.store(3 << 20, .monotonic);
+        x.held.set(3 << 20);
         x.free(2 * 4 * (outRecord(T) + own + each) - short);
         try testing.expectEqual(5 - short, try begins(&r, 12));
     };
@@ -190,7 +190,7 @@ test "ceiling: answers the client has not taken count to the octet, and no handl
             sum += outRecord(T) + p.given - p.acked;
         }
         try testing.expectEqual(@as(usize, 40), r.conn.outs.items.len);
-        x.held.store(3 << 20, .monotonic);
+        x.held.set(3 << 20);
         x.free(2 * (sum + 2 * (outRecord(T) + own + each)) - short);
         try testing.expectEqual(2 - short, try begins(&r, 4));
         try done(&r, &x);
@@ -210,7 +210,7 @@ test "ceiling: a client that asks and gives up at once has no more handlers for 
         try r.init(.{ .options = x.options(), .max_handlers = 12 });
         defer r.deinit();
         still(&r);
-        x.held.store(3 << 20, .monotonic);
+        x.held.set(3 << 20);
         x.free(2 * 4 * (outRecord(T) + own + each));
         var ids: [5]StreamId = undefined;
         for (&ids) |*id| id.* = try r.request(&harness.get, true);
@@ -340,7 +340,7 @@ test "ceiling: past it nobody begins beside an answer until the client has taken
             try testing.expectEqual(@as(usize, 1), try begins(&r, 1));
             base = acked(&r);
         }
-        x.held.store(1, .monotonic);
+        x.held.set(1);
         x.free(0);
         try testing.expectEqual(@as(usize, 0), try begins(&r, 1));
         if (!no_credit) while (true) {
@@ -771,10 +771,10 @@ test "ceiling: a connection within a quarter of the allowance is not looked thro
         const allowance = 4 * (waiting - 1);
         x.free(allowance);
         // What waits is more, but nobody has said so.
-        x.held.store(allowance / 4, .monotonic);
+        x.held.set(allowance / 4);
         try r.run();
         try testing.expectEqual(waiting, r.conn.queued().waiting);
-        x.held.store(allowance / 4 + 1, .monotonic);
+        x.held.set(allowance / 4 + 1);
         try r.run();
         try testing.expectEqual(waiting / 10 * 9, r.conn.queued().waiting);
         try done(&r, &x);
@@ -784,7 +784,7 @@ test "ceiling: a connection within a quarter of the allowance is not looked thro
 
 /// Counts what is allocated through it, and the most there ever was.
 const Counting = struct {
-    all: *std.atomic.Value(usize),
+    all: *server.Own,
     most: usize = 0,
 
     fn allocator(c: *Counting) std.mem.Allocator {
@@ -792,8 +792,8 @@ const Counting = struct {
     }
 
     fn change(c: *Counting, from: usize, now: usize) void {
-        const n = c.all.load(.monotonic) + now - from;
-        c.all.store(n, .monotonic);
+        const n = c.all.load() + now - from;
+        c.all.set(n);
         c.most = @max(c.most, n);
     }
 
@@ -835,7 +835,7 @@ test "ceiling: long heads that come in one turn are turned away one by one, not 
         still(&r);
         try testing.expectEqual(@as(usize, 1), try begins(&r, 1));
         x.free(60_000);
-        const before = x.held.load(.monotonic);
+        const before = x.held.load();
         count.most = 0;
         const long = harness.get ++ .{field("cookie", &@as([10_000]u8, @splat('c')))};
         for (0..30) |_| _ = try r.request(&long, true);
