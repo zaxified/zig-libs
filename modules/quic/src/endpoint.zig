@@ -226,6 +226,13 @@ pub const Config = struct {
     /// Version Negotiation, stateless resets and refusals, so many of each in a second; the next
     /// ones stay unsaid. 0: none.
     answers_per_second: u32 = 100,
+    /// Of each of those kinds, how many go to one host in a second: an IPv4 address, or the /64 of an IPv6 one, at
+    /// any port. What a host asks for above that stays unsaid and is not taken from what the others may have, so
+    /// one that sends junk without end does not use up the resets and Version Negotiations of everybody else. A
+    /// second's worth may go at once: after a restart a host with many connections needs a reset for each. Null:
+    /// a quarter of `answers_per_second`, one at least. 0: no limit for one host. Retries are not counted: clients
+    /// behind one address share it, and a client that gets no Retry has no other way in.
+    answers_per_address: ?u32 = null,
     /// Retries. Far more, because a client that gets none has no other way in, and in a flood of first packets it shares
     /// this number with them. The default is above what one worker gets done (some 50,000 a second), so its time is the
     /// bound; a Retry is never longer than what it answers. Lower it where that time is needed for something else.
@@ -259,7 +266,7 @@ pub const Config = struct {
             c.unproved_factor == 0 or c.unproved_factor > paths.max_factor or
             c.workers == 0 or c.workers > 256 or c.worker >= c.workers or
             (c.keys.token == null and (c.workers != 1 or c.keys.token_before != null)) or
-            @max(c.answers_per_second, c.retries_per_second, c.trials_per_second) > std.time.ns_per_s) return error.InvalidConfig;
+            @max(c.answers_per_second, c.answers_per_address orelse 0, c.retries_per_second, c.trials_per_second) > std.time.ns_per_s) return error.InvalidConfig;
         if (c.cid_len > types.max_cid_len or c.cid_len < 8) {
             if (c.cid_len != 0 or c.server or c.workers != 1) return error.InvalidConfig;
         }
@@ -421,6 +428,9 @@ pub const Stats = struct {
     bad_tokens: u64 = 0,
     /// Answers the rate did not allow.
     unsaid: u64 = 0,
+    /// Among them: those the rate of their kind had room for and the share of one host had not
+    /// (`Config.answers_per_address`).
+    unsaid_address: u64 = 0,
     /// Datagrams without a header that could be read, or from port 0.
     dropped_malformed: u64 = 0,
     /// Datagrams of no connection that are not answered.
@@ -439,20 +449,32 @@ pub const Stats = struct {
     ended: connection.Stats = .{},
 };
 
-/// So many a second, a tenth of them at once.
+/// So many a second, a tenth of them at once; for one host (`Config.answers_per_address`) a second's worth at once.
 const Bucket = struct {
     /// When the last one allowed is paid for.
     paid: Instant = 0,
 
     fn take(b: *Bucket, now: Instant, per_second: u32) bool {
-        if (per_second == 0) return false;
-        const each = std.time.ns_per_s / per_second;
-        const ahead = @max(b.paid, now);
-        if (ahead - now > @max(1, per_second / 10) * each - each) return false;
-        b.paid = ahead +| each;
+        return b.takeOf(now, per_second, @max(1, per_second / 10));
+    }
+
+    /// `at_once`: how many may go at the same instant, one or more.
+    fn takeOf(b: *Bucket, now: Instant, per_second: u32, at_once: u32) bool {
+        if (!b.has(now, per_second, at_once)) return false;
+        b.paid = @max(b.paid, now) +| std.time.ns_per_s / per_second;
         return true;
     }
+
+    /// Whether `takeOf` would give one now. Takes nothing.
+    fn has(b: *const Bucket, now: Instant, per_second: u32, at_once: u32) bool {
+        if (per_second == 0) return false;
+        const each = std.time.ns_per_s / per_second;
+        return @max(b.paid, now) - now <= @as(u64, at_once) * each - each;
+    }
 };
+
+/// The kinds of answer that `Config.answers_per_second` and `Config.answers_per_address` count, each by itself.
+const Answer = enum(u8) { negotiation, reset, refusal };
 
 /// The caller's allocator, and how much of it connections and the pool hold.
 const Counting = struct {
@@ -606,9 +628,15 @@ pub const Endpoint = struct {
     refusals: Bucket = .{},
     retries: Bucket = .{},
     trying: Bucket = .{},
+    /// What single hosts were answered, `Config.answers_per_address`: a host has one place for each kind of answer,
+    /// found by the hash that the routes are keyed with and never looked for further. Two hosts that fall into
+    /// one place share it, which the key keeps from being arranged; nothing is stored of a host but that time.
+    hosts: [hosts_len]Bucket = @splat(.{}),
     counters: Stats = .{},
 
     const max_own = 4;
+    /// A power of two. 4 KiB in the endpoint, allocated with it.
+    pub const hosts_len = 512;
 
     /// Everything the endpoint itself needs is allocated here, for `max_connections`. `seed` is 32
     /// octets from `io.randomSecure`, used for nothing else; it is not kept.
@@ -730,7 +758,7 @@ pub const Endpoint = struct {
 
     /// Tells the sender that the connection with our ID `dcid` is no more. `d` has `reset_cause` octets or more.
     fn gone(e: *Endpoint, now: Instant, d: *const connection.Datagram, dcid: []const u8, reply: *[max_reply]u8) ?Outcome {
-        if (!e.allowed(&e.resets, now, e.cfg.answers_per_second)) return null;
+        if (!e.answerAllowed(.reset, &d.remote, now)) return null;
         var token: [16]u8 = undefined;
         token_mod.reset(&token, e.resetKey(), dcid);
         var noise: [answers.reset_most]u8 = undefined;
@@ -771,7 +799,7 @@ pub const Endpoint = struct {
                 e.counters.dropped_unknown += 1;
                 return null;
             }
-            if (!e.allowed(&e.negotiations, now, e.cfg.answers_per_second)) return null;
+            if (!e.answerAllowed(.negotiation, &d.remote, now)) return null;
             e.counters.negotiations += 1;
             return e.answer(d.local, d.remote, answers.versionNegotiation(reply, h.dcid, h.scid, h.version, e.cfg.versions, e.random()));
         }
@@ -1315,7 +1343,7 @@ pub const Endpoint = struct {
     }
 
     fn refusal(e: *Endpoint, now: Instant, in: *const Incoming, code: TransportError, reply: *[max_reply]u8) ?Transmit {
-        if (!e.allowed(&e.refusals, now, e.cfg.answers_per_second)) return null;
+        if (!e.answerAllowed(.refusal, &in.remote, now)) return null;
         e.counters.refusals += 1;
         const own = e.drawCid();
         const said = answers.close(reply, in.version, &in.dcid, &in.scid, &own, code);
@@ -1338,6 +1366,34 @@ pub const Endpoint = struct {
         const yes = b.take(now, per_second);
         e.counters.unsaid += @intFromBool(!yes);
         return yes;
+    }
+
+    /// One answer of `kind` to `remote`: the rate of the kind, and before it is taken from, the share of the host.
+    /// In this order, so that neither pays for an answer the other one refuses: a host over its share takes nothing
+    /// from the others, and one that is refused for the others' sake keeps its share.
+    fn answerAllowed(e: *Endpoint, kind: Answer, remote: *const Address, now: Instant) bool {
+        const per_second = e.cfg.answers_per_second;
+        const b = switch (kind) {
+            .negotiation => &e.negotiations,
+            .reset => &e.resets,
+            .refusal => &e.refusals,
+        };
+        if (!b.has(now, per_second, @max(1, per_second / 10))) {
+            e.counters.unsaid += 1;
+            return false;
+        }
+        const share = e.cfg.answers_per_address orelse @max(1, per_second / 4);
+        if (share != 0) {
+            var host: [17]u8 = undefined;
+            token_mod.hostOctets(&host, remote);
+            const place = &e.hosts[e.routes.ofHost(@backingInt(kind), &host) & (hosts_len - 1)];
+            if (!place.takeOf(now, share, share)) {
+                e.counters.unsaid += 1;
+                e.counters.unsaid_address += 1;
+                return false;
+            }
+        }
+        return b.take(now, per_second);
     }
 
     /// To an address that proved nothing.

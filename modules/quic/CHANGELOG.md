@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **CONSUMER-VISIBLE, a default that changes behaviour:** the answers an endpoint gives without a
+  connection have a share for one host. New `endpoint.Config.answers_per_address: ?u32` (null, the default: a quarter
+  of `answers_per_second`, one at least; a number: so many a second; 0: no share, as before) and `Stats.unsaid_address`
+  (counted in `unsaid` too). Of each kind (Version Negotiation, stateless reset, refusal) one host, an IPv4 address or
+  an IPv6 /64 at any port, now has 25 a second with the defaults, a second's worth of them at once, and what it asks
+  for above that is not taken from the others: before, a hundred junk datagrams a second from one sender used up all
+  resets, and the clients of a restarted server were not told (amplification review 2026-12-27, L4). Retries are not
+  counted. The shares are 512 places of 8 octets inside `Endpoint` (4 KiB more in the struct, nothing allocated),
+  found by the routes' keyed hash; two hosts in one place share it. A value above 10^9 is `InvalidConfig`.
+  **Who has to do something:** a server that answers one address with more than a quarter of its rate on purpose (a
+  load generator, a proxy in front of all clients) sets `answers_per_address = 0` or a number. One test of the suite
+  changed for it: "endpoint: full means refused for who has proved its address, and silence for others" asks for
+  the whole rate of refusals from one host and now says `answers_per_address = 0` (the same scenario with the share
+  is in the new `endpoint_hosts_test.zig`: 50 answers where the kind alone gives 110). No other test's figure moved.
+
 - **2026-12-30** — Fix, of the entry below (not released), from its review; that entry describes the result. Where a
   peer asked that gaps wait, more ranges than an ACK frame names (32) could become new before an ACK was due and the
   oldest packets were never acknowledged: an ACK leaves as well after 15 packets that each may have begun a range.

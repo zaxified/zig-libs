@@ -302,7 +302,7 @@ threads, who frees what, and what one client can take from the others.
 
 `stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
-`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
+`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `unsaid` and `unsaid_address` (stateless resets, refusals and Version Negotiations left out by their rate, and those among them that one client address asked for above its quarter of it), `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
 (lost to a socket buffer that was too small), and with `max_memory` `memory_held` (now, as each worker saw it in its last turn: a quiet one shows what a handler allocated since only when something wakes it), `memory_refused`, `memory_closed`. `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
 
 **Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:

@@ -1365,10 +1365,25 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 2 | real addresses that ask for much and take little, or send what nobody reads | each connection within its flow control and `send_conn_cap`; all together only with `Config.ceiling`, see "The ceiling" | slower, then refused, then closed |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than anything that causes one, so one in a row at most; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
+| — | one host that asks for answers without end (junk for connections nobody has, versions nobody speaks, Initials for a server that is full) | `answers_per_address`: of each kind a quarter of `answers_per_second` for one host, so 25 a second; the rest is the others' | silence for that host, `Stats.unsaid_address` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
 | — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
 | — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
+
+**The share of one host** (`Config.answers_per_address`, since 2026-12-30). The rate of a kind of answer is the endpoint's, and until then one sender had all of it:
+a hundred junk datagrams a second used up the stateless resets, and the clients of a server that had restarted were not told (amplification review 2026-12-27, L4).
+Now each kind (Version Negotiation, stateless reset, refusal) gives one host a share: null, the default, is a quarter of `answers_per_second` and one at least, a number is that number, 0 is no share.
+A host is an IPv4 address or the first 64 bits of an IPv6 address, at any port (what a NEW_TOKEN token names; `::ffff:a.b.c.d` is the IPv4 address).
+A second's worth of the share may go at once, where the kind lets a tenth go: a host with many connections needs a reset for each after a restart, and within one instant the kind's tenth is the bound anyway.
+The kind is asked first and taken from last, so neither pays for what the other refuses: a host over its share takes nothing from the others (`Stats.unsaid_address`, counted in `unsaid` too), and
+one that the kind refuses keeps its share. **Retries are not counted**: clients behind one address share it, a Retry is never longer than its cause, and a client that gets none has no other way in.
+*What it does not do:* junk under forged addresses has a share for each address it names and still uses up the kind's rate, as before; nothing but that rate bounds it.
+*Where the shares are kept:* 512 places of 8 octets in the endpoint itself (4 KiB, `Endpoint.hosts`; nothing is allocated and no test's count of allocations moved), each the time until which it is paid.
+A host has one place for each kind, found by the routes' keyed hash of kind and host and looked for no further. Nothing else is kept of a host, so two that fall into one place share it:
+with the key drawn for each endpoint nobody can arrange that, and by chance it is one host in 512 for each place in use (a test counts them among 4,000 hosts).
+The share was made a part of the kind's rate and not a number of its own after a note of the session that holds `quic`'s recovery: a fixed ten a second is too little for resets to a host with many connections,
+and a part follows what the operator set.
 
 **What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`, and since 2026-12-30 `retries_per_second` in 24 bits: one word of 64, so one atomic load) that endpoints of all threads share and
 its owner may store anew at any time. With it the three are the value's and not the configuration's, so a `store` that leaves one out sets its default. The rate of Retries is each endpoint's own, read with the value: a lower one holds from the next datagram on. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
