@@ -34,6 +34,9 @@ pub const Probe = struct {
     errors: u32 = 0,
     status: u16 = 0,
     early: bool = false,
+    /// What `ownLimits` answers for `/own`, and how often it was asked.
+    own: http.mux.BodyLimits = .{},
+    asked: u32 = 0,
 
     // detached responses
     streams: ?Detached = null,
@@ -65,6 +68,13 @@ pub const Probe = struct {
         }) catch @panic("memory");
     }
 
+    /// `Options.body_limits`: `/own` has `own`, every other route the connection's.
+    pub fn ownLimits(ctx: ?*anyopaque, preview: http.mux.RequestPreview) http.mux.BodyLimits {
+        const p: *Probe = @ptrCast(@alignCast(ctx));
+        p.asked += 1;
+        return if (std.mem.eql(u8, preview.path(), "/own")) p.own else .{};
+    }
+
     pub fn options(p: *Probe) server.Options {
         return .{
             .handler = site,
@@ -94,7 +104,7 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         }
     }.is;
     if (is(req, "/")) return rw.writeAll("ok");
-    if (is(req, "/up")) {
+    if (is(req, "/up") or is(req, "/own")) {
         _ = try req.reader().streamRemaining(rw.writer());
         return;
     }
@@ -1328,6 +1338,177 @@ test "without body_rate a body that a handler reads may take for ever, an octet 
         try r.run();
         try testing.expectEqualStrings("x", r.seen(id).body.items);
         try r.empty();
+    };
+}
+
+test "body_limits: a route without a clock keeps a collected body that stands still, and the route beside it is ended as ever" {
+    inline for (both) |T| {
+        var p: Probe = .{ .own = .{ .timeout = 0 } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .client = patient });
+        defer r.deinit();
+        const own = try r.request(&postTo("/own"), false);
+        const up = try r.request(&postTo("/up"), false);
+        try r.send(own, "x", false);
+        try r.send(up, "x", false);
+        try ticks(&r, up, 61 * second);
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(up)));
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        // Nothing has a clock any more, an hour and more.
+        for (0..10) |_| {
+            r.h.now += 600 * second;
+            for (0..5) |_| _ = try r.turn();
+            try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+        }
+        try r.send(own, "y", true);
+        try r.run();
+        try testing.expectEqualStrings("xy", r.seen(own).body.items);
+        // Once for each request, whatever came of it.
+        try testing.expectEqual(@as(u32, 2), p.asked);
+        try r.empty();
+    }
+}
+
+test "body_limits: a route without a clock on a connection with body_rate: its handler may wait for an hour, the other's not" {
+    inline for (both) |T| {
+        var p: Probe = .{ .own = .{ .timeout = 0 } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        o.stream_request = always;
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .threads = true, .client = patient, .max_handlers = 2 });
+        defer r.deinit();
+        const own = try r.request(&postTo("/own"), false);
+        const up = try r.request(&postTo("/up"), false);
+        try awaited(&r, own);
+        try awaited(&r, up);
+        try starved(&r, up, 4 * span);
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(up)));
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        for (0..10) |_| {
+            r.h.now += 600 * second;
+            for (0..5) |_| _ = try r.turn();
+            try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        }
+        try r.send(own, "x", true);
+        try r.run();
+        try testing.expectEqualStrings("x", r.seen(own).body.items);
+        try r.empty();
+    }
+}
+
+test "body_limits: a route with a rate of its own on a connection without one is held to it, and the route beside it is not" {
+    const body: [160]u8 = @splat('b');
+    inline for (both) |T| {
+        var p: Probe = .{ .own = .{ .timeout = span, .rate = 10 } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.stream_request = always;
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .threads = true, .client = patient, .max_handlers = 2 });
+        defer r.deinit();
+        const own = try r.request(&postTo("/own"), false);
+        const up = try r.request(&postTo("/up"), false);
+        try awaited(&r, own);
+        try awaited(&r, up);
+        // A window's worth in every half of one: never late.
+        for (0..8) |_| {
+            try r.send(own, &body, false);
+            try awaited(&r, own);
+            try ticks(&r, own, span / 2);
+        }
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        // Then a quarter of it and nothing more.
+        try r.send(own, body[0..40], false);
+        try starved(&r, own, 4 * span);
+        // Until its handler has returned.
+        try r.until(&p.left, 1);
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(own)));
+        try testing.expectEqual(@as(u32, 1), p.failed.load(.acquire));
+        // The other one's handler has waited all the time for a body that brought nothing, and without a rate that is
+        // the dispatcher's to bound, not this clock's.
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(up)));
+        try r.send(up, "x", true);
+        try r.run();
+        try testing.expectEqualStrings("x", r.seen(up).body.items);
+        try r.empty();
+    }
+}
+
+test "body_limits: a route with a longer timeout of its own: a collected body may stand for that long, and no longer" {
+    inline for (both) |T| {
+        var p: Probe = .{ .own = .{ .timeout = 600 * second } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        const own = try r.request(&postTo("/own"), false);
+        const up = try r.request(&postTo("/up"), false);
+        try r.send(own, "x", false);
+        try r.send(up, "x", false);
+        try r.run();
+        try ticks(&r, up, 61 * second);
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(up)));
+        try ticks(&r, own, 538 * second);
+        try r.run();
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        try ticks(&r, own, 2 * second);
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(own)));
+        try testing.expectEqual(@as(u32, 0), p.entered.load(.monotonic));
+        try r.empty();
+    }
+}
+
+test "body_limits: max_bytes of a route, below the connection's, above it and none, for a body collected or read as it comes" {
+    const Case = struct { conn: ?u64, own: u64, octets: usize, fits: bool };
+    const cases = [_]Case{
+        .{ .conn = 1 << 20, .own = 8, .octets = 8, .fits = true },
+        .{ .conn = 1 << 20, .own = 8, .octets = 9, .fits = false },
+        .{ .conn = 1000, .own = 2000, .octets = 2000, .fits = true },
+        .{ .conn = 1000, .own = 2000, .octets = 2001, .fits = false },
+        .{ .conn = 1000, .own = std.math.maxInt(u64), .octets = 5000, .fits = true },
+        .{ .conn = null, .own = 8, .octets = 9, .fits = false },
+    };
+    const body: [5000]u8 = @splat('b');
+    inline for (both) |T| for ([_]bool{ false, true }) |streamed| for (cases) |case| {
+        var p: Probe = .{ .own = .{ .max_bytes = case.own } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.max_body_bytes = case.conn;
+        o.body_limits = Probe.ownLimits;
+        if (streamed) o.stream_request = always;
+        try r.init(.{ .options = o, .threads = streamed });
+        defer r.deinit();
+        const own = try r.request(&postTo("/own"), false);
+        try r.send(own, body[0..case.octets], true);
+        try r.run();
+        if (case.fits) {
+            try testing.expectEqualStrings(body[0..case.octets], r.seen(own).body.items);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, r.seen(own).fields.items, ":status: 413\n"));
+        }
+        // The route beside it has the connection's limit: one octet over it is refused, where there is one.
+        const most: usize = @intCast(case.conn orelse 3000);
+        const up = try r.request(&postTo("/up"), false);
+        try r.send(up, body[0..@min(body.len, most + 1)], true);
+        try r.run();
+        if (case.conn == null or most + 1 > body.len) {
+            try testing.expectEqualStrings(body[0..@min(body.len, most + 1)], r.seen(up).body.items);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, r.seen(up).fields.items, ":status: 413\n"));
+        }
     };
 }
 

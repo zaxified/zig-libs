@@ -576,6 +576,32 @@ HEADERS frame is materialized into it once the body ends. Whether a body follows
 and how long it is, `req.head.bodyLength()` says over every version (`.unknown`:
 no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
 
+**Body limits for one route** (`Options.h2_body_limits`, HTTP/2; `http3` has the
+same hook). `h2_limits.body_timeout`, `h2_limits.body_rate` and `max_body_bytes`
+hold for every request of the server. A route that needs others answers for
+itself, from the same preview `h2_stream_request` sees:
+
+```zig
+fn bodyLimits(_: ?*anyopaque, preview: http.Server.H2RequestPreview) http.Server.H2BodyLimits {
+    // A conversation in both directions: the client may be quiet for an hour.
+    if (std.mem.startsWith(u8, preview.path(), "/rpc/")) return .{ .timeout = 0 };
+    // Uploads: 64 MiB, and at least 1000 octets a second in every minute.
+    if (std.mem.eql(u8, preview.path(), "/upload")) return .{ .max_bytes = 64 << 20, .rate = 1000 };
+    return .{}; // the server's limits
+}
+// …
+.h2_body_limits = bodyLimits,
+```
+
+`timeout` is in nanoseconds, `rate` in octets a second, `max_bytes` in octets
+(`std.math.maxInt(u64)`: none); a field left out keeps the server's value. As
+with the server's own values, a body its handler reads (`h2_stream_request`)
+has a clock only with a rate, so a `timeout` alone is for bodies the server
+collects. Read a route with a larger `max_bytes` as it arrives: a body the
+server collects counts against one sum for its connection, and the 413 of
+another request that goes over it ends the connection. HTTP/1.1 has no such
+hook.
+
 - **Receive-side flow control differs by surface, on purpose.** A *buffered*
   body's WINDOW_UPDATE goes back on **arrival**: nothing can consume an
   octet before END_STREAM, so waiting for consumption would withhold exactly

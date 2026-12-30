@@ -334,8 +334,9 @@ What it proves is a day old: a client that was at an address, kept a token unuse
 window out of `http.limits.body_timeout` and `http.write_timeout`: a body that brought less than that while somebody waited for it, or an answer of which the client acknowledged less than that and not
 even what there was at first, loses its stream; the connection goes on. A client that takes all it is sent is never late. One that gives no credit for an answer is after two windows. One that
 acknowledges nothing of any answer while octets are out, also only a few, has its connection closed after one `http.write_timeout`, with a rate or without. An answer that only waits for its turn behind others of the same client is not late while the client takes the rate on all of them together; one the client gives no credit for is, whatever
-else it reads. Two things a client has to know: credit in pieces larger than the rate brings in a window comes too late, and bodies it sends one behind the other are each judged by themselves. Leave `body_rate` off, or `body_timeout` at 0, for a server with exchanges in both
-directions whose client may be quiet (gRPC streams); tunnels have no such limit.
+else it reads. Two things a client has to know: credit in pieces larger than the rate brings in a window comes too late, and bodies it sends one behind the other are each judged by themselves. A route with exchanges in both
+directions whose client may be quiet (gRPC streams) answers `.{ .timeout = 0 }` from `http.body_limits`, which is asked for each request with its fields and may also give a route its own rate or its own
+`max_body_bytes`; the rest of the server keeps its clock. Tunnels have no such limit.
 
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at

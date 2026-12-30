@@ -10297,6 +10297,43 @@ fn besideStreams(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
     return true;
 }
 
+fn largeRoute(_: ?*anyopaque, preview: http.mux.RequestPreview) http.mux.BodyLimits {
+    return if (std.mem.eql(u8, preview.path(), "/large")) .{ .max_bytes = 100 } else .{};
+}
+
+fn countHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writer().print("{d}", .{try req.reader().discardRemaining()});
+}
+
+test "Server.Options.h2_body_limits reaches the HTTP/2 connections of a server: a route's own max_bytes beside the server's" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = countHandler, .enable_h2c = true, .max_body_bytes = 8, .h2_body_limits = largeRoute, .read_timeout_ms = 4000 });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("bind failed ({t})", .{err});
+    const thread = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+    var client = Client.init(io, gpa, .{ .http2 = .alpn() });
+    defer client.deinit();
+    var url_buf: [2][64]u8 = undefined;
+    var urls: [2][]const u8 = undefined;
+    for (&urls, &url_buf, [_][]const u8{ "large", "small" }) |*url, *buf, path|
+        url.* = try std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/{s}", .{ server.boundAddress().getPort(), path });
+    try primeH2c(&client, urls[0]);
+    const body: [50]u8 = @splat('b');
+    // The route's own first: the 413 of the other ends the connection.
+    for (urls, [_]u16{ 200, 413 }) |url, status| {
+        var res = try client.request(.post, url, .{ .body = &body });
+        defer res.deinit();
+        try testing.expectEqual(Proto.http2, res.proto());
+        try testing.expectEqual(status, res.status);
+        if (status == 200) try testing.expectEqualStrings("50", try res.reader().take(2));
+    }
+}
+
 test "Upload.beside: the answer is read while the body is sent; half a body keeps the connection out of the pool" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});

@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDITIVE** (HTTP/2 server, and the multiplexer HTTP/3 shares): the limits of a request's body for one
+  route. `h2_server.Options.body_limits` (`Server.Options.h2_body_limits`) is asked once for a request that may bring a
+  body, with the decoded fields, and answers `BodyLimits{ timeout, rate, max_bytes }`: values for that request in place
+  of `Limits.body_timeout` (nanoseconds), `Limits.body_rate` (octets a second) and `max_body_bytes`; a field left null
+  keeps the connection's. `timeout = 0` leaves the body without a clock, for a route whose client may be quiet for a
+  long time, and leaves the request out of `Waits.State.body`. A collected body's `max_bytes` holds the connection's sum
+  to the larger of the two limits (SPEC, "The limits of one route's body"). Without the hook nothing changes. New:
+  `mux.BodyLimits`, `mux.BodyLimitsFn`, `mux.Options.body_limits`, `mux.Job.limits`, `Job.bodyCap`, `Job.bodyUntimed`,
+  `h2_server.BodyLimits`, `h2_server.BodyLimitsFn`, `Server.H2BodyLimits`, `Server.H2BodyLimitsFn`. A session type over
+  `mux` needs the field `body_limits` in its options.
+
 - **2026-12-30** — Performance (the multiplexer, for a session that asks): `mux.checkHead` takes `fields_checked`, and a
   session type may declare `pub const fields_checked = true`. The octets of names, values, the method, the scheme, the
   path and `:protocol`, the connection-specific names and `te` are then not scanned again; the shape of the head, a
