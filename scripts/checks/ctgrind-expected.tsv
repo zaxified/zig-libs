@@ -237,10 +237,10 @@ chachapoly	ReleaseSafe	poly1305	1	>=1	c9e4962406cd23b5	ff3ba8f00b851bdf
 # is consumed in Debug, and CONVENTIONS §7.1 narrowed the Debug CI lane to
 # compile-only in 2026-08-15 on the same kind of measurement. See
 # `scripts/checks/ctgrind.sh` § MODES.
-chachapoly	ReleaseFast	aead	1	6	1be884804e903b2c	835447835c45afe8
-chachapoly	ReleaseFast	xaead	1	6	1be884804e903b2c	b8e31007e13e23b8
-chachapoly	ReleaseSafe	aead	1	>=1	1be884804e903b2c	835447835c45afe8
-chachapoly	ReleaseSafe	xaead	1	>=1	1be884804e903b2c	b8e31007e13e23b8
+chachapoly	ReleaseFast	aead	1	6	b8fd435de90509c5	835447835c45afe8
+chachapoly	ReleaseFast	xaead	1	6	b8fd435de90509c5	b8e31007e13e23b8
+chachapoly	ReleaseSafe	aead	1	>=1	b8fd435de90509c5	835447835c45afe8
+chachapoly	ReleaseSafe	xaead	1	>=1	b8fd435de90509c5	b8e31007e13e23b8
 # oscore — added 2026-09-08. SPEC.md § "Threat model / limits" claims the key
 # material is routed ONLY through std's constant-time HMAC/AES-CCM, with no
 # comparison or branch on key bytes in this module's own code; until today that

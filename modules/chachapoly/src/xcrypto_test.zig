@@ -165,6 +165,33 @@ test "xcrypto: a seal or open the routing accepts reaches the engine, any other 
     try testing.expectEqual(calls, hooks.xcrypto_calls);
     try A.decrypt(&m, &c, tag, &ad, npub, k);
     try testing.expectEqual(calls, hooks.xcrypto_calls);
+    // The pointer-keyed twins take the same route (the entry point calls the engine
+    // itself), and XChaCha20-Poly1305 reaches it through the body: one engine call
+    // each, and the bytes of the Zig wide path.
+    A.encryptInto(c[0..300], &tag, m[0..300], &ad, npub, &k);
+    try testing.expectEqual(calls + 1, hooks.xcrypto_calls);
+    try A.decryptInto(&back, c[0..300], tag, &ad, npub, &k);
+    try testing.expectEqual(calls + 2, hooks.xcrypto_calls);
+    try testing.expectEqualSlices(u8, m[0..300], &back);
+    const X = cp.XChaCha20Poly1305;
+    var xnpub: [24]u8 = undefined;
+    fill(&xnpub, 24);
+    calls = hooks.xcrypto_calls;
+    X.encrypt(c[0..300], &tag, m[0..300], &ad, xnpub, k);
+    try testing.expectEqual(calls + 1, hooks.xcrypto_calls);
+    try X.decryptInto(&back, c[0..300], tag, &ad, xnpub, &k);
+    try testing.expectEqual(calls + 2, hooks.xcrypto_calls);
+    try testing.expectEqualSlices(u8, m[0..300], &back);
+    {
+        cp.force_no_xcrypto = true;
+        defer cp.force_no_xcrypto = false;
+        var c_z: [300]u8 = undefined;
+        var tag_z: [16]u8 = undefined;
+        X.encryptInto(&c_z, &tag_z, m[0..300], &ad, xnpub, &k);
+        try testing.expectEqualSlices(u8, &c_z, c[0..300]);
+        try testing.expectEqualSlices(u8, &tag_z, &tag);
+    }
+    calls = hooks.xcrypto_calls;
     // Short engine (<= 192 B of message plus AD) and the switched-off engine.
     A.encrypt(c[0..100], &tag, m[0..100], &ad, npub, k);
     try testing.expectEqual(calls, hooks.xcrypto_calls);

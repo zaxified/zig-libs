@@ -94,8 +94,16 @@ test "STACKPROBE: the short AEAD's 1 KiB burn covers its largest inputs, and eve
             // byte the unburned body wrote, and `burn_top` is the entry
             // frame's depth (a burn that did not start there would leave the
             // frames above it unzeroed, which the residue rule cannot see).
+            // The x/crypto engine has no burn after it: the run of zeros is the
+            // frame it cleared itself, which the raw measurement leaves too, so
+            // the same three lines say that nothing it wrote lies below that run
+            // and that the entry point called it from its own frame.
             const xc = !short and root.xcrypto_engine and n <= root.xcrypto_max;
-            try std.testing.expect(r.burn_len >= (if (short) 1024 else if (xc) root.xcrypto_burn else 4 * 1024));
+            try std.testing.expect(r.burn_len >= (if (short) 1024 else if (xc) root.xcrypto_cleared else 4 * 1024));
+            if (xc) try std.testing.expectEqual(raw.dirty_depth, r.burn_top + r.burn_len);
+            // And no burn of the entry point's after it: through the body the same
+            // call would be correct, 4 KiB of burn slower.
+            if (xc) try std.testing.expect(r.burn_len < 1024);
             try std.testing.expect(raw.dirty_depth <= r.burn_top + r.burn_len);
             try std.testing.expect(r.burn_top < 512);
             if (verbose) std.debug.print("CHACHAPOLY_PROBE {s} {d}+{d} {s}: body {d} burn_top {d} burn_len {d} margin {d}\n", .{ if (short) "short" else if (xc) "xcrypto" else "wide", n, c[1], if (i == 0) "seal" else "open", raw.dirty_depth, r.burn_top, r.burn_len, r.burn_top + r.burn_len - raw.dirty_depth });
