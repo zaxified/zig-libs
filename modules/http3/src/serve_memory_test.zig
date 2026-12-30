@@ -1026,7 +1026,7 @@ fn handlersHold(gone: bool) !void {
 
 const Streams = struct {
     shared: quic.endpoint.Ceiling.Shared = .{},
-    own: std.atomic.Value(usize) = .init(0),
+    own: server.Own = .{},
     soon: server.Soon = undefined,
     detached: ?http.mux.Detached = null,
     read: ?u64 = null,
@@ -1115,7 +1115,7 @@ test "requests that wait have a quarter of the allowance: the newest go, also of
         try testing.expect(each > 1000 and each < waiting_part / 8);
         try testing.expectEqual(@as(usize, 0), turnedAway(&r, ids[0..10]));
         // The rig counts nothing; more than any part of an allowance here.
-        x.own.store(mib, .monotonic);
+        x.own.set(mib);
         x.shared.allowance.store(4 * 6 * each, .monotonic);
         try r.run();
         try testing.expectEqual(@as(usize, 0), turnedAway(&r, ids[0..7]));
@@ -1156,7 +1156,7 @@ test "within half of the allowance a connection has handlers beside what else it
         defer r.deinit();
         r.auto = false;
         // An upload, say, that is more than the allowance.
-        x.own.store(3 * mib, .monotonic);
+        x.own.set(3 * mib);
         x.shared.allowance.store(2 * mib, .monotonic);
         var ids: [6]harness.StreamId = undefined;
         for (&ids) |*id| id.* = try r.request(&to("/ok"), true);
@@ -1177,7 +1177,7 @@ test "with next to nothing free one request with a long head waits all the same,
         try r.init(.{ .options = x.options(), .max_handlers = 1 });
         defer r.deinit();
         r.auto = false;
-        x.own.store(mib, .monotonic);
+        x.own.set(mib);
         x.shared.allowance.store(8 * mib, .monotonic);
         const first = try r.request(&to("/ok"), true);
         try r.run();
@@ -1263,7 +1263,7 @@ test "what a handler may leave and will take counts for all until it has a threa
         defer r.deinit();
         // Room for what the connection is itself and for three, each with what it may leave and what it takes for itself. And one more.
         x.shared.allowance.store(340_000, .monotonic);
-        x.own.store(5000, .monotonic);
+        x.own.set(5000);
         r.auto = false;
         var ids: [9]harness.StreamId = undefined;
         for (&ids) |*id| id.* = try r.request(&to("/ok"), true);
@@ -1282,7 +1282,7 @@ test "what a handler may leave and will take counts for all until it has a threa
         // With nothing at all to have one begins, and the next one not before it has a thread. Nothing is said to be held, or five of
         // them would be rejected.
         x.shared.allowance.store(0, .monotonic);
-        x.own.store(0, .monotonic);
+        x.own.set(0);
         r.auto = false;
         for (&ids) |*id| id.* = try r.request(&to("/ok"), true);
         for (0..3) |_| {

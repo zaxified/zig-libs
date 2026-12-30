@@ -149,7 +149,7 @@ pub const Options = struct {
     /// while `Ceiling.Shared.pressed`, instead of `max_staged_stream`.
     ceiling: ?*const Ceiling.Shared = null,
     /// With `ceiling`: octets allocated from the allocator of the connection, if somebody counts them.
-    own: ?*const std.atomic.Value(usize) = null,
+    own: ?*const Own = null,
     /// With `ceiling`: what handlers will take. Whoever counts for `own` says what is allocated (`Soon.take`).
     soon: ?*Soon = null,
     /// With `ceiling`: requests rejected for it are added here.
@@ -233,6 +233,54 @@ pub const waiting_aside = 16 * 1024;
 const reader_piece = 4096;
 /// About what a queued datagram takes beside its octets.
 const datagram_cost = 64;
+/// The octets a connection's allocator has given out, counted in two parts so that the thread that drives the connection needs no
+/// locked instruction: nearly all of them are its own.
+pub const Own = struct {
+    /// Of one thread, the owner's, which alone writes it: load, add, store.
+    mine: std.atomic.Value(usize) = .init(0),
+    /// Of every other thread. Either part wraps: one thread may free what the other took.
+    others: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(octets: usize) Own {
+        return .{ .mine = .init(octets) };
+    }
+
+    /// For whoever counts in one number by itself, on one thread.
+    pub fn set(x: *Own, octets: usize) void {
+        x.others.store(0, .monotonic);
+        x.mine.store(octets, .monotonic);
+    }
+
+    /// Any thread. The two loads are not one moment. When between them another thread allocates and the owner frees those octets,
+    /// the sum is short by them, and it could pass below zero, so it stops there. The other way round (the owner allocates, another
+    /// thread frees) one such pair gives what was held in between; many of them, while the reader was kept off its processor
+    /// between its loads, would give a sum above anything that was ever held. So `others` is read again, and the pair counts when
+    /// it has not moved: then both numbers were as read at the moment `mine` was. After three looks the last pair is taken, which
+    /// is off by what moved in the few instructions between its loads.
+    pub fn load(x: *const Own) usize {
+        var others = x.others.load(.monotonic);
+        var mine: usize = undefined;
+        for (0..3) |_| {
+            mine = x.mine.load(.monotonic);
+            const now = x.others.load(.monotonic);
+            if (now == others) break;
+            others = now;
+        }
+        const sum: isize = @bitCast(mine +% others);
+        return @intCast(@max(sum, 0));
+    }
+
+    /// The owner's thread took `n` octets, or gave back `-% n`.
+    pub fn addMine(x: *Own, n: usize) void {
+        x.mine.store(x.mine.raw +% n, .monotonic);
+    }
+
+    /// Any thread did.
+    pub fn addOthers(x: *Own, n: usize) void {
+        _ = x.others.fetchAdd(n, .monotonic);
+    }
+};
+
 /// What handlers will take that were handed over and hold nothing yet: laid aside in `Ceiling.Shared.soon`, for all connections to see.
 /// They wait for a thread, so a thousand connections could begin theirs against the same free octets. It is no octet in use, and lowers
 /// what others may take, nothing else.
@@ -317,6 +365,9 @@ pub fn ServerConnection(comptime T: type) type {
         pub const StreamId = u62;
         pub const protocol: http.Server.Request.Protocol = .h3;
         pub const inline_handlers = false;
+        /// Every head that comes to `onHead` has passed `message.check` in the session (`Session.section`), which
+        /// refuses whatever `http.mux.checkHead` leaves out for it. `message_mux_test.zig` holds the two together.
+        pub const fields_checked = true;
 
         /// One request stream, from its head until nothing of it is left.
         const Out = struct {
@@ -1304,7 +1355,7 @@ pub fn ServerConnection(comptime T: type) type {
                 _ = x.fetchAdd(turned, .monotonic);
             };
             // Everything that waits is in it.
-            if (c.opts.datagrams == null) if (c.opts.own) |x| if (x.load(.monotonic) <= allowance / 4) return;
+            if (c.opts.datagrams == null) if (c.opts.own) |x| if (x.load() <= allowance / 4) return;
             const w = blk: {
                 c.gate.lock();
                 defer c.gate.unlock();
@@ -1506,7 +1557,7 @@ pub fn ServerConnection(comptime T: type) type {
         /// What the connection holds, for `Options.ceiling`.
         fn heldNow(c: *const Self, q: *const T) u64 {
             const below: u64 = if (comptime @hasDecl(T, "held")) q.held() else 0;
-            return below + if (c.opts.own) |x| x.load(.monotonic) else c.staged_total + c.unread_total;
+            return below + if (c.opts.own) |x| x.load() else c.staged_total + c.unread_total;
         }
 
         /// What is held for the peer's doing, for whoever counts it.

@@ -42,7 +42,7 @@ pub const meta = .{
     .role = .both,
     .concurrency = .single_owner,
     .model_after = "nghttp3 (behaviour), h3 (a transport behind an interface)",
-    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline", "netaddr" },
+    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline", "netaddr", "netlink" },
 };
 
 test {
@@ -97,6 +97,7 @@ test {
     _ = @import("priority.zig");
     _ = @import("message.zig");
     _ = @import("message_model_test.zig");
+    _ = @import("message_mux_test.zig");
     _ = @import("streams_transport.zig");
     _ = @import("socket_model.zig");
     _ = @import("socket_model_test.zig");

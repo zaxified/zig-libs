@@ -57,7 +57,7 @@ the project's public reputation, not read or measured.
 | `:authority` checked against the certificate and 421 by the server | left to the handler, nobody would |
 | signing off the worker's thread (`quic` offers `signatureRequest`, not used) | missing, nobody would with ECDSA; RSA stalls the worker |
 | event "room again" for a detached response (`DetachedEvent.room`) | done |
-| client: migration to another network | done: `Client.move` |
+| client: migration to another network | done: `Client.move`; by itself with `connections.watch_network` (rtnetlink, which Chromium's address tracker on Linux reads too; not compared with what the three surveyed do); what cannot migrate is retired |
 | client: race with TCP, repeats of idempotent requests | missing, nobody would |
 | client: ICMP "unreachable" ends an attempt that has heard nothing (msquic; Linux for TCP) | done |
 
@@ -532,7 +532,9 @@ clients or event streams wants more threads, a `dispatcher` with fibers, or answ
 hold a record of the connection and no thread.
 
 **The memory of all connections** (`connections.max_memory`, 2026-12-27). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
-its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. **A connection may hold an eighth of what is free, its
+its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. The worker's own thread, which makes nearly all of these allocations (all of them where handlers are fibers of a loop), counts without a locked instruction and
+adds its part to the sum of all before the endpoint weighs it again: at the end of each of its callbacks, and with `Driver.loops` at the start of `turn`, for what handlers on the loop's thread did since. So the sum is whole at every look, as when
+every thread added to it at once (2026-12-30; `user_engine.App.settle`). It rests on a worker having one thread for life, which `attach` and `turn` ask for: a turn on another thread is no danger to memory, and makes the sum late. **A connection may hold an eighth of what is free, its
 allowance;** 16 KiB are laid aside for each until it holds as much. What keeps to it here, beside what `quic` does:
 
 - *Requests begin* while what the connection holds, what its handlers may leave and what each takes for itself (`handlerOwn`: writer, buffers, arena, 28 KB with the `response_buffer_size` of 4 KiB) is within the allowance. Past it one at a time: the next one when the client has taken the answer before it, or, when that handler takes longer than a second, has all there is of it;
@@ -785,6 +787,57 @@ lies in memory then, at most what the windows let in. Everything else fails with
 everybody who is in it or waits for a connection (`Pool.finish`, from the hook `idle` of `quicio`). A request that comes later is
 refused by the mailbox: `ConnectionClosed`, or TCP under discovery, with the mark `failed` for the alternative. The client does not
 open another socket by itself.
+
+**A change of network** (`Client.move`, 2026-12-26; `moveIfChanged` and `connections.watch_network`, 2026-12-30). `move` gives every
+worker a new socket and takes along what may move (`quicio` `Worker.move`). *What stays is retired* (`Pool.stayed`, from `quicio`'s hook
+`stayed`): a connection whose server forbids migration, or has left no connection ID for it, or whose handshake is not confirmed, is
+where it was, on a network that may be gone, and a request sent there would wait for `silence_ms`. So it takes no more requests, ends
+what it has, and is closed; who waits gets a new connection from the new socket, with the addresses looked up anew. An attempt that was
+not up ends at once and its address is tried again from the new socket, with those behind it on the list; what went early there waits
+again. Nothing is said against the address, when it is retired or when it ends (also lost, with a request out: the network under it
+went away), and it does not count as a connection that was of no use. Not done: requests under way on one that stayed still wait for
+`silence_ms` when that network is gone (they cannot be sent again by the client: backlog, repeats). *Two limits.* `quicio` keeps the
+socket a worker left for one move only: a second move before a retired connection has ended closes it, and what it still had fails
+with `ConnectionClosed` (backlog). And until it has ended it is one of `connections.max`: with a limit of one, a tunnel that stayed
+holds every new request until it ends, where before the move they shared its connection.
+
+*Whether the network has changed* is asked of the system, not guessed from messages: for each connection, where the machine would send
+from to that server now (`netaddr.systemSource`: a route lookup, no datagram), against the answer when the connection began or last
+moved (`Place.from`). Another address for one of them moves that worker; no way there at the moment says nothing, and the answer after
+the next change decides. So `moveIfChanged` may be called for every hint: an address that came beside the one in use, a route elsewhere,
+the same network again cost a question for each connection and nothing else. Why a move at all, when the socket is bound to no address
+and the kernel sends from the new one by itself: that would be a server's guess (a NAT that rebound), with the old connection ID, the old
+congestion state and the old datagram size, and a connection that may not migrate would go on as if nothing had happened. Not seen:
+another network in which the machine has the same address (two home networks with the same range); there the connection goes on if the
+server takes the new way by itself, and is lost after `silence_ms` if not. Nor a server at a link-local IPv6 address: the question
+names no interface, so it has no answer then or later, and such a connection is never a reason to move (it moves with its worker when
+another one is). *An address the program chose* is kept: after `move(address)` a worker does not follow the system (`App.pinned`), or
+the watch would undo at the next event what the program knows better than the routes; `move(null)` gives the choice back. Both kinds of
+move remember where the machine sends from afterwards, so that a `moveIfChanged` after a `move` has nothing to do.
+
+*The watch* (`client_watch.zig`) is a thread that sleeps on a socket of rtnetlink bound to the groups for addresses, routes and policy
+rules of both families, as `ip monitor` (no privilege needed: these groups are open to every process; rules, because a tunnel may change
+which table answers and leave every route as it was). `Client.init` fails where the process may not have such a socket. It does not
+read what the messages say. A
+change comes as a burst, so it waits until 50 ms have passed without a message, 1 s at most, and then calls `moveIfChanged` once; an
+overrun of the socket counts as a message. An error of `moveIfChanged` there has nobody to hear it, and the next change asks again.
+`deinit` stops it first and waits for a check under way. Linux only, as the engine.
+
+*Tested* (2026-12-30): the pool's part without sockets (`client_pool_test.zig`, two tests "… at a move": a request that waited behind
+the connection is handed on, and one that is lost after it stayed says nothing against its address); over loopback a server that
+forbids migration (`client_test.zig` "move: a connection whose server forbids it stays …"), `moveIfChanged` with a network of the test's
+own in place of the system's answer (the same address, no way, another address, back; a connection that may not move; an address the
+program chose, and `move(null)` after it), and a client that starts and ends with the watch. Seven changes tried by hand, each caught
+by its tests: `stayed` does nothing, the address of an attempt is not tried again, the answer is not remembered after `moveIfChanged`
+or after `move`, who waited is not handed on, the end of a retired connection counts against its address, a chosen address is not
+kept. *What the kernel says* is tested by one test that needs `CAP_NET_ADMIN` over a network namespace of its own (it adds three
+addresses to `lo`, 20 ms apart, and wants one question for them, no move, and the connection as it was; where `lo` is up already it
+changes nothing and is skipped). It is skipped in the ordinary run and in CI, whose namespace gives the tests no privilege; run by hand
+that day: `unshare -rn zig build test-http3 -Dfresh-run -Dtest-filter="an address that comes"`, passed. Never tested: a real change of
+network with a server on another machine (the source address that changes, a move that follows from the watch alone); a second move
+with a retired connection that still has a request; a rule that changes alone; `init` where netlink is forbidden. Known to survive, by
+the review's reading (`pl.link.wake()` in `stayed` removed, `.cancel` for `.leave` there, `o.at = 0`, a group dropped from the watch's
+mask, `settle_max_ms`, `drain` that does nothing, the mapping of errors in `follow`): for the mutation run of this change.
 
 **The seam.** `client_engine.zig` alone imports `quicio`. An engine gets a `client.Setup` and has `init`, `start`,
 `mailbox`, `finish`, `deinit` and `counts`; the pool asks of it `connect`, `now` and a carrier. Which one runs is a field,
@@ -1168,17 +1221,18 @@ over a kernel's QUIC sockets has to answer these.
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another
   origin when the number is taken. Size: S.
-- **Counting a connection's memory costs four locked instructions an allocation** (2026-12-29, a consumer's
-  profile). With `connections.max_memory` each allocation of a connection adds to two atomic counters
-  (`user_engine.Peer.Held.add`: `own`, `all`, and `soon.take`), each free subtracts from two. A small GET makes 12 to
-  16 such pairs, and `Held.add`/`sub` were 5.6 % of the worker's time. Wanted: one counter on the path of an
-  allocation (the connection's own), the worker's sum brought up to date where the worker already is (its turn of
-  that connection), or another form with one locked instruction. The bound is for the idle and the hostile; an
-  ordinary request should not pay 5 % for it. Size: M.
-- **The fields of a request are checked twice** (2026-12-29, the same profile): `session.Session.section` checks the
-  decoded fields (`message.check`, 2.2 % of the worker) and `http`'s `mux.checkHead` checks them again on the
-  handler's side (3.3 %). Wanted: one check, or the second told what the first established. Whether HTTP/2 has a
-  second check before `mux.checkHead` was not looked at. Size: M.
+- **A host and an authority are still checked twice** (2026-12-30, what is left of "the fields of a request are
+  checked twice": the server's session now declares `fields_checked`, and `http`'s `mux.checkHead` scans no octet that
+  `message.check` has scanned, 2.0 % fewer instructions for a small GET). `message.validAuthority` lets pass what
+  `http.h1.isValidHost` refuses (`"`, `,`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|`, `}`), so the multiplexer applies its
+  rule to both again. Wanted: `message.check` with the rule of `isValidHost` for a request, then that scan goes too; it
+  changes what a session without the multiplexer refuses. HTTP/2 has no check before `mux.checkHead`. Size: S.
+- **What is laid aside for a handler still costs two locked instructions an allocation** (2026-12-30, what is left of
+  "counting a connection's memory costs four locked instructions an allocation": the worker's thread now counts
+  without any, see "The memory of all connections"). While a handler has not used up what was laid aside for it
+  (`server.Soon.running`), each of its allocations takes its part out with a compare-and-swap there and a subtraction
+  from `Ceiling.Shared.soon`, on whatever thread. Wanted: the subtraction from the shared number joins what the
+  worker's thread settles, and `running` gets a part the owner writes alone. Size: S.
 - **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
   count of what was taken before it (`server.zig`, `session.zig`). Size: S.
 - **A handler whose `detach` came too late is not told** (2026-12-29, from a consumer's review). When the stream ended
@@ -1214,11 +1268,18 @@ over a kernel's QUIC sockets has to answer these.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
-- **Client: a connection that stayed at a move** is still in the pool and gets new requests; on a network that has gone they
-  wait for `silence_ms`. It needs `quicio` to say which stayed, and the pool to retire them. A handshake under way at a
-  move is not moved when it is confirmed, only by the next `move`. Size: S.
-- **Client: notice a change of network** by itself. `Client.move` (2026-12-26) is for a program that is told; nothing
-  watches the routes.
+- **Client: requests under way on a connection that stayed at a move** wait for `silence_ms` when its network is gone
+  (2026-12-30; the connection itself is retired since then). A probe of the old way, with a short time for its answer,
+  would end them sooner. Size: S, most of it in `quic` (a PING whose loss is told).
+- **Client: a second move closes a connection that stayed at the first**, with the requests it still had (2026-12-30):
+  `quicio` keeps one socket behind the current one. A worker that kept every socket with a connection on it would let
+  them end; so would a client that puts off a move by itself while a retired connection has requests, for a bounded
+  time. Size: S in `quicio` (a list in place of `prior`), or XS here.
+- **Client: a retired connection is one of `connections.max`** until its requests have ended. Size: XS (count only what
+  takes requests), once somebody runs with a limit that small.
+- **Client: a change of network that keeps the address** (the same private range behind another router) is not seen by
+  `moveIfChanged`, which compares where the machine would send from. The default route's gateway or interface would tell
+  them apart (`netlink` `routeGet`). Size: S.
 - **A server over sockets the caller made**, and `quicio`'s hook for what is not QUIC on the port: `quicio` has both,
   `Server` hands neither on. Size: S.
 - **Client: speed.** Not measured. A chain of certificates is checked on the worker, and again when a ticket is used: its

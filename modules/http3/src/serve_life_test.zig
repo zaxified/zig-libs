@@ -1239,7 +1239,7 @@ test "options that contradict themselves, and an address somebody has" {
         }.f,
         struct {
             fn f(o: *serve.Options) void {
-                const none: std.atomic.Value(usize) = .init(0);
+                const none: server.Own = .{};
                 o.http.own = &none;
             }
         }.f,

@@ -6,6 +6,9 @@ const std = @import("std");
 const testing = std.testing;
 const http = @import("http");
 const transport = @import("transport.zig");
+const netaddr = @import("netaddr");
+const netlink = @import("netlink");
+const testkit = @import("testkit");
 const serve = @import("serve.zig");
 const client = @import("client.zig");
 const h = @import("serve_harness.zig");
@@ -384,6 +387,187 @@ test "move: a download under way and the next request go on from another socket,
     }
     // A second move, with nothing under way.
     _ = try r.h3.move(null);
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "move: a connection whose server forbids it stays, ends its download, and the next request has a new one from the new socket" {
+    const Fixed = struct {
+        fn tweak(o: *serve.Options) void {
+            o.connections.migration = false;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, Fixed.tweak);
+    defer r.deinit();
+    {
+        var res = try r.http.request(.get, r.url("/big"), .{});
+        defer res.deinit();
+        const body = res.reader();
+        try body.discardAll(1000);
+        try testing.expectEqual(client.Moved{ .stayed = 1 }, try r.h3.move(null));
+        // Not on the one that stayed, though it is alive: on a network that is gone it would wait there for `silence_ms`.
+        try r.expect("/hello", "Hello over HTTP/3\n");
+        try testing.expectEqual(2, r.h3.stats().connections_opened);
+        try testing.expectEqual(Site.big - 1000, try body.discardRemaining());
+    }
+    // The one that stayed has ended with its download; the new one serves, and moves no more than the first.
+    try h.wait(&r, struct {
+        fn f(x: *Rig) bool {
+            return x.h3.stats().connections == 1;
+        }
+    }.f);
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(2, r.h3.stats().connections_opened);
+}
+
+// ── the network changes ─────────────────────────────────────────────────────
+
+/// Where the machine would send from, as a test says.
+const Net = struct {
+    var at: std.atomic.Value(u8) = .init(1);
+
+    fn from(_: netaddr.Ip) ?netaddr.Ip {
+        const n = at.load(.monotonic);
+        return if (n == 0) null else .{ .v4 = .{ 10, 0, 0, n } };
+    }
+};
+
+test "moveIfChanged: nothing while the machine sends from where it did, or has no way; a move when it would send from elsewhere" {
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    // With no connection there is nothing to ask about.
+    Net.at.store(5, .monotonic);
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(1, .monotonic);
+    {
+        var res = try r.http.request(.get, r.url("/big"), .{});
+        defer res.deinit();
+        const body = res.reader();
+        try body.discardAll(1000);
+        try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+        // Between two networks: where the way leads is seen when there is one.
+        Net.at.store(0, .monotonic);
+        try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+        Net.at.store(2, .monotonic);
+        try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+        // It is known from then on.
+        try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+        try testing.expectEqual(Site.big - 1000, try body.discardRemaining());
+    }
+    // And back, which is a change as any other.
+    Net.at.store(1, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    const s = r.h3.stats();
+    try testing.expectEqual(1, s.connections_opened);
+    try testing.expectEqual(6, s.network_checks);
+    try testing.expectEqual(2, s.network_moves);
+}
+
+test "moveIfChanged: a connection that may not move is retired, and one begun since is asked about from where it began" {
+    const Fixed = struct {
+        fn tweak(o: *serve.Options) void {
+            o.connections.migration = false;
+        }
+    };
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, Fixed.tweak);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    Net.at.store(2, .monotonic);
+    try testing.expectEqual(client.Moved{ .stayed = 1 }, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(2, r.h3.stats().connections_opened);
+    // The new one began in this network: nothing to do, and the old one is not asked about twice.
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(2, r.h3.stats().connections_opened);
+}
+
+test "moveIfChanged: a client on an address that `move` was given stays there until `move(null)`, which is known from then on" {
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    // The program chose: where the routes lead is not asked.
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(.{ .ip4 = .loopback(0) }));
+    Net.at.store(2, .monotonic);
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    // The system chooses again, and that move has seen where the machine sends from now.
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(3, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    const s = r.h3.stats();
+    try testing.expectEqual(1, s.connections_opened);
+    try testing.expectEqual(3, s.network_checks);
+    try testing.expectEqual(1, s.network_moves);
+}
+
+test "watch_network: the client hears the system with it, and ends with a check under way or none" {
+    var o = ch.plain;
+    o.connections.watch_network = true;
+    for (0..3) |_| {
+        var r: Rig = undefined;
+        try r.init(o, .{}, null);
+        defer r.deinit();
+        try testing.expect(r.h3.watch != null);
+        try r.expect("/hello", "Hello over HTTP/3\n");
+    }
+}
+
+test "watch_network: an address that comes to the machine makes the client ask, once for a burst (as root in a network namespace)" {
+    var nl = netlink.Socket.open(gpa) catch |err| return testkit.skip("no rtnetlink socket: {t}", .{err});
+    defer nl.close();
+    const lo = try nl.linkByName("lo");
+    const hint = "run the test binary's step under `unshare -rn`";
+    // A namespace made for this run has its loopback down. One that is up is somebody's network (the machine's, when
+    // the tests run as root; the one the suite is given, where they may change nothing): no address is added there.
+    if (lo.flags & netlink.IFF.UP != 0) return testkit.skip("not in a network namespace of its own: " ++ hint, .{});
+    nl.linkUp(lo.index) catch |err| switch (err) {
+        error.AccessDenied => return testkit.skip("needs CAP_NET_ADMIN over its network namespace: " ++ hint, .{}),
+        else => return err,
+    };
+    var o = ch.plain;
+    o.connections.watch_network = true;
+    var r: Rig = undefined;
+    try r.init(o, .{}, null);
+    defer r.deinit();
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    // Whatever the system still says of the interface that came up is over before the count is taken.
+    try io.sleep(.fromMilliseconds(300), .awake);
+    const before = r.h3.stats().network_checks;
+    const added = [_]u8{ 71, 72, 73 };
+    var n_added: usize = 0;
+    defer for (added[0..n_added]) |n| {
+        nl.addressDel(.{ .ifindex = lo.index, .local = &.{ 127, 0, 0, n }, .prefixlen = 32, .scope = netlink.RT_SCOPE.HOST }) catch {};
+    };
+    for (added) |n| {
+        // Apart, and closer than `settle_ms`: three messages that are one burst only because the watch waits.
+        if (n_added != 0) try io.sleep(.fromMilliseconds(20), .awake);
+        try nl.addressAdd(.{ .ifindex = lo.index, .local = &.{ 127, 0, 0, n }, .prefixlen = 32, .scope = netlink.RT_SCOPE.HOST }, .{});
+        n_added += 1;
+    }
+    try h.wait(@as(struct { *Rig, u64 }, .{ &r, before }), struct {
+        fn f(x: struct { *Rig, u64 }) bool {
+            return x[0].h3.stats().network_checks > x[1];
+        }
+    }.f);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    const s = r.h3.stats();
+    // Three addresses and their routes, one question; and to 127.0.0.1 the machine sends from where it did.
+    try testing.expectEqual(before + 1, s.network_checks);
+    try testing.expectEqual(0, s.network_moves);
     try r.expect("/hello", "Hello over HTTP/3\n");
     try testing.expectEqual(1, r.h3.stats().connections_opened);
 }

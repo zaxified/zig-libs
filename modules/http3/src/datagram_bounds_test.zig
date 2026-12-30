@@ -230,7 +230,7 @@ test "datagrams nobody read are freed when a driver gives the connection up" {
 test "datagrams nobody has read go when the connection is past its allowance" {
     const Shared = @import("quic").endpoint.Ceiling.Shared;
     var shared: Shared = .{};
-    var own: std.atomic.Value(usize) = .init(1000);
+    var own: server.Own = .init(1000);
     var r: Rig(StreamsTransport) = undefined;
     try r.init(.{ .options = .{ .handler = idle, .connect_protocols = &.{"chat"}, .datagrams = .{}, .ceiling = &shared, .own = &own } });
     defer r.deinit();
@@ -256,7 +256,7 @@ test "under a ceiling a connection that is over keeps a few of the datagrams nob
         const Shared = @import("quic").endpoint.Ceiling.Shared;
         var shared: Shared = .{};
         shared.allowance.store(1 << 20, .monotonic);
-        var own: std.atomic.Value(usize) = .init(1000);
+        var own: server.Own = .init(1000);
         var r: Rig(StreamsTransport) = undefined;
         try r.init(.{ .options = .{ .handler = idle, .connect_protocols = &.{"chat"}, .datagrams = .{}, .ceiling = if (bounded) &shared else null, .own = if (bounded) &own else null } });
         defer r.deinit();
