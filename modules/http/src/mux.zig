@@ -1865,11 +1865,10 @@ pub fn Mux(comptime Session: type) type {
             // written a second time). Every name and value here passed
             // `regularFieldIsValid`, which is what makes a `print` of them into
             // CRLF framing sound.
-            // The size is known before the first byte is written, so the block is
-            // allocated once at exactly that size instead of growing from zero:
-            // an `Allocating` that starts empty rebases (allocate, copy, free)
-            // several times per response, and every one of those copies is of a
-            // header block this function throws away at the end of the request.
+            // The size is known before the first byte is written, so the block has
+            // exactly that many octets at the end of the slab below and is written
+            // through a fixed Writer: the two loops skip the same fields, and a
+            // `print` that found no room would mean they no longer do.
             var block_len: usize = 0;
             if (authority) |a| block_len += "host: \r\n".len + a.len;
             for (req_headers.fields) |f| {
