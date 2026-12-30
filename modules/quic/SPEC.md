@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3255/3391, 136 eq) · src 58fd1613efc75896
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (3365/3503, 138 eq) · src d950bf25a8ed44d7
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1553,6 +1553,26 @@ the endpoint's reset tokens).
   factor below 3 on a server's path before.
 - *Without a mutant:* `freeIfEmpty` after a look is given up or fails; the initialisers of the new slot beside
   `validated` and `ask`; the early return of `answered`.
+
+**Mutation 2026-12-30, delta of the time threshold that adapts (112 mutants, ReleaseSafe: the window of bits and the
+four runs of `lost_runs`, `Path.lossDelay` and `Path.late`, what `ackReceived` does with a late packet, persistent
+congestion taken back with its reduction, and the line that keeps the silence off the curve of CUBIC):** 110 killed
+(one of them a hang), 2 equivalent, 0 open. 111 of them ran on the change as it stood before its review, the last on
+the line the review added. 17 survived the suite, no defect behind them. 15 got a test: a memory that holds only a run
+is not empty; a window that is begun again has no send time left of the one before; the time of a word is that of the
+newest packet it has held; the window moves by whole words, and each word keeps its bits and its time (the last
+number of the window, a range that begins in a word without bits, a piece across two words); a number that follows
+one of the other path is a run of its own; with no room the oldest run goes, whether the front, the back or the
+middle of a run was taken; a round trip below the granularity still raises the time threshold; a late packet 127
+behind teaches the clock and one 128 behind does not; persistent congestion on the path that was left does not mark
+the reduction of the one in use.
+- *Equivalent (2):* a slide asked for the last number of the window computes the base it has, so nothing moves; the
+  branch of `takeRun` for the first run did what the general one does, and went with its line after the run.
+- *Without a mutant:* in `lost_runs` the `break` of the search for a word; in `slide` the count of words it moves
+  by, the skip of a word without bits, the end of a word whose last bit is set, the copy of the bits and the new
+  base; the stores of a new run and of the tail of a split one, the compaction in `forgetPath`, and
+  `near_count == 0` in the early return of `take`; the default
+  `reorder_time = time_threshold` (the constants are comptime and were mutated where they are used).
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
