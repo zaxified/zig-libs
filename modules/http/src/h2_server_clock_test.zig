@@ -390,6 +390,13 @@ test "a tunnel is never late: neither quiet with a `body_rate`, nor with octets 
     const T = struct {
         var by_connect: bool = false;
         var unread: bool = false;
+        /// How often `Options.body_limits` was asked.
+        var asked: u32 = 0;
+
+        fn limits(_: ?*anyopaque, _: mux.RequestPreview) mux.BodyLimits {
+            asked += 1;
+            return .{};
+        }
 
         fn script(p: *Play) !void {
             switch (p.step) {
@@ -413,13 +420,17 @@ test "a tunnel is never late: neither quiet with a `body_rate`, nor with octets 
         errdefer std.debug.print("CONNECT: {}, unread {}\n", .{ by_connect, unread });
         T.by_connect = by_connect;
         T.unread = unread;
+        T.asked = 0;
         var p: Play = undefined;
-        try p.run(.{ .handler = if (unread) deafTunnel else tunnel, .websocket = true, .allow_connect = true, .limits = .{
+        try p.run(.{ .handler = if (unread) deafTunnel else tunnel, .websocket = true, .allow_connect = true, .body_limits = T.limits, .limits = .{
             .body_timeout = second,
             .body_rate = 1000,
             .max_unread = 0,
             .unread_timeout = second,
         } }, 2, T.script);
+        // A tunnel's octets are no body: nobody is asked for its limits. A
+        // CONNECT is a request with a body until its 2xx is out.
+        try testing.expectEqual(@as(u32, if (by_connect) 1 else 0), T.asked);
     };
 }
 

@@ -844,8 +844,20 @@ test "quic: a client key held elsewhere (ClientAuth.Signer) -- P-256, P-384, Ed2
         server: ?[]const u16 = null,
         want: tls.SignatureScheme,
         self_signed: bool = false,
+        /// A second certificate, sent behind the leaf.
+        behind: ?[]const u8 = null,
     };
     const cases = [_]Case{
+        // Two certificates: the signer's answer is checked under the first
+        // one's key (mutation 2026-12-30: the last one's refused this).
+        .{
+            .leaf = derFromPem(@embedFile("testdata/client-p256.pem")),
+            .behind = derFromPem(@embedFile("testdata/client-p384.pem")),
+            .key = &p256_key,
+            .schemes = &.{.ecdsa_secp256r1_sha256},
+            .want = .ecdsa_secp256r1_sha256,
+            .self_signed = true,
+        },
         .{ .leaf = derFromPem(@embedFile("testdata/client-p256.pem")), .key = &p256_key, .schemes = &.{.ecdsa_secp256r1_sha256}, .want = .ecdsa_secp256r1_sha256 },
         .{ .leaf = derFromPem(@embedFile("testdata/client-p384.pem")), .key = &p384_key, .schemes = &.{.ecdsa_secp384r1_sha384}, .want = .ecdsa_secp384r1_sha384 },
         .{ .leaf = derFromPem(@embedFile("testdata/client-ed25519.pem")), .key = &ed_key, .schemes = &.{.ed25519}, .want = .ed25519 },
@@ -871,7 +883,8 @@ test "quic: a client key held elsewhere (ClientAuth.Signer) -- P-256, P-384, Ed2
             const key: Client.ClientAuth.PrivateKey = .{ .external = &signer };
             const entropy = entropyOf(160 + i);
             var o = w.options(&entropy);
-            o.client_auth = .{ .certificate_chain = &.{case.leaf}, .key = &key };
+            const chain = [_][]const u8{ case.leaf, case.behind orelse "" };
+            o.client_auth = .{ .certificate_chain = chain[0..if (case.behind == null) 1 else 2], .key = &key };
             var c: QuicClient = undefined;
             _ = try connect(&c, p, &o, .whole);
             defer c.deinit();

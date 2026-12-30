@@ -238,6 +238,54 @@ test "h2 over TLS: a client that takes nothing is dropped after the write timeou
     try testing.expect(gave_up.load(.acquire));
 }
 
+fn twoOctets(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writeAll("ok");
+}
+
+test "https and HTTP/1.1: a connection that ends with a request unread says close_notify before its end" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Rig = undefined;
+    try r.start(.{ .handler = twoOctets, .max_body_bytes = 1000 });
+    defer r.stop();
+    const io = r.threaded.io();
+
+    const s = r.server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer s.close(io);
+    const min = tlsclient.Client.min_buffer_len;
+    var bufs: struct { sock_r: [min]u8, sock_w: [min]u8, tls_r: [min + 4096]u8, tls_w: [1024]u8 } = undefined;
+    var sr = s.reader(io, &bufs.sock_r);
+    var sw = s.writer(io, &bufs.sock_w);
+    var entropy: [tlsclient.Client.Options.entropy_len]u8 = undefined;
+    try io.randomSecure(&entropy);
+    var cli: tlsclient.Client = undefined;
+    try tlsclient.Client.initInto(&cli, &sr.interface, &sw.interface, .{
+        .host = .no_verification,
+        .ca = .no_verification,
+        .alpn_protocols = &.{"http/1.1"},
+        .read_buffer = &bufs.tls_r,
+        .write_buffer = &bufs.tls_w,
+        .entropy = &entropy,
+        .realtime_now = std.Io.Clock.real.now(io),
+    });
+    // Refused at its head (413), with half of its body sent and the rest
+    // never: the connection ends with the request unread.
+    const octets: [100_000]u8 = @splat('u');
+    try cli.writer.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\n");
+    try cli.writer.writeAll(&octets);
+    try cli.writer.flush();
+    try sw.interface.flush();
+    // The answer, the end of TLS, the end of the connection: without the
+    // second the client cannot tell an answer that was cut from a whole one.
+    var got: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&got);
+    _ = cli.reader.streamRemaining(&w) catch |err| {
+        std.debug.print("the read ended in {t}, close_notify seen: {}\n", .{ err, cli.eof() });
+        return err;
+    };
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "HTTP/1.1 413 "));
+    try testing.expect(cli.eof());
+}
+
 test "upgrade over https and HTTP/1.1: a flush of the writer itself reaches the server" {
     if (comptime !Server.tls_enabled) return error.SkipZigTest;
     var r: Rig = undefined;
@@ -262,6 +310,48 @@ test "upgrade over https and HTTP/1.1: a flush of the writer itself reaches the 
         try testing.expectEqualStrings(word, got[0..word.len]);
     }
     // The server is told in order (close_notify), so it ends in order too.
+    try testing.expect(up.finish(10_000));
+}
+
+const greeting = 20 * 1024;
+
+/// Upgraded, more than a record written and not flushed, then the handler
+/// says that it has two tasks, twice, and only reads.
+fn greetThenShare(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.upgrade("websocket");
+    const up = req.upgraded(rw).?;
+    const part: [greeting]u8 = @splat('g');
+    try up.writer.writeAll(&part);
+    // Small enough to stay in the writer until something flushes it.
+    try up.writer.writeAll("tail");
+    try up.share();
+    try up.share();
+    while (true) {
+        const got = up.reader.peekGreedy(1) catch return;
+        up.reader.toss(got.len);
+    }
+}
+
+test "upgrade over https and HTTP/1.1: what was written before the handler said it has two tasks is sent then, and saying it again does nothing" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Rig = undefined;
+    try r.start(.{ .handler = greetThenShare });
+    defer r.stop();
+    var client = Client.init(r.threaded.io(), testing.allocator, .{ .tls = .{ .verify = .insecure_no_verify } });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{r.server.boundAddress().getPort()});
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expectEqual(101, res.status);
+    const up = res.upgraded().?;
+    up.setReadTimeout(10_000);
+    // The handler flushes nothing itself.
+    var got: [greeting + 4]u8 = undefined;
+    try up.reader().readSliceAll(&got);
+    try testing.expectEqual(greeting, std.mem.count(u8, got[0..greeting], "g"));
+    try testing.expectEqualStrings("tail", got[greeting..]);
+    // And the connection ends in order: the second time changed nothing in it.
     try testing.expect(up.finish(10_000));
 }
 

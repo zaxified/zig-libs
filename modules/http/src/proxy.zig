@@ -3694,7 +3694,13 @@ const RawH2Server = struct {
         var wire: std.ArrayList(u8) = .empty;
         defer wire.deinit(b.gpa);
         var events: std.ArrayList(h2.Event) = .empty;
-        defer events.deinit(b.gpa);
+        // A step that fails (an answer to a stream the proxy has reset
+        // meanwhile) leaves events that nobody looked at: theirs to free here.
+        var handled: usize = 0;
+        defer {
+            for (events.items[handled..]) |*ev| ev.deinit(b.gpa);
+            events.deinit(b.gpa);
+        }
         try conn.sendPreface(&wire);
         var answered = false;
         // Keep serving (ACKs, window updates) until the proxy closes.
@@ -3726,8 +3732,10 @@ const RawH2Server = struct {
                     else => {},
                 }
                 ev.deinit(b.gpa);
+                handled += 1;
             }
             events.clearRetainingCapacity();
+            handled = 0;
         }
     }
 
@@ -3761,7 +3769,11 @@ const GreedyH2Server = struct {
         var wire: std.ArrayList(u8) = .empty;
         defer wire.deinit(gpa);
         var events: std.ArrayList(h2.Event) = .empty;
-        defer events.deinit(gpa);
+        var handled: usize = 0;
+        defer {
+            for (events.items[handled..]) |*ev| ev.deinit(gpa);
+            events.deinit(gpa);
+        }
         const filler: [1024]u8 = @splat('x');
         var left = [_]usize{ long, 2 };
         var ids: [2]u31 = undefined;
@@ -3789,8 +3801,10 @@ const GreedyH2Server = struct {
                     try conn.sendHeaders(&wire, ev.headers.stream_id, &.{.{ .name = ":status", .value = "200" }}, false);
                 }
                 ev.deinit(gpa);
+                handled += 1;
             }
             events.clearRetainingCapacity();
+            handled = 0;
         }
     }
 };

@@ -2428,6 +2428,8 @@ test "signExchangeHash (every key exchange's signature): a host key whose scalar
     try HostKey.fromOpenSSH(&good, fixture_ecdsa_p256_key, null);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&good));
     t.allocator.free(try signExchangeHash(&good, t.allocator, "exchange hash"));
+    // No memory for the signature is the allocator's failure, under its name.
+    try t.expectError(error.OutOfMemory, signExchangeHash(&good, t.failing_allocator, "exchange hash"));
 }
 
 test "ServerConfig is constructible with a default server_software" {
@@ -3918,6 +3920,60 @@ test "self-consistency (direct KEX): ecdh-sha2-nistp256" {
 
 test "self-consistency (direct KEX): ecdh-sha2-nistp384" {
     try directDhConsistency("ecdh-sha2-nistp384");
+}
+
+// Mutation 2026-12-30: the wipe on the way out of an exchange whose signature
+// failed, in the three methods that compute into the caller's result.
+test "a host key that cannot sign: the key exchange is UnsupportedAlgorithm and leaves no secret in the caller's result (ECDH, GEX, ML-KEM with a NIST curve)" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    // Its halves agree as stored, so nothing refuses it before the exchange:
+    // the scalar is past the group's order and fails at the signature.
+    var hk: HostKey = undefined;
+    try HostKey.fromOpenSSH(&hk, fixture_ecdsa_p256_key, null);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&hk));
+    hk.ecdsa_p256.secret_key.bytes = @splat(0xff);
+
+    for ([_][]const u8{ "ecdh-sha2-nistp256", "diffie-hellman-group-exchange-sha256", "mlkem768nistp256-sha256" }) |kex_name| {
+        errdefer std.debug.print("kex: {s}\n", .{kex_name});
+        var threaded = std.Io.Threaded.init(gpa, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var port: u16 = 0;
+        var listener = try listenLoopback(io, &port);
+        defer listener.deinit(io);
+
+        const gex = transport.isDhGexKex(kex_name);
+        const ecdh = transport.isEcdhNistKex(kex_name);
+        var direct: DirectKexClient = .{ .port = port, .kex_name = kex_name, .negotiated_host_key_algorithm = "ecdsa-sha2-nistp256" };
+        var hybrid: MlkemNistClient = .{ .port = port, .name = kex_name, .policy = accept_any_host_key };
+        const th = if (gex or ecdh)
+            try std.Thread.spawn(.{}, DirectKexClient.run, .{&direct})
+        else
+            try std.Thread.spawn(.{}, MlkemNistClient.run, .{&hybrid});
+        // After the stream is closed: the client is then told and ends.
+        defer th.join();
+        var stream = try acceptBounded(io, &listener, accept_timeout_ms);
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var none: transport.CipherState = .plaintext;
+
+        var res: transport.KexResult = .{};
+        const got = if (gex)
+            dhGexKexServerDigest(transport.gexDigest(kex_name), &res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, .of(&hk), gpa)
+        else if (ecdh)
+            ecdhNistKexServer(&res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, &hk, gpa, kex_name)
+        else
+            mlkemNistKexServer(&res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, &hk, gpa, kex_name);
+        try t.expectError(error.UnsupportedAlgorithm, got);
+        // The exchange was computed (the encoded K has its length) and wiped.
+        try t.expect(res.k_enc_len != 0);
+        try t.expect(std.mem.allEqual(u8, &res.k_enc, 0));
+        try t.expect(std.mem.allEqual(u8, &res.shared_secret, 0));
+    }
 }
 
 test "dhGroupKex (client): rejects a genuine rsa-sha2-256 host-key signature when rsa-sha2-512 was negotiated (RFC 8332 three-way check)" {

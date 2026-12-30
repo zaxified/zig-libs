@@ -4420,6 +4420,39 @@ test "authenticateWith: a key that cannot sign is skipped and the next one logs 
     }
 }
 
+test "mutation 2026-12-30: no memory at a signature is OutOfMemory, not a key that cannot sign (a Signer; the hostbased key)" {
+    const t = std.testing;
+    const good: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(1))) };
+    {
+        var ks = try KeySigner.init(t.allocator, &good, null);
+        const s = ks.signer();
+        try t.expectError(error.OutOfMemory, s.signFn(s.ctx, t.failing_allocator, "ssh-ed25519", "data"));
+    }
+    // The hostbased request with memory that ends at each allocation in
+    // turn, the signature's among them: every failure is the allocator's.
+    const success = @backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS);
+    var m: [2]Msg = undefined;
+    const replies = [_][]const u8{ m[0].failure("hostbased", false).bytes(), m[1].begin(success).bytes() };
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try t.expect(index < 64);
+        var failing: t.FailingAllocator = .init(t.allocator, .{ .fail_index = index });
+        var wire: [16 * 1024]u8 = undefined;
+        var r: std.Io.Reader = .fixed(try framePackets(&wire, &replies));
+        var sink_buf: [4096]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        var tr = transport.Transport.init(&r, &sink);
+        tr.session_id = transport.SessionId.from("session");
+        var progress: AuthProgress = .{};
+        if (authenticateWith(&tr, failing.allocator(), "alice", &.{.{ .hostbased = .{ .key = &good, .client_host = "host", .client_user = "user" } }}, .{ .request_service = false, .progress = &progress })) |_| {
+            try t.expectEqual(@as(?AuthMethod, .hostbased), progress.succeeded);
+            break;
+        } else |err| try t.expectEqual(error.OutOfMemory, err);
+    }
+    // The key's blob, what is signed, the signature, the request.
+    try t.expect(index >= 4);
+}
+
 test "authenticateWith: several keys in order — only one the server answers PK_OK for is signed" {
     const t = std.testing;
     const gpa = t.allocator;
