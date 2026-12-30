@@ -415,6 +415,16 @@ noinline fn fastBaseMul(s: *const [32]u8) Edwards25519 {
     }
 }
 
+/// The 4×64 comb with its result as the Montgomery `u` (X25519's public
+/// key), computed without leaving the 4×64 field. Only where `fast_ed`.
+noinline fn fastBaseMulU(s: *const [32]u8) [32]u8 {
+    var st: fe64.State = undefined;
+    defer wipeState(&st);
+    const E = EdOps(fe64.adx);
+    E.combMulBase(&st, s);
+    return E.montgomeryU(&st);
+}
+
 /// `s * p` over Ristretto255 — `mul` on the underlying Edwards25519 point.
 /// Constant-time in `s`, no error union, neutral element as a value.
 ///
@@ -561,9 +571,15 @@ pub const X25519 = struct {
         var sc = secret_key.*;
         defer std.crypto.secureZero(u8, &sc);
         Edwards25519.scalar.clamp(&sc);
-        const q = baseMul(&sc);
         // u = (1 + y) / (1 - y) with y = Y / Z, i.e. (Z + Y) / (Z - Y). No
         // identity branch: unreachable for a clamped scalar (see above).
+        if (comptime base_comb and fast_ed) {
+            // On the comb's own 4×64 field, inversion included (§ P15: std's
+            // field inversion was 36 % of a key generation).
+            out.* = fastBaseMulU(&sc);
+            return;
+        }
+        const q = baseMul(&sc);
         out.* = q.z.add(q.y).mul(q.z.sub(q.y).invert()).toBytes();
     }
 
@@ -1873,6 +1889,18 @@ fn EdOps(comptime use_adx: bool) type {
             F.fmul(st, .ta, .px, .zi);
             F.fmul(st, .tb, .py, .zi);
             return .{ .x = fe64.toBytes(slot(st, .ta)), .y = fe64.toBytes(slot(st, .tb)) };
+        }
+
+        /// The canonical Montgomery `u` of the point in the `p` slots:
+        /// `(Z + Y) / (Z − Y)`, which is `(1 + y) / (1 − y)`. The inversion
+        /// maps 0 to 0 as std's does, so the neutral element (`Y = Z`) gives
+        /// `u = 0`, the value std's field arithmetic gives for it.
+        fn montgomeryU(st: *fe64.State) [32]u8 {
+            F.add(st, .ta, .pz, .py);
+            F.sub(st, .tb, .pz, .py);
+            F.invert(st, .zi, .tb);
+            F.fmul(st, .tc, .ta, .zi);
+            return fe64.toBytes(slot(st, .tc));
         }
 
         fn encode(st: *fe64.State) [32]u8 {
@@ -3295,6 +3323,33 @@ test "X25519: recoverPublicKey is bit-exact with std over random and edge seeds"
     for ([_][32]u8{ @splat(0), @splat(0xff), [_]u8{1} ++ @as([31]u8, @splat(0)), @as([31]u8, @splat(0)) ++ [_]u8{0x80}, [_]u8{7} ++ @as([30]u8, @splat(0)) ++ [_]u8{0x40} }) |s| {
         try testing.expectEqualSlices(u8, &std.crypto.dh.X25519.recoverPublicKey(s), &(try X25519.recoverPublicKey(s)));
     }
+}
+
+test "X25519 key generation on the 4×64 field (P15): the comb's Montgomery u is std's conversion of the same point, for unclamped scalars and the neutral element too" {
+    if (comptime !(base_comb and fast_ed)) return error.SkipZigTest;
+    // Not clamped here, so the cases `recoverPublicKey` cannot reach are in:
+    // 0 and the group order give the neutral element (Y = Z, the inversion of
+    // 0), order − 1 the negated base point.
+    var order: [32]u8 = undefined;
+    std.mem.writeInt(u256, &order, scalar.field_order, .little);
+    var order_m1 = order;
+    order_m1[0] -= 1;
+    var cases: [5 + 64][32]u8 = undefined;
+    cases[0..5].* = .{ @splat(0), order, order_m1, [_]u8{1} ++ @as([31]u8, @splat(0)), @splat(0xff) };
+    for (cases[5..], 0..) |*c, i| {
+        var wide: [64]u8 = undefined;
+        std.crypto.hash.sha2.Sha512.hash(std.mem.asBytes(&@as(u32, @intCast(i))), &wide, .{});
+        c.* = wide[32..64].*;
+    }
+    for (cases, 0..) |s, i| {
+        errdefer std.debug.print("case {d}: s={x}\n", .{ i, s });
+        const want = montgomeryU(fastBaseMul(&s));
+        try testing.expectEqualSlices(u8, &want, &fastBaseMulU(&s));
+        // The same point by the window ladder on std's field, converted by std.
+        try testing.expectEqualSlices(u8, &montgomeryU(ladderBody(Edwards25519.basePoint, &s)), &want);
+    }
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &fastBaseMulU(&cases[0]));
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &fastBaseMulU(&order));
 }
 
 test "X25519: a key pair from the comb agrees with a std key pair on the shared secret" {

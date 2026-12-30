@@ -304,6 +304,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // (tlsserver signs with it too); FIPS 204's rejection loop would
                     // land in std's frames, not tlsclient's.
                     .mldsa44, .mldsa65, .mldsa87 => unreachable,
+                    .external => unreachable, // no key in this process to taint
                 };
                 var rng = std.Random.DefaultCsprng.init(@splat(3));
                 var out: [Client.max_signature_len]u8 = undefined;

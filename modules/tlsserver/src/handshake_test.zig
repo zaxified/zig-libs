@@ -1460,6 +1460,61 @@ test "tlsclient ↔ Server: client certificates of every kind, verified by x509,
     };
 }
 
+/// A `tlsclient` `ClientAuth.Signer` over one of `ClientKeys`: the key behind
+/// a token or an agent.
+const TokenSigner = struct {
+    key: *const ZlClient.ClientAuth.PrivateKey,
+    fail: bool = false,
+    calls: usize = 0,
+
+    fn sign(ctx: ?*anyopaque, scheme: std.crypto.tls.SignatureScheme, message: []const u8, out: []u8) error{SigningFailed}![]const u8 {
+        const s: *TokenSigner = @ptrCast(@alignCast(ctx.?));
+        s.calls += 1;
+        if (s.fail) return error.SigningFailed;
+        var rng = std.Random.DefaultCsprng.init(@splat(5));
+        return ZlClient.signCertificateVerify(out[0..ZlClient.max_signature_len], s.key, scheme, .{ .message = message }, rng.random()) catch error.SigningFailed;
+    }
+};
+
+test "tlsclient ↔ Server: a client key held elsewhere (ClientAuth.Signer) authenticates over records, every suite; a signer that fails or holds another key ends the client's handshake" {
+    const Scheme = std.crypto.tls.SignatureScheme;
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    var ca: ClientAuthFixture = undefined;
+    ca.init(true);
+    var keys: ClientKeys = undefined;
+    try keys.init();
+    const cases = [_]struct { []const u8, *const ZlClient.ClientAuth.PrivateKey, []const Scheme }{
+        .{ &client_certs.p256_cert, &keys.p256, &.{.ecdsa_secp256r1_sha256} },
+        .{ &client_certs.ed25519_cert, &keys.ed25519, &.{.ed25519} },
+        .{ &client_certs.rsa2048_cert, &keys.rsa, &.{ .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 } },
+    };
+    for (cases) |c| for ([_]record.CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| {
+        errdefer std.debug.print("suite {t}, signer for a {t} key\n", .{ suite, c[1].* });
+        var token: TokenSigner = .{ .key = c[1] };
+        const signer: ZlClient.ClientAuth.Signer = .{ .context = &token, .schemes = c[2], .sign = TokenSigner.sign };
+        const key: ZlClient.ClientAuth.PrivateKey = .{ .external = &signer };
+        var chain: [1][]const u8 = undefined;
+        const o = try handshake(ZlClient, testing.allocator, &ck, .{ .suites = &.{suite}, .client_auth = &ca.auth }, .{ .client_auth = clientCert(c[0], &key, &chain) });
+        defer o.deinit(testing.allocator);
+        try testing.expectEqualStrings("hello there", o.echoed);
+        try testing.expectEqualSlices(u8, c[0], o.peer.?);
+        try testing.expectEqual(@as(usize, 1), token.calls);
+    };
+    // The token refuses; then a token with another key behind the same
+    // certificate, which the client's own check catches (the server's
+    // refusal would be another error).
+    for ([_]TokenSigner{ .{ .key = &keys.p256, .fail = true }, .{ .key = &keys.stranger } }) |start| {
+        var token = start;
+        const signer: ZlClient.ClientAuth.Signer = .{ .context = &token, .schemes = &.{.ecdsa_secp256r1_sha256}, .sign = TokenSigner.sign };
+        const key: ZlClient.ClientAuth.PrivateKey = .{ .external = &signer };
+        var chain: [1][]const u8 = undefined;
+        try testing.expectError(error.ClientSignerFailed, handshake(ZlClient, testing.allocator, &ck, .{ .client_auth = &ca.auth }, .{ .client_auth = clientCert(&client_certs.p256_cert, &key, &chain) }));
+        try testing.expectEqual(@as(usize, 1), token.calls);
+    }
+}
+
 /// The schemes a key can make, as `Offload.schemes` lists them.
 fn schemesOf(key: tls13.certverify.SecretKey, buf: *[4]u16) []const u16 {
     const c = tls13.certverify.candidateSchemes(key);

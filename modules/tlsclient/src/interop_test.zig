@@ -451,6 +451,49 @@ test "interop: client certificates -- P-256, P-384 and Ed25519 verified by opens
     }
 }
 
+test "interop: a client key held elsewhere (ClientAuth.Signer) verified by openssl -Verify; a TLS 1.2 server gets no certificate from it" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle = try rootBundle(io, tmp.dir);
+    defer bundle.deinit(testing.allocator);
+    // The key behind a token: this test's, reached only through `sign`.
+    const Token = struct {
+        key: Client.ClientAuth.PrivateKey,
+        calls: usize = 0,
+        fn sign(ctx: ?*anyopaque, scheme: std.crypto.tls.SignatureScheme, message: []const u8, out: []u8) error{SigningFailed}![]const u8 {
+            const t: *@This() = @ptrCast(@alignCast(ctx.?));
+            t.calls += 1;
+            var rng = std.Random.DefaultCsprng.init(@splat(4));
+            return Client.signCertificateVerify(out[0..Client.max_signature_len], &t.key, scheme, .{ .message = message }, rng.random()) catch error.SigningFailed;
+        }
+    };
+    var token: Token = .{ .key = p256Key() };
+    const signer: Client.ClientAuth.Signer = .{ .context = &token, .schemes = &.{.ecdsa_secp256r1_sha256}, .sign = Token.sign };
+    const key: Client.ClientAuth.PrivateKey = .{ .external = &signer };
+    const auth: Client.ClientAuth = .{ .certificate_chain = &.{derFromPem(@embedFile("testdata/client-p256.pem"))}, .key = &key };
+    {
+        var srv = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-Verify", "1", "-CAfile", "client-ca.pem", "-rev" });
+        defer srv.stop(io);
+        const s = try session(io, srv.port, &bundle, .{ .client_auth = auth });
+        try testing.expectEqualStrings("olleh", s.echo[0..s.echo_len]);
+        try testing.expectEqual(std.crypto.tls.ProtocolVersion.tls_1_3, s.version);
+        try testing.expect(srv.reported(io, "Peer certificate: CN=client-p256"));
+        try testing.expectEqual(@as(usize, 1), token.calls);
+    }
+    {
+        // A TLS 1.2 CertificateVerify signs a hash of the handshake, which a
+        // signer is not given: an empty Certificate, which `-verify` lets by.
+        var srv = try Server.startProto(io, tmp.dir, "-tls1_2", "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-verify", "1", "-CAfile", "client-ca.pem", "-rev" });
+        defer srv.stop(io);
+        const s = try session(io, srv.port, &bundle, .{ .client_auth = auth });
+        try testing.expectEqualStrings("olleh", s.echo[0..s.echo_len]);
+        try testing.expectEqual(std.crypto.tls.ProtocolVersion.tls_1_2, s.version);
+        try testing.expect(!srv.reported(io, "Peer certificate: CN=client-p256"));
+        try testing.expectEqual(@as(usize, 1), token.calls);
+    }
+}
+
 test "interop: a CertificateRequest without our scheme gets an empty Certificate (RFC 8446 §4.4.2.3)" {
     // The server asks only for ECDSA+SHA384; our key is P-256. We send an
     // empty Certificate and no CertificateVerify -- the RFC's rule, which

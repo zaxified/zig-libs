@@ -754,8 +754,18 @@ pub const ClientAuth = struct {
         mldsa44: *const x509.MlDsa.Impl(.ml_dsa_44).SecretKey,
         mldsa65: *const x509.MlDsa.Impl(.ml_dsa_65).SecretKey,
         mldsa87: *const x509.MlDsa.Impl(.ml_dsa_87).SecretKey,
+        /// A key this process does not hold (a TPM, a PKCS#11 token, an
+        /// agent, a KMS; 2026-12-30): `Signer.sign` makes the
+        /// CertificateVerify signature. TLS 1.3 only: a TLS 1.2
+        /// CertificateVerify signs a hash of the handshake messages, which
+        /// the signer is not given, so a TLS 1.2 server gets an empty
+        /// Certificate (as from an Ed25519 or ML-DSA key).
+        external: *const Signer,
 
-        /// The TLS 1.3 scheme a key signs with by default.
+        /// secret-api-ok: reads only the union's tag and a signer's scheme list (public), never key bytes.
+        /// The TLS 1.3 scheme a key signs with by default (`external`: the
+        /// first of the signer's list that counts; a list with none gives
+        /// the value 0, which is no scheme).
         pub fn scheme(k: *const PrivateKey) tls.SignatureScheme {
             return switch (k.*) {
                 .ecdsa_secp256r1_sha256 => .ecdsa_secp256r1_sha256,
@@ -765,6 +775,9 @@ pub const ClientAuth = struct {
                 .mldsa44 => hello.mldsa44,
                 .mldsa65 => hello.mldsa65,
                 .mldsa87 => hello.mldsa87,
+                .external => |signer| for (signer.schemes) |s| {
+                    if (k.fits(s, .tls_1_3)) break s;
+                } else @fromBackingInt(0),
             };
         }
 
@@ -784,8 +797,54 @@ pub const ClientAuth = struct {
                 .mldsa44 => version == .tls_1_3 and s == hello.mldsa44,
                 .mldsa65 => version == .tls_1_3 and s == hello.mldsa65,
                 .mldsa87 => version == .tls_1_3 and s == hello.mldsa87,
+                .external => |signer| version == .tls_1_3 and
+                    tls13.certverify.maxSignatureLen(@fromBackingInt(@backingInt(s))) != 0 and
+                    mem.findScalar(tls.SignatureScheme, signer.schemes, s) != null,
             };
         }
+    };
+
+    /// Signs for a key held elsewhere (`PrivateKey.external`). Borrowed for
+    /// the connection, like a key.
+    pub const Signer = struct {
+        context: ?*anyopaque = null,
+        /// The TLS 1.3 CertificateVerify schemes the key can make. The
+        /// handshake uses the first scheme of the server's list that is among
+        /// them (as for a key held here), so their order here does not
+        /// matter. Only schemes `tls13.certverify.SignatureScheme` names
+        /// count (ECDSA P-256 / P-384 / P-521, `rsa_pss_rsae_*`, Ed25519,
+        /// ML-DSA); `rsa_pkcs1_*` is not a TLS 1.3 handshake signature (RFC
+        /// 8446 §4.2.3) and `rsa_pss_pss_*` is not implemented.
+        schemes: []const tls.SignatureScheme,
+        /// Sign `message` in `scheme` (one of `schemes`) and return the
+        /// signature, written into `out` (`max_signature_len` octets) or kept
+        /// by the signer until the handshake call returns. `message` is the
+        /// whole RFC 8446 §4.4.3 content (64 spaces, "TLS 1.3, client
+        /// CertificateVerify", a zero octet, the transcript hash; at most
+        /// `tls13.certverify.max_signed_content_len` octets): the signer
+        /// hashes it as the scheme says and signs, it adds nothing. The
+        /// signature is in TLS's form: ECDSA as DER, RSA-PSS with a salt as
+        /// long as the hash, Ed25519 as 64 octets, ML-DSA pure with an empty
+        /// context.
+        ///
+        /// Called at most once per handshake (not at all when the server asks
+        /// for no certificate or for no scheme of `schemes`, on a resumption,
+        /// or in TLS 1.2), on the thread that runs `Client.init`
+        /// (`QuicClient.feed` for QUIC), which waits for it: a signer that
+        /// asks a person for a touch or a PIN holds the handshake that long.
+        /// `error.SigningFailed` ends the handshake with
+        /// `error.ClientSignerFailed`.
+        sign: *const fn (context: ?*anyopaque, scheme: tls.SignatureScheme, message: []const u8, out: []u8) error{SigningFailed}![]const u8,
+        /// Check the signature against the leaf certificate's public key
+        /// before it is sent (as `tlsserver`'s `Offload.verify`): a signer
+        /// that answers for another key, or garbles the signature, fails the
+        /// handshake here with `error.ClientSignerFailed` and not at the
+        /// server as a `decrypt_error` alert. A verification costs about as
+        /// much as a signature for ECDSA, a few percent of one for RSA; turning
+        /// it off saves that and nothing else. With it on, a leaf whose key
+        /// `tls13.certverify` cannot read fails the same way, before the
+        /// signer is asked.
+        verify: bool = true,
     };
 };
 
@@ -868,6 +927,11 @@ pub const InitError = error{
     ClientCertificateTooLarge,
     /// `ClientAuth.key` is not a valid key for its curve.
     ClientKeyInvalid,
+    /// The signer of a key held elsewhere (`ClientAuth.Signer`) failed, or
+    /// returned no signature, one longer than its scheme allows, or (with
+    /// `Signer.verify`) one that does not verify under the leaf's key; or,
+    /// with `Signer.verify`, the leaf's key could not be read for the check.
+    ClientSignerFailed,
     /// A certificate came with an extension the ClientHello did not offer.
     TlsUnsupportedExtension,
     /// A CertificateRequest listing more signature schemes than this client
@@ -3321,7 +3385,7 @@ const CertRequest = struct {
             const type_ok = switch (auth.key.*) {
                 .rsa => req.rsa_ok,
                 .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => req.ecdsa_ok,
-                .ed25519, .mldsa44, .mldsa65, .mldsa87 => false,
+                .ed25519, .mldsa44, .mldsa65, .mldsa87, .external => false,
             };
             if (!type_ok) return;
         }
@@ -3476,10 +3540,35 @@ noinline fn clientAuthMessages(buf: []u8, req: *const CertRequest, transcript: a
     // A suite hash is at most 64 octets and `msg` holds the widest content.
     const signed = tls13.certverify.buildSignedContent(.client, &th, &msg) catch unreachable;
     var sig_buf: [max_signature_len]u8 = undefined;
-    const sig = try signCertificateVerify(&sig_buf, req.auth.?.key, req.scheme, .{ .message = signed }, random);
+    const key = req.auth.?.key;
+    const sig = switch (key.*) {
+        .external => |signer| try signExternal(signer, req.scheme, signed, chain[0], &sig_buf),
+        else => try signCertificateVerify(&sig_buf, key, req.scheme, .{ .message = signed }, random),
+    };
     try writeCertificateVerify(&w, req.scheme, sig);
     transcript.update(w.buffered()[cv_start..]);
     return w.buffered();
+}
+
+/// The CertificateVerify signature of a key held elsewhere: the signer's
+/// answer, bounded by its scheme's longest signature and (with
+/// `Signer.verify`) checked under `leaf`'s public key. No burn: no key
+/// material passes through this process.
+noinline fn signExternal(signer: *const ClientAuth.Signer, scheme: tls.SignatureScheme, content: []const u8, leaf: []const u8, out: *[max_signature_len]u8) error{ClientSignerFailed}![]const u8 {
+    const cv_scheme: tls13.certverify.SignatureScheme = @fromBackingInt(@backingInt(scheme));
+    // The leaf's key first: a leaf that cannot be checked fails before the
+    // signer (and whoever has to touch a token) is asked.
+    const public: ?tls13.certverify.PublicKey = if (signer.verify)
+        tls13.certverify.publicKeyFromCert(leaf) catch return error.ClientSignerFailed
+    else
+        null;
+    // Zeroed: a signer that returns more of `out` than it wrote must not send
+    // this stack's old contents to the server.
+    @memset(out, 0);
+    const sig = signer.sign(signer.context, scheme, content, out) catch return error.ClientSignerFailed;
+    if (sig.len == 0 or sig.len > tls13.certverify.maxSignatureLen(cv_scheme)) return error.ClientSignerFailed;
+    if (public) |key| tls13.certverify.verifyContent(cv_scheme, key, content, sig) catch return error.ClientSignerFailed;
+    return sig;
 }
 
 fn writeCertificateVerify(w: *Writer, scheme: tls.SignatureScheme, sig: []const u8) error{ClientCertificateTooLarge}!void {
@@ -3639,6 +3728,10 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
                 return error.ClientKeyInvalid;
             return sig;
         },
+        // A key held elsewhere is signed for by `signExternal` (TLS 1.3's
+        // `clientAuthMessages`), which also checks the answer; TLS 1.2 never
+        // selects it (`fits`).
+        .external => return error.ClientKeyInvalid,
     }
 }
 
@@ -5366,6 +5459,103 @@ test "CertRequest.choose: a credential with no certificate answers with an empty
     req2.schemes_len = 1;
     req2.choose(&options, .tls_1_3, &.{});
     try std.testing.expect(req2.scheme_ok);
+}
+
+test "a key held elsewhere (ClientAuth.Signer): the schemes that count, TLS 1.3 only, and the server's order chooses" {
+    const Never = struct {
+        fn sign(_: ?*anyopaque, _: tls.SignatureScheme, _: []const u8, _: []u8) error{SigningFailed}![]const u8 {
+            return error.SigningFailed;
+        }
+    };
+    const rsa_pss_pss_sha256: tls.SignatureScheme = @fromBackingInt(0x0809);
+    // PKCS#1 v1.5 and rsa_pss_pss are listed but do not count.
+    const signer: ClientAuth.Signer = .{
+        .schemes = &.{ .rsa_pkcs1_sha256, rsa_pss_pss_sha256, .rsa_pss_rsae_sha384, .ecdsa_secp256r1_sha256 },
+        .sign = Never.sign,
+    };
+    const key: ClientAuth.PrivateKey = .{ .external = &signer };
+    try std.testing.expect(key.fits(.rsa_pss_rsae_sha384, .tls_1_3));
+    try std.testing.expect(key.fits(.ecdsa_secp256r1_sha256, .tls_1_3));
+    try std.testing.expect(!key.fits(.rsa_pss_rsae_sha384, .tls_1_2));
+    try std.testing.expect(!key.fits(.ecdsa_secp256r1_sha256, .tls_1_2));
+    try std.testing.expect(!key.fits(.rsa_pkcs1_sha256, .tls_1_3));
+    try std.testing.expect(!key.fits(.rsa_pkcs1_sha256, .tls_1_2));
+    try std.testing.expect(!key.fits(rsa_pss_pss_sha256, .tls_1_3));
+    try std.testing.expect(!key.fits(.ed25519, .tls_1_3)); // counts, but is not the signer's
+    try std.testing.expectEqual(tls.SignatureScheme.rsa_pss_rsae_sha384, key.scheme());
+    const none: ClientAuth.Signer = .{ .schemes = &.{.rsa_pkcs1_sha256}, .sign = Never.sign };
+    try std.testing.expectEqual(@as(u16, 0), @backingInt((ClientAuth.PrivateKey{ .external = &none }).scheme()));
+
+    const chain = [_][]const u8{"\x30\x00"};
+    var options: Options = undefined;
+    options.client_auth_select = null;
+    options.client_auth = .{ .certificate_chain = &chain, .key = &key };
+    // The first of the server's list the signer has, whatever the signer's order.
+    var req: CertRequest = .{};
+    req.schemes[0..4].* = .{ .ed25519, .rsa_pkcs1_sha256, .ecdsa_secp256r1_sha256, .rsa_pss_rsae_sha384 };
+    req.schemes_len = 4;
+    req.choose(&options, .tls_1_3, &.{});
+    try std.testing.expect(req.scheme_ok);
+    try std.testing.expectEqual(tls.SignatureScheme.ecdsa_secp256r1_sha256, req.scheme);
+    // TLS 1.2, with both certificate types allowed: an empty Certificate.
+    var req12: CertRequest = .{};
+    req12.schemes[0..4].* = req.schemes[0..4].*;
+    req12.schemes_len = 4;
+    req12.choose(&options, .tls_1_2, &.{});
+    try std.testing.expect(!req12.scheme_ok);
+    // Nothing of the signer's in the server's list: an empty Certificate.
+    var req_none: CertRequest = .{};
+    req_none.schemes[0..2].* = .{ .ed25519, .rsa_pkcs1_sha256 };
+    req_none.schemes_len = 2;
+    req_none.choose(&options, .tls_1_3, &.{});
+    try std.testing.expect(!req_none.scheme_ok);
+    // The key itself is not here to sign with.
+    var out: [max_signature_len]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(1);
+    try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, .ecdsa_secp256r1_sha256, .{ .message = "m" }, prng.random()));
+}
+
+test "a key held elsewhere: a leaf that cannot be checked fails before the signer is asked; unchecked, the signer's own memory goes out as it is, and its buffer starts zeroed" {
+    const Own = struct {
+        calls: usize = 0,
+        out_was_zero: bool = false,
+        /// Not in `out`: the signer's to keep until the handshake call returns.
+        const answer = "a signature kept by the signer";
+        fn sign(ctx: ?*anyopaque, _: tls.SignatureScheme, _: []const u8, out: []u8) error{SigningFailed}![]const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.calls += 1;
+            s.out_was_zero = out.len == max_signature_len and mem.allEqual(u8, out, 0);
+            return answer;
+        }
+    };
+    var own: Own = .{};
+    var buf: [max_client_auth_len]u8 = undefined;
+    var rng = std.Random.DefaultCsprng.init(@splat(1));
+    // "\x30\x00" is no certificate: with `verify` there is no key to check under.
+    const checked: ClientAuth.Signer = .{ .context = &own, .schemes = &.{.ed25519}, .sign = Own.sign };
+    const checked_key: ClientAuth.PrivateKey = .{ .external = &checked };
+    var th = crypto.hash.sha2.Sha256.init(.{});
+    try std.testing.expectError(error.ClientSignerFailed, clientAuthMessages(&buf, &CertRequest{
+        .scheme_ok = true,
+        .scheme = .ed25519,
+        .auth = .{ .certificate_chain = &.{"\x30\x00"}, .key = &checked_key },
+    }, &th, rng.random()));
+    try std.testing.expectEqual(@as(usize, 0), own.calls);
+    // Unchecked: what the signer returned is the CertificateVerify's signature.
+    const unchecked: ClientAuth.Signer = .{ .context = &own, .schemes = &.{.ed25519}, .sign = Own.sign, .verify = false };
+    const unchecked_key: ClientAuth.PrivateKey = .{ .external = &unchecked };
+    var th2 = crypto.hash.sha2.Sha256.init(.{});
+    const msgs = try clientAuthMessages(&buf, &CertRequest{
+        .scheme_ok = true,
+        .scheme = .ed25519,
+        .auth = .{ .certificate_chain = &.{"\x30\x00"}, .key = &unchecked_key },
+    }, &th2, rng.random());
+    try std.testing.expectEqual(@as(usize, 1), own.calls);
+    try std.testing.expect(own.out_was_zero);
+    // Certificate (15 octets, as in the test above), then type 15, a length
+    // of 4 + the signature's, the scheme, the signature's length, the signature.
+    const cv = msgs[15..];
+    try std.testing.expectEqualSlices(u8, "\x0f\x00\x00" ++ .{4 + Own.answer.len} ++ "\x08\x07\x00" ++ .{Own.answer.len} ++ Own.answer, cv);
 }
 
 test "ConnectionInfo.hold: the chain of the session on offer waits at the end of the storage, gives way to what is kept, and becomes the view" {

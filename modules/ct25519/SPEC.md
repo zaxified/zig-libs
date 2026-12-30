@@ -119,7 +119,7 @@ Constant-time shape: 64 digit iterations whatever `s` is; recoding by
 shift/mask; each row gathered by a full 8-entry `cMov` scan (the `pcSelect`
 mask) and the sign by `cMov` onto `−x`/`−t`; table indices are loop counters.
 That is the design, not the evidence — evidence 3 is.
-**Dispatch.** `mulBase`, `mulRistrettoBase` and `X25519.recoverPublicKey` go through `baseMul` (`src/root.zig:350`): the 4×64 comb of § P8 where the build has BMI2 and the LLVM backend (`fast_ed`, `root.zig:1368`), this portable 4-bit comb (`combMulBase`, `root.zig:298`) elsewhere, and `mul`'s window ladder over `base_pc` when the `ct25519-base-comb` option is off (§ Build options).
+**Dispatch.** `mulBase`, `mulRistrettoBase` and `X25519.recoverPublicKey` go through `baseMul` (`src/root.zig:350`): the 4×64 comb of § P8 where the build has BMI2 and the LLVM backend (`fast_ed`, `root.zig:1368`), this portable 4-bit comb (`combMulBase`, `root.zig:298`) elsewhere, and `mul`'s window ladder over `base_pc` when the `ct25519-base-comb` option is off (§ Build options). Since § P15 `X25519.recoverPublicKey` leaves this path where the 4×64 comb is compiled (`base_comb and fast_ed`): it calls `fastBaseMulU`, the same comb with the conversion to `u` on the 4×64 field, and reaches `baseMul` only in the other builds.
 
 **Evidence** (all in-tree):
 
@@ -179,7 +179,9 @@ four lengths, `KeyPair` with `generateDeterministic`/`generate`,
 `recoverPublicKey`, `scalarmult`) — with `recoverPublicKey` as
 `clamp(sk)·B` on the comb followed by the birational map to Montgomery `u`
 (RFC 7748 §4.1): `u = (1 + y)/(1 − y) = (Z + Y)/(Z − Y)` in extended
-coordinates, one `Fe.invert` (std's `Curve25519.fromEdwards25519` spends two).
+coordinates, one inversion (std's `Curve25519.fromEdwards25519` spends two):
+std's `Fe.invert`, or since § P15 the 4×64 field's `F.invert` inside
+`fastBaseMulU` where the 4×64 comb is compiled.
 `scalarmult` IS std's, re-exported. Clamping is std's `scalar.clamp`, so the
 bytes are std's bytes.
 
@@ -783,6 +785,56 @@ same of the routine. The amd64 ctgrind rows are untouched (no x86 code changed).
 **Speed.** Not measured: there is no arm64 host here, and qemu timings say nothing. The CI's arm64 lane runs the tests on
 real hardware; a bench row against AWS-LC on an arm64 machine is in the Backlog.
 
+## P15 — X25519 against aws-lc: measured, no gap; key generation's inversion on the 4×64 field (2026-12-30)
+
+**Why.** The key exchange audit of 2026-12-28 read X25519 as 3 to 6 µs behind aws-lc in whole handshakes (35 against
+29 µs for key pair plus shared secret at the server) and named s2n-bignum's `curve25519_x25519base` as the likely
+difference. It was an estimate: our time there was taken by call stacks (everything below the X25519 calls), rustls's
+by symbol (the named functions' own time only). The Backlog asked for a profile first.
+
+**Measured, function against function** (this machine, i7-7920HQ; ratios by user-mode cycles; not in the shield):
+
+| what | ours | theirs | ratio |
+|---|--:|--:|--:|
+| key pair, `bench-tls13` `gen_x25519`, aws-lc-rs 1.18.0 | 11.2 µs | 16.9 µs | 0.685 |
+| the same against aws-lc-rs 1.20.0 (the audit's version; pin changed for the run only) | 11.3 µs | 16.1 µs | 0.698 |
+| key pair and shared secret, `srv_x25519`, 1.18.0 / 1.20.0 | 34.1 / 33.4 µs | 38.3 / 38.7 µs | 0.876 / 0.858 |
+| shared secret, `cli_x25519`, 1.18.0 / 1.20.0 | 22.7 / 22.8 µs | 22.7 / 23.0 µs | 1.009 / 0.989 |
+| `recoverPublicKeyInto` against libsodium's `crypto_scalarmult_base` (`bench-ct25519` `x25519_pub`) | 11.6 µs | 35.1 µs | 0.330 |
+| s2n-bignum `curve25519_x25519base_byte` against the same libsodium call (scratch C harness, TSC ticks) | | | 0.41–0.42 |
+
+There is no gap: the key pair was already about 1.25× faster than s2n-bignum's own base-point function (the two
+ratios against libsodium: 11.6 µs here, about 14.5 µs there), and the shared secret is s2n-bignum's ladder on both
+sides (§ P12). Split by the profile below and by the inversion's time in the Backlog, both derived and not timed
+alone: the comb here is about 7 µs, s2n's function outside its inversion about 12.5 µs.
+The audit's 6 µs is the difference between the two ways of attributing time, not between the implementations.
+
+**What the profile of our key generation did name.** `perf` on the `x25519_pub` row: the comb (`fastBaseMul`,
+`selectComb`) 59 %, std's field inversion (`Fe.sqn`, `Fe.invert`) **36 %**, the burn 3 %. `recoverPublicKey` was the
+one function of the module that converted the fast comb's point on std's field itself: it took the point back as std's
+`Edwards25519` (`toStd`) and computed `u = (Z + Y) / (Z − Y)` with std's 5×51 arithmetic, a 265-operation Fermat chain
+of about 4.1 µs. `mulBaseEncode` (Ed25519 signing) has inverted on the 4×64 field since § P8.
+
+**Change.** Where the comb runs on the 4×64 field (`base_comb and fast_ed`), `recoverPublicKeyUnburned` calls
+`fastBaseMulU`: the comb, then `EdOps.montgomeryU` (`Z + Y`, `Z − Y`, `F.invert`, one multiplication, canonical
+bytes) in the same `fe64.State`, wiped as before. Other builds keep std's conversion. Same result bit for bit: the
+inversion maps 0 to 0 on both fields, so the neutral element gives `u = 0` either way (unreachable for a clamped
+scalar, tested for unclamped ones).
+
+**Tests.** "X25519 key generation on the 4×64 field (P15)": `fastBaseMulU` against std's conversion of `fastBaseMul`'s
+point and of the std-field window ladder's, for the scalars 0, L, L − 1, 1, all-ones and 64 hashed raw values. The
+existing differential of `recoverPublicKey` against std (512 raw seeds and edges) now runs the new path wherever
+the 4×64 comb is compiled (an LLVM x86-64 build with BMI2 and the comb, `ct25519-base-comb`, on: the default, not
+`-Dprofile=small`), as do the RFC 7748 key pairs and the stack probes of
+`recoverPublicKey` (ReleaseFast and ReleaseSmall: clean). ctgrind `x25519` (the public key on the comb): 0 in-file,
+4 witness contexts, controls and traps 0, as pinned; source digests re-pinned.
+
+**Cost.** `bench-ct25519` `x25519_pub`, four runs: **0.293–0.297× libsodium** (was 0.330), about 1.2 µs of 11.6.
+`bench-tls13` against aws-lc-rs 1.18.0: `gen_x25519` 0.607 in one run (was 0.685); the `srv_x25519` runs were too
+noisy to quote. The host was busy with another session's test runs during the after-measurements (per-side spread up to 8 %
+on the `x25519_pub` runs and far over the tool's 5 % bound on the `bench-tls13` runs), so the card's Performance line
+is not changed: it waits for a run in the shield (Backlog).
+
 ## Performance — `bench-ct25519`
 
 `zig build bench-ct25519` (`tools/bench.zig` driving `tools/c_bench/foreign_bench.c`) is the comparative benchmark behind the card's `**Performance:**` line, which carries the figures and is authoritative. **Reference: libsodium 1.0.18** (system `libsodium.so.23`) as a stand-in: the scope's reference, curve25519-dalek 5.0, is a Rust crate that is not measured here. The X25519 rows also run OpenSSL 3.5.5 (`libcrypto.so.3`, the `x25519-x86_64` MULX/ADX assembly), the faster of the two there and the card's `fastest`. The foreign side is built with `zig cc -O3 -march=native`.
@@ -837,9 +889,19 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 - **The stack probes on arm64 in ReleaseSmall**: owed to a native arm64 runner. The probe leaves the caller's frame out
   by its measured length since 2026-12-29 (before, a fixed 160 octets were tried and arm64 needed 276); not run there
   since. Size: S.
-- **X25519 in a handshake reads 3 to 6 us behind aws-lc** (2026-12-29, from the key exchange audit; key pair and ladder, an
-  estimate from whole handshakes, not probed). The likely difference is s2n-bignum's `curve25519_x25519base`. Profile
-  first. Size: M.
+- **The card's Performance line after § P15**: `x25519_pub` moved from 0.33 to about 0.30× libsodium; the line keeps the
+  2026-12-04 figures until `bench-ct25519` runs in the shield on a quiet host. Size: S.
+- **A divstep inversion in place of the Fermat chain on the 4×64 field** (2026-12-30, § P15's measurements): s2n-bignum's
+  `bignum_inv_p25519` (MIT-0, verified, the inverse inside § P12's ladder) took 1.95 µs in a scratch harness, where the
+  265-operation chain here is about 2.7 µs (derived from § P10's 36 cycles an operation, not timed alone). It would save
+  about 0.7 µs in each X25519 key generation and each Ed25519 signature or public key (`mulBaseEncode`). A port like
+  § P12's (generator, wrapper contract test, ctgrind row). No row needs it: every X25519 row is under aws-lc-rs or
+  within 1 % of it.
+  Size: M.
+- **`mulBase(s).toBytes()` and `mulRistrettoBase(s).toBytes()` invert on std's field** (the `ed_base` and `rist_base`
+  rows, about 0.6× libsodium): the point leaves the 4×64 field before it is encoded. Ed25519 callers have
+  `mulBaseEncode`; Ristretto has no encode on the fast field (an inverse square root there). `voprf` and `opaque`
+  would use it. Not measured beyond the bench rows. Size: M.
 
 ## Roadmap
 
