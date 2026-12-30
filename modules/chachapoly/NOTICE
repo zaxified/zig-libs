@@ -300,10 +300,14 @@ golang.org/x/crypto ChaCha20-Poly1305 assembly (BSD-3-Clause), added 2026-11-08
 `chacha20poly1305/_asm/chacha20poly1305_amd64_asm.go`), made by
 `tools/xcrypto_asm.py` from Go's Plan 9 syntax to GNU AT&T syntax. It is
 MODIFIED (BSD-3 asks only that the notice and conditions travel with it; the
-changes are stated here for the reader): a System V entry per function, the
-tag read and written through a separate pointer, and the two tails that
+changes are stated here for the reader): a System V entry per function, which
+also writes zeros over the stack the call used before it returns, the
+tag read and written through a separate pointer, the two tails that
 touched bytes past the message (open's 16-byte load, seal's 16-byte store)
-made exact. `src/root.zig` calls it (`xcryptoSeal`, `xcryptoOpen`). Copyright
+made exact, and the key state: rows 1 and 2 are loaded from the caller's
+32-byte key and row 3 from 16 bytes the entry builds, where the original loads
+all three from a 16-word state. `src/root.zig` calls it (`xcryptoSeal`,
+`xcryptoOpen`). Copyright
 and licence of the original, retained per its first condition:
 
 Copyright 2009 The Go Authors.

@@ -4,11 +4,19 @@
 (`chacha20poly1305/chacha20poly1305_amd64.s`, avo-generated, BSD-3-Clause, see
 `../NOTICE`) translated from Go's Plan 9 assembly to GNU AT&T syntax, with:
 
-* a System V entry per function (`zl_chachapoly_xc_open`/`_seal`): it saves the
-  callee-saved registers (Go's ABI0 has none), builds the frame the Go body expects
-  (288 bytes of locals, the argument block above it where `name+N(FP)` points) and
-  calls the body; the argument block is the Go one, `[]byte` = ptr/len/cap, plus a
-  tag pointer at offset 104;
+* a System V entry per function (`zl_chachapoly_xc_chacha20Poly1305Open`/`Seal`),
+  `(dst, src, len, ad, ad_len, tag, key, nonce)`: it saves the callee-saved
+  registers (Go's ABI0 has none) and stores the arguments into the frame the Go
+  body expects (288 bytes of locals, the argument block above it where
+  `name+N(FP)` points; the block is the Go one, `[]byte` = ptr/len/cap, plus a tag
+  pointer at offset 104), calls the body, and before it returns writes zeros over
+  every byte of stack the call wrote: the body's locals, the argument block, the
+  saved registers and the return addresses of the two calls below the frame;
+* the key read where the caller keeps it: Go's body takes a 16-word ChaCha20 state
+  and loads rows 1 to 3 of it; here rows 1 and 2 are loaded from the 32-byte key
+  and row 3 (block counter 0, the nonce) from 16 bytes the entry builds in the
+  argument block where Go has the state slice's len and cap, so no copy of the
+  key is made;
 * the tag read (open) and written (seal) through that tag pointer instead of
   "at the end of the message": our API keeps `c` and `tag` apart;
 * the two tails that touched up to 15 bytes past the message made exact: open's
@@ -30,9 +38,13 @@ MNEM = {"MOVOU": "movdqu", "MOVO": "movdqa", "CMOVQCS": "cmovbq", "CMOVQEQ": "cm
 ARGS_AT = 328  # the argument block's offset from the body's %rsp (see the entry)
 PREFIX = "zl_chachapoly_xc_"
 
-# (anchor lines, replacement lines): exact-text patches on the Go source, each must
-# match exactly once.
+# (anchor lines, replacement lines[, matches]): exact-text patches on the Go source,
+# each must match exactly once unless it says how many times.
 PATCHES = [
+    # open and seal: rows 1 and 2 of the state from the key itself, row 3 from the
+    # argument block (the entry builds it at Go's key_len/key_cap, offset 32).
+    (["\tVBROADCASTI128 16(R8), Y14", "\tVBROADCASTI128 32(R8), Y12", "\tVBROADCASTI128 48(R8), Y4"],
+     ["\tVBROADCASTI128 (R8), Y14", "\tVBROADCASTI128 16(R8), Y12", "\tVBROADCASTI128 row+32(FP), Y4"], 2),
     # open: the final tag compare reads the tag through the tag pointer.
     (["\tXORQ    AX, AX", "\tMOVQ    $0x00000001, DX", "\tXORQ    (SI), R10", "\tXORQ    8(SI), R11"],
      ["\tXORQ    AX, AX", "\tMOVQ    $0x00000001, DX", "\tMOVQ    tag+104(FP), SI",
@@ -57,12 +69,13 @@ PATCHES = [
 
 
 def patch(lines):
-    for anchor, repl in PATCHES:
+    for anchor, repl, *rest in PATCHES:
+        want = rest[0] if rest else 1
         hits = [i for i in range(len(lines) - len(anchor) + 1) if lines[i:i + len(anchor)] == anchor]
-        if len(hits) != 1:
-            sys.exit(f"patch anchor {anchor[1]!r}: {len(hits)} matches, want 1")
-        i = hits[0]
-        lines[i:i + len(anchor)] = repl
+        if len(hits) != want:
+            sys.exit(f"patch anchor {anchor[1]!r}: {len(hits)} matches, want {want}")
+        for i in reversed(hits):
+            lines[i:i + len(anchor)] = repl
     return lines
 
 
@@ -167,46 +180,76 @@ def translate(src):
     return out, ro
 
 
+FRAME = 536         # the entry's frame; 8 mod 16, so the body is called as Go's ABI0 has it
+ARGS = ARGS_AT - 8  # the argument block's offset from the entry's %rsp
+SAVED = ARGS + 112  # six callee-saved registers, above the argument block
+WIPE = 17           # 32-byte stores of the clearing, from 32 below the body's %rbp
+
+# The clearing. The body's %rbp is its %rsp + 32 rounded down to 32: the entry's
+# %rsp or 16 above it, and the body keeps it to the end. WIPE aligned stores from
+# %rbp - 32 cover [-32, 512) or [-16, 528) of the entry's frame: the return
+# addresses of the body's call and of the body's own calls (8 and 16 below the
+# frame, the red zone by then), the locals, the argument block and the saved
+# registers, and they end below the entry's own return address. One run of zeros of
+# 544 bytes, with nothing the call wrote left below it or inside it: what a
+# dead-stack burn by the caller would leave (`testkit.stackprobe` takes a run of
+# 512 for one).
+assert FRAME % 16 == 8 and SAVED + 48 <= 32 * WIPE - 32 and 32 * WIPE - 16 <= FRAME
+
 ENTRY = """
-	# System V entry: %rdi = the argument block (Go's layout + tag pointer at 104).
+	# System V entry: (dst, src, len, ad, ad_len, tag, key, nonce) in %rdi, %rsi,
+	# %rdx, %rcx, %r8, %r9, 8(%rsp), 16(%rsp). Open returns the verdict (1 = the tag
+	# matches) in %eax.
 	.globl {p}{f}
 	.hidden {p}{f}
 	.type {p}{f},@function
 {p}{f}:
-	pushq %rbp
-	pushq %rbx
-	pushq %r12
-	pushq %r13
-	pushq %r14
-	pushq %r15
-	subq $440, %rsp
-	movdqu 0(%rdi), %xmm0
-	movdqu %xmm0, 320(%rsp)
-	movdqu 16(%rdi), %xmm0
-	movdqu %xmm0, 336(%rsp)
-	movdqu 32(%rdi), %xmm0
-	movdqu %xmm0, 352(%rsp)
-	movdqu 48(%rdi), %xmm0
-	movdqu %xmm0, 368(%rsp)
-	movdqu 64(%rdi), %xmm0
-	movdqu %xmm0, 384(%rsp)
-	movdqu 80(%rdi), %xmm0
-	movdqu %xmm0, 400(%rsp)
-	movdqu 96(%rdi), %xmm0
-	movdqu %xmm0, 416(%rsp)
+	subq ${frame}, %rsp
+	movq %rbx, {s0}(%rsp)
+	movq %rbp, {s1}(%rsp)
+	movq %r12, {s2}(%rsp)
+	movq %r13, {s3}(%rsp)
+	movq %r14, {s4}(%rsp)
+	movq %r15, {s5}(%rsp)
+	# Go's argument block: dst_base+0, key_base+24, src_base+48, src_len+56,
+	# ad_base+72, ad_len+80, the tag pointer at 104 (the body reads no other).
+	movq %rdi, {a0}(%rsp)
+	movq %rsi, {a48}(%rsp)
+	movq %rdx, {a56}(%rsp)
+	movq %rcx, {a72}(%rsp)
+	movq %r8, {a80}(%rsp)
+	movq %r9, {a104}(%rsp)
+	movq {key}(%rsp), %rax
+	movq %rax, {a24}(%rsp)
+	# Row 3 of the state at 32: block counter 0, then the 12 nonce bytes.
+	movq {nonce}(%rsp), %rax
+	vmovq (%rax), %xmm0
+	vpinsrd $2, 8(%rax), %xmm0, %xmm0
+	vpslldq $4, %xmm0, %xmm0
+	vmovdqu %xmm0, {a32}(%rsp)
 	call {p}{f}_body
-	movzbl 416(%rsp), %eax
+	movzbl {a96}(%rsp), %eax
+	movq %rbp, %rdx
+	movq {s0}(%rsp), %rbx
+	movq {s1}(%rsp), %rbp
+	movq {s2}(%rsp), %r12
+	movq {s3}(%rsp), %r13
+	movq {s4}(%rsp), %r14
+	movq {s5}(%rsp), %r15
+	vpxor %xmm0, %xmm0, %xmm0
+{wipe}
 	vzeroupper
-	addq $440, %rsp
-	popq %r15
-	popq %r14
-	popq %r13
-	popq %r12
-	popq %rbx
-	popq %rbp
+	addq ${frame}, %rsp
 	ret
 	.size {p}{f}, .-{p}{f}
 """
+
+
+def entry(f):
+    slots = {f"a{o}": ARGS + o for o in (0, 24, 32, 48, 56, 72, 80, 96, 104)}
+    slots.update({f"s{i}": SAVED + 8 * i for i in range(6)})
+    wipe = "\n".join(f"\tvmovdqa %ymm0, {32 * i - 32}(%rdx)" for i in range(WIPE))
+    return ENTRY.format(p=PREFIX, f=f, frame=FRAME, key=FRAME + 8, nonce=FRAME + 16, wipe=wipe, **slots)
 
 
 def main():
@@ -223,10 +266,16 @@ def main():
         "# (-femit-asm, -Djcc-safe); module-level asm did not.",
         "\t.p2align 5",
     ]
-    entries = [ENTRY.format(p=PREFIX, f=f) for f in ("chacha20Poly1305Open", "chacha20Poly1305Seal")]
-    # The arguments live at ARGS_AT(%rsp) inside the body: the entry's 440-byte frame
-    # holds 320 bytes of body locals below the argument block, and the call pushes 8.
+    entries = [entry(f) for f in ("chacha20Poly1305Open", "chacha20Poly1305Seal")]
+    # The arguments live at ARGS_AT(%rsp) inside the body: the entry's frame holds
+    # 320 bytes for the body's locals below the argument block, and the call pushes 8.
     assert ARGS_AT == 320 + 8
+    # What the clearing rests on: each body sets %rbp in its first three lines and
+    # never again, pushes nothing, and returns in one place (so does each of the two
+    # paths of the helper the bodies call).
+    assert sum(1 for l in body if l.endswith(", %rbp")) == 6, "a body writes %rbp after its prologue"
+    assert not any(l.split()[0] in ("pushq", "popq") for l in body if l.startswith("\t") and l.split()), "a body pushes"
+    assert body.count("\tret") == 4, "a body returns in more than one place"
     text = "\n".join(entries + body + ro).replace("%", "%%")
     open(sys.argv[2], "w").write("\n".join(hdr) + "\n" + text + "\n")
 

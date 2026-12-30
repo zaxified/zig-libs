@@ -7,82 +7,128 @@
 # (-femit-asm, -Djcc-safe); module-level asm did not.
 	.p2align 5
 
-	# System V entry: %%rdi = the argument block (Go's layout + tag pointer at 104).
+	# System V entry: (dst, src, len, ad, ad_len, tag, key, nonce) in %%rdi, %%rsi,
+	# %%rdx, %%rcx, %%r8, %%r9, 8(%%rsp), 16(%%rsp). Open returns the verdict (1 = the tag
+	# matches) in %%eax.
 	.globl zl_chachapoly_xc_chacha20Poly1305Open
 	.hidden zl_chachapoly_xc_chacha20Poly1305Open
 	.type zl_chachapoly_xc_chacha20Poly1305Open,@function
 zl_chachapoly_xc_chacha20Poly1305Open:
-	pushq %%rbp
-	pushq %%rbx
-	pushq %%r12
-	pushq %%r13
-	pushq %%r14
-	pushq %%r15
-	subq $440, %%rsp
-	movdqu 0(%%rdi), %%xmm0
-	movdqu %%xmm0, 320(%%rsp)
-	movdqu 16(%%rdi), %%xmm0
-	movdqu %%xmm0, 336(%%rsp)
-	movdqu 32(%%rdi), %%xmm0
-	movdqu %%xmm0, 352(%%rsp)
-	movdqu 48(%%rdi), %%xmm0
-	movdqu %%xmm0, 368(%%rsp)
-	movdqu 64(%%rdi), %%xmm0
-	movdqu %%xmm0, 384(%%rsp)
-	movdqu 80(%%rdi), %%xmm0
-	movdqu %%xmm0, 400(%%rsp)
-	movdqu 96(%%rdi), %%xmm0
-	movdqu %%xmm0, 416(%%rsp)
+	subq $536, %%rsp
+	movq %%rbx, 432(%%rsp)
+	movq %%rbp, 440(%%rsp)
+	movq %%r12, 448(%%rsp)
+	movq %%r13, 456(%%rsp)
+	movq %%r14, 464(%%rsp)
+	movq %%r15, 472(%%rsp)
+	# Go's argument block: dst_base+0, key_base+24, src_base+48, src_len+56,
+	# ad_base+72, ad_len+80, the tag pointer at 104 (the body reads no other).
+	movq %%rdi, 320(%%rsp)
+	movq %%rsi, 368(%%rsp)
+	movq %%rdx, 376(%%rsp)
+	movq %%rcx, 392(%%rsp)
+	movq %%r8, 400(%%rsp)
+	movq %%r9, 424(%%rsp)
+	movq 544(%%rsp), %%rax
+	movq %%rax, 344(%%rsp)
+	# Row 3 of the state at 32: block counter 0, then the 12 nonce bytes.
+	movq 552(%%rsp), %%rax
+	vmovq (%%rax), %%xmm0
+	vpinsrd $2, 8(%%rax), %%xmm0, %%xmm0
+	vpslldq $4, %%xmm0, %%xmm0
+	vmovdqu %%xmm0, 352(%%rsp)
 	call zl_chachapoly_xc_chacha20Poly1305Open_body
 	movzbl 416(%%rsp), %%eax
+	movq %%rbp, %%rdx
+	movq 432(%%rsp), %%rbx
+	movq 440(%%rsp), %%rbp
+	movq 448(%%rsp), %%r12
+	movq 456(%%rsp), %%r13
+	movq 464(%%rsp), %%r14
+	movq 472(%%rsp), %%r15
+	vpxor %%xmm0, %%xmm0, %%xmm0
+	vmovdqa %%ymm0, -32(%%rdx)
+	vmovdqa %%ymm0, 0(%%rdx)
+	vmovdqa %%ymm0, 32(%%rdx)
+	vmovdqa %%ymm0, 64(%%rdx)
+	vmovdqa %%ymm0, 96(%%rdx)
+	vmovdqa %%ymm0, 128(%%rdx)
+	vmovdqa %%ymm0, 160(%%rdx)
+	vmovdqa %%ymm0, 192(%%rdx)
+	vmovdqa %%ymm0, 224(%%rdx)
+	vmovdqa %%ymm0, 256(%%rdx)
+	vmovdqa %%ymm0, 288(%%rdx)
+	vmovdqa %%ymm0, 320(%%rdx)
+	vmovdqa %%ymm0, 352(%%rdx)
+	vmovdqa %%ymm0, 384(%%rdx)
+	vmovdqa %%ymm0, 416(%%rdx)
+	vmovdqa %%ymm0, 448(%%rdx)
+	vmovdqa %%ymm0, 480(%%rdx)
 	vzeroupper
-	addq $440, %%rsp
-	popq %%r15
-	popq %%r14
-	popq %%r13
-	popq %%r12
-	popq %%rbx
-	popq %%rbp
+	addq $536, %%rsp
 	ret
 	.size zl_chachapoly_xc_chacha20Poly1305Open, .-zl_chachapoly_xc_chacha20Poly1305Open
 
 
-	# System V entry: %%rdi = the argument block (Go's layout + tag pointer at 104).
+	# System V entry: (dst, src, len, ad, ad_len, tag, key, nonce) in %%rdi, %%rsi,
+	# %%rdx, %%rcx, %%r8, %%r9, 8(%%rsp), 16(%%rsp). Open returns the verdict (1 = the tag
+	# matches) in %%eax.
 	.globl zl_chachapoly_xc_chacha20Poly1305Seal
 	.hidden zl_chachapoly_xc_chacha20Poly1305Seal
 	.type zl_chachapoly_xc_chacha20Poly1305Seal,@function
 zl_chachapoly_xc_chacha20Poly1305Seal:
-	pushq %%rbp
-	pushq %%rbx
-	pushq %%r12
-	pushq %%r13
-	pushq %%r14
-	pushq %%r15
-	subq $440, %%rsp
-	movdqu 0(%%rdi), %%xmm0
-	movdqu %%xmm0, 320(%%rsp)
-	movdqu 16(%%rdi), %%xmm0
-	movdqu %%xmm0, 336(%%rsp)
-	movdqu 32(%%rdi), %%xmm0
-	movdqu %%xmm0, 352(%%rsp)
-	movdqu 48(%%rdi), %%xmm0
-	movdqu %%xmm0, 368(%%rsp)
-	movdqu 64(%%rdi), %%xmm0
-	movdqu %%xmm0, 384(%%rsp)
-	movdqu 80(%%rdi), %%xmm0
-	movdqu %%xmm0, 400(%%rsp)
-	movdqu 96(%%rdi), %%xmm0
-	movdqu %%xmm0, 416(%%rsp)
+	subq $536, %%rsp
+	movq %%rbx, 432(%%rsp)
+	movq %%rbp, 440(%%rsp)
+	movq %%r12, 448(%%rsp)
+	movq %%r13, 456(%%rsp)
+	movq %%r14, 464(%%rsp)
+	movq %%r15, 472(%%rsp)
+	# Go's argument block: dst_base+0, key_base+24, src_base+48, src_len+56,
+	# ad_base+72, ad_len+80, the tag pointer at 104 (the body reads no other).
+	movq %%rdi, 320(%%rsp)
+	movq %%rsi, 368(%%rsp)
+	movq %%rdx, 376(%%rsp)
+	movq %%rcx, 392(%%rsp)
+	movq %%r8, 400(%%rsp)
+	movq %%r9, 424(%%rsp)
+	movq 544(%%rsp), %%rax
+	movq %%rax, 344(%%rsp)
+	# Row 3 of the state at 32: block counter 0, then the 12 nonce bytes.
+	movq 552(%%rsp), %%rax
+	vmovq (%%rax), %%xmm0
+	vpinsrd $2, 8(%%rax), %%xmm0, %%xmm0
+	vpslldq $4, %%xmm0, %%xmm0
+	vmovdqu %%xmm0, 352(%%rsp)
 	call zl_chachapoly_xc_chacha20Poly1305Seal_body
 	movzbl 416(%%rsp), %%eax
+	movq %%rbp, %%rdx
+	movq 432(%%rsp), %%rbx
+	movq 440(%%rsp), %%rbp
+	movq 448(%%rsp), %%r12
+	movq 456(%%rsp), %%r13
+	movq 464(%%rsp), %%r14
+	movq 472(%%rsp), %%r15
+	vpxor %%xmm0, %%xmm0, %%xmm0
+	vmovdqa %%ymm0, -32(%%rdx)
+	vmovdqa %%ymm0, 0(%%rdx)
+	vmovdqa %%ymm0, 32(%%rdx)
+	vmovdqa %%ymm0, 64(%%rdx)
+	vmovdqa %%ymm0, 96(%%rdx)
+	vmovdqa %%ymm0, 128(%%rdx)
+	vmovdqa %%ymm0, 160(%%rdx)
+	vmovdqa %%ymm0, 192(%%rdx)
+	vmovdqa %%ymm0, 224(%%rdx)
+	vmovdqa %%ymm0, 256(%%rdx)
+	vmovdqa %%ymm0, 288(%%rdx)
+	vmovdqa %%ymm0, 320(%%rdx)
+	vmovdqa %%ymm0, 352(%%rdx)
+	vmovdqa %%ymm0, 384(%%rdx)
+	vmovdqa %%ymm0, 416(%%rdx)
+	vmovdqa %%ymm0, 448(%%rdx)
+	vmovdqa %%ymm0, 480(%%rdx)
 	vzeroupper
-	addq $440, %%rsp
-	popq %%r15
-	popq %%r14
-	popq %%r13
-	popq %%r12
-	popq %%rbx
-	popq %%rbp
+	addq $536, %%rsp
 	ret
 	.size zl_chachapoly_xc_chacha20Poly1305Seal, .-zl_chachapoly_xc_chacha20Poly1305Seal
 
@@ -260,9 +306,9 @@ zl_chachapoly_xc_chacha20Poly1305Open_body:
 	movq 400(%%rsp), %%rcx
 	vzeroupper
 	vmovdqu zl_chachapoly_xc_chacha20Constants+0(%%rip), %%ymm0
-	vbroadcasti128 16(%%r8), %%ymm14
-	vbroadcasti128 32(%%r8), %%ymm12
-	vbroadcasti128 48(%%r8), %%ymm4
+	vbroadcasti128 (%%r8), %%ymm14
+	vbroadcasti128 16(%%r8), %%ymm12
+	vbroadcasti128 360(%%rsp), %%ymm4
 	vpaddd zl_chachapoly_xc_avx2InitMask+0(%%rip), %%ymm4, %%ymm4
 	# Special optimization, for very short buffers
 	cmpq $0xc0, %%rbx
@@ -2436,9 +2482,9 @@ zl_chachapoly_xc_chacha20Poly1305Seal_body:
 	movq 400(%%rsp), %%rcx
 	vzeroupper
 	vmovdqu zl_chachapoly_xc_chacha20Constants+0(%%rip), %%ymm0
-	vbroadcasti128 16(%%r8), %%ymm14
-	vbroadcasti128 32(%%r8), %%ymm12
-	vbroadcasti128 48(%%r8), %%ymm4
+	vbroadcasti128 (%%r8), %%ymm14
+	vbroadcasti128 16(%%r8), %%ymm12
+	vbroadcasti128 360(%%rsp), %%ymm4
 	vpaddd zl_chachapoly_xc_avx2InitMask+0(%%rip), %%ymm4, %%ymm4
 	# Special optimizations, for very short buffers
 	cmpq $0x000000c0, %%rbx
