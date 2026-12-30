@@ -339,6 +339,27 @@ pub const Options = struct {
     /// cannot be made from inside the handler, because by the time a
     /// handler runs the choice has already been acted on.
     stream_request: ?StreamRequestFn = null,
+    /// The limits of a request's body for one route: how long it may stand
+    /// still, how little it may bring, how large it may be (`BodyLimits`), where
+    /// they are to differ from `Limits.body_timeout`, `Limits.body_rate` and
+    /// `max_body_bytes`. Asked once for each request whose head does not end it,
+    /// with `Options.context` and the decoded fields, before a body octet is
+    /// looked at; a field the answer leaves null keeps the connection's value.
+    /// Not asked for an extended CONNECT the server takes (`websocket`), whose
+    /// octets are no body. As with `Limits`, a `timeout` is the clock of a body
+    /// the server collects; a body its handler reads has one only with a rate.
+    ///
+    /// A route whose client may be quiet for longer than `Limits.body_timeout`
+    /// (a conversation in both directions) answers `.{ .timeout = 0 }`, and the
+    /// rest of the server keeps its clock. Such a request is left out of
+    /// `Waits.State.body` too, while its octets still count in
+    /// `Waits.received`; a `timeout` that is not 0 means nothing to who reads
+    /// `Waits`, which has no times. `Dispatcher.stall_timeout_ms` is not one of
+    /// these limits and holds as before.
+    ///
+    /// It runs with the session's lock held, as `stream_request` does: a quick
+    /// decision on the fields, nothing that waits or calls back.
+    body_limits: ?BodyLimitsFn = null,
     /// Hand `CONNECT` (RFC 9113 §8.5) to the handler instead of answering
     /// 501: the stream is the tunnel. The handler sees `method == .connect`,
     /// `target` = the `:authority` (Go's `RequestURI` for a CONNECT), an empty
@@ -465,6 +486,8 @@ pub const IdleVerdict = mux.IdleVerdict;
 pub const Task = mux.Task;
 pub const Dispatcher = mux.Dispatcher;
 pub const StreamRequestFn = mux.StreamRequestFn;
+pub const BodyLimitsFn = mux.BodyLimitsFn;
+pub const BodyLimits = mux.BodyLimits;
 pub const RequestPreview = mux.RequestPreview;
 
 /// Per-connection DoS-hardening limits for the h2 serve loop (see the
@@ -907,7 +930,16 @@ const Session = struct {
 
     /// `mux`: whether a handler's wait is to be published, or timed.
     pub fn wantsWaits(s: *const Session) bool {
-        return s.opts.waits != null or s.opts.limits.body_rate != 0;
+        // With `body_limits` any request may have a rate of its own.
+        return s.opts.waits != null or s.opts.limits.body_rate != 0 or s.opts.body_limits != null;
+    }
+
+    /// How long the body of `job` may stand still, in nanoseconds, and the
+    /// least it has to bring, in octets a second: its own
+    /// (`Options.body_limits`), else the connection's.
+    fn bodyLimits(s: *const Session, job: *const Job) struct { timeout: u64, rate: u32 } {
+        const l = &s.opts.limits;
+        return .{ .timeout = job.limits.timeout orelse l.body_timeout, .rate = job.limits.rate orelse l.body_rate };
     }
 
     /// `mux`: the handler of `id` begins to wait for octets of its body, or
@@ -1763,7 +1795,7 @@ const Session = struct {
         s.collecting = 0;
         defer for (s.jobs.values()) |*job| {
             if (s.opts.waits == null) break;
-            s.collecting += @intFromBool(!job.streaming and !job.complete and !job.over_cap and !job.rst);
+            s.collecting += @intFromBool(!job.streaming and !job.complete and !job.over_cap and !job.rst and !job.bodyUntimed());
         };
         while (i < s.jobs.count()) {
             const job = &s.jobs.values()[i];
@@ -1805,9 +1837,9 @@ const Session = struct {
 
     /// Somebody waits for octets of this body and the peer can send them.
     fn bodyIsDue(s: *Session, job: *const Job) bool {
-        const l = &s.opts.limits;
-        if (l.body_timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
-        if (job.streaming and (l.body_rate == 0 or !job.reads)) return false;
+        const l = s.bodyLimits(job);
+        if (l.timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
+        if (job.streaming and (l.rate == 0 or !job.reads)) return false;
         const st = s.conn.stream(@intCast(job.id)) orelse return false;
         return st.recv_window > 0 and s.conn.conn_recv_window > 0;
     }
@@ -1841,16 +1873,16 @@ const Session = struct {
     /// Whether this body's window is over and too little of it came
     /// (`Limits.body_rate`). One that brought enough gets the next window.
     fn bodyIsLate(s: *const Session, job: *Job) bool {
-        const l = &s.opts.limits;
-        if (l.body_timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
+        const l = s.bodyLimits(job);
+        if (l.timeout == 0 or job.complete or job.over_cap or job.rst or job.tunnel) return false;
         const came = job.arrived - job.base;
-        const over = job.waited >= l.body_timeout;
+        const over = job.waited >= l.timeout;
         if (over) {
-            const least = @as(u128, l.body_rate) * l.body_timeout / std.time.ns_per_s;
+            const least = @as(u128, l.rate) * l.timeout / std.time.ns_per_s;
             if (came < @max(1, least)) return true;
         }
         // Without a rate every octet begins the window again.
-        if (over or (l.body_rate == 0 and came != 0)) {
+        if (over or (l.rate == 0 and came != 0)) {
             job.waited = 0;
             job.base = job.arrived;
         }
@@ -7920,6 +7952,65 @@ fn with(state: Waits.State, heads: u24) Waits.State {
     var st = state;
     st.heads = heads;
     return st;
+}
+
+/// `Options.body_limits` for the tests: the body of a request for `…?quiet` has
+/// no clock.
+fn quietRoutes(_: ?*anyopaque, preview: RequestPreview) BodyLimits {
+    const target = preview.get(":path") orelse return .{};
+    return if (std.mem.endsWith(u8, target, "?quiet")) .{ .timeout = 0 } else .{};
+}
+
+test "waits: a body that body_limits left without a clock is not one the client owes, collected or read; its octets count" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    const c: Script = .{ .peer = &peer, .arena = arena_state.allocator() };
+
+    try peer.conn.sendPreface(&peer.wire);
+    const hello = try c.take();
+    const echo = try c.open("POST", "/echo?quiet", false); // 1
+    const echo_a = try c.data(1, "0123456789", false);
+    const echo_b = try c.data(1, "ab", true);
+    const count = try c.open("POST", "/stream-count?quiet", false); // 3
+    const count_a = try c.data(3, "xyz", false);
+    const count_b = try c.data(3, "", true);
+    const plain = try c.open("POST", "/echo", false); // 5
+    const plain_b = try c.data(5, "q", true);
+
+    const open: Waits.State = .{ .open = true };
+    const steps = [_]WaitsReader.Step{
+        .{ .bytes = hello },
+        .{ .bytes = echo },
+        // Collected: open, and nothing is owed.
+        .{ .state = with(open, 1), .received = 0, .bytes = echo_a },
+        .{ .state = with(open, 1), .received = 10, .bytes = echo_b },
+        .{ .state = .{ .heads = 1 }, .received = 12, .bytes = count },
+        // Its handler waits for the body: each of these is read from within that wait.
+        .{ .state = with(open, 2), .bytes = count_a },
+        .{ .state = with(open, 2), .received = 15, .bytes = count_b },
+        // The route beside them is counted as ever.
+        .{ .state = .{ .heads = 2 }, .bytes = plain },
+        .{ .state = with(.{ .open = true, .body = true }, 3), .bytes = plain_b },
+        .{ .state = .{ .heads = 3 }, .received = 16 },
+    };
+    var rbuf: [4096]u8 = undefined;
+    var wr: WaitsReader = .init(threaded.io(), &steps, &rbuf);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var opts = streamOpts();
+    opts.waits = &wr.waits;
+    opts.body_limits = quietRoutes;
+    serve(gpa, opts, &wr.reader, &out);
+    try wr.expectAll();
+    try peer.feed(out.buffered());
+    try testing.expectEqualStrings("0123456789ab", peer.resp(1).body.items);
+    try testing.expect(peer.resp(3).end);
+    try testing.expectEqualStrings("q", peer.resp(5).body.items);
 }
 
 test "waits: with a dispatcher, a handler that works owes its client an answer and not the other way round" {

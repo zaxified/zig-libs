@@ -908,6 +908,12 @@ pub const Options = struct {
     ///
     /// See `h2_server.Options.stream_request`.
     h2_stream_request: ?H2StreamRequestFn = null,
+    /// The limits of a request's body for one route over HTTP/2, where they
+    /// differ from `h2_limits.body_timeout`, `h2_limits.body_rate` and
+    /// `max_body_bytes`: see `h2_server.Options.body_limits`. HTTP/1.1 has no
+    /// such hook: its bodies are bounded by `max_body_bytes` and the read
+    /// timeouts of the connection.
+    h2_body_limits: ?H2BodyLimitsFn = null,
     /// Hand HTTP/2 `CONNECT` to the handler (the stream is the tunnel) instead
     /// of answering 501: see `h2_server.Options.allow_connect`.
     h2_allow_connect: bool = false,
@@ -939,6 +945,11 @@ pub const H2Limits = h2s.Limits;
 
 /// Re-export of `h2_server.StreamRequestFn` for `Options.h2_stream_request`.
 pub const H2StreamRequestFn = h2s.StreamRequestFn;
+
+/// Re-export of `h2_server.BodyLimitsFn` for `Options.h2_body_limits`, and of
+/// what it answers.
+pub const H2BodyLimitsFn = h2s.BodyLimitsFn;
+pub const H2BodyLimits = h2s.BodyLimits;
 
 /// Re-export of `h2_server.RequestPreview` — what `h2_stream_request` sees.
 pub const H2RequestPreview = h2s.RequestPreview;
@@ -2022,6 +2033,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 // is documented as h1-only for that reason.
                 .limits = o.h2_limits,
                 .stream_request = o.h2_stream_request,
+                .body_limits = o.h2_body_limits,
                 .allow_connect = o.h2_allow_connect,
                 .websocket = o.h2_websocket,
                 .priorities = o.h2_priorities,

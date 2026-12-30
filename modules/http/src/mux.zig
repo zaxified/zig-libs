@@ -207,6 +207,47 @@ pub const Dispatcher = struct {
 /// (`Options.stream_request`). Gets `Options.context`.
 pub const StreamRequestFn = *const fn (?*anyopaque, RequestPreview) bool;
 
+/// The limits of one request's body where they are not the connection's
+/// (`Options.body_limits`). Every field is null by default: the connection's
+/// value holds.
+pub const BodyLimits = struct {
+    /// `Limits.body_timeout` for this request, in nanoseconds. 0: no clock and no
+    /// rate for its body, which may then stand still for as long as the
+    /// connection lives and its handler waits (a conversation in both
+    /// directions whose client is quiet for a while). Over HTTP/2 such a request
+    /// is left out of `Waits.State.body` as well.
+    ///
+    /// As for the connection's, it is the clock of a body the server collects.
+    /// A body that a handler reads (`stream_request`) has this clock only
+    /// together with a rate, its own or the connection's: without one a value
+    /// here does nothing for it, and its handler waits by the dispatcher's
+    /// rules.
+    timeout: ?u64 = null,
+    /// `Limits.body_rate` for this request, in octets a second. 0: no rate. A
+    /// body the server collects is then late after a `timeout` without an
+    /// octet; one that a handler reads has no clock at all, also on a
+    /// connection that has a rate.
+    rate: ?u32 = null,
+    /// `Options.max_body_bytes` for this request, in octets.
+    /// `std.math.maxInt(u64)`: no limit. Held to the octets as they arrive, as
+    /// the connection's is; a `content-length` is not looked at.
+    ///
+    /// For a body the server collects (not `stream_request`) the sum over the
+    /// connection still counts where the connection has a limit, against the
+    /// larger of this and the connection's
+    /// value: a collected body of a route with a larger limit can so put the
+    /// bodies of other requests on its connection over theirs while it is
+    /// held. Read a large body as it arrives (`stream_request`), where every
+    /// request has its own count.
+    max_bytes: ?u64 = null,
+};
+
+/// Asked once for a request that may bring a body, with `Options.context`,
+/// when its head is decoded and before a body octet is looked at
+/// (`Options.body_limits`). Runs with the session's lock held: a decision on
+/// the fields, quick, and nothing that takes the lock.
+pub const BodyLimitsFn = *const fn (?*anyopaque, RequestPreview) BodyLimits;
+
 /// A decoded HEADERS block that asks for `CONNECT`.
 pub fn isConnectFields(fields: []const hpack.Field) bool {
     for (fields) |f| {
@@ -567,6 +608,9 @@ pub const Job = struct {
     /// Its handler waits for octets of the body. Set only for a session with
     /// `awaitsBody`.
     reads: bool = false,
+    /// What `Options.body_limits` said of this request. The session's clocks
+    /// read `timeout` and `rate`, the code here `max_bytes`.
+    limits: BodyLimits = .{},
     /// Octets a declared `content-length` still has to bring (§8.1.1), counted
     /// as they arrive. Null: none was declared, or the body is collected, whose
     /// total `checkHead` compares.
@@ -576,6 +620,19 @@ pub const Job = struct {
     turn: u64 = 0,
     /// Its handler is in a write and has octets left for the stream.
     wants: bool = false,
+
+    /// The most octets its body may have: its own limit, else `connection`'s
+    /// (`Options.max_body_bytes`). Null: none.
+    pub fn bodyCap(job: *const Job, connection: ?u64) ?u64 {
+        const cap = job.limits.max_bytes orelse return connection;
+        return if (cap == std.math.maxInt(u64)) null else cap;
+    }
+
+    /// `Options.body_limits` took its body out of every clock: nobody is to
+    /// count the wait for it.
+    pub fn bodyUntimed(job: *const Job) bool {
+        return if (job.limits.timeout) |t| t == 0 else false;
+    }
 
     pub fn rank(job: *const Job) priority.Rank {
         return .{ .priority = job.priority, .turn = job.turn };
@@ -1030,6 +1087,7 @@ pub const Options = struct {
     on_error: ?Server.ErrorFn = null,
     on_error_ctx: ?*anyopaque = null,
     stream_request: ?StreamRequestFn = null,
+    body_limits: ?BodyLimitsFn = null,
     allow_connect: bool = false,
     websocket: bool = false,
     /// `checkHead.connect_protocols`: extended CONNECT of these names too. Borrowed for the connection. A session
@@ -1151,8 +1209,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///   * must not call back into this code, except `removeJob` from `refuse`.
 ///
 /// `Options.on_error`, `on_conn_state` and the handler run without the gate.
-/// Three hooks run with it, so they must be quick and never take it:
-/// `stream_request`, which is a decision on the fields; `Watcher.fire` of a
+/// Four hooks run with it, so they must be quick and never take it:
+/// `stream_request` and `body_limits`, which are decisions on the fields; `Watcher.fire` of a
 /// `PeerWatch` or `Hold`, which sets a flag and wakes; and `Options.now`, when
 /// the server answers by itself (for a handler's response it runs without).
 ///
@@ -1229,7 +1287,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `wakeOwner` | a handler ended the connection: the owner may sit in a read |
 /// | `countRequest` | a request gets its handler |
 /// | `publishIdle` | tell whoever drains the server whether anything is open |
-/// | `wantsWaits` | optional. True: `publishIdle` is called also when a handler begins to wait for its peer and when it stops, with `Gate.awaiting_body` and `awaiting_credit` counted; and `starves` first, when it is credit it waits for |
+/// | `wantsWaits` | optional. True: `publishIdle` is called also when a handler begins to wait for its peer and when it stops, with `Gate.awaiting_body` and `awaiting_credit` counted (not a body that `Options.body_limits` gave a `timeout` of 0); and `starves` first, when it is credit it waits for |
 /// | `awaitsBody` | optional, with `wantsWaits`: `awaitsBody(id, begins)`, the handler of this stream begins to wait for octets of its body, or stops. Before `publishIdle` |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
@@ -1280,8 +1338,12 @@ pub fn Mux(comptime Session: type) type {
         /// **Must not be called holding the lock.**
         fn waitForPeer(s: *Session, id: StreamId, seen: u32, stall: *Gate.Stall, what: Awaited) error{ Closed, Canceled, Stalled }!void {
             const told = if (comptime @hasDecl(Session, "wantsWaits")) (what == .body or what == .credit) and s.wantsWaits() else false;
-            if (told) countWait(s, id, what, true);
-            defer if (told) countWait(s, id, what, false);
+            // Whether the wait is counted is decided once: the job may be gone
+            // when the wait ends.
+            const counted = told and countWait(s, id, what, true, true);
+            defer if (told) {
+                _ = countWait(s, id, what, false, counted);
+            };
             if (Session.inline_handlers and !s.gate.threaded) return s.pump();
             return s.gate.wait(seen, stall);
         }
@@ -1289,14 +1351,22 @@ pub fn Mux(comptime Session: type) type {
         /// `turn`: for another stream's response, not for the peer. `tunnel`: for octets the peer does not owe.
         const Awaited = enum { body, credit, turn, tunnel };
 
-        fn countWait(s: *Session, id: StreamId, what: Awaited, begins: bool) void {
+        /// `counts`: as the call that began this wait returned. A body that
+        /// `Options.body_limits` took out of the clocks is waited for without
+        /// being counted (`Gate.awaiting_body`): whoever reads that number
+        /// measures how long a client may leave a body standing.
+        fn countWait(s: *Session, id: StreamId, what: Awaited, begins: bool, counts: bool) bool {
             s.gate.lock();
             defer s.gate.release();
+            const counted = if (!begins) counts else what != .body or !(if (s.jobs.getPtr(id)) |job| job.bodyUntimed() else false);
             const n = if (what == .body) &s.gate.awaiting_body else &s.gate.awaiting_credit;
-            if (begins) n.* += 1 else n.* -= 1;
+            if (counted) {
+                if (begins) n.* += 1 else n.* -= 1;
+            }
             if (begins and what == .credit) s.starves();
             if (what == .body) if (comptime @hasDecl(Session, "awaitsBody")) s.awaitsBody(id, begins);
             s.publishIdle();
+            return counted;
         }
 
         /// The connection task leaves: no handler may still hold a `*Job` or the
@@ -1357,6 +1427,13 @@ pub fn Mux(comptime Session: type) type {
                 // Also one that will be refused: its stream may never end.
                 namesProtocol(headers.fields);
             const tunnel = (s.opts.websocket or connectProtocols(s).len != 0) and namesProtocol(headers.fields);
+            // A request that ended with its head has no body to limit, and a
+            // tunnel's octets are none. (An extended CONNECT the server does not
+            // take is no tunnel here and is asked for, then refused.)
+            const limits: BodyLimits = if (how.complete or tunnel) .{} else if (s.opts.body_limits) |ask|
+                ask(s.opts.context, .{ .fields = headers.fields })
+            else
+                .{};
             try s.jobs.put(s.gpa, id, .{
                 .id = id,
                 .headers = headers,
@@ -1364,6 +1441,7 @@ pub fn Mux(comptime Session: type) type {
                 .streaming = streaming,
                 .tunnel = tunnel,
                 .early_data = how.early_data,
+                .limits = limits,
                 .remaining = if (streaming) declaredLength(headers.fields) else null,
             });
             s.gate.tunnels += @intFromBool(tunnel);
@@ -1429,7 +1507,14 @@ pub fn Mux(comptime Session: type) type {
                 return true;
             }
             if (job.over_cap or job.dispatched) return true; // shedding / already handed over
-            if (s.opts.max_body_bytes) |max| {
+            // This request's limit: its own (`Options.body_limits`), else the
+            // connection's. Its own octets are held to it.
+            const cap = job.bodyCap(s.opts.max_body_bytes);
+            if (cap) |most| if (job.body.items.len + bytes.len > most) {
+                job.over_cap = true;
+                return true;
+            };
+            if (s.opts.max_body_bytes) |max| if (cap) |most| {
                 // A1 http F2: this used to compare only `job`'s OWN bytes to
                 // `max`, so the cap was per-STREAM — with
                 // `Limits.max_concurrent_streams` buffered bodies live on one
@@ -1437,16 +1522,18 @@ pub fn Mux(comptime Session: type) type {
                 // `max_concurrent_streams * max_body_bytes` (150 MB at the
                 // shipped defaults of 100 streams × 1 MiB), against an h1
                 // connection's single ~46 KiB slab for the SAME `max_body_bytes`
-                // value. Checking the CONNECTION-WIDE total instead restores
+                // value. Checking the CONNECTION-WIDE total as well restores
                 // the doc's claim that this one number bounds memory the same
-                // way on both protocols. Subsumes the old per-job comparison
-                // (the total can only be >= any one job's own bytes), so that
-                // check is gone rather than kept alongside a stricter one.
-                if (totalBufferedBodyBytes(s) + bytes.len > max) {
+                // way on both protocols.
+                //
+                // With a limit of its own the sum is held to the larger of the
+                // two: what one connection can make the server hold is then the
+                // largest limit a route has.
+                if (totalBufferedBodyBytes(s) + bytes.len > @max(max, most)) {
                     job.over_cap = true;
                     return true;
                 }
-            }
+            };
             zeroize.appendSliceWiped(s.gpa, &job.body, bytes) catch {
                 job.over_cap = true; // overloaded: shed like an over-limit body
             };
@@ -1828,6 +1915,7 @@ pub fn Mux(comptime Session: type) type {
             // not, and is re-derived under `mu` at every later use.
             const req_headers = job.headers;
             const over_cap = job.over_cap;
+            const body_cap = job.bodyCap(s.opts.max_body_bytes);
             const short = job.complete and (job.remaining orelse 0) != 0; // the head ended it
             // Buffered surface only: the whole body is already in, and nothing
             // appends to a dispatched buffered job (`onData` guards on it), so
@@ -1976,7 +2064,7 @@ pub fn Mux(comptime Session: type) type {
             cut += s.opts.response_buffer_size;
             const framer_buf = slab[cut..][0..framer_buf_len];
             var sb: StreamBody = .init(s, id, arena, .{
-                .budget = s.opts.max_body_bytes,
+                .budget = body_cap,
                 .buffer = body_scratch,
                 .scratch = stream_scratch,
             });

@@ -302,6 +302,16 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 **The rates** (2026-12-27), both off by default. `limits.body_rate` is the rule of `h2_server.Limits.body_rate` (`http` SPEC, "A body's
 rate"), `write_rate` its counterpart for answers.
 
+**One route's body** (2026-12-30): `Options.body_limits` gives a request its own `timeout`, `rate` and `max_bytes` in place of the three
+values in the two rows above (`http` SPEC, "The limits of one route's body"). The clock of a body is kept for each request
+(`Out.body_timeout`, `body_rate`, `look_every`), filled from the connection's when the stream appears and from the hook's answer when
+its head is taken in (`limitBody`), so a request with a rate has its looks on a connection without one and the other way round. Every
+request is asked for, since no head says here that nothing follows it. With the hook set a handler's wait for its body is always told
+(`wantsWaits`), as with `body_rate`, whatever the hook answers: a handler that has answered and waits for more of its body then counts
+as one that starves (`hungry`). What came for a request is good for a time by the larger of its own rate and the connection's (`feed`):
+an octet now and then on a route without a clock, or with a small rate, does not keep a waiting request from being turned away on a
+connection that asks for more. Not tested: that choice in `feed`.
+
 - *Who waits for a body* only the handler knows (`awaitsBody`), and it has no clock; to wake the owner at each wait would cost a turn for each
   packet of an upload. So the owner looks 16 times in a window whether somebody waits, before it hands out what came with the same turn. A look that
   finds nobody stops the clock, and the next wait wakes the owner once to start it again. A look that finds octets of any request held back does not

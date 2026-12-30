@@ -1275,6 +1275,54 @@ read of the connection, `awaitsBody` around a handler's wait, `bodyIsLate` judge
 nothing comes at all (`Waits.heard` stands still): that is for the owner of the transport, as before. The clock is read only
 while a body is due. Responses have no rule of this kind here: how much of one is with the client only the transport knows.
 
+**The limits of one route's body** (2026-12-30; `Options.body_limits`, `Server.Options.h2_body_limits`, and the same field
+in `http3`'s server options). A hook of the shape of `stream_request`: asked once for a request, with `Options.context` and
+the decoded fields (`RequestPreview`), when its head is taken in (`admit`), before a body octet is looked at. It answers
+`BodyLimits{ timeout, rate, max_bytes }`; a field left null keeps the connection's value, so `.{}` leaves every request
+under the connection's limits (what the hook's presence alone changes is the last point but one).
+
+- `timeout` (nanoseconds) and `rate` (octets a second) stand in for `Limits.body_timeout` and `Limits.body_rate` in the rule
+  above, for that request alone. `timeout = 0`: its body has no clock and no rate. That is the value for a route whose
+  client may be quiet for longer than the server allows everybody else (a conversation in both directions): until now such a
+  route made its embedder turn the clock off for the whole server. A route may also have a rate on a connection that has
+  none, or a longer window.
+- The rule above is not changed by it: a body that a handler reads has a clock only with a rate. So a `timeout` for a
+  streamed route does something only together with a rate, the route's or the connection's, and `rate = 0` for a streamed
+  route on a connection with a rate takes its clock away, as `timeout = 0` does. For a collected body `rate = 0` means
+  that one octet in a `timeout` is enough.
+- `Waits` (HTTP/2) has no times, so of these only `timeout = 0` reaches its reader: such a request is not counted in
+  `State.body`, neither while the server collects it nor while its handler waits for it (`Gate.awaiting_body`). Its octets
+  still count in `Waits.received`: on a connection with another body that is late they pass for that one's, as any
+  second stream's do.
+- `max_bytes` stands in for `max_body_bytes`; `std.math.maxInt(u64)` is "none". It is held to the octets as they arrive, as
+  the connection's is: a `content-length` over it is not refused at the head. For a body a handler reads it is that
+  request's own count (`StreamBody`'s budget). For a body the server collects, the request's own octets are held to it, and
+  the connection's sum of collected bodies to the larger of it and the connection's value: one connection can make the
+  server hold the largest limit a route has, not that times the streams. (With `max_body_bytes = null` there is no sum to
+  hold, as before: each collected body then has its own limit or none, times the streams.) The price: while a route with a larger limit
+  holds more than the connection's value, a collected body of another route on the same connection is over the limit
+  (413), and over HTTP/2 the 413 for a body over the limit ends the connection (`overCap`), the larger body with it. So a
+  route that takes large bodies is to be read as they arrive (`stream_request`), where nothing is summed.
+- Not asked: for a request whose head ends it (HTTP/2; over HTTP/3 the head does not say so, and every request is asked
+  for), and for an extended CONNECT the server takes (`websocket`, `connect_protocols`), whose octets are no body. One
+  it does not take is asked for and then refused. A CONNECT without `:protocol` is a request with a body until its 2xx
+  is out, and is asked for.
+- Not these limits, and unchanged for such a route: `Dispatcher.stall_timeout_ms` (a handler's own wait without `io`),
+  `Limits.unread_timeout`, the transport's read timeout, and over HTTP/3 the idle timeout of the connection.
+- It runs with the session's lock held, like `stream_request`: a decision on the fields, nothing that waits. With it set,
+  HTTP/2 and HTTP/3 are told when a handler begins and stops waiting for its body (`wantsWaits`), since any request may
+  then have a rate: two more takes of the lock around each such wait, as with `body_rate`. Over HTTP/3 that is seen in one
+  more place, whatever the hook answers: a handler that has answered and waits for more of its body is then known to wait,
+  and counts as one that starves beside octets held back for others (`hungry`), as it does with `body_rate`.
+- HTTP/1.1 has no such hook (`Server.Options.max_body_bytes` and the read timeouts hold for every route): backlog.
+
+Tests: `mux_test.zig` "body_limits …" (three: out of the clock, collected and read, with a dispatcher and without, and when
+the hook is asked; a rate, a longer time, a time where the connection has none, and no rate where it has one; `max_bytes`
+below, above, none, and the sum of two collected bodies), `h2_server.zig` "waits: a body that body_limits left without a
+clock …", `Client.zig` "Server.Options.h2_body_limits reaches …" (a `Server` over h2c), and `http3`
+`server_state_test.zig` "body_limits: …" (five). Not tested: a wait whose job is removed before it ends (the count is
+decided at its begin for that reason); `rate = 0` for a streamed route on a connection with a rate.
+
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
@@ -1317,11 +1365,21 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   HTTP/1.1 still pays 90 instructions a request (11.71 → 11.80 thousand), because `Server.zig` builds every
   `ResponseWriter` with `usableAltSvc(opts.alt_svc)`, which runs `h1.isValidFieldValue` over the option each time;
   `mux` checks it once a connection (`admit`). Wanted there: once a connection, or when the options are taken. Size: S.
-- **Body limits cannot differ for one route** (2026-12-29; `h2_server` `Waits`/`body_rate`, and `http3`): a route whose
-  client may be quiet (a stream in both directions) makes the consumer turn `body_seconds` off for the whole server. Size: M.
+- **HTTP/1.1 has no body limits for one route** (2026-12-30; HTTP/2 and HTTP/3 have `body_limits`). `Server.Options.max_body_bytes`
+  is checked against `Content-Length` before the handler runs and holds for every route; nginx has `client_max_body_size`
+  for a location, Go `http.MaxBytesReader` in a handler. The hook would need a preview of an HTTP/1.1 head
+  (`RequestPreview` holds HPACK fields), or a call on `Request` that raises the budget of `req.reader()` before the first
+  read, plus a way to skip the pre-dispatch 413. Size: M.
+- **`body_limits.max_bytes` is not held to a declared `content-length` at the head** (2026-12-30), as the connection's
+  `max_body_bytes` is not over HTTP/2 and HTTP/3: the 413 comes when the octets do. A streamed request's declared length
+  is known in `admit` (`Job.remaining`), so the refusal could come before a body octet; HTTP/1.1 does that. Size: S.
 - **A CONNECT's `head.content_length` is not held to the octets received** (2026-12-29, a review): a handler that passes it
   on to an HTTP/1.1 upstream must not trust it. To document. Size: S.
 - **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side); not in 180 runs since, cause unknown.
+- **Test `proxy h2: a request body of undeclared length is bounded as a whole by h2_max_body_bytes` leaked once** (2026-12-30,
+  beside two other test lanes): the decoded fields of a HEADERS block (`h2.Connection.recv` → `hpack.decodeBlock`), 2
+  allocations, in one run of three that day. Which side kept the event, the proxy's client session or the test's
+  backend, was not traced; the test passes otherwise. Size: S.
 - **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
   delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
   `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.

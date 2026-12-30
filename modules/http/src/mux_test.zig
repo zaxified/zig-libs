@@ -1665,7 +1665,8 @@ const Timed = struct {
         const t: *Timed = @ptrCast(@alignCast(req.context.?));
         if (std.mem.eql(u8, req.path, "/work")) clock_ns += hour;
         if (std.mem.eql(u8, req.path, "/early")) return;
-        if (std.mem.eql(u8, req.path, "/count") or std.mem.eql(u8, req.path, "/read") or std.mem.eql(u8, req.path, "/work"))
+        if (std.mem.eql(u8, req.path, "/count") or std.mem.eql(u8, req.path, "/read") or std.mem.eql(u8, req.path, "/work") or
+            std.mem.startsWith(u8, req.path, "/own-"))
             return rw.writer().print("{d}", .{try req.reader().discardRemaining()});
         const some = std.mem.eql(u8, req.path, "/some");
         _ = t.entered.fetchAdd(1, .release);
@@ -1688,7 +1689,21 @@ const Timed = struct {
     }
 
     fn streamed(_: ?*anyopaque, preview: mux.RequestPreview) bool {
-        return !std.mem.eql(u8, preview.path(), "/count");
+        return !std.mem.eql(u8, preview.path(), "/count") and !std.mem.eql(u8, preview.path(), "/own-count");
+    }
+
+    /// `Options.body_limits`, when set: what `/own-count` (collected) and
+    /// `/own-read` (read by its handler) have in place of the connection's.
+    var own: ?mux.BodyLimits = null;
+    /// `Options.max_body_bytes`.
+    var max_body: ?u64 = 1 << 20;
+
+    /// How often `ownLimits` was asked.
+    var asked: u32 = 0;
+
+    fn ownLimits(_: ?*anyopaque, preview: mux.RequestPreview) mux.BodyLimits {
+        asked += 1;
+        return if (std.mem.startsWith(u8, preview.path(), "/own-")) own.? else .{};
     }
 
     /// What the client sees of each request in `ids`, after all of `steps`.
@@ -1718,6 +1733,8 @@ const Timed = struct {
             .handler = site,
             .context = &t,
             .stream_request = streamed,
+            .body_limits = if (own != null) ownLimits else null,
+            .max_body_bytes = max_body,
             .dispatcher = if (dispatched) d else null,
             .waits = if (limits.body_rate != 0) &t.waits else null,
             .limits = limits,
@@ -1852,6 +1869,181 @@ test "mux: over HTTP/2 a body has to bring body_rate over each body_timeout" {
         try testing.expectEqualStrings("1: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, none, steps, &.{1}, false));
     }
     try testing.expectEqual(0, (h2_server.Limits{}).body_rate);
+}
+
+test "mux: over HTTP/2 body_limits takes a route's body out of the clock, collected or read, and the route beside it is late as ever" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    const late = "1: reset canceled";
+    const whole = "1: :status=200 content-length=1 | 2 | end";
+    T.own = .{ .timeout = 0 };
+    defer T.own = null;
+    // With a rate and without one. A body its handler reads has a clock only
+    // with a rate, so without one only the collected body is late.
+    for ([_]u32{ 10, 0 }) |rate| {
+        const limits: h2_server.Limits = .{ .body_timeout = T.second, .body_rate = rate };
+        inline for (.{ "/own-count", "/own-read", "/count", "/read" }, .{ false, false, true, true }) |path, timed| {
+            errdefer std.debug.print("rate {d}, {s}\n", .{ rate, path });
+            // Without a dispatcher every step after the head is read from within
+            // the handler's wait for its body, where a handler reads it.
+            const steps: []const T.Step = &.{
+                .{ .send = T.hello ++ comptime T.open(1, "POST", path, false) },
+                .{ .after = T.hour },
+                .{ .after = T.hour },
+                .{ .send = T.data(1, 2, true) },
+            };
+            const ends = if (timed and (rate != 0 or comptime std.mem.eql(u8, path, "/count"))) late else whole;
+            try testing.expectEqualStrings(ends, try T.answersOf(arena, limits, steps, &.{1}, false));
+        }
+    }
+    // With a dispatcher: the connection is read by its own task, an hour at a
+    // time, while both handlers wait; the one beside is ended, this one not.
+    const limits: h2_server.Limits = .{ .body_timeout = T.second, .body_rate = 10 };
+    const both: []const T.Step = &.{
+        .{ .send = T.hello ++ T.open(1, "POST", "/own-read", false) ++ T.open(3, "POST", "/read", false) },
+        .{ .read = true, .after = T.hour },
+        .{ .after = T.hour },
+        .{ .send = T.data(1, 2, true) },
+    };
+    try testing.expectEqualStrings(whole ++ ", 3: reset canceled", try T.answersOf(arena, limits, both, &.{ 1, 3 }, true));
+
+    // Asked once for a request that may bring a body, and not for one whose
+    // head ends it.
+    T.asked = 0;
+    const ended: []const T.Step = &.{.{ .send = T.hello ++ T.open(1, "GET", "/own-count", true) }};
+    try testing.expectEqualStrings("1: :status=200 content-length=1 | 0 | end", try T.answersOf(arena, limits, ended, &.{1}, false));
+    try testing.expectEqual(@as(u32, 0), T.asked);
+    const two: []const T.Step = &.{.{ .send = T.hello ++ T.open(1, "POST", "/own-count", false) ++ T.open(3, "POST", "/count", false) ++ T.data(1, 2, true) ++ T.data(3, 2, true) }};
+    try testing.expectEqualStrings(whole ++ ", 3: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, limits, two, &.{ 1, 3 }, false));
+    try testing.expectEqual(@as(u32, 2), T.asked);
+}
+
+test "mux: over HTTP/2 body_limits gives a route a rate where the connection has none, and a longer time" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    const late = "1: reset canceled";
+    defer T.own = null;
+    const tenth = T.second / 10;
+    // No rate for the connection, ten octets a second for the route.
+    T.own = .{ .rate = 10 };
+    const no_rate: h2_server.Limits = .{ .body_timeout = T.second };
+    inline for (.{ "/own-count", "/own-read" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        const first: T.Step = .{ .send = T.hello ++ comptime T.open(1, "POST", path, false) };
+        // Nine octets in the second, in two pieces: without a rate the second
+        // piece would begin the time of a collected body again.
+        const few: []const T.Step = &.{ first, .{ .send = T.data(1, 5, false) }, .{ .after = 9 * tenth, .send = T.data(1, 4, false) }, .{ .after = tenth } };
+        try testing.expectEqualStrings(late, try T.answersOf(arena, no_rate, few, &.{1}, false));
+        const enough: []const T.Step = &.{
+            first,
+            .{ .send = T.data(1, 10, false) },
+            .{ .after = T.second, .send = T.data(1, 10, false) },
+            .{ .after = T.second - 1, .send = T.data(1, 1, true) },
+        };
+        try testing.expectEqualStrings("1: :status=200 content-length=2 | 21 | end", try T.answersOf(arena, no_rate, enough, &.{1}, false));
+    }
+    // The route beside it: one octet, then an hour for a handler that reads.
+    const beside: []const T.Step = &.{
+        .{ .send = T.hello ++ T.open(1, "POST", "/read", false) },
+        .{ .send = T.data(1, 1, false) },
+        .{ .after = T.hour },
+        .{ .send = T.data(1, 1, true) },
+    };
+    try testing.expectEqualStrings("1: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, no_rate, beside, &.{1}, false));
+
+    // A hundred for the connection, a thousand for the route.
+    T.own = .{ .timeout = 1000 };
+    const short: h2_server.Limits = .{ .body_timeout = 100 };
+    const own_head: T.Step = .{ .send = T.hello ++ T.open(1, "POST", "/own-count", false) };
+    try testing.expectEqualStrings("1: ", try T.answers(arena, short, &.{ own_head, .{ .after = 999 } }, &.{1}));
+    try testing.expectEqualStrings(late, try T.answers(arena, short, &.{ own_head, .{ .after = 999 }, .{ .after = 1 } }, &.{1}));
+    const other_head: T.Step = .{ .send = T.hello ++ T.open(1, "POST", "/count", false) };
+    try testing.expectEqualStrings(late, try T.answers(arena, short, &.{ other_head, .{ .after = 100 } }, &.{1}));
+    // And a time where the connection has none.
+    T.own = .{ .timeout = 100 };
+    const none: h2_server.Limits = .{ .body_timeout = 0 };
+    try testing.expectEqualStrings(late, try T.answers(arena, none, &.{ own_head, .{ .after = 100 } }, &.{1}));
+    try testing.expectEqualStrings("1: ", try T.answers(arena, none, &.{ own_head, .{ .after = 99 } }, &.{1}));
+    try testing.expectEqualStrings("1: ", try T.answers(arena, none, &.{ other_head, .{ .after = T.hour } }, &.{1}));
+
+    // Ten octets a second for the connection, no rate for the route: an octet
+    // now and then is enough for its collected body, not for the other's.
+    T.own = .{ .rate = 0 };
+    const rated: h2_server.Limits = .{ .body_timeout = T.second, .body_rate = 10 };
+    inline for (.{ "/own-count", "/count" }, .{ "1: :status=200 content-length=1 | 3 | end", late }) |path, ends| {
+        const drips: []const T.Step = &.{
+            .{ .send = T.hello ++ comptime T.open(1, "POST", path, false) },
+            .{ .send = T.data(1, 1, false) },
+            .{ .after = 9 * tenth, .send = T.data(1, 1, false) },
+            .{ .after = 9 * tenth, .send = T.data(1, 1, false) },
+            .{ .send = T.data(1, 0, true) },
+        };
+        try testing.expectEqualStrings(ends, try T.answersOf(arena, rated, drips, &.{1}, false));
+    }
+}
+
+test "mux: over HTTP/2 body_limits.max_bytes holds a route's body to its own limit, and the connection's sum to the larger one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    defer T.own = null;
+    defer T.max_body = 1 << 20;
+    const Case = struct { conn: ?u64, own: u64, octets: usize, fits: bool };
+    inline for (.{ "/own-count", "/own-read" }) |path| inline for ([_]Case{
+        .{ .conn = 1 << 20, .own = 8, .octets = 8, .fits = true },
+        .{ .conn = 1 << 20, .own = 8, .octets = 9, .fits = false },
+        .{ .conn = 1000, .own = 2000, .octets = 2000, .fits = true },
+        .{ .conn = 1000, .own = 2000, .octets = 2001, .fits = false },
+        .{ .conn = 1000, .own = std.math.maxInt(u64), .octets = 5000, .fits = true },
+        .{ .conn = null, .own = 8, .octets = 9, .fits = false },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("{s}, case {d}\n", .{ path, i });
+        T.own = .{ .max_bytes = case.own };
+        T.max_body = case.conn;
+        const steps: []const T.Step = &.{.{ .send = T.hello ++ comptime T.open(1, "POST", path, false) ++ T.data(1, case.octets, true) }};
+        const text = try T.answersOf(arena, .{}, steps, &.{1}, false);
+        if (case.fits) {
+            const want = comptime std.fmt.comptimePrint("1: :status=200 content-length={d} | {d} | end", .{ std.fmt.count("{d}", .{case.octets}), case.octets });
+            try testing.expectEqualStrings(want, text);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, text, "1: :status=413 "));
+        }
+    };
+
+    // Two collected bodies on one connection whose limit is 1000. The route
+    // with 2000 holds 1500: that is within its own. The other route's body,
+    // ten octets, puts the sum over the connection's limit and is refused,
+    // and over HTTP/2 a 413 for a body over the limit ends the connection,
+    // the larger body with it: such a route is to be read as it arrives.
+    T.own = .{ .max_bytes = 2000 };
+    T.max_body = 1000;
+    const large: []const T.Step = &.{
+        .{ .send = T.hello ++ T.open(1, "POST", "/own-count", false) ++ T.open(3, "POST", "/count", false) ++ T.data(1, 1500, false) },
+        .{ .send = T.data(3, 10, true) },
+        .{ .send = T.data(1, 500, true) },
+    };
+    const held = try T.answersOf(arena, .{}, large, &.{ 1, 3 }, false);
+    errdefer std.debug.print("{s}\n", .{held});
+    try testing.expect(std.mem.find(u8, held, "3: :status=413 ") != null);
+    try testing.expect(std.mem.endsWith(u8, held, ", goaway no_error"));
+    try testing.expect(std.mem.find(u8, held, "1: :status=200") == null);
+    // The route with eight beside 900 of the other: both are within their own,
+    // and the sum within the connection's.
+    T.own = .{ .max_bytes = 8 };
+    const small: []const T.Step = &.{
+        .{ .send = T.hello ++ T.open(1, "POST", "/count", false) ++ T.open(3, "POST", "/own-count", false) ++ T.data(1, 900, false) },
+        .{ .send = T.data(3, 8, true) },
+        .{ .send = T.data(1, 100, true) },
+    };
+    try testing.expectEqualStrings(
+        "1: :status=200 content-length=4 | 1000 | end, 3: :status=200 content-length=1 | 8 | end",
+        try T.answersOf(arena, .{}, small, &.{ 1, 3 }, false),
+    );
 }
 
 test "mux: over HTTP/2 the time of a body is the time somebody waits for it and there is room" {
