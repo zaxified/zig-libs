@@ -941,6 +941,7 @@ test "sizes" {
     try testing.expectEqual(@as(usize, 32), @sizeOf(@import("sent_packets.zig").SentPackets(check.Record).Entry));
     // The state of a connection beside its tables.
     try testing.expect(@sizeOf(check.Recovery) <= 2900);
+    if (@import("testkit").getEnv("QUIC_RECOVERY_STATS") != null) std.debug.print("sizes: Recovery {d}, the tracker of 1-RTT packets {d}\n", .{ @sizeOf(check.Recovery), @sizeOf(@TypeOf(@as(check.Recovery, undefined).received)) });
 }
 
 test "probe timeouts of two spaces that are both overdue come in one call, each with its own" {

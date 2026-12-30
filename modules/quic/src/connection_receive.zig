@@ -20,6 +20,7 @@ const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const TransportError = @import("error_code.zig").TransportError;
 const mtu = @import("connection_mtu.zig");
+const ack_frequency = @import("connection_ack_frequency.zig");
 const qlog = @import("qlog.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
@@ -257,6 +258,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     if (acked) {
         c.tellMetrics();
         c.answered();
+        ack_frequency.review(c);
     }
     // Recorded after its frames, so that nothing is acknowledged that was not processed. This cannot
     // fail; `.discarded` when a frame ended the space.
@@ -452,6 +454,8 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
         .application_close => |x| c.drain(.{ .peer = .{ .space = .application, .code = x.code, .reason = c.keepReason(x.reason) } }),
         .handshake_done => c.confirm(),
         .datagram => |d| onDatagram(c, d.data, level == .early),
+        .ack_frequency => |*x| ack_frequency.onFrame(c, x, frame_type),
+        .immediate_ack => ack_frequency.onImmediate(c, frame_type),
     }
 }
 
@@ -576,6 +580,7 @@ pub const Sink = struct {
         }
         // `parse` holds both to what recovery takes.
         c.recovery.setPeerParameters(@as(u64, p.max_ack_delay_ms) * ms, @intCast(p.ack_delay_exponent));
+        ack_frequency.onParameters(c, &p);
         mtu.limit(c, p.max_udp_payload_size);
         if (p.stateless_reset_token) |t| if (c.remote_ids.first()) |slot| {
             slot.token = t;

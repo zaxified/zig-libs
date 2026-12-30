@@ -213,6 +213,24 @@ data by the congestion window, the pacer and the amplification limit. Both queue
 (`Config.datagrams`); a full send queue refuses, a full receive queue drops its oldest. During 0-RTT what was sent may be
 replayed. Behind an `Endpoint`, `wake` the connection after sending, as after a write.
 
+## Fewer acknowledgements
+
+```zig
+var config: quic.connection.Config = .{};
+config.ack_frequency.ask_packets = 10; // 0, the default: the peer acknowledges every second packet
+```
+
+An end that sends much pays for every acknowledgement it reads, and its peer for every one it writes. With a number
+here, a peer that knows the extension (draft-ietf-quic-ack-frequency-14: its codepoints are provisional) is asked to
+let up to so many packets go without one, fewer while the congestion window is small and none under 32 packets of
+window, and to hurry for a missing packet only when loss detection here would give it up. The last packet of what
+there is to send asks for its acknowledgement at once, so a short answer does not wait for the peer's delay. A peer
+that does not know the extension acknowledges as before. Two connections over a simulated link of 10 Mbit/s, 8 MiB:
+the receiver sent 42 % of the datagrams in the same time where the queue of the link held a window, and 64 % in
+3.7 % more time where it held a quarter of one (one run each; SPEC, *How often packets are acknowledged*). The other
+half is on by default: what a peer asks of us is done, within `config.ack_frequency.min_ack_delay_us` (`null`: we do
+not say that we know the extension).
+
 ## qlog
 
 ```zig

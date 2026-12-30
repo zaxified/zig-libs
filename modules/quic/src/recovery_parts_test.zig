@@ -254,6 +254,334 @@ test "when an ACK is due" {
     }
 }
 
+test "ACK_FREQUENCY: one packet more than the peer asked for is acknowledged at once, and the delay runs from the first" {
+    var buf: [64]u8 = undefined;
+    for ([_]u16{ 0, 1, 2, 5, 10 }) |most| {
+        var t: AckTracker = .init(25 * ms);
+        t.ask(most, 25 * ms, 1);
+        var pn: u62 = 0;
+        for (0..3) |_| {
+            for (0..most) |i| {
+                try testing.expectEqual(.new, t.received(100 * ms + i * ms, pn, true, .not_ect));
+                try testing.expect(!t.isDue());
+                // Each packet more leaves the time of the first alone.
+                try testing.expectEqual(@as(?u64, 125 * ms), t.timeout());
+                pn += 1;
+            }
+            _ = t.received(100 * ms + @as(u64, most) * ms, pn, true, .not_ect);
+            pn += 1;
+            try testing.expect(t.isDue());
+            try testing.expectEqual(null, t.timeout());
+            _ = t.write(120 * ms, 3, &buf).?;
+            t.sent();
+        }
+    }
+    // What does not ask for an acknowledgement does not count, and the delay still ends the wait.
+    var t: AckTracker = .init(25 * ms);
+    t.ask(3, 10 * ms, 1);
+    for (0..3) |i| _ = t.received(i * ms, @intCast(i), true, .not_ect);
+    for (3..9) |i| _ = t.received(3 * ms, @intCast(i), false, .not_ect);
+    try testing.expect(!t.isDue());
+    try testing.expectEqual(@as(?u64, 10 * ms), t.timeout());
+    try testing.expect(!t.expire(10 * ms - 1) and t.expire(10 * ms) and t.isDue());
+}
+
+test "ACK_FREQUENCY: a frame that comes while an acknowledgement waits moves its time, or ends the wait" {
+    const Case = struct { most: u16, delay: u64, due: bool, at: ?u64 };
+    for ([_]Case{
+        // A shorter delay, a longer one, the same.
+        .{ .most = 5, .delay = 5 * ms, .due = false, .at = 105 * ms },
+        .{ .most = 5, .delay = 40 * ms, .due = false, .at = 140 * ms },
+        .{ .most = 5, .delay = 25 * ms, .due = false, .at = 125 * ms },
+        // Fewer packets than wait already, exactly as many, and no delay at all.
+        .{ .most = 1, .delay = 25 * ms, .due = true, .at = null },
+        .{ .most = 2, .delay = 25 * ms, .due = false, .at = 125 * ms },
+        .{ .most = 5, .delay = 0, .due = true, .at = null },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var t: AckTracker = .init(25 * ms);
+        t.ask(5, 25 * ms, 1);
+        _ = t.received(100 * ms, 0, true, .not_ect);
+        _ = t.received(101 * ms, 1, true, .not_ect);
+        t.ask(c.most, c.delay, 1);
+        try testing.expectEqual(c.due, t.isDue());
+        try testing.expectEqual(c.at, t.timeout());
+        try testing.expectEqual(c.most, t.eliciting_most);
+        try testing.expectEqual(c.delay, t.max_delay);
+    }
+    // With nothing waiting it changes only what the next packets meet, even with no delay at all: an ACK of
+    // the peer that comes then is not acknowledged.
+    var t: AckTracker = .init(25 * ms);
+    t.ask(0, 0, 7);
+    try testing.expect(!t.isDue() and t.timeout() == null);
+    try testing.expectEqual(@as(u16, 7), t.reordering);
+    _ = t.received(0, 0, false, .not_ect);
+    try testing.expect(!t.isDue() and t.timeout() == null);
+    _ = t.received(0, 1, true, .not_ect);
+    try testing.expect(t.isDue());
+}
+
+test "ACK_FREQUENCY: a gap is acknowledged when a missing packet is as far behind as the peer said (tables 1 and 2 of the draft)" {
+    const Step = struct { pn: u62, due: bool };
+    const Case = struct { distance: u16, steps: []const Step };
+    for ([_]Case{
+        // Table 1, a distance of 3.
+        .{ .distance = 3, .steps = &.{
+            .{ .pn = 0, .due = false }, .{ .pn = 1, .due = false }, .{ .pn = 3, .due = false }, .{ .pn = 4, .due = false },
+            .{ .pn = 5, .due = true },  .{ .pn = 8, .due = false }, .{ .pn = 9, .due = true },  .{ .pn = 10, .due = true },
+        } },
+        // Table 2, a distance of 5.
+        .{ .distance = 5, .steps = &.{
+            .{ .pn = 0, .due = false }, .{ .pn = 1, .due = false }, .{ .pn = 3, .due = false }, .{ .pn = 5, .due = false },
+            .{ .pn = 6, .due = false }, .{ .pn = 7, .due = true },  .{ .pn = 8, .due = false }, .{ .pn = 9, .due = true },
+        } },
+        // Each packet that puts a missing one three behind, until none is missing above what the peer was told. Then a
+        // late packet the peer still waits for brings nothing, and one it has given up by what it was told is
+        // acknowledged at once.
+        .{ .distance = 3, .steps = &.{
+            .{ .pn = 0, .due = false }, .{ .pn = 4, .due = true },  .{ .pn = 5, .due = true },  .{ .pn = 6, .due = true },
+            .{ .pn = 7, .due = false }, .{ .pn = 9, .due = false }, .{ .pn = 8, .due = false }, .{ .pn = 2, .due = true },
+            .{ .pn = 1, .due = true },
+        } },
+        .{ .distance = 3, .steps = &.{
+            .{ .pn = 0, .due = false }, .{ .pn = 4, .due = true }, .{ .pn = 9, .due = true }, .{ .pn = 6, .due = true },
+        } },
+        // 0: no gap is, however wide. 1 is RFC 9000: any gap.
+        .{ .distance = 0, .steps = &.{ .{ .pn = 0, .due = false }, .{ .pn = 50, .due = false }, .{ .pn = 20, .due = false }, .{ .pn = 200, .due = false } } },
+        .{ .distance = 1, .steps = &.{ .{ .pn = 0, .due = false }, .{ .pn = 2, .due = true }, .{ .pn = 1, .due = true }, .{ .pn = 3, .due = false } } },
+        // The first packet is not number 0, and the numbers go on in other words of the window.
+        .{ .distance = 2, .steps = &.{
+            .{ .pn = 66, .due = true },  .{ .pn = 67, .due = true },   .{ .pn = 68, .due = false },  .{ .pn = 130, .due = true },
+            .{ .pn = 131, .due = true }, .{ .pn = 132, .due = false }, .{ .pn = 133, .due = false }, .{ .pn = 200, .due = true },
+        } },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var t: AckTracker = .init(25 * ms);
+        // So many packets that the count never asks for an acknowledgement.
+        t.ask(1000, 25 * ms, c.distance);
+        var buf: [64]u8 = undefined;
+        for (c.steps) |s| {
+            errdefer std.debug.print("packet {d}\n", .{s.pn});
+            try testing.expectEqual(.new, t.received(7, s.pn, true, .not_ect));
+            try testing.expectEqual(s.due, t.isDue());
+            if (s.due) {
+                _ = t.write(7, 3, &buf).?;
+                t.sent();
+            }
+        }
+    }
+    // Stragglers fill a gap at the border of two words of the window: the search for a missing number goes from one
+    // word to the next, finds the second straggler's place, and then nothing.
+    var t: AckTracker = .init(25 * ms);
+    t.ask(1000, 25 * ms, 4);
+    for ([_]u62{ 65, 66, 63, 64, 67 }, 0..) |late, i| {
+        if (i == 0) for (0..63) |pn| {
+            _ = t.received(7, @intCast(pn), true, .not_ect);
+        };
+        _ = t.received(7, late, true, .not_ect);
+        errdefer std.debug.print("packet {d}\n", .{late});
+        try testing.expect(!t.isDue());
+    }
+    // One more gap, as wide as the peer said.
+    _ = t.received(7, 72, true, .not_ect);
+    try testing.expect(t.isDue());
+}
+
+test "ACK_FREQUENCY: where the search for a missing number begins and ends" {
+    var buf: [64]u8 = undefined;
+    {
+        // It begins in the middle of a word, below what the peer was told, and finds the first number of the next.
+        var t: AckTracker = .init(25 * ms);
+        t.ask(1000, 25 * ms, 3);
+        for (0..61) |pn| _ = t.received(7, @intCast(pn), true, .not_ect);
+        _ = t.write(7, 3, &buf).?;
+        t.sent();
+        for ([_]u62{ 61, 62, 63, 65, 66 }) |pn| {
+            _ = t.received(7, pn, true, .not_ect);
+            try testing.expect(!t.isDue());
+        }
+        _ = t.received(7, 67, true, .not_ect);
+        try testing.expect(t.isDue());
+    }
+    {
+        // It ends at the largest packet that asks for an acknowledgement: what is missing below an ACK of the
+        // peer counts when such a packet has come above it.
+        var t: AckTracker = .init(25 * ms);
+        t.ask(1000, 25 * ms, 3);
+        _ = t.received(7, 0, true, .not_ect);
+        _ = t.write(7, 3, &buf).?;
+        t.sent();
+        _ = t.received(7, 5, false, .not_ect);
+        _ = t.received(7, 1, true, .not_ect);
+        try testing.expect(!t.isDue());
+        _ = t.received(7, 6, true, .not_ect);
+        try testing.expect(t.isDue());
+    }
+    {
+        // It begins no lower than the window does: the bits below stand for other numbers by now. 298 is missing,
+        // one behind, and nothing else.
+        var t: AckTracker = .init(25 * ms);
+        t.ask(1000, 25 * ms, 3);
+        _ = t.received(7, 0, true, .not_ect);
+        _ = t.write(7, 3, &buf).?;
+        t.sent();
+        for (1..298) |pn| _ = t.received(7, @intCast(pn), false, .not_ect);
+        _ = t.received(7, 299, true, .not_ect);
+        try testing.expect(t.bottom() > 0);
+        try testing.expect(!t.isDue());
+    }
+    {
+        // A smaller distance is met by the next packet, and it counts from the largest one, not from itself.
+        var t: AckTracker = .init(25 * ms);
+        t.ask(1000, 25 * ms, 10);
+        for ([_]u62{ 0, 3, 6 }) |pn| _ = t.received(7, pn, true, .not_ect);
+        try testing.expect(!t.isDue());
+        t.ask(1000, 25 * ms, 3);
+        try testing.expect(!t.isDue());
+        _ = t.received(7, 2, true, .not_ect);
+        try testing.expect(t.isDue());
+    }
+}
+
+test "ACK_FREQUENCY: of CE marks in a row only the first is acknowledged at once, where the peer asked for fewer acknowledgements" {
+    const Ecn = @import("types.zig").Ecn;
+    const Step = struct { ecn: Ecn, eliciting: bool = true, due: bool };
+    const Case = struct { most: u16, steps: []const Step };
+    for ([_]Case{
+        // As RFC 9000 has it: every mark.
+        .{ .most = 1, .steps = &.{ .{ .ecn = .ce, .due = true }, .{ .ecn = .ce, .due = true }, .{ .ecn = .ce, .due = true } } },
+        .{
+            .most = 5,
+            .steps = &.{
+                .{ .ecn = .ect0, .due = false },                        .{ .ecn = .ce, .due = true },  .{ .ecn = .ce, .due = false },                     .{ .ecn = .ce, .due = false },
+                .{ .ecn = .ect0, .due = false },                        .{ .ecn = .ce, .due = true },
+                // A packet without a mark ends the row whether it asked for an acknowledgement or not.
+                 .{ .ecn = .ce, .eliciting = false, .due = false }, .{ .ecn = .ce, .due = false },
+                .{ .ecn = .not_ect, .eliciting = false, .due = false }, .{ .ecn = .ce, .due = true },
+                // A row that begins on a packet that asks for none: the first one that does has it at once.
+                 .{ .ecn = .ect0, .due = false },                   .{ .ecn = .ce, .eliciting = false, .due = false },
+                .{ .ecn = .ce, .due = true },                           .{ .ecn = .ce, .due = false },
+            },
+        },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var t: AckTracker = .init(25 * ms);
+        t.ask(c.most, 25 * ms, 1);
+        var buf: [64]u8 = undefined;
+        for (c.steps, 0..) |s, pn| {
+            errdefer std.debug.print("packet {d}\n", .{pn});
+            _ = t.received(7, @intCast(pn), s.eliciting, s.ecn);
+            try testing.expectEqual(s.due, t.isDue());
+            if (s.due) {
+                _ = t.write(7, 3, &buf).?;
+                t.sent();
+            }
+        }
+    }
+}
+
+test "ACK_FREQUENCY: every packet is named in two frames, however many gaps wait and whatever the peer asked" {
+    // What is asked, and which numbers come: every second, or two of three (so ranges of two). `frames`: how
+    // many ACKs that makes of 600 numbers, where it is the gaps that count.
+    const Case = struct { most: u16, reordering: u16, step: u62, frames: ?usize };
+    for ([_]Case{
+        // Gaps never hurry an ACK, and 200 packets may wait: one frame for 15 packets that did not follow on
+        // the one before, not one for every gap.
+        .{ .most = 200, .reordering = 0, .step = 2, .frames = 300 / 15 },
+        .{ .most = 200, .reordering = 0, .step = 3, .frames = 200 / 15 },
+        // A gap hurries one when a number is 128 behind: 64 ranges by then, and from then on each packet
+        // puts another number so far behind.
+        .{ .most = 200, .reordering = 128, .step = 2, .frames = null },
+        // RFC 9000's rule: each gap has its ACK anyway.
+        .{ .most = 200, .reordering = 1, .step = 2, .frames = 299 },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var t: AckTracker = .init(25 * ms);
+        t.ask(c.most, 25 * ms, c.reordering);
+        // How many frames have named each number.
+        var named: [600]u8 = @splat(0);
+        var frames: usize = 0;
+        var buf: [1200]u8 = undefined;
+        var pn: u62 = 0;
+        while (pn < 600) : (pn += 1) {
+            if (pn % c.step == c.step - 1) continue;
+            _ = t.received(pn, pn, true, .not_ect);
+            if (!t.isDue()) continue;
+            const w = t.write(pn, 3, &buf).?;
+            t.sent();
+            frames += 1;
+            const parsed = try frame.parse(buf[0..w.len]);
+            var it = parsed.frame.ack.ranges();
+            while (it.next()) |r| for (@intCast(r.smallest)..@intCast(r.largest + 1)) |i| {
+                named[i] +|= 1;
+            };
+        }
+        // The last frames have named their newest numbers once so far; all before are in two at the least.
+        for (named[0..500], 0..) |count, i| {
+            errdefer std.debug.print("packet {d}: in {d} frames\n", .{ i, count });
+            try testing.expectEqual(i % c.step != c.step - 1, count >= 2);
+        }
+        if (c.frames) |want| try testing.expectEqual(want, frames);
+    }
+    // RFC 9000's distance has an ACK for each gap, and no other rule: ACKs of the peer that come late, each a
+    // range of its own, bring none with the next packet.
+    var t: AckTracker = .init(25 * ms);
+    var buf: [64]u8 = undefined;
+    _ = t.received(0, 100, true, .not_ect);
+    try testing.expect(t.isDue());
+    _ = t.write(0, 3, &buf).?;
+    t.sent();
+    for (1..17) |i| _ = t.received(0, @intCast(2 * i), false, .not_ect);
+    _ = t.received(0, 101, true, .not_ect);
+    try testing.expect(!t.isDue());
+}
+
+test "IMMEDIATE_ACK: the packet is acknowledged at once, whatever waits and whatever the peer asked" {
+    var t: AckTracker = .init(25 * ms);
+    t.ask(10, 25 * ms, 0);
+    _ = t.received(0, 0, true, .not_ect);
+    try testing.expect(!t.isDue() and t.timeout() != null);
+    // The frame is read before its packet is recorded.
+    t.immediate();
+    try testing.expect(t.isDue());
+    try testing.expectEqual(null, t.timeout());
+    _ = t.received(1 * ms, 1, true, .not_ect);
+    try testing.expect(t.isDue());
+    try testing.expectEqual(null, t.timeout());
+    var buf: [64]u8 = undefined;
+    _ = t.write(1 * ms, 3, &buf).?;
+    t.sent();
+    try testing.expect(!t.isDue());
+    _ = t.received(2 * ms, 2, true, .not_ect);
+    try testing.expect(!t.isDue());
+}
+
+test "an ACK that is hurried is due at once, and one that nothing waits for is not made" {
+    var t: AckTracker = .init(25 * ms);
+    // Nothing received, and nothing that asks for an ACK: nothing becomes due.
+    t.hurry();
+    try testing.expect(!t.isDue());
+    _ = t.received(0, 0, false, .not_ect);
+    t.hurry();
+    try testing.expect(!t.isDue());
+    // One that waits for its delay.
+    _ = t.received(1 * ms, 1, true, .not_ect);
+    try testing.expect(!t.isDue());
+    try testing.expectEqual(@as(?u64, 26 * ms), t.timeout());
+    t.hurry();
+    try testing.expect(t.isDue());
+    try testing.expectEqual(null, t.timeout());
+    var buf: [64]u8 = undefined;
+    _ = t.write(1 * ms, 3, &buf).?;
+    t.sent();
+    // It was sent: asked again, nothing is due, and the next packet waits its delay as ever.
+    t.hurry();
+    try testing.expect(!t.isDue());
+    _ = t.received(2 * ms, 2, true, .not_ect);
+    try testing.expect(!t.isDue());
+    try testing.expectEqual(@as(?u64, 27 * ms), t.timeout());
+}
+
 test "an ACK that leaves early takes the delay with it" {
     var t: AckTracker = .init(25 * ms);
     _ = t.received(0, 0, true, .not_ect);
