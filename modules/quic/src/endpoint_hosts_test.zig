@@ -185,6 +185,34 @@ test "one host: two hosts that fall into one place share it, and they are few" {
     try testing.expectEqual(@as(u64, 4000 * 6 - shared), e.stats().negotiations);
 }
 
+test "each kind of answer has its own rate: one that is used up leaves the other two" {
+    // Ten a second, so one at once; no share, so that only the kinds decide.
+    var r: Rig = try .init(.{ .server = serverWith(.{ .max_connections = 1, .answers_per_second = 10, .answers_per_address = 0 }) });
+    defer r.deinit();
+    const e = r.server();
+    const stays = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[stays]);
+    try testing.expect(r.t.hosts[1].token_len != 0);
+    const sent = try r.initial(.{ .token = true });
+    r.t.now += second;
+    const before = e.stats();
+    // The server is full: a refusal, and none for the next.
+    try testing.expect(r.hit(e, r.t.hosts[1].address, r.copy(sent)) != null);
+    try testing.expect(r.hit(e, r.t.hosts[1].address, r.copy(sent)) == null);
+    // At the same instant a Version Negotiation, and none for the next.
+    try testing.expect(negotiated(&r, from(1)));
+    try testing.expect(!negotiated(&r, from(1)));
+    // And a stateless reset.
+    try testing.expect(reset(&r, from(1)));
+    try testing.expect(!reset(&r, from(1)));
+    const s = e.stats();
+    try testing.expectEqual([4]u64{ 1, 1, 1, 3 }, [4]u64{
+        s.refusals - before.refusals, s.negotiations - before.negotiations, s.resets - before.resets, s.unsaid - before.unsaid,
+    });
+    try testing.expectEqual(@as(u64, 0), s.unsaid_address);
+}
+
 test "one host: Retries are not counted" {
     const always_retry: endpoint.Load = .{ .handshakes = 0, .octets = 1 << 30 };
     var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .retries_per_second = 1000, .answers_per_address = 1 }) });
