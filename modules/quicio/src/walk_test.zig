@@ -49,7 +49,7 @@ fn inUse(w: *Worker, p: anytype) bool {
 }
 
 /// After each turn.
-fn whole(x: *World) !void {
+pub fn whole(x: *World) !void {
     const w = x.worker();
     var live: u32 = 0;
     for (w.entries) |slot| if (slot) |e| {
