@@ -962,6 +962,112 @@ test "address check: options and setAddressCheck reach every worker, and the fig
     }
 }
 
+test "address check: no Retry goes out where none may in a second, and setAddressCheck says how many from then on" {
+    const Set = struct {
+        fn f(_: *const @This(), o: *serve.Options) void {
+            o.address_check = .{ .retry_from = 0, .retries_per_second = 0 };
+        }
+    };
+    var p: Plain = undefined;
+    try p.init(&Set{});
+    defer p.deinit();
+    for (p.s.engine.user.group.workers) |*w| try testing.expectEqual(@as(u24, 0), w.cfg.address_check.?.load(.monotonic).retries_per_second);
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls };
+    defer v.deinit();
+    try p.client.send(&v);
+    // Its first packet is here and has no answer; the client sends it again, to the same end, until one may go out.
+    try h.wait(&p, struct {
+        fn f(x: *Plain) bool {
+            return x.s.stats().transport.unproved_octets_received >= 1200;
+        }
+    }.f);
+    const t = p.s.stats().transport;
+    try testing.expectEqual([3]u64{ 0, 0, 0 }, [3]u64{ t.retries, t.handshakes, t.unproved_octets_sent });
+    // One more than the value holds counts as the most it holds, and not as its low bits, which are none.
+    p.s.setAddressCheck(.{ .retry_from = 0, .retries_per_second = 1 << 24 });
+    for (p.s.engine.user.group.workers) |*w| try testing.expectEqual(@as(u24, std.math.maxInt(u24)), w.cfg.address_check.?.load(.monotonic).retries_per_second);
+    try p.client.join(&v);
+    try calls[0].status("200");
+    const after = p.s.stats().transport;
+    try testing.expect(after.retries >= 1);
+    try testing.expectEqual(@as(u64, 1), after.retry_handshakes);
+}
+
+/// What `admit` and `proved` were told of each client's address.
+const Witness = struct {
+    remembered: u32,
+    proved_in_admit: std.atomic.Value(u32) = .init(0),
+    unproved_in_admit: std.atomic.Value(u32) = .init(0),
+    told: std.atomic.Value(u32) = .init(0),
+
+    fn f(x: *Witness, o: *serve.Options) void {
+        o.remembered_tokens = x.remembered;
+        o.admission = .{ .ctx = x, .admit = admit, .proved = proved };
+    }
+
+    fn admit(ctx: ?*anyopaque, _: usize, c: *const serve.Admission.Client) serve.Admission.Verdict {
+        const x: *Witness = @ptrCast(@alignCast(ctx.?));
+        _ = (if (c.proved) &x.proved_in_admit else &x.unproved_in_admit).fetchAdd(1, .release);
+        return .{ .accept = .{} };
+    }
+
+    fn proved(ctx: ?*anyopaque, _: usize, _: *const serve.Admission.Client, _: *?*anyopaque) bool {
+        const x: *Witness = @ptrCast(@alignCast(ctx.?));
+        _ = x.told.fetchAdd(1, .release);
+        return true;
+    }
+
+    fn all(x: *Witness) [3]u32 {
+        return .{ x.proved_in_admit.load(.acquire), x.unproved_in_admit.load(.acquire), x.told.load(.acquire) };
+    }
+};
+
+test "remembered tokens: the first use of a token proves the address in admit; a later use and a server without the memory prove nothing" {
+    for ([_]u32{ 0, 64 }) |remembered| {
+        var x: Witness = .{ .remembered = remembered };
+        var p: Plain = undefined;
+        try p.init(&x);
+        defer p.deinit();
+        const fresh: u32 = @intFromBool(remembered != 0);
+        // One table for both workers, with room for what was asked: four tokens to a bucket.
+        const e = &p.s.engine.user;
+        try testing.expectEqual(@as(usize, if (fresh == 1) 16 else 0), if (e.used) |m| m.buckets.len else 0);
+        for (e.group.workers) |*w| try testing.expectEqual(if (e.used) |*m| @as(?*const quic.endpoint.UsedTokens, m) else null, w.cfg.used_tokens);
+        // Without a token; with the token of that visit; and with the same one again and again, at whichever worker
+        // its packet arrives.
+        var token: [128]u8 = undefined;
+        var len: usize = 0;
+        for (0..8) |visit| {
+            errdefer std.debug.print("remembered {d}, visit {d}: {any}\n", .{ remembered, visit, x.all() });
+            const was = p.s.stats().transport;
+            var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+            var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .token = token[0..len], .stay = visit == 0 };
+            defer v.deinit();
+            try p.client.send(&v);
+            if (visit == 0) {
+                try reached(&p.client.token_len, 1);
+                len = p.client.token_len.load(.acquire);
+                @memcpy(token[0..len], p.client.token[0..len]);
+                p.client.leave(&v);
+            }
+            try p.client.join(&v);
+            try calls[0].status("200");
+            const now = p.s.stats().transport;
+            const first_use = visit == 1 and fresh == 1;
+            try testing.expectEqual(@as(u64, visit), now.token_handshakes);
+            try testing.expectEqual(@as(u64, @intFromBool(first_use)), now.fresh_tokens - was.fresh_tokens);
+            // Nothing of a client whose address is proved from its first packet on counts as sent to an unproved one.
+            try testing.expectEqual(first_use, now.unproved_octets_sent == was.unproved_octets_sent);
+            try testing.expectEqual(first_use, now.unproved_octets_received == was.unproved_octets_received);
+            const seen: u32 = @intCast(visit + 1);
+            const proved_by_token = fresh * @intFromBool(visit >= 1);
+            try testing.expectEqual([3]u32{ proved_by_token, seen - proved_by_token, seen - proved_by_token }, x.all());
+        }
+        try testing.expectEqual(@as(u64, 0), p.s.stats().transport.retries);
+    }
+}
+
 test "admission: the address of a client of IPv4 at a socket for both families" {
     const Seen = struct {
         address: ?std.Io.net.IpAddress = null,

@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (628/665, 37 eq) · src bdfdedb671f776b2
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (631/668, 37 eq) · src 87be973579073749
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -275,7 +275,7 @@ A connection that is finished holds its place until the App says `.done`, or for
 | | |
 |---|---|
 | workers | 256, the octet of a connection ID the kernel steers by |
-| octets to an address that proved nothing | `unproved_factor` (3) times what came from there, and from `retry_from.handshakes` (1000) on a Retry first. `Group` has one value of both for all workers, in one atomic word that their endpoints read once for each new client; `setAddressCheck` stores another at any time. So `Options.endpoint.address_check` has to be null |
+| octets to an address that proved nothing | `unproved_factor` (3) times what came from there, and from `retry_from.handshakes` (1000) on a Retry first. `Group` has one value of both, and of `retries_per_second` (what a worker sends of Retry packets; at most 16,777,215 in the value), for all workers, in one atomic word that their endpoints read once for each `receive`; `setAddressCheck` stores another at any time. So `Options.endpoint.address_check` has to be null. `Options.endpoint.used_tokens` is the caller's table and goes to every worker; `Stats.fresh_tokens` counts the first uses |
 | connections | `max_connections` for each worker; a connection counts until its App is done with it |
 | memory of all connections | `endpoint.ceiling` for each worker, none by default (`quic` SPEC, "The ceiling"). What the App holds for them is in it if the App has a `ceiling`; not in it are the worker's record of a connection, receive slots, the unsent batch and the kernel's socket buffers |
 | datagrams waiting for another worker | `handed` (256), the next one is dropped and counted: nobody waits for a slow worker |
@@ -497,6 +497,10 @@ tells it as a timeout. Two more after the review, each caught too: the refusal o
 (`group_test.zig` "icmp: refused where several workers share a port"), and `http3` keeps a fixed 250 ms instead of
 `attempt_delay_ms` (its `client_life_test.zig`). An independent read
 (2026-12-30) found no way to end a connection that has heard its server, no spin and no stall.
+
+**Mutation 2026-12-30, the rate of Retries and `Stats.fresh_tokens`** (3 mutants, ReleaseSafe): 3 killed, 0 open. The
+rate the group's value begins with (the default in place of the options'; cut to 24 bits) and the endpoint's count of
+first uses left out of what a worker publishes.
 
 **Mutation 2026-12-30** (delta: `Options.icmp`, the changed lines of `worker.zig` and `group.zig`; 40 mutants,
 ReleaseSafe): 32 killed, 8 equivalent or unobservable, none open. The first run left 26: only the one test above

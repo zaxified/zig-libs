@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **CHANGED** (endpoint): `AddressCheck` has a third member, `retries_per_second` (`u24`, 100,000 by
+  default, in the bits that were spare), so the rate of Retry packets can change while endpoints run. **With
+  `Config.address_check` the rate is the value's and no longer `Config.retries_per_second`**: who set that beside a shared
+  value says it in the value now, or gets the default of 100,000. Without `address_check` nothing changes
+  (`Config.retries_per_second` above 16,777,215 counts as that, which no endpoint reaches).
+
 - **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests only, from the mutation run over this week's changes (a spurious
   loss taken back, the memory of used tokens, the stream table): a Handshake acknowledgement says nothing of 1-RTT
   packets given up, the packet threshold grows by the distance to the largest acknowledged before the late packet's

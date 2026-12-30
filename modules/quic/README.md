@@ -74,12 +74,14 @@ while (e.next(now)) |h| {
 - **Many clients at once.** Up to 1,000 handshakes come in at once, or half of the places in `max_connections` that finished ones leave; then a
   client proves its address with a Retry first; from 4,000 on nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
 - **Forged addresses.** Before a client has shown that it receives at its address, at most three times what came from there goes there (RFC 9000). For less set
-  `unproved_factor` to 2 or 1, and `retry_from.handshakes` to 0 to have every new client prove its address first, for a round trip. Both can be changed while endpoints run:
+  `unproved_factor` to 2 or 1, and `retry_from.handshakes` to 0 to have every new client prove its address first, for a round trip. Both can be changed while endpoints run, and with them
+  `retries_per_second`, how many Retry packets an endpoint sends (100,000; lower it where a flood of forged first packets should not have the endpoint's time):
 
   ```zig
   var check: quic.endpoint.AddressCheck.Shared = .init(.{}); // Config: .address_check = &check
   check.store(.{ .retry_from = 0, .unproved_factor = 1 }, .monotonic); // any thread; for clients that come from now on
   ```
+  With `address_check` the three are those of the value, not of `Config`: a member left out of a `store` is its default.
 - **Memory of all connections.** Each is bounded, by some megabytes; for all together set `Config.ceiling = .{ .octets = … }`. A connection may then hold an eighth of what is free, and
   from half of the ceiling on no more octets to send than can go soon; with next to nothing free new clients are refused. Closed is only who sent octets that nobody reads. `Stats.memory_held` says where it stands. An idle connection needs its state
   and 16 KiB laid aside: see SPEC, "The ceiling", for how many have a place, what is not counted and what is not promised.

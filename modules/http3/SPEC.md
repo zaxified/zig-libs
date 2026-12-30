@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (1788/1887, 98 eq) · src c205759aa4c01fc1
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (1800/1899, 98 eq) · src 7b0fc0c176bc8890
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -526,7 +526,7 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 | What it does | Bound (default) | At the bound |
 |---|---|---|
 | many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
-| an address it does not have | `address_check`: at most three octets for one until the address is proved, or one for one, headers counted; from 1000 handshakes under way at a worker on, or always, a Retry first (`quic` SPEC, "Paths" and "Bounds") | nothing more is sent |
+| an address it does not have | `address_check`: at most three octets for one until the address is proved, or one for one, headers counted; from 1000 handshakes under way at a worker on, or always, a Retry first (`quic` SPEC, "Paths" and "Bounds"); `address_check.retries_per_second` Retry packets a worker, 100,000, which is more than it gets done | nothing more is sent; past the rate of Retries no answer, and the client sends its first packet again |
 | a connection it keeps with PINGs and does not use | `http.request_idle_timeout`, off | drained |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
@@ -645,6 +645,17 @@ proved ones, or anybody can use up the share of somebody else by writing that ad
 was sent to. A token of an earlier visit is no proof. Whoever saw it can send it for a day, as often as they like and with a forged
 sender, and for IPv6 it is good for the whole /64; `quic` lets such a client off a Retry under load and keeps the limit against
 amplification for it. So a gate that wants a proof gets a round trip from every client, also from one that was there before.
+
+**Unless the server remembers which tokens were shown** (`Options.remembered_tokens`, 0 by default; `quic` SPEC, *Tokens*). Then the first use of a token
+is a proof as well (`Incoming.validated` is `.fresh_token`): nobody can have copied it from an earlier packet. The limit against amplification is lifted from the
+first packet on, so a first flight of more than three datagrams does not wait, `admit` has `proved` true, and `Admission.proved` is not called. It proves less than
+a Retry does: the client was at this host within the day, where the host is the IPv4 address or the /64 of the IPv6 address, and the port is what the packet says. A
+gate counts such clients of IPv6 by their /64. And it is taken whatever `address_check` says: with `retry_from` 0 and a factor of 1, "no address ever gets more octets than
+came in its name" has one exception then, a client that kept a token unused and writes the address it had on a packet after it has left, once for each token (RFC 9000
+section 8.1.3 accepts that for the lifetime of a token; who does not leaves the option 0). The engine makes one table at `init` for all workers (`quic.endpoint.UsedTokens`, 16 to 32 octets for each client
+that comes back within a day, outside `max_memory`) and draws its 24-bit name anew, so a token of before a restart or of another process is no first use here
+(→ `quic`'s backlog, "at another host"). A second use, on whichever worker, and a token whose bucket is full spare the Retry and prove nothing, as without the table.
+`transport.fresh_tokens` counts the first uses.
 
 **One client may be asked about several times.** What waits for a verdict is found again by its next datagram; what was refused,
 sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
@@ -1206,6 +1217,12 @@ over a kernel's QUIC sockets has to answer these.
   35 killed, 11 equivalent or unobservable, 0 open. Equivalent: cost only (a look more, the capacity of a buffer: five
   places), and conditions that another one covers (four). Unobservable: a race of a request with `deinit`, and a wipe
   that safe builds overwrite anyway.
+- **Mutation 2026-12-30, the server's remembered tokens and rate of Retries (12 mutants in `user_engine`,
+  ReleaseSafe):** 12 killed, 0 open. What `admit` hears of a first use (only a Retry proves; any token proves), the table
+  (never made, not handed to the endpoints, left behind by `deinit` and by an `init` that fails after it, which the
+  allocator tells; a name that is not drawn anew, which a restart with the same host key shows; room for one token),
+  the rate at `init` and in `setAddressCheck` (the default; cut to 24 bits, where 2^24 is none), and the count of first
+  uses left out of the figures. Two of them came from the review of the change, with their tests.
 - **Mutation 2026-12-30, delta of the week's changes (103 mutants: the client and a change of network in
   `client_watch`, `client_engine`, `client_pool`, `client`; the count of a connection's octets in two parts in
   `user_engine` and `server`; the block of a head and the small field section in `session`; the ICMP cause in
@@ -1248,11 +1265,6 @@ over a kernel's QUIC sockets has to answer these.
   copy out. The shares are a profile's, so upper bounds. No defect and no gap against a reference: speed alone
   decides. Size: M (the order of what is staged and what is written at once, backpressure when the transport takes
   only part).
-- **The server has no option for `quic`'s `Config.used_tokens`** (2026-12-29): with it the first use of a token of an
-  earlier visit proves the client's address, so a first flight of more than three datagrams (a long chain, post-quantum
-  keys) does not wait a round trip. Needs the table made once for all workers of `serve`, a size in the options, and a
-  word on `Admission.Client.proved`, which today means "back from a Retry, address and port": a fresh token proves the
-  host, for IPv6 the /64. Size: S.
 
 - **Test `serve_memory_test` "max_memory: what a closed upload held is free although its handler has not returned …"
   failed once** (2026-12-30, line 438: after its five seconds either nobody was closed for memory or more was held
@@ -1295,8 +1307,6 @@ over a kernel's QUIC sockets has to answer these.
   earlier visit proves nothing" failed (only the crash on its failure was repaired); three honest uploads of three were lost,
   none closed for memory, beside 1,223 clients at `max_memory` 64 MiB (before the repair of a late worker, not run since).
   Size: S each, when one comes back.
-- **The server has no option for `quic`'s `retries_per_second`** (2026-12-28; 100,000 a second for each worker): who wants fewer
-  Retry packets sent to forged addresses cannot say so. It would stand in `AddressCheck`. Size: S.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are

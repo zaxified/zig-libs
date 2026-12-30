@@ -220,6 +220,7 @@ pub const Stats = struct {
     established: u64 = 0,
     token_clients: u64 = 0,
     retry_clients: u64 = 0,
+    fresh_tokens: u64 = 0,
     refusals: u64 = 0,
     retries: u64 = 0,
     resets: u64 = 0,
@@ -234,7 +235,7 @@ pub const Stats = struct {
 /// The members of `Stats` that are summed from connections, those copied from the endpoint, and those of the first to which
 /// the endpoint adds its own.
 const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" } ++ of_both;
-const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "retry_clients", "refusals", "retries", "resets", "bad_tokens", "dropped_full", "memory_held", "memory_refused", "memory_closed" };
+const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "retry_clients", "fresh_tokens", "refusals", "retries", "resets", "bad_tokens", "dropped_full", "memory_held", "memory_refused", "memory_closed" };
 const of_both = [_][]const u8{ "unproved_octets_received", "unproved_octets_sent" };
 
 /// What the workers of a group have in common.

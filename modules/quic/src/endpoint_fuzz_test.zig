@@ -364,7 +364,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     if (server.ceiling) |x| if (x.octets == std.math.maxInt(u64)) mark(.ceiling_without_end);
     const checked = src.index(4) == 0;
     if (checked) {
-        r.address_check.store(.{ .retry_from = server.retry_from.handshakes, .unproved_factor = server.unproved_factor }, .monotonic);
+        // The rate of Retries is the value's then: the one drawn above, or it would never be low with a shared value.
+        r.address_check.store(.{ .retry_from = server.retry_from.handshakes, .unproved_factor = server.unproved_factor, .retries_per_second = @intCast(server.retries_per_second) }, .monotonic);
         server.address_check = &r.address_check;
     }
     if (src.index(4) == 0) {
@@ -418,6 +419,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                     .retry_from = if (src.index(2) == 0) @intCast(src.index(8)) else std.math.maxInt(u32),
                     // Out of its range too.
                     .unproved_factor = src.value(u8),
+                    .retries_per_second = @intCast(server.retries_per_second),
                 }, .monotonic);
                 mark(.check_changed);
             },

@@ -160,6 +160,7 @@ fn optionsHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
                     else => g.setAddressCheck(.{
                         .retry_from = src.value(u32),
                         .unproved_factor = src.value(u8),
+                        .retries_per_second = src.value(u24),
                     }),
                 }
                 _ = g.stats(src.index(g.workers.len));
@@ -412,7 +413,7 @@ fn callsHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
                     // Not the same task again before it has run.
                     posted[i].waiting = middle.post(i, &posted[i].task);
                 },
-                else => middle.setAddressCheck(.{ .retry_from = src.value(u32), .unproved_factor = src.value(u8) }),
+                else => middle.setAddressCheck(.{ .retry_from = src.value(u32), .unproved_factor = src.value(u8), .retries_per_second = src.value(u24) }),
             }
             for (0..src.valueRangeAtMost(u8, 0, 4)) |_| {
                 for (0..workers) |k| if (!left[k]) {

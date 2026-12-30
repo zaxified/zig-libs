@@ -77,7 +77,7 @@ For any thread:
 | `Link.wake()` | the connection gets a turn. No lock, no allocation; a system call only if the worker sleeps. Copy the `Link` in `open`; it may be used until `Group.deinit`, also when its connection is no more |
 | `quicio.Link.wakeOpaque` | the same as a callback with a context |
 | `Group.post(worker, task)` | runs a function on a worker's thread; false: not taken, and yours to free |
-| `Group.setAddressCheck(check)`, `addressCheck()` | for clients that come from now on: from how many handshakes under way a Retry is sent, and how much goes to an address before it is proved (`quic.endpoint.AddressCheck`) |
+| `Group.setAddressCheck(check)`, `addressCheck()` | for clients that come from now on: from how many handshakes under way a Retry is sent, how much goes to an address before it is proved, and how many Retry packets a worker sends in a second (`quic.endpoint.AddressCheck`; all three are stored, one left out is its default) |
 | `Group.stop`, `draining`, `now`, `stats`, `address` | |
 
 A worker number that is not below `apps.len` is a mistake of the program and

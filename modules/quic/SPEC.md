@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3153/3280, 127 eq) · src ec63d0e552b5cb7c
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (3157/3284, 127 eq) · src 3a458568bb82dfc9
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1199,8 +1199,8 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
 | — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
 
-**What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`) that endpoints of all threads share and
-its owner may store anew at any time. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
+**What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`, and since 2026-12-30 `retries_per_second` in 24 bits: one word of 64, so one atomic load) that endpoints of all threads share and
+its owner may store anew at any time. With it the three are the value's and not the configuration's, so a `store` that leaves one out sets its default. The rate of Retries is each endpoint's own, read with the value: a lower one holds from the next datagram on. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
 `retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
 Retry (its host was proved within the day), and has the limit of 1 all the same, unless the server remembers which tokens were shown
 (`Config.used_tokens`) and this one is shown for the first time: then its address is proved (→ *Tokens*).
@@ -1437,6 +1437,11 @@ from path to path (which connection ID goes where, what recovery begins anew, wh
   number of ours used on the path before is not the one of the path in use (200).
 - *Timing only (4):* a `writable` that comes earlier to a stream which has room (325, 355, 359); a clock that the next call
   advances, while recovery reckons from when packets were sent (226).
+
+**Mutation 2026-12-30, the rate of Retries in the shared address check (4 mutants, ReleaseSafe):** 4 killed, 0 open.
+The value an endpoint builds from its configuration (the default in place of the configured rate; cut to 24 bits in
+place of bounded by them: 2^24 would be none) and the rate `retryTo` reads (the configuration's beside a shared value;
+a constant).
 
 **Mutation 2026-12-30, delta of the week's changes (143 mutants in three runs: the heap of streams that are ready,
 the memory of packets given up and a spurious loss taken back, the memory of used tokens with the address a fresh
