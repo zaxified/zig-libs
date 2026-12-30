@@ -6,11 +6,11 @@
 
 **Scope:** parity — RFC 8439 ChaCha20-Poly1305 as shipped by OpenSSL 4.0, plus what `std`, libsodium, Go `x/crypto` and RustCrypto add around it: XChaCha20-Poly1305 and the XChaCha20 stream, HChaCha20, the 8/12-round variants and the original 64-bit-nonce ChaCha (surveyed 2026-09-30; new releases re-read 2026-12-25, gaps closed 2026-10-13); libsodium's legacy pre-RFC AEAD and `secretstream` are out of scope
 
-**Audit:** review 2026-09-02 · mutation 2026-12-25 (299/314, 15 eq) · src 27c5aba8913a3cfd
+**Audit:** review 2026-09-02 · mutation 2026-12-30 (309/326, 17 eq) · src ddde37ba3005f223
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, _A_APOLY_FUZZ) · ct 2026-10-13 (ctgrind, re-checked after the variants and the u64-lane pass: counts unchanged, new `xaead` target for XChaCha20-Poly1305 and the 64-bit counter, digests updated) · panic 2026-10-30 (sweep + blind review: length asserts → checked panics, counterWouldWrap overflow-free, over-limit AEAD ciphertext refused before the MAC, aliasing documented; delta audit 11/12 + 1 call site reachable only above 256 GiB)
 
-**Performance:** ref 0.38–0.99× OpenSSL 3.5.5 EVP ChaCha20-Poly1305 · fastest 0.99–1.04× Go x/crypto v0.58.0 `chacha20poly1305` (1.03× at 64 B, 0.99× at 16 KiB, 1.02–1.04× at 1420/1424 B, where both run the same x/crypto assembly and the rest is this module's dead-stack burn and call; libsodium 1.0.18 and OpenSSL are slower than x/crypto on every row) (measured 2026-12-11, `bench-chachapoly -Djcc-safe`, 5 rounds, ratios by user-mode cycles, largest spread 18.4 % on OpenSSL enc_1424, 2.4 % on the Go pass)
+**Performance:** ref 0.40–0.99× OpenSSL 3.5.5 EVP ChaCha20-Poly1305 · fastest 0.99–1.07× Go x/crypto v0.58.0 `chacha20poly1305` (1.03× and 1.07× at 64 B, rows that move between 1.00 and 1.07× from process to process; 0.99–1.00× at 16 KiB; 0.99–1.00× at 1420/1424 B, where both run the same x/crypto assembly; libsodium 1.0.18 and OpenSSL are slower than x/crypto on every row) (measured 2026-12-30, `bench-chachapoly -Djcc-safe` in a cpuset shield, 5 rounds, ratios by user-mode cycles, largest spread 2.0 % on the OpenSSL pass, 0.7 % on the Go pass)
 
 **Known defects:** none recorded
 
@@ -26,12 +26,12 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
 | [openssl/openssl](https://github.com/openssl/openssl) — **reference** (RFC 8439 AEAD) | C | Apache-2.0 | 30.9k | openssl-4.0.3 (2026-09-29) | ChaCha20-Poly1305 and bare ChaCha20 with SIMD/asm; no XChaCha20 *(inferred)*. README measures ~1852 MB/s (AVX2, 8 KiB) for OpenSSL's ChaCha20 against this module's 1406 MB/s full AEAD on the same class of machine — parity is not claimed. |
-| [golang/crypto](https://github.com/golang/crypto) `chacha20poly1305` — **fastest** (measured against v0.58.0, `tools/go_bench`) | Go | BSD-3-Clause (LICENSE read) | 3.4k | pushed 2026-09-29 | `New` (12-byte nonce) and `NewX` (XChaCha20-Poly1305, 24-byte nonce); amd64 AVX2 assembly that stitches ChaCha20 and Poly1305 into one pass. Faster than OpenSSL 3.5.5 and libsodium 1.0.18 on every measured row; 1.02–1.04× ahead of this module at 1420/1424 B (the card's Performance line; both run x/crypto's stitched assembly there). |
+| [golang/crypto](https://github.com/golang/crypto) `chacha20poly1305` — **fastest** (measured against v0.58.0, `tools/go_bench`) | Go | BSD-3-Clause (LICENSE read) | 3.4k | pushed 2026-09-29 | `New` (12-byte nonce) and `NewX` (XChaCha20-Poly1305, 24-byte nonce); amd64 AVX2 assembly that stitches ChaCha20 and Poly1305 into one pass. Faster than OpenSSL 3.5.5 and libsodium 1.0.18 on every measured row; level with this module at 1420/1424 B since 2026-12-30 (0.99–1.00×, the card's Performance line; both run x/crypto's stitched assembly there) and up to 1.07× ahead at 64 B. |
 | [RustCrypto/AEADs](https://github.com/RustCrypto/AEADs) `chacha20poly1305` | Rust | Apache-2.0 OR MIT | 965 | pushed 2026-09-14 (crate 0.11.0 at main) | `ChaCha20Poly1305` and `XChaCha20Poly1305`, detached in-place API; AVX2/NEON backends *(inferred)*. |
 | [jedisct1/libsodium](https://github.com/jedisct1/libsodium) | C | ISC (LICENSE read) | 14.0k | 1.0.23 | IETF ChaCha20-Poly1305 and XChaCha20-Poly1305 (the latter is what most libsodium-style protocols use) plus the old 64-bit-nonce construction and the secretstream. |
 | Zig `std.crypto.aead.chacha_poly` / `stream.chacha` | Zig | MIT | — | Zig 0.16.0 | `ChaCha20Poly1305`, `XChaCha20Poly1305`, and the 8-round `ChaCha8Poly1305`/`XChaCha8Poly1305` (checked in 0.16.0's `lib/std/crypto/chacha20.zig`). Byte-identical to this module; at the default baseline x86-64 target it is 2.5–3.3× slower per the README. |
 
-**Where we are ahead:** 1.6× (keystream), 3.3× (fused xor), 2.7× (MAC) and 2.8× (full AEAD, 8 KiB) over `std` at the baseline x86-64 target, byte-exact to it at every tested length; the short AEAD (message + AD ≤ 192 B) has its own two-/four-block engine; three test-witnessed routing thresholds; faster than or level with OpenSSL 3.5.5 and libsodium 1.0.18 on every measured row (the card's Performance line); the fastest ChaCha20-Poly1305 that is pure Zig (README figures, one host). **Where we are behind:** Go `x/crypto` v0.58.0 by 1.02–1.04× at 1420/1424 B (WireGuard's packet size) although both run x/crypto's stitched AVX2 assembly there (the difference is this module's 1 KiB dead-stack burn per call, which x/crypto does not do, and the call); the Zig build of AVX-512 is unmeasured; no arm64/NEON lane path. Not taken, deliberately: libsodium's pre-RFC `crypto_aead_chacha20poly1305` and `crypto_secretstream_xchacha20poly1305` (reasons in *What is deliberately not done*).
+**Where we are ahead:** 1.6× (keystream), 3.3× (fused xor), 2.7× (MAC) and 2.8× (full AEAD, 8 KiB) over `std` at the baseline x86-64 target, byte-exact to it at every tested length; the short AEAD (message + AD ≤ 192 B) has its own two-/four-block engine; three test-witnessed routing thresholds; faster than or level with OpenSSL 3.5.5 and libsodium 1.0.18 on every measured row (the card's Performance line); the fastest ChaCha20-Poly1305 that is pure Zig (README figures, one host). **Where we are behind:** Go `x/crypto` v0.58.0 at 64 B, by 1.00–1.07× depending on the process (the short engine; at 1420/1424 B, WireGuard's packet size, the module is level since 2026-12-30, with the stack it wrote still cleared on every call, which x/crypto does not do); the Zig build of AVX-512 is unmeasured; no arm64/NEON lane path. Not taken, deliberately: libsodium's pre-RFC `crypto_aead_chacha20poly1305` and `crypto_secretstream_xchacha20poly1305` (reasons in *What is deliberately not done*).
 ## What this module is
 
 A performance-specialized ChaCha20 stream cipher + ChaCha20-Poly1305 AEAD,
@@ -228,7 +228,8 @@ Each of these was measured when it was made; the dead ends are in *What is delib
 
 - **ChaCha20 8-block group:** the 8×8 transpose is register shuffles (`transpose8`), not scalar inserts; `noReassoc` (an empty-asm barrier, LLVM/x86 only) stops LLVM rewriting `rotl(x ^ y, 16|8)` into two `vpshufb`; `chachaCore` is inlined so its 16 vectors do not round-trip through memory; on AVX2 `fourRounds` issues one operation of all four quarter rounds, then the next (the baseline target keeps the eight separate calls).
 - **Poly1305 lane engine:** the accumulator stays in `@Vector(L, u64)` across the lane loop; the message limbs come from 64-bit words (`loadBlocks64`, which lands blocks in the order `laneBlock` maps, and the fold table follows it); `opaque64` keeps the `& 0xffffffff` mask behind an empty-asm barrier so the backend still selects `vpmuludq` instead of emulating 64×64 multiplies; the power table `r^2..r^8` is built by doubling (3 dependent multiplies, not 7), in registers, with one carry pass per product.
-- **1420/1424 B against Go x/crypto (O10, 2026-12-11):** 1.02–1.04× (the card's line; it read 1.07–1.09× on 2026-11-08, and the same host gave 1.025–1.036× on 2026-12-11 BEFORE this change, so most of that gap had already closed with the toolchain). On the x/crypto path (`bench-chachapoly -Djcc-safe -- 142`, 3–7 rounds): the 1536 B burn as it was 1.025–1.036×; the burn cut to 1 KiB (`xcrypto_burn`, what the stack probe allows with a 224–304 B margin) 1.002–1.021× and 1.013–1.026× (7 rounds); the same 1 KiB through 32-byte `vmovdqu` stores in asm instead of `rep stosb` 1.011–1.023× (7 rounds, 0.3 % from `rep stosb`: not kept); no burn at all, as a bound only, 1.002–1.020×. So the burn is about 1 % of a 1420-byte call and the rest is inside the run-to-run spread: ≤ 1.0× is not reachable through the burn. The call chain and the per-call state setup (`xcryptoState`, its `secureZero`) are each below the noise on this host. 16 KiB is at the card's figure.
+- **1420/1424 B against Go x/crypto (O10, 2026-12-11):** 1.02–1.04× (the card's line then; it read 1.07–1.09× on 2026-11-08, and the same host gave 1.025–1.036× on 2026-12-11 BEFORE this change, so most of that gap had already closed with the toolchain). On the x/crypto path (`bench-chachapoly -Djcc-safe -- 142`, 3–7 rounds): the 1536 B burn as it was 1.025–1.036×; the burn cut to 1 KiB (`xcrypto_burn`, what the stack probe allows with a 224–304 B margin) 1.002–1.021× and 1.013–1.026× (7 rounds); the same 1 KiB through 32-byte `vmovdqu` stores in asm instead of `rep stosb` 1.011–1.023× (7 rounds, 0.3 % from `rep stosb`: not kept); no burn at all, as a bound only, 1.002–1.020×. So the burn is about 1 % of a 1420-byte call and the rest is inside the run-to-run spread: ≤ 1.0× is not reachable through the burn. The call chain and the per-call state setup (`xcryptoState`, its `secureZero`) are each below the noise on this host. 16 KiB is at the card's figure.
+- **1420/1424 B against Go x/crypto, the call and the clearing (2026-12-30):** 0.99–1.00× (two runs of the whole bench in a cpuset shield, 5 rounds each: seal 0.994/0.990 and 0.993/0.991, open 1.000/0.992 and 0.998/0.992; the build before it, same host and day, seal 1.026/1.023 and open 1.033/1.025, and 1.022/1.020 and 1.030/1.023 in a run of these four rows alone). A `perf` profile of the 1420-byte seal put the assembly body at the same cost on both sides and this module's part around it at 5.1 % of a call against Go's 2.7 %: the 1 KiB burn 2.1 % (nine tenths of it on `rep stos`), the assembly entry 1.1 % (half of its samples on the stores after its 16-byte loads of an argument block written with 8-byte stores: store-forwarding stalls), `xcryptoSeal` 0.5 % (a 64-byte state built and wiped), the body frame 0.3 %. All four went: see *The call and the stack* below. The entry's 17 stores are what is left of the burn. The 2026-12-11 bound ("no burn at all" 1.002–1.020×) removed the burn alone and left the entry's copy and the state, which is why it did not reach 1.0. The 64 B rows run the short engine and not this code. They moved between 1.00 and 1.07× from process to process on that day, before the change and after it: the same binary gave open 1.010 in one run and 1.071 in the next, each with a spread under 0.5 % inside the run, which points at where a process's stack and buffers land and not at the code (not followed further). A first shape of the entry points, which decided the burn's kind before the body instead of after it, was dropped for one that leaves the short path's code as it was.
 - **Dead-stack burn:** `rep stosb` on x86-64 LLVM builds, 16-byte volatile vector stores elsewhere (`burnStack`); the short AEAD has its own 1 KiB burn (`aead_short_burn`).
 
 ## The x/crypto amd64 engine
@@ -249,17 +250,36 @@ x/crypto's. Past 4 KiB the Zig wide path is as fast or faster, so the window sto
 **How it is built.** `tools/xcrypto_asm.py` (the recipe, kept) translates Go's Plan 9
 syntax to AT&T: register names, `CMP` operand order (Plan 9 writes it in Intel order),
 the 3-operand shifts as `shld`/`shrd`, `DATA`/`GLOBL` as 32-byte-aligned `.rodata`,
-labels per function. It adds a System V entry per function that saves the six
-callee-saved registers (Go's ABI0 has none), builds the frame the body expects
-(locals, then Go's argument block where `name+N(FP)` points; `ARGS_AT` = 328) and
-calls the body. Four exact-text patches, each asserted to match once: the tag read
-(open) and written (seal) through a tag pointer — our API keeps `c` and `tag` apart,
-Go has the tag after the message — and the two tails that touched up to 15 bytes past
-the message, open's 16-byte load ("padded with the MAC") and seal's 16-byte store,
-now gathered and scattered byte by byte through the frame. The text is the body of
+labels per function. It adds a System V entry per function,
+`(dst, src, len, ad, ad_len, tag, key, nonce)`, that saves the six callee-saved
+registers (Go's ABI0 has none), stores the arguments into the frame the body expects
+(locals, then Go's argument block where `name+N(FP)` points; `ARGS_AT` = 328), calls
+the body and then clears the stack (below). Five exact-text patches, each asserted to
+match as often as it says: the tag read (open) and written (seal) through a tag
+pointer — our API keeps `c` and `tag` apart, Go has the tag after the message — the
+two tails that touched up to 15 bytes past the message, open's 16-byte load ("padded
+with the MAC") and seal's 16-byte store, now gathered and scattered byte by byte
+through the frame, and (twice, 2026-12-30) the three loads of the key state: Go's body
+takes a 16-word ChaCha20 state and loads rows 1 to 3 of it; ours loads rows 1 and 2
+from the caller's 32-byte key and row 3 (counter 0, the nonce) from 16 bytes the entry
+builds in the argument block, so the key is never copied. The text is the body of
 one exported naked function's inline assembly (`xcryptoBlob`): as module-level asm it
 broke `-femit-asm`/`-Djcc-safe` builds, which print Intel syntax and so parsed it in
 the wrong dialect.
+
+**The call and the stack (2026-12-30).** `ChaCha20Poly1305`'s four entry points call the
+engine from their own frame (`sealFrom`/`openFrom`), with no body frame between and no
+burn after: before it returns, the entry writes zeros over every byte of stack the
+call wrote. That is its 536-byte frame (the body's locals, the argument block, the
+saved registers) and the two return addresses below it, 17 aligned 32-byte stores from
+32 below the body's frame pointer: one run of 544 zero bytes with nothing of the call
+below it, which is what a burn by the entry point would leave. The recipe asserts what
+this rests on (each body sets `%rbp` once, pushes nothing, returns in one place).
+Until then the chain was entry point, body, `xcryptoSeal`/`xcryptoOpen` (a 64-byte
+state built and wiped per call, a 112-byte argument block), the assembly entry (which
+copied that block with seven 16-byte loads of 8-byte stores, a store-forwarding stall
+each), and a 1 KiB `rep stosb` burn at the end. Under `XChaCha20Poly1305` the engine
+is still reached through the body, inside that entry point's own 4 KiB burn.
 
 **Aliasing and limits.** The engine takes a call only when the output equals the
 input or is apart from it, and is apart from the AD (x/crypto's rules: Go panics
@@ -277,8 +297,12 @@ their lengths fall in the window. ctgrind (`aead`, `xaead`, 1024 B through the e
 both entries present in the harness binaries): no context inside the assembly; the
 in-file count is 6: the four short-engine tag-verdict branches in `openImpl`
 plus `xcryptoOpen`'s verdict branch for an accepted and a rejected tag (the verdict is
-public). Dead stack: `stackprobe2_test.zig` measures the engine's frames without the burn and goes
-red when they outgrow `xcrypto_burn` = 1 KiB (4 KiB for the Zig wide path). The by-value
+public). Dead stack: `stackprobe2_test.zig` requires after an engine call a run of zeros of at
+least `xcrypto_cleared` = 544 B that starts under the entry point's frame and ends at the deepest
+byte the call wrote, no other byte below its top, and none of the five secrets (the key, its
+duplicated halves, the Poly1305 key, the first keystream block) anywhere in the window;
+`stackprobe_test.zig` requires a run of 512 zero bytes with nothing below it, and none of its
+needles, after the by-value entry points. The by-value
 `encrypt`/`decrypt` wipe their own key copy (un-inlined, `decrypt` otherwise kept one above
 the burn, which the probe found).
 
@@ -392,7 +416,7 @@ below it (`burnStack`), the size chosen by the same PUBLIC length test the body 
 | cipher, std's short path (`short_path_burn`) | 2 KiB |
 | cipher and AEAD, wide engine (`wide_path_burn`) | 4 KiB (the deepest measured row, a 16 KiB TLS record, reaches about 3.4 KiB; the probe goes red when the margin runs out) |
 | AEAD, short engine (`aead_short_burn`) | 1 KiB |
-| AEAD, x/crypto engine (`xcrypto_burn`) | 1 KiB (was 1536 B until 2026-12-11: the unburned engine reaches 943-975 B below a burn that starts 143-255 B down, so 1 KiB leaves 224-304 B) |
+| AEAD, x/crypto engine | none since 2026-12-30: the engine is called from the entry point's own frame and clears the 544 B it wrote itself (`xcrypto_cleared`; see *The x/crypto amd64 engine*). It was a 1 KiB burn (1536 B until 2026-12-11) |
 
 The AEAD calls the cipher's body directly, so it burns once. The burn runs on every call, so
 its speed is the price; it is volatile 16-byte vector stores, or `rep stosb` on x86-64 LLVM
@@ -417,7 +441,9 @@ skipped by the test-only `skip_aead_burn` (with the burn on, the dirtied depth i
 burn's own end), at the largest short inputs (171+21 and 192+0), 64+0, 65+0, 100+16, 193+0,
 and at 1 KiB, 4 KiB and full TLS-record sizes (16385+5, 16640+5) for the wide engine, driving the pointer-keyed `encryptInto`/`decryptInto`, and asserts `body <= burn_top + burn_len`
 and that the entry frame (`burn_top`) is under 512 B, so the burn starts where the entry frame
-ends. A larger frame turns it red rather than printing. The margin is small on x86-64
+ends. For a call the x/crypto engine takes there is no burn to skip: both measurements see the
+run of zeros the engine left, and the test requires its length (`xcrypto_cleared`) and that it
+ends exactly at the deepest byte written. A larger frame turns it red rather than printing. The margin is small on x86-64
 (`-Dcpu=baseline` is the tightest short-engine case): the next stack growth in
 `sealImpl`/`openImpl` or the MAC will need the burn raised, which the test says.
 
@@ -510,6 +536,18 @@ ends. A larger frame turns it red rather than printing. The margin is small on x
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 - **Delta mutation 2026-12-25** (the arm64 ReleaseSmall size of `short_path_burn`): 1 mutant, the old 2 KiB in that build; killed by the dead-stack
   probe, 0 open. The AVX-512 size is computed from the frames and was not run: no machine with it here.
+- **Delta mutation 2026-12-30** (the x/crypto engine called from the entry points: `sealFrom`, `openFrom`,
+  `takesEngine`, `xcryptoOpen`): 12 mutants, 10 killed, 2 unobservable, 0 open. Eight die in the ReleaseSafe run
+  (the path witness skipped on either side, the refusal of a too long ciphertext skipped in `openFrom`, the three of
+  `takesEngine`, any verdict accepted, `m` not zeroed on a mismatch). The two that send the call through the body
+  instead give the same bytes and the same count of engine calls, and die in a ReleaseFast schemata build on
+  `stackprobe2_test.zig` (the run of zeros no longer ends at the deepest byte written), with the unmutated baseline
+  green in that build. Unobservable: `checkSameLen` skipped in `sealFrom` and in `openFrom`, a panic on a broken
+  contract, which needs a test in a child process (as the same check in the bodies). The assembly entry is not Zig
+  and took no switch; by hand, the lowest of its 17 clearing stores removed turns three probe tests red (8 and 24
+  bytes below the run of zeros), restored after. New tests: the refusal reached in the entry point, in the body
+  with the engine off and under XChaCha20-Poly1305 (`sweep_test.zig`), and the pointer-keyed twins and
+  XChaCha20-Poly1305 each reaching the engine once with the bytes of the Zig wide path (`xcrypto_test.zig`).
 
 ## Backlog / deferred
 
@@ -517,7 +555,7 @@ None open.
 
 ## Roadmap
 
-- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* Unmeasured levers for the 1420 B row: fewer ChaCha20 spills (about 183 `vmovdqa` per 8-block core), the L = 8 Poly1305 loop's spills (16 ymm registers for 10 accumulator halves plus the r/5r tables) and a carry chain split into two parallel halves (as OpenSSL's).
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal); narrowed 2026-12-30.* Unmeasured levers of the Zig wide engine: fewer ChaCha20 spills (about 183 `vmovdqa` per 8-block core), the L = 8 Poly1305 loop's spills (16 ymm registers for 10 accumulator halves plus the r/5r tables) and a carry chain split into two parallel halves (as OpenSSL's). They were listed for the 1420 B row, which on x86-64 with AVX2 runs the x/crypto engine and is level with it since 2026-12-30 (*Engine tuning decisions*); what they could still move is messages past 4 KiB there (0.99× x/crypto at 16 KiB) and a 1420 B packet on a target without the engine (arm64, x86-64 without AVX2), where nothing is measured against a foreign implementation.
 
 ## Anchoring
 

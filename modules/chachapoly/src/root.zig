@@ -1003,23 +1003,20 @@ inline fn burnAead(kind: AeadBurn) void {
     if (builtin.is_test and skip_aead_burn) return;
     switch (kind) {
         .short => burnStack(aead_short_burn),
-        .xcrypto => burnStack(xcrypto_burn),
         .wide => burnStack(wide_path_burn),
     }
 }
 
-/// Which engine a ChaCha20-Poly1305 call takes, decided again by the entry point
-/// from the same public lengths and buffer positions the body tests.
-pub const AeadBurn = enum { short, xcrypto, wide };
+/// Which of its own engines a ChaCha20-Poly1305 call takes, decided again by the
+/// entry point from the same public length the body tests: both run the body one
+/// frame down and burn the stack below the entry point. A call the x/crypto
+/// engine takes has no burn and is not one of these: the entry point makes it
+/// from its own frame (`sealFrom`/`openFrom`) and the engine clears the stack it
+/// wrote itself (`xcrypto_cleared`). Until 2026-12-30 a 1 KiB burn followed it,
+/// 1 to 2 % of a 1420-byte call.
+pub const AeadBurn = enum { short, wide };
 
 const aead_short_burn = 1024;
-/// The x/crypto engine's frames: its entry's 440-byte frame and six saved
-/// registers, the body's call, `xcryptoOpen`/`Seal`'s state and argument block,
-/// the body frame above them (`stackprobe2_test.zig` measures it and goes red when
-/// it outgrows this). Measured 2026-12-11 (ReleaseFast, AVX2): the unburned engine
-/// reaches 943 B (seal) / 975 B (open) below a burn that starts 143 / 255 B down,
-/// so 1 KiB leaves 224-304 B; it was 1536 B, about 1 % of a 1420-byte call (O10).
-pub const xcrypto_burn = 1024;
 
 /// Test-only (`void` outside a test build): skip `ChaCha20Poly1305`'s burn, so
 /// a probe can measure how deep the unburned body reaches. With the burn on,
@@ -1085,12 +1082,10 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
         const Cipher = ChaChaStream(rounds, .ietf);
         const Std = StdAeadOf(rounds);
 
-        /// The engine `encryptBody`/`decryptBody` take for these buffers, for the
-        /// burn size (the same tests, in the same order).
-        inline fn burnKind(out: []const u8, in: []const u8, ad: []const u8) AeadBurn {
-            if (in.len + ad.len <= delegateLimit(aead_short_max)) return .short;
-            if (xcrypto_engine and rounds == 20 and xcryptoTakes(out, in, ad)) return .xcrypto;
-            return .wide;
+        /// The engine `encryptBody`/`decryptBody` take for these lengths, for the
+        /// burn size (the body's test).
+        inline fn burnKind(in: []const u8, ad: []const u8) AeadBurn {
+            return if (in.len + ad.len <= delegateLimit(aead_short_max)) .short else .wide;
         }
 
         /// Encrypt `m` into `c` (panics unless `c.len == m.len`; `c` may be `m`
@@ -1102,14 +1097,31 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
             // above the burn, and the old stack probe found it).
             var kk = k;
             defer std.crypto.secureZero(u8, &kk);
-            defer burnAead(burnKind(c, m, ad));
-            encryptBody(c, tag, m, ad, npub, &kk);
+            sealFrom(c, tag, m, ad, npub, &kk);
         }
 
         /// `encrypt` with the key by pointer (the dead-stack-clean form).
         pub fn encryptInto(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) void {
-            defer burnAead(burnKind(c, m, ad));
+            sealFrom(c, tag, m, ad, npub, k);
+        }
+
+        /// What both entry points do, in the entry point's own frame: the x/crypto
+        /// engine is called from here (it clears the stack it wrote, see
+        /// `AeadBurn`); the other two run in the body and are burned after.
+        inline fn sealFrom(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) void {
+            if (takesEngine(c, m, ad)) {
+                checkSameLen(c.len, m.len);
+                note(&aead_path, .wide);
+                return xcryptoSeal(c, tag, m, ad, &npub, k);
+            }
+            defer burnAead(burnKind(m, ad));
             encryptBody(c, tag, m, ad, npub, k);
+        }
+
+        /// The call is the x/crypto engine's: the body's two tests in its order, the
+        /// length first, so a short call pays one compare for it.
+        inline fn takesEngine(out: []const u8, in: []const u8, ad: []const u8) bool {
+            return xcrypto_engine and rounds == 20 and in.len + ad.len > delegateLimit(aead_short_max) and xcryptoTakes(out, in, ad);
         }
 
         /// `encrypt`'s body, one frame down so `burnFor` reaches what it left.
@@ -1127,7 +1139,8 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
                 return if (m.len <= 64) sealImpl(1, c, tag, m, ad, npub, k) else sealImpl(2, c, tag, m, ad, npub, k);
             }
             note(&aead_path, .wide);
-            if (xcrypto_engine and rounds == 20 and xcryptoTakes(c, m, ad)) return xcryptoSeal(c, tag, m, ad, npub, k);
+            // Reached under XChaCha20-Poly1305 only: `sealFrom` takes these calls itself.
+            if (xcrypto_engine and rounds == 20 and xcryptoTakes(c, m, ad)) return xcryptoSeal(c, tag, m, ad, &npub, k);
             return sealImpl(0, c, tag, m, ad, npub, k);
         }
 
@@ -1165,13 +1178,24 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
         pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) AuthenticationError!void {
             var kk = k; // see `encrypt`
             defer std.crypto.secureZero(u8, &kk);
-            defer burnAead(burnKind(m, c, ad));
-            return decryptBody(m, c, tag, ad, npub, &kk);
+            return openFrom(m, c, tag, ad, npub, &kk);
         }
 
         /// `decrypt` with the key by pointer (the dead-stack-clean form).
         pub fn decryptInto(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) AuthenticationError!void {
-            defer burnAead(burnKind(m, c, ad));
+            return openFrom(m, c, tag, ad, npub, k);
+        }
+
+        /// `sealFrom` for the two decrypting entry points, with the body's refusal
+        /// of a ciphertext the block counter cannot cover.
+        inline fn openFrom(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) AuthenticationError!void {
+            if (takesEngine(m, c, ad)) {
+                checkSameLen(c.len, m.len);
+                note(&aead_path, .wide);
+                if (refuseTooLong(m, c.len)) return error.AuthenticationFailed;
+                return xcryptoOpen(m, c, &tag, ad, &npub, k);
+            }
+            defer burnAead(burnKind(c, ad));
             return decryptBody(m, c, tag, ad, npub, k);
         }
 
@@ -1189,7 +1213,8 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
             // authentic: refuse before the MAC (the keystream pass below would
             // `@panic` on it even after a valid tag).
             if (refuseTooLong(m, c.len)) return error.AuthenticationFailed;
-            if (xcrypto_engine and rounds == 20 and xcryptoTakes(m, c, ad)) return xcryptoOpen(m, c, tag, ad, npub, k);
+            // As in `encryptBody`: under XChaCha20-Poly1305 only.
+            if (xcrypto_engine and rounds == 20 and xcryptoTakes(m, c, ad)) return xcryptoOpen(m, c, &tag, ad, &npub, k);
             return openImpl(0, m, c, tag, ad, npub, k);
         }
 
@@ -1356,28 +1381,19 @@ comptime {
     if (xcrypto_engine) @export(&xcryptoBlob, .{ .name = "zl_chachapoly_xc_blob", .visibility = .hidden });
 }
 
-/// Go's argument frame for `func(dst []byte, key []uint32, src, ad []byte) bool`
-/// (slices as ptr/len/cap), the result byte at 96, and the tag pointer the
-/// translation added at 104 (`tools/xcrypto_asm.py`).
-const XcArgs = extern struct {
-    dst: [*]u8,
-    dst_len: usize,
-    dst_cap: usize,
-    key: [*]const u32,
-    key_len: usize = 16,
-    key_cap: usize = 16,
-    src: [*]const u8,
-    src_len: usize,
-    src_cap: usize,
-    ad: [*]const u8,
-    ad_len: usize,
-    ad_cap: usize,
-    ret: u64 = 0,
-    tag: [*]u8,
-};
+/// The engine's two entries (`tools/xcrypto_asm.py`). Each reads the key where the
+/// caller keeps it (no copy of it is made), builds the last row of the ChaCha20
+/// state from `nonce` in its own frame, and before it returns writes zeros over
+/// every byte of stack the call wrote: its frame of 536 bytes and the 16 below
+/// it. So a call made from an entry point's own frame leaves the dead stack as
+/// that entry point's burn would (`stackprobe2_test.zig` measures it). `Open`
+/// returns 1 when the tag matches; it has written the plaintext by then.
+extern fn zl_chachapoly_xc_chacha20Poly1305Open(dst: [*]u8, src: [*]const u8, len: usize, ad: [*]const u8, ad_len: usize, tag: *const [16]u8, key: *const [32]u8, nonce: *const [12]u8) callconv(.c) u32;
+extern fn zl_chachapoly_xc_chacha20Poly1305Seal(dst: [*]u8, src: [*]const u8, len: usize, ad: [*]const u8, ad_len: usize, tag: *[16]u8, key: *const [32]u8, nonce: *const [12]u8) callconv(.c) void;
 
-extern fn zl_chachapoly_xc_chacha20Poly1305Open(args: *XcArgs) callconv(.c) u32;
-extern fn zl_chachapoly_xc_chacha20Poly1305Seal(args: *XcArgs) callconv(.c) u32;
+/// The run of zeros the engine leaves where its frame was: 17 stores of 32 bytes
+/// (`WIPE` in `tools/xcrypto_asm.py`).
+pub const xcrypto_cleared = 544;
 
 /// Longest message the engine takes; past it the Zig wide path is as fast or faster.
 /// Measured 2026-11-08 (i7-7920HQ, perf stat cycles, min of 7 processes, empty AD,
@@ -1411,56 +1427,17 @@ fn xcryptoTakes(out: []const u8, in: []const u8, ad: []const u8) bool {
     return (o == i or apart(o, out.len, i, in.len)) and apart(o, out.len, d, ad.len);
 }
 
-/// ChaCha20 state for x/crypto: sigma, the key words, counter 0, the nonce words.
-fn xcryptoState(k: *const [32]u8, npub: [12]u8) [16]u32 {
-    var st: [16]u32 = undefined;
-    st[0..4].* = sigma;
-    for (0..8) |i| st[4 + i] = mem.readInt(u32, k[4 * i ..][0..4], .little);
-    st[12] = 0;
-    for (0..3) |i| st[13 + i] = mem.readInt(u32, npub[4 * i ..][0..4], .little);
-    return st;
-}
-
-noinline fn xcryptoSeal(c: []u8, tag: *[16]u8, m: []const u8, ad: []const u8, npub: [12]u8, k: *const [32]u8) void {
+/// The engine's seal. Inline: the frame it is called from holds addresses and
+/// lengths only, and the engine clears its own.
+inline fn xcryptoSeal(c: []u8, tag: *[16]u8, m: []const u8, ad: []const u8, npub: *const [12]u8, k: *const [32]u8) void {
     if (builtin.is_test) test_hooks.xcrypto_calls += 1;
-    var st = xcryptoState(k, npub);
-    defer std.crypto.secureZero(u32, &st);
-    var args: XcArgs = .{
-        .dst = c.ptr,
-        .dst_len = c.len,
-        .dst_cap = c.len,
-        .key = &st,
-        .src = m.ptr,
-        .src_len = m.len,
-        .src_cap = m.len,
-        .ad = ad.ptr,
-        .ad_len = ad.len,
-        .ad_cap = ad.len,
-        .tag = tag,
-    };
-    _ = zl_chachapoly_xc_chacha20Poly1305Seal(&args);
+    zl_chachapoly_xc_chacha20Poly1305Seal(c.ptr, m.ptr, m.len, ad.ptr, ad.len, tag, k, npub);
 }
 
 /// Writes the plaintext before the tag is known (as x/crypto); a mismatch zeroes `m`.
-noinline fn xcryptoOpen(m: []u8, c: []const u8, tag: [16]u8, ad: []const u8, npub: [12]u8, k: *const [32]u8) error{AuthenticationFailed}!void {
+inline fn xcryptoOpen(m: []u8, c: []const u8, tag: *const [16]u8, ad: []const u8, npub: *const [12]u8, k: *const [32]u8) error{AuthenticationFailed}!void {
     if (builtin.is_test) test_hooks.xcrypto_calls += 1;
-    var st = xcryptoState(k, npub);
-    defer std.crypto.secureZero(u32, &st);
-    var t = tag;
-    var args: XcArgs = .{
-        .dst = m.ptr,
-        .dst_len = m.len,
-        .dst_cap = m.len,
-        .key = &st,
-        .src = c.ptr,
-        .src_len = c.len,
-        .src_cap = c.len,
-        .ad = ad.ptr,
-        .ad_len = ad.len,
-        .ad_cap = ad.len,
-        .tag = &t,
-    };
-    if (zl_chachapoly_xc_chacha20Poly1305Open(&args) & 0xff != 1) {
+    if (zl_chachapoly_xc_chacha20Poly1305Open(m.ptr, c.ptr, c.len, ad.ptr, ad.len, tag, k, npub) != 1) {
         std.crypto.secureZero(u8, m);
         return error.AuthenticationFailed;
     }

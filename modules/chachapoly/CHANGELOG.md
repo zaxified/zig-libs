@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **Speed (bytes unchanged):** a ChaCha20-Poly1305 seal or open of 193 B to 4 KiB on x86-64 with
+  AVX2 is level with Go `x/crypto` v0.58.0 at 1420/1424 B (0.99–1.00×, was 1.02–1.03× on the same host and day):
+  the entry points call the x/crypto engine from their own frame, the engine takes its arguments in registers, reads
+  the key where the caller keeps it (no copy of it on the stack any more) and writes zeros over the 544 bytes of
+  stack it used before it returns, so the 1 KiB burn after it is gone. The stack probes require the same as before
+  (a run of zeros with nothing of the call below it, no secret anywhere in the window). **Removed:** the constant
+  `xcrypto_burn` (nothing in the collection read it); new `xcrypto_cleared`. `XChaCha20Poly1305` is unchanged in
+  what it clears (its own 4 KiB burn).
 - **2026-12-25** — Fix: builds for AVX-512 (`x86_64_v4`, `znver4`) reached 2256 octets under the 2 KiB clearing of
   the short path and 4176 under the 4 KiB of the wide one; they clear 3.5 and 6 KiB now. The numbers come from the
   frames in the disassembly, not from a measurement. Other builds are unchanged.

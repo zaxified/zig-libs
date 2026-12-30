@@ -104,9 +104,9 @@ one pass over 2 or 4 ChaCha blocks and authenticates with std's scalar Poly1305;
 a 64-byte seal went from 331 ns (std's AEAD, the previous path) to 176 ns, level
 with Go's `x/crypto/chacha20poly1305` (174 ns on the same host). A bare ChaCha run
 (or its post-group tail) of ≤ 64 bytes is still handed to `std.crypto.stream.chacha`.
-Measured against Go `x/crypto` v0.58.0 (`bench-chachapoly`): 64 B 1.03×,
-1420/1424 B (a WireGuard packet) 1.02–1.04× slower, 16 KiB 0.99×; against
-OpenSSL 3.5.5 0.38–0.99× (the figures are the card's Performance line in `SPEC.md`). Both branches are on lengths only, never on key
+Measured against Go `x/crypto` v0.58.0 (`bench-chachapoly`): 64 B 1.00–1.07×,
+1420/1424 B (a WireGuard packet) 0.99–1.00×, 16 KiB 0.99×; against
+OpenSSL 3.5.5 0.40–0.99× (the figures are the card's Performance line in `SPEC.md`). Both branches are on lengths only, never on key
 or plaintext; see `SPEC.md`.
 
 **The XOR is fused.** `ChaCha20.xor` used to stage the keystream into a stack
@@ -120,8 +120,9 @@ against unaligned loads and stored — no intermediate keystream bytes. `xor` we
 **One-pass stitched engine for mid-size packets.** On x86-64 ELF with AVX2, BMI2 and SSSE3,
 built through LLVM, ChaCha20-Poly1305 messages with `message + AD` above 192 B and up to
 4096 B run golang.org/x/crypto's amd64 assembly (ChaCha20 and a scalar Poly1305 interleaved in
-one loop; see Provenance and `SPEC.md`). Other lengths, the 8/12-round variants and other
-targets run this module's own engines.
+one loop; see Provenance and `SPEC.md`). It reads the key where the caller keeps it and
+writes zeros over the stack it used before it returns, so no burn follows the call. Other
+lengths, the 8/12-round variants and other targets run this module's own engines.
 
 ## Not provided
 

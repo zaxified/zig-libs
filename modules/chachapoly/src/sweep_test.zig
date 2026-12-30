@@ -48,6 +48,31 @@ test "decryptBody calls refuseTooLong before the MAC: a valid tag is still refus
     m = @splat(0xaa);
     try std.testing.expectError(error.AuthenticationFailed, A.decrypt(&m, &c, tag, "ad", nonce, key));
     for (m) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    // The refusal is written twice since 2026-12-30: where the entry point calls the
+    // x/crypto engine itself (the call above, in a build that has the engine) and in
+    // the body. The body's: the same message with the engine off, and under
+    // XChaCha20-Poly1305, which reaches every engine through the body.
+    root.force_no_xcrypto = true;
+    defer root.force_no_xcrypto = false;
+    m = @splat(0xaa);
+    try std.testing.expectError(error.AuthenticationFailed, A.decrypt(&m, &c, tag, "ad", nonce, key));
+    for (m) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    root.force_no_xcrypto = false;
+
+    const X = root.XChaCha20Poly1305;
+    const xnonce: [24]u8 = @splat(5);
+    root.test_hooks.force_refuse = false;
+    X.encrypt(&c, &tag, &pt, "ad", xnonce, key);
+    m = @splat(0xaa);
+    try X.decrypt(&m, &c, tag, "ad", xnonce, key);
+    try std.testing.expectEqualSlices(u8, &pt, &m);
+    root.test_hooks.force_refuse = true;
+    const calls = root.test_hooks.xcrypto_calls;
+    m = @splat(0xaa);
+    try std.testing.expectError(error.AuthenticationFailed, X.decrypt(&m, &c, tag, "ad", xnonce, key));
+    for (m) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(calls, root.test_hooks.xcrypto_calls); // refused before any engine ran
 }
 
 test "AEAD overlap: in place, m before c (decrypt) and c before m (encrypt) match the disjoint result (sweep REV-CP-2)" {
