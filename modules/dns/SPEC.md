@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go net resolver (reference) / c-ares / hickory-resolver / libunbound / dnspython / systemd-resolved / Node `dns` (surveyed 2026-11-15; parity -> core 2026-11-15 for the blocking-only API alone, core -> parity 2026-11-16: many lookups in flight through `std.Io` (`lookupIpMany`, `io.async` on the thread-safe `CachingResolver`), request coalescing and prefetch; what remains behind — in-line DNSSEC, IDNA — is in the Backlog or *What is deliberately not done* with its reason, see "Where we are behind")
 
-**Audit:** review 2026-09-12 · mutation 2026-12-30 (700/739, 39 eq) · src 2c119635f848a163
+**Audit:** review 2026-09-12 · mutation 2026-12-30 (701/740, 39 eq) · src d0a054329e8c55f5
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DNS_FUZZ); 2026-11-02 `dns-query-roundtrip` (random QueryOptions incl. DO/AD/CD and EDNS options → encode → decode equal, or the documented refusal; 200,000 driver runs clean, ReleaseSafe) · ct n/a — public DNS codec (keyword review, 2026-10-07); TSIG (2026-10-16): std HMAC, MAC compared with `timing_safe.eql`, secret frames burned (stack probe) · panic 2026-10-31 (sweep + blind review: `RequestTooLarge` for > 65535 B, TSIG length guards, spoofed/QR-clear/undecodable UDP replies dropped to the same deadline, DoH body ≤ 65535, owner-name sharing 17.8 → 0.85 MB on a pointer flood; delta audit 28/31 + 3 eq)
 
@@ -214,9 +214,13 @@ that the parallel A/AAAA copy shares under a mutex; a `CachingResolver` therefor
   query sent on it would cost a whole `timeout_ms` (review finding; the test counts the server's stateless resets to
   tell this from the replacement). The replacement covers every `NetworkFailed` on a kept connection, so a
   RESET_STREAM or a close by the server there sends the query a second time too. No keep-alive is sent:
-  holding a server's connection open for a caller that may never ask again is not ours to decide. The server's last
-  packets of a query stay unacknowledged until the next one (nobody drives the connection), so it repeats them a
-  few times into the socket; that costs it some datagrams and us nothing.
+  holding a server's connection open for a caller that may never ask again is not ours to decide. The reply is
+  acknowledged as the connection is put away (`quic.Connection.acknowledgeNow`, since 2026-12-30): QUIC lets the
+  acknowledgement of one packet wait for a delay, and with nobody to drive the connection it would never leave,
+  so the server repeated every reply but the first until the next query (test "a kept connection acknowledges the
+  reply as it is put away ..."; it counts the server's datagrams). What the server sends after that is still not
+  acknowledged until the next query: its answer to the STOP_SENDING of a reply it did not end, a session ticket
+  behind an early reply. It repeats those a few times into the socket; that costs it some datagrams and us nothing.
   A QUIC connection keeps the allocator it was made with, and `lookupIp` gives its two family queries the Resolver's
   allocator behind a lock for the time of the call. That lock therefore lives in the state (`State.locked`), and a
   connection that may be kept is always made with it: found by the test of `lookupIp` with `dot_reuse`, where the
@@ -583,6 +587,10 @@ route). Equivalent: `catchUp` before an early query (cost only: the ClientHello 
 query), and the `Stopped` of a write (`look` reports the STOP_SENDING before the next write, so `sound` returns
 first).
 
+**Delta mutation 2026-12-30, third** (the reply acknowledged with the query's last flush, one line of `doq.zig`),
+ReleaseSafe, schemata: 1 mutant (the call left out), killed by the test that counts the server's datagrams behind
+the second reply on a kept connection.
+
 ## Build options
 
 Consumer build options (CONVENTIONS §4.2), for a consumer that wants hop names over PTR and no DoH:
@@ -655,10 +663,11 @@ back (`io.recancel`) and the loaded copy stays.
 - **Zone transfer over QUIC** (2026-12-30; RFC 9250 §4.2, several replies on one stream): no caller; `exchange` returns
   one message, and a second one on the stream is `MalformedResponse` when it came with the first and unseen when it
   comes later. Size: S, once somebody needs AXFR at all.
-- **DoQ: a kept connection is not driven between two queries** (2026-12-30, review). The acknowledgement of the
-  server's last packets waits for the next query, so the server repeats them until its own timers give up. A caller
-  with an event loop could drive it; the blocking Resolver has nobody to. `quic` has no call that sends a due
-  acknowledgement at once, which would settle the common case in the same `flush`. Size: S in `quic`, S here.
+- **DoQ: a kept connection is not driven between two queries** (2026-12-30, review). The reply itself is acknowledged
+  at once now. What the server sends after it (RESET_STREAM in answer to our STOP_SENDING of a reply without an end,
+  a session ticket behind an early reply) waits for the next query, so the server repeats it until its own timers
+  give up. A caller with an event loop could drive it; the blocking Resolver has nobody to. Size: M (a thread of
+  the Resolver's, or a call the caller's loop makes).
 
 ## Roadmap
 
