@@ -5,6 +5,40 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **CHANGED** (connection), from the mutation run over `probe`, before any release had it: `probe` at
+  the label the connection moved from, while that move is not proved, is `error.SamePath` (before: it began a look
+  there, which was at the label of the path in use once the move failed or was abandoned). A look no longer makes the
+  endpoint build its rows of reset tokens anew: it changes none of them. Tests for the mutants that had survived,
+  among them the late answer of a look that left no path behind, the back-off of its questions, the server's
+  choice of the client's ID at the look's label, and `expectAnswer` asked twice, at a time after the connection's own, and with longer than
+  the idle timeout.
+- **2026-12-30** — **CHANGED** (connection), from the review of the two entries below, before any release had them:
+  `expectAnswer` is answered only by an acknowledgement of the PING or of something sent after the call (before: by any
+  packet of the peer, also one sent before or one that waited in a socket), and asks nothing during the handshake. A
+  `probe` that holds the server's only unused connection ID no longer blocks every `migrate` and `probe` elsewhere:
+  that call is `NoConnectionId` once and gives the look up. When the server retires all its IDs, the path to return to
+  gets a new one before a look does. An answer to the look before the last one no longer costs a glitch. The new
+  `Connection.answered` is for the module's own receive path.
+
+- **2026-12-30** — **ADDED** (connection): `Connection.probe(now, local)`, for a client that has two ways at once and
+  wants to know that the other one carries before it moves there (RFC 9000 §9.1). A PATH_CHALLENGE leaves from `local`
+  in a datagram of its own, under a connection ID of the server's that no packet went to, three times at the most,
+  while the path in use goes on untouched; the new `Notice.probed` says whether the server answered (`proved`) or
+  nobody did in three probe timeouts. A `migrate` to a label that was proved so is proved in the call and keeps no path
+  to go back to; one to a label that is still asked is a move as before, with the look's connection ID. New
+  `Connection.ProbeError` (`MigrateError` and `SamePath`). When no unused connection ID is left, a `migrate` or `probe`
+  elsewhere gives up the look that holds one and is `NoConnectionId` this once: the server gives another for it. **A
+  `switch` over `Notice` needs an arm for `probed`**; it comes only to who calls `probe`. `migrate` without `probe` is
+  unchanged.
+
+- **2026-12-30** — **ADDED** (connection): `Connection.expectAnswer(now, within)`, for an owner that has reason to
+  doubt that the peer is still reached (a client whose machine changed network under a connection that may not
+  move). A PING goes out with the next `transmit`, and if the peer acknowledges nothing sent after the call within
+  `within` nanoseconds, three probe timeouts at the least, the connection is over as `Closed.idle_timeout`; such an
+  acknowledgement answers, by whichever path it comes, and the idle timeout alone holds again. What the peer sent
+  before, or what waited in a socket, is no answer. Asked again before an answer, the earlier end stays; during the
+  handshake nothing is asked. Nothing changes for who does not call it.
+
 - **2026-12-30** — **CHANGED** (endpoint): `AddressCheck` has a third member, `retries_per_second` (`u24`, 100,000 by
   default, in the bits that were spare), so the rate of Retry packets can change while endpoints run. **With
   `Config.address_check` the rate is the value's and no longer `Config.retries_per_second`**: who set that beside a shared

@@ -2356,3 +2356,691 @@ test "migrate: a client that moves again and again, over a network that loses an
     // Every way a move can end was taken.
     try testing.expect(proved > 0 and failed > 0 and superseded > 0);
 }
+
+// ── looking before moving ───────────────────────────────────────────────────
+
+/// A network with no loss for every local address of the client.
+fn ways(d: *Duo, prng: *std.Random.DefaultPrng) !*Wire {
+    const w = try testing.allocator.create(Wire);
+    w.* = .{ .d = d, .rng = prng.random(), .alive = @splat(true), .loss = 0 };
+    return w;
+}
+
+fn close(w: *Wire) void {
+    w.deinit();
+    testing.allocator.destroy(w);
+}
+
+fn run(w: *Wire, ns: u64) !void {
+    const end = w.d.now + ns;
+    while (w.d.now < end) try w.step(end);
+}
+
+/// What the client said of its moves and looks until now.
+const Said = struct {
+    migrated: ?@FieldType(connection.Notice, "migrated") = null,
+    probed: ?@FieldType(connection.Notice, "probed") = null,
+    moves: u8 = 0,
+    looks: u8 = 0,
+
+    fn hear(x: *Said, c: *Connection) void {
+        while (c.notice()) |n| switch (n) {
+            .migrated => |m| {
+                x.migrated = m;
+                x.moves += 1;
+            },
+            .probed => |p| {
+                x.probed = p;
+                x.looks += 1;
+            },
+            else => {},
+        };
+    }
+};
+
+/// The look of `c`: its path, which no packet with data goes to.
+fn look(c: *const Connection) *const paths.Path {
+    const s = c.side_paths.?;
+    return &s.slots[s.probe.?].?;
+}
+
+test "probe: the server answers at another local address, and nothing of the path in use changes" {
+    var prng: std.Random.DefaultPrng = .init(1);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    const theirs = inUse(c);
+    const ours = inUse(s);
+    const window = c.recovery.current.congestion.window();
+
+    try c.probe(d.now, host(0));
+    try testing.expect(inUse(c) == theirs and c.path.local.eql(&home) and c.path.validated and c.notice() == null);
+    try testing.expect(look(c).theirs != theirs and c.validation.ends_at == null);
+    // The question leaves from there, alone in a datagram of full size, under an ID that nothing else went to.
+    const t = c.transmit(d.now, &d.out, 1).?;
+    try testing.expect(t.local.eql(&host(0)) and t.len >= paths.full_size);
+    const n = s.local_ids.len;
+    try testing.expectEqualSlices(u8, c.remote_ids.cidOf(look(c).theirs).?.slice(), d.out[1..][0..n]);
+    try testing.expect(!std.mem.eql(u8, c.remote_ids.cid().slice(), d.out[1..][0..n]));
+    d.arrive(host(0), d.out[0..t.len]);
+    // The server answers there and stays where it is.
+    try testing.expect(at(s, home) and inUse(s) == ours);
+
+    // A request goes the way everything goes meanwhile.
+    _ = try request(d, 3000);
+    var said: Said = .{};
+    try run(w, 500 * ms);
+    said.hear(c);
+    try testing.expect(said.looks == 1 and said.moves == 0);
+    try testing.expect(said.probed.?.proved and said.probed.?.local.eql(&host(0)));
+    try testing.expect(c.path.local.eql(&home) and inUse(c) == theirs and at(s, home) and inUse(s) == ours);
+    try testing.expectEqual(window, c.recovery.current.congestion.window());
+    try testing.expectEqual(@as(u64, 0), c.stats.paths_followed + s.stats.paths_followed);
+    const stream = (try s.acceptStream(.bidi)).?;
+    try testing.expectEqual(@as(usize, 3000), try read(s, stream));
+    // What was proved is kept, with its ID, and no timer runs for it.
+    try testing.expect(look(c).validated and !look(c).ask and c.probing.ends_at == null);
+    try testing.expectEqual(@as(usize, 0), w.linked[0] + w.linked[1]);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+}
+
+test "probe: a move to where the server answered is proved at once, with the connection ID of the look" {
+    var prng: std.Random.DefaultPrng = .init(2);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.probed.?.proved);
+    const id = look(c).theirs;
+    const before = inUse(c);
+
+    try c.migrate(d.now, host(0));
+    said.hear(c);
+    // No question, no wait, and nothing to go back to.
+    try testing.expect(said.moves == 1 and said.migrated.?.proved and said.migrated.?.local.eql(&host(0)));
+    try testing.expect(inUse(c) == id and c.path.local.eql(&host(0)) and c.path.validated);
+    try expectOnePath(c);
+    try testing.expect(c.remote_ids.cidOf(before) == null);
+    // §9.4: congestion and round trip begin anew all the same.
+    try testing.expectEqual(@as(u64, 1), c.stats.paths_followed);
+    // The server hears of it though the client has nothing to say: the ID given up is told from the new address.
+    try run(w, 500 * ms);
+    try testing.expect(at(s, host(0)) and s.path.validated);
+    _ = try request(d, 3000);
+    try run(w, 500 * ms);
+    const stream = (try s.acceptStream(.bidi)).?;
+    try testing.expectEqual(@as(usize, 3000), try read(s, stream));
+    said.hear(c);
+    try testing.expect(said.moves == 1 and said.looks == 1);
+    try testing.expectEqual(@as(usize, 0), w.linked[0] + w.linked[1]);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+}
+
+test "probe: when nobody answers there, it asks three times, says so, and gives the connection ID up" {
+    var prng: std.Random.DefaultPrng = .init(3);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    w.alive[Wire.index(host(0))] = false;
+    const start = d.now;
+    try c.probe(d.now, host(0));
+    const id = look(c).theirs;
+    var asked: u8 = 0;
+    var said: Said = .{};
+    while (c.probing.ends_at != null and d.now - start < 10_000 * ms) {
+        asked = @max(asked, look(c).asked);
+        // Nothing is told before the end.
+        said.hear(c);
+        try testing.expectEqual(@as(u8, 0), said.looks);
+        try w.step(d.now + 20 * ms);
+    }
+    said.hear(c);
+    try testing.expectEqual(@as(u8, paths.max_challenges), asked);
+    try testing.expect(said.looks == 1 and !said.probed.?.proved and said.probed.?.local.eql(&host(0)));
+    const took = d.now - start;
+    try testing.expect(took >= 2900 * ms and took <= 3300 * ms);
+    try expectOnePath(c);
+    try testing.expect(c.remote_ids.cidOf(id) == null);
+    try testing.expectEqual(@as(u64, 0), c.stats.paths_failed);
+    // The connection is where it was, and goes on.
+    _ = try request(d, 3000);
+    try run(w, 500 * ms);
+    try testing.expect(c.state == .confirmed and c.path.local.eql(&home) and at(s, home));
+    const stream = (try s.acceptStream(.bidi)).?;
+    try testing.expectEqual(@as(usize, 3000), try read(s, stream));
+    // The server has given another ID for the one given up, so the next look has one.
+    try c.probe(d.now, host(1));
+    try testing.expect(look(c).theirs != id);
+}
+
+test "probe: a move to where it still asks is a move like any other, and the answers to the look are no noise" {
+    var prng: std.Random.DefaultPrng = .init(4);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    const id = look(c).theirs;
+    // The question is on its way.
+    try w.pump(0);
+    try testing.expectEqual(@as(u8, 1), look(c).asked);
+    try c.migrate(d.now, host(0));
+    try testing.expect(inUse(c) == id and c.validation.ends_at != null and !c.path.validated);
+    try testing.expect(c.side_paths.?.probe == null and c.side_paths.?.fallback != null and c.probing.ends_at == null);
+    _ = try request(d, 3000);
+    try run(w, 1000 * ms);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.moves == 1 and said.migrated.?.proved and said.looks == 0);
+    try expectOnePath(c);
+    try testing.expect(at(s, host(0)));
+    try testing.expectEqual(@as(usize, 0), w.linked[0] + w.linked[1]);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+}
+
+test "probe: the same label while it asks changes nothing, another label gives the look before up" {
+    // The answer to the look that is given up comes after that of the next one, or before it.
+    for ([_]u64{ 1, 5, 20, 45 }) |pause| try anotherLabel(pause);
+}
+
+fn anotherLabel(pause: u64) !void {
+    var prng: std.Random.DefaultPrng = .init(pause);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try w.pump(0);
+    const first = look(c).*;
+    const ends = c.probing.ends_at.?;
+    d.now += pause * ms;
+    try c.probe(d.now, host(0));
+    try testing.expect(look(c).asked == 1 and look(c).theirs == first.theirs and look(c).first_asked == first.first_asked);
+    try testing.expectEqual(ends, c.probing.ends_at.?);
+
+    try c.probe(d.now, host(1));
+    try testing.expect(look(c).local.eql(&host(1)) and look(c).theirs != first.theirs and look(c).asked == 0);
+    try testing.expect(c.remote_ids.cidOf(first.theirs) == null and c.notice() == null);
+    try run(w, 500 * ms);
+    var said: Said = .{};
+    said.hear(c);
+    // One outcome, of the look that is: the answer to the one before says nothing, and is no noise.
+    try testing.expect(said.looks == 1 and said.probed.?.proved and said.probed.?.local.eql(&host(1)));
+    try testing.expectEqual(@as(usize, 0), w.linked[0] + w.linked[1]);
+    errdefer std.debug.print("pause {d} ms: glitches of the client {d}, of the server {d}\n", .{ pause, c.stats.glitches, s.stats.glitches });
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+
+    // Asked again where it was proved: the same ID, a new answer.
+    const id = look(c).theirs;
+    try c.probe(d.now, host(1));
+    try testing.expect(look(c).theirs == id and !look(c).validated and c.probing.ends_at != null);
+    try testing.expect(c.remote_ids.cidOf(id) != null);
+    try run(w, 500 * ms);
+    said.hear(c);
+    try testing.expect(said.looks == 2 and said.probed.?.proved);
+    // The ID is the server's still: nothing was given up for the second question.
+    try testing.expect(c.remote_ids.cidOf(id) != null);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+}
+
+test "probe: a move elsewhere that is proved ends a look that still asks, and says so" {
+    var prng: std.Random.DefaultPrng = .init(6);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    w.alive[Wire.index(host(0))] = false;
+    try c.probe(d.now, host(0));
+    const id = look(c).theirs;
+    // Its question leaves, and is lost.
+    try w.pump(0);
+    d.now += 5 * ms;
+    try c.migrate(d.now, host(1));
+    // Both are under way, each with an ID of its own, and the way back is kept.
+    try testing.expect(look(c).theirs == id and inUse(c) != id and c.side_paths.?.fallback != null);
+    // The timer of the look runs beside that of the move: its next question is due first.
+    try testing.expect(c.probing.again_at.? < c.validation.ends_at.? and c.validation.again_at == null);
+    try testing.expectEqual(c.probing.again_at.?, paths.deadline(c).?);
+    _ = try request(d, 3000);
+    try run(w, 1000 * ms);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.moves == 1 and said.migrated.?.proved and said.migrated.?.local.eql(&host(1)));
+    try testing.expect(said.looks == 1 and !said.probed.?.proved and said.probed.?.local.eql(&host(0)));
+    try expectOnePath(c);
+    try testing.expect(c.probing.ends_at == null and c.remote_ids.cidOf(id) == null);
+    try testing.expect(at(s, host(1)));
+}
+
+test "probe: what the server asks at the label of a look is answered from there, and the path in use hears nothing of it" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    unit.drain(c);
+    const ours = c.path.ours;
+    const bytes = try d.forge(1, &.{.{ .path_challenge = @splat(7) }}, .{ .pad_to = 100 });
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = bytes });
+    try testing.expect(look(c).answer != null and c.path.answer == null);
+    try testing.expectEqual(ours, c.path.ours);
+    const t = c.transmit(d.now, &d.out, 1).?;
+    try testing.expect(t.local.eql(&host(0)) and look(c).answer == null);
+    // The same question at the path in use is that path's.
+    const again = try d.forge(1, &.{.{ .path_challenge = @splat(8) }}, .{ .pad_to = 100 });
+    c.receive(d.now, .{ .local = home, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = again });
+    try testing.expect(c.path.answer != null and look(c).answer == null);
+    _ = c.transmit(d.now, &d.out, 1).?;
+    try testing.expect(c.path.answer == null);
+    // And one at a label that is neither's is not the look's.
+    const third = try d.forge(1, &.{.{ .path_challenge = @splat(9) }}, .{ .pad_to = 100 });
+    c.receive(d.now, .{ .local = host(1), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = third });
+    try testing.expect(c.path.answer != null and look(c).answer == null);
+}
+
+test "probe: the label the connection moved from is refused while the move is open: it returns there by itself" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    try testing.expectError(error.SamePath, c.probe(d.now, home));
+    try testing.expectError(error.SamePath, c.probe(d.now, host(0)));
+    try testing.expect(c.side_paths.?.probe == null and c.probing.ends_at == null and c.notice() == null);
+    // Any other label is one to look at, and when the move is given up the look is not at the path in use.
+    try c.probe(d.now, host(1));
+    try testing.expect(c.abandonMigration(d.now));
+    try testing.expect(c.path.local.eql(&home) and look(c).local.eql(&host(1)) and c.probing.ends_at != null);
+}
+
+test "probe: a move to where it asked, and on before the proof, gives up the connection ID of the look" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.probe(d.now, host(0));
+    const id = look(c).theirs;
+    _ = c.transmit(d.now, &d.out, 1).?;
+    try c.migrate(d.now, host(0));
+    try testing.expectEqual(id, inUse(c));
+    try c.migrate(d.now, host(1));
+    // The path between is given up, and nothing is left of the look that could hold its ID.
+    try testing.expect(inUse(c) != id and c.remote_ids.cidOf(id) == null);
+    var kept: usize = 0;
+    for (c.side_paths.?.slots) |slot| kept += @intFromBool(slot != null);
+    try testing.expectEqual(@as(usize, 1), kept);
+    try testing.expect(c.side_paths.?.probe == null and c.side_paths.?.slots[c.side_paths.?.fallback.?].?.local.eql(&home));
+}
+
+/// Everything the client has to send goes to the server, each datagram from the label it leaves.
+fn toServer(d: *Duo) void {
+    while (d.client().transmit(d.now, &d.out, 1)) |t| d.arrive(t.local, d.out[0..t.len]);
+}
+
+/// Everything the server has to send comes to the client, but what goes to `hold`: that is copied into `into`, and
+/// its length returned.
+fn toClient(d: *Duo, hold: ?Address, into: []u8) usize {
+    var held: usize = 0;
+    while (d.server().transmit(d.now, &d.out, 1)) |r| {
+        if (hold != null and r.remote.eql(&hold.?)) {
+            @memcpy(into[0..r.len], d.out[0..r.len]);
+            held = r.len;
+            continue;
+        }
+        d.client().receive(d.now, .{ .local = r.remote, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = d.out[0..r.len] });
+    }
+    return held;
+}
+
+test "probe: the answer to a look that was given up and left nothing behind is no noise" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    oneSpare(c);
+    try c.probe(d.now, host(0));
+    toServer(d);
+    // The question has arrived when the look is given up, for another one that cannot begin.
+    try testing.expectError(error.NoConnectionId, c.probe(d.now, host(1)));
+    try testing.expect(c.side_paths == null);
+    var answer: [2048]u8 = undefined;
+    const n = toClient(d, host(0), &answer);
+    try testing.expect(n != 0);
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = answer[0..n] });
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches);
+}
+
+test "probe: a look that was answered and is moved to pushes nothing out of what is remembered of the one before" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    try c.probe(d.now, host(0));
+    toServer(d);
+    // The answer to the first waits while another label is asked, answers, and is moved to.
+    var answer: [2048]u8 = undefined;
+    const n = toClient(d, host(0), &answer);
+    try testing.expect(n != 0);
+    try c.probe(d.now, host(1));
+    toServer(d);
+    _ = toClient(d, null, &answer);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.looks == 1 and said.probed.?.proved and said.probed.?.local.eql(&host(1)));
+    try c.migrate(d.now, host(1));
+    try testing.expect(outcome(c).?.proved);
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = answer[0..n] });
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches);
+}
+
+test "probe: an answer that comes when the next question is due leaves nothing to ask, and the time given counts from the call" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    // Long after the last thing that happened here.
+    d.now += 5_000 * ms;
+    try c.probe(d.now, host(0));
+    try testing.expect(c.probing.ends_at.? > d.now + 2_900 * ms and c.probing.ends_at.? < d.now + 3_300 * ms);
+    toServer(d);
+    var answer: [2048]u8 = undefined;
+    const n = toClient(d, host(0), &answer);
+    try testing.expect(n != 0);
+    d.now = c.probing.again_at.?;
+    c.handleTimeout(d.now);
+    try testing.expect(look(c).ask and c.probing.ends_at != null);
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = answer[0..n] });
+    try testing.expect(look(c).validated and !look(c).ask);
+    while (c.transmit(d.now, &d.out, 1)) |t| try testing.expect(!t.local.eql(&host(0)));
+    try testing.expectEqual(@as(u8, 0), look(c).asked);
+}
+
+test "probe: what is refused, and that nothing changes then" {
+    {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        try testing.expectError(error.HandshakeNotConfirmed, b.d.client().probe(b.d.now, host(0)));
+    }
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const c = b.d.client();
+    unit.drain(c);
+    try testing.expectError(error.NotClient, b.d.server().probe(b.d.now, host(0)));
+    const id = inUse(c);
+    // One socket for both has one way for both.
+    try testing.expectError(error.SamePath, c.probe(b.d.now, home));
+
+    c.peer_no_migration = true;
+    try testing.expectError(error.Disabled, c.probe(b.d.now, host(0)));
+    c.peer_no_migration = false;
+
+    const gpa = c.gpa;
+    c.gpa = testing.failing_allocator;
+    try testing.expectError(error.OutOfMemory, c.probe(b.d.now, host(0)));
+    c.gpa = gpa;
+
+    var spare: [ids.max_remote]bool = undefined;
+    for (&c.remote_ids.slots, 0..) |*x, i| {
+        spare[i] = x.used;
+        x.used = i == c.remote_ids.current;
+    }
+    try testing.expectError(error.NoConnectionId, c.probe(b.d.now, host(0)));
+    for (&c.remote_ids.slots, 0..) |*x, i| x.used = spare[i];
+
+    try testing.expect(c.path.local.eql(&home) and inUse(c) == id and c.notice() == null);
+    try expectOnePath(c);
+    try testing.expect(c.probing.ends_at == null and paths.deadline(c) == null);
+    c.close(0, "");
+    try testing.expectError(error.Closed, c.probe(b.d.now, host(0)));
+}
+
+test "probe: the server retires every connection ID and gives two: the way back has one first, the look the other" {
+    for ([_]bool{ false, true }) |answered| {
+        var prng: std.Random.DefaultPrng = .init(9);
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        unit.drain(s);
+        const w = try ways(d, &prng);
+        defer close(w);
+        // The look is in the first slot, the way back in the next.
+        try c.probe(d.now, host(0));
+        if (answered) try run(w, 500 * ms) else try w.pump(0);
+        try c.migrate(d.now, host(1));
+        const side = c.side_paths.?;
+        try testing.expect(side.probe.? < side.fallback.?);
+        // One for the path in use, one more: it is the way back's, or a move that fails would be the end.
+        try replaceIds(d, 4, 5);
+        try testing.expect(c.remote_ids.cidOf(keptId(c)) != null and c.remote_ids.cidOf(look(c).theirs) == null);
+        try testing.expect(keptId(c) != inUse(c));
+        // The next one that comes is the look's, and what it asks leaves under it.
+        try oneMoreId(d, 6);
+        try testing.expectEqual(@as(u62, 6), look(c).theirs);
+        try testing.expectEqual(answered, look(c).validated);
+        try testing.expectEqual(!answered, c.probing.ends_at != null);
+    }
+}
+
+test "probe: the answer to a datagram below the full size proves nothing, the next one of full size does" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    try c.probe(d.now, host(0));
+    var answers: u8 = 0;
+    const ours = c.path.ours;
+    // The first time in the smallest datagram that may go there.
+    const least = paths.askSize(c, look(c), c.remote_ids.cidOf(look(c).theirs).?.len);
+    try testing.expectEqual(@as(usize, paths.challenge_size), least);
+    for ([_]usize{ least, 2048 }, 1..) |room, nth| {
+        const t = c.transmit(d.now, d.out[0..room], 1).?;
+        try testing.expect(t.local.eql(&host(0)) and (t.len >= paths.full_size) == (room == 2048));
+        try testing.expectEqual(nth, @as(usize, look(c).asked));
+        // The next one after a probe timeout, then after two.
+        try testing.expectEqual(d.now + nth * c.recovery.probeTimeout(), c.probing.again_at.?);
+        d.arrive(host(0), d.out[0..t.len]);
+        while (s.transmit(d.now, &d.out, 1)) |r| {
+            if (!r.remote.eql(&host(0))) continue;
+            answers += 1;
+            c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = d.out[0..r.len] });
+            // Which of the client's IDs the server uses there says nothing of the one it uses on the path in use.
+            try testing.expectEqual(ours, c.path.ours);
+        }
+        var said: Said = .{};
+        said.hear(c);
+        if (room == least) {
+            try testing.expect(said.looks == 0 and !look(c).validated and c.probing.ends_at != null);
+            // The next question, when its time has come.
+            d.now = c.probing.again_at.?;
+            c.handleTimeout(d.now);
+        } else try testing.expect(said.looks == 1 and said.probed.?.proved and look(c).validated);
+    }
+    try testing.expect(answers >= 2);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+}
+
+test "probe: a move elsewhere that is proved ends a look that was answered, and nothing is told of it" {
+    var prng: std.Random.DefaultPrng = .init(10);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.looks == 1 and said.probed.?.proved);
+    const id = look(c).theirs;
+    try c.migrate(d.now, host(1));
+    _ = try request(d, 3000);
+    try run(w, 1000 * ms);
+    said.hear(c);
+    try testing.expect(said.moves == 1 and said.migrated.?.proved and said.looks == 1);
+    try expectOnePath(c);
+    try testing.expect(c.remote_ids.cidOf(id) == null);
+    // The label is one like any other again.
+    try c.migrate(d.now, host(0));
+    try testing.expect(c.validation.ends_at != null and !c.path.validated);
+}
+
+/// All the unused connection IDs of the server but one are gone.
+fn oneSpare(c: *Connection) void {
+    var kept = false;
+    for (&c.remote_ids.slots, 0..) |*x, i| {
+        if (!x.used or i == c.remote_ids.current) continue;
+        if (kept) x.used = false;
+        kept = true;
+    }
+}
+
+test "probe: with no connection ID left, a move or a look elsewhere gives up the look that holds one, and has one a round trip later" {
+    for ([_]bool{ false, true }) |move| for ([_]bool{ false, true }) |answered| {
+        var prng: std.Random.DefaultPrng = .init(11);
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        unit.drain(s);
+        const w = try ways(d, &prng);
+        defer close(w);
+        oneSpare(c);
+        try c.probe(d.now, host(0));
+        if (answered) try run(w, 500 * ms) else try w.pump(0);
+        var said: Said = .{};
+        said.hear(c);
+        const id = look(c).theirs;
+        try testing.expect(c.remote_ids.spare() == null);
+
+        const refused = if (move) c.migrate(d.now, host(1)) else c.probe(d.now, host(1));
+        try testing.expectError(error.NoConnectionId, refused);
+        try expectOnePath(c);
+        try testing.expect(c.probing.ends_at == null and c.remote_ids.cidOf(id) == null and c.path.local.eql(&home));
+        said.hear(c);
+        // Who waited for an answer is told that none comes; who had one hears nothing more.
+        try testing.expectEqual(@as(u8, 1), said.looks);
+        try testing.expectEqual(answered, said.probed.?.proved);
+        // The server gives another for the one given up.
+        try run(w, 500 * ms);
+        try testing.expect(c.remote_ids.spare() != null);
+        if (move) try c.migrate(d.now, host(1)) else try c.probe(d.now, host(1));
+        try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+    };
+}
+
+test "probe: a look whose connection ID the server retires gets the next one, or waits, and its proof stays" {
+    var prng: std.Random.DefaultPrng = .init(8);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    unit.drain(c);
+    // One new ID, everything before it retired: the path in use has it, the look has none.
+    try replaceIds(d, 4, 4);
+    try testing.expect(c.remote_ids.cidOf(look(c).theirs) == null);
+    try testing.expectError(error.NoConnectionId, c.migrate(d.now, host(0)));
+    try testing.expectError(error.NoConnectionId, c.probe(d.now, host(0)));
+    // It is not given up for itself.
+    try testing.expect(c.path.local.eql(&home) and look(c).validated and look(c).local.eql(&host(0)));
+    // Another one comes: it is the look's, and the move there has it.
+    try oneMoreId(d, 5);
+    try testing.expectEqual(@as(u62, 5), look(c).theirs);
+    try c.migrate(d.now, host(0));
+    try testing.expect(inUse(c) == 5 and c.path.local.eql(&host(0)));
+    // What was proved is the way, whatever ID goes over it.
+    try testing.expect(outcome(c).?.proved);
+    try expectOnePath(c);
+}
+
+test "probe: a look whose connection ID the server retires with another one to spare has that one at once" {
+    var prng: std.Random.DefaultPrng = .init(12);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    unit.drain(c);
+    try replaceIds(d, 4, 5);
+    try testing.expect(inUse(c) == 4 and look(c).theirs == 5 and look(c).validated);
+    try c.migrate(d.now, host(0));
+    try testing.expect(inUse(c) == 5 and outcome(c).?.proved);
+}

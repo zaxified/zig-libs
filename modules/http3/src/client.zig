@@ -107,6 +107,13 @@ pub const Options = struct {
         /// A sign of life after so much silence of the server, also while an answer is under way. It keeps the way open
         /// through a NAT, and tells a server whose octets no longer arrive where the client is now. 0: none.
         keep_alive_ms: u32 = 10_000,
+        /// A connection that could not come along when the client moved (`Moved.stayed`) is where it was, on a network
+        /// that may be gone, with the requests it has under way. Its server is asked for a sign of life at once and has
+        /// so long to give one, or three probe timeouts of the connection if that is more; without one the connection
+        /// counts as lost, and those requests fail then and not after `silence_ms`. The sign is an acknowledgement of
+        /// what was sent after the move: what the server sent before it, and what still waited in the socket, is none.
+        /// A server that answers keeps it, and `silence_ms` is all that holds again. 0: nothing is asked.
+        left_behind_ms: u32 = 3_000,
         /// Until the server has shown who it is.
         handshake_ms: u32 = 10_000,
         /// A name with several addresses: how long one of them has to answer before the next is tried beside it
@@ -387,8 +394,9 @@ pub const Client = struct {
     /// `workers` is more than one. Nothing calls this by itself but `connections.watch_network`, through
     /// `moveIfChanged`. A connection that may not move (handshake not yet confirmed, the server has forbidden it, or
     /// it has no connection ID left for it) stays where it is: it ends what it has, takes no more requests, and is
-    /// closed. The socket it is on is kept for one move: a second move before it has ended closes it, and what it
-    /// still had fails. One whose new way does not answer goes back. Connections made from now on use the new
+    /// closed. Its server is asked for a sign of life (`connections.left_behind_ms`); the socket it is on is kept
+    /// for it through later moves, until it has ended, while no more than four sockets of a worker are kept so (a
+    /// fifth one that is given up closes who is there). One whose new way does not answer goes back. Connections made from now on use the new
     /// socket. With an `address`, the client stays on it: `moveIfChanged` and the watch do nothing until `move(null)`
     /// gives the choice back to the system. Connections over TCP are not touched. Any thread but the client's own;
     /// it waits until its workers have done it. An error is that of the first worker that could not; others may
@@ -401,13 +409,16 @@ pub const Client = struct {
 
     /// For a program that is told that the network may have changed and not how (a message of the system, the wake
     /// from sleep); `connections.watch_network` calls it too. Each worker asks the system where it would send from now
-    /// to the servers it is connected to, and moves as by `move(null)` if for one of them that is another address than
-    /// when the connection began or last moved. Else nothing happens, so it may be called often: an address that
-    /// was added beside the one in use, or a route elsewhere, costs a question for each connection. Not seen: another
-    /// network in which the machine has the same address as before (a connection there goes on if the server takes
-    /// the new way by itself, and counts as lost after `silence_ms` if not); a server at a link-local IPv6 address,
-    /// whose way depends on an interface the question does not name. Nothing happens either while the client is on
-    /// an address that `move` was given. Any thread but the client's own.
+    /// and through what to the servers it is connected to, and moves as by `move(null)` if for one of them that is
+    /// another address than when the connection began or last moved, another interface or another router; or if the
+    /// machine had no way to that server at a call in between (as when one network is left before the next is
+    /// joined, which the watch sees), whatever the way is now. Else nothing happens, so it may be called often: an
+    /// address that was added beside the one in use, or a route elsewhere, costs two questions for each connection.
+    /// Not seen: another network in which the machine has the same address on the same interface and a router with
+    /// the same address (two home networks alike), if no call came while it was between them: a connection there
+    /// goes on if the server takes the new way by itself, and counts as lost after `silence_ms` if not. Nor a server
+    /// at a link-local IPv6 address, whose way depends on an interface the question does not name. Nothing happens
+    /// either while the client is on an address that `move` was given. Any thread but the client's own.
     pub fn moveIfChanged(c: *Client) MoveError!Moved {
         if (!c.enter()) return error.Closing;
         defer c.leave();

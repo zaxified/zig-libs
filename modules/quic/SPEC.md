@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3157/3284, 127 eq) · src 3a458568bb82dfc9
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (3255/3391, 136 eq) · src 58fd1613efc75896
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -43,7 +43,7 @@ the project's public reputation, not read or measured.
 | server follows a client's new address, probes and validates it (`connection.zig:271`) | done |
 | DATAGRAM (RFC 9221) — off by default in ngtcp2, quiche, quic-go; on in quinn *(verified)* | done, off by default (`datagram.zig`; section "Datagrams") |
 | qlog — off unless a sink is given: ngtcp2 `qlog_write`, quinn `qlog_sink`, quiche feature, quic-go `Tracer`; curl reads `QLOGDIR` *(verified)* | done, off unless a sink is given (`qlog.zig`); not recorded: Retry, Version Negotiation, dropped packets, key updates, path events |
-| the client moves by its own will: ngtcp2 `initiate_migration`, quinn `Endpoint::rebind`, quic-go `AddPath` | done: `Connection.migrate`, at once and back if the proof fails (section "Moving by our own will"). Not: probing a path before taking it |
+| the client moves by its own will: ngtcp2 `initiate_migration`, quinn `Endpoint::rebind`, quic-go `AddPath` | done: `Connection.migrate`, at once and back if the proof fails (section "Moving by our own will"); `Connection.probe` asks at another local address first, as quic-go's `Probe` does, and a `migrate` there is proved at once |
 | statistics of a live connection: ngtcp2 `get_conn_info` (`ngtcp2_conn_info`), quinn `PathStats`, quic-go `ConnectionStats` | done: `Connection.info` — latest, minimum and smoothed RTT and variance in ns (null before the first sample), window, octets in flight, slow-start threshold, datagram size, the counters of `Stats`. Not counted: octets lost, congestion events |
 | key log (`SSLKEYLOGFILE`, RFC 9850), so that a capture can be decrypted: quinn (rustls `KeyLog`) and quic-go (`KeyLogWriter`) have it on both sides *(inferred from their TLS libraries)* | done, off unless set. Server: `tlsserver.Config.key_log`, reached through `Config.tls`. Client: `Config.client_key_log`, the same type: early, handshake and first application secrets, each once, as its keys are installed. A client does not log `EXPORTER_SECRET` (`tlsclient.QuicClient` has no call that gives it); packets are decrypted without it |
 | connection IDs of the caller's format, for a load balancer that routes by them (QUIC-LB): ngtcp2 `get_new_connection_id`, quinn `ConnectionIdGenerator`, quic-go `ConnectionIDGenerator` | done: `endpoint.Config.cid_generator` (section "Connection IDs of the caller"); the layout and its encryption are the caller's |
@@ -626,7 +626,14 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 - **A departure from RFC 9000 §10.2:** the closing and the draining period SHOULD last three PTO at least, and here they last no longer than 10 s (`closing_most`). The peer has a say in the PTO, by its `max_ack_delay` (up to 16.4 s) and by
   how late it acknowledges, and all that time it has 7.6 KB of state and a place in `max_connections` of an owner it no longer needs. Three PTO are longer than 10 s only with a PTO above 3.3 s. What comes later than that gets a stateless reset.
 - Idle: the smaller of both ends' timeouts, at least three PTO, from the last packet received or the first
-  ack-eliciting one sent after it. `keep_alive_ms` sends a PING.
+  ack-eliciting one sent after it. `keep_alive_ms` sends a PING. `Connection.expectAnswer(now, within)` (2026-12-30)
+  is for an owner that has reason to doubt the path, as a client whose machine changed network under a connection
+  that may not move: a PING goes out, and without an acknowledgement of it or of anything sent after the call within
+  `within`, three PTO at the least, the connection is over as `Closed.idle_timeout`. Only that answers, by whichever
+  path it comes: a packet the peer sent before, or one that waited in a socket of a network that is gone, says nothing
+  of the way now, and the answer to a `probe` elsewhere says nothing of the path in use unless it acknowledges the
+  PING. After the answer the idle timeout alone holds again. During the handshake nothing is asked. It is the owner's
+  doubt and not a rule of RFC 9000, which has no timer for a path in use.
 - TLS objects are freed when the handshake is confirmed, or with the first `transmit` after the connection is over, unless a signature is still asked for. What comes in CRYPTO frames of 1-RTT packets afterwards is
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read
@@ -878,8 +885,7 @@ not be: a wrong guess costs a glitch and says nothing.
 
 **A stateless reset** counts from the address in use and from the one before.
 
-Not here: `preferred_address` (its connection ID is kept as number 1), probing a path before taking it, and using two
-paths at once.
+Not here: `preferred_address` (its connection ID is kept as number 1), and using two paths at once.
 
 ### Moving by our own will
 
@@ -907,6 +913,33 @@ it follows as it follows a NAT, sees its new connection ID in use and answers wi
 **What a driver with sockets has to do** (none does it yet): open the new socket, call `migrate` on each connection, `wake`,
 send from the new socket, and keep the old one until `.migrated`: back to it when not proved, else close it. An endpoint finds
 its connections by their connection IDs, so nothing else changes there.
+
+**Looking first:** `Connection.probe(local)`, client only (RFC 9000 §9.1), for an owner that has two ways at once (a second
+interface, a tunnel beside the direct way) and wants to know that the other one carries before anything depends on it. The
+path in use is not touched: no window, round trip or connection ID of it changes, and the server stays where it is, because
+what it gets from the other address holds probing frames only (§9.3).
+
+| | |
+|---|---|
+| Refused | As `migrate`, and `error.SamePath` for the label of the path in use: a socket on a wildcard has one way, and nothing to look at. The same for the label the connection moved from while that move is not proved: the way there is proved, the connection returns to it by itself when the move fails, and a look there would then be at the path in use |
+| What goes out | PATH_CHALLENGE alone in a datagram of 1200 octets from `local` (`Transmit.local`), under a connection ID of the server's that no packet went to (§9.5); again after one probe timeout and after two more, while the three probe timeouts last: three in all on a path with a probe timeout below a second, two above it (the proof of a move has the same shape) |
+| Answered | `Notice.probed`, `proved` true, on the first answer to a datagram of full size (§8.2.1), by whichever path it comes. The label keeps its connection ID and its proof; no timer runs for it |
+| No answer in 3 probe timeouts (3 s at least) | `Notice.probed`, `proved` false; the connection ID is given up (RETIRE_CONNECTION_ID), nothing else changes |
+| `migrate` to a label that was proved | Proved in the call: `Notice.migrated` with `proved` true, no question, no path to go back to. Window, round trip and datagram size begin anew as in any move (§9.4) |
+| `migrate` to a label that is still asked | A move like any other, with the connection ID of the look (the same ID never leaves from two addresses); no `Notice.probed` |
+| `probe` again | The same label while it is asked: nothing changes. The same label after its proof: asked anew, same connection ID. Another label: the look before is given up, and only the new one has an outcome |
+| A `migrate` to another label that is proved | Ends the look, as it ends everything about other addresses; one that was still asked is told as not proved |
+| The server retires the look's connection ID | It gets the next unused one, at once or when the server gives one, after the way back, which has the first; until there is one, a `migrate` or `probe` there is `error.NoConnectionId` and nothing can be asked. The proof stays: it is of the way, not of the ID |
+| No unused connection ID, and a look at another label holds one | `migrate` and `probe` are `error.NoConnectionId`, and that look is given up (told as not proved if it was still asked): its ID went from its label and may go from no other, but the server gives a new one for it, a round trip later. Without this a server that gives one spare ID would let a look block every move |
+| A question of the server at that label | Answered from there (§8.2.2), and it says nothing about the path in use |
+| Late answers | Those to the two looks that were over last are no noise; an answer to anything older costs a glitch, as any answer nobody asked for |
+
+**What the proof is worth.** It says that the server answered there when it was asked. A `migrate` much later trusts it all
+the same and keeps no way back, so an owner that waits long asks again first (the same label, the same connection ID). quic-go
+has the same rule: `Switch` takes a path whose `Probe` succeeded, whenever that was.
+
+Tested in `connection_paths_test.zig` ("probe: …", over a network that routes by the local address and notes which connection
+ID left from where) and as a step of the fuzz harness, where the question leaves by the one way the harness has.
 
 ### The size of datagrams
 
@@ -1462,6 +1495,29 @@ address; a server that has heard nothing refuses `peerUnreachable`; `qlog` tells
   of `live`, the count of clients with a token that proved nothing, the CUBIC `epoch` saved for an undo, and what the
   runs' reports call cost only (`gone.len != 0`, the guard at `maxInt(u32)`).
 
+**Mutation 2026-12-30, delta of a look before a move and of `expectAnswer` (107 mutants: `Connection.probe`, the
+answers that come late, a move to where it looked, connection IDs retired or missing under a look, `expectAnswer`
+answered by an acknowledgement):** 98 killed, 9 equivalent or unobservable, 0 open. 27 survived the suite. One was a
+defect: `probe` took the label the connection had moved from, and when that move failed or was abandoned the look was
+at the label of the path in use (now `error.SamePath`, with a mutant and a test of its own; the guard that had
+covered this order went with it). 13 got a test: the late answer of a look that left no path behind; an answer that comes when the next question is due; an
+answered look that is moved to keeps what is remembered of the one before; a move to where it asked and on gives the
+look's connection ID up; a question at a third label is not the look's; a proved label asked again keeps its ID; the
+back-off of the questions; the look's timer beside a move's; the server's choice of the client's ID at the look's
+label says nothing of the path in use; and `expectAnswer` asked twice, at a time after the connection's own, in
+`probe` likewise, and with longer than the idle timeout. Five went with their lines: the guard above, a check for a
+server without connection IDs that the next line repeats, and three bumps of `paths_changed` (a look changes none of
+the endpoint's reset tokens).
+- *Equivalent (8):* of a client's side paths only the look's is ever asked, and a server has none (3 mutants); a look
+  that was asked and has no answer always has its end set; `again_at` is read only while the end is set; asking a
+  proved label again has nothing to clear; a client has two side paths at the most, so the turn-taking of free slots
+  never meets a look; `proved` is false already when a look is removed while it asks.
+- *Unobservable (1):* `>` for `>=` in the room for a question after an answer. The expression is older and only got
+  a name here; at the default factor a datagram to a side path has 72 octets at the least, so an exact fit needs a
+  factor below 3 on a server's path before.
+- *Without a mutant:* `freeIfEmpty` after a look is given up or fails; the initialisers of the new slot beside
+  `validated` and `ask`; the early return of `answered`.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -1614,7 +1670,7 @@ not change.
 
 - **Never:** a list of ACK ranges or any other allocation in a parser.
 - **Not now:** ACK_FREQUENCY (a draft).
-- **Not now:** `preferred_address`, probing a path before a client takes it, more than one path in use.
+- **Not now:** `preferred_address`, more than one path in use.
 
 ## Open
 
@@ -1655,7 +1711,13 @@ not change.
   is to save is at most 0.5 % of the octets where the threshold helps, and where it does not, recovery does not
   see the packets that would have to be taken out. Not worth its state before the time threshold adapts; over real
   connections `Stats.packets_lost_spurious` against `Stats.packets_lost` says how often it happens.
-- **Paths**: probing a new path before a client takes it (quic-go `AddPath`/`Probe`/`Switch`); `preferred_address`.
+- **Paths**: `preferred_address`. A look (`Connection.probe`) that outlives a move to another label (today that move ends
+  it), and more than one look at a time: both wait for an owner with more than two ways. No driver calls `probe` yet:
+  `quicio`'s `Worker.move` and the `http3` client move at once, because their case is a network that is gone. A
+  stateless reset that ends with the token of the connection ID a look asks under is not known as one (RFC 9000
+  §10.3.1 asks for every ID that datagrams went to lately): the endpoint has the tokens of the ID in use and of the
+  way back, so a server that lost its state is known by the reset it sends on the path in use, and the look ends
+  with no answer.
 - **A client's probes with Handshake packets, padded to 1200 octets** until an ACK of one or HANDSHAKE_DONE says that its server believes its address. Tried on the 7 KB handshakes with two hosts
   (→ *Paths*): 0 instead of 1 of 1400 fail with 10 % loss, 6 instead of 8 with 20 %, and with a change of host after 25 or 40 ms and no loss it takes 248 ms instead of 1010. It cures too little of
   the losses to be worth two large datagrams a probe for every client. What is left was not traced; look at the back-off of both ends first.

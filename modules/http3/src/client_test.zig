@@ -11,6 +11,7 @@ const netlink = @import("netlink");
 const testkit = @import("testkit");
 const serve = @import("serve.zig");
 const client = @import("client.zig");
+const client_addresses = @import("client_addresses.zig");
 const h = @import("serve_harness.zig");
 const ch = @import("client_harness.zig");
 const Rig = ch.Rig;
@@ -421,6 +422,36 @@ test "move: a connection whose server forbids it stays, ends its download, and t
     try testing.expectEqual(2, r.h3.stats().connections_opened);
 }
 
+test "move: a download on a connection that stayed goes on through two more moves, with a new connection made after each" {
+    const Fixed = struct {
+        fn tweak(o: *serve.Options) void {
+            o.connections.migration = false;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, Fixed.tweak);
+    defer r.deinit();
+    var res = try r.http.request(.get, r.url("/endless"), .{});
+    defer res.deinit();
+    const body = res.reader();
+    try body.discardAll(1000);
+    try testing.expectEqual(client.Moved{ .stayed = 1 }, try r.h3.move(null));
+    // A connection that is proved on the new socket: the next move gives up the one before, where the download is.
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(2, r.h3.stats().connections_opened);
+    for (3..5) |opened| {
+        const m = try r.h3.move(null);
+        // The download's, and the last one's unless it has ended already.
+        try testing.expectEqual(0, m.moved);
+        try testing.expect(m.stayed >= 1);
+        // More than the server may be ahead: the connection takes and gives on the socket it began at.
+        try body.discardAll(8 << 20);
+        try r.expect("/hello", "Hello over HTTP/3\n");
+        try testing.expectEqual(opened, r.h3.stats().connections_opened);
+    }
+    try body.discardAll(8 << 20);
+}
+
 // ── the network changes ─────────────────────────────────────────────────────
 
 /// Where the machine would send from, as a test says.
@@ -431,7 +462,204 @@ const Net = struct {
         const n = at.load(.monotonic);
         return if (n == 0) null else .{ .v4 = .{ 10, 0, 0, n } };
     }
+
+    /// The interface, 0 for one the system does not name, and the last octet of the router's address.
+    var interface: std.atomic.Value(u32) = .init(0);
+    var router: std.atomic.Value(u8) = .init(0);
+
+    fn through(_: *client_addresses.Routes, _: netaddr.Ip) client_addresses.Through {
+        var t: client_addresses.Through = .{ .interface = interface.load(.monotonic) };
+        if (t.known()) t.gateway[0..4].* = .{ 10, 0, 0, router.load(.monotonic) };
+        return t;
+    }
+
+    fn by(i: u32, r: u8) void {
+        interface.store(i, .monotonic);
+        router.store(r, .monotonic);
+    }
 };
+
+test "moveIfChanged: the same address after the machine had no way is a move, as it may be another network" {
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(0, .monotonic);
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(1, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    // Once: the way is known again.
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    // So it is after a move the program made while there was none.
+    Net.at.store(0, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+    Net.at.store(1, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+    try testing.expectEqual(2, r.h3.stats().network_moves);
+}
+
+test "moveIfChanged: the same address through another router or interface is a move; what the system does not say is no change" {
+    Net.at.store(1, .monotonic);
+    // When the connection begins the system names no interface.
+    Net.by(0, 0);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    r.h3.engine.user.through = Net.through;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    const Step = struct { interface: u32, router: u8, moved: u32 };
+    for ([_]Step{
+        // Now it does: known from here on, and nothing to compare it with.
+        .{ .interface = 3, .router = 1, .moved = 0 },
+        .{ .interface = 3, .router = 1, .moved = 0 },
+        // Another router at the same interface, as in the next house.
+        .{ .interface = 3, .router = 254, .moved = 1 },
+        .{ .interface = 3, .router = 254, .moved = 0 },
+        // The same router's address at another interface: from the cable to the air.
+        .{ .interface = 4, .router = 254, .moved = 1 },
+        // A question without an answer changes nothing, and what was known stays.
+        .{ .interface = 0, .router = 0, .moved = 0 },
+        .{ .interface = 4, .router = 254, .moved = 0 },
+        .{ .interface = 0, .router = 0, .moved = 0 },
+        .{ .interface = 4, .router = 1, .moved = 1 },
+    }, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        Net.by(step.interface, step.router);
+        try testing.expectEqual(client.Moved{ .moved = step.moved }, try r.h3.moveIfChanged());
+    }
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+    try testing.expectEqual(3, r.h3.stats().network_moves);
+    // The system has no answer at the moment the program moves the client: what was known of that address stays, so
+    // the router that is there after it is another one, and not the first that was ever heard of.
+    Net.by(0, 0);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+    Net.by(4, 9);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    // Another address, of whose way the system says nothing: what was known was of the address before. The
+    // connections are from this one now, and the same question finds nothing new.
+    Net.by(0, 0);
+    Net.at.store(3, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "what the system says of the way to this machine itself: an interface, no router, and the same when asked again" {
+    var routes: client_addresses.Routes = .{ .gpa = gpa };
+    defer routes.deinit();
+    const first = routes.ask(.{ .v4 = .{ 127, 0, 0, 1 } });
+    // A sandbox without netlink, or a namespace whose loopback is down, has nothing to say. Anywhere else the answer
+    // is the loopback, asked here of the system by its name.
+    var nl = netlink.Socket.open(gpa) catch |err| return testkit.skip("no rtnetlink socket: {t}", .{err});
+    defer nl.close();
+    const lo = nl.linkByName("lo") catch |err| return testkit.skip("no loopback to be found: {t}", .{err});
+    if (lo.flags & netlink.IFF.UP == 0) return testkit.skip("the loopback is down", .{});
+    try testing.expectEqual(lo.index, first.interface);
+    try testing.expectEqual(@as([16]u8, @splat(0)), first.gateway);
+    try testing.expectEqual(first, routes.ask(.{ .v4 = .{ 127, 0, 0, 1 } }));
+    // As a socket for both families names it.
+    try testing.expectEqual(first, routes.ask(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 } }));
+    try testing.expect(!first.other(first));
+    // An address of documentation, which a machine may have no way to: whatever the answer, the socket is good for
+    // the next question.
+    _ = routes.ask(.{ .v6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } });
+    try testing.expectEqual(first, routes.ask(.{ .v4 = .{ 127, 0, 0, 1 } }));
+}
+
+/// No descriptor is to be had until `end`, and those that are open go on. The limit is the lowest number that is
+/// free, not zero: a wait on more descriptors than the limit is refused (poll(2), EINVAL), which would end a worker.
+const NoDescriptors = struct {
+    old: std.posix.rlimit,
+
+    fn begin() !NoDescriptors {
+        const free = std.os.linux.dup(0);
+        try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(free));
+        _ = std.os.linux.close(@intCast(free));
+        const old = try std.posix.getrlimit(.NOFILE);
+        try std.posix.setrlimit(.NOFILE, .{ .cur = free, .max = old.max });
+        return .{ .old = old };
+    }
+
+    fn end(n: NoDescriptors) void {
+        std.posix.setrlimit(.NOFILE, n.old) catch {};
+    }
+};
+
+test "the way to an address: a question that finds no descriptor for its socket has no answer, and the next one has" {
+    const lo4: netaddr.Ip = .{ .v4 = .{ 127, 0, 0, 1 } };
+    var plain: client_addresses.Routes = .{ .gpa = gpa };
+    defer plain.deinit();
+    const there = plain.ask(lo4);
+    if (!there.known()) return testkit.skip("the system says nothing of the way to the loopback", .{});
+    var routes: client_addresses.Routes = .{ .gpa = gpa };
+    defer routes.deinit();
+    {
+        const none = try NoDescriptors.begin();
+        defer none.end();
+        try testing.expect(!routes.ask(lo4).known());
+    }
+    // That was no word that the process may not have such a socket.
+    try testing.expectEqual(there, routes.ask(lo4));
+}
+
+/// The loopback's index in a network namespace made for this run, with the loopback up; a skip where the network is
+/// somebody's (the machine's, when the tests run as root; the one the suite is given, where they may change nothing).
+/// A namespace made for this run has its loopback down, until the first test that asks here brings it up.
+var namespace_is_ours = false;
+
+fn ownNamespace(nl: *netlink.Socket) !u32 {
+    const hint = "run the test binary's step under `unshare -rn`";
+    const lo = try nl.linkByName("lo");
+    if (namespace_is_ours) return lo.index;
+    if (lo.flags & netlink.IFF.UP != 0) return testkit.skip("not in a network namespace of its own: " ++ hint, .{});
+    nl.linkUp(lo.index) catch |err| switch (err) {
+        error.AccessDenied => return testkit.skip("needs CAP_NET_ADMIN over its network namespace: " ++ hint, .{}),
+        else => return err,
+    };
+    namespace_is_ours = true;
+    return lo.index;
+}
+
+test "the way to an address through a router: the router's address, of either family, and none on the link (as root in a network namespace)" {
+    var nl = netlink.Socket.open(gpa) catch |err| return testkit.skip("no rtnetlink socket: {t}", .{err});
+    defer nl.close();
+    _ = try ownNamespace(&nl);
+    nl.linkAdd(.{ .name = "h3way0", .kind = "dummy", .up = true }, .{}) catch |err| switch (err) {
+        error.NotSupported => return testkit.skip("no dummy links here", .{}),
+        else => return err,
+    };
+    const link = try nl.linkByName("h3way0");
+    defer nl.linkDel(link.index) catch {};
+    try nl.addressAdd(.{ .ifindex = link.index, .local = &.{ 10, 9, 0, 1 }, .prefixlen = 24 }, .{});
+    try nl.routeAdd(.{ .dst = &.{ 10, 77, 0, 0 }, .dst_prefixlen = 16, .gateway = &.{ 10, 9, 0, 2 }, .oif = link.index }, .{});
+    var routes: client_addresses.Routes = .{ .gpa = gpa };
+    defer routes.deinit();
+    const far = routes.ask(.{ .v4 = .{ 10, 77, 0, 1 } });
+    try testing.expectEqual(link.index, far.interface);
+    var router: [16]u8 = @splat(0);
+    router[0..4].* = .{ 10, 9, 0, 2 };
+    try testing.expectEqual(router, far.gateway);
+    // On the link there is none, which is another way than the one through the router.
+    const near = routes.ask(.{ .v4 = .{ 10, 9, 0, 7 } });
+    try testing.expectEqual(link.index, near.interface);
+    try testing.expectEqual(@as([16]u8, @splat(0)), near.gateway);
+    try testing.expect(near.other(far));
+    // An IPv4 route through an IPv6 router.
+    const six = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    try nl.routeAdd(.{ .dst = &.{ 10, 78, 0, 0 }, .dst_prefixlen = 16, .via = .{ .family = std.os.linux.AF.INET6, .addr = &six }, .oif = link.index }, .{});
+    try testing.expectEqual(six, routes.ask(.{ .v4 = .{ 10, 78, 0, 1 } }).gateway);
+}
 
 test "moveIfChanged: nothing while the machine sends from where it did, or has no way; a move when it would send from elsewhere" {
     Net.at.store(1, .monotonic);
@@ -519,14 +747,8 @@ test "moveIfChanged: a worker that cannot have a socket says so, and the next ch
     try r.expect("/hello", "Hello over HTTP/3\n");
     Net.at.store(2, .monotonic);
     {
-        // No descriptor is to be had, and those that are open go on. The limit is the lowest number that is free, not
-        // zero: a wait on more descriptors than the limit is refused (poll(2), EINVAL), which would end the worker.
-        const free = std.os.linux.dup(0);
-        try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(free));
-        _ = std.os.linux.close(@intCast(free));
-        const old = try std.posix.getrlimit(.NOFILE);
-        try std.posix.setrlimit(.NOFILE, .{ .cur = free, .max = old.max });
-        defer std.posix.setrlimit(.NOFILE, old) catch {};
+        const none = try NoDescriptors.begin();
+        defer none.end();
         try testing.expectError(error.ProcessFdQuotaExceeded, r.h3.moveIfChanged());
     }
     // Where the connection began from is as it was: the same change is seen again.
@@ -587,15 +809,8 @@ test "watch_network: the client hears the system with it, and ends with a check 
 test "watch_network: an address that comes to the machine makes the client ask, once for a burst (as root in a network namespace)" {
     var nl = netlink.Socket.open(gpa) catch |err| return testkit.skip("no rtnetlink socket: {t}", .{err});
     defer nl.close();
-    const lo = try nl.linkByName("lo");
-    const hint = "run the test binary's step under `unshare -rn`";
-    // A namespace made for this run has its loopback down. One that is up is somebody's network (the machine's, when
-    // the tests run as root; the one the suite is given, where they may change nothing): no address is added there.
-    if (lo.flags & netlink.IFF.UP != 0) return testkit.skip("not in a network namespace of its own: " ++ hint, .{});
-    nl.linkUp(lo.index) catch |err| switch (err) {
-        error.AccessDenied => return testkit.skip("needs CAP_NET_ADMIN over its network namespace: " ++ hint, .{}),
-        else => return err,
-    };
+    // No address is added to a network that is somebody's.
+    const lo: struct { index: u32 } = .{ .index = try ownNamespace(&nl) };
     var o = ch.plain;
     o.connections.watch_network = true;
     var r: Rig = undefined;

@@ -38,7 +38,7 @@ fn isOpen(s: *const udpio.Socket) bool {
 }
 
 /// What the epoll instance of `w` tells of `s`; null: it is not in it.
-fn watched(w: *const Worker, s: *const udpio.Socket) !?u32 {
+pub fn watched(w: *const Worker, s: *const udpio.Socket) !?u32 {
     var path: [64]u8 = undefined;
     const fd: linux.fd_t = @intCast(linux.open(try std.mem.printSentinel(&path, "/proc/self/fdinfo/{d}", .{w.both}, 0), .{}, 0));
     defer _ = linux.close(fd);

@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (631/668, 37 eq) · src 87be973579073749
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (687/728, 41 eq) · src 468045d9d88b7035
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -141,8 +141,8 @@ packets of connections that are not its own.
 
 `Worker.move` opens the new socket as `init` does, then asks each client connection to `migrate`, labelled with that
 socket's address; `Transmit.local` then says by which socket a datagram leaves, so a connection that stays, or goes back
-after a failed proof, needs nothing else. At most two sockets: the current one (new connections) and the one before,
-which is closed when no client connection is proved only there. A server worker keeps its listener for good. With two
+after a failed proof, needs nothing else. At most two sockets (and those of `Options.kept_sockets`, below): the current one
+(new connections) and the one before, which is closed when no client connection is proved only there. A server worker keeps its listener for good. With two
 sockets the thread waits on an `epoll` instance, so that `Wait` keeps its two descriptors; a worker that never moves has
 none. A GSO batch, the datagram kept after a full socket and ECN belong to the socket they were built for. quinn's
 `Endpoint::rebind` drops the old socket at once; keeping it is what lets a failed move go back. Datagrams received and not
@@ -157,6 +157,29 @@ Nothing leaves by a socket its label does not name (RFC 9000 section 9.5): witho
 
 Whether the socket before is needed is asked of the connections when one has been proved elsewhere or has gone, not counted:
 a count has to be right at each way a connection comes to a socket and leaves it, and was not.
+
+**Sockets kept for those that cannot leave** (`Options.kept_sockets`, 0 by default, 8 at the most; 2026-12-30). The rule above
+closes a connection that can neither move nor return when its socket goes. That is a client's whose server forbids
+migration, at the second move after it began and with something proved at the socket between, and many servers behind a load
+balancer forbid it: a long answer there ended at the second change of network, though its socket, bound to no address, would
+have gone on by whatever way the kernel has. A server's connection in a worker that moves is such a one too: a server does
+not move. With the option the socket given up is kept beside the two (`Worker.left`) when such a connection is there and not
+over yet (one that is closing has only its close to say, which it says before the socket goes), for those alone: nothing
+begins there (a first packet that comes to it is refused, whatever the App would say) and nothing moves there, though one that
+was proved there may return. It is read in turn with the two (every other look at the sockets begins with the kept ones, one after another), it
+is in the `epoll` instance for reading only, and what it does not take at once is lost and left to recovery, so that the one
+kept batch and its wait for room stay with the two. Its ICMP reports are read as those of the two. It is closed when no
+connection has its path there and no client's was proved there (asked with the question about the socket before), and with
+the worker. A receive that fails for want of memory or because the network is down makes the worker read nothing for 10 ms,
+as at the two. One
+that breaks (a receive that fails as no UDP socket does) is given up, and who is there moves to the current socket, returns,
+or is closed. When as many are kept as the option allows, the next socket given up closes who cannot leave it, as without
+the option. At every later move those connections are asked to move again and `App.stayed` hears of them again. Not
+done for them: `sendNonQuic` from such a socket (an answer to what is not QUIC and arrived there leaves by one of the two).
+*Tested* in `move_test.zig` ("kept sockets: …": a transfer that goes on through a second and a third move and the
+descriptors after it, the limit, one that breaks) and by the walk of random moves, which keeps none, one or two sockets by
+its seed, breaks one now and then, and asks after every turn that each kept socket is there for somebody and that every
+connection is at a socket that is there (2026-12-30: 200 walks from seed 80 and 60 from 0).
 
 At a wildcard a socket is told by its port, so a move to a socket on the port of a wildcard one is `InvalidSocket`. With port 0
 that can happen by itself once in about 28,000 moves from all IPv4 addresses to an IPv6 one, whose ports are drawn
@@ -518,6 +541,28 @@ Equivalent: the wildcard flag of the other socket (a connection that has heard n
 address), the entry's `client` (`quic` refuses a server's connection itself). Unobservable: an empty receive not
 taken as idle (the worker turns for at most 10 ms; a clock the test moves would show it). *Not tested:* more than
 64 reports at once (the bound of eight reads), `takeErrors` failing, and `initSockets` with the option.
+
+**Mutation 2026-12-30, delta of the sockets that are kept** (`Options.kept_sockets`: the changed lines of `worker.zig`
+and `group.zig`; 60 mutants, ReleaseSafe): 56 killed, 4 equivalent, none open. The first run left 28, and its
+baseline showed a test that counted descriptors from another thread than the worker's, now counted there. The tests
+of `move_test.zig` run the worker on a thread and see what a connection sees; what was left is about single turns,
+and `kept_sockets_test.zig` has it, with the groups driven a turn at a time: two kept sockets, each with a place of
+its own, read in its turn, and the way out of who is there (the server knows each connection by its own address);
+the kept sockets read before the others every other time, a batch of one not written over by the next receive, and
+one with nothing to read not ending the look at the others; a batch of one that stays when the socket before a move
+goes in that turn; the epoll instance, which has a kept socket while the worker sleeps and not while it is deaf; an
+ICMP report taken when the socket is read; a receive that fails for want of memory (`udpio`'s seam), after which the
+socket stays, the report is taken and nothing is read for 10 ms; a full one, where the batch is lost and nothing
+waits; a caller's socket that is one of them, refused; one that breaks while its connection may move, which goes on
+from the current socket at once; one whose connection moves on, kept until that is proved elsewhere, its place free
+for the next; what was received from one and not looked at, lost with it; on a wildcard, the answer to what the
+server asks at the address a connection left, from that socket; and at a worker that takes clients, a new client at
+the listener after a read from a kept socket, and a client that came to a wildcard socket which is kept, answered
+from the address it asked. *Equivalent, cost only (3):* whether `arrivals` fetches once more in the turn that took
+a batch (twice), and the look at the kept sockets after an empty receive at the others: the next turn, or the sleep
+that the readable socket ends at once, comes to them. *Equivalent (1):* `got_left` cleared by a move; it names a slot
+that is kept, so the next fetch clears it before anything reads it. *Not tested:* a kept socket whose receive says
+the network is down (the same arm as want of memory).
 
 ## Anchoring
 

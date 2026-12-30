@@ -78,8 +78,10 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   them, to another socket. With `connections.watch_network = true` the client hears of the change from the system and does it by
   itself (Linux, no privilege needed); without it, word has to come from the application, which calls `move`, or
   `moveIfChanged` when it knows only that something may have changed. A connection that cannot move (its server forbids it) ends
-  what it has and takes no more requests: the next one has a new connection. A second move before it has ended closes it,
-  and what it still had fails. After `move(address)` the client stays on that address until `move(null)`.
+  what it has and takes no more requests: the next one has a new connection. If the network it was on is gone, what it had
+  fails after `connections.left_behind_ms` (3 s) and not after `silence_ms`. If its server still answers, it goes on
+  through the moves after that one too (up to four such sockets are kept for each worker thread; at a fifth, who is on
+  it is closed). After `move(address)` the client stays on that address until `move(null)`.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
@@ -97,8 +99,9 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   from nobody else. A new such list each time costs `fallback_ms` each time.
 - `RequestOptions.interim` is told of 103 (Early Hints) and the like while the request waits, as over TCP.
 - `move(null)` after the machine's network has changed (it returns how many moved and stayed): HTTP/3 connections go on from a new socket, requests under way
-  with them. `moveIfChanged()` does the same only if the machine would now send from another address to one of its servers, so it
-  may be called at every hint; `connections.watch_network` calls it when the system's addresses or routes change.
+  with them. `moveIfChanged()` does the same only if the machine would now send to one of its servers from another address, or
+  through another interface or router, or had no way there at the call before; so it may be called at every hint, and
+  `connections.watch_network` calls it when the system's addresses or routes change.
 - `learn` takes an `Alt-Svc` value that was kept from the last run; `stats` counts connections, fallbacks and repeats.
 
 ### Asking the DNS

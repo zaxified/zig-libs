@@ -3,7 +3,7 @@
 //! Fuzz harness for `connection` (`QUIC_FUZZ=<runs>[,<first seed>]`, see `fuzz_test.zig`):
 //! - `quic-connection`: two ends with real TLS over a network that loses, repeats, reorders, cuts and
 //!   damages, a clock that jumps, two applications, and in part of the runs a peer that puts frames of
-//!   any kind behind its real keys, or an allocator that gives out. Both ends call `migrate` and
+//!   any kind behind its real keys, or an allocator that gives out. Both ends call `migrate`, `probe` and
 //!   `abandonMigration` at any time. In part of them the client's address
 //!   changes at any time, somebody copies its datagrams and sends them from elsewhere, and the path carries
 //!   less than it did, or marks and bleaches ECN. After each step the sums of
@@ -83,6 +83,10 @@ const Label = enum {
     abandoned,
     migration_proved,
     migration_failed,
+    looked,
+    look_refused,
+    look_proved,
+    look_failed,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -349,8 +353,13 @@ const Run = struct {
         const to = if (src.index(4) == 0) c.path.local else homes[src.index(homes.len)];
         const now = r.d.now +| if (src.index(8) == 0) src.index(5000) * ms else 0;
         r.d.now = now;
-        if (src.index(3) == 0) {
+        const what = src.index(4);
+        if (what == 0) {
             if (c.abandonMigration(now)) mark(.abandoned);
+        } else if (what == 1) {
+            // A look before a move. Its question leaves by the one way there is here, so the server takes it for one of
+            // the path it knows, and answers.
+            if (c.probe(now, to)) mark(.looked) else |_| mark(.look_refused);
         } else if (c.migrate(now, to)) {
             mark(.migrated);
         } else |_| mark(.migrate_refused);
@@ -463,6 +472,7 @@ const Run = struct {
                 if (x.early) mark(.early_accepted);
             },
             .migrated => |x| if (x.proved) mark(.migration_proved) else mark(.migration_failed),
+            .probed => |x| if (x.proved) mark(.look_proved) else mark(.look_failed),
             else => {},
         };
         while (c.event()) |x| {
@@ -934,7 +944,7 @@ test "fuzz driver: QUIC_FUZZ (connection)" {
 
 test "fuzz harness: connection, 400 seeds (250 in Debug), reaches every outcome" {
     counts = @splat(0);
-    // The rarest label, `final_size_error`, is first hit by seed 229.
+    // The rarest label was first hit by seed 229 when this was counted (`final_size_error`, before `probe` was a step).
     const seeds: usize = if (@import("testkit").longForm("QUIC_FUZZ")) 400 else 250;
     for (0..seeds) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);

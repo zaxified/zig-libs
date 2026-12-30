@@ -11,7 +11,7 @@
 //! the next one is tried after a quarter of a second, or at once when one has failed. In which order: `client_addresses.zig`.
 
 const std = @import("std");
-const netaddr = @import("netaddr");
+const addresses = @import("client_addresses.zig");
 const datagram = @import("datagram.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
@@ -109,9 +109,11 @@ pub fn Pool(comptime E: type) type {
 
             origin: *Origin,
             address: Address,
-            /// If `E` keeps it: the address this machine sent from when the connection began, or after its last move.
-            /// The pool does not look at it.
-            from: ?netaddr.Ip = null,
+            /// If `E` keeps them: the address this machine sent from when the connection began, or after its last move,
+            /// and through what; and that the machine had no way to the server when it was last asked. The pool
+            /// does not look at them.
+            from: ?addresses.Way = null,
+            cut: bool = false,
             /// It neither spends a ticket nor takes one.
             no_ticket: bool = false,
             h3: H3,
@@ -420,8 +422,8 @@ pub fn Pool(comptime E: type) type {
 
         /// The client sends from elsewhere now (`Client.move`), and `pl` could not come along: it is where it was, on a
         /// network that may be gone, where a request would wait until the connection counts as lost. So it takes no
-        /// more requests. Those it has go on, and it ends with the last of them, or when `E` closes it (a second
-        /// move gives up the socket it is on). It still counts as one of `Settings.connections` until then. One that
+        /// more requests. Those it has go on, and it ends with the last of them, or when `E` closes it (its server
+        /// gives no sign of life). It still counts as one of `Settings.connections` until then. One that
         /// was not up yet ends at once, and its address is tried again from where the client sends now, with those
         /// behind it. It has done nothing wrong: nothing is said against its address, now or when it ends, and
         /// nobody's patience is used up. That holds for one that took no more requests already (the server's

@@ -500,13 +500,15 @@ fn aside(c: *Connection, p: *paths.Path, out: []u8) ?connection.Transmit {
     var n: usize = 0;
     // Room for one of them, the answer first; the other waits for more octets from there.
     if (p.answer) |data| n += (frame.Frame{ .path_response = data }).write(payload) catch return null;
-    if (p.ask and payload.len - n >= 9) n += (frame.Frame{ .path_challenge = paths.nextChallenge(c, p) }).write(payload[n..]) catch return null;
+    const asks = p.ask and payload.len - n >= 9;
+    if (asks) n += (frame.Frame{ .path_challenge = paths.nextChallenge(c, p) }).write(payload[n..]) catch return null;
     @memset(payload[n..], 0);
     if (c.config.qlog) |*sink| tellSent(c, sink, .application, pn, buf, head, payload.len);
     const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
     c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = false, .record = .empty }) catch return null;
     p.answer = null;
     p.count(c, len);
+    if (asks) paths.askedBeside(c, p, len);
     c.stats.packets_sent += 1;
     return give(c, p, .not_ect, len, len, 1);
 }

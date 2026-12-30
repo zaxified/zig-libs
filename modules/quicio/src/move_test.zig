@@ -29,6 +29,21 @@ const Mover = struct {
     moved: root.MoveError!root.Moved = .{},
     two: bool = false,
     bound: u32 = 0,
+    /// Sockets kept for those that could not leave them, and whether one of them is to break before anything else.
+    left: u8 = 0,
+    break_left: bool = false,
+    /// A client connection is proved on the current socket.
+    proved_here: bool = false,
+    /// Every client connection is asked for a sign of life (`quic`'s `expectAnswer`); and whether one still owes it.
+    ask: bool = false,
+    waiting: bool = false,
+    /// Before the move: who may not move is closed, and has not had a turn since when the move looks at it.
+    close_first: bool = false,
+    /// The address of the current socket, after the move.
+    here: quic.Address = undefined,
+    /// Descriptors of the process, counted on the worker's thread before it does anything more: a socket that goes
+    /// when a proof arrives is still there then, however fast the proof is.
+    open: usize = 0,
     done: std.atomic.Value(u32) = .init(0),
 
     fn run(t: *Group.Task, w: *Group.Worker) void {
@@ -36,9 +51,34 @@ const Mover = struct {
         if (m.forbid) for (w.entries) |slot| if (slot) |entry| {
             w.e.get(entry.h).?.peer_no_migration = true;
         };
+        if (m.break_left) for (&w.left) |*slot| if (slot.*) |*p| {
+            @import("test_world.zig").breakIt(&p.socket) catch {};
+        };
+        if (m.close_first) for (w.entries) |slot| if (slot) |entry| {
+            const c = w.e.get(entry.h).?;
+            if (c.peer_no_migration) c.close(0, "");
+        };
         if (m.to) |to| m.moved = w.move(to);
+        m.open = app.descriptors();
         m.two = w.prior != null;
+        m.left = w.left_n;
+        const here = w.socket.address();
+        m.here = here;
+        m.proved_here = for (w.entries) |slot| {
+            const entry = slot orelse continue;
+            if (entry.client and !entry.done and entry.home.eql(&here) and w.e.get(entry.h).?.state == .confirmed) break true;
+        } else false;
         m.bound = @import("test_world.zig").onPrior(w);
+        m.waiting = false;
+        for (w.entries) |slot| if (slot) |entry| {
+            if (!entry.client or entry.done) continue;
+            const c = w.e.get(entry.h).?;
+            if (m.ask) {
+                c.expectAnswer(w.now, 0);
+                w.e.wake(entry.h);
+            }
+            m.waiting = m.waiting or c.answer_by != null;
+        };
         m.done.store(1, .release);
     }
 
@@ -74,7 +114,12 @@ fn over(j: *Job) bool {
 
 /// A pair with a client on 127.0.0.1 and one connection that has `octets` to carry, and waits for `leave` after.
 fn begin(p: *Pair, job: *Job, octets: u64) !void {
-    try p.init(.{ .client_address = ip4(1) });
+    return beginWith(p, job, octets, 0);
+}
+
+/// As `begin`, with so many `Options.kept_sockets` at the client.
+fn beginWith(p: *Pair, job: *Job, octets: u64, kept_sockets: u8) !void {
+    try p.init(.{ .client_address = ip4(1), .kept_sockets = kept_sockets });
     errdefer p.deinit();
     try p.start();
     job.* = .{ .remote = p.server.address(), .octets = octets, .stay = true };
@@ -238,7 +283,7 @@ test "a server that said disable_active_migration: the connection stays, and its
     try testing.expect(m.two);
     try testing.expectEqual(@as(u32, 1), m.bound);
     // The new socket and the epoll instance.
-    try testing.expectEqual(open + 2, app.descriptors());
+    try testing.expectEqual(open + 2, m.open);
     try end(p, &job);
     try app.quiet(&p.client);
     // The connection is closing for a while yet, and the socket stays as long.
@@ -404,6 +449,239 @@ test "a batch the full socket did not take does not leave from another address w
         linked += @intFromBool(s.from == c and std.mem.eql(u8, &s.dcid, &old));
     }
     try testing.expectEqual(@as(usize, 0), linked);
+}
+
+/// One more connection of `p`'s client, from the socket it is on now, that stays open; when it returns the connection is
+/// proved there, so that this socket is the one a next move keeps.
+fn another(p: *Pair, job: *Job) !void {
+    job.* = .{ .remote = p.server.address(), .octets = 1000, .stay = true };
+    try testing.expect(p.client.post(0, &job.task));
+    try p.wait(job, settled);
+    var look: Mover = .{};
+    for (0..2000) |_| {
+        try look.post(&p.client, 0);
+        if (look.proved_here) return;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.TestNeverProved;
+}
+
+/// Until the client's worker has only the one socket again; `left`: how many it keeps for those that cannot leave.
+fn alone(p: *Pair) !void {
+    var look: Mover = .{};
+    for (0..2000) |_| {
+        try look.post(&p.client, 0);
+        if (!look.two and look.left == 0) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.TestSocketsStay;
+}
+
+/// Every client connection is asked for a sign of life, and each gives one: an acknowledgement of something sent after
+/// this call comes back by the socket the connection is at. One whose socket carried nothing would be over in three
+/// probe timeouts, which whoever calls this sees by its `closed`.
+fn answers(p: *Pair) !void {
+    var m: Mover = .{ .ask = true };
+    try m.post(&p.client, 0);
+    for (0..2000) |_| {
+        if (!m.waiting) return;
+        try io.sleep(.fromMilliseconds(5), .awake);
+        m = .{};
+        try m.post(&p.client, 0);
+    }
+    return error.TestNeverAnswered;
+}
+
+test "kept sockets: a connection that may not move goes on at its socket through a second and a third move, and the socket goes with it" {
+    try skipIfNoSecond();
+    const p = try testing.allocator.create(Pair);
+    defer testing.allocator.destroy(p);
+    var job: Job = undefined;
+    try beginWith(p, &job, 24_000_000, 2);
+    defer p.deinit();
+    const open = app.descriptors();
+
+    var m: Mover = .{ .to = .{ .address = ip4(2) }, .forbid = true };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .stayed = 1 }, try m.moved);
+    // One that is proved on the new socket: the next move gives up the one before, where the first is.
+    var second: Job = undefined;
+    try another(p, &second);
+    job.stayed = null;
+    m = .{ .to = .{ .address = ip4(3) } };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .moved = 1, .stayed = 1 }, try m.moved);
+    try testing.expectEqual(@as(?root.StayError, error.Disabled), job.stayed);
+    try testing.expectEqual(@as(u8, 1), m.left);
+    // Three sockets and the epoll instance, where there was one socket.
+    try testing.expectEqual(open + 3, m.open);
+    try p.wait(&second, proofSeen);
+    job.stayed = null;
+    m = .{ .to = .{ .address = ip4(4) } };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .moved = 1, .stayed = 1 }, try m.moved);
+    try testing.expectEqual(@as(?root.StayError, error.Disabled), job.stayed);
+    try testing.expectEqual(@as(u8, 1), m.left);
+    // What was still to come when the socket would have gone comes through it, and so does an answer asked for now
+    // (on a fast machine all of it may be there already).
+    try answers(p);
+    try testing.expect(job.closed == null);
+    try end(p, &job);
+    try end(p, &second);
+    try app.quiet(&p.client);
+    try alone(p);
+    try testing.expectEqual(open + 1, app.descriptors());
+}
+
+test "kept sockets: when all are in use, who cannot leave the next socket given up is closed, and those that were kept go on" {
+    try skipIfNoSecond();
+    const p = try testing.allocator.create(Pair);
+    defer testing.allocator.destroy(p);
+    var first: Job = undefined;
+    try beginWith(p, &first, 1000, 1);
+    defer p.deinit();
+    try p.wait(&first, settled);
+
+    var m: Mover = .{ .to = .{ .address = ip4(2) }, .forbid = true };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .stayed = 1 }, try m.moved);
+    var second: Job = undefined;
+    try another(p, &second);
+    // Neither may move: the first one's socket is kept, and the second stays where the worker was.
+    m = .{ .to = .{ .address = ip4(3) }, .forbid = true };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .stayed = 2 }, try m.moved);
+    try testing.expectEqual(@as(u8, 1), m.left);
+    var third: Job = undefined;
+    try another(p, &third);
+    // The second one's socket goes now, and there is no place for it.
+    m = .{ .to = .{ .address = ip4(4) } };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .moved = 1, .stayed = 2 }, try m.moved);
+    try testing.expectEqual(@as(u8, 1), m.left);
+    try p.wait(&second, over);
+    try testing.expectEqual(@as(?std.meta.Tag(quic.connection.Closed), .local), second.closed);
+    // It is open still, and its server answers through the socket that was kept.
+    try answers(p);
+    try testing.expect(settled(&first) and first.closed == null);
+    try end(p, &first);
+    try end(p, &third);
+    try alone(p);
+}
+
+test "kept sockets: a connection that is over already gets no socket kept for its close" {
+    try skipIfNoSecond();
+    const p = try testing.allocator.create(Pair);
+    defer testing.allocator.destroy(p);
+    var first: Job = undefined;
+    try beginWith(p, &first, 1000, 1);
+    defer p.deinit();
+    try p.wait(&first, settled);
+    var m: Mover = .{ .to = .{ .address = ip4(2) }, .forbid = true };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .stayed = 1 }, try m.moved);
+    var second: Job = undefined;
+    try another(p, &second);
+    // The first one's socket goes now. It may not move and cannot return, but it has only its close to say.
+    m = .{ .to = .{ .address = ip4(3) }, .close_first = true };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(root.Moved{ .moved = 1, .stayed = 1 }, try m.moved);
+    try testing.expectEqual(@as(u8, 0), m.left);
+    try p.wait(&first, over);
+    try testing.expectEqual(@as(?std.meta.Tag(quic.connection.Closed), .local), first.closed);
+    try end(p, &second);
+    try alone(p);
+}
+
+test "kept sockets: at a worker that takes clients nothing begins at a kept socket, and it goes with the last that was kept there" {
+    try skipIfNoSecond();
+    var apps: [3]app.Peer = undefined;
+    for (&apps) |*a| try a.init();
+    var o: root.Options = .{ .address = ip4(1), .endpoint = app.endpoint(true), .close_ns = 0, .kept_sockets = 1 };
+    var middle: Group = undefined;
+    try app.make(&middle, testing.allocator, apps[0..1], o);
+    defer middle.deinit();
+    var far: Group = undefined;
+    try app.make(&far, testing.allocator, apps[1..2], o);
+    defer far.deinit();
+    o.endpoint = app.endpoint(false);
+    var near: Group = undefined;
+    try app.make(&near, testing.allocator, apps[2..3], o);
+    defer near.deinit();
+    const groups = [_]*Group{ &middle, &far, &near };
+    for (groups) |g| try g.start();
+    const listens = middle.address();
+
+    // A socket for what the worker begins itself, beside the one it listens on.
+    var m: Mover = .{ .to = .{ .address = ip4(2) } };
+    try m.post(&middle, 0);
+    const second = m.here;
+    try testing.expect(!second.eql(&listens));
+    // A client it takes while that socket is the current one, and a connection it begins from there.
+    var in: Job = .{ .remote = listens, .octets = 100, .stay = true };
+    try testing.expect(near.post(0, &in.task));
+    var out: Job = .{ .remote = far.address(), .octets = 100, .stay = true };
+    try testing.expect(middle.post(0, &out.task));
+    for ([_]*Job{ &in, &out }) |j| try app.until(&groups, j, settled);
+    // Its server forbids moving: at the next move the socket is kept for it.
+    m = .{ .to = .{ .address = ip4(3) }, .forbid = true };
+    try m.post(&middle, 0);
+    try testing.expectEqual(root.Moved{ .stayed = 2 }, try m.moved);
+    try testing.expectEqual(@as(u8, 1), m.left);
+
+    // A first packet that comes to that socket is refused, whatever the App would say to it.
+    var late: Job = .{ .remote = second, .octets = 100 };
+    try testing.expect(near.post(0, &late.task));
+    try app.until(&groups, &late, over);
+    try testing.expectEqual(@as(?std.meta.Tag(quic.connection.Closed), .peer), late.closed);
+    try testing.expectEqual(@as(u64, 0), late.back);
+
+    // The one that was kept there goes, and the socket with it: the client that was taken while the socket was the
+    // current one is not there, and does not hold it.
+    out.leave.store(true, .release);
+    out.link.wake();
+    try app.until(&groups, &out, over);
+    for (0..2000) |_| {
+        m = .{};
+        try m.post(&middle, 0);
+        if (m.left == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestSocketStillKept;
+    in.want.store(1, .release);
+    in.link.wake();
+    try app.until(&groups, &in, struct {
+        fn done(x: *Job) bool {
+            return x.seen.load(.acquire) == 1;
+        }
+    }.done);
+}
+
+test "kept sockets: one that breaks is given up, and who was there is closed" {
+    try skipIfNoSecond();
+    const p = try testing.allocator.create(Pair);
+    defer testing.allocator.destroy(p);
+    var first: Job = undefined;
+    try beginWith(p, &first, 1000, 2);
+    defer p.deinit();
+    try p.wait(&first, settled);
+    const open = app.descriptors();
+
+    var m: Mover = .{ .to = .{ .address = ip4(2) }, .forbid = true };
+    try m.post(&p.client, 0);
+    var second: Job = undefined;
+    try another(p, &second);
+    m = .{ .to = .{ .address = ip4(3) } };
+    try m.post(&p.client, 0);
+    try testing.expectEqual(@as(u8, 1), m.left);
+    m = .{ .break_left = true };
+    try m.post(&p.client, 0);
+    // The server says something there, so that the worker looks.
+    try p.wait(&first, over);
+    try testing.expectEqual(@as(?std.meta.Tag(quic.connection.Closed), .local), first.closed);
+    try end(p, &second);
+    try alone(p);
+    try testing.expectEqual(open + 1, app.descriptors());
+    try testing.expect(p.client.stats(0).receive_errors != 0);
 }
 
 test "a connection that cannot leave the socket given up says so from there" {

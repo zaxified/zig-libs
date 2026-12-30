@@ -282,7 +282,7 @@ pub const Worker = struct {
                 @memcpy(w.host.token[0..x.len], x);
                 w.host.token_len = x.len;
             },
-            .handshake_confirmed, .path_changed, .datagram_room, .migrated => {},
+            .handshake_confirmed, .path_changed, .datagram_room, .migrated, .probed => {},
             .signature_needed => return error.Unexpected,
         };
         while (c.event()) |x| switch (x) {

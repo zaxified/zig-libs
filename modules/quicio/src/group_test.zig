@@ -460,6 +460,17 @@ test "address check: changed while the group runs, and it holds for the clients 
     }
 }
 
+test "kept sockets: more than `max_kept_sockets` is refused, that many is not" {
+    var apps: [1]Peer = undefined;
+    try apps[0].init();
+    var g: Group = undefined;
+    var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(false), .kept_sockets = root.max_kept_sockets + 1 };
+    try testing.expectError(error.InvalidConfig, g.init(testing.allocator, app.io, &apps, o));
+    o.kept_sockets = root.max_kept_sockets;
+    try g.init(testing.allocator, app.io, &apps, o);
+    g.deinit();
+}
+
 test "address check: a value of the caller's own is refused, as the group has one, and a factor nobody may have" {
     var apps: [1]Peer = undefined;
     try apps[0].init();

@@ -306,6 +306,9 @@ pub const Notice = union(enum) {
     /// connection is back on the path it had before, or, when the server has left it no connection ID
     /// for that one, over (`Closed.path_lost` follows). `local` is the label of that path.
     migrated: struct { local: Address, proved: bool },
+    /// Client: what became of the latest `probe`. `proved`: the server answered at the path labelled `local`, and a
+    /// `migrate` there is done at once. Else nobody answered in three probe timeouts, and nothing is kept of it.
+    probed: struct { local: Address, proved: bool },
 };
 
 pub const Stats = struct {
@@ -489,6 +492,8 @@ pub const Connection = struct {
     /// The others, while there are any.
     side_paths: ?*paths.Side = null,
     validation: paths.Validation = .{},
+    /// Client: `probe`.
+    probing: paths.Probing = .{},
     challenge_key: [16]u8,
     challenges: u32 = 0,
     /// New addresses followed since `moves_from`.
@@ -561,6 +566,10 @@ pub const Connection = struct {
     asked: bool = false,
     /// When the peer was last heard or pinged.
     alive_at: Instant,
+    /// `expectAnswer`: the peer has to be heard by then.
+    answer_by: ?Instant = null,
+    /// The first 1-RTT packet number sent after `expectAnswer`: an acknowledgement from there on is the answer.
+    answer_from: u62 = 0,
     /// Server: when the 0-RTT read keys go.
     early_until: ?Instant = null,
     update_wanted: bool = false,
@@ -568,7 +577,7 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, _: u1 = 0 } = .{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, probed: bool = false } = .{},
     /// DATAGRAM payloads that wait to be sent and to be taken.
     datagram_out: datagram.Queue = .{},
     datagram_in: datagram.Queue = .{},
@@ -981,9 +990,34 @@ pub const Connection = struct {
     }
 
     fn idleDeadline(c: *const Connection) ?Instant {
-        if (c.idle_timeout == 0) return null;
         // §10.1: never less than three probe timeouts, or one lost packet could end it.
-        return c.idle_from +| @max(c.idle_timeout, 3 * c.recovery.probeTimeout());
+        const idle: ?Instant = if (c.idle_timeout == 0) null else c.idle_from +| @max(c.idle_timeout, 3 * c.recovery.probeTimeout());
+        const asked = c.answer_by orelse return idle;
+        return @min(asked, idle orelse asked);
+    }
+
+    /// Asks the peer for a sign of life now (a PING) and gives it `within` nanoseconds: if it has acknowledged nothing
+    /// by then that was sent after this call, the connection is over as by its idle timeout (`Closed.idle_timeout`),
+    /// however long that is, also if it has none. Never less than three probe timeouts from now, in which a packet that
+    /// was lost is sent twice more. For a way that may be gone (the machine has left a network) while something is under
+    /// way that should not wait for the idle timeout. The answer is an acknowledgement of the PING or of anything sent
+    /// after it, by whichever path it comes: what the peer sent before, and what waited in a socket, says nothing of
+    /// the way now. After it the idle timeout is all that holds again. Asked once more before the answer, the earlier
+    /// end stays. During the handshake nothing is asked: its own timeout holds there.
+    pub fn expectAnswer(c: *Connection, now: Instant, within: u64) void {
+        if (c.isOver() or c.state == .handshaking) return;
+        c.advance(now);
+        c.ping_owed = true;
+        const by = c.now +| @max(within, 3 * c.recovery.probeTimeout());
+        if (c.answer_by == null) c.answer_from = c.recovery.numbers()[@backingInt(recovery_mod.Space.application)];
+        c.answer_by = @min(by, c.answer_by orelse by);
+    }
+
+    /// An ACK frame was processed: is it the answer `expectAnswer` waits for?
+    pub fn answered(c: *Connection) void {
+        if (c.answer_by == null) return;
+        const largest = c.recovery.largestAcked(.application) orelse return;
+        if (largest >= c.answer_from) c.answer_by = null;
     }
 
     fn aliveDeadline(c: *const Connection) ?Instant {
@@ -1175,6 +1209,10 @@ pub const Connection = struct {
             c.notices.migrated = false;
             return .{ .migrated = .{ .local = c.path.local, .proved = c.migration_proved } };
         }
+        if (c.notices.probed) {
+            c.notices.probed = false;
+            return .{ .probed = .{ .local = c.probing.local, .proved = c.probing.proved } };
+        }
         // The next address may be there before the last one was told, and is not proved yet.
         if (c.notices.path_changed and c.path.validated) {
             c.notices.path_changed = false;
@@ -1345,7 +1383,8 @@ pub const Connection = struct {
     /// caller, which `Transmit.local` gives back; it may be the one before, for a socket whose address
     /// the client does not know. The path is used at once, with a connection ID of the server's that no
     /// packet went to yet, and with congestion and round trip begun anew; PATH_CHALLENGE asks the server
-    /// there. Call `transmit` after it. After an error nothing has changed.
+    /// there. Call `transmit` after it. After an error nothing has changed, but for `NoConnectionId` while a `probe`
+    /// of another label holds one: that look is given up, and the server gives an ID for the next call.
     ///
     /// Datagrams are 1200 octets again until a larger size is found (§9.4): DATAGRAMs waiting for the
     /// larger one are dropped. `Notice.migrated` says what came of it, once for the latest move: a
@@ -1355,6 +1394,29 @@ pub const Connection = struct {
         // The proof is timed from now, not from the last datagram of a connection that was waiting.
         c.advance(now);
         return paths.migrate(c, local);
+    }
+
+    pub const ProbeError = paths.ProbeError;
+
+    /// Client: asks the server from another local address while everything goes on by the path in use (RFC 9000
+    /// §9.1), for an owner that has the choice between two ways and wants to know that the other one carries before
+    /// it takes it. `local` is a label as for `migrate`, another one than that of the path in use and, while a move
+    /// is not proved yet, than the one it moved from (`error.SamePath`). A PATH_CHALLENGE leaves from there in a datagram of its own, of 1200 octets, with a
+    /// connection ID of the server's that no packet went to yet, three times at the most; what the server asks
+    /// there is answered from there. Call `transmit` after it. `Notice.probed` says what came of it: an answer, or
+    /// none within three probe timeouts (3 s at the least). After an error nothing has changed, but for
+    /// `NoConnectionId` as in `migrate`.
+    ///
+    /// One look at a time. The same label while it is asked changes nothing; another label gives up the look before,
+    /// of which nothing more is told; a `migrate` to another label ends it when that move is proved, and one that
+    /// was still asked is told as not proved then. A `migrate` to a label that was proved so is proved at once
+    /// (`Notice.migrated` in the same turn), keeps nothing to go back to, and begins with congestion and round trip
+    /// anew as any move (§9.4); one to a label that is asked and not answered yet is a move like any other, with
+    /// the connection ID of the look and no `Notice.probed`. What was proved is kept until then, with its connection
+    /// ID: it says that the way carried when it was asked, not that it still does.
+    pub fn probe(c: *Connection, now: Instant, local: Address) ProbeError!void {
+        c.advance(now);
+        return paths.probe(c, local);
     }
 
     /// Gives up a `migrate` that is not proved yet: the path before is in use again, at once and without a

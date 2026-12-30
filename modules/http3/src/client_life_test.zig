@@ -228,6 +228,73 @@ test "a server that falls silent: the request fails when the silence is long eno
     try testing.expectEqual(2, p.h3.stats().connections_opened);
 }
 
+/// A script whose answer never ends, and that forbids its clients to move.
+const Unending = struct {
+    fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+        p.head(id, "200", false);
+        p.data(id, "first", false);
+    }
+
+    /// The request is under way, the server stands still, and the client has moved without the connection. How
+    /// long until the request fails, in milliseconds.
+    fn leftBehind(o: client.Options) !i64 {
+        var p: Pair = undefined;
+        try p.init(on, o, .{});
+        defer p.deinit();
+        p.script.config.migration = false;
+        var res = try p.http.request(.get, p.url(), .{});
+        defer res.deinit();
+        try testing.expectEqualStrings("first", try res.reader().take(5));
+        p.script.frozen.store(true, .release);
+        const from = std.Io.Clock.awake.now(io);
+        try testing.expectEqual(client.Moved{ .stayed = 1 }, try p.h3.move(null));
+        try testing.expectError(error.ReadFailed, res.reader().takeByte());
+        return from.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    }
+};
+
+test "move: a connection that stayed, on a network that is gone, loses its request after `left_behind_ms` and not after `silence_ms`" {
+    var o = ch.plain;
+    o.connections.silence_ms = 30_000;
+    o.connections.left_behind_ms = 300;
+    const took = try Unending.leftBehind(o);
+    errdefer std.debug.print("{d} ms\n", .{took});
+    try testing.expect(took >= 250);
+    try testing.expect(took < 10_000);
+}
+
+test "move: with `left_behind_ms` 0 a connection that stayed is asked nothing, and is lost when the silence is long enough" {
+    var o = ch.plain;
+    o.connections.silence_ms = 1500;
+    o.connections.keep_alive_ms = 0;
+    o.connections.left_behind_ms = 0;
+    const took = try Unending.leftBehind(o);
+    errdefer std.debug.print("{d} ms\n", .{took});
+    // Three probe timeouts, which is what it would have had if asked, are a tenth of a second here.
+    try testing.expect(took >= 1000);
+}
+
+test "move: a connection that stayed and whose server answers goes on with its download, long after `left_behind_ms`" {
+    const Fixed = struct {
+        fn tweak(o: *serve.Options) void {
+            o.connections.migration = false;
+        }
+    };
+    var o = ch.plain;
+    o.connections.left_behind_ms = 100;
+    var r: Rig = undefined;
+    try r.init(o, .{}, Fixed.tweak);
+    defer r.deinit();
+    var res = try r.http.request(.get, r.url("/endless"), .{});
+    defer res.deinit();
+    const body = res.reader();
+    try body.discardAll(1000);
+    try testing.expectEqual(client.Moved{ .stayed = 1 }, try r.h3.move(null));
+    io.sleep(.fromMilliseconds(500), .awake) catch {};
+    // More than the server may be ahead: the connection takes and gives as before.
+    try body.discardAll(8 << 20);
+}
+
 test "a sign of life goes out while an answer is under way and the server says nothing" {
     const S = struct {
         fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {

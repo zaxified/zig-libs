@@ -140,6 +140,8 @@ pub const Side = struct {
     slots: [max_side]?Path = @splat(null),
     /// The slot of the path to return to.
     fallback: ?u8 = null,
+    /// Client: the slot of the local address it looks at before it moves there (`probe`).
+    probe: ?u8 = null,
     /// The slot to be taken next when none is free.
     next: u8 = 0,
     /// Round trip and window of the fallback, if the peer's IP address is another one now.
@@ -170,6 +172,25 @@ pub const Validation = struct {
     until: Instant = 0,
     /// Which of the challenges were in a datagram of full size, by bit.
     full: u8 = 0,
+};
+
+/// A client's look at another local address before it moves there (`Connection.probe`).
+pub const Probing = struct {
+    /// Then it is given up. Null: none is under way.
+    ends_at: ?Instant = null,
+    /// When the next challenge goes out.
+    again_at: ?Instant = null,
+    /// Which of the challenges were in a datagram of full size, by bit.
+    full: u8 = 0,
+    /// What `Notice.probed` says: the label that was asked at, and whether the server answered there.
+    local: Address = undefined,
+    proved: bool = false,
+    /// The challenges of the two looks that were over last, the newer first: `count` numbers from `first` on. Their
+    /// answers may still be on their way, and are no noise then. Two, because one that is given up for another is
+    /// followed by the proof of that other within a round trip.
+    late: [2]Late = @splat(.{}),
+
+    const Late = struct { first: u32 = 0, count: u8 = 0 };
 };
 
 // ── what comes in ───────────────────────────────────────────────────────────
@@ -274,14 +295,43 @@ pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
         }
         return true;
     }
-    const s = c.side_paths orelse return false;
-    for (&s.slots) |*slot| if (slot.*) |*p| {
-        if (asked(c, p, data) == null) continue;
+    const s = c.side_paths orelse return lateAnswer(c, data);
+    for (&s.slots, 0..) |*slot, at| if (slot.*) |*p| {
+        const i = asked(c, p, data) orelse continue;
+        if (s.probe != null and s.probe.? == at) {
+            // §8.2.1: only the answer to a datagram of full size says that the path carries them.
+            if (c.probing.ends_at == null or c.probing.full >> @intCast(i) & 1 == 0) return true;
+            // The answers to its other questions come after this one.
+            lookOver(c, p);
+            c.probing.proved = true;
+            c.notices.probed = true;
+            p.ask = false;
+        }
         proved(c, p);
         p.asked = 0;
         return true;
     };
+    return lateAnswer(c, data);
+}
+
+/// Is it the answer to a look that is over? It says nothing any more, and nobody made it up.
+fn lateAnswer(c: *const Connection, data: *const [8]u8) bool {
+    for (c.probing.late) |late| for (0..late.count) |i| {
+        if (std.mem.eql(u8, &challenge(c, late.first +% @as(u32, @intCast(i))), data)) return true;
+    };
     return false;
+}
+
+/// The look in `p` is over, or asked anew.
+fn lookOver(c: *Connection, p: *const Path) void {
+    // One that was answered has them noted already.
+    if (p.asked != 0) {
+        // Read first: the elements of the new value are written in place one by one, the first before the second is read.
+        const before = c.probing.late[0];
+        c.probing.late = .{ .{ .first = p.first_asked, .count = p.asked }, before };
+    }
+    c.probing.ends_at = null;
+    c.probing.again_at = null;
 }
 
 fn asked(c: *const Connection, p: *const Path, data: *const [8]u8) ?u8 {
@@ -318,7 +368,10 @@ fn keyBody(out: *[16]u8, seed: *const [32]u8) void {
 pub fn idsChanged(c: *Connection, before: u62) void {
     const s = c.side_paths orelse return;
     const current = inUse(c);
-    for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
+    // The way back first, when there is not an unused one for each: the connection falls on it, and whatever else is
+    // here is only asked.
+    for ([_]bool{ true, false }) |back_first| for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
+        if ((s.fallback != null and s.fallback.? == i) != back_first) continue;
         if (c.remote_ids.cidOf(p.theirs) != null) continue;
         if (p.theirs == before) {
             p.theirs = current;
@@ -326,7 +379,7 @@ pub fn idsChanged(c: *Connection, before: u62) void {
             take(c, seq);
             p.theirs = seq;
         } else if (c.side == .server) remove(c, s, @intCast(i));
-        // A client keeps its way back, and `refill` gives it an ID when the server has sent one.
+        // A client keeps its way back and what it looks at, and `refill` gives them an ID when the server has sent one.
     };
     freeIfEmpty(c);
     c.paths_changed +%= 1;
@@ -348,17 +401,43 @@ pub fn older(c: *Connection, local: *const Address, used: ?u62) ?*Path {
     return if (p.ours == seq and c.path.ours != seq) p else null;
 }
 
+/// Client: the path beside the one in use that a packet came on which came to `local`, addressed to `used` of ours:
+/// the one to return to (`older`), or the one it looks at before it moves. What the server asks there is answered
+/// from there (§8.2.2), and says nothing about the path in use.
+pub fn beside(c: *Connection, local: *const Address, used: ?u62) ?*Path {
+    if (older(c, local, used)) |p| return p;
+    if (c.side != .client) return null;
+    const s = c.side_paths orelse return null;
+    const p = &s.slots[s.probe orelse return null].?;
+    // Never the label of the path in use: `probe` takes neither that one nor the one of the way back, which is the only
+    // other label the connection can come to without a move, and a move to the label of a look takes the look with it.
+    return if (local.eql(&p.local)) p else null;
+}
+
 /// Client: the path to return to has lost its connection ID to the server's `retire_prior_to`. The next unused
-/// one is its.
+/// one is its, and the one after that goes to the label it looks at, if that has lost its own.
 fn refill(c: *Connection) void {
     if (c.side != .client) return;
     const s = c.side_paths orelse return;
-    const p = &s.slots[s.fallback orelse return].?;
-    if (c.remote_ids.cidOf(p.theirs) != null) return;
-    const seq = c.remote_ids.spare() orelse return;
-    take(c, seq);
-    p.theirs = seq;
-    c.paths_changed +%= 1;
+    for ([_]?u8{ s.fallback, s.probe }) |at| {
+        const p = &s.slots[at orelse continue].?;
+        if (c.remote_ids.cidOf(p.theirs) != null) continue;
+        const seq = c.remote_ids.spare() orelse return;
+        take(c, seq);
+        p.theirs = seq;
+        c.paths_changed +%= 1;
+    }
+}
+
+/// No connection ID is left for a path that begins at `local`, and a look at another label has one. That one went
+/// from there and goes from nowhere else (§9.5), but the look is given up for it, so that the server gives another: a
+/// move or a look that is asked for now counts more than one that was asked for before.
+fn yieldLook(c: *Connection, local: *const Address) void {
+    const s = c.side_paths orelse return;
+    const i = s.probe orelse return;
+    if (s.slots[i].?.local.eql(local)) return;
+    remove(c, s, i);
+    freeIfEmpty(c);
 }
 
 /// Before there is no room to remember more connection IDs given up, a path that is proved goes on with one that no
@@ -392,7 +471,8 @@ pub const MigrateError = error{
     /// The server said `disable_active_migration`.
     Disabled,
     /// The server has given no connection ID that no packet went to yet, or takes none (§9.5). It
-    /// gives more after one is retired, a round trip later.
+    /// gives more after one is retired, a round trip later. A look at another label (`probe`) that holds one is
+    /// given up with this error, so that the server does: the one thing an error changes.
     NoConnectionId,
     OutOfMemory,
 };
@@ -404,8 +484,23 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     if (c.state != .confirmed) return error.HandshakeNotConfirmed;
     if (c.peer_no_migration) return error.Disabled;
     if (c.remote_ids.cid().len == 0) return error.NoConnectionId;
-    const seq = c.remote_ids.spare() orelse return error.NoConnectionId;
+    // A look at `local` (`probe`) has the connection ID that went from there, and its answer is the proof. One that has no
+    // answer yet ends without a word: the move asks there itself.
+    const looked = lookAt(c, &local);
+    const alive = if (looked) |x| x.alive else false;
+    // The proof is of the way, whatever connection ID goes over it.
+    const ready = if (looked) |x| c.side_paths.?.slots[x.slot].?.validated else false;
+    const seq = if (alive) c.side_paths.?.slots[looked.?.slot].?.theirs else c.remote_ids.spare() orelse {
+        yieldLook(c, &local);
+        return error.NoConnectionId;
+    };
     const s = sideOf(c) orelse return error.OutOfMemory;
+    if (looked) |x| {
+        // Not `remove`: its ID is in use from now on, or the server has retired it.
+        lookOver(c, &s.slots[x.slot].?);
+        s.slots[x.slot] = null;
+        s.probe = null;
+    }
 
     var before = c.path;
     before.theirs = inUse(c);
@@ -430,7 +525,86 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     c.notices.migrated = false;
     c.stats.paths_followed += 1;
     changed(c, false);
+    if (ready) {
+        // Nothing to wait for, and nowhere to go back to.
+        proved(c, &c.path);
+        return succeeded(c);
+    }
     begin(c);
+}
+
+pub const ProbeError = MigrateError || error{
+    /// `local` is the label of the path in use: what leaves from there goes the way everything goes. Or, while a move
+    /// is not proved yet, the label the connection moved from: that way is proved, and the connection returns to it
+    /// by itself when the move fails.
+    SamePath,
+};
+
+/// `Connection.probe`.
+pub fn probe(c: *Connection, local: Address) ProbeError!void {
+    if (c.side != .client) return error.NotClient;
+    if (c.isOver()) return error.Closed;
+    if (c.state != .confirmed) return error.HandshakeNotConfirmed;
+    // §9: then nothing may leave from another local address, a probe neither.
+    if (c.peer_no_migration) return error.Disabled;
+    if (local.eql(&c.path.local)) return error.SamePath;
+    // The way back was the path in use and is proved. The connection returns there by itself when the move fails, and
+    // a look there would be at the label of the path in use then.
+    if (c.side_paths) |s| if (s.fallback) |i| if (local.eql(&s.slots[i].?.local)) return error.SamePath;
+    // §9.5: an ID that went from one local address goes from no other, so that of a look before is of no use here.
+    // The same label again has the ID that went from there before.
+    const looked = lookAt(c, &local);
+    const again: ?u8 = if (looked) |x| (if (x.alive) x.slot else null) else null;
+    // One that is being asked there goes on as it is.
+    if (again != null and c.probing.ends_at != null) return;
+    // A server that takes no connection IDs has none to spare either.
+    const seq = if (again) |i| c.side_paths.?.slots[i].?.theirs else c.remote_ids.spare() orelse {
+        yieldLook(c, &local);
+        return error.NoConnectionId;
+    };
+    const s = sideOf(c) orelse return error.OutOfMemory;
+    if (s.probe) |i| {
+        if (again == null) remove(c, s, i) else lookOver(c, &s.slots[i].?);
+    }
+    const i = again orelse blk: {
+        const free = freeSlot(c, s);
+        take(c, seq);
+        break :blk free;
+    };
+    s.slots[i] = .{ .local = local, .remote = c.path.remote, .validated = false, .trusted = true, .factor = c.path.factor, .theirs = seq, .ask = true };
+    s.probe = i;
+    // Read before the assignment: its fields are written one by one, in an order that is not this one's to choose.
+    const late = c.probing.late;
+    c.probing = .{ .ends_at = c.now +| patience * @max(c.recovery.probeTimeout(), initial_timeout), .local = local, .late = late };
+    c.notices.probed = false;
+    // Not `paths_changed`: a stateless reset is known by the tokens of the ID in use and of the way back, and a look
+    // changes neither.
+}
+
+/// The look at another local address has no answer: its connection ID is given up, and the owner is told (`remove`).
+fn probeFailed(c: *Connection) void {
+    const s = c.side_paths.?;
+    remove(c, s, s.probe.?);
+    freeIfEmpty(c);
+}
+
+/// Client: the slot of the look at `local`, and whether the connection ID that went from there is still one of the
+/// server's: it may have retired it since (`idsChanged`), and then nothing of the look is of use.
+fn lookAt(c: *const Connection, local: *const Address) ?struct { slot: u8, alive: bool } {
+    const s = c.side_paths orelse return null;
+    const i = s.probe orelse return null;
+    const p = &s.slots[i].?;
+    if (!p.local.eql(local)) return null;
+    return .{ .slot = i, .alive = c.remote_ids.cidOf(p.theirs) != null };
+}
+
+/// A path that is not in use was asked, in a datagram of `size` octets.
+pub fn askedBeside(c: *Connection, p: *const Path, size: usize) void {
+    const s = c.side_paths orelse return;
+    if (p != &s.slots[s.probe orelse return].?) return;
+    const i: u3 = @intCast(p.asked - 1);
+    if (size >= full_size) c.probing.full |= @as(u8, 1) << i;
+    c.probing.again_at = if (p.asked == max_challenges) null else c.now +| (c.recovery.probeTimeout() << i);
 }
 
 /// `Connection.abandonMigration`.
@@ -495,7 +669,8 @@ pub fn release(c: *Connection) void {
 /// A free slot. When there is none, that of an address that only probed, each in its turn.
 fn freeSlot(c: *Connection, s: *Side) u8 {
     for (&s.slots, 0..) |*slot, i| if (slot.* == null) return @intCast(i);
-    if (s.next == s.fallback) s.next = (s.next + 1) % max_side;
+    // Two of the three at most: the way back, and what a client looks at.
+    while (s.next == s.fallback or s.next == s.probe) s.next = (s.next + 1) % max_side;
     const i = s.next;
     s.next = (i + 1) % max_side;
     remove(c, s, i);
@@ -509,6 +684,15 @@ fn remove(c: *Connection, s: *Side, i: u8) void {
     if (s.fallback == i) {
         s.fallback = null;
         c.recovery.forgetPath();
+    }
+    if (s.probe == i) {
+        s.probe = null;
+        // Who waits for the answer is told that none comes.
+        if (c.probing.ends_at != null) {
+            c.probing.proved = false;
+            c.notices.probed = true;
+            lookOver(c, &p);
+        }
     }
     giveUp(c, p.theirs);
 }
@@ -690,8 +874,10 @@ pub fn challenged(c: *Connection, size: usize) void {
 }
 
 pub fn deadline(c: *const Connection) ?Instant {
-    const end = c.validation.ends_at orelse return null;
-    return @min(end, c.validation.again_at orelse end);
+    const look: ?Instant = if (c.probing.ends_at) |end| @min(end, c.probing.again_at orelse end) else null;
+    const end = c.validation.ends_at orelse return look;
+    const own = @min(end, c.validation.again_at orelse end);
+    return @min(own, look orelse own);
 }
 
 /// How many challenges may follow the next datagram to the path in use, if it stays without an answer.
@@ -702,6 +888,12 @@ pub fn challengesLeft(c: *const Connection) u8 {
 
 /// Whatever of it is due.
 pub fn tick(c: *Connection) void {
+    if (c.probing.ends_at) |end| {
+        if (end <= c.now) probeFailed(c) else if (c.probing.again_at) |t| if (t <= c.now) {
+            c.probing.again_at = null;
+            c.side_paths.?.slots[c.side_paths.?.probe.?].?.ask = true;
+        };
+    }
     const end = c.validation.ends_at orelse return;
     if (end <= c.now) return failed(c);
     if (c.validation.again_at) |t| if (t <= c.now) {

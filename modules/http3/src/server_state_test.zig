@@ -1512,6 +1512,127 @@ test "body_limits: max_bytes of a route, below the connection's, above it and no
     };
 }
 
+test "body_limits: a collected body of a route with a rate of its own, on a connection without one, has its looks from the head on" {
+    inline for (both) |T| {
+        var p: Probe = .{ .own = .{ .timeout = span, .rate = 10 } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        const own = try r.request(&postTo("/own"), false);
+        try r.run();
+        // No handler waits for it, so nothing but the window that began with its head brings the owner back.
+        try ticks(&r, own, span - second);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        try ticks(&r, own, 2 * second);
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(own)));
+        try testing.expectEqual(@as(u32, 0), p.entered.load(.monotonic));
+        try r.empty();
+    }
+}
+
+test "body_limits: a collected body of a route without a rate stands for many windows beside one that keeps the rate" {
+    const body: [160]u8 = @splat('b');
+    inline for (both) |T| {
+        var p: Probe = .{ .own = .{ .rate = 0 } };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = rated(&p);
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        const own = try r.request(&postTo("/own"), false);
+        const up = try r.request(&postTo("/up"), false);
+        try r.run();
+        // Twenty windows, and sixteen looks in each at the one that has a rate.
+        for (0..40) |_| {
+            try r.send(own, "x", false);
+            try r.send(up, &body, false);
+            try ticks(&r, up, span / 2);
+        }
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(own)));
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(up)));
+        try r.send(own, "y", true);
+        try r.send(up, "", true);
+        try r.run();
+        try testing.expectEqual(@as(usize, 41), r.seen(own).body.items.len);
+        try testing.expectEqual(@as(usize, 40 * body.len), r.seen(up).body.items.len);
+        try r.empty();
+    }
+}
+
+// What a body brings is good, for a request that waits behind it, for the time the larger of two rates says: the
+// connection's and the one of the request it is of.
+test "body_limits: an octet now and then keeps a request that waits only where neither the route nor the connection has a rate" {
+    const T = StreamsTransport;
+    const Case = struct { limits: session.Limits, own: http.mux.BodyLimits, keeps: bool, ends: bool };
+    const cases = [_]Case{
+        // The connection's rate holds for a route that has none.
+        .{ .limits = .{ .body_timeout = span, .body_rate = 10 }, .own = .{ .rate = 0 }, .keeps = false, .ends = false },
+        // The route's holds on a connection that has none.
+        .{ .limits = .{}, .own = .{ .timeout = span, .rate = 10 }, .keeps = false, .ends = true },
+        // A rate without a clock is none.
+        .{ .limits = .{ .body_timeout = 0, .body_rate = 1000 }, .own = .{}, .keeps = true, .ends = false },
+    };
+    for (cases) |case| {
+        var p: Probe = .{ .own = case.own };
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.limits = case.limits;
+        o.stream_request = always;
+        o.max_unread_stream = 1000;
+        o.body_limits = Probe.ownLimits;
+        try r.init(.{ .options = o, .threads = true, .client = patient, .max_handlers = 1 });
+        defer r.deinit();
+        const drips = try r.request(&postTo("/own"), false);
+        try awaited(&r, drips);
+        // No handler is left for this one, and it has more than there is a place for.
+        const waits = try r.request(&postTo("/up"), false);
+        const body: [2000]u8 = @splat('b');
+        try r.send(waits, &body, false);
+        // Ten minutes, an octet every eight seconds, and `unread_timeout` is one minute.
+        for (0..75) |_| {
+            try r.send(drips, "x", false);
+            try awaited(&r, drips);
+            try ticks(&r, drips, span / 2);
+            if (lost(r.seen(drips)) != null or lost(r.seen(waits)) != null) break;
+        }
+        if (case.ends) try starved(&r, drips, 6 * span);
+        try testing.expectEqual(@as(?u62, if (case.keeps) null else code.request_rejected), lost(r.seen(waits)));
+        try testing.expectEqual(@as(?u62, if (case.ends) code.request_cancelled else null), lost(r.seen(drips)));
+    }
+}
+
+test "body_rate: trailers begin a window anew, and the end may come a window behind them" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = rated(&p), .client = patient });
+        defer r.deinit();
+        r.h.tick = 0;
+        const id = try r.request(&postTo("/up"), false);
+        try r.run();
+        try ticks(&r, id, span - second);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        // HEADERS, 6 octets: no dynamic table, one literal field "x: y".
+        try testing.expectEqual(@as(usize, 8), try r.h.t(.client).write(id, "\x01\x06\x00\x00\x21x\x01y"));
+        try r.run();
+        try ticks(&r, id, span - second);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        try ticks(&r, id, 2 * second);
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(r.seen(id)));
+        try r.empty();
+    }
+}
+
 test "body_rate: a request that waits for a handler does not stop the clock of those that keep it waiting" {
     inline for (both) |T| {
         if (!T.caps.per_stream_backpressure) continue;

@@ -22,6 +22,10 @@ const Address = exchange.Address;
 const Group = quicio.Group(App);
 const Pool = pool.Pool(Driver);
 
+/// How many sockets a worker keeps, beside the current one and the one before, for connections that stayed at a move:
+/// so many changes of network such a connection outlives for certain, while new ones are made after each.
+const kept_sockets = 4;
+
 /// What `Pool` wants of an engine, for one worker.
 const Driver = struct {
     engine: *Engine,
@@ -44,7 +48,7 @@ const Driver = struct {
         } else tls.host = .{ .explicit = name };
         if (place.no_ticket) tls.session_cache = null;
         // For `follow`: a later answer to the same question says whether the machine is in another network.
-        place.from = e.source(addresses.ipOf(&address));
+        place.from = d.app().way(addresses.ipOf(&address));
         d.worker().connect(.{ .remote = address, .tls = &tls, .config = &e.config }, place) catch |err| return switch (err) {
             error.TooMany => error.TooMany,
             error.Closing => error.Closing,
@@ -73,6 +77,10 @@ const Driver = struct {
     fn worker(d: *Driver) *Group.Worker {
         return &d.engine.group.workers[d.index];
     }
+
+    fn app(d: *Driver) *App {
+        return @fieldParentPtr("driver", d);
+    }
 };
 
 const App = struct {
@@ -83,14 +91,33 @@ const App = struct {
     asked: std.atomic.Value(bool) = .init(false),
     /// The worker's socket is on an address `Client.move` was given, until it is given none. The worker's.
     pinned: bool = false,
+    /// What the system says of the way to a server beside the address it sends from. The worker's.
+    routes: addresses.Routes,
 
     pub const Conn = *Pool.Place;
 
+    /// Where this worker's datagrams to an address leave from now, and through what. Null: the machine has no way there.
+    fn way(a: *App, ip: netaddr.Ip) ?addresses.Way {
+        const e = a.driver.engine;
+        const from = e.source(ip) orelse return null;
+        return .{ .from = from, .through = e.through(&a.routes, ip) };
+    }
+
     /// After a move: every connection is asked about, at the next change, from where the machine sends now. Also
-    /// those that stayed, which end, and what was begun in their place meanwhile.
+    /// those that stayed, which end, and what was begun in their place meanwhile. One the machine has no way to at
+    /// this moment keeps what was known, and the way that comes counts as another.
     fn sent(a: *App) void {
-        const source = a.driver.engine.source;
-        for (a.pool.places.items) |pl| pl.from = source(addresses.ipOf(&pl.address)) orelse pl.from;
+        for (a.pool.places.items) |pl| {
+            const is = a.way(addresses.ipOf(&pl.address)) orelse {
+                pl.cut = true;
+                continue;
+            };
+            pl.cut = false;
+            // A question about the same address that has no answer this once (no memory for it) leaves what was known:
+            // else the next router there would pass for the first that was ever heard of, and nothing would move.
+            if (pl.from) |was| if (was.from.eql(is.from) and was.through.known() and !is.through.known()) continue;
+            pl.from = is;
+        }
     }
 
     pub fn incoming(_: *App, _: *const quic.endpoint.Incoming) quicio.Decision {
@@ -121,8 +148,11 @@ const App = struct {
     }
 
     /// `Worker.move` could not take it along, whatever the reason.
-    pub fn stayed(a: *App, conn: *Conn, _: *quic.Connection, _: quicio.StayError) void {
+    pub fn stayed(a: *App, conn: *Conn, c: *quic.Connection, _: quicio.StayError) void {
         a.pool.stayed(conn.*);
+        // What it has under way waits on a network that may be gone: the server is asked, and has `left_behind_ms`.
+        const within = a.driver.engine.left_behind;
+        if (within != 0) c.expectAnswer(a.driver.now(), within);
     }
 
     /// The worker leaves, also because of an error, and nobody looks into the mailbox any more: so it takes nothing from
@@ -151,10 +181,14 @@ pub const Engine = struct {
     io: Io,
     apps: []App,
     config: quic.connection.Config,
+    /// `Connections.left_behind_ms`, in nanoseconds.
+    left_behind: u64,
     /// What every connection starts with, but for the name.
     tls: tlsclient.quic.Options,
     /// Where this machine would send from to an address. Tests put a network of their own here.
     source: *const fn (netaddr.Ip) ?netaddr.Ip = addresses.sourceOf,
+    /// Through which interface and router. Tests likewise.
+    through: *const fn (*addresses.Routes, netaddr.Ip) addresses.Through = addresses.Routes.ask,
     group: Group,
 
     /// In place.
@@ -170,6 +204,7 @@ pub const Engine = struct {
                 .handshake_timeout_ms = n.handshake_ms,
                 .keep_alive_ms = n.keep_alive_ms,
             },
+            .left_behind = @as(u64, n.left_behind_ms) * std.time.ns_per_ms,
             .tls = .{
                 .host = undefined,
                 .ca = setup.ca,
@@ -198,7 +233,7 @@ pub const Engine = struct {
         if (o.datagrams != null) e.config.datagrams.max_frame_size = std.math.maxInt(u16);
 
         for (e.apps, 0..) |*a, i| {
-            a.* = .{ .driver = .{ .engine = e, .index = @intCast(i) }, .pool = undefined };
+            a.* = .{ .driver = .{ .engine = e, .index = @intCast(i) }, .pool = undefined, .routes = .{ .gpa = gpa } };
             a.pool = .init(gpa, io, &a.driver, .{
                 .connections = n.max,
                 .idle = @as(u64, n.idle_ms) * std.time.ns_per_ms,
@@ -224,6 +259,8 @@ pub const Engine = struct {
                 .unix_at_zero = 0,
             },
             .shared_port = false,
+            // A connection that stayed at a move, and has requests yet, is not closed by the moves after it.
+            .kept_sockets = kept_sockets,
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,
             .ip6_only = ip6_only,
@@ -278,9 +315,10 @@ pub const Engine = struct {
     }
 
     /// `Client.moveIfChanged`: each worker that has a connection whose datagrams would leave from another address now
-    /// than when it began, or last moved, moves as by `move(null)`. A connection the machine has no way to at this
-    /// moment says nothing: where its way leads is seen when there is one again. A worker that `move` put on an
-    /// address the caller chose stays there: the caller knows something the routes do not say.
+    /// than when it began, or last moved, or through another interface or router, moves as by `move(null)`. A
+    /// connection the machine has no way to at this moment says nothing yet, and is a reason to move when there is a
+    /// way again, whatever it is: the same address after a gap may be another network. A worker that `move` put on
+    /// an address the caller chose stays there: the caller knows something the routes do not say.
     pub fn follow(e: *Engine) client.MoveError!client.Moved {
         var result: client.MoveError!void = {};
         var sum: client.Moved = .{};
@@ -314,11 +352,16 @@ pub const Engine = struct {
             defer f.done.set(f.io);
             if (f.app.pinned) return;
             const places = &f.app.pool.places;
-            const source = f.app.driver.engine.source;
             const elsewhere = for (places.items) |pl| {
                 const was = pl.from orelse continue;
-                const is = source(addresses.ipOf(&pl.address)) orelse continue;
-                if (!is.eql(was)) break true;
+                const is = f.app.way(addresses.ipOf(&pl.address)) orelse {
+                    // Whatever comes after it may be another network with the same addresses, for all the system says.
+                    pl.cut = true;
+                    continue;
+                };
+                if (pl.cut or is.other(was)) break true;
+                // What the system did not say when the connection began is known from now on.
+                if (!was.through.known()) pl.from = is;
             } else false;
             if (!elsewhere) return;
             f.moved = w.move(.{ .address = null }) catch |err| {
@@ -361,6 +404,8 @@ pub const Engine = struct {
     /// After `finish`, when no thread is in `Mailbox.put` any more.
     pub fn deinit(e: *Engine) void {
         e.group.deinit();
+        // No worker asks any more.
+        for (e.apps) |*a| a.routes.deinit();
         e.gpa.free(e.apps);
         e.* = undefined;
     }

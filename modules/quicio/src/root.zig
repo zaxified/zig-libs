@@ -16,6 +16,8 @@ pub const Move = worker.Move;
 pub const Moved = worker.Moved;
 pub const MoveError = worker.MoveError;
 pub const StayError = worker.StayError;
+/// The most that `Options.kept_sockets` may be.
+pub const max_kept_sockets = worker.max_left;
 pub const SendError = worker.SendError;
 pub const RunError = worker.RunError;
 pub const Decision = worker.Decision;
@@ -53,6 +55,7 @@ test {
     _ = @import("socket_test.zig");
     _ = @import("move_test.zig");
     _ = @import("two_sockets_test.zig");
+    _ = @import("kept_sockets_test.zig");
     _ = @import("walk_test.zig");
     _ = @import("netns_test.zig");
     _ = @import("sweep_test.zig");

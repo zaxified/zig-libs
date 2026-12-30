@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const http = @import("http");
 const netaddr = @import("netaddr");
+const netlink = @import("netlink");
 const exchange = @import("client_exchange.zig");
 const https_records = @import("https_records.zig");
 
@@ -121,6 +122,70 @@ pub fn ipOf(a: *const Address) netaddr.Ip {
 pub fn sourceOf(ip: netaddr.Ip) ?netaddr.Ip {
     return if (comptime builtin.os.tag == .linux) netaddr.systemSource(ip) else ip;
 }
+
+/// Through what this machine would send to an address: the interface, and the next router if there is one (none: the
+/// address is on the link). `interface` 0: the system did not say.
+pub const Through = struct {
+    interface: u32 = 0,
+    gateway: [16]u8 = @splat(0),
+
+    pub fn known(t: Through) bool {
+        return t.interface != 0;
+    }
+
+    /// Both are known, and they are not the same.
+    pub fn other(a: Through, b: Through) bool {
+        return a.known() and b.known() and (a.interface != b.interface or !std.mem.eql(u8, &a.gateway, &b.gateway));
+    }
+};
+
+/// Where a connection's datagrams leave from, and through what.
+pub const Way = struct {
+    from: netaddr.Ip,
+    through: Through = .{},
+
+    /// Another network than `b`, as far as the two say.
+    pub fn other(a: Way, b: Way) bool {
+        return !a.from.eql(b.from) or a.through.other(b.through);
+    }
+};
+
+/// One thread's questions to the routes of the system (Linux: rtnetlink, as `ip route get`, which needs no privilege).
+/// The socket is opened at the first question and kept. Where the process may not have one, or the system has no
+/// answer, nothing is known.
+pub const Routes = struct {
+    gpa: std.mem.Allocator,
+    socket: ?netlink.Socket = null,
+    /// The process may not have such a socket: it is not asked for again.
+    refused: bool = false,
+
+    pub fn deinit(r: *Routes) void {
+        if (r.socket) |*s| s.close();
+        r.socket = null;
+    }
+
+    pub fn ask(r: *Routes, ip: netaddr.Ip) Through {
+        if (comptime builtin.os.tag != .linux) return .{};
+        if (r.socket == null) {
+            if (r.refused) return .{};
+            r.socket = netlink.Socket.open(r.gpa) catch |err| {
+                // No descriptor, no memory: that may be otherwise the next time.
+                r.refused = err == error.AccessDenied or err == error.ProtocolNotSupported;
+                return .{};
+            };
+        }
+        const to = ip.unmap();
+        const route = r.socket.?.routeGet(.{ .dst = switch (to) {
+            .v4 => |*b| b,
+            .v6 => |*b| b,
+        } }) catch return .{};
+        var t: Through = .{ .interface = route.oif };
+        // An IPv4 route through an IPv6 router has it in `via`.
+        const router = if (route.gateway_len != 0) route.gatewayBytes() else route.viaBytes();
+        @memcpy(t.gateway[0..router.len], router);
+        return t;
+    }
+};
 
 /// What a lookup finds, one after another.
 pub const Found = struct {
