@@ -135,8 +135,12 @@ order — both pinned by permanent tests.
 ## API
 
 - `Table.init(alloc, options) Table` / `deinit()` — `Options` carries the caps
-  (`max_isids`, `max_pes_per_isid`, `max_macs_per_isid`), `aging_ticks` and the
-  MAC-mobility limits (`max_mac_moves`, `mac_move_window`).
+  (`max_isids`, `max_pes_per_isid`, `max_macs_per_isid`), `aging_ticks`, the
+  MAC-mobility limits (`max_mac_moves`, `mac_move_window`) and `hash_key`: the
+  secret the FDBs hash under (`keyedhash`; `null` takes a key of the process's
+  own, an application with an `Io` passes `keyedhash.Key.random(io)`). The FDB
+  is an array hash map: ageing and unlearning leave nothing behind, so a lookup
+  costs the same after any number of them (`SPEC.md` § *The FDB under churn*).
 - `addIsid(isid) !void` / `removeIsid(isid) bool` — control-plane tenant
   provisioning (a tenant may legitimately have no members).
 - `addMember(isid, pe) !void` / `removeMember(isid, pe)` / `isMember(...) bool` /

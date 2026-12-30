@@ -26,7 +26,6 @@ modules/idempotency/src/kvbackend.zig	1	client-chosen keys, bounded: one per res
 modules/idempotency/src/root.zig	1	client-chosen keys, bounded: one per request being handled
 modules/imap/src/client.zig	1	capability names of the IMAP server the application logs in to, which it already trusts with the mail
 modules/ipcbus/src/root.zig	1	bounded: at most the comptime max_keys entries
-modules/isis-flood/src/scheduler.zig	1	LSP id and interface; LSP ids come from neighbors, bounded by the LSDB capacity (default 4096; 4000 colliding keys cost about 10 us a lookup)
 modules/isis-lsdb/src/store.zig	2	LSP ids from neighbors, bounded: Options.capacity (default 4096; 4000 colliding keys cost about 10 us a lookup)
 modules/isis-sim/src/spec.zig	1	node pairs of the operator's simulation spec
 modules/jinja/src/filters.zig	1	addresses of collections already hashed (program memory)
@@ -35,7 +34,6 @@ modules/jinja/src/root.zig	3	filter, test and function names the application reg
 modules/keyedhash/src/root.zig	6	this module's own keyed tables and the model of a fuzz target
 modules/kv/src/sim.zig	6	test support outside a test block: the crash simulator's file names
 modules/kvtree/src/root.zig	2	a test's model (MBucket), no outside input
-modules/l2forward/src/root.zig	1	source MACs of frames, chosen by any host, bounded: max_macs_per_isid (8192; 10000 colliding keys cost about 17 us a lookup)
 modules/loopix/src/adversary.zig	2	node and message ids of the simulation under analysis
 modules/matrix-crypto/src/harness.zig	5	test support: the model of a homeserver
 modules/mcp/src/skills.zig	3	paths and URIs of the server's own skill files

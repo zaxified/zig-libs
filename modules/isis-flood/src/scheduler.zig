@@ -47,9 +47,13 @@
 //! The last-sent map is bounded by the number of currently-SRM-flagged
 //! `(lsp, iface)` pairs — itself bounded by the LSDB's own capacity — because each
 //! `poll` first prunes entries whose SRM is no longer set (acked, cleared, or the
-//! LSP removed). Nothing grows without limit.
+//! LSP removed). Nothing grows without limit. The map keeps no mark where an
+//! entry was removed and hashes under a key of this scheduler's own, so neither
+//! hours of flooding nor LSP ids chosen by a neighbour make a lookup slower
+//! (`../SPEC.md` § 7).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const isis = @import("isis");
 const lsdb_mod = @import("isis-lsdb");
 const snp = @import("snp.zig");
@@ -196,6 +200,14 @@ pub const Config = struct {
 /// The per-`(lsp, iface)` key of the last-sent map.
 const Key = struct { id: LspId, iface: u8 };
 
+/// An array hash map, not `std.HashMap`: every poll removes the pairs whose
+/// SRM cleared, and `std.HashMap` leaves a mark in each such slot that later
+/// lookups of an absent pair walk over (measured in `l2forward`, SPEC § "The
+/// FDB under churn"). Removal here moves the last entry into the hole. The
+/// hash is keyed because LSP ids are chosen by neighbours.
+const LastSent = keyedhash.AutoArrayHashMap(Key, Time);
+const LastSentContext = keyedhash.AutoArrayContext(Key);
+
 /// The point-to-point flooding transmit scheduler. Single-owner: one caller/loop
 /// drives it; it holds no shared state and takes a lock nowhere. Allocator-backed
 /// only for the bounded last-sent map (see the file header for the bound).
@@ -203,9 +215,11 @@ pub const Scheduler = struct {
     alloc: std.mem.Allocator,
     cfg: Config,
     /// Last transmit time per SRM-flagged `(lsp, iface)`. Pruned every `poll`.
-    last_sent: std.AutoHashMapUnmanaged(Key, Time) = .empty,
-    /// Reusable victim scratch for the prune sweep (avoids per-poll allocation
-    /// after warmup; safe removal without invalidating the map iterator).
+    last_sent: LastSent = .empty,
+    /// The key `last_sent` hashes under: this scheduler's own, never shown.
+    hash_key: keyedhash.Key,
+    /// Reusable scratch of the transmit pass: the pairs whose SRM a broadcast
+    /// circuit clears once its burst is out (no per-poll allocation after warmup).
     victims: std.ArrayListUnmanaged(Key) = .empty,
     /// Absolute next-CSNP time per circuit, and whether it has been primed.
     csnp_next: [max_interfaces]Time = @splat(0),
@@ -235,7 +249,22 @@ pub const Scheduler = struct {
     prev_up: InterfaceSet = InterfaceSet.empty,
 
     pub fn init(alloc: std.mem.Allocator, cfg: Config) Scheduler {
-        return .{ .alloc = alloc, .cfg = cfg };
+        return .{ .alloc = alloc, .cfg = cfg, .hash_key = .local() };
+    }
+
+    fn lastSentContext(self: *const Scheduler) LastSentContext {
+        return .{ .key = self.hash_key };
+    }
+
+    /// Remove every last-sent entry `drop` names, in one pass from the end:
+    /// `swapRemoveAt` moves the last entry into the hole, and that one was
+    /// already looked at.
+    fn dropLastSent(self: *Scheduler, context: anytype, comptime drop: fn (@TypeOf(context), Key) bool) void {
+        var i = self.last_sent.count();
+        while (i > 0) {
+            i -= 1;
+            if (drop(context, self.last_sent.keys()[i])) self.last_sent.swapRemoveAtContext(i, self.lastSentContext());
+        }
     }
 
     pub fn deinit(self: *Scheduler) void {
@@ -278,20 +307,17 @@ pub const Scheduler = struct {
         return s;
     }
 
-    /// Drop last-sent entries whose SRM is no longer set — the map's bound. Safe:
-    /// collect victims first (read-only walk), then remove.
+    /// Drop last-sent entries whose SRM is no longer set — the map's bound.
+    /// Allocates nothing, so no entry outlives its flag for want of memory.
     fn prune(self: *Scheduler, db: *Lsdb) void {
-        self.victims.clearRetainingCapacity();
-        var it = self.last_sent.iterator();
-        while (it.next()) |e| {
-            // `srmIsSet`, not `srmSet(...).?.isSet(...)`: the latter builds the
-            // whole per-interface set (one hash lookup per circuit) to read one
-            // bit, once per tracked pair, on every poll.
-            if (!db.srmIsSet(e.key_ptr.id, e.key_ptr.iface)) {
-                self.victims.append(self.alloc, e.key_ptr.*) catch break;
+        self.dropLastSent(db, struct {
+            fn drop(d: *Lsdb, k: Key) bool {
+                // `srmIsSet`, not `srmSet(...).?.isSet(...)`: the latter builds the
+                // whole per-interface set (one hash lookup per circuit) to read one
+                // bit, once per tracked pair, on every poll.
+                return !d.srmIsSet(k.id, k.iface);
             }
-        }
-        for (self.victims.items) |k| _ = self.last_sent.remove(k);
+        }.drop);
     }
 
     /// One scheduling pass. Emits (into `out`) the LSP/PSNP/CSNP effects due at
@@ -320,12 +346,11 @@ pub const Scheduler = struct {
             self.csnp_next[i_down] = 0;
             self.psnp_due[i_down] = null;
             self.lsp_next[i_down] = 0;
-            self.victims.clearRetainingCapacity();
-            var lit = self.last_sent.iterator();
-            while (lit.next()) |e| {
-                if (e.key_ptr.iface == i_down) self.victims.append(self.alloc, e.key_ptr.*) catch break;
-            }
-            for (self.victims.items) |k| _ = self.last_sent.remove(k);
+            self.dropLastSent(i_down, struct {
+                fn drop(iface: u8, k: Key) bool {
+                    return k.iface == iface;
+                }
+            }.drop);
         }
         self.prev_up = up;
 
@@ -359,7 +384,7 @@ pub const Scheduler = struct {
                     break;
                 }
                 const key: Key = .{ .id = item.lsp_id, .iface = iface };
-                const last = self.last_sent.get(key);
+                const last = self.last_sent.getContext(key, self.lastSentContext());
                 const eligible = !self.cfg.pace_lsp_retransmit or last == null or
                     now >= last.? +| self.cfg.min_lsp_transmission_interval;
                 if (eligible) {
@@ -392,7 +417,7 @@ pub const Scheduler = struct {
                     }
                     // Best-effort pacing record; on OOM we simply may re-send next
                     // poll (bounded by out.len), never a crash.
-                    self.last_sent.put(self.alloc, key, now) catch {};
+                    self.last_sent.putContext(self.alloc, key, now, self.lastSentContext()) catch {};
                     // P2P: SRM stays set — cleared by the ack path in isis-lsdb.
                     wake = minOpt(wake, now +| self.cfg.min_lsp_transmission_interval);
                     if (gapped) break;
@@ -1568,6 +1593,7 @@ test "fail-open guard: lsp_entries_per_pdu == 0 does not underflow emitCsnp / st
     var sched: Scheduler = .{
         .alloc = testing.allocator,
         .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 0 },
+        .hash_key = .local(),
     };
     defer sched.deinit();
 
@@ -1788,6 +1814,7 @@ test "fail-open guard: lsp_entries_per_pdu ABOVE snp.max_entries_per_pdu is clam
     var sched: Scheduler = .{
         .alloc = testing.allocator,
         .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 100 },
+        .hash_key = .local(),
     };
     defer sched.deinit();
 
@@ -1839,6 +1866,7 @@ test "fail-open guard: lsp_entries_per_pdu == 0 does not underflow emitCsnp's en
     var sched: Scheduler = .{
         .alloc = testing.allocator,
         .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 0 },
+        .hash_key = .local(),
     };
     defer sched.deinit();
 
@@ -1857,6 +1885,101 @@ fn entriesOf(tlv_bytes: []const u8, out: []LspEntry) !usize {
     var n: usize = 0;
     while (try it.next()) |e| : (n += 1) out[n] = e;
     return n;
+}
+
+test "last-sent sweeps over many pairs: the prune drops exactly the acked ones, a circuit going Down exactly its own" {
+    const n_lsps = 40;
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 3, .capacity = 64 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .min_lsp_transmission_interval = 1000, .complete_snp_interval = 1000 });
+    defer sched.deinit();
+    var lbuf: [128]u8 = undefined;
+    var n: u16 = 0;
+    while (n < n_lsps) : (n += 1) _ = try db.insert(buildLspId(&lbuf, idNth(sys_other, n), 1, 1000), 2, 0); // SRM on circuits 0 and 1
+    var up01 = oneUp(0);
+    up01.set(1);
+    var out: [512]Effect = undefined;
+    var scratch: [16384]u8 = undefined;
+
+    try testing.expectEqual(@as(usize, 2 * n_lsps), countKind(sched.poll(0, up01, &db, &out, &scratch).effects, .lsp));
+    try testing.expectEqual(@as(usize, 2 * n_lsps), sched.last_sent.count());
+
+    // Every third LSP is acked on circuit 0, every second on circuit 1.
+    // The sweep removes while it walks a table that moves its last entry
+    // into each hole, and here the entries it moves are themselves acked
+    // ones as often as not: a pass that skipped the moved entry would
+    // leave acked pairs behind.
+    n = 0;
+    while (n < n_lsps) : (n += 3) db.clearSrm(idNth(sys_other, n), 0);
+    n = 0;
+    while (n < n_lsps) : (n += 2) db.clearSrm(idNth(sys_other, n), 1);
+    _ = sched.poll(1, up01, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 2 * n_lsps - 14 - 20), sched.last_sent.count());
+    n = 0;
+    while (n < n_lsps) : (n += 1) {
+        const id = idNth(sys_other, n);
+        try testing.expectEqual(n % 3 != 0, sched.last_sent.containsContext(.{ .id = id, .iface = 0 }, sched.lastSentContext()));
+        try testing.expectEqual(n % 2 != 0, sched.last_sent.containsContext(.{ .id = id, .iface = 1 }, sched.lastSentContext()));
+    }
+
+    // Circuit 1 goes Down: its 20 records go, circuit 0's 26 stay.
+    _ = sched.poll(2, oneUp(0), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, n_lsps - 14), sched.last_sent.count());
+    n = 0;
+    while (n < n_lsps) : (n += 1) {
+        const id = idNth(sys_other, n);
+        try testing.expectEqual(n % 3 != 0, sched.last_sent.containsContext(.{ .id = id, .iface = 0 }, sched.lastSentContext()));
+        try testing.expect(!sched.last_sent.containsContext(.{ .id = id, .iface = 1 }, sched.lastSentContext()));
+    }
+    // Still paced on circuit 0: nothing is sent again.
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(3, oneUp(0), &db, &out, &scratch).effects, .lsp));
+}
+
+test "last-sent map after 200 rounds of ack and re-flood: a pair not there compares no key, one there its own; two schedulers hash under different keys" {
+    const n_lsps = 32;
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 64 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .complete_snp_interval = 100_000 });
+    defer sched.deinit();
+    var other = Scheduler.init(testing.allocator, testCfg());
+    defer other.deinit();
+    try testing.expect(!std.mem.eql(u8, &sched.hash_key.bytes, &other.hash_key.bytes));
+
+    var lbuf: [128]u8 = undefined;
+    var out: [128]Effect = undefined;
+    var scratch: [4096]u8 = undefined;
+    var round: u32 = 1;
+    while (round <= 200) : (round += 1) {
+        // A newer version of every LSP arrives (SRM on circuit 0), is
+        // flooded and recorded, then acked, and the next poll prunes.
+        var n: u16 = 0;
+        while (n < n_lsps) : (n += 1) _ = try db.insert(buildLspId(&lbuf, idNth(sys_other, n), round, 1000), arrival, round);
+        try testing.expectEqual(@as(usize, n_lsps), countKind(sched.poll(round, oneUp(0), &db, &out, &scratch).effects, .lsp));
+        try testing.expectEqual(@as(usize, n_lsps), sched.last_sent.count());
+        if (round == 200) break;
+        n = 0;
+        while (n < n_lsps) : (n += 1) db.clearSrm(idNth(sys_other, n), 0);
+        _ = sched.poll(round, oneUp(0), &db, &out, &scratch);
+        try testing.expectEqual(@as(usize, 0), sched.last_sent.count());
+    }
+
+    // 6400 pairs came and went. Pairs not in the map: no key compared (a
+    // stored 32-bit hash equal to the probe's is one in four million).
+    keyedhash.test_compares = 0;
+    var n: u16 = 0;
+    while (n < 1024) : (n += 1) {
+        try testing.expect(!sched.last_sent.containsContext(.{ .id = idNth(sys_local, n), .iface = 0 }, sched.lastSentContext()));
+    }
+    try testing.expect(keyedhash.test_compares <= 2);
+    // Pairs in the map: each compares its own key. The lower bound is the
+    // control: a map that does not go through `keyedhash` counts nothing.
+    keyedhash.test_compares = 0;
+    n = 0;
+    while (n < n_lsps) : (n += 1) {
+        try testing.expect(sched.last_sent.containsContext(.{ .id = idNth(sys_other, n), .iface = 0 }, sched.lastSentContext()));
+    }
+    try testing.expect(keyedhash.test_compares >= n_lsps and keyedhash.test_compares <= n_lsps + 2);
+    try testing.expect(sched.last_sent.capacity() <= 4 * n_lsps);
 }
 
 test "last-sent pruning never resurrects a stale victim: a re-armed LSP stays paced" {
@@ -2276,7 +2399,7 @@ test "snp_pdu_len leaves room for the Authentication TLV of the key; lsp_entries
     var db2 = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 64 });
     defer db2.deinit();
     for (0..20) |n| _ = try db2.insert(buildLsp(&lbuf, sys_other, @intCast(n), 1, 1000), arrival, 0);
-    var s2: Scheduler = .{ .alloc = testing.allocator, .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 40 } };
+    var s2: Scheduler = .{ .alloc = testing.allocator, .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 40 }, .hash_key = .local() };
     defer s2.deinit();
     const r2 = s2.poll(0, oneUp(arrival), &db2, &out, &scratch);
     const p0 = firstOf(r2.effects, .psnp).?;

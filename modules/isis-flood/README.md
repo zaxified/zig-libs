@@ -44,7 +44,9 @@ default **5**) until the neighbour **acknowledges** it. The crucial rule:
   `lsdb.reconcilePsnp` and the retransmit stops on its own.
 - The last-sent map is **bounded** by the currently-SRM-flagged `(lsp, iface)`
   pairs (itself bounded by the LSDB capacity): every `poll` first prunes entries
-  whose SRM is no longer set. Nothing grows without limit.
+  whose SRM is no longer set. Nothing grows without limit, and a removal leaves
+  nothing behind in the map (an array hash map under a secret key, `keyedhash`),
+  so its lookups cost the same after any number of polls.
 
 The per-`poll` per-interface **burst cap** (`max_lsps_per_iface_per_poll`,
 default 64) stands in for ISO's fine-grained inter-LSP transmit pacing; hitting

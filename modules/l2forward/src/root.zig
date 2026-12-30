@@ -117,6 +117,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const keyedhash = @import("keyedhash");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -136,7 +137,7 @@ pub const meta = .{
     // per-PE consumer would need instead.
     .concurrency = .single_owner,
     .model_after = "802.1D MAC-learning/ageing FDB + EVPN/SPB ingress replication with split-horizon, per-I-SID",
-    .deps = .{}, // std only
+    .deps = .{"keyedhash"}, // the FDB's hash, under a secret key
 };
 
 // ── plain field types (match l2encap's conventions exactly) ──────────────────
@@ -243,6 +244,13 @@ pub const Options = struct {
     /// wants the RFC's operator-clears-it behaviour sets `mac_move_window` to
     /// something long and calls `forget` as the corrective action.
     mac_move_window: Time = 180,
+    /// The secret every FDB of the table hashes under (SipHash-1-3, or AES
+    /// rounds for a key made with `.aes()`; see `keyedhash`). `null`: `init`
+    /// takes `keyedhash.Key.local()`, a key of this process's own that needs
+    /// no `Io`. An application with an `Io` at hand passes
+    /// `keyedhash.Key.random(io)`. Hosts choose the addresses the table is
+    /// keyed by, so the key must not be one they can learn.
+    hash_key: ?keyedhash.Key = null,
 };
 
 // ── decisions & errors ───────────────────────────────────────────────────────
@@ -400,7 +408,16 @@ const FdbEntry = struct {
 };
 
 const PeSet = std.AutoHashMapUnmanaged(PeId, void);
-const Fdb = std.AutoHashMapUnmanaged(Mac, FdbEntry);
+/// The FDB of one I-SID. Its keys are MAC addresses the tenant's hosts
+/// choose and it sits on the data path, so it hashes under the table's
+/// secret key (CONVENTIONS §2.3): no set of addresses computed in advance
+/// shares a probe chain. An array map, because entries come and go for as
+/// long as the table lives: a removal moves the last entry into the hole and
+/// leaves nothing behind. `std.HashMap` leaves a tombstone there and never
+/// rehashes, so a table that only aged and relearned ended with every miss
+/// walking all of it (SPEC § "The FDB under churn").
+const Fdb = keyedhash.AutoArrayHashMap(Mac, FdbEntry);
+const FdbContext = keyedhash.AutoArrayContext(Mac);
 
 const IsidEntry = struct {
     members: PeSet = .empty,
@@ -455,9 +472,16 @@ pub const Table = struct {
     alloc: Allocator,
     options: Options,
     isids: std.AutoHashMapUnmanaged(Isid, IsidEntry) = .empty,
+    /// The secret every FDB of this table hashes under (`Fdb`):
+    /// `Options.hash_key`, or the one `init` drew. One table, one key.
+    hash_key: keyedhash.Key,
 
     pub fn init(alloc: Allocator, options: Options) Table {
-        return .{ .alloc = alloc, .options = options };
+        return .{ .alloc = alloc, .options = options, .hash_key = options.hash_key orelse .local() };
+    }
+
+    fn fdbContext(self: *const Table) FdbContext {
+        return .{ .key = self.hash_key };
     }
 
     pub fn deinit(self: *Table) void {
@@ -517,7 +541,7 @@ pub const Table = struct {
         const ie = self.isids.getPtr(isid) orelse return;
         _ = ie.members.remove(pe);
 
-        removeEntries(&ie.fdb, pe, struct {
+        removeEntries(&ie.fdb, self.fdbContext(), pe, struct {
             fn match(gone: PeId, entry: FdbEntry) bool {
                 return entry.loc == .pe and entry.loc.pe == gone;
             }
@@ -609,7 +633,7 @@ pub const Table = struct {
         if (isBumAddress(src_mac) or isZeroMac(src_mac)) return error.InvalidSourceMac;
         // Data-plane frames do not provision tenants: no getOrCreateIsid here.
         const ie = self.isids.getPtr(isid) orelse return error.UnknownIsid;
-        if (ie.fdb.getPtr(src_mac)) |e| {
+        if (ie.fdb.getPtrContext(src_mac, self.fdbContext())) |e| {
             if (e.static) return .static_pinned; // administratively pinned
             if (e.duplicate) {
                 // Quarantined. A lapsed window lets the MAC be re-established
@@ -671,7 +695,7 @@ pub const Table = struct {
 
     fn learnStaticLocation(self: *Table, isid: Isid, mac: Mac, loc: Location, now: Time) LearnStaticError!void {
         const ie = try self.getOrCreateIsid(isid);
-        if (ie.fdb.getPtr(mac)) |e| {
+        if (ie.fdb.getPtrContext(mac, self.fdbContext())) |e| {
             e.* = .{ .loc = loc, .learned_at = 0, .static = true };
             return;
         }
@@ -682,7 +706,7 @@ pub const Table = struct {
     /// entry was removed.
     pub fn forget(self: *Table, isid: Isid, mac: Mac) bool {
         const ie = self.isids.getPtr(isid) orelse return false;
-        return ie.fdb.remove(mac);
+        return ie.fdb.swapRemoveContext(mac, self.fdbContext());
     }
 
     // ── lookup & the forward decision ────────────────────────────────────────
@@ -703,7 +727,7 @@ pub const Table = struct {
     /// in `isid`, or null (unknown, expired, quarantined). Read-only.
     pub fn lookupLocation(self: *const Table, isid: Isid, dst_mac: Mac, now: Time) ?Location {
         const ie = self.isids.getPtr(isid) orelse return null;
-        const e = ie.fdb.getPtr(dst_mac) orelse return null;
+        const e = ie.fdb.getPtrContext(dst_mac, self.fdbContext()) orelse return null;
         // A quarantined MAC has no trusted binding: report a miss so the frame
         // floods to every member (which still reaches the real station) rather
         // than being unicast to whoever won the last move race.
@@ -722,7 +746,7 @@ pub const Table = struct {
     /// the edge-triggered signal; this is the level.
     pub fn moveCount(self: *const Table, isid: Isid, mac: Mac) u8 {
         const ie = self.isids.getPtr(isid) orelse return 0;
-        const e = ie.fdb.getPtr(mac) orelse return 0;
+        const e = ie.fdb.getPtrContext(mac, self.fdbContext()) orelse return 0;
         return e.moves;
     }
 
@@ -731,7 +755,7 @@ pub const Table = struct {
     /// or by a `learn` after `Options.mac_move_window` has lapsed.
     pub fn isQuarantined(self: *const Table, isid: Isid, mac: Mac) bool {
         const ie = self.isids.getPtr(isid) orelse return false;
-        const e = ie.fdb.getPtr(mac) orelse return false;
+        const e = ie.fdb.getPtrContext(mac, self.fdbContext()) orelse return false;
         return e.duplicate;
     }
 
@@ -934,36 +958,28 @@ pub const Table = struct {
             }
             if (ie.fdb.count() >= self.options.max_macs_per_isid) return error.FdbFull;
         }
-        try ie.fdb.put(self.alloc, mac, entry);
+        try ie.fdb.putContext(self.alloc, mac, entry, self.fdbContext());
     }
 
     /// Remove `ie`'s expired dynamic entries.
     fn pruneIsid(self: *Table, ie: *IsidEntry, now: Time) void {
         self.prune_sweeps += 1;
         const At = struct { table: *const Table, now: Time };
-        removeEntries(&ie.fdb, At{ .table = self, .now = now }, struct {
+        removeEntries(&ie.fdb, self.fdbContext(), At{ .table = self, .now = now }, struct {
             fn match(at: At, entry: FdbEntry) bool {
                 return at.table.isExpired(entry, at.now);
             }
         }.match);
     }
 
-    /// Remove every entry `match` selects, without allocating: the map may not
-    /// be modified under its iterator, so victims are gathered a batch at a time
-    /// on the stack and the walk starts over while a batch comes back full.
-    fn removeEntries(fdb: *Fdb, context: anytype, comptime match: fn (@TypeOf(context), FdbEntry) bool) void {
-        var batch: [128]Mac = undefined;
-        while (true) {
-            var n: usize = 0;
-            var it = fdb.iterator();
-            while (it.next()) |kv| {
-                if (!match(context, kv.value_ptr.*)) continue;
-                batch[n] = kv.key_ptr.*;
-                n += 1;
-                if (n == batch.len) break;
-            }
-            for (batch[0..n]) |mac| _ = fdb.remove(mac);
-            if (n < batch.len) return;
+    /// Remove every entry `match` selects, without allocating, in one pass
+    /// from the last entry down: a removal moves the last entry into the
+    /// hole, and that one has been looked at already.
+    fn removeEntries(fdb: *Fdb, hash: FdbContext, context: anytype, comptime match: fn (@TypeOf(context), FdbEntry) bool) void {
+        var i = fdb.count();
+        while (i > 0) {
+            i -= 1;
+            if (match(context, fdb.values()[i])) fdb.swapRemoveAtContext(i, hash);
         }
     }
 };
@@ -983,6 +999,114 @@ fn testTable() Table {
         .max_macs_per_isid = 8,
         .aging_ticks = 100,
     });
+}
+
+/// The `x`-th unicast, locally administered address (40 bits of `x`).
+fn macSeq(x: u64) Mac {
+    var m: Mac = undefined;
+    std.mem.writeInt(u48, &m, @as(u48, 0x02) << 40 | @as(u40, @truncate(x)), .big);
+    return m;
+}
+
+test "FDB under churn: after 100 000 addresses came and went, a miss compares no key and a hit one, as in a fresh table" {
+    const n = 1024;
+    var t = Table.init(testing.allocator, .{ .max_macs_per_isid = n, .aging_ticks = 1_000_000 });
+    defer t.deinit();
+    try t.addMember(10, 2);
+    var next: u64 = 0;
+    while (next < n) : (next += 1) _ = try t.learn(10, macSeq(next), 2, 0);
+
+    const Work = struct {
+        fn misses(table: *const Table) !usize {
+            keyedhash.test_compares = 0;
+            var i: u64 = 0;
+            while (i < 4096) : (i += 1) try testing.expectEqual(null, table.lookup(10, macSeq((1 << 39) + i), 0));
+            return keyedhash.test_compares;
+        }
+        fn hits(table: *const Table, first: u64) !usize {
+            keyedhash.test_compares = 0;
+            var i: u64 = first;
+            while (i < first + n) : (i += 1) try testing.expectEqual(@as(?PeId, 2), table.lookup(10, macSeq(i), 0));
+            return keyedhash.test_compares;
+        }
+    };
+    // A fresh table: a miss meets a stored 32-bit hash equal to its own
+    // about once in four million lookups, a hit compares its own key. The
+    // lower bound is the control: a table that does not count (any map
+    // without `keyedhash`'s context) reports 0 and fails here.
+    try testing.expect(try Work.misses(&t) <= 8);
+    const fresh_hits = try Work.hits(&t, 0);
+    try testing.expect(fresh_hits >= n and fresh_hits <= n + 8);
+
+    // The oldest address leaves, a new one comes, a hundred times the table.
+    var gone: u64 = 0;
+    while (gone < 100_000) : (gone += 1) {
+        try testing.expect(t.forget(10, macSeq(gone)));
+        _ = try t.learn(10, macSeq(n + gone), 2, 0);
+    }
+    try testing.expectEqual(@as(usize, n), t.fdbCount(10));
+    // What this guards (computed, not run): a `std.HashMap` under the same
+    // counting context keeps a mark where an entry was and has no free slot
+    // left by now, so a miss walks all of it, past 1024 stored keys of which
+    // one in 128 shares its 7-bit tag: about 8 compares a miss, 32 000 here.
+    // The walk itself is what costs (SPEC § "The FDB under churn"); the
+    // count is its shadow, and a walk over marks alone it does not see.
+    try testing.expect(try Work.misses(&t) <= 8);
+    const churned_hits = try Work.hits(&t, gone);
+    try testing.expect(churned_hits >= n and churned_hits <= n + 8);
+    // And the table did not grow to make room for what left.
+    const ie = t.isids.getPtr(10).?;
+    try testing.expect(ie.fdb.capacity() <= 2 * n);
+}
+
+test "FDB: tables under different keys, a given one and the AES hash, learn, find, forget and age the same addresses" {
+    const given: keyedhash.Key = .{ .bytes = @splat(0x5a) };
+    const keys = [_]?keyedhash.Key{ null, null, given, given.aes() };
+    var tables: [keys.len]Table = undefined;
+    for (&tables, keys) |*t, k| {
+        t.* = Table.init(testing.allocator, .{ .max_macs_per_isid = 64, .aging_ticks = 10, .hash_key = k });
+        try t.addMember(7, 1);
+        try t.addMember(7, 2);
+    }
+    defer for (&tables) |*t| t.deinit();
+    // Two tables with no key given do not share one.
+    try testing.expect(!std.mem.eql(u8, &tables[0].hash_key.bytes, &tables[1].hash_key.bytes));
+    try testing.expectEqualSlices(u8, &given.bytes, &tables[2].hash_key.bytes);
+
+    for (&tables) |*t| {
+        var x: u64 = 0;
+        while (x < 64) : (x += 1) _ = try t.learn(7, macSeq(x), if (x % 2 == 0) 1 else 2, x / 8);
+        try testing.expectError(error.FdbFull, t.learn(7, macSeq(64), 1, 8));
+        x = 0;
+        while (x < 64) : (x += 1) try testing.expectEqual(@as(?PeId, if (x % 2 == 0) 1 else 2), t.lookup(7, macSeq(x), 8));
+        // Every third address is forgotten; the others are still found.
+        x = 0;
+        while (x < 64) : (x += 3) try testing.expect(t.forget(7, macSeq(x)));
+        x = 0;
+        while (x < 64) : (x += 1) {
+            const want: ?PeId = if (x % 3 == 0) null else if (x % 2 == 0) 1 else 2;
+            try testing.expectEqual(want, t.lookup(7, macSeq(x), 8));
+        }
+        try testing.expectEqual(@as(usize, 42), t.fdbCount(7));
+        // PE 1 leaves: its addresses go, in one pass over a table that
+        // moves entries as it removes them.
+        t.removeMember(7, 1);
+        x = 0;
+        while (x < 64) : (x += 1) {
+            const want: ?PeId = if (x % 3 == 0 or x % 2 == 0) null else 2;
+            try testing.expectEqual(want, t.lookup(7, macSeq(x), 8));
+        }
+        try testing.expectEqual(@as(usize, 21), t.fdbCount(7));
+        // Ageing: learned at x / 8, limit 10; at 14 those learned before 4 are
+        // gone (x < 32), the rest stay.
+        t.tick(14);
+        x = 0;
+        while (x < 64) : (x += 1) {
+            const want: ?PeId = if (x % 3 == 0 or x % 2 == 0 or x < 32) null else 2;
+            try testing.expectEqual(want, t.lookup(7, macSeq(x), 14));
+        }
+        try testing.expectEqual(@as(usize, 10), t.fdbCount(7));
+    }
 }
 
 test "BUM classification: broadcast, multicast, unicast" {
@@ -1947,8 +2071,8 @@ test "SELF: default FDB memory footprint is documented in bytes, not just entry 
     const default_options = Options{};
     const worst_case_entries = default_options.max_isids * default_options.max_macs_per_isid;
     const worst_case_bytes = worst_case_entries * raw_bytes_per_entry;
-    // Lower bound: `AutoHashMapUnmanaged`'s own bookkeeping (control bytes,
-    // load-factor headroom) adds more on top, not less -- this is a floor,
+    // Lower bound: the map's own bookkeeping (a stored hash per entry, the
+    // index, growth headroom) adds more on top, not less -- this is a floor,
     // and the documented figure says so.
     try testing.expect(worst_case_bytes >= 500 * 1024 * 1024); // ~500 MiB floor, matches SPEC.md
 }
