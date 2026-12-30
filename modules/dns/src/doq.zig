@@ -428,6 +428,9 @@ pub const Conn = struct {
         // the same reason octets behind the message are seen only when they came with it.
         done = true;
         c.c.stopSending(id, code.no_error);
+        // Nobody drives the connection until its next query, if it is kept at all: an acknowledgement that waited
+        // for its delay would never leave, and the server would repeat the reply until its timers gave up.
+        c.c.acknowledgeNow();
         c.flushLast();
         c.look();
 

@@ -354,7 +354,9 @@ test "endpoint: a connection ID of eight octets begins a connection, one of seve
 }
 
 test "endpoint: full means refused for who has proved its address, and silence for others" {
-    var r: Rig = try .init(.{ .server = serverWith(.{ .max_connections = 1 }) });
+    // The rate of the kind by itself: all of it is asked for by one host here, whose share is a quarter
+    // (`endpoint_hosts_test.zig` has that).
+    var r: Rig = try .init(.{ .server = serverWith(.{ .max_connections = 1, .answers_per_address = 0 }) });
     defer r.deinit();
     const e = r.server();
     const stays = try r.t.connect(0, .{ .stay = true });

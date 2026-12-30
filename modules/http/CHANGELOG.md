@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED** (`mux`): `Gate.held()`, true while somebody has the gate's lock (always on the sequential
+  path, which has none), and `dropJob` asserts it. A session that drops a job without the lock is now stopped by every
+  test that passes there with handlers on other tasks, not only by one that loses the race for the map. Behaviour of a
+  correct caller is unchanged.
+
 - **2026-12-30** — **CHANGED** (server, HTTP/1.1): a connection that ends while its client may still be sending is
   closed as an HTTP/2 one is: our FIN (the close_notify first under TLS), then what the client sends is read and
   dropped until it closes, 1 s and 1 MiB at the most. That is a request whose head was refused (431, 400, 414, 505) or

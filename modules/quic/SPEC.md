@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3571/3719, 148 eq) · src c57df302ea6d8bdb
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (3602/3751, 149 eq) · src e455c399ceed4049
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1421,10 +1421,25 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 2 | real addresses that ask for much and take little, or send what nobody reads | each connection within its flow control and `send_conn_cap`; all together only with `Config.ceiling`, see "The ceiling" | slower, then refused, then closed |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than anything that causes one, so one in a row at most; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
+| — | one host that asks for answers without end (junk for connections nobody has, versions nobody speaks, Initials for a server that is full) | `answers_per_address`: of each kind a quarter of `answers_per_second` for one host, so 25 a second; the rest is the others' | silence for that host, `Stats.unsaid_address` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
 | — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
 | — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
+
+**The share of one host** (`Config.answers_per_address`, since 2026-12-30). The rate of a kind of answer is the endpoint's, and until then one sender had all of it:
+a hundred junk datagrams a second used up the stateless resets, and the clients of a server that had restarted were not told (amplification review 2026-12-27, L4).
+Now each kind (Version Negotiation, stateless reset, refusal) gives one host a share: null, the default, is a quarter of `answers_per_second` and one at least, a number is that number, 0 is no share.
+A host is an IPv4 address or the first 64 bits of an IPv6 address, at any port (what a NEW_TOKEN token names; `::ffff:a.b.c.d` is the IPv4 address).
+A second's worth of the share may go at once, where the kind lets a tenth go: a host with many connections needs a reset for each after a restart, and within one instant the kind's tenth is the bound anyway.
+The kind is asked first and taken from last, so neither pays for what the other refuses: a host over its share takes nothing from the others (`Stats.unsaid_address`, counted in `unsaid` too), and
+one that the kind refuses keeps its share. **Retries are not counted**: clients behind one address share it, a Retry is never longer than its cause, and a client that gets none has no other way in.
+*What it does not do:* junk under forged addresses has a share for each address it names and still uses up the kind's rate, as before; nothing but that rate bounds it.
+*Where the shares are kept:* 512 places of 8 octets in the endpoint itself (4 KiB, `Endpoint.hosts`; nothing is allocated and no test's count of allocations moved), each the time until which it is paid.
+A host has one place for each kind, found by the routes' keyed hash of kind and host and looked for no further. Nothing else is kept of a host, so two that fall into one place share it:
+with the key drawn for each endpoint nobody can arrange that, and by chance it is one host in 512 for each place in use (a test counts them among 4,000 hosts).
+The share was made a part of the kind's rate and not a number of its own after a note of the session that holds `quic`'s recovery: a fixed ten a second is too little for resets to a host with many connections,
+and a part follows what the operator set.
 
 **What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`, and since 2026-12-30 `retries_per_second` in 24 bits: one word of 64, so one atomic load) that endpoints of all threads share and
 its owner may store anew at any time. With it the three are the value's and not the configuration's, so a `store` that leaves one out sets its default. The rate of Retries is each endpoint's own, read with the value: a lower one holds from the next datagram on. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
@@ -1752,6 +1767,14 @@ packets that began ranges of their own bring no ACK.
   without a frame has the mark 0, which no count of frames sent equals; the line that went.
 - *Without a mutant:* declarations that are comptime (`acks_per_window`, `fresh_most`: mutated where they are
   used); the room check before IMMEDIATE_ACK is added to a packet (the mutant writes past the buffer).
+
+**Mutation 2026-12-30, delta of the share of one host (32 mutants, ReleaseSafe: `Bucket`, `answerAllowed` and its
+three callers in `endpoint.zig`, `token.hostOctets`, `Routes.ofHost`):** 31 killed, 1 equivalent, 0 open, in one run
+with the tests of `endpoint_hosts_test.zig` as they were written with the change.
+- *Equivalent (1):* the first octet of the name `ofHost` hashes. It tells this name from the others of the same key,
+  and its result is used for the endpoint's own places only, never for the table of routes: any constant behaves the
+  same.
+- *Without a mutant:* `hosts_len` (comptime; its use as the mask is mutated).
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 

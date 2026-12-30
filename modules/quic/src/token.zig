@@ -86,6 +86,12 @@ fn addressOctets(out: *[17]u8, a: *const Address, prefix: bool) void {
     }
 }
 
+/// The host of `a`, as a token of NEW_TOKEN names it: its IPv4 address, or the first 64 bits of its IPv6 address;
+/// no port.
+pub fn hostOctets(out: *[17]u8, a: *const Address) void {
+    addressOctets(out, a, true);
+}
+
 fn retryContext(out: *[retry_context]u8, client: *const Address, scid: *const Cid) void {
     out.* = @splat(0);
     out[0] = @backingInt(Kind.retry);

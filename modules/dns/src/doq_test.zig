@@ -69,6 +69,8 @@ const Stub = struct {
     unknown: std.atomic.Value(u32) = .init(0),
     /// Connections dropped without a word (`Mode.forget`).
     forgotten: std.atomic.Value(u64) = .init(0),
+    /// Datagrams its connections sent, counted before they leave.
+    sent: std.atomic.Value(u64) = .init(0),
     /// Read when the thread has ended (`Rig.expectServerSound`).
     failed: ?anyerror = null,
 
@@ -250,7 +252,10 @@ const Stub = struct {
                 if (c.transmit(loop.now, out, 8)) |t| {
                     const size: usize = @max(t.segment_size, 1);
                     var at: usize = 0;
-                    while (at < t.len) : (at += size) try st.send(&t.remote, out[at..@min(t.len, at + size)]);
+                    while (at < t.len) : (at += size) {
+                        _ = st.sent.fetchAdd(1, .release);
+                        try st.send(&t.remote, out[at..@min(t.len, at + size)]);
+                    }
                     e.wake(h);
                 }
                 e.rearm(h, null);
@@ -817,6 +822,34 @@ test "DoQ: a kept connection whose idle time has passed is replaced before the n
     try testing.expectEqual(@as(u32, 2), rig.stub.queries.load(.acquire));
     // Nothing was sent on the old connection: the server had no datagram to answer with a stateless reset.
     try testing.expectEqual(@as(u32, 0), rig.stub.unknown.load(.acquire));
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: a kept connection acknowledges the reply as it is put away: the server repeats nothing" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .mode = .answer, .reuse = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    // The second reply is the one packet since the client's last acknowledgement: the case in which QUIC lets the
+    // acknowledgement wait (the first comes behind the handshake's last packets and is acknowledged with them).
+    for (0..2) |_| {
+        var msg = try rig.r.query("example.com", .a);
+        defer msg.deinit();
+        try testing.expectEqual(@as(usize, 1), msg.answers.len);
+    }
+    // Nobody drives the kept connection now. An acknowledgement that waited for its delay would never leave, and
+    // the server would send the reply's packet again and again, each time after twice as long (the first time
+    // some 30 ms after the reply, on a loopback path). What was on its way has a tenth of a second.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const sent = rig.stub.sent.load(.acquire);
+    try io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(sent, rig.stub.sent.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), rig.stub.conns.load(.acquire));
     try rig.expectServerSound(io);
 }
 

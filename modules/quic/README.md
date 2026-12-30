@@ -82,6 +82,9 @@ while (e.next(now)) |h| {
   check.store(.{ .retry_from = 0, .unproved_factor = 1 }, .monotonic); // any thread; for clients that come from now on
   ```
   With `address_check` the three are those of the value, not of `Config`: a member left out of a `store` is its default.
+- **Answers without a connection** (Version Negotiation, stateless resets, refusals) have a rate, `Config.answers_per_second` (100 of each kind), and of it one
+  host has a share, `Config.answers_per_address`: a quarter by default, so one sender of junk does not use up what the others need to hear. A host is an IPv4 address or an
+  IPv6 /64, at any port. `Stats.unsaid` counts what the rate left unsaid, `unsaid_address` what of it was one host's share. Retries have their own rate and no share.
 - **Memory of all connections.** Each is bounded, by some megabytes; for all together set `Config.ceiling = .{ .octets = … }`. A connection may then hold an eighth of what is free, and
   from half of the ceiling on no more octets to send than can go soon; with next to nothing free new clients are refused. Closed is only who sent octets that nobody reads. `Stats.memory_held` says where it stands. An idle connection needs its state
   and 16 KiB laid aside: see SPEC, "The ceiling", for how many have a place, what is not counted and what is not promised.

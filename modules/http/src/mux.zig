@@ -418,6 +418,15 @@ pub const Gate = struct {
         g.release();
     }
 
+    /// Somebody has the lock; on the sequential path, where there is none, always. For the assertion of a
+    /// function that is called with it: a caller that came without is seen by every test that passes there,
+    /// not only by one that loses the race.
+    pub fn held(g: *const Gate) bool {
+        if (!g.threaded) return true;
+        if (g.io != null) return g.io_mu.state.load(.monotonic) != .unlocked;
+        return @atomicLoad(std.atomic.Mutex, &g.mu, .monotonic) == .locked;
+    }
+
     /// Let go of the lock and do nothing else.
     pub fn release(g: *Gate) void {
         if (!g.threaded) return;
@@ -1798,6 +1807,8 @@ pub fn Mux(comptime Session: type) type {
         /// is no window in which a job is on its way to a thread and still
         /// looks free.
         pub fn dropJob(s: *Session, id: StreamId) void {
+            // The map and the job are the lock's (invariants 1 to 5), and a handler may be in either.
+            std.debug.assert(s.gate.held());
             if (s.jobs.getPtr(id)) |job| {
                 if (job.dispatched) {
                     job.kill();

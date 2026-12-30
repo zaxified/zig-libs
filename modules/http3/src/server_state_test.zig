@@ -467,6 +467,70 @@ test "a whole answer the client never takes is given up after five minutes" {
     try r.empty();
 }
 
+test "a request reset behind an answer the transport has whole: the answer still goes, and its job is dropped under the lock" {
+    // Only this transport says what the peer has; the other one has it at once.
+    const T = StreamsTransport;
+    // The handler's thread between the end of its answer and the end of its job (`Handoff.entry` tells the
+    // state there, without the lock): only in that window is an answer whole and its request neither over
+    // nor stopped, so only there does a reset find a job to drop behind an answer that stays.
+    const Held = struct {
+        idle: std.atomic.Value(u32) = .init(0),
+        go: std.atomic.Value(bool) = .init(false),
+
+        fn on(ctx: ?*anyopaque, _: ?std.Io.net.IpAddress, state: http.Server.ConnState) void {
+            if (state != .idle) return;
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            _ = h.idle.fetchAdd(1, .release);
+            while (!h.go.load(.acquire)) std.Thread.yield() catch {};
+        }
+    };
+    var p: Probe = .{};
+    defer p.deinit();
+    var held: Held = .{};
+    var r: Rig(T) = undefined;
+    var opts = p.options();
+    opts.stream_request = always;
+    opts.on_conn_state = Held.on;
+    opts.on_conn_state_ctx = &held;
+    // With threads the gate is a real lock, and `dropJob` asserts that somebody has it.
+    try r.init(.{ .options = opts, .threads = true, .config = tight(T), .client = patient });
+    defer r.deinit();
+    defer held.go.store(true, .release);
+    r.h.end(.client).read = false;
+    // The answer without the request's end, more of it than the client's window takes.
+    const id = try r.request(&postTo("/3000"), false);
+    try r.until(&held.idle, 1);
+    const patience: harness.Watchdog = .start();
+    while (r.conn.outs.items.len == 0 or !r.conn.outs.items[0].fin_given) {
+        try r.within(&patience);
+        _ = try r.turn();
+    }
+    const o = r.conn.outs.items[0];
+    try testing.expect(!o.over and !o.read_over);
+    r.h.t(.client).reset(id, code.request_cancelled);
+    while (!o.read_over) {
+        try r.within(&patience);
+        _ = try r.turn();
+    }
+    try testing.expectEqual(@as(usize, 1), r.conn.outs.items.len);
+    try testing.expect(!o.over);
+    {
+        // The handler's thread still has the job: it is marked, and that thread ends it.
+        r.conn.gate.lock();
+        defer r.conn.gate.unlock();
+        try testing.expect(r.conn.jobs.getPtr(@backingInt(id)).?.rst);
+    }
+    held.go.store(true, .release);
+    try r.run();
+    r.h.end(.client).read = true;
+    r.h.end(.client).slow = 1 << 20;
+    try r.run();
+    try testing.expectEqual(@as(usize, 3000), r.seen(id).body.items.len);
+    try testing.expect(r.seen(id).ended);
+    try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+    try r.empty();
+}
+
 /// Only this transport tells what the client acknowledged.
 pub const Silent = Rig(StreamsTransport);
 

@@ -141,6 +141,7 @@ test {
     _ = @import("endpoint_test.zig");
     _ = @import("endpoint_parts_test.zig");
     _ = @import("endpoint_rules_test.zig");
+    _ = @import("endpoint_hosts_test.zig");
     _ = @import("endpoint_paths_test.zig");
     _ = @import("endpoint_ceiling_test.zig");
     _ = @import("endpoint_load_test.zig");
