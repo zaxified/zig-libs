@@ -632,6 +632,28 @@ test "endpoint: with a memory of used tokens the first use of a token proves the
     try testing.expectEqual(after.token_clients + 3, e.stats().token_clients);
 }
 
+test "endpoint: what a client with a fresh token sends while it waits comes from a proved address too" {
+    var buckets: [4]endpoint.UsedTokens.Bucket = undefined;
+    const memory: endpoint.UsedTokens = .init(&buckets, 0x5eed);
+    var r: Rig = try .init(.{ .server = .{ .connection = undefined, .server = true, .max_connections = 400, .unix_at_zero = 1_797_984_000, .used_tokens = &memory } });
+    defer r.deinit();
+    const e = r.server();
+    _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    const h = &r.t.hosts[1];
+
+    const before = e.stats();
+    const sent = try r.initial(.{ .token = true });
+    const id = r.hit(e, h.address, r.copy(sent)).?.incoming;
+    try testing.expect(e.incoming(id).?.validated == .fresh_token);
+    // Its datagram once more, before the owner decided: kept for the connection, and counted nowhere.
+    try testing.expect(r.hit(e, h.address, r.copy(sent)) == null);
+    try testing.expectEqual(before.unproved_octets_received, e.stats().unproved_octets_received);
+    const x = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expectEqual(before.unproved_octets_received, e.stats().unproved_octets_received);
+    try testing.expectEqual(@as(u64, 0), e.get(x).?.stats.unproved_octets_received);
+}
+
 test "endpoint: a client that shows its token for the first time connects, and is not sent a Retry when asked for" {
     var buckets: [4]endpoint.UsedTokens.Bucket = undefined;
     const memory: endpoint.UsedTokens = .init(&buckets, 7);
