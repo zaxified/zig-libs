@@ -927,7 +927,18 @@ All of it is in `connection_mtu.zig`.
 - **The owner's duty: a socket that does not fragment.** Where the kernel or a router cuts a datagram in pieces, every size seems to
   pass, and one lost piece loses all of them. `udpio` sets that by default (`dont_fragment = .probe`), which also keeps the kernel from
   refusing sizes for what a router said. Who cannot have it sets `max_datagram` to 1200. `EMSGSIZE` at a send is a lost datagram, no error.
-- **ICMP is not looked at.** "Too big" can be sent by anybody who guesses a port (RFC 9000 §14.2.1); there is no call to pass it in.
+- **ICMP "too big" is not looked at.** It can be sent by anybody who guesses a port (RFC 9000 §14.2.1); there is no call to pass it in.
+- **ICMP "destination unreachable" counts before the server's first packet, and never after** (`Connection.peerUnreachable`,
+  2026-12-30). The engine sees no ICMP: the owner of the socket hears it (`IP_RECVERR`) and says so. A client that has heard
+  nothing of its server, and no Retry, is over at once with `Closed.peer_unreachable`, so that a caller with several
+  addresses need not wait for the handshake timeout. That is the time in which a client takes Version Negotiation and Retry
+  on trust as well, and what a forger gains is the same, an attempt ended that has not begun. It is cheaper for him,
+  though: those two must name the client's connection ID, which only somebody on the path has seen, and ICMP needs the
+  two addresses and the client's port, which somebody off the path can guess. A caller for whom that matters leaves the
+  call out and waits. After the first packet the
+  call does nothing: a peer that answered is there, and whoever knows the two addresses and ports could end a connection
+  with one message. Linux does the same with TCP (an ICMP error ends a connection only in `SYN_SENT`), msquic with QUIC.
+  A server never ends for it, nor a path being probed. Not built: a soft error that is remembered and told at the timeout.
 - **`transmit` with less room than the size in use** makes datagrams that fit, down to 1200 octets, so a driver with a buffer of 1200 works
   under any configuration. With less than that it gives null.
 - **Congestion is told from a narrow path** by what comes after a loss: a burst that a full queue drops has large packets behind it that

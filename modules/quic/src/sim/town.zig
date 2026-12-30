@@ -344,8 +344,8 @@ pub const Worker = struct {
         const end: End = switch (why) {
             .idle_timeout => .idle,
             .handshake_timeout => .no_handshake,
-            // Only a server follows anybody.
-            .path_lost => return error.Unexpected,
+            // Only a server follows anybody, and the town has no ICMP.
+            .path_lost, .peer_unreachable => return error.Unexpected,
             .stateless_reset => .reset,
             .version_mismatch => .version,
             .local => |x| if (x.space == .transport) {

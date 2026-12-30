@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED:** `Connection.peerUnreachable()`, for an owner of the socket that hears ICMP "destination
+  unreachable" about a connection's datagrams: a client that has heard nothing of its server yet (and no Retry) is over
+  at once, nothing more is sent, and `closed` says the new `Closed.peer_unreachable`. Later the call does nothing, so a
+  forged message ends no connection that is under way (SPEC "The size of datagrams" has the reasons). The engine itself
+  still sees no ICMP. **Changed for callers:** a `switch` over `connection.Closed` needs the new case; `qlog`'s
+  `connection_closed` has the trigger `peer_unreachable`.
+
 - **2026-12-30** — Fix, of the used-token entry of 2026-12-29 (not released), from its review. On processors that do not order a write to one place with a read of another (arm64, not x86-64), two threads that showed one token at the turn of an hour could each be told it was new: the exchange and the look after it are sequentially consistent now. Not reproduced, the reasoning is in `used_tokens.zig`. `Endpoint.retry` gives no Retry to a client whose token was fresh (its address is proved; the count of octets from unproved addresses went wrong by that client's). New tests: a handshake that completes with a fresh token, and a used token that stays used after hours and after a bucket's worth of others; both fail without the lines they guard.
 
 - **2026-12-29** — **ADDED**, server: the first use of a NEW_TOKEN token can prove the client's address (RFC 9000 §8.1.4), so a first flight of more than three datagrams (a long certificate chain, post-quantum keys) goes out at once to a client that was here within the day, where it waited a round trip. Off by default: give `endpoint.Config.used_tokens` a `UsedTokens` (`used_tokens.zig`), a table of the tokens that were shown, the caller's memory, one for all endpoints of the process; `UsedTokens.bucketsFor(n)` sizes it at 16 to 32 octets for each client that comes back within 25 hours. A token is new once, also to two threads at one moment; a later use, a full table, a token of another process or of before a restart spare the Retry as before and nothing more. What a first use proves is what a token names: the IPv4 address or the /64 of an IPv6 address, at any port (a Retry proves address and port). `Stats.fresh_tokens` counts the first uses; `Endpoint.retry` gives such a client none.

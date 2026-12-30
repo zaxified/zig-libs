@@ -29,6 +29,8 @@ const share = 64;
 /// Failed receives in a row with an error nobody knows, some 10 ms apart, before the socket counts as
 /// broken.
 const max_strange = 100;
+/// A worker whose receives always bring datagrams asks this often what the network reports (`Options.icmp`).
+const reports_every = 10 * std.time.ns_per_ms;
 
 pub const StartError = signal_mod.Signal.Error || udpio.BindError || error{ OutOfMemory, InvalidConfig };
 
@@ -181,6 +183,10 @@ pub const Stats = struct {
     /// Answers without a connection that the socket did not take.
     replies_lost: u64 = 0,
     receive_errors: u64 = 0,
+    /// With `Options.icmp`: what the network reported about datagrams of ours, and the connections that ended for
+    /// it before their server had answered.
+    icmp_reports: u64 = 0,
+    icmp_ended: u64 = 0,
     /// Datagrams the kernel dropped because the socket's buffer was full.
     kernel_drops: u64 = 0,
     /// Datagrams for another worker, and those it had no room for.
@@ -310,6 +316,8 @@ pub fn Worker(comptime App: type) type {
         look: bool = true,
         /// After a failed receive the socket is not listened to before.
         deaf_until: Instant = 0,
+        /// When the sockets were last asked what the network reports (`Options.icmp`).
+        reported: Instant = 0,
         strange: u32 = 0,
         /// What the kernel has counted at `socket` of what it dropped there.
         drops: u32 = 0,
@@ -789,7 +797,11 @@ pub fn Worker(comptime App: type) type {
             const batch: udpio.Batch = .init(w.slots, w.controls, w.in);
             if (w.prior == null) {
                 w.got_prior = false;
-                w.got = w.socket.tryReceive(batch) catch |err| return w.receiveFailed(err);
+                w.got = w.socket.tryReceive(batch) catch |err| {
+                    w.reports(false, true);
+                    return w.receiveFailed(err);
+                };
+                w.reports(false, w.got.len == 0);
                 w.strange = 0;
                 // The rest of the slots is empty: for more there is `sleep`.
                 w.look = w.got.len == w.slots.len;
@@ -800,6 +812,7 @@ pub fn Worker(comptime App: type) type {
                 w.read_prior = !w.read_prior;
                 const socket = if (w.read_prior) &w.prior.?.socket else &w.socket;
                 w.got = socket.tryReceive(batch) catch |err| {
+                    w.reports(w.read_prior, true);
                     switch (err) {
                         // The socket before a move may be beyond repair: it is not worth the worker.
                         // And at a worker that takes clients the one of a move is not: its clients are at the listener.
@@ -814,6 +827,7 @@ pub fn Worker(comptime App: type) type {
                 };
                 // Of the one the worker cannot do without: it is well.
                 if (w.read_prior == w.cfg.server) w.strange = 0;
+                w.reports(w.read_prior, w.got.len == 0);
                 if (w.got.len == 0) continue;
                 w.got_prior = w.read_prior;
                 // There may be more, here or there.
@@ -821,6 +835,66 @@ pub fn Worker(comptime App: type) type {
                 return;
             }
             w.look = false;
+        }
+
+        /// What the network said about datagrams that left the socket, or the one before a move (`Options.icmp`).
+        /// `idle`: the receive brought nothing or failed, which is when the kernel has woken the worker for a report:
+        /// while the queue holds one the socket counts as readable, so it is emptied then, or the worker would never
+        /// sleep. A worker that always finds datagrams looks now and then, so that a report does not wait for the
+        /// end of a download.
+        fn reports(w: *Self, of_prior: bool, idle: bool) void {
+            if (!w.options.recv_errors) return;
+            if (!idle and w.now -| w.reported < reports_every) return;
+            w.reported = w.now;
+            const socket = if (of_prior) &w.prior.?.socket else &w.socket;
+            const wildcard = if (of_prior) w.prior.?.wildcard else w.wildcard;
+            var room: [8]udpio.QueuedError = undefined;
+            // Each look goes over every place for a connection: so many a call, the rest is only counted.
+            var looks: u32 = 8;
+            for (0..8) |_| {
+                const got = socket.takeErrors(&room) catch return;
+                for (got) |*r| {
+                    // Not what this machine refused itself (a probe above the interface's MTU).
+                    if (r.origin != .icmp and r.origin != .icmp6) continue;
+                    w.count("icmp_reports", 1);
+                    if (!saysUnreachable(r)) continue;
+                    const to = r.destination orelse continue;
+                    if (looks == 0) continue;
+                    looks -= 1;
+                    w.unreachableAt(socket, wildcard, to);
+                }
+                // More than that at once: the socket stays readable, and the next look goes on.
+                if (got.len < room.len) return;
+            }
+        }
+
+        /// Every connection this worker began from `socket` to `to` that has heard nothing yet is over.
+        fn unreachableAt(w: *Self, socket: *const udpio.Socket, wildcard: bool, to: Address) void {
+            const there: Io.net.Ip6Address = .fromAny(to);
+            for (w.entries) |slot| {
+                const entry = slot orelse continue;
+                if (!entry.client) continue;
+                const c = w.e.get(entry.h) orelse continue;
+                const remote: Io.net.Ip6Address = .fromAny(c.path.remote);
+                // The interface too: a link-local address is another host on each of them.
+                if (!there.eql(remote) or !std.meta.eql(there.interface, remote.interface)) continue;
+                // A report about the way that was left says nothing about the one in use.
+                if (!isAt(socket, wildcard, &c.path.local)) continue;
+                if (!c.peerUnreachable()) continue;
+                w.count("icmp_ended", 1);
+                // Its App hears of it in its turn.
+                w.e.wake(entry.h);
+            }
+        }
+
+        /// "Destination unreachable" of ICMP and ICMPv6, but for "fragmentation needed": that is about a
+        /// datagram's size, not about who is there. Not "time exceeded" or "parameter problem" either.
+        fn saysUnreachable(r: *const udpio.QueuedError) bool {
+            return switch (r.origin) {
+                .icmp => r.icmp_type == 3 and r.icmp_code != 4,
+                .icmp6 => r.icmp_type == 1,
+                else => false,
+            };
         }
 
         fn receiveFailed(w: *Self, err: udpio.TryReceiveError) RunError!void {

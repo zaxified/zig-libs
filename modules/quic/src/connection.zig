@@ -263,6 +263,9 @@ pub const Closed = union(enum) {
     stateless_reset,
     /// Client: the server does not speak our version. It listed this one, which we could try.
     version_mismatch: ?Version,
+    /// Client: the network said that nothing reaches the server's address, before anything of the server had come
+    /// (`peerUnreachable`).
+    peer_unreachable,
     /// Our `close`, or a fault of the peer that we found (space `transport`).
     local: Close,
     peer: Close,
@@ -816,6 +819,7 @@ pub const Connection = struct {
             .path_lost => .{ .initiator = null, .trigger = .path_lost },
             .stateless_reset => .{ .initiator = .remote, .trigger = .stateless_reset },
             .version_mismatch => .{ .initiator = .remote, .trigger = .version_mismatch },
+            .peer_unreachable => .{ .initiator = null, .trigger = .peer_unreachable },
         } });
     }
 
@@ -1087,6 +1091,24 @@ pub const Connection = struct {
         c.moveTo(.finished);
         c.dropKept();
         c.dropUnsent();
+    }
+
+    /// The network says that what was sent does not reach the peer's address: the caller heard an ICMP message
+    /// "destination unreachable" about a datagram of this connection (`IP_RECVERR` on Linux). The engine sees no
+    /// ICMP itself.
+    ///
+    /// It counts only at a client that has heard nothing of its server yet, the time in which it takes Version
+    /// Negotiation and Retry on trust: the connection is over at once, `closed` says `.peer_unreachable`, and
+    /// nothing more is sent. So a caller with several addresses tries the next one without waiting. Later the
+    /// message is ignored: a peer that has answered is there, and whoever knows the two addresses could end
+    /// the connection with one forged message (Linux ends a TCP connection on such a message only before its
+    /// SYN is answered, for the same reason). "Packet too big" is not for here.
+    ///
+    /// True: the connection is over because of this call.
+    pub fn peerUnreachable(c: *Connection) bool {
+        if (c.side != .client or c.heard or c.retry_scid != null or c.isOver()) return false;
+        c.over(.peer_unreachable);
+        return true;
     }
 
     /// `n` useless frames.

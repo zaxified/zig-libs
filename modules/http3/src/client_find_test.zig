@@ -256,6 +256,25 @@ test "nobody answers over UDP: the request goes over TCP, and the next ones do n
     try testing.expectEqual(0, o.h3.stats().connections_opened);
 }
 
+test "nobody listens at the port a server names for HTTP/3: the request goes over TCP without waiting" {
+    // An hour would pass before TCP is tried for silence: it is what the network reports that sends the request there.
+    var patient_h3 = ch.plain;
+    patient_h3.discovery.fallback_ms = 3_600_000;
+    patient_h3.connections.handshake_ms = 3_600_000;
+    var o: Origin = undefined;
+    try o.init(patient_h3, .{}, .{});
+    defer o.deinit();
+    const closed = blk: {
+        var s = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+        defer s.close(io);
+        break :blk s.address.getPort();
+    };
+    o.says("h3=\":{d}\"", .{closed});
+    try o.expect("h1  -");
+    for (0..3) |_| try o.expect("h1  -");
+    try testing.expectEqual(0, o.h3.stats().connections_opened);
+}
+
 test "a connection that comes late is used from then on" {
     var o: Origin = undefined;
     try o.init(hasty, .{}, .{});

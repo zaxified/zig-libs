@@ -218,6 +218,9 @@ pub const Closed = union(enum) {
     transport: u62,
     /// Nothing was heard of the peer any more, or it no longer knows the connection.
     lost,
+    /// Nothing was ever heard of the peer, and the network said that its address cannot be reached. Only of a
+    /// connection we began.
+    refused,
     /// The transport does not say.
     unknown,
 };

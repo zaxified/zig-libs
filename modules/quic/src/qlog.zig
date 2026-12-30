@@ -136,7 +136,7 @@ pub const Closing = struct {
     space: enum { transport, application } = .transport,
     code: u62 = 0,
     reason: []const u8 = "",
-    trigger: enum { error_code, idle_timeout, handshake_timeout, stateless_reset, version_mismatch, path_lost } = .error_code,
+    trigger: enum { error_code, idle_timeout, handshake_timeout, stateless_reset, version_mismatch, path_lost, peer_unreachable } = .error_code,
 };
 
 pub const Event = union(enum) {

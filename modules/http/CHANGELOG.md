@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — Performance (HTTP/2 and the multiplexer HTTP/3 shares): a request's rebuilt header block lies in the slab
+  that already holds its `ResponseWriter` and buffers, so the request's arena takes one block from the allocator where it
+  took two (the header block by itself was the arena's first chunk, and the slab never fitted beside it). One more request
+  of a connection takes five blocks, not six. No change of behaviour.
+
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** tests of the HTTP/2 client session (turns, wake-ups, flow control, resets,
   GOAWAY, teardown), of the upstream pool and of the reverse proxy (tunnels to an HTTP/2 backend, uploads), from the delta
   mutation run.

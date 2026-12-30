@@ -356,6 +356,7 @@ pub const Subject = struct {
                 .path_lost => .path_lost,
                 .stateless_reset => .stateless_reset,
                 .version_mismatch => .version_mismatch,
+                .peer_unreachable => .peer_unreachable,
                 .local => |y| .{ .local = closeOf(y) },
                 .peer => |y| .{ .peer = closeOf(y) },
             } },

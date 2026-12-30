@@ -438,6 +438,8 @@ pub const Pair = struct {
         steering: @FieldType(root.Options, "steering") = .auto,
         handed: u16 = 256,
         close_ns: u64 = std.time.ns_per_s,
+        /// `Options.icmp` of the clients.
+        icmp: bool = false,
     };
 
     /// In place. `deinit` after it.
@@ -466,6 +468,7 @@ pub const Pair = struct {
         options.shared_port = o.clients == 1;
         options.receive_slots = 1;
         options.close_code = 8;
+        options.icmp = o.icmp;
         try make(&p.client, testing.allocator, p.apps[most..][0..o.clients], options);
     }
 

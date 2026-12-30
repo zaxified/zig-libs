@@ -447,6 +447,57 @@ test "a name with several addresses: the one that answers is used" {
     try testing.expectEqual(1, r.h3.stats().connections_opened);
 }
 
+test "an address where nobody listens says so: the next one does not wait for its turn, and with no other the request fails at once" {
+    var o = ch.plain;
+    // Neither runs out while the test lasts: only what the network reports makes room for the second address.
+    o.connections.attempt_delay_ms = 3_600_000;
+    o.connections.handshake_ms = 3_600_000;
+    var r: Rig = undefined;
+    try r.init(o, .{ .connect_timeout_ms = 0 }, null);
+    defer r.deinit();
+    // The server is at 127.0.0.1 alone: at its port of 127.0.0.2 the kernel answers "port unreachable".
+    const dead: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = 0 } };
+    const live: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    {
+        var res = try r.http.request(.get, r.url("/hello"), .{ .addresses = &.{ dead, live } });
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+    }
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+    // Not `Timeout`, as an address that is silent: nothing was waited for.
+    try testing.expectError(error.ConnectFailed, r.http.request(.get, r.url("/hello"), .{ .addresses = &.{dead} }));
+    var ended: u64 = 0;
+    for (0..r.h3.engine.user.group.workers.len) |i| ended += r.h3.engine.user.group.stats(i).icmp_ended;
+    try testing.expectEqual(@as(u64, 2), ended);
+}
+
+test "an address that is silent has `attempt_delay_ms` before the next one is tried" {
+    var o = ch.plain;
+    o.connections.attempt_delay_ms = 20;
+    o.connections.handshake_ms = 3_600_000;
+    var r: Rig = undefined;
+    try r.init(o, .{ .connect_timeout_ms = 0 }, null);
+    defer r.deinit();
+    // Somebody is at the server's port of 127.0.0.2 and says nothing: no report comes, only time helps.
+    var deaf = try (std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = r.server.address().getPort() } }).bind(io, .{ .mode = .dgram });
+    defer deaf.close(io);
+    const addresses = [_]std.Io.net.IpAddress{ deaf.address, .{ .ip4 = .loopback(0) } };
+    {
+        var res = try r.http.request(.get, r.url("/hello"), .{ .addresses = &addresses });
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+    }
+    // An hour of it: the second address has no turn before the caller gives up.
+    o.connections.attempt_delay_ms = 3_600_000;
+    var slow: client.Client = undefined;
+    try slow.init(gpa, ch.v4(), o);
+    defer slow.deinit();
+    var c: http.Client = .init(io, gpa, Rig.with(.{ .connect_timeout_ms = 300 }, &slow));
+    defer c.deinit();
+    try testing.expectError(error.Timeout, c.request(.get, r.url("/hello"), .{ .addresses = &addresses }));
+    try testing.expectEqual(0, slow.stats().connections_opened);
+}
+
 test "a connection with nothing to do ends after its time, and the next request makes a new one" {
     var o = ch.plain;
     o.connections.idle_ms = 60;
@@ -978,6 +1029,10 @@ test "what cannot be is refused at the start, and http3_only has no other way" {
     for ([_]client.Options{ Wrong.f("workers", 0), Wrong.f("workers", 257), Wrong.f("buffer", 0), blk: {
         var o = ch.plain;
         o.connections.max = 0;
+        break :blk o;
+    }, blk: {
+        var o = ch.plain;
+        o.connections.attempt_delay_ms = 9;
         break :blk o;
     } }) |o| try testing.expectError(error.InvalidOptions, h3.init(gpa, ch.v4(), o));
 

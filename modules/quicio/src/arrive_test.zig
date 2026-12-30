@@ -51,7 +51,7 @@ const Ledger = struct {
 
 const Count = struct {
     g: *Group,
-    what: enum { handed_in, messages, receive_errors, junk },
+    what: enum { handed_in, messages, receive_errors, junk, sends },
     n: u64,
 
     fn reached(c: Count) bool {
@@ -557,6 +557,76 @@ test "receives that carry an ICMP report are not held against the socket" {
     var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1000 }};
     try p.run(&jobs);
     try p.wait(Count{ .g = &p.server, .what = .receive_errors, .n = 200 }, Count.reached);
+}
+
+/// A port of `host` where nobody listens: the kernel answers with ICMP "port unreachable".
+fn nobodyAt(host: quic.Address) !quic.Address {
+    var s: udpio.Socket = try .bind(io, host, .{});
+    defer s.close(io);
+    return s.address();
+}
+
+test "icmp: a connection to a port where nobody listens ends at once, others go on, and without the option it waits" {
+    const long: quic.connection.Config = .{ .handshake_timeout_ms = 20_000 };
+    // Long enough that a slow machine still finds the silent one waiting when the other has ended.
+    const patient: quic.connection.Config = .{ .handshake_timeout_ms = 1500 };
+    const short: quic.connection.Config = .{ .handshake_timeout_ms = 400 };
+    const Way = struct { client: quic.Address, host: quic.Address };
+    const ways = [_]Way{
+        .{ .client = app.any4, .host = app.any4 },
+        // One socket for both families, as a client has it: the report about an IPv4 address comes mapped.
+        .{ .client = .{ .ip6 = .unspecified(0) }, .host = app.any4 },
+        .{ .client = .{ .ip6 = .unspecified(0) }, .host = app.any6 },
+    };
+    // A machine without IPv6 runs the first alone.
+    const six = if (nobodyAt(app.any6)) |_| true else |_| false;
+    var ran: usize = 0;
+    for (ways) |way| {
+        if (!six and way.client == .ip6) continue;
+        var p: Pair = .{};
+        try p.init(.{ .client_address = way.client, .icmp = true });
+        defer p.deinit();
+        try p.start();
+        ran += 1;
+        // Somebody is there and says nothing: its datagrams wait in a socket nobody reads.
+        var silent: udpio.Socket = try .bind(io, way.host, .{});
+        defer silent.close(io);
+        var mute = [_]Job{.{ .remote = silent.address(), .octets = 1, .config = &patient }};
+        try p.begin(&mute);
+        try p.wait(Count{ .g = &p.client, .what = .sends, .n = 1 }, Count.reached);
+        // Twenty seconds would pass before the handshake is given up: it is the report that ends it.
+        var jobs = [_]Job{.{ .remote = try nobodyAt(way.host), .octets = 1, .config = &long }};
+        try p.begin(&jobs);
+        try p.wait(@as([]Job, &jobs), app.allOver);
+        try testing.expectEqual(.peer_unreachable, jobs[0].closed.?);
+        // The report named another port: the one that waits there is not ended by it.
+        try testing.expectEqual(Job.State.waiting, mute[0].state.load(.acquire));
+        try p.wait(@as([]Job, &mute), app.allOver);
+        try testing.expectEqual(.handshake_timeout, mute[0].closed.?);
+        const s = p.client.stats(0);
+        try testing.expect(s.icmp_reports >= 1);
+        try testing.expectEqual(@as(u64, 1), s.icmp_ended);
+        // The socket and the worker are well, and the queue is empty: it sleeps.
+        if (way.host.eql(&app.any4)) {
+            var good = [_]Job{.{ .remote = p.server.address(), .octets = 1000 }};
+            try p.run(&good);
+        }
+        const before = p.client.stats(0).turns;
+        try io.sleep(.fromMilliseconds(100), .awake);
+        try testing.expect(p.client.stats(0).turns - before < 50);
+    }
+    try testing.expectEqual(@as(usize, if (six) ways.len else 1), ran);
+
+    // Without it nothing is heard, and the handshake runs out.
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    var jobs = [_]Job{.{ .remote = try nobodyAt(app.any4), .octets = 1, .config = &short }};
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    try testing.expectEqual(.handshake_timeout, jobs[0].closed.?);
+    try testing.expectEqual(@as(u64, 0), p.client.stats(0).icmp_reports);
 }
 
 test "datagrams the kernel had no room for are counted" {
