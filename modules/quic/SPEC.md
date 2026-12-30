@@ -1676,6 +1676,27 @@ the reduction of the one in use.
   `near_count == 0` in the early return of `take`; the default
   `reorder_time = time_threshold` (the constants are comptime and were mutated where they are used).
 
+**Mutation 2026-12-30, delta of ACK_FREQUENCY and IMMEDIATE_ACK (216 mutants, ReleaseSafe: the frames and the
+transport parameter, what the tracker does with what a peer asked, `connection_ack_frequency.zig`, the lines of the
+send and receive paths, `acknowledgeNow`):** 206 killed, 10 equivalent, 0 open. 189 of them ran on the change as it
+stood before its review, 27 on the lines the review changed. 20 of the first and 7 of the second survived the suite.
+One was a line with no effect, which went: the count of packets since an acknowledgement was set to nothing by
+`atFlightEnd` and again by its caller. 17 got a test: the search for a missing number goes on at the first number of
+the next word, ends at the largest ack-eliciting packet and begins no lower than the window; a smaller distance is
+met by the next packet and counted from the largest one; a frame with no delay, with nothing waiting, makes no ACK
+for an ACK of the peer; an older frame acknowledged or lost changes nothing while the newest is under way; the
+round trip between two frames is counted from when the last one left; a PING that goes alone and the probe for a
+larger datagram say IMMEDIATE_ACK, and what says it begins the count again; an ACK that goes alone says nothing and
+is not counted; a packet with room left is no end while a datagram waits that did not fit; with RFC 9000's distance
+packets that began ranges of their own bring no ACK.
+- *Equivalent (10):* `review` with a frame already owed can only owe it again; before the first frame the time of
+  the last one is 0 and the clock is past any round trip measured on it; five bounds of the search for a missing
+  number (cost only: what lies beyond them is received, or above the end); `level == .application` beside
+  `asked()`, which is true only once the handshake is confirmed and nothing but 1-RTT packets is written; a packet
+  without a frame has the mark 0, which no count of frames sent equals; the line that went.
+- *Without a mutant:* declarations that are comptime (`acks_per_window`, `fresh_most`: mutated where they are
+  used); the room check before IMMEDIATE_ACK is added to a packet (the mutant writes past the buffer).
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets

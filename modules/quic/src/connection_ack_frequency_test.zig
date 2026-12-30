@@ -495,6 +495,50 @@ test "ack frequency: once we asked, a probe says IMMEDIATE_ACK and is answered w
     }
 }
 
+test "ack frequency: once we asked, the probe for a larger datagram says IMMEDIATE_ACK" {
+    for ([_]bool{ false, true }) |asks| {
+        errdefer std.debug.print("asks: {}\n", .{asks});
+        var wide: Setup = if (asks) asking else unit.plain;
+        wide.config.max_datagram = 1452;
+        var b: Bench = try .connected(.{ .world = undefined, .config = .{ .max_datagram = 1452 } }, wide);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const c = d.client();
+        if (asks) try asked(d);
+        try d.attack(1, &.{request(50, 10, 25_000, 3)}, .{});
+        // Much to say, taken four datagrams at a time: data first, far from the ten the client waits for.
+        d.segments = 4;
+        const id = try unit.request(d, 10);
+        try d.settle();
+        try d.wait(100 * ms);
+        const chunk: [4096]u8 = @splat('a');
+        for (0..8) |_| _ = try s.write(id, &chunk);
+        var t = s.transmit(d.now, &d.out, 4).?;
+        try testing.expect(t.segment_size == 1200 and s.stats.mtu_probes == 0);
+        try put(d, t);
+        try d.deliver(0);
+        try testing.expect(!c.recovery.ackDue(.application));
+        // Then the probe, which nothing follows that would bring its acknowledgement.
+        t = s.transmit(d.now, &d.out, 4).?;
+        try testing.expect(t.len == 1452 and s.stats.mtu_probes == 1);
+        try put(d, t);
+        try d.deliver(0);
+        try testing.expectEqual(asks, c.recovery.ackDue(.application));
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
+    }
+}
+
+/// What the server gave by hand goes on its way.
+fn put(d: *Duo, t: quic.connection.Transmit) !void {
+    var at: usize = 0;
+    while (at < t.len) : (at += t.segment_size) {
+        const bytes = try d.gpa.dupe(u8, d.out[at..@min(t.len, at + t.segment_size)]);
+        errdefer d.gpa.free(bytes);
+        try d.queue[0].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn, .outside = t.remote });
+    }
+}
+
 test "ack frequency: once we asked, a PING that goes alone is an IMMEDIATE_ACK" {
     for ([_]bool{ false, true }) |asks| {
         var b: Bench = try .connected(unit.plain, if (asks) asking else unit.plain);
@@ -502,9 +546,19 @@ test "ack frequency: once we asked, a PING that goes alone is an IMMEDIATE_ACK" 
         const d = b.d;
         if (asks) try asked(d);
         try d.attack(1, &.{request(50, 10, 25_000, 3)}, .{});
-        // A sign of life is asked for: one packet with nothing else in it.
-        d.server().expectAnswer(d.now, 1000 * ms);
+        const s = d.server();
+        const id = try unit.request(d, 10);
+        try d.settle();
+        try d.wait(100 * ms);
+        // One packet of data, which waits for more: the first since an acknowledgement came.
+        _ = try s.write(id, &@as([100]u8, @splat('a')));
         try testing.expectEqual(@as(usize, 1), try d.send(1));
+        try testing.expectEqual(@as(u8, @intFromBool(asks)), s.ack_ask.unasked);
+        // A sign of life is asked for: one packet with nothing else in it. What it asks for covers the packet
+        // before it, so the count begins again.
+        s.expectAnswer(d.now, 1000 * ms);
+        try testing.expectEqual(@as(usize, 1), try d.send(1));
+        try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
         try d.deliver(0);
         try testing.expectEqual(asks, d.client().recovery.ackDue(.application));
         try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
@@ -527,8 +581,11 @@ test "ack frequency: the last packet of what there is to send says IMMEDIATE_ACK
         try testing.expect(!c.recovery.ackDue(.application));
 
         // Three packets, far from the ten the client waits for: the third says it.
+        try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
         _ = try s.write(id, &@as([3000]u8, @splat('a')));
         try testing.expectEqual(@as(usize, 3), try d.send(1));
+        // Said once, by the last: one that said it earlier would leave a count behind.
+        try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
         try d.deliver(0);
         try testing.expectEqual(asks, c.recovery.ackDue(.application));
         try d.wait(100 * ms);
@@ -545,8 +602,43 @@ test "ack frequency: the last packet of what there is to send says IMMEDIATE_ACK
         try d.deliver(0);
         try testing.expectEqual(asks, c.recovery.ackDue(.application));
         try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
+        try d.wait(100 * ms);
+
+        // An ACK that goes alone is no packet of a flight: it says nothing, and is not counted as one.
+        _ = try s.write(id, &@as([100]u8, @splat('d')));
+        try testing.expectEqual(@as(usize, 1), try d.send(1));
+        try d.deliver(0);
+        c.expectAnswer(d.now, 1000 * ms);
+        try testing.expectEqual(@as(usize, 1), try d.send(0));
+        try d.deliver(1);
+        const count = s.ack_ask.unasked;
+        s.acknowledgeNow();
+        try testing.expectEqual(@as(usize, 1), try d.send(1));
+        try testing.expectEqual(count, s.ack_ask.unasked);
+        try d.deliver(0);
+        try testing.expect(!c.recovery.ackDue(.application));
         try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
     }
+}
+
+test "ack frequency: a packet with room left is no end while more waits that did not fit" {
+    var mine = asking;
+    mine.config.datagrams = .{ .max_frame_size = 1200 };
+    var b: Bench = try .connected(.{ .world = undefined, .config = .{ .max_datagram = 1200, .datagrams = .{ .max_frame_size = 1200 } } }, mine);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try asked(d);
+    try d.attack(1, &.{request(50, 10, 25_000, 3)}, .{});
+    try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
+    // Three datagrams, each more than half a packet: a packet holds one, and the third is the end.
+    const one: [700]u8 = @splat('d');
+    for (0..3) |_| try s.sendDatagram(&one);
+    try testing.expectEqual(@as(usize, 3), try d.send(1));
+    try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
+    try d.deliver(0);
+    try testing.expect(d.client().recovery.ackDue(.application));
+    try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
 }
 
 test "ack frequency: a window that became small asks back what RFC 9000 does, and the flight's end says nothing more" {

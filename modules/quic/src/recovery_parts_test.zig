@@ -523,6 +523,17 @@ test "ACK_FREQUENCY: every packet is named in two frames, however many gaps wait
         }
         if (c.frames) |want| try testing.expectEqual(want, frames);
     }
+    // RFC 9000's distance has an ACK for each gap, and no other rule: ACKs of the peer that come late, each a
+    // range of its own, bring none with the next packet.
+    var t: AckTracker = .init(25 * ms);
+    var buf: [64]u8 = undefined;
+    _ = t.received(0, 100, true, .not_ect);
+    try testing.expect(t.isDue());
+    _ = t.write(0, 3, &buf).?;
+    t.sent();
+    for (1..17) |i| _ = t.received(0, @intCast(2 * i), false, .not_ect);
+    _ = t.received(0, 101, true, .not_ect);
+    try testing.expect(!t.isDue());
 }
 
 test "IMMEDIATE_ACK: the packet is acknowledged at once, whatever waits and whatever the peer asked" {

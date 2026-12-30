@@ -129,14 +129,12 @@ pub fn lost(c: *Connection, mark: u32) void {
 /// IMMEDIATE_ACK? A peer that was asked to wait for more packets than RFC 9000's two would let the end of what
 /// was sent wait for its delay: a short answer, the tail of a long one, a loss among the last packets (§8.1.1
 /// of the draft). The last packet says it where RFC 9000 would have had an ACK by then, the second packet
-/// since the last one: so what is sent a packet at a time is acknowledged no more often than before.
+/// since the last one: so what is sent a packet at a time is acknowledged no more often than before. The
+/// caller that writes the frame says so with `told`.
 pub fn atFlightEnd(c: *Connection, last: bool) bool {
     const a = &c.ack_ask;
     if (a.last.packets <= eliciting_as_rfc9000) return false;
-    if (last and a.unasked != 0) {
-        a.unasked = 0;
-        return true;
-    }
+    if (last and a.unasked != 0) return true;
     a.unasked +|= 1;
     return false;
 }
