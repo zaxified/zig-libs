@@ -538,6 +538,15 @@ test "moveIfChanged: the same address through another router or interface is a m
     try r.expect("/hello", "Hello over HTTP/3\n");
     try testing.expectEqual(1, r.h3.stats().connections_opened);
     try testing.expectEqual(3, r.h3.stats().network_moves);
+    // The system has no answer at the moment the program moves the client: what was known of that address stays, so
+    // the router that is there after it is another one, and not the first that was ever heard of.
+    Net.by(0, 0);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+    Net.by(4, 9);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
 }
 
 test "what the system says of the way to this machine itself: an interface, no router, and the same when asked again" {

@@ -628,9 +628,12 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 - Idle: the smaller of both ends' timeouts, at least three PTO, from the last packet received or the first
   ack-eliciting one sent after it. `keep_alive_ms` sends a PING. `Connection.expectAnswer(now, within)` (2026-12-30)
   is for an owner that has reason to doubt the path, as a client whose machine changed network under a connection
-  that may not move: a PING goes out, and without a packet of the peer within `within`, three PTO at the least, the
-  connection is over as `Closed.idle_timeout`. Any packet answers, and the idle timeout alone holds again. It is the
-  owner's doubt and not a rule of RFC 9000, which has no timer for a path in use.
+  that may not move: a PING goes out, and without an acknowledgement of it or of anything sent after the call within
+  `within`, three PTO at the least, the connection is over as `Closed.idle_timeout`. Only that answers, by whichever
+  path it comes: a packet the peer sent before, or one that waited in a socket of a network that is gone, says nothing
+  of the way now, and the answer to a `probe` elsewhere says nothing of the path in use unless it acknowledges the
+  PING. After the answer the idle timeout alone holds again. During the handshake nothing is asked. It is the owner's
+  doubt and not a rule of RFC 9000, which has no timer for a path in use.
 - TLS objects are freed when the handshake is confirmed, or with the first `transmit` after the connection is over, unless a signature is still asked for. What comes in CRYPTO frames of 1-RTT packets afterwards is
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read
@@ -919,14 +922,15 @@ what it gets from the other address holds probing frames only (§9.3).
 | | |
 |---|---|
 | Refused | As `migrate`, and `error.SamePath` for the label of the path in use: a socket on a wildcard has one way, and nothing to look at |
-| What goes out | PATH_CHALLENGE alone in a datagram of 1200 octets from `local` (`Transmit.local`), under a connection ID of the server's that no packet went to (§9.5); again after one probe timeout and after two more, three in all |
+| What goes out | PATH_CHALLENGE alone in a datagram of 1200 octets from `local` (`Transmit.local`), under a connection ID of the server's that no packet went to (§9.5); again after one probe timeout and after two more, while the three probe timeouts last: three in all on a path with a probe timeout below a second, two above it (the proof of a move has the same shape) |
 | Answered | `Notice.probed`, `proved` true, on the first answer to a datagram of full size (§8.2.1), by whichever path it comes. The label keeps its connection ID and its proof; no timer runs for it |
 | No answer in 3 probe timeouts (3 s at least) | `Notice.probed`, `proved` false; the connection ID is given up (RETIRE_CONNECTION_ID), nothing else changes |
 | `migrate` to a label that was proved | Proved in the call: `Notice.migrated` with `proved` true, no question, no path to go back to. Window, round trip and datagram size begin anew as in any move (§9.4) |
 | `migrate` to a label that is still asked | A move like any other, with the connection ID of the look (the same ID never leaves from two addresses); no `Notice.probed` |
 | `probe` again | The same label while it is asked: nothing changes. The same label after its proof: asked anew, same connection ID. Another label: the look before is given up, and only the new one has an outcome |
 | A `migrate` to another label that is proved | Ends the look, as it ends everything about other addresses; one that was still asked is told as not proved |
-| The server retires the look's connection ID | It gets the next unused one, at once or when the `migrate` there is called; until there is one, that `migrate` is `error.NoConnectionId`. The proof stays: it is of the way, not of the ID |
+| The server retires the look's connection ID | It gets the next unused one, at once or when the server gives one, after the way back, which has the first; until there is one, a `migrate` or `probe` there is `error.NoConnectionId` and nothing can be asked. The proof stays: it is of the way, not of the ID |
+| No unused connection ID, and a look at another label holds one | `migrate` and `probe` are `error.NoConnectionId`, and that look is given up (told as not proved if it was still asked): its ID went from its label and may go from no other, but the server gives a new one for it, a round trip later. Without this a server that gives one spare ID would let a look block every move |
 | A question of the server at that label | Answered from there (§8.2.2), and it says nothing about the path in use |
 | Late answers | Those to the two looks that were over last are no noise; an answer to anything older costs a glitch, as any answer nobody asked for |
 

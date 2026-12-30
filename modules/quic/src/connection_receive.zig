@@ -182,7 +182,6 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     c.idle_from = c.now;
     c.asked = false;
     c.alive_at = c.now;
-    c.answer_by = null;
     switch (level) {
         .application => {
             const phase = c.keys.write_phase;
@@ -255,7 +254,10 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
         if (c.isOver()) return .authentic;
     }
     // Once for the packet: a peer may put hundreds of ACK frames into one.
-    if (acked) c.tellMetrics();
+    if (acked) {
+        c.tellMetrics();
+        c.answered();
+    }
     // Recorded after its frames, so that nothing is acknowledged that was not processed. This cannot
     // fail; `.discarded` when a frame ended the space.
     _ = c.recovery.packetReceived(c.now, space, o.pn, eliciting, ecn);

@@ -156,8 +156,8 @@ while (c.event()) |e| ...         // streams, then `closed`, the last one
   `stopSending`, `setPriority`, `close`. `sendProgress` says how much the peer has of what was written, and whether
   the rest waits for its turn or for the peer. Take every stream of a `stream_opened` with `acceptStream` until null.
 - `expectAnswer(now, within)` when there is reason to doubt that the peer is still reached (the machine changed
-  network under a connection that may not move): a PING goes out, and without any packet of the peer within `within`
-  nanoseconds, three probe timeouts at the least, the connection is over as `idle_timeout`.
+  network under a connection that may not move): a PING goes out, and without an acknowledgement of it (or of anything sent
+  after it) within `within` nanoseconds, three probe timeouts at the least, the connection is over as `idle_timeout`.
 - **0-RTT is off** unless the TLS configuration of both sides asks for it. A server sets
   `Quic.accept_early = config.acceptEarly()`. What `earlyData()` says to be early may be a replay; after
   `early_data_rejected` every stream is gone and the request has to be sent again.

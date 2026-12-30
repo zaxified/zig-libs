@@ -162,12 +162,16 @@ a count has to be right at each way a connection comes to a socket and leaves it
 closes a connection that can neither move nor return when its socket goes. That is a client's whose server forbids
 migration, at the second move after it began and with something proved at the socket between, and many servers behind a load
 balancer forbid it: a long answer there ended at the second change of network, though its socket, bound to no address, would
-have gone on by whatever way the kernel has. With the option the socket given up is kept beside the two (`Worker.left`) when
-such a connection is there, for those alone: nothing begins there and nothing moves there, though one that was proved there
-may return. It is read in turn with the two (every other look at the sockets begins with the kept ones, one after another), it
+have gone on by whatever way the kernel has. A server's connection in a worker that moves is such a one too: a server does
+not move. With the option the socket given up is kept beside the two (`Worker.left`) when such a connection is there and not
+over yet (one that is closing has only its close to say, which it says before the socket goes), for those alone: nothing
+begins there (a first packet that comes to it is refused, whatever the App would say) and nothing moves there, though one that
+was proved there may return. It is read in turn with the two (every other look at the sockets begins with the kept ones, one after another), it
 is in the `epoll` instance for reading only, and what it does not take at once is lost and left to recovery, so that the one
 kept batch and its wait for room stay with the two. Its ICMP reports are read as those of the two. It is closed when no
-connection has its path there or was proved there (asked with the question about the socket before), and with the worker. One
+connection has its path there and no client's was proved there (asked with the question about the socket before), and with
+the worker. A receive that fails for want of memory or because the network is down makes the worker read nothing for 10 ms,
+as at the two. One
 that breaks (a receive that fails as no UDP socket does) is given up, and who is there moves to the current socket, returns,
 or is closed. When as many are kept as the option allows, the next socket given up closes who cannot leave it, as without
 the option. At every later move those connections are asked to move again and `App.stayed` hears of them again. Not

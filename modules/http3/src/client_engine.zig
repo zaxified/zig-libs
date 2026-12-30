@@ -108,9 +108,15 @@ const App = struct {
     /// this moment keeps what was known, and the way that comes counts as another.
     fn sent(a: *App) void {
         for (a.pool.places.items) |pl| {
-            const is = a.way(addresses.ipOf(&pl.address));
-            pl.cut = is == null;
-            pl.from = is orelse pl.from;
+            const is = a.way(addresses.ipOf(&pl.address)) orelse {
+                pl.cut = true;
+                continue;
+            };
+            pl.cut = false;
+            // A question about the same address that has no answer this once (no memory for it) leaves what was known:
+            // else the next router there would pass for the first that was ever heard of, and nothing would move.
+            if (pl.from) |was| if (was.from.eql(is.from) and was.through.known() and !is.through.known()) continue;
+            pl.from = is;
         }
     }
 

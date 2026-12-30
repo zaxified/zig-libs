@@ -838,8 +838,15 @@ pub fn Worker(comptime App: type) type {
                 w.got = p.socket.tryReceive(batch) catch |err| {
                     w.reportsAt(&p.socket, p.wildcard, true);
                     w.count("receive_errors", 1);
-                    // It may be beyond repair, and is not worth the worker: who is there goes on elsewhere, or ends.
-                    if (err == error.Unexpected or err == error.OptionUnsupported) w.abandonLeft(w.read_left);
+                    switch (err) {
+                        // It may be beyond repair, and is not worth the worker: who is there goes on elsewhere, or ends.
+                        error.Unexpected, error.OptionUnsupported => w.abandonLeft(w.read_left),
+                        // What it has stays in it, and it would wake the worker again at once: nothing is read for
+                        // a while, as when the current socket says so (`receiveFailed`).
+                        error.SystemResources, error.NetworkDown => w.deaf_until = w.now + 10 * std.time.ns_per_ms,
+                        // An ICMP message about something sent; the socket is well.
+                        error.ConnectionRefused, error.AccessDenied, error.HostUnreachable, error.NetworkUnreachable, error.MessageOversize, error.ProtocolError => {},
+                    }
                     w.got = &.{};
                     continue;
                 };
@@ -1023,10 +1030,12 @@ pub fn Worker(comptime App: type) type {
                     batch.local = w.left[i].?.socket.address();
                 } else if (w.prior != null) batch.local = (if (w.byPrior(batch.local)) &w.prior.?.socket else &w.socket).address();
             }
+            // A socket that was kept is there for who could not leave it: nothing begins there.
+            const kept = w.left_n != 0 and w.leftAt(&batch.local) != null;
             var reply: [quic.endpoint.max_reply]u8 = undefined;
             while (w.e.receive(w.now, batch, &reply)) |outcome| switch (outcome) {
                 .reply => |t| w.answer(&t, &reply),
-                .incoming => |id| w.decide(id, &reply),
+                .incoming => |id| w.decide(id, &reply, !kept),
                 .other_worker => |x| w.handTo(x.worker, &x.batch),
             };
         }
@@ -1038,9 +1047,9 @@ pub fn Worker(comptime App: type) type {
             w.count("handed_lost", 1);
         }
 
-        fn decide(w: *Self, id: quic.endpoint.WaitingId, reply: *[quic.endpoint.max_reply]u8) void {
+        fn decide(w: *Self, id: quic.endpoint.WaitingId, reply: *[quic.endpoint.max_reply]u8, here: bool) void {
             const in = w.e.incoming(id) orelse return;
-            const decision: Decision = if (w.takesNew()) w.app.incoming(in) else .refuse;
+            const decision: Decision = if (here and w.takesNew()) w.app.incoming(in) else .refuse;
             switch (decision) {
                 .accept => |how| return w.accept(id, how),
                 .refuse => if (w.e.refuse(w.now, id, reply)) |t| w.answer(&t, reply),
@@ -1308,7 +1317,8 @@ pub fn Worker(comptime App: type) type {
                     out.stayed += 1;
                     // It may not be sent from another address without moving.
                     if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local) and !w.returns(c, g)) {
-                        if (room != null) kept = true else w.sayClosed(c);
+                        // One that is over already has only its close to say, and no socket is kept for that.
+                        if (room != null and !c.isOver()) kept = true else w.sayClosed(c);
                     };
                 } else out.moved += 1;
                 w.e.wake(entry.h);
@@ -1400,7 +1410,8 @@ pub fn Worker(comptime App: type) type {
                 const label = p.socket.address();
                 const used = for (w.entries) |s| {
                     const entry = s orelse continue;
-                    if (entry.home.eql(&label) or isAt(&p.socket, p.wildcard, &w.e.get(entry.h).?.path.local)) break true;
+                    // `home` is where a client was proved; of a server's connection it says nothing.
+                    if ((entry.client and entry.home.eql(&label)) or isAt(&p.socket, p.wildcard, &w.e.get(entry.h).?.path.local)) break true;
                 } else false;
                 if (!used) w.dropLeft(@intCast(i));
             }

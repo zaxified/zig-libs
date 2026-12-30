@@ -568,6 +568,8 @@ pub const Connection = struct {
     alive_at: Instant,
     /// `expectAnswer`: the peer has to be heard by then.
     answer_by: ?Instant = null,
+    /// The first 1-RTT packet number sent after `expectAnswer`: an acknowledgement from there on is the answer.
+    answer_from: u62 = 0,
     /// Server: when the 0-RTT read keys go.
     early_until: ?Instant = null,
     update_wanted: bool = false,
@@ -994,18 +996,28 @@ pub const Connection = struct {
         return @min(asked, idle orelse asked);
     }
 
-    /// Asks the peer for a sign of life now (a PING, as soon as there are keys for one) and gives it `within` nanoseconds:
-    /// if no packet of the peer has come by then, the connection is over as by its idle timeout (`Closed.idle_timeout`),
+    /// Asks the peer for a sign of life now (a PING) and gives it `within` nanoseconds: if it has acknowledged nothing
+    /// by then that was sent after this call, the connection is over as by its idle timeout (`Closed.idle_timeout`),
     /// however long that is, also if it has none. Never less than three probe timeouts from now, in which a packet that
     /// was lost is sent twice more. For a way that may be gone (the machine has left a network) while something is under
-    /// way that should not wait for the idle timeout. Any packet of the peer is the answer, and the idle timeout is all
-    /// that holds again. Asked once more before the answer, the earlier end stays.
+    /// way that should not wait for the idle timeout. The answer is an acknowledgement of the PING or of anything sent
+    /// after it, by whichever path it comes: what the peer sent before, and what waited in a socket, says nothing of
+    /// the way now. After it the idle timeout is all that holds again. Asked once more before the answer, the earlier
+    /// end stays. During the handshake nothing is asked: its own timeout holds there.
     pub fn expectAnswer(c: *Connection, now: Instant, within: u64) void {
-        if (c.isOver()) return;
+        if (c.isOver() or c.state == .handshaking) return;
         c.advance(now);
         c.ping_owed = true;
         const by = c.now +| @max(within, 3 * c.recovery.probeTimeout());
+        if (c.answer_by == null) c.answer_from = c.recovery.numbers()[@backingInt(recovery_mod.Space.application)];
         c.answer_by = @min(by, c.answer_by orelse by);
+    }
+
+    /// An ACK frame was processed: is it the answer `expectAnswer` waits for?
+    pub fn answered(c: *Connection) void {
+        if (c.answer_by == null) return;
+        const largest = c.recovery.largestAcked(.application) orelse return;
+        if (largest >= c.answer_from) c.answer_by = null;
     }
 
     fn aliveDeadline(c: *const Connection) ?Instant {
@@ -1371,7 +1383,8 @@ pub const Connection = struct {
     /// caller, which `Transmit.local` gives back; it may be the one before, for a socket whose address
     /// the client does not know. The path is used at once, with a connection ID of the server's that no
     /// packet went to yet, and with congestion and round trip begun anew; PATH_CHALLENGE asks the server
-    /// there. Call `transmit` after it. After an error nothing has changed.
+    /// there. Call `transmit` after it. After an error nothing has changed, but for `NoConnectionId` while a `probe`
+    /// of another label holds one: that look is given up, and the server gives an ID for the next call.
     ///
     /// Datagrams are 1200 octets again until a larger size is found (§9.4): DATAGRAMs waiting for the
     /// larger one are dropped. `Notice.migrated` says what came of it, once for the latest move: a
@@ -1391,7 +1404,8 @@ pub const Connection = struct {
     /// (`error.SamePath`). A PATH_CHALLENGE leaves from there in a datagram of its own, of 1200 octets, with a
     /// connection ID of the server's that no packet went to yet, three times at the most; what the server asks
     /// there is answered from there. Call `transmit` after it. `Notice.probed` says what came of it: an answer, or
-    /// none within three probe timeouts (3 s at the least). After an error nothing has changed.
+    /// none within three probe timeouts (3 s at the least). After an error nothing has changed, but for
+    /// `NoConnectionId` as in `migrate`.
     ///
     /// One look at a time. The same label while it is asked changes nothing; another label gives up the look before,
     /// of which nothing more is told; a `migrate` to another label ends it when that move is proved, and one that

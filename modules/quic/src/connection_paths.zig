@@ -325,7 +325,11 @@ fn lateAnswer(c: *const Connection, data: *const [8]u8) bool {
 /// The look in `p` is over, or asked anew.
 fn lookOver(c: *Connection, p: *const Path) void {
     // One that was answered has them noted already.
-    if (p.asked != 0) c.probing.late = .{ .{ .first = p.first_asked, .count = p.asked }, c.probing.late[0] };
+    if (p.asked != 0) {
+        // Read first: the elements of the new value are written in place one by one, the first before the second is read.
+        const before = c.probing.late[0];
+        c.probing.late = .{ .{ .first = p.first_asked, .count = p.asked }, before };
+    }
     c.probing.ends_at = null;
     c.probing.again_at = null;
 }
@@ -364,7 +368,10 @@ fn keyBody(out: *[16]u8, seed: *const [32]u8) void {
 pub fn idsChanged(c: *Connection, before: u62) void {
     const s = c.side_paths orelse return;
     const current = inUse(c);
-    for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
+    // The way back first, when there is not an unused one for each: the connection falls on it, and whatever else is
+    // here is only asked.
+    for ([_]bool{ true, false }) |back_first| for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
+        if ((s.fallback != null and s.fallback.? == i) != back_first) continue;
         if (c.remote_ids.cidOf(p.theirs) != null) continue;
         if (p.theirs == before) {
             p.theirs = current;
@@ -372,7 +379,7 @@ pub fn idsChanged(c: *Connection, before: u62) void {
             take(c, seq);
             p.theirs = seq;
         } else if (c.side == .server) remove(c, s, @intCast(i));
-        // A client keeps its way back, and `refill` gives it an ID when the server has sent one.
+        // A client keeps its way back and what it looks at, and `refill` gives them an ID when the server has sent one.
     };
     freeIfEmpty(c);
     c.paths_changed +%= 1;
@@ -407,15 +414,29 @@ pub fn beside(c: *Connection, local: *const Address, used: ?u62) ?*Path {
 }
 
 /// Client: the path to return to has lost its connection ID to the server's `retire_prior_to`. The next unused
-/// one is its.
+/// one is its, and the one after that goes to the label it looks at, if that has lost its own.
 fn refill(c: *Connection) void {
     if (c.side != .client) return;
     const s = c.side_paths orelse return;
-    const p = &s.slots[s.fallback orelse return].?;
-    if (c.remote_ids.cidOf(p.theirs) != null) return;
-    const seq = c.remote_ids.spare() orelse return;
-    take(c, seq);
-    p.theirs = seq;
+    for ([_]?u8{ s.fallback, s.probe }) |at| {
+        const p = &s.slots[at orelse continue].?;
+        if (c.remote_ids.cidOf(p.theirs) != null) continue;
+        const seq = c.remote_ids.spare() orelse return;
+        take(c, seq);
+        p.theirs = seq;
+        c.paths_changed +%= 1;
+    }
+}
+
+/// No connection ID is left for a path that begins at `local`, and a look at another label has one. That one went
+/// from there and goes from nowhere else (§9.5), but the look is given up for it, so that the server gives another: a
+/// move or a look that is asked for now counts more than one that was asked for before.
+fn yieldLook(c: *Connection, local: *const Address) void {
+    const s = c.side_paths orelse return;
+    const i = s.probe orelse return;
+    if (s.slots[i].?.local.eql(local)) return;
+    remove(c, s, i);
+    freeIfEmpty(c);
     c.paths_changed +%= 1;
 }
 
@@ -450,7 +471,8 @@ pub const MigrateError = error{
     /// The server said `disable_active_migration`.
     Disabled,
     /// The server has given no connection ID that no packet went to yet, or takes none (§9.5). It
-    /// gives more after one is retired, a round trip later.
+    /// gives more after one is retired, a round trip later. A look at another label (`probe`) that holds one is
+    /// given up with this error, so that the server does: the one thing an error changes.
     NoConnectionId,
     OutOfMemory,
 };
@@ -468,7 +490,10 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     const alive = if (looked) |x| x.alive else false;
     // The proof is of the way, whatever connection ID goes over it.
     const ready = if (looked) |x| c.side_paths.?.slots[x.slot].?.validated else false;
-    const seq = if (alive) c.side_paths.?.slots[looked.?.slot].?.theirs else c.remote_ids.spare() orelse return error.NoConnectionId;
+    const seq = if (alive) c.side_paths.?.slots[looked.?.slot].?.theirs else c.remote_ids.spare() orelse {
+        yieldLook(c, &local);
+        return error.NoConnectionId;
+    };
     const s = sideOf(c) orelse return error.OutOfMemory;
     if (looked) |x| {
         // Not `remove`: its ID is in use from now on, or the server has retired it.
@@ -528,7 +553,10 @@ pub fn probe(c: *Connection, local: Address) ProbeError!void {
     const again: ?u8 = if (looked) |x| (if (x.alive) x.slot else null) else null;
     // One that is being asked there goes on as it is.
     if (again != null and c.probing.ends_at != null) return;
-    const seq = if (again) |i| c.side_paths.?.slots[i].?.theirs else c.remote_ids.spare() orelse return error.NoConnectionId;
+    const seq = if (again) |i| c.side_paths.?.slots[i].?.theirs else c.remote_ids.spare() orelse {
+        yieldLook(c, &local);
+        return error.NoConnectionId;
+    };
     const s = sideOf(c) orelse return error.OutOfMemory;
     if (s.probe) |i| {
         if (again == null) remove(c, s, i) else lookOver(c, &s.slots[i].?);
@@ -540,7 +568,9 @@ pub fn probe(c: *Connection, local: Address) ProbeError!void {
     };
     s.slots[i] = .{ .local = local, .remote = c.path.remote, .validated = false, .trusted = true, .factor = c.path.factor, .theirs = seq, .ask = true };
     s.probe = i;
-    c.probing = .{ .ends_at = c.now +| patience * @max(c.recovery.probeTimeout(), initial_timeout), .local = local, .late = c.probing.late };
+    // Read before the assignment: its fields are written one by one, in an order that is not this one's to choose.
+    const late = c.probing.late;
+    c.probing = .{ .ends_at = c.now +| patience * @max(c.recovery.probeTimeout(), initial_timeout), .local = local, .late = late };
     c.notices.probed = false;
     c.paths_changed +%= 1;
 }

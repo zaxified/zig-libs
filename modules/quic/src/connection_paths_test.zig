@@ -2478,9 +2478,11 @@ test "probe: a move to where the server answered is proved at once, with the con
     try testing.expect(c.remote_ids.cidOf(before) == null);
     // §9.4: congestion and round trip begin anew all the same.
     try testing.expectEqual(@as(u64, 1), c.stats.paths_followed);
-    _ = try request(d, 3000);
+    // The server hears of it though the client has nothing to say: the ID given up is told from the new address.
     try run(w, 500 * ms);
     try testing.expect(at(s, host(0)) and s.path.validated);
+    _ = try request(d, 3000);
+    try run(w, 500 * ms);
     const stream = (try s.acceptStream(.bidi)).?;
     try testing.expectEqual(@as(usize, 3000), try read(s, stream));
     said.hear(c);
@@ -2563,7 +2565,12 @@ test "probe: a move to where it still asks is a move like any other, and the ans
 }
 
 test "probe: the same label while it asks changes nothing, another label gives the look before up" {
-    var prng: std.Random.DefaultPrng = .init(5);
+    // The answer to the look that is given up comes after that of the next one, or before it.
+    for ([_]u64{ 1, 5, 20, 45 }) |pause| try anotherLabel(pause);
+}
+
+fn anotherLabel(pause: u64) !void {
+    var prng: std.Random.DefaultPrng = .init(pause);
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
     const d = b.d;
@@ -2577,8 +2584,7 @@ test "probe: the same label while it asks changes nothing, another label gives t
     try w.pump(0);
     const first = look(c).*;
     const ends = c.probing.ends_at.?;
-    // Its answer comes after that of the next look, or before it.
-    d.now += (if (prng.random().boolean()) @as(u64, 5) else 45) * ms;
+    d.now += pause * ms;
     try c.probe(d.now, host(0));
     try testing.expect(look(c).asked == 1 and look(c).theirs == first.theirs and look(c).first_asked == first.first_asked);
     try testing.expectEqual(ends, c.probing.ends_at.?);
@@ -2592,6 +2598,7 @@ test "probe: the same label while it asks changes nothing, another label gives t
     // One outcome, of the look that is: the answer to the one before says nothing, and is no noise.
     try testing.expect(said.looks == 1 and said.probed.?.proved and said.probed.?.local.eql(&host(1)));
     try testing.expectEqual(@as(usize, 0), w.linked[0] + w.linked[1]);
+    errdefer std.debug.print("pause {d} ms: glitches of the client {d}, of the server {d}\n", .{ pause, c.stats.glitches, s.stats.glitches });
     try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
 
     // Asked again where it was proved: the same ID, a new answer.
@@ -2698,6 +2705,143 @@ test "probe: what is refused, and that nothing changes then" {
     try testing.expectError(error.Closed, c.probe(b.d.now, host(0)));
 }
 
+test "probe: the server retires every connection ID and gives two: the way back has one first, the look the other" {
+    for ([_]bool{ false, true }) |answered| {
+        var prng: std.Random.DefaultPrng = .init(9);
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        unit.drain(s);
+        const w = try ways(d, &prng);
+        defer close(w);
+        // The look is in the first slot, the way back in the next.
+        try c.probe(d.now, host(0));
+        if (answered) try run(w, 500 * ms) else try w.pump(0);
+        try c.migrate(d.now, host(1));
+        const side = c.side_paths.?;
+        try testing.expect(side.probe.? < side.fallback.?);
+        // One for the path in use, one more: it is the way back's, or a move that fails would be the end.
+        try replaceIds(d, 4, 5);
+        try testing.expect(c.remote_ids.cidOf(keptId(c)) != null and c.remote_ids.cidOf(look(c).theirs) == null);
+        try testing.expect(keptId(c) != inUse(c));
+        // The next one that comes is the look's, and what it asks leaves under it.
+        try oneMoreId(d, 6);
+        try testing.expectEqual(@as(u62, 6), look(c).theirs);
+        try testing.expectEqual(answered, look(c).validated);
+        try testing.expectEqual(!answered, c.probing.ends_at != null);
+    }
+}
+
+test "probe: the answer to a datagram below the full size proves nothing, the next one of full size does" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    try c.probe(d.now, host(0));
+    var answers: u8 = 0;
+    for ([_]usize{ 600, 2048 }) |room| {
+        const t = c.transmit(d.now, d.out[0..room], 1).?;
+        try testing.expect(t.local.eql(&host(0)) and (t.len >= paths.full_size) == (room == 2048));
+        d.arrive(host(0), d.out[0..t.len]);
+        while (s.transmit(d.now, &d.out, 1)) |r| {
+            if (!r.remote.eql(&host(0))) continue;
+            answers += 1;
+            c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = d.out[0..r.len] });
+        }
+        var said: Said = .{};
+        said.hear(c);
+        if (room == 600) {
+            try testing.expect(said.looks == 0 and !look(c).validated and c.probing.ends_at != null);
+            // The next question, when its time has come.
+            d.now = c.probing.again_at.?;
+            c.handleTimeout(d.now);
+        } else try testing.expect(said.looks == 1 and said.probed.?.proved and look(c).validated);
+    }
+    try testing.expect(answers >= 2);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+}
+
+test "probe: a move elsewhere that is proved ends a look that was answered, and nothing is told of it" {
+    var prng: std.Random.DefaultPrng = .init(10);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.looks == 1 and said.probed.?.proved);
+    const id = look(c).theirs;
+    try c.migrate(d.now, host(1));
+    _ = try request(d, 3000);
+    try run(w, 1000 * ms);
+    said.hear(c);
+    try testing.expect(said.moves == 1 and said.migrated.?.proved and said.looks == 1);
+    try expectOnePath(c);
+    try testing.expect(c.remote_ids.cidOf(id) == null);
+    // The label is one like any other again.
+    try c.migrate(d.now, host(0));
+    try testing.expect(c.validation.ends_at != null and !c.path.validated);
+}
+
+/// All the unused connection IDs of the server but one are gone.
+fn oneSpare(c: *Connection) void {
+    var kept = false;
+    for (&c.remote_ids.slots, 0..) |*x, i| {
+        if (!x.used or i == c.remote_ids.current) continue;
+        if (kept) x.used = false;
+        kept = true;
+    }
+}
+
+test "probe: with no connection ID left, a move or a look elsewhere gives up the look that holds one, and has one a round trip later" {
+    for ([_]bool{ false, true }) |move| for ([_]bool{ false, true }) |answered| {
+        var prng: std.Random.DefaultPrng = .init(11);
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        unit.drain(s);
+        const w = try ways(d, &prng);
+        defer close(w);
+        oneSpare(c);
+        try c.probe(d.now, host(0));
+        if (answered) try run(w, 500 * ms) else try w.pump(0);
+        var said: Said = .{};
+        said.hear(c);
+        const id = look(c).theirs;
+        try testing.expect(c.remote_ids.spare() == null);
+
+        const refused = if (move) c.migrate(d.now, host(1)) else c.probe(d.now, host(1));
+        try testing.expectError(error.NoConnectionId, refused);
+        try expectOnePath(c);
+        try testing.expect(c.probing.ends_at == null and c.remote_ids.cidOf(id) == null and c.path.local.eql(&home));
+        said.hear(c);
+        // Who waited for an answer is told that none comes; who had one hears nothing more.
+        try testing.expectEqual(@as(u8, 1), said.looks);
+        try testing.expectEqual(answered, said.probed.?.proved);
+        // The server gives another for the one given up.
+        try run(w, 500 * ms);
+        try testing.expect(c.remote_ids.spare() != null);
+        if (move) try c.migrate(d.now, host(1)) else try c.probe(d.now, host(1));
+        try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+    };
+}
+
 test "probe: a look whose connection ID the server retires gets the next one, or waits, and its proof stays" {
     var prng: std.Random.DefaultPrng = .init(8);
     var b: Bench = try .connected(plain, null);
@@ -2712,18 +2856,39 @@ test "probe: a look whose connection ID the server retires gets the next one, or
     try c.probe(d.now, host(0));
     try run(w, 500 * ms);
     unit.drain(c);
-    const id = look(c).theirs;
     // One new ID, everything before it retired: the path in use has it, the look has none.
     try replaceIds(d, 4, 4);
     try testing.expect(c.remote_ids.cidOf(look(c).theirs) == null);
     try testing.expectError(error.NoConnectionId, c.migrate(d.now, host(0)));
     try testing.expectError(error.NoConnectionId, c.probe(d.now, host(0)));
-    try testing.expect(c.path.local.eql(&home) and look(c).validated);
-    // Another one comes: the move there has it.
+    // It is not given up for itself.
+    try testing.expect(c.path.local.eql(&home) and look(c).validated and look(c).local.eql(&host(0)));
+    // Another one comes: it is the look's, and the move there has it.
     try oneMoreId(d, 5);
+    try testing.expectEqual(@as(u62, 5), look(c).theirs);
     try c.migrate(d.now, host(0));
-    try testing.expect(inUse(c) != id and c.path.local.eql(&host(0)));
+    try testing.expect(inUse(c) == 5 and c.path.local.eql(&host(0)));
     // What was proved is the way, whatever ID goes over it.
     try testing.expect(outcome(c).?.proved);
     try expectOnePath(c);
+}
+
+test "probe: a look whose connection ID the server retires with another one to spare has that one at once" {
+    var prng: std.Random.DefaultPrng = .init(12);
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    const w = try ways(d, &prng);
+    defer close(w);
+    try c.probe(d.now, host(0));
+    try run(w, 500 * ms);
+    unit.drain(c);
+    try replaceIds(d, 4, 5);
+    try testing.expect(inUse(c) == 4 and look(c).theirs == 5 and look(c).validated);
+    try c.migrate(d.now, host(0));
+    try testing.expect(inUse(c) == 5 and outcome(c).?.proved);
 }

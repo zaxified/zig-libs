@@ -43,7 +43,7 @@ fn inUse(w: *Worker, p: anytype) bool {
     const label = p.socket.address();
     for (w.entries) |slot| if (slot) |e| {
         const local = w.e.get(e.h).?.path.local;
-        if (e.home.eql(&label) or (if (p.wildcard) label.getPort() == local.getPort() else label.eql(&local))) return true;
+        if ((e.client and e.home.eql(&label)) or (if (p.wildcard) label.getPort() == local.getPort() else label.eql(&local))) return true;
     };
     return false;
 }

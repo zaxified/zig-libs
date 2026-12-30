@@ -110,8 +110,9 @@ pub const Options = struct {
         /// A connection that could not come along when the client moved (`Moved.stayed`) is where it was, on a network
         /// that may be gone, with the requests it has under way. Its server is asked for a sign of life at once and has
         /// so long to give one, or three probe timeouts of the connection if that is more; without one the connection
-        /// counts as lost, and those requests fail then and not after `silence_ms`. A server that answers keeps it,
-        /// and `silence_ms` is all that holds again. 0: nothing is asked.
+        /// counts as lost, and those requests fail then and not after `silence_ms`. The sign is an acknowledgement of
+        /// what was sent after the move: what the server sent before it, and what still waited in the socket, is none.
+        /// A server that answers keeps it, and `silence_ms` is all that holds again. 0: nothing is asked.
         left_behind_ms: u32 = 3_000,
         /// Until the server has shown who it is.
         handshake_ms: u32 = 10_000,
@@ -394,7 +395,8 @@ pub const Client = struct {
     /// `moveIfChanged`. A connection that may not move (handshake not yet confirmed, the server has forbidden it, or
     /// it has no connection ID left for it) stays where it is: it ends what it has, takes no more requests, and is
     /// closed. Its server is asked for a sign of life (`connections.left_behind_ms`); the socket it is on is kept
-    /// for it through later moves, until it has ended. One whose new way does not answer goes back. Connections made from now on use the new
+    /// for it through later moves, until it has ended, while no more than four sockets of a worker are kept so (a
+    /// fifth one that is given up closes who is there). One whose new way does not answer goes back. Connections made from now on use the new
     /// socket. With an `address`, the client stays on it: `moveIfChanged` and the watch do nothing until `move(null)`
     /// gives the choice back to the system. Connections over TCP are not touched. Any thread but the client's own;
     /// it waits until its workers have done it. An error is that of the first worker that could not; others may

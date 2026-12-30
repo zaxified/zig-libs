@@ -818,9 +818,11 @@ not up ends at once and its address is tried again from the new socket, with tho
 again. Nothing is said against the address, when it is retired or when it ends (also lost, with a request out: the network under it
 went away), and it does not count as a connection that was of no use. *What it has under way* would wait for `silence_ms` if that
 network is gone, so its server is asked (`connections.left_behind_ms`, 2026-12-30; `quic` `Connection.expectAnswer`, from the engine's
-`stayed`): a PING goes out from the socket it is on, and without any packet of the server within that time (3 s by default; three
-probe timeouts of the connection at the least, so that one lost datagram does not end it) the connection is lost and its requests
-fail, as `ConnectionClosed` or a failed read. A server that answers keeps it, and nothing is asked again. The client does not send
+`stayed`): a PING goes out from the socket it is on, and without an acknowledgement of it, or of anything sent after it, within
+that time (3 s by default; three probe timeouts of the connection at the least, so that one lost datagram does not end it) the
+connection is lost and its requests fail, as `ConnectionClosed` or a failed read. What the server sent before, and what still
+waited in the socket when the network went, is no answer: it says nothing of the way now. A server that answers keeps it, and
+nothing more is asked until the next move. The client does not send
 those requests again (backlog, repeats). *The moves after it* leave it where it is (2026-12-30): `quicio` keeps the socket a worker
 left for one move only, and a second move, with a new connection proved in between, closed a retired connection with what it still
 had. Servers behind a load balancer commonly forbid migration, so that was the end of every long answer at the second change of

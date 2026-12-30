@@ -295,6 +295,36 @@ test "conn: a peer that is asked for an answer and sends one keeps the connectio
     try testing.expect(c.answer_by == null);
 }
 
+test "conn: what the peer sent before it was asked is no answer, though it is heard" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    c.expectAnswer(d.now, 2_000 * ms);
+    const by = c.answer_by.?;
+    // The PING is lost, and something of the peer that acknowledges nothing new comes in.
+    try testing.expectEqual(@as(usize, 1), try d.send(0));
+    d.lose(1);
+    d.now += 10 * ms;
+    try d.attack(1, &.{.ping}, .{});
+    try testing.expectEqual(d.now, c.idle_from);
+    try testing.expectEqual(by, c.answer_by.?);
+    // Nor does an acknowledgement of what went before the call.
+    const before = c.answer_from - 1;
+    try d.attack(1, &.{.{ .ack = .{ .largest = before, .delay = 0, .first_range = 0 } }}, .{});
+    try testing.expectEqual(by, c.answer_by.?);
+    c.handleTimeout(by);
+    try testing.expect(c.finished() and c.closed == .idle_timeout);
+}
+
+test "conn: during the handshake nobody is asked for an answer" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const c = b.d.client();
+    c.expectAnswer(b.d.now, 1);
+    try testing.expect(c.answer_by == null and !c.ping_owed);
+}
+
 test "conn: the smaller idle timeout counts, whoever has it" {
     for ([_][2]u32{ .{ 4000, 9000 }, .{ 9000, 4000 }, .{ 0, 4000 }, .{ 4000, 0 } }) |x| {
         var one_ms = plain;
