@@ -101,6 +101,16 @@ pub const Routes = struct {
         return t.of(4, "", remote);
     }
 
+    /// A host that is answered, for one kind of answer: `host` is what `token.hostOctets` writes, so the port
+    /// is not in it. Not a row of the table: the endpoint keeps its own places for these.
+    pub fn ofHost(t: *const Routes, answer: u8, host: *const [17]u8) u32 {
+        var buf: [19]u8 = undefined;
+        buf[0] = 5;
+        buf[1] = answer;
+        buf[2..19].* = host.*;
+        return @truncate(t.key.hash(&buf));
+    }
+
     /// The kind comes first, and says whether there is an address: no two names give the same octets.
     fn of(t: *const Routes, kind: u8, name: []const u8, remote: ?*const Address) u32 {
         var buf: [1 + types.max_cid_len + 18]u8 = undefined;

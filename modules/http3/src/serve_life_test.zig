@@ -1705,3 +1705,35 @@ test "server: a client that finds no place shows in the figures" {
     try testing.expectEqual(before.transport.handshakes_refused, after.transport.handshakes_refused);
     try testing.expect(after.transport.no_room > before.transport.no_room);
 }
+
+test "server: one address that sends junk without end has its share of the stateless resets, and the figures say so" {
+    var site: Site = .{};
+    var options = h.plain(Site.handler, &site);
+    options.workers = 1;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, options);
+    defer s.deinit();
+    const junk = (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram }) catch |err|
+        return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer junk.close(io);
+    const to = s.address();
+    // Short packets for connections nobody has, ten every 10 ms for a third of a second. The worker has a
+    // hundred resets a second, ten of them at once, so about one for each round; the address has 25 at once
+    // and 25 more in a second, which is fewer than the rounds bring. On a machine that is slow the rounds are
+    // further apart and bring more resets each, and the address still asks for more than its quarter.
+    const orphan: [100]u8 = @splat(0x41);
+    for (0..30) |_| {
+        for (0..10) |_| try junk.send(io, &to, &orphan);
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try h.wait(&s, struct {
+        fn f(x: *serve.Server) bool {
+            return x.stats().transport.unsaid_address >= 1;
+        }
+    }.f);
+    const t = s.stats().transport;
+    // Its share was used up before anything was counted against it.
+    try testing.expect(t.resets >= 25);
+    try testing.expect(t.unsaid >= t.unsaid_address);
+    try testing.expect(t.resets + t.unsaid <= 300);
+}

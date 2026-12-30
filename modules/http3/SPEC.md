@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (1861/1966, 105 eq) · src 83d596a36661745c
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (1863/1968, 105 eq) · src 4fa7febe69849453
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -527,6 +527,7 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 |---|---|---|
 | many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
 | an address it does not have | `address_check`: at most three octets for one until the address is proved, or one for one, headers counted; from 1000 handshakes under way at a worker on, or always, a Retry first (`quic` SPEC, "Paths" and "Bounds"); `address_check.retries_per_second` Retry packets a worker, 100,000, which is more than it gets done | nothing more is sent; past the rate of Retries no answer, and the client sends its first packet again |
+| junk that asks for answers without a connection: packets for connections nobody has, versions nobody speaks, first packets for a server that is full | a hundred stateless resets, refusals and Version Negotiations each in a second at a worker; of each one client address (an IPv4 address or an IPv6 /64, at any port) has a quarter, 25 at once and 25 a second (`quic`'s `answers_per_second` and `answers_per_address`, at their defaults; no option here). Retries have their own rate above and no share: clients behind one address have to get in | no answer (`transport.unsaid`; `transport.unsaid_address` for what one address asked above its share), and the others still have theirs; junk under forged addresses is bounded by the worker's rate alone |
 | a connection it keeps with PINGs and does not use | `http.request_idle_timeout`, off | drained |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
@@ -1268,6 +1269,8 @@ over a kernel's QUIC sockets has to answer these.
 - **Mutation 2026-12-30, the mutant the server's run of 2026-12-23 left open (the lock left out of `loseJob`),** run
   again, ReleaseSafe, schemata: killed, by the assertion in `http.mux.dropJob` under the test "a request reset behind
   an answer the transport has whole ...". 0 open in the module.
+- **Mutation 2026-12-30, the two figures of answers not given (`Traffic.unsaid`, `unsaid_address`; 2 mutants in
+  `user_engine`, ReleaseSafe):** 2 killed, by the test that sends junk from one address to a running server.
 - **Mutation 2026-12-30, delta of the week's changes (103 mutants: the client and a change of network in
   `client_watch`, `client_engine`, `client_pool`, `client`; the count of a connection's octets in two parts in
   `user_engine` and `server`; the block of a head and the small field section in `session`; the ICMP cause in
@@ -1351,8 +1354,10 @@ over a kernel's QUIC sockets has to answer these.
   for the stream (a place among a connection's subscriptions) stays until the connection ends. The consumer bounds
   it by the connection (8 places, then 503 for that client's events). Wanted: one more `DetachedEvent` tag for an
   answer that was asked to stay open and did not, told once. Size: S, in `http` and here.
-- **No limit of answers a second for one client address** (2026-12-29; nginx and Google's servers have one): the limits are
-  for a worker. A list of refused addresses can be built on `Options.admission` today. Size: M.
+- **The rates of answers without a connection are `quic`'s defaults** (2026-12-30): a hundred a second of each kind at
+  a worker and a quarter of that for one address, shown in `stats().transport.unsaid` and `unsaid_address`. No option
+  here sets either, and Retries have no share for one address (a list of refused addresses can be built on
+  `Options.admission`). Size: S, when somebody needs another number.
 - **`Server.peerOf` over a transport of the caller's own** (2026-12-29): it casts whatever `connectionOf` gives
   (`user_engine.zig`), so a request that did not come over this server's connections is undefined; only a doc comment says
   so. The check needs `http.mux` to publish its mark of a session. Size: S.

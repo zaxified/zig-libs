@@ -390,6 +390,12 @@ pub const Traffic = struct {
     /// Retry packets sent, stateless resets sent.
     retries: u64 = 0,
     resets: u64 = 0,
+    /// Answers without a connection that were not given: stateless resets, refusals and Version Negotiations have a
+    /// rate each, a hundred a second at a worker, and of it one client address (an IPv4 address or an IPv6 /64, at any
+    /// port) has a quarter, so that one sender of junk does not use up what the others need to hear. `unsaid` counts
+    /// all that were left out, `unsaid_address` those among them that one address had asked for above its share.
+    unsaid: u64 = 0,
+    unsaid_address: u64 = 0,
     /// Among the refused: those with a Retry token that did not open or was out of date. Handshakes that
     /// came with the token of an earlier connection (NEW_TOKEN).
     bad_tokens: u64 = 0,

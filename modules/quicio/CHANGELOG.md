@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED**: `Stats.unsaid` and `Stats.unsaid_address`, copied from the endpoint as the other figures
+  of it are: answers without a connection that the rates left out, and those among them that were one host's share
+  (`quic.endpoint.Config.answers_per_address`, new the same day and on by default: a quarter of `answers_per_second`).
+
 - **2026-12-30** — **FIXED**, from the review of `Options.kept_sockets` below, before any release had it: a kept socket
   was held for ever by a connection the worker had taken as a server while that socket was the current one, though
   nobody was at it; a first packet that came to a kept socket began a connection there; a connection that was over
