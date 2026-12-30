@@ -1321,6 +1321,8 @@ test "options that contradict themselves, and an address somebody has" {
     };
     for (bad, 0..) |f, i| {
         var o = h.plain(Site.handler, null);
+        // With a table of tokens to give back where `init` fails after it was made: the allocator tells.
+        o.remembered_tokens = 64;
         f(&o);
         testing.expectError(error.InvalidOptions, s.init(testing.allocator, io, o)) catch |err| {
             std.debug.print("case {d}\n", .{i});
@@ -1333,6 +1335,7 @@ test "options that contradict themselves, and an address somebody has" {
     try testing.expectError(error.AlreadyStarted, first.start());
     var o = h.plain(Site.handler, null);
     o.address = first.address();
+    o.remembered_tokens = 64;
     try testing.expectError(error.AddressInUse, s.init(testing.allocator, io, o));
 }
 

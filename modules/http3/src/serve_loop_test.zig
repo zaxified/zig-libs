@@ -984,8 +984,8 @@ test "address check: no Retry goes out where none may in a second, and setAddres
     }.f);
     const t = p.s.stats().transport;
     try testing.expectEqual([3]u64{ 0, 0, 0 }, [3]u64{ t.retries, t.handshakes, t.unproved_octets_sent });
-    // More than the value holds counts as the most it holds.
-    p.s.setAddressCheck(.{ .retry_from = 0, .retries_per_second = std.math.maxInt(u32) });
+    // One more than the value holds counts as the most it holds, and not as its low bits, which are none.
+    p.s.setAddressCheck(.{ .retry_from = 0, .retries_per_second = 1 << 24 });
     for (p.s.engine.user.group.workers) |*w| try testing.expectEqual(@as(u24, std.math.maxInt(u24)), w.cfg.address_check.?.load(.monotonic).retries_per_second);
     try p.client.join(&v);
     try calls[0].status("200");
