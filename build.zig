@@ -190,7 +190,7 @@ pub const module_list = [_]Module{
     .{ .name = "lzma", .libs = &.{"format"}, .deps = &.{"crc64"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "lz4", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "zstd", .libs = &.{ "format", "storage", "web" }, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "b64ct", "unitext", "deadline", "keyedhash" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
+    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "quic", "b64ct", "unitext", "deadline", "keyedhash" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
     .{ .name = "ramcache", .libs = &.{ "storage", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "router", .libs = &.{"web"}, .deps = &.{ "http", "regex" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
@@ -711,6 +711,11 @@ pub fn build(b: *std.Build) void {
         bool,
         "dns-dot",
         "dns: DNS over TLS in Resolver (default true; profile=small false = no tlsclient in the binary, transport .tls is refused)",
+    ));
+    zl_options.addOption(?bool, "dns_doq", b.option(
+        bool,
+        "dns-doq",
+        "dns: DNS over QUIC in Resolver (default true; profile=small false = no quic in the binary, transport .quic is refused)",
     ));
     zl_options.addOption(?bool, "http_tls", b.option(
         bool,

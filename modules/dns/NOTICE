@@ -42,4 +42,10 @@ socket and commits the exact bytes that travelled. Nothing was captured from
 a third party and no external server was contacted; attribution: NONE
 required.
 
+`src/doq.zig` (2026-12-30) is written from RFC 9250 over this collection's
+own `quic` module; no DNS over QUIC implementation was read for it.
+`tools/doq_peer/` is a test server written here against the public API of
+quic-go v0.60.0 (MIT), which is fetched by `go.mod` and not vendored;
+`go.mod` and `go.sum` are the only data files and name versions and hashes.
+
 No GPL/LGPL/AGPL source was consulted or copied anywhere in this module.

@@ -12,7 +12,8 @@
 //! bulletproof); `config.zig` parses /etc/resolv.conf + /etc/hosts and
 //! implements search-list expansion; `Resolver.zig` is the blocking client
 //! over `std.Io.net` (UDP with TC→TCP retry, TCP) and the sibling `http`
-//! module (DoH, RFC 8484 wire + the common DoH-JSON variant via `std.json`).
+//! module (DoH, RFC 8484 wire + the common DoH-JSON variant via `std.json`);
+//! `doq.zig` is DNS over QUIC (RFC 9250) over the sibling `quic` module.
 //!
 //! Why not std: `std.Io.net.HostName.lookup` is forward-only and opaque —
 //! no PTR, no explicit server/transport control, no DoH.
@@ -34,7 +35,7 @@ const netaddr = @import("netaddr");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "RFC 1035 resolver — A/AAAA/PTR/CNAME/NS/MX/TXT/SOA/SRV/CAA over UDP/TCP + DoT + DoH; RFC 2136 update + TSIG",
+    .doc = "RFC 1035 resolver — A/AAAA/PTR/CNAME/NS/MX/TXT/SOA/SRV/CAA over UDP/TCP + DoT + DoQ + DoH; RFC 2136 update + TSIG",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -44,7 +45,7 @@ pub const meta = .{
     .role = .client,
     .concurrency = .blocking, // every lookup blocks; one owner per Resolver
     .model_after = "Go net dnsclient + miekg/dns (codec, update, TSIG) / c-ares; RFC 1035/2782/8659 (wire), RFC 8484 (DoH), RFC 2136/8945 (update, TSIG)",
-    .deps = .{ "netaddr", "http", "tlsclient", "b64ct", "unitext", "deadline", "keyedhash" }, // keyedhash: the name tables of CachingResolver; b64ct: TSIG secrets (constant time); tlsclient: DoT (RFC 7858), behind -Ddns-dot; unitext: IDNA (UTS #46), behind -Ddns-idna; deadline: the TCP/DoT attempt bound; also uses std.json, std.Io.net
+    .deps = .{ "netaddr", "http", "tlsclient", "quic", "b64ct", "unitext", "deadline", "keyedhash" }, // keyedhash: the name tables of CachingResolver; b64ct: TSIG secrets (constant time); tlsclient: DoT (RFC 7858), behind -Ddns-dot, and the handshake of DoQ; quic: DoQ (RFC 9250), behind -Ddns-doq; unitext: IDNA (UTS #46), behind -Ddns-idna; deadline: the TCP/DoT attempt bound; also uses std.json, std.Io.net
 };
 
 /// Pure wire codec (encode query / decode response) — no I/O.
@@ -166,6 +167,8 @@ test {
     // No-panic sweep (wave GV).
     _ = @import("sweep_test.zig");
     _ = @import("features_test.zig");
+    // DNS over QUIC against a loopback server of the collection's own.
+    _ = @import("doq_test.zig");
 }
 
 test "reverseName: IPv4" {

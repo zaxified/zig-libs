@@ -1088,7 +1088,7 @@ fn staleAnswer(c: *CachingResolver, comptime T: type, e: *Entry, reason: Error) 
 /// can come after a query went out.
 fn isLocalRefusal(err: Resolver.Error) bool {
     return switch (err) {
-        error.NameTooLong, error.BadName, error.RequestTooLarge, error.InvalidOptions, error.NoDotSupport, error.NoDohEndpoint => true,
+        error.NameTooLong, error.BadName, error.RequestTooLarge, error.InvalidOptions, error.NoDotSupport, error.NoDoqSupport, error.NoDohEndpoint => true,
         else => false,
     };
 }

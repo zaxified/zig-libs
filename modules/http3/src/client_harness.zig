@@ -57,6 +57,9 @@ pub const Site = struct {
     /// Octets handed to the response, and taken from the request.
     wrote: std.atomic.Value(usize) = .init(0),
     read: std.atomic.Value(usize) = .init(0),
+    /// DNS questions that came as a POST with the media type of RFC 8484, and as a GET.
+    dns_posts: std.atomic.Value(u32) = .init(0),
+    dns_gets: std.atomic.Value(u32) = .init(0),
 
     pub const big = 3 << 20;
 
@@ -145,6 +148,38 @@ pub const Site = struct {
         if (is(path, "/too-large")) {
             rw.setStatus(413);
             return rw.writeAll("enough");
+        }
+        if (is(path, "/dns-query")) {
+            // RFC 8484: the message in the body of a POST, or in `dns` of a GET. The answer: its question, and for
+            // one of type A the address 192.0.2.1.
+            var q_buf: [512]u8 = undefined;
+            const q = if (req.method == .post) q_buf[0..try req.reader().readSliceShort(&q_buf)] else blk: {
+                const at = std.mem.find(u8, req.target, "dns=") orelse return rw.setStatus(400);
+                const text = req.target[at + 4 ..];
+                const decoder = std.base64.url_safe_no_pad.Decoder;
+                const n = decoder.calcSizeForSlice(text) catch return rw.setStatus(400);
+                if (n > q_buf.len) return rw.setStatus(400);
+                decoder.decode(q_buf[0..n], text) catch return rw.setStatus(400);
+                break :blk q_buf[0..n];
+            };
+            if (req.method == .post) {
+                const ct = req.header("content-type") orelse return rw.setStatus(415);
+                if (!is(ct, "application/dns-message")) return rw.setStatus(415);
+                _ = s.dns_posts.fetchAdd(1, .acq_rel);
+            } else _ = s.dns_gets.fetchAdd(1, .acq_rel);
+            if (q.len < 12 + 5) return rw.setStatus(400);
+            var end: usize = 12;
+            while (end < q.len and q[end] != 0) end += 1 + @as(usize, q[end]);
+            end += 5;
+            if (end > q.len) return rw.setStatus(400);
+            const is_a = std.mem.readInt(u16, q[end - 4 ..][0..2], .big) == 1;
+            try rw.setHeader("content-type", "application/dns-message");
+            const w = rw.writer();
+            try w.writeAll(q[0..2]);
+            try w.writeAll(&.{ 0x81, 0x80, 0, 1, 0, @intFromBool(is_a), 0, 0, 0, 0 });
+            try w.writeAll(q[12..end]);
+            if (is_a) try w.writeAll("\xc0\x0c" ++ "\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" ++ "\xc0\x00\x02\x01");
+            return;
         }
         if (is(path, "/move")) {
             rw.setStatus(302);

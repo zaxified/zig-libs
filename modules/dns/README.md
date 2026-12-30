@@ -1,6 +1,6 @@
 # dns
 
-DNS resolver: RFC 1035 message codec + UDP/TCP/DoT/DoH transports, forward
+DNS resolver: RFC 1035 message codec + UDP/TCP/DoT/DoQ/DoH transports, forward
 (A/AAAA) and reverse (PTR) lookups, and the client side of RFC 2136 dynamic
 update under RFC 8945 TSIG (what `nsupdate` does).
 
@@ -10,7 +10,7 @@ update under RFC 8945 TSIG (what `nsupdate` does).
 - **Model after:** Go `net` dnsclient + `miekg/dns` (message codec) / c-ares;
   RFC 1035 (wire format), RFC 8484 (DoH).
 - **Deps:** `netaddr` (address parse/format, reverse-name construction,
-  RFC 6724 result ordering), `http` (DoH transport), `tlsclient` (DoT), `b64ct` (TSIG secrets), `unitext` (IDNA, behind `-Ddns-idna`), `std.json` (DoH-JSON),
+  RFC 6724 result ordering), `http` (DoH transport), `tlsclient` (DoT), `quic` (DNS over QUIC, behind `-Ddns-doq`), `b64ct` (TSIG secrets), `unitext` (IDNA, behind `-Ddns-idna`), `std.json` (DoH-JSON),
   `std.Io.net` (UDP/TCP).
 
 Provenance: clean-room from RFC 1035 (wire), RFC 8484 (DoH), RFC 2782 (SRV)
@@ -28,6 +28,7 @@ derivation was a bookkeeping error.
 | `src/message.zig` | Pure wire codec: encode query / decode response — header, question, RR sections, **name-compression pointers** (strictly-backwards rule + jump budget: loops impossible), A/AAAA/PTR/CNAME/NS/MX/TXT/SOA/SRV/CAA, EDNS(0) OPT. No I/O; golden-byte tested; fuzzed. |
 | `src/config.zig` | `/etc/resolv.conf` + `/etc/hosts` parsing, Go-`nameList` search expansion. Pure string logic, checked against glibc's own behaviour on the same files (`tools/config_oracle.py`). |
 | `src/Resolver.zig` | Blocking client: UDP (TC bit → TCP retry), TCP (2-byte length prefix), DoH POST/GET (`application/dns-message`), DoH-JSON (`application/dns-json`). |
+| `src/doq.zig` | DNS over QUIC (RFC 9250), the connection behind `transport = .quic`: one `quic.Connection` over a UDP socket of its own, driven by the calling thread; a stream per query, Message ID 0 on the wire. |
 | `src/CachingResolver.zig` | Answer cache over the high-level lookups: key (kind, lowercased name), positive/negative TTL clamps, no-SOA and partial rules, serve-stale + failure recheck, per-key backoff, optional network budget, bounded LRU table, `std.Io.Mutex`. Loopback-stub tests with an injected clock. |
 | `src/update.zig` | RFC 2136 UPDATE: `Builder` (every prerequisite and update form of §2.4/§2.5, uncompressed, sections in order) + `send` (fresh id, optional TSIG, signed reply required). |
 | `src/tsig.zig` | RFC 8945 TSIG: `sign` / `verify` with HMAC-SHA1/224/256/384/512, request→response MAC chaining, BIND-style peer errors; secret handled under a dead-stack burn. |
@@ -182,8 +183,8 @@ everything it returns lives in `arena`.
   exactly; a server that folds case then times out every query.
 - Per-server memory, all off by default: `server_failover = .{}` (a server that failed is asked last for 5 s, then
   retried with a 10 % chance per query, as c-ares), `cookies = true` (RFC 7873: client cookie per server, server cookie
-  learned, BADCOOKIE retried), `edns_padding_block = 128` (RFC 8467 query padding over DoT and DoH) and
-  `dot_reuse = true` (one idle DoT session kept for the next query, RFC 7858 §3.4).
+  learned, BADCOOKIE retried), `edns_padding_block = 128` (RFC 8467 query padding over DoT, DoQ and DoH) and
+  `dot_reuse = true` (one idle DoT session or DoQ connection kept for the next query, RFC 7858 §3.4).
 - Routing and observation, off by default: `routes` (split DNS: names under a domain go to their own servers, longest domain
   wins), `parallel_servers = 2` (ask that many servers at once, first usable reply wins; needs a thread-tolerant allocator),
   `filter_addresses = &dns.Resolver.private_ranges` (drop private addresses from `lookupIp`, Unbound `private-address`) and
@@ -233,6 +234,38 @@ per exchange, bounded like TCP by `timeout_ms` and `call_timeout_ms`.
   out of the binary; `transport = .tls` is then refused with
   `error.NoDotSupport`. `doh_url`, when set, still takes precedence.
 
+### DNS over QUIC (RFC 9250) and DoH over HTTP/3
+
+```zig
+var r = dns.Resolver.init(io, gpa, .{
+    .servers = &.{.{ .v4 = .{ 94, 140, 14, 14 } }},
+    .transport = .quic,                        // UDP 853 (`doq_port`), ALPN "doq"
+    .tls_server_name = "dns.adguard-dns.com",  // verified as for DoT, by the same options
+    .dot_reuse = true,                         // keep the connection: the next query is a new stream on it
+    .edns_padding_block = 128,                 // RFC 9250 §5.4 asks for padding
+});
+defer r.deinit();
+```
+
+- Every query has a stream of its own and Message ID 0 on the wire; the reply comes back under the ID the caller's
+  message had. `query`, the `lookup*` family and `exchange` work as over TCP.
+- No thread is started: the calling thread drives the connection, and `timeout_ms` / `call_timeout_ms` bound each
+  attempt. Without `dot_reuse` every exchange is a handshake (no session resumption yet).
+- A failed handshake (certificate, name, a server without ALPN `doq`) is `error.TlsFailed`; a connection or stream
+  the server ends is `NetworkFailed`; a reply that breaks the framing is `MalformedResponse`. Never plain DNS instead.
+- `-Ddns-doq=false` (default off under `-Dprofile=small`) leaves the module `quic` out of the binary;
+  `transport = .quic` is then refused with `error.NoDoqSupport`.
+
+DoH over HTTP/3 needs no code here: give the Resolver the round tripper of an `http3.Client` and its DoH requests go
+through that client, which finds out who has HTTP/3 and falls back to TCP as for any other request:
+
+```zig
+var h3: http3.Client = undefined;
+try h3.init(gpa, io, .{ .mode = .{ .discover = &tcp } }); // see the README of http3
+defer h3.deinit();
+var r = dns.Resolver.init(io, gpa, .{ .doh_url = "https://dns.google/dns-query", .doh_round_tripper = h3.roundTripper() });
+```
+
 ## Tests
 
 `zig build test-dns` (or `scripts/modtest dns`) is offline: golden query bytes, canned responses
@@ -242,14 +275,14 @@ counts under a memory limit), fuzzed decode seeded with the live captures,
 resolv.conf/hosts fixtures, search-list order, reverse-name goldens (incl. the
 RFC 3596 example), response correlation, the bailiwick rule, DoH-JSON URL
 encoding, TSIG/update vectors, the answer cache, and loopback stubs (a lying UDP
-server, a silent TCP server). The checks that need a real socket or the internet
+server, a silent TCP server, a DoT server, a DNS over QUIC server). The checks that need a real socket or the internet
 are programs, not tests: `zig build interop-dns` (a hostile loopback server, no
-network) and `zig build live-dns` (UDP, TCP, DoH POST/GET, DoH-JSON, PTR of
-8.8.8.8 against public resolvers; it queries the internet).
+network; with `-- --doq-server` against a quic-go DoQ server, see `tools/README.md`) and `zig build live-dns` (UDP, TCP, DoH POST/GET, DoH-JSON, PTR of
+8.8.8.8, DNS over QUIC against public resolvers; it queries the internet).
 
 ## Not provided
 
 DNSSEC validation (the sibling `dnssec` module; `authenticated` is a trusted
-upstream's AD bit), per-record TTLs on each address (`Lookup.detail` has the two families'), server failover memory, DNS cookie
-state, DoT connection reuse and RFC 8467 padding, DoQ / DoH3. See
+upstream's AD bit), per-record TTLs on each address (`Lookup.detail` has the two families'), session resumption and
+0-RTT over QUIC, trust anchors of one's own for DoT and DoQ, zone transfers. See
 `SPEC.md` *What is deliberately not done* and *Backlog / deferred*.

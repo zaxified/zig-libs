@@ -66,6 +66,18 @@ pub const dot_enabled: bool = zl_options.dns_dot orelse switch (zl_options.profi
 };
 const tlsclient = if (dot_enabled) @import("tlsclient") else void;
 
+/// Whether DNS over QUIC is compiled in: `-Ddns-doq`, default `true`, `false`
+/// under `-Dprofile=small`. Without it the `quic` module is not in the binary
+/// at all and a `Resolver` with `Options.transport = .quic` refuses every
+/// query with `error.NoDoqSupport` rather than fall back to plain DNS.
+pub const doq_enabled: bool = zl_options.dns_doq orelse switch (zl_options.profile) {
+    .default => true,
+    .small => false,
+};
+const doq = if (doq_enabled) @import("doq.zig") else void;
+/// Either transport that verifies a certificate chain by itself.
+const ca_enabled = dot_enabled or doq_enabled;
+
 /// Whether IDNA is compiled in: `-Ddns-idna`, default `true`, `false` under
 /// `-Dprofile=small`. Without it `unitext` is not in the binary and
 /// `Options.idna` cannot be set (its type has no value but null).
@@ -76,16 +88,18 @@ pub const idna_enabled: bool = zl_options.dns_idna orelse switch (zl_options.pro
 const unitext = if (idna_enabled) @import("unitext") else void;
 /// `Options.idna`: the UTS #46 flags (`unitext.idna.Options`).
 pub const IdnaOptions = if (idna_enabled) unitext.idna.Options else noreturn;
-/// The system CA store for DoT's strict verification, loaded on first use.
-const DotCa = if (dot_enabled) http.Client.CaBundle else void;
+/// The system CA store for the strict verification of DoT and DoQ, loaded on
+/// first use.
+const DotCa = if (ca_enabled) http.Client.CaBundle else void;
 
 io: std.Io,
 gpa: std.mem.Allocator,
 options: Options,
 /// Present iff `options.doh_url` is set (and `doh_enabled`).
 http_client: ?HttpClient,
-/// DoT's CA bundle, loaded on the first strict `.tls` exchange.
-dot_ca: DotCa = if (dot_enabled) .{} else {},
+/// The CA bundle of DoT and DoQ, loaded on the first strict `.tls` or `.quic`
+/// exchange.
+dot_ca: DotCa = if (ca_enabled) .{} else {},
 /// resolv.conf, loaded lazily on first use (do not copy the Resolver after).
 conf: ?config.ResolvConf,
 conf_text: ?[]u8,
@@ -122,6 +136,7 @@ const max_ordered = 64;
 /// RFC 7873 §4: the server cookie is 8..32 bytes.
 const max_server_cookie = 32;
 const cookie_option = 10;
+const tcp_keepalive_option = 11;
 const padding_option = 12;
 
 const Health = struct {
@@ -157,6 +172,8 @@ const DotConn = struct {
     }
 };
 
+const DoqConn = struct { server: netaddr.Ip, conn: *doq.Conn };
+
 const State = struct {
     mutex: std.Io.Mutex = .init,
     health: [max_tracked]Health = @splat(.{}),
@@ -167,6 +184,14 @@ const State = struct {
     stats_len: u8 = 0,
     stats_next: u8 = 0,
     dot: if (dot_enabled) ?*DotConn else void = if (dot_enabled) null else {},
+    /// One idle DoQ connection, owned by whoever took it out.
+    doq: if (doq_enabled) ?DoqConn else void = if (doq_enabled) null else {},
+    /// The Resolver's allocator behind a lock, with the lifetime of the state:
+    /// what the two parallel family queries allocate through, and what a kept
+    /// DoQ connection allocates through for as long as it lives. A QUIC
+    /// connection keeps its allocator, so one made during a parallel lookup
+    /// must not have that call's.
+    locked: LockedAllocator,
 
     fn statsOf(st: *State, ip: netaddr.Ip) *ServerStats {
         for (st.stats[0..st.stats_len]) |*x| if (x.server.eql(ip)) return x;
@@ -201,6 +226,16 @@ pub const Transport = enum {
     /// plain-DNS retry. Needs a build with `dot_enabled`, else `NoDotSupport`.
     /// `doh_url`, when set, still wins over every transport.
     tls,
+    /// DNS over a dedicated QUIC connection (RFC 9250): UDP to
+    /// `Options.doq_port`, a QUIC handshake with ALPN `doq`, then a stream
+    /// per query with the two-byte framing and Message ID 0 on the wire. One
+    /// connection per exchange (`Options.dot_reuse` keeps it open). The
+    /// server is authenticated as over `.tls`, by the same options (`dot_tls`,
+    /// `tls_server_name`); a failed handshake is `error.TlsFailed`, never a
+    /// plain-DNS retry. The connection is driven by the calling thread: no
+    /// thread or task is started for it. Needs a build with `doq_enabled`,
+    /// else `NoDoqSupport`. `doh_url`, when set, still wins.
+    quic,
 };
 
 pub const DohMethod = enum {
@@ -231,18 +266,31 @@ pub const Options = struct {
     doh_method: DohMethod = .post,
     /// TLS verification for DoH.
     doh_tls: http.Client.TlsOptions = .{},
+    /// Who carries the DoH requests instead of this module's own connections
+    /// over TCP: `http.Client.Options.round_tripper`. An HTTP/3 client's
+    /// (`http3.Client.roundTripper()`) makes it DoH3, RFC 8484 over RFC 9114;
+    /// which servers get HTTP/3, how they are verified and what happens when
+    /// it does not come about is then that client's, and `doh_tls` is not
+    /// used. It has to outlive the Resolver, and it must not ask this
+    /// Resolver for the server's address. The module does not depend on
+    /// `http3` for it: a program that has no QUIC has none through here.
+    doh_round_tripper: ?http.Client.RoundTripper = null,
     transport: Transport = .auto,
     /// Port of `transport = .tls` (RFC 7858 §3.1: 853). `port` keeps meaning
     /// the plain UDP/TCP port.
     dot_port: u16 = 853,
-    /// `transport = .tls`: the name sent as SNI and the name the server's
-    /// certificate must carry (RFC 7858 §4.2 strict privacy, "authentication
-    /// domain name"). Null: the certificate is verified against the server's
-    /// IP address (an IP SAN) and no SNI is sent.
+    /// Port of `transport = .quic` (RFC 9250 §4.1.1: UDP 853). 53 is
+    /// `InvalidOptions`: the RFC forbids DoQ on the port of plain DNS.
+    doq_port: u16 = 853,
+    /// `transport = .tls` and `.quic`: the name sent as SNI and the name the
+    /// server's certificate must carry (RFC 7858 §4.2 strict privacy,
+    /// "authentication domain name"). Null: the certificate is verified
+    /// against the server's IP address (an IP SAN) and no SNI is sent.
     tls_server_name: ?[]const u8 = null,
-    /// `transport = .tls`: `.strict` (default) verifies the chain against the
-    /// system CA bundle and the name; `.insecure_no_verify` is RFC 7858
-    /// opportunistic privacy -- encrypted against a passive observer only.
+    /// `transport = .tls` and `.quic`: `.strict` (default) verifies the chain
+    /// against the system CA bundle and the name; `.insecure_no_verify` is
+    /// RFC 7858 opportunistic privacy -- encrypted against a passive observer
+    /// only.
     dot_tls: http.Client.TlsOptions = .{},
     /// Which address families `lookupIp` asks for (Go's
     /// "ip4"/"ip6" networks, hickory's `ip_strategy`). `.v4` sends no AAAA
@@ -322,7 +370,7 @@ pub const Options = struct {
     /// in addition. Needs `edns_udp_size`.
     cookies: bool = false,
     /// RFC 8467 §4.1 block-length padding of queries (the recommended block
-    /// is 128): over `.tls` and DoH, an RFC 7830 padding option of zero bytes
+    /// is 128): over `.tls`, `.quic` and DoH, an RFC 7830 padding option of zero bytes
     /// makes the query a multiple of this many bytes, so its size reveals
     /// less. 0 = none. Needs `edns_udp_size`; a block over
     /// `message.max_edns_options_len` (128, the usable maximum) is
@@ -346,6 +394,11 @@ pub const Options = struct {
     /// replaced by a fresh one and the query repeated once. It is closed by
     /// `deinit`, by an exchange error, or when another server is asked. The
     /// default, one connection per exchange, holds no socket between calls.
+    /// `transport = .quic` likewise (RFC 9250 §5.5.1): the connection stays
+    /// open and the next query is a new stream on it. Nobody reads its socket
+    /// between two queries, so it answers no keep-alive of the server's and is
+    /// over when its idle time (30 s, or the server's shorter one) has passed;
+    /// the next query then makes a new one.
     dot_reuse: bool = false,
     /// DNS 0x20 (draft-vixie-dnsext-dns0x20; c-ares `ARES_FLAG_DNS0X20`,
     /// hickory `case_randomization`): every UDP query spells its name with
@@ -498,11 +551,15 @@ pub const Error = error{
     /// DoH transport failed (HTTP error, non-200 status, oversized body).
     DohFailed,
     /// DoT: the TLS handshake failed (certificate or name not accepted, alert,
-    /// protocol error) or the session broke after it. Never retried in plain.
+    /// protocol error) or the session broke after it. DoQ: the handshake
+    /// failed, by an alert of either side. Never retried in plain.
     TlsFailed,
     /// `Options.transport = .tls` in a build without DoT (`dot_enabled`,
     /// `-Ddns-dot=false`, the default under `-Dprofile=small`).
     NoDotSupport,
+    /// `Options.transport = .quic` in a build without DNS over QUIC
+    /// (`doq_enabled`, `-Ddns-doq=false`, the default under `-Dprofile=small`).
+    NoDoqSupport,
     /// A DoH operation was requested without `Options.doh_url`, or with it
     /// in a build without DoH (`doh_enabled`, `-Ddns-doh=false`).
     NoDohEndpoint,
@@ -527,6 +584,7 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, options: Options) Resolver {
             http.Client.init(io, gpa, .{
                 .tls = options.doh_tls,
                 .total_timeout_ms = options.timeout_ms,
+                .round_tripper = options.doh_round_tripper,
             })
         else
             null,
@@ -538,9 +596,10 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, options: Options) Resolver {
 pub fn deinit(r: *Resolver) void {
     if (r.state) |st| {
         if (dot_enabled) if (st.dot) |c| c.close(r.io, r.gpa);
+        if (doq_enabled) if (st.doq) |c| c.conn.close();
         r.gpa.destroy(st);
     }
-    if (dot_enabled) r.dot_ca.deinit(r.gpa);
+    if (ca_enabled) r.dot_ca.deinit(r.gpa);
     if (doh_enabled) if (r.http_client) |*c| c.deinit();
     if (r.conf_text) |t| r.gpa.free(t);
     r.* = undefined;
@@ -828,12 +887,7 @@ pub fn lookupIp(r: *Resolver, name_in: []const u8) Error!Lookup(netaddr.Ip) {
     // This also lets `no-aaaa`/`single-request` count on the first lookup.
     if (r.options.servers.len == 0) try r.ensureConfig();
     try r.ensureState();
-    if (dot_enabled and r.options.doh_url == null and r.options.transport == .tls and r.options.dot_tls.verify == .strict)
-        r.dot_ca.load(r.gpa, r.io) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            else => return error.TlsFailed,
-        };
+    try r.preloadCa();
 
     var list: std.ArrayList(netaddr.Ip) = .empty;
     var candidate_buf: [message.max_name_text_len]u8 = undefined;
@@ -857,7 +911,10 @@ pub fn lookupIp(r: *Resolver, name_in: []const u8) Error!Lookup(netaddr.Ip) {
                 // Resolver (its learned no-EDNS servers are merged back); both
                 // allocate through one lock, because `gpa` need not be
                 // thread-safe (an arena, a single-threaded DebugAllocator).
-                var locked: LockedAllocator = .{ .child = r.gpa };
+                var local: LockedAllocator = .{ .child = r.gpa };
+                // With per-server state, the lock that lives there: a DoQ
+                // connection kept past this call allocates through it too.
+                const locked = if (r.state) |st| &st.locked else &local;
                 const saved_gpa = r.gpa;
                 r.gpa = locked.allocator();
                 defer r.gpa = saved_gpa;
@@ -1558,8 +1615,8 @@ pub fn query(r: *Resolver, name_in: []const u8, ty: message.Type) Error!message.
         return r.decodeResponse(raw, 0, name, ty, false);
     }
 
-    // Built without DoT: refuse, never quietly ask plain DNS instead.
-    if (r.options.transport == .tls and !dot_enabled) return error.NoDotSupport;
+    // Built without DoT or DoQ: refuse, never quietly ask plain DNS instead.
+    try r.transportBuilt();
 
     // Validate the name before touching the network (the per-attempt encode
     // below cannot fail differently).
@@ -1575,6 +1632,8 @@ pub fn query(r: *Resolver, name_in: []const u8, ty: message.Type) Error!message.
     const down = r.downMask(servers);
     const group: usize = r.options.parallel_servers;
     const parallel = group > 1 and servers.len > 1 and servers.len <= max_ordered;
+    // `askGroup` copies the Resolver, one copy a server.
+    if (parallel) try r.preloadCa();
 
     var last_err: ?Error = null;
     // The last reply from a server that failed (`serverFailed`), kept in case
@@ -1849,7 +1908,43 @@ fn needsState(r: *const Resolver) bool {
     const o = r.options;
     if (o.server_failover != null or o.server_metrics) return true;
     if (o.cookies and o.doh_url == null) return true;
-    return dot_enabled and o.dot_reuse and o.transport == .tls and o.doh_url == null;
+    return o.dot_reuse and o.doh_url == null and r.verifiesChain();
+}
+
+/// `transport` is one that this build has and that makes a TLS session of its
+/// own: `.tls` or `.quic`.
+fn verifiesChain(r: *const Resolver) bool {
+    return switch (r.options.transport) {
+        .auto, .tcp => false,
+        .tls => dot_enabled,
+        .quic => doq_enabled,
+    };
+}
+
+fn transportBuilt(r: *const Resolver) Error!void {
+    switch (r.options.transport) {
+        .auto, .tcp => {},
+        .tls => if (!dot_enabled) return error.NoDotSupport,
+        .quic => {
+            if (!doq_enabled) return error.NoDoqSupport;
+            // RFC 9250 section 4.1.1: never UDP port 53, where plain DNS is.
+            if (r.options.doq_port == 53) return error.InvalidOptions;
+        },
+    }
+}
+
+/// The CA bundle of a transport that verifies a chain, loaded into this
+/// Resolver before anything copies it (the two families of `lookupIp`, the
+/// servers of `parallel_servers`): a copy would load its own, and nobody
+/// frees a copy's.
+fn preloadCa(r: *Resolver) Error!void {
+    if (!ca_enabled) return;
+    if (r.options.doh_url != null or !r.verifiesChain() or r.options.dot_tls.verify != .strict) return;
+    r.dot_ca.load(r.gpa, r.io) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return error.TlsFailed,
+    };
 }
 
 /// Allocate `state` when an option needs it. Called before anything copies
@@ -1857,7 +1952,7 @@ fn needsState(r: *const Resolver) bool {
 fn ensureState(r: *Resolver) Error!void {
     if (r.state != null or !r.needsState()) return;
     const st = try r.gpa.create(State);
-    st.* = .{};
+    st.* = .{ .locked = .{ .child = r.gpa } };
     r.state = st;
 }
 
@@ -2047,7 +2142,7 @@ pub fn exchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8
     defer r.endCall(owns_call);
     if (packet.len < message.header_len) return error.MalformedResponse;
     if (packet.len > std.math.maxInt(u16)) return error.RequestTooLarge;
-    if (r.options.transport == .tls and !dot_enabled) return error.NoDotSupport;
+    try r.transportBuilt();
     try r.ensureState();
     const id = std.mem.readInt(u16, packet[0..2], .big);
     const tcp_only = r.useTcp() or packet.len > 512;
@@ -2119,6 +2214,10 @@ fn encodeFor(r: *const Resolver, buf: []u8, name: []const u8, ty: message.Type, 
     // fallback strips the OPT-borne fields on purpose.
     const o = r.options;
     if (edns and o.edns_udp_size == null and (o.cookies or o.edns_padding_block != 0)) return error.InvalidOptions;
+    // RFC 9250 §5.5.2: no edns-tcp-keepalive over QUIC; a server treats it as a fatal error.
+    if (o.transport == .quic and o.doh_url == null) for (o.edns_options) |e| {
+        if (e.code == tcp_keepalive_option) return error.InvalidOptions;
+    };
     var qo: message.QueryOptions = .{
         .id = id,
         .edns_udp_size = if (edns) o.edns_udp_size else null,
@@ -2129,7 +2228,7 @@ fn encodeFor(r: *const Resolver, buf: []u8, name: []const u8, ty: message.Type, 
         .edns_options = if (edns) o.edns_options else &.{},
     };
     const want_cookie = edns and o.cookies and server != null and o.doh_url == null and r.state != null;
-    const encrypted = o.doh_url != null or o.transport == .tls;
+    const encrypted = o.doh_url != null or o.transport == .tls or o.transport == .quic;
     const want_pad = edns and o.edns_padding_block != 0 and encrypted;
     var opts: [message.max_edns_options_len / 4 + 2]message.EdnsOption = undefined;
     var cookie_buf: [8 + max_server_cookie]u8 = undefined;
@@ -2302,8 +2401,8 @@ const LockedAllocator = struct {
     }
 };
 
-/// A stream for every query: `transport = .tcp` or `.tls`, or resolv.conf
-/// `use-vc` (when read) with `transport` left `.auto`.
+/// No plain UDP for any query: `transport = .tcp`, `.tls` or `.quic`, or
+/// resolv.conf `use-vc` (when read) with `transport` left `.auto`.
 fn useTcp(r: *const Resolver) bool {
     if (r.options.transport != .auto) return true;
     return if (r.conf) |c| c.use_vc else false;
@@ -2682,11 +2781,95 @@ fn tcpExchangeInner(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error!
     return out;
 }
 
-/// The framed exchange of the chosen stream transport: TLS for `.tls`, plain
-/// TCP otherwise. Both return a gpa-owned response.
+/// The framed exchange of the chosen stream transport: TLS for `.tls`, QUIC
+/// for `.quic`, plain TCP otherwise. Each returns a gpa-owned response.
 fn streamExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8 {
-    if (r.options.transport == .tls) return r.tlsExchange(server, packet);
-    return r.tcpExchange(server, packet);
+    return switch (r.options.transport) {
+        .tls => r.tlsExchange(server, packet),
+        .quic => r.quicExchange(server, packet),
+        .auto, .tcp => r.tcpExchange(server, packet),
+    };
+}
+
+/// One DoQ round-trip (RFC 9250): a connection per exchange, or the one kept
+/// by `dot_reuse`. It needs no `bounded`: every wait inside is one on the
+/// socket, with the attempt's deadline (`timeout_ms == 0`: QUIC's own
+/// handshake and idle timeouts are the only bound).
+fn quicExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8 {
+    if (!doq_enabled) return error.NoDoqSupport;
+    const deadline = r.attemptTimestamp();
+    const reuse = r.options.dot_reuse and r.state != null;
+    var conn: ?*doq.Conn = null;
+    if (reuse) {
+        const st = r.state.?;
+        st.mutex.lockUncancelable(r.io);
+        const kept = st.doq;
+        st.doq = null;
+        st.mutex.unlock(r.io);
+        // One whose idle time passed meanwhile, or that the server closed, is not tried at all.
+        if (kept) |k| {
+            const usable = k.server.eql(server) and (k.conn.alive() catch |err| {
+                k.conn.close();
+                return err;
+            });
+            if (usable) conn = k.conn else k.conn.close();
+        }
+    }
+    var fresh = conn == null;
+    // A connection keeps its allocator: one that may be kept gets the one
+    // that lives as long as it can, not this call's (`lookupIp` swaps `gpa`
+    // for the time of its two queries).
+    const gpa = if (reuse) r.state.?.locked.allocator() else r.gpa;
+    while (true) {
+        const c = conn orelse try r.doqConnect(gpa, server, deadline);
+        conn = null;
+        // Whatever happens, the connection is closed unless it goes back.
+        var keep = false;
+        defer if (!keep) c.close();
+        const out = c.roundTrip(r.gpa, packet, deadline) catch |err| switch (err) {
+            // A connection the server no longer has (it restarted, or its idle
+            // time was shorter than ours): once more on a new one. A kept
+            // connection that the server closed, or whose stream it reset,
+            // looks the same from here, so the query is sent a second time
+            // then too.
+            error.NetworkFailed => if (!fresh) {
+                fresh = true;
+                continue;
+            } else return err,
+            else => |e| return e,
+        };
+        if (reuse) {
+            const st = r.state.?;
+            st.mutex.lockUncancelable(r.io);
+            if (st.doq == null) {
+                st.doq = .{ .server = server, .conn = c };
+                keep = true;
+            }
+            st.mutex.unlock(r.io);
+        }
+        return out;
+    }
+}
+
+/// A new DoQ connection with the handshake done, owned by the caller.
+fn doqConnect(r: *Resolver, gpa: std.mem.Allocator, server: netaddr.Ip, deadline: ?std.Io.Clock.Timestamp) Error!*doq.Conn {
+    const strict = r.options.dot_tls.verify == .strict;
+    if (strict) r.dot_ca.load(r.gpa, r.io) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return error.TlsFailed, // no trust anchors: nothing can be authenticated
+    };
+    var name_buf: [netaddr.max_ip_text_len]u8 = undefined;
+    return doq.Conn.connect(gpa, r.io, .{
+        .remote = toNetAddress(server, r.options.doq_port),
+        .name = if (strict) r.options.tls_server_name orelse netaddr.formatIp(server, &name_buf) else null,
+        .ca = if (strict) .{ .bundle = .{
+            .gpa = r.gpa,
+            .io = r.io,
+            .lock = &r.dot_ca.lock,
+            .bundle = &r.dot_ca.bundle,
+        } } else .no_verification,
+    }, deadline);
 }
 
 /// One DoT round-trip (RFC 7858): `tcpExchange`'s shape with a TLS session
@@ -6671,7 +6854,7 @@ test "noteServer: the failover mark follows the outcome, ring of marks advances"
 }
 
 test "statsOf: 16 servers kept, the oldest are replaced in turn" {
-    var st: State = .{};
+    var st: State = .{ .locked = .{ .child = testing.allocator } };
     const ip = struct {
         fn at(i: u8) netaddr.Ip {
             return .{ .v4 = .{ 10, 0, 0, i } };
@@ -6760,7 +6943,7 @@ test "learnCookie: without state everything passes; a foreign client cookie is r
 test "encodeFor: no COOKIE over DoH, no padding over plain transports, option count bounded" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    var st: State = .{};
+    var st: State = .{ .locked = .{ .child = testing.allocator } };
     var r = auditResolver(threaded.io(), .{});
     r.state = &st;
     var buf: [message.max_query_len]u8 = undefined;
