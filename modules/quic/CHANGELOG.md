@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **CHANGED** (connection), from the mutation run over `probe`, before any release had it: `probe` at
+  the label the connection moved from, while that move is not proved, is `error.SamePath` (before: it began a look
+  there, which was at the label of the path in use once the move failed or was abandoned). A look no longer makes the
+  endpoint build its rows of reset tokens anew: it changes none of them. Tests for the mutants that had survived,
+  among them the late answer of a look that left no path behind, the back-off of its questions, a question that fits
+  its datagram exactly, and `expectAnswer` asked twice, at a time after the connection's own, and with longer than
+  the idle timeout.
 - **2026-12-30** — **CHANGED** (connection), from the review of the two entries below, before any release had them:
   `expectAnswer` is answered only by an acknowledgement of the PING or of something sent after the call (before: by any
   packet of the peer, also one sent before or one that waited in a socket), and asks nothing during the handshake. A

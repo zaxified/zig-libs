@@ -1400,8 +1400,8 @@ pub const Connection = struct {
 
     /// Client: asks the server from another local address while everything goes on by the path in use (RFC 9000
     /// §9.1), for an owner that has the choice between two ways and wants to know that the other one carries before
-    /// it takes it. `local` is a label as for `migrate`, another one than that of the path in use
-    /// (`error.SamePath`). A PATH_CHALLENGE leaves from there in a datagram of its own, of 1200 octets, with a
+    /// it takes it. `local` is a label as for `migrate`, another one than that of the path in use and, while a move
+    /// is not proved yet, than the one it moved from (`error.SamePath`). A PATH_CHALLENGE leaves from there in a datagram of its own, of 1200 octets, with a
     /// connection ID of the server's that no packet went to yet, three times at the most; what the server asks
     /// there is answered from there. Call `transmit` after it. `Notice.probed` says what came of it: an answer, or
     /// none within three probe timeouts (3 s at the least). After an error nothing has changed, but for

@@ -409,8 +409,9 @@ pub fn beside(c: *Connection, local: *const Address, used: ?u62) ?*Path {
     if (c.side != .client) return null;
     const s = c.side_paths orelse return null;
     const p = &s.slots[s.probe orelse return null].?;
-    // `probe` takes no label that the path in use has.
-    return if (local.eql(&p.local) and !local.eql(&c.path.local)) p else null;
+    // Never the label of the path in use: `probe` takes neither that one nor the one of the way back, which is the only
+    // other label the connection can come to without a move, and a move to the label of a look takes the look with it.
+    return if (local.eql(&p.local)) p else null;
 }
 
 /// Client: the path to return to has lost its connection ID to the server's `retire_prior_to`. The next unused
@@ -437,7 +438,6 @@ fn yieldLook(c: *Connection, local: *const Address) void {
     if (s.slots[i].?.local.eql(local)) return;
     remove(c, s, i);
     freeIfEmpty(c);
-    c.paths_changed +%= 1;
 }
 
 /// Before there is no room to remember more connection IDs given up, a path that is proved goes on with one that no
@@ -534,7 +534,9 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
 }
 
 pub const ProbeError = MigrateError || error{
-    /// `local` is the label of the path in use: what leaves from there goes the way everything goes.
+    /// `local` is the label of the path in use: what leaves from there goes the way everything goes. Or, while a move
+    /// is not proved yet, the label the connection moved from: that way is proved, and the connection returns to it
+    /// by itself when the move fails.
     SamePath,
 };
 
@@ -545,14 +547,17 @@ pub fn probe(c: *Connection, local: Address) ProbeError!void {
     if (c.state != .confirmed) return error.HandshakeNotConfirmed;
     // §9: then nothing may leave from another local address, a probe neither.
     if (c.peer_no_migration) return error.Disabled;
-    if (c.remote_ids.cid().len == 0) return error.NoConnectionId;
     if (local.eql(&c.path.local)) return error.SamePath;
+    // The way back was the path in use and is proved. The connection returns there by itself when the move fails, and
+    // a look there would be at the label of the path in use then.
+    if (c.side_paths) |s| if (s.fallback) |i| if (local.eql(&s.slots[i].?.local)) return error.SamePath;
     // §9.5: an ID that went from one local address goes from no other, so that of a look before is of no use here.
     // The same label again has the ID that went from there before.
     const looked = lookAt(c, &local);
     const again: ?u8 = if (looked) |x| (if (x.alive) x.slot else null) else null;
     // One that is being asked there goes on as it is.
     if (again != null and c.probing.ends_at != null) return;
+    // A server that takes no connection IDs has none to spare either.
     const seq = if (again) |i| c.side_paths.?.slots[i].?.theirs else c.remote_ids.spare() orelse {
         yieldLook(c, &local);
         return error.NoConnectionId;
@@ -572,7 +577,8 @@ pub fn probe(c: *Connection, local: Address) ProbeError!void {
     const late = c.probing.late;
     c.probing = .{ .ends_at = c.now +| patience * @max(c.recovery.probeTimeout(), initial_timeout), .local = local, .late = late };
     c.notices.probed = false;
-    c.paths_changed +%= 1;
+    // Not `paths_changed`: a stateless reset is known by the tokens of the ID in use and of the way back, and a look
+    // changes neither.
 }
 
 /// The look at another local address has no answer: its connection ID is given up, and the owner is told (`remove`).
@@ -580,7 +586,6 @@ fn probeFailed(c: *Connection) void {
     const s = c.side_paths.?;
     remove(c, s, s.probe.?);
     freeIfEmpty(c);
-    c.paths_changed +%= 1;
 }
 
 /// Client: the slot of the look at `local`, and whether the connection ID that went from there is still one of the

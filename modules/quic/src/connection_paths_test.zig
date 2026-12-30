@@ -2605,9 +2605,12 @@ fn anotherLabel(pause: u64) !void {
     const id = look(c).theirs;
     try c.probe(d.now, host(1));
     try testing.expect(look(c).theirs == id and !look(c).validated and c.probing.ends_at != null);
+    try testing.expect(c.remote_ids.cidOf(id) != null);
     try run(w, 500 * ms);
     said.hear(c);
     try testing.expect(said.looks == 2 and said.probed.?.proved);
+    // The ID is the server's still: nothing was given up for the second question.
+    try testing.expect(c.remote_ids.cidOf(id) != null);
     try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
 }
 
@@ -2625,9 +2628,15 @@ test "probe: a move elsewhere that is proved ends a look that still asks, and sa
     w.alive[Wire.index(host(0))] = false;
     try c.probe(d.now, host(0));
     const id = look(c).theirs;
+    // Its question leaves, and is lost.
+    try w.pump(0);
+    d.now += 5 * ms;
     try c.migrate(d.now, host(1));
     // Both are under way, each with an ID of its own, and the way back is kept.
     try testing.expect(look(c).theirs == id and inUse(c) != id and c.side_paths.?.fallback != null);
+    // The timer of the look runs beside that of the move: its next question is due first.
+    try testing.expect(c.probing.again_at.? < c.validation.ends_at.? and c.validation.again_at == null);
+    try testing.expectEqual(c.probing.again_at.?, paths.deadline(c).?);
     _ = try request(d, 3000);
     try run(w, 1000 * ms);
     var said: Said = .{};
@@ -2664,6 +2673,140 @@ test "probe: what the server asks at the label of a look is answered from there,
     const again = try d.forge(1, &.{.{ .path_challenge = @splat(8) }}, .{ .pad_to = 100 });
     c.receive(d.now, .{ .local = home, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = again });
     try testing.expect(c.path.answer != null and look(c).answer == null);
+    _ = c.transmit(d.now, &d.out, 1).?;
+    try testing.expect(c.path.answer == null);
+    // And one at a label that is neither's is not the look's.
+    const third = try d.forge(1, &.{.{ .path_challenge = @splat(9) }}, .{ .pad_to = 100 });
+    c.receive(d.now, .{ .local = host(1), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = third });
+    try testing.expect(c.path.answer != null and look(c).answer == null);
+}
+
+test "probe: the label the connection moved from is refused while the move is open: it returns there by itself" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    try testing.expectError(error.SamePath, c.probe(d.now, home));
+    try testing.expectError(error.SamePath, c.probe(d.now, host(0)));
+    try testing.expect(c.side_paths.?.probe == null and c.probing.ends_at == null and c.notice() == null);
+    // Any other label is one to look at, and when the move is given up the look is not at the path in use.
+    try c.probe(d.now, host(1));
+    try testing.expect(c.abandonMigration(d.now));
+    try testing.expect(c.path.local.eql(&home) and look(c).local.eql(&host(1)) and c.probing.ends_at != null);
+}
+
+test "probe: a move to where it asked, and on before the proof, gives up the connection ID of the look" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.probe(d.now, host(0));
+    const id = look(c).theirs;
+    _ = c.transmit(d.now, &d.out, 1).?;
+    try c.migrate(d.now, host(0));
+    try testing.expectEqual(id, inUse(c));
+    try c.migrate(d.now, host(1));
+    // The path between is given up, and nothing is left of the look that could hold its ID.
+    try testing.expect(inUse(c) != id and c.remote_ids.cidOf(id) == null);
+    var kept: usize = 0;
+    for (c.side_paths.?.slots) |slot| kept += @intFromBool(slot != null);
+    try testing.expectEqual(@as(usize, 1), kept);
+    try testing.expect(c.side_paths.?.probe == null and c.side_paths.?.slots[c.side_paths.?.fallback.?].?.local.eql(&home));
+}
+
+/// Everything the client has to send goes to the server, each datagram from the label it leaves.
+fn toServer(d: *Duo) void {
+    while (d.client().transmit(d.now, &d.out, 1)) |t| d.arrive(t.local, d.out[0..t.len]);
+}
+
+/// Everything the server has to send comes to the client, but what goes to `hold`: that is copied into `into`, and
+/// its length returned.
+fn toClient(d: *Duo, hold: ?Address, into: []u8) usize {
+    var held: usize = 0;
+    while (d.server().transmit(d.now, &d.out, 1)) |r| {
+        if (hold != null and r.remote.eql(&hold.?)) {
+            @memcpy(into[0..r.len], d.out[0..r.len]);
+            held = r.len;
+            continue;
+        }
+        d.client().receive(d.now, .{ .local = r.remote, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = d.out[0..r.len] });
+    }
+    return held;
+}
+
+test "probe: the answer to a look that was given up and left nothing behind is no noise" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    oneSpare(c);
+    try c.probe(d.now, host(0));
+    toServer(d);
+    // The question has arrived when the look is given up, for another one that cannot begin.
+    try testing.expectError(error.NoConnectionId, c.probe(d.now, host(1)));
+    try testing.expect(c.side_paths == null);
+    var answer: [2048]u8 = undefined;
+    const n = toClient(d, host(0), &answer);
+    try testing.expect(n != 0);
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = answer[0..n] });
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches);
+}
+
+test "probe: a look that was answered and is moved to pushes nothing out of what is remembered of the one before" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    try c.probe(d.now, host(0));
+    toServer(d);
+    // The answer to the first waits while another label is asked, answers, and is moved to.
+    var answer: [2048]u8 = undefined;
+    const n = toClient(d, host(0), &answer);
+    try testing.expect(n != 0);
+    try c.probe(d.now, host(1));
+    toServer(d);
+    _ = toClient(d, null, &answer);
+    var said: Said = .{};
+    said.hear(c);
+    try testing.expect(said.looks == 1 and said.probed.?.proved and said.probed.?.local.eql(&host(1)));
+    try c.migrate(d.now, host(1));
+    try testing.expect(outcome(c).?.proved);
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = answer[0..n] });
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches);
+}
+
+test "probe: an answer that comes when the next question is due leaves nothing to ask, and the time given counts from the call" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    // Long after the last thing that happened here.
+    d.now += 5_000 * ms;
+    try c.probe(d.now, host(0));
+    try testing.expect(c.probing.ends_at.? > d.now + 2_900 * ms and c.probing.ends_at.? < d.now + 3_300 * ms);
+    toServer(d);
+    var answer: [2048]u8 = undefined;
+    const n = toClient(d, host(0), &answer);
+    try testing.expect(n != 0);
+    d.now = c.probing.again_at.?;
+    c.handleTimeout(d.now);
+    try testing.expect(look(c).ask and c.probing.ends_at != null);
+    c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = answer[0..n] });
+    try testing.expect(look(c).validated and !look(c).ask);
+    while (c.transmit(d.now, &d.out, 1)) |t| try testing.expect(!t.local.eql(&host(0)));
+    try testing.expectEqual(@as(u8, 0), look(c).asked);
 }
 
 test "probe: what is refused, and that nothing changes then" {
@@ -2745,18 +2888,27 @@ test "probe: the answer to a datagram below the full size proves nothing, the ne
     unit.drain(s);
     try c.probe(d.now, host(0));
     var answers: u8 = 0;
-    for ([_]usize{ 600, 2048 }) |room| {
+    const ours = c.path.ours;
+    // The first time there is room for the question and not an octet more.
+    const least = paths.askSize(c, look(c), c.remote_ids.cidOf(look(c).theirs).?.len);
+    try testing.expect(least < 100);
+    for ([_]usize{ least, 2048 }, 1..) |room, nth| {
         const t = c.transmit(d.now, d.out[0..room], 1).?;
         try testing.expect(t.local.eql(&host(0)) and (t.len >= paths.full_size) == (room == 2048));
+        try testing.expectEqual(nth, @as(usize, look(c).asked));
+        // The next one after a probe timeout, then after two.
+        try testing.expectEqual(d.now + nth * c.recovery.probeTimeout(), c.probing.again_at.?);
         d.arrive(host(0), d.out[0..t.len]);
         while (s.transmit(d.now, &d.out, 1)) |r| {
             if (!r.remote.eql(&host(0))) continue;
             answers += 1;
             c.receive(d.now, .{ .local = host(0), .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = d.out[0..r.len] });
+            // Which of the client's IDs the server uses there says nothing of the one it uses on the path in use.
+            try testing.expectEqual(ours, c.path.ours);
         }
         var said: Said = .{};
         said.hear(c);
-        if (room == 600) {
+        if (room == least) {
             try testing.expect(said.looks == 0 and !look(c).validated and c.probing.ends_at != null);
             // The next question, when its time has come.
             d.now = c.probing.again_at.?;

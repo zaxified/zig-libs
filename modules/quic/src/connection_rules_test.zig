@@ -317,6 +317,40 @@ test "conn: what the peer sent before it was asked is no answer, though it is he
     try testing.expect(c.finished() and c.closed == .idle_timeout);
 }
 
+test "conn: asked again before the answer, the acknowledgement of the first question is the answer, and the time counts from the call" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    // Some time after the last thing that happened here.
+    d.now += 700 * ms;
+    c.expectAnswer(d.now, 2_000 * ms);
+    try testing.expectEqual(d.now + @max(2_000 * ms, 3 * c.recovery.probeTimeout()), c.answer_by.?);
+    const first = c.answer_from;
+    try testing.expectEqual(@as(usize, 1), try d.send(0));
+    d.lose(1);
+    c.expectAnswer(d.now, 2_000 * ms);
+    try testing.expectEqual(first, c.answer_from);
+    try d.attack(1, &.{.{ .ack = .{ .largest = first, .delay = 0, .first_range = 0 } }}, .{});
+    try testing.expect(c.answer_by == null);
+}
+
+test "conn: a peer that is given longer for its answer than the idle timeout has the idle timeout" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    c.expectAnswer(d.now, 120_000 * ms);
+    try testing.expectEqual(@as(usize, 1), try d.send(0));
+    d.lose(1);
+    const idle = c.idle_from + 30_000 * ms;
+    try testing.expect(c.answer_by.? > idle);
+    c.handleTimeout(idle - 1);
+    try testing.expect(!c.finished());
+    c.handleTimeout(idle);
+    try testing.expect(c.finished() and c.closed == .idle_timeout);
+}
+
 test "conn: during the handshake nobody is asked for an answer" {
     var b: Bench = try .init(plain, null);
     defer b.deinit();
