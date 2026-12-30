@@ -11,6 +11,7 @@ const netlink = @import("netlink");
 const testkit = @import("testkit");
 const serve = @import("serve.zig");
 const client = @import("client.zig");
+const client_addresses = @import("client_addresses.zig");
 const h = @import("serve_harness.zig");
 const ch = @import("client_harness.zig");
 const Rig = ch.Rig;
@@ -431,7 +432,100 @@ const Net = struct {
         const n = at.load(.monotonic);
         return if (n == 0) null else .{ .v4 = .{ 10, 0, 0, n } };
     }
+
+    /// The interface, 0 for one the system does not name, and the last octet of the router's address.
+    var interface: std.atomic.Value(u32) = .init(0);
+    var router: std.atomic.Value(u8) = .init(0);
+
+    fn through(_: *client_addresses.Routes, _: netaddr.Ip) client_addresses.Through {
+        var t: client_addresses.Through = .{ .interface = interface.load(.monotonic) };
+        if (t.known()) t.gateway[0..4].* = .{ 10, 0, 0, router.load(.monotonic) };
+        return t;
+    }
+
+    fn by(i: u32, r: u8) void {
+        interface.store(i, .monotonic);
+        router.store(r, .monotonic);
+    }
 };
+
+test "moveIfChanged: the same address after the machine had no way is a move, as it may be another network" {
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(0, .monotonic);
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(1, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    // Once: the way is known again.
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    // So it is after a move the program made while there was none.
+    Net.at.store(0, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+    Net.at.store(1, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+    try testing.expectEqual(2, r.h3.stats().network_moves);
+}
+
+test "moveIfChanged: the same address through another router or interface is a move; what the system does not say is no change" {
+    Net.at.store(1, .monotonic);
+    // When the connection begins the system names no interface.
+    Net.by(0, 0);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    r.h3.engine.user.through = Net.through;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    const Step = struct { interface: u32, router: u8, moved: u32 };
+    for ([_]Step{
+        // Now it does: known from here on, and nothing to compare it with.
+        .{ .interface = 3, .router = 1, .moved = 0 },
+        .{ .interface = 3, .router = 1, .moved = 0 },
+        // Another router at the same interface, as in the next house.
+        .{ .interface = 3, .router = 254, .moved = 1 },
+        .{ .interface = 3, .router = 254, .moved = 0 },
+        // The same router's address at another interface: from the cable to the air.
+        .{ .interface = 4, .router = 254, .moved = 1 },
+        // A question without an answer changes nothing, and what was known stays.
+        .{ .interface = 0, .router = 0, .moved = 0 },
+        .{ .interface = 4, .router = 254, .moved = 0 },
+        .{ .interface = 0, .router = 0, .moved = 0 },
+        .{ .interface = 4, .router = 1, .moved = 1 },
+    }, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        Net.by(step.interface, step.router);
+        try testing.expectEqual(client.Moved{ .moved = step.moved }, try r.h3.moveIfChanged());
+    }
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+    try testing.expectEqual(3, r.h3.stats().network_moves);
+}
+
+test "what the system says of the way to this machine itself: an interface, no router, and the same when asked again" {
+    var routes: client_addresses.Routes = .{ .gpa = gpa };
+    defer routes.deinit();
+    const first = routes.ask(.{ .v4 = .{ 127, 0, 0, 1 } });
+    // A sandbox without netlink, or a namespace whose loopback is down.
+    if (!first.known()) return error.SkipZigTest;
+    try testing.expectEqual(@as([16]u8, @splat(0)), first.gateway);
+    try testing.expectEqual(first, routes.ask(.{ .v4 = .{ 127, 0, 0, 1 } }));
+    // As a socket for both families names it.
+    try testing.expectEqual(first, routes.ask(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 } }));
+    try testing.expect(!first.other(first));
+    // An address of documentation, which a machine may have no way to: whatever the answer, the socket is good for
+    // the next question.
+    _ = routes.ask(.{ .v6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } });
+    try testing.expectEqual(first, routes.ask(.{ .v4 = .{ 127, 0, 0, 1 } }));
+}
 
 test "moveIfChanged: nothing while the machine sends from where it did, or has no way; a move when it would send from elsewhere" {
     Net.at.store(1, .monotonic);

@@ -822,9 +822,19 @@ moved (`Place.from`). Another address for one of them moves that worker; no way 
 the next change decides. So `moveIfChanged` may be called for every hint: an address that came beside the one in use, a route elsewhere,
 the same network again cost a question for each connection and nothing else. Why a move at all, when the socket is bound to no address
 and the kernel sends from the new one by itself: that would be a server's guess (a NAT that rebound), with the old connection ID, the old
-congestion state and the old datagram size, and a connection that may not migrate would go on as if nothing had happened. Not seen:
-another network in which the machine has the same address (two home networks with the same range); there the connection goes on if the
-server takes the new way by itself, and is lost after `silence_ms` if not. Nor a server at a link-local IPv6 address: the question
+congestion state and the old datagram size, and a connection that may not migrate would go on as if nothing had happened.
+*The same address in another network* (two home networks with the same range; 2026-12-30) is seen in two ways. The answer has a second
+part, through what the machine would send (`client_addresses.Routes`: `ip route get` over rtnetlink, on a socket each worker opens at
+its first question and keeps; no privilege needed): another interface or another router's address is another network, though the
+address sent from is the same. Where the system does not say (no netlink in a sandbox), that part is unknown and decides nothing; one
+that was unknown when the connection began is taken from the first answer that has it. And *a way that was gone is another way when
+it is back* (`Place.cut`): a call that finds no way to a server marks its connections, and the next call that finds one moves, whatever
+the address. Between two networks the machine has no address for a moment, the watch asks then, and so the same address behind another
+router with the same address, which the routes cannot tell apart, is a move all the same. The price is a move after a cable that was
+out and in again: a path validation for a connection that may move, a new connection for one that may not. Not seen: the same address,
+interface and router's address when no call came in between (a program that calls `moveIfChanged` only afterwards, and has no watch);
+there the connection goes on if the server takes the new way by itself, and is lost after `silence_ms` if not. The router's link-layer
+address would tell (backlog). Nor a server at a link-local IPv6 address: the question
 names no interface, so it has no answer then or later, and such a connection is never a reason to move (it moves with its worker when
 another one is). *An address the program chose* is kept: after `move(address)` a worker does not follow the system (`App.pinned`), or
 the watch would undo at the next event what the program knows better than the routes; `move(null)` gives the choice back. Both kinds of
@@ -855,7 +865,13 @@ read as surviving went into the mutation run of this change (Verification, "Muta
 `stayed`, the address an attempt is begun again at, `settle_max_ms` and the drain (both in the namespace test: the question comes
 within 700 ms of a burst's last message, and during 70 changes 20 ms apart), an error of a worker in `follow` (no descriptor to be
 had). That run found one defect, fixed the same day: a connection the server had retired with a GOAWAY and that then stayed at a
-move called the address useless when it was lost.
+move called the address useless when it was lost. *Since then* (2026-12-30, in `client_life_test.zig` and `client_test.zig`): a
+connection that stayed, behind a server that stands still, loses its request after `left_behind_ms` and not after `silence_ms`; with 0
+it is the silence; one whose server answers downloads on long after that time; the same address after a call that found no way is a
+move, once, also after a `move` made while there was none; another router or interface with the same address is a move, and what the
+system does not say changes nothing; and what the system itself says of the way to the loopback address (the tests run in a
+namespace that has nothing else; an address beyond the link was asked about by hand that day, with an interface and a router of both
+families in the answer).
 
 **The seam.** `client_engine.zig` alone imports `quicio`. An engine gets a `client.Setup` and has `init`, `start`,
 `mailbox`, `finish`, `deinit` and `counts`; the pool asks of it `connect`, `now` and a carrier. Which one runs is a field,
@@ -1320,9 +1336,12 @@ over a kernel's QUIC sockets has to answer these.
   time. Size: S in `quicio` (a list in place of `prior`), or XS here.
 - **Client: a retired connection is one of `connections.max`** until its requests have ended. Size: XS (count only what
   takes requests), once somebody runs with a limit that small.
-- **Client: a change of network that keeps the address** (the same private range behind another router) is not seen by
-  `moveIfChanged`, which compares where the machine would send from. The default route's gateway or interface would tell
-  them apart (`netlink` `routeGet`). Size: S.
+- **Client: a change of network that keeps the address, the interface and the router's address**, with no call of
+  `moveIfChanged` while the machine was between the two (2026-12-30; with `watch_network` there is one), is not
+  seen. The router's link-layer address would tell them apart: `netlink` has the neighbours as a dump only (a
+  question for one, `RTM_GETNEIGH` without a dump, Linux 5.0, is missing there), and the address is known only once
+  something was sent through the router, so it has to be learned when a connection is up and may be unknown right
+  after the change. Size: S, once somebody meets it.
 - **A server over sockets the caller made**, and `quicio`'s hook for what is not QUIC on the port: `quicio` has both,
   `Server` hands neither on. Size: S.
 - **Client: speed.** Not measured. A chain of certificates is checked on the worker, and again when a ticket is used: its

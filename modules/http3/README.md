@@ -98,8 +98,9 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   from nobody else. A new such list each time costs `fallback_ms` each time.
 - `RequestOptions.interim` is told of 103 (Early Hints) and the like while the request waits, as over TCP.
 - `move(null)` after the machine's network has changed (it returns how many moved and stayed): HTTP/3 connections go on from a new socket, requests under way
-  with them. `moveIfChanged()` does the same only if the machine would now send from another address to one of its servers, so it
-  may be called at every hint; `connections.watch_network` calls it when the system's addresses or routes change.
+  with them. `moveIfChanged()` does the same only if the machine would now send to one of its servers from another address, or
+  through another interface or router, or had no way there at the call before; so it may be called at every hint, and
+  `connections.watch_network` calls it when the system's addresses or routes change.
 - `learn` takes an `Alt-Svc` value that was kept from the last run; `stats` counts connections, fallbacks and repeats.
 
 ### Asking the DNS

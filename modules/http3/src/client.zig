@@ -407,13 +407,16 @@ pub const Client = struct {
 
     /// For a program that is told that the network may have changed and not how (a message of the system, the wake
     /// from sleep); `connections.watch_network` calls it too. Each worker asks the system where it would send from now
-    /// to the servers it is connected to, and moves as by `move(null)` if for one of them that is another address than
-    /// when the connection began or last moved. Else nothing happens, so it may be called often: an address that
-    /// was added beside the one in use, or a route elsewhere, costs a question for each connection. Not seen: another
-    /// network in which the machine has the same address as before (a connection there goes on if the server takes
-    /// the new way by itself, and counts as lost after `silence_ms` if not); a server at a link-local IPv6 address,
-    /// whose way depends on an interface the question does not name. Nothing happens either while the client is on
-    /// an address that `move` was given. Any thread but the client's own.
+    /// and through what to the servers it is connected to, and moves as by `move(null)` if for one of them that is
+    /// another address than when the connection began or last moved, another interface or another router; or if the
+    /// machine had no way to that server at a call in between (as when one network is left before the next is
+    /// joined, which the watch sees), whatever the way is now. Else nothing happens, so it may be called often: an
+    /// address that was added beside the one in use, or a route elsewhere, costs two questions for each connection.
+    /// Not seen: another network in which the machine has the same address on the same interface and a router with
+    /// the same address (two home networks alike), if no call came while it was between them: a connection there
+    /// goes on if the server takes the new way by itself, and counts as lost after `silence_ms` if not. Nor a server
+    /// at a link-local IPv6 address, whose way depends on an interface the question does not name. Nothing happens
+    /// either while the client is on an address that `move` was given. Any thread but the client's own.
     pub fn moveIfChanged(c: *Client) MoveError!Moved {
         if (!c.enter()) return error.Closing;
         defer c.leave();
