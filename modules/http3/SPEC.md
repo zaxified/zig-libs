@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (1861/1966, 105 eq) · src 83d596a36661745c
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (1863/1968, 105 eq) · src 4fa7febe69849453
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1269,6 +1269,8 @@ over a kernel's QUIC sockets has to answer these.
 - **Mutation 2026-12-30, the mutant the server's run of 2026-12-23 left open (the lock left out of `loseJob`),** run
   again, ReleaseSafe, schemata: killed, by the assertion in `http.mux.dropJob` under the test "a request reset behind
   an answer the transport has whole ...". 0 open in the module.
+- **Mutation 2026-12-30, the two figures of answers not given (`Traffic.unsaid`, `unsaid_address`; 2 mutants in
+  `user_engine`, ReleaseSafe):** 2 killed, by the test that sends junk from one address to a running server.
 - **Mutation 2026-12-30, delta of the week's changes (103 mutants: the client and a change of network in
   `client_watch`, `client_engine`, `client_pool`, `client`; the count of a connection's octets in two parts in
   `user_engine` and `server`; the block of a head and the small field section in `session`; the ICMP cause in

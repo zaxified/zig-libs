@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (687/728, 41 eq) · src 468045d9d88b7035
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (689/730, 41 eq) · src b3693de328f0afa7
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -563,6 +563,11 @@ a batch (twice), and the look at the kept sockets after an empty receive at the 
 that the readable socket ends at once, comes to them. *Equivalent (1):* `got_left` cleared by a move; it names a slot
 that is kept, so the next fetch clears it before anything reads it. *Not tested:* a kept socket whose receive says
 the network is down (the same arm as want of memory).
+
+**Mutation 2026-12-30, the two figures of answers not given** (`Stats.unsaid`, `unsaid_address`: the line of
+`worker.zig` that copies the endpoint's counters, once for each name; 2 mutants, ReleaseSafe): 2 killed. This
+module's suite does not read them; `http3`'s test that sends junk from one address to a running server does, and
+its binary ran them.
 
 ## Anchoring
 

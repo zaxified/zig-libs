@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3571/3719, 148 eq) · src c57df302ea6d8bdb
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (3602/3751, 149 eq) · src e455c399ceed4049
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1711,6 +1711,14 @@ packets that began ranges of their own bring no ACK.
   without a frame has the mark 0, which no count of frames sent equals; the line that went.
 - *Without a mutant:* declarations that are comptime (`acks_per_window`, `fresh_most`: mutated where they are
   used); the room check before IMMEDIATE_ACK is added to a packet (the mutant writes past the buffer).
+
+**Mutation 2026-12-30, delta of the share of one host (32 mutants, ReleaseSafe: `Bucket`, `answerAllowed` and its
+three callers in `endpoint.zig`, `token.hostOctets`, `Routes.ofHost`):** 31 killed, 1 equivalent, 0 open, in one run
+with the tests of `endpoint_hosts_test.zig` as they were written with the change.
+- *Equivalent (1):* the first octet of the name `ofHost` hashes. It tells this name from the others of the same key,
+  and its result is used for the endpoint's own places only, never for the table of routes: any constant behaves the
+  same.
+- *Without a mutant:* `hosts_len` (comptime; its use as the mask is mutated).
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
