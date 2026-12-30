@@ -243,6 +243,8 @@ var r = dns.Resolver.init(io, gpa, .{
     .tls_server_name = "dns.adguard-dns.com",  // verified as for DoT, by the same options
     .dot_reuse = true,                         // keep the connection: the next query is a new stream on it
     .edns_padding_block = 128,                 // RFC 9250 §5.4 asks for padding
+    .doq_resumption = true,                    // a new connection is made with the ticket of the last one
+    .doq_early_data = true,                    // and its first query goes with the handshake (0-RTT)
 });
 defer r.deinit();
 ```
@@ -250,9 +252,17 @@ defer r.deinit();
 - Every query has a stream of its own and Message ID 0 on the wire; the reply comes back under the ID the caller's
   message had. `query`, the `lookup*` family and `exchange` work as over TCP.
 - No thread is started: the calling thread drives the connection, and `timeout_ms` / `call_timeout_ms` bound each
-  attempt. Without `dot_reuse` every exchange is a handshake (no session resumption yet).
+  attempt. Without `dot_reuse` every exchange is a handshake.
+- `doq_resumption` and `doq_early_data` are off by default: a ticket lets the server link two connections, and a
+  query sent in 0-RTT can be replayed by whoever recorded it (RFC 9250 §7). With them a ticket is offered once and
+  only from the local address it came to, and only a QUERY or a NOTIFY goes early; an UPDATE given to `exchange`
+  waits for the handshake. The server's next ticket comes behind the reply to an early query, so without `dot_reuse`
+  at best every second connection resumes; with it every connection after the first begins in 0-RTT.
 - A failed handshake (certificate, name, a server without ALPN `doq`) is `error.TlsFailed`; a connection or stream
-  the server ends is `NetworkFailed`; a reply that breaks the framing is `MalformedResponse`. Never plain DNS instead.
+  the server ends is `NetworkFailed`; a reply that breaks the framing or carries an edns-tcp-keepalive option, and a
+  STOP_SENDING from the server, are `MalformedResponse`. Never plain DNS instead.
+- A resolver of one's own CA (DoT and DoQ): `.tls_anchors = &.{ca_der}` adds DER certificates to the trusted ones,
+  and `.tls_system_roots = false` makes them the only ones.
 - `-Ddns-doq=false` (default off under `-Dprofile=small`) leaves the module `quic` out of the binary;
   `transport = .quic` is then refused with `error.NoDoqSupport`.
 
@@ -283,6 +293,6 @@ network; with `-- --doq-server` against a quic-go DoQ server, see `tools/README.
 ## Not provided
 
 DNSSEC validation (the sibling `dnssec` module; `authenticated` is a trusted
-upstream's AD bit), per-record TTLs on each address (`Lookup.detail` has the two families'), session resumption and
-0-RTT over QUIC, trust anchors of one's own for DoT and DoQ, zone transfers. See
+upstream's AD bit), per-record TTLs on each address (`Lookup.detail` has the two families'), session resumption
+over DoT, trust anchors of one's own for DoH, zone transfers. See
 `SPEC.md` *What is deliberately not done* and *Backlog / deferred*.

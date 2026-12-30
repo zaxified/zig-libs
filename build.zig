@@ -190,7 +190,7 @@ pub const module_list = [_]Module{
     .{ .name = "lzma", .libs = &.{"format"}, .deps = &.{"crc64"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "lz4", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "zstd", .libs = &.{ "format", "storage", "web" }, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "quic", "b64ct", "unitext", "deadline", "keyedhash" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
+    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "quic", "b64ct", "unitext", "deadline", "keyedhash" }, .test_deps = &.{ "testkit", "tlsserver", "tlsresume" }, .loopback = true }, // tlsresume (tests): the ticket keys of the DoQ stub server
     .{ .name = "ramcache", .libs = &.{ "storage", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "router", .libs = &.{"web"}, .deps = &.{ "http", "regex" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },

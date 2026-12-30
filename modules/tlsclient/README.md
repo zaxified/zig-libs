@@ -123,6 +123,8 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
   server-assigned session IDs (Go does not either). Tickets over 2 KiB are not
   cached. Before an offer the kept chain is judged under the anchors and clock
   of now; its signatures are verified again only when an anchor has changed.
+  `cache.offer_once = true` lets a TLS 1.3 ticket into one ClientHello only
+  (RFC 8446 appendix C.4), so two connections cannot be linked by it.
 - **KeyUpdate:** answered when the server asks, and sent on our own after
   2^23 records.
 - **Encrypted Client Hello** (RFC 9849, as Go's client): `ech_config_list` is

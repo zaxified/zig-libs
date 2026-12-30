@@ -7,13 +7,15 @@
 // It makes a certificate for `localhost` that signs itself, writes it to FILE as PEM, prints "port N" and ends
 // when its input does. What it answers:
 //   - an A question: 192.0.2.1; for a name whose first label is "conns", the number of connections accepted so
-//     far, as an address;
+//     far, as an address; for one whose first label is "session", what the connection of the query is, as an
+//     address: 1 if it was made with a session ticket, plus 2 if its 0-RTT data was taken, plus 4 if this query
+//     was read before the handshake was complete;
 //   - a TXT question: twenty strings of 255 octets, so the reply needs several packets;
 //   - anything else: no record.
 //
 // What it holds a client to (RFC 9250 section 4.3.3), closing the connection with DOQ_PROTOCOL_ERROR otherwise:
 // one message a stream, a length that agrees, Message ID 0, one question. It reads up to the stream's end, so a
-// client that does not end the stream gets no answer.
+// client that does not end the stream gets no answer. It gives session tickets and takes 0-RTT data with them.
 package main
 
 import (
@@ -69,8 +71,9 @@ func certificate(out string) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// reply is the framed answer to q, nil if q is no query this server takes.
-func reply(q []byte) []byte {
+// reply is the framed answer to q, nil if q is no query this server takes. session is what a "session" name
+// is answered with.
+func reply(q []byte, session uint32) []byte {
 	if len(q) < 12+5 || binary.BigEndian.Uint16(q[0:2]) != 0 || binary.BigEndian.Uint16(q[4:6]) != 1 {
 		return nil
 	}
@@ -90,6 +93,9 @@ func reply(q []byte) []byte {
 		address := []byte{192, 0, 2, 1}
 		if q[12] == 5 && string(q[13:18]) == "conns" {
 			binary.BigEndian.PutUint32(address, conns.Load())
+		}
+		if len(q) >= 20 && q[12] == 7 && string(q[13:20]) == "session" {
+			binary.BigEndian.PutUint32(address, session)
 		}
 		answers = append(answers, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
 		answers = append(answers, address...)
@@ -117,7 +123,20 @@ func serve(c *quic.Conn) {
 		if err != nil {
 			return
 		}
+		var session uint32
+		select {
+		case <-c.HandshakeComplete():
+		default:
+			session = 4
+		}
 		go func() {
+			state := c.ConnectionState()
+			if state.TLS.DidResume {
+				session |= 1
+			}
+			if state.Used0RTT {
+				session |= 2
+			}
 			// Up to the stream's end: a client that does not end it gets no answer.
 			b, err := io.ReadAll(io.LimitReader(s, 2+65535+1))
 			if err != nil {
@@ -127,7 +146,7 @@ func serve(c *quic.Conn) {
 				c.CloseWithError(protocolError, "length")
 				return
 			}
-			out := reply(b[2:])
+			out := reply(b[2:], session)
 			if out == nil {
 				c.CloseWithError(protocolError, "message")
 				return
@@ -160,8 +179,10 @@ func main() {
 		MinVersion:   tls.VersionTLS13,
 	}
 	// RFC 9250 section 4.2: a client opens bidirectional streams only.
-	conf := &quic.Config{MaxIdleTimeout: 10 * time.Second, MaxIncomingUniStreams: -1, Versions: []quic.Version{quic.Version1}}
-	l, err := (&quic.Transport{Conn: u}).Listen(t, conf)
+	conf := &quic.Config{MaxIdleTimeout: 10 * time.Second, MaxIncomingUniStreams: -1, Versions: []quic.Version{quic.Version1}, Allow0RTT: true}
+	// Early: a connection is handed over before its handshake is complete, so that a query in 0-RTT data is read
+	// when it comes.
+	l, err := (&quic.Transport{Conn: u}).ListenEarly(t, conf)
 	must(err)
 	fmt.Println("port", u.LocalAddr().(*net.UDPAddr).Port)
 	go func() {

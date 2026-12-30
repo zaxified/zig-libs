@@ -1255,6 +1255,107 @@ test "quic: a TCP connection does not offer a QUIC ticket; one cache serves both
     try testing.expect(cache.findKind(.quic, host) != null); // and it is still there
 }
 
+test "offer_once: a ticket goes into one hello, over QUIC and over TCP; the next connection is a full handshake whose ticket resumes again" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const psk = @backingInt(tls.ExtensionType.pre_shared_key);
+    for ([_]bool{ true, false }) |once| {
+        var storage: [2]session.ClientSession = undefined;
+        var cache: session.SessionCache = .init(&storage, null);
+        defer cache.deinit();
+        cache.offer_once = once;
+
+        // QUIC.
+        var c: QuicClient = undefined;
+        const e = entropyOf(140);
+        var o = w.options(&e);
+        o.session_cache = &cache;
+        o.early_data = true;
+        {
+            const p: *Peer = try .create(w, .{ .tickets = true, .early = true });
+            defer p.destroy();
+            _ = try connect(&c, p, &o, .whole);
+            c.deinit();
+        }
+        try testing.expect(cache.findKind(.quic, host).?.usable);
+        {
+            // A connection that takes the ticket, with 0-RTT, and is given up.
+            try c.initInto(&o, buffers(&o));
+            defer c.deinit();
+            try testing.expect(ech.findExt(c.output().?.data, psk) != null);
+            try testing.expect(c.earlyOffer() != null);
+            try testing.expectEqual(!once, cache.findKind(.quic, host).?.usable);
+        }
+        {
+            // The next one has it only where a ticket may be offered twice.
+            const p: *Peer = try .create(w, .{ .tickets = true, .early = true });
+            defer p.destroy();
+            try c.initInto(&o, buffers(&o));
+            defer c.deinit();
+            try testing.expectEqual(!once, ech.findExt(c.output().?.data, psk) != null);
+            var seen: Seen = .{};
+            try drive(&c, &p.server, .whole, &seen);
+            try testing.expectEqual(!once, c.didResume());
+            try testing.expect(seen.tickets != 0);
+            // Its ticket is in the entry, the given-up connection's or its own.
+            try testing.expect(cache.findKind(.quic, host).?.usable);
+        }
+        for (0..2) |_| {
+            // A resumption renews the ticket, so the one after it resumes too.
+            const p: *Peer = try .create(w, .{ .tickets = true, .early = true });
+            defer p.destroy();
+            const seen = try connect(&c, p, &o, .whole);
+            defer c.deinit();
+            try testing.expect(c.didResume());
+            try testing.expectEqual(@as(?bool, true), seen.early_data);
+            try testing.expect(cache.findKind(.quic, host).?.usable);
+        }
+
+        // TCP, with the same cache.
+        {
+            const t: *TcpPair = try .create(w, .{ .tickets = true }, 141);
+            defer t.destroy();
+            try t.connect(&cache);
+            try testing.expect(!t.info.did_resume);
+        }
+        try testing.expect(cache.find(host).?.usable);
+        var rb: [Client.min_buffer_len]u8 = undefined;
+        var wb: [Client.min_buffer_len]u8 = undefined;
+        for ([_]bool{ true, !once }) |offered| {
+            // A server that says nothing: the hello is all there is.
+            var none: [Client.min_buffer_len]u8 = undefined;
+            var in: std.Io.Reader = .fixed(&none);
+            in.end = 0;
+            var wire: [32 * 1024]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&wire);
+            try testing.expectError(error.TlsConnectionTruncated, Client.init(&in, &out, .{
+                .host = o.host,
+                .ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &w.bundle } },
+                .read_buffer = &rb,
+                .write_buffer = &wb,
+                .entropy = &e,
+                .realtime_now = o.realtime_now,
+                .session_cache = &cache,
+            }));
+            try testing.expectEqual(offered, ech.findExt(out.buffered()[5..], psk) != null);
+            try testing.expectEqual(!once, cache.find(host).?.usable);
+        }
+        {
+            const t: *TcpPair = try .create(w, .{ .tickets = true }, 142);
+            defer t.destroy();
+            try t.connect(&cache);
+            try testing.expectEqual(!once, t.info.did_resume);
+            try testing.expect(cache.find(host).?.usable);
+        }
+        {
+            const t: *TcpPair = try .create(w, .{ .tickets = true }, 143);
+            defer t.destroy();
+            try t.connect(&cache);
+            try testing.expect(t.info.did_resume);
+        }
+    }
+}
+
 test "quic: a handshake that fails takes the ticket it offered out of the cache; a later or foreign one stays" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

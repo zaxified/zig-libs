@@ -47,7 +47,9 @@ in `update.send`).
 
 `doq_peer/` is a DNS over QUIC server (RFC 9250) on quic-go v0.60.0, the version `quicio`'s peer pins, for a loopback
 address only. It makes its own certificate for `localhost`, answers A and TXT questions, counts its connections (asked
-through the name `conns.…`), and closes the connection with DOQ_PROTOCOL_ERROR when a client breaks the framing: a
+through the name `conns.…`), gives session tickets and takes 0-RTT data (the name `session.…` is answered with how the
+query's connection was made: 1 with a ticket, plus 2 its 0-RTT data taken, plus 4 the query read before the handshake
+was complete), and closes the connection with DOQ_PROTOCOL_ERROR when a client breaks the framing: a
 wrong length, a Message ID other than 0, not exactly one question. A message without the end of its stream gets no
 answer. `doq_interop.zig` is our half, reached through
 `interop-dns`; the certificate is read from the file the peer wrote, so chain and name are verified. By hand, the Go
@@ -57,7 +59,9 @@ modules from the local cache:
     sleep 300 | .zig-cache/interop-dns/doq_peer -cert-out .zig-cache/interop-dns/doq.pem &   # prints "port N"
     hw run -- zig build interop-dns -- --doq-server N .zig-cache/interop-dns/doq.pem
 
-Eight checks, each a line `ok:` or `FAIL:`; non-zero when one fails. The peer ends when its input does. Its first run
+Twelve checks, each a line `ok:` or `FAIL:`; non-zero when one fails (four of them since resumption and 0-RTT: a
+connection made with the ticket of the one before, a query the peer read from 0-RTT data, a query after it, and an
+UPDATE that waits for the handshake). The peer ends when its input does. Its first run
 passed; what it adds to `src/doq_test.zig`, whose server is this collection's own `quic`, is a second implementation's
 reading of the handshake, the streams and the framing. A public server is in `live.zig` (`--check doq`).
 
