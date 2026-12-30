@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (1788/1887, 98 eq) · src c205759aa4c01fc1
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (1800/1899, 98 eq) · src 7b0fc0c176bc8890
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1207,6 +1207,12 @@ over a kernel's QUIC sockets has to answer these.
   35 killed, 11 equivalent or unobservable, 0 open. Equivalent: cost only (a look more, the capacity of a buffer: five
   places), and conditions that another one covers (four). Unobservable: a race of a request with `deinit`, and a wipe
   that safe builds overwrite anyway.
+- **Mutation 2026-12-30, the server's remembered tokens and rate of Retries (12 mutants in `user_engine`,
+  ReleaseSafe):** 12 killed, 0 open. What `admit` hears of a first use (only a Retry proves; any token proves), the table
+  (never made, not handed to the endpoints, left behind by `deinit` and by an `init` that fails after it, which the
+  allocator tells; a name that is not drawn anew, which a restart with the same host key shows; room for one token),
+  the rate at `init` and in `setAddressCheck` (the default; cut to 24 bits, where 2^24 is none), and the count of first
+  uses left out of the figures. Two of them came from the review of the change, with their tests.
 - **Mutation 2026-12-30, delta of the week's changes (103 mutants: the client and a change of network in
   `client_watch`, `client_engine`, `client_pool`, `client`; the count of a connection's octets in two parts in
   `user_engine` and `server`; the block of a head and the small field section in `session`; the ICMP cause in
