@@ -1981,24 +1981,62 @@ test "reordering: a packet the clock gave up that came after all makes the clock
 }
 
 test "reordering: a late packet further behind than the packet threshold ever waits teaches the clock nothing" {
+    // 127 behind is the last the packet threshold can learn to wait for; 128 behind it gives up at its cap.
+    for ([_]u62{ 127, 128 }) |behind| {
+        var s = afterHandshake(.new_reno, true, true);
+        defer s.deinit();
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        _ = try s.ackOne(.application, 0, 0);
+        // Packet 1, then so many more within 20 ms, all of them acknowledged 120 ms after the first left.
+        const first = s.now;
+        _ = try s.send(.application, .{});
+        s.now += 20 * ms;
+        try s.sendMany(.application, @intCast(behind));
+        s.now += 100 * ms;
+        try testing.expectEqual(@as(usize, 1), (try s.ackOne(.application, 2, behind + 1)).lost);
+        s.now = first + 140 * ms;
+        const late = try s.ackOne(.application, 1, behind + 1);
+        try testing.expectEqual(@as(usize, 1), late.spurious);
+        // The count waits for as many as it may; beyond that the clock would be of no use beside it.
+        try testing.expectEqual(@as(u16, 128), s.r.path().reorder);
+        try testing.expectEqual(@as(u8, if (behind == 127) 12 else 9), s.r.path().reorder_time);
+    }
+}
+
+test "spurious loss: persistent congestion on the path that was left does not mark the reduction of the one in use" {
     var s = afterHandshake(.new_reno, true, true);
     defer s.deinit();
+    // The path begins in the second of the two places, so that after the move the one in use is looked at
+    // first and has its reduction when the turn of the other comes.
+    var scrap: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &scrap);
+    s.r.forgetPath();
+    try testing.expectEqual(@as(u1, 1), s.r.active);
     _ = try s.send(.application, .{});
     s.now += 100 * ms;
     _ = try s.ackOne(.application, 0, 0);
-    // Packet 1, then 130 more within 20 ms, all of them acknowledged 120 ms after the first left.
-    const first = s.now;
+    // Three packets over more than three probe timeouts, then the path is left with them under way.
+    s.now += 1 * ms;
     _ = try s.send(.application, .{});
-    s.now += 20 * ms;
-    try s.sendMany(.application, 130);
+    s.now += 800 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 800 * ms;
+    _ = try s.send(.application, .{});
+    var kept: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &kept);
+    // Five on the new path; the last arrives, and overtook two of them and the three of the old path.
+    try s.sendMany(.application, 5);
     s.now += 100 * ms;
-    try testing.expectEqual(@as(usize, 1), (try s.ackOne(.application, 2, 131)).lost);
-    s.now = first + 140 * ms;
-    const late = try s.ackOne(.application, 1, 131);
-    try testing.expectEqual(@as(usize, 1), late.spurious);
-    // The count waits for as many as it may; the clock would be of no use beside it.
-    try testing.expectEqual(@as(u16, 128), s.r.path().reorder);
-    try testing.expectEqual(@as(u8, 9), s.r.path().reorder_time);
+    try testing.expectEqual(@as(usize, 5), (try s.ackOne(.application, 8, 8)).lost);
+    // The old path collapsed, and nothing remembers a reduction of it.
+    try testing.expectEqual(congestion.minimumWindow(1200), kept.congestion.window());
+    try testing.expectEqual(@as(?u64, null), kept.recovery_start);
+    // The path in use has an ordinary reduction, with its period, that can be taken back as such.
+    try testing.expect(!s.r.undo.?.collapsed);
+    try testing.expectEqual(@as(u64, 4), s.r.undo.?.first);
+    try testing.expectEqual(@as(?u64, s.now), s.r.path().recovery_start);
+    try check.invariants(&s.r, &s.l);
 }
 
 test "spurious loss: a loss of Handshake packets in the period keeps its reduction" {

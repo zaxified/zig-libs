@@ -182,10 +182,8 @@ pub fn LostRunsOf(comptime window: u16) type {
                         std.mem.copyBackwards(Kept, m.runs[i + 2 .. m.len + 1], m.runs[i + 1 .. m.len]);
                         m.runs[i + 1] = tail;
                         m.len += 1;
-                    } else if (i == 0) {
-                        // The oldest goes, and that is the lower part of this one.
-                        run.* = tail;
                     } else {
+                        // The oldest goes; of the oldest itself that is its lower part.
                         std.mem.copyForwards(Kept, m.runs[0..i], m.runs[1 .. i + 1]);
                         m.runs[i] = tail;
                     }
@@ -255,7 +253,49 @@ test "lost runs: packets given up in a row are one run, and a late acknowledgeme
     try testing.expectEqual(@as(?Run, null), m.take(0, 15));
     try testing.expectEqualSlices(Kept, &.{.{ .first = 20, .count = 1, .path = 1 }}, m.slice());
     try testing.expectEqual(@as(u64, 20), m.top());
+    // A run alone is something to look for.
+    try testing.expectEqual(@as(u16, 0), m.near_count);
+    try testing.expect(!m.isEmpty());
     try testing.expectEqual(@as(?Run, .{ .first = 20, .count = 1, .path = 1 }), m.take(20, 20));
+    try testing.expect(m.isEmpty());
+
+    // The time of a word is that of the newest packet it has held, in whatever order they were given up.
+    m.add(200, 0, 900);
+    m.add(195, 0, 800);
+    try testing.expectEqual(@as(?Run, .{ .first = 195, .count = 1, .path = 0, .sent = 900 }), m.take(195, 195));
+}
+
+test "lost runs: the window moves by whole words, and each word keeps its bits and its time" {
+    const Small = LostRunsOf(128);
+    var m: Small = .{};
+    m.add(1030, 0, 30);
+    m.add(1100, 0, 100);
+    // The last number the window holds as it stands, and an acknowledgement of that number alone.
+    m.add(1151, 0, 151);
+    try testing.expectEqual(@as(u64, 1024), m.base);
+    try testing.expectEqual(@as(?Run, .{ .first = 1151, .count = 1, .path = 0, .sent = 151 }), m.take(1151, 1151));
+    // One word further: the lower word leaves as a run, the upper one is the lower one now, with its time, and
+    // the word that came in has none yet, whatever stood there.
+    m.add(1160, 0, 5);
+    try testing.expectEqual(@as(u64, 1088), m.base);
+    try testing.expectEqualSlices(Kept, &.{.{ .first = 1030, .count = 1, .path = 0 }}, m.slice());
+    try testing.expectEqual(@as(u16, 2), m.near_count);
+    try testing.expectEqual(@as(?Run, .{ .first = 1160, .count = 1, .path = 0, .sent = 5 }), m.take(1160, 1160));
+    // 151: packet 1151 was of the same word, and that it was taken since does not make the word younger.
+    try testing.expectEqual(@as(?Run, .{ .first = 1100, .count = 1, .path = 0, .sent = 151 }), m.take(1090, 1200));
+    try testing.expectEqual(@as(?Run, null), m.take(1090, 1200));
+
+    // A range that begins in a word without bits finds the first number of the next word.
+    m = .{};
+    m.add(1030, 0, 30);
+    m.add(1088, 0, 88);
+    try testing.expectEqual(@as(?Run, .{ .first = 1030, .count = 1, .path = 0, .sent = 30 }), m.take(1030, 1030));
+    try testing.expectEqual(@as(?Run, .{ .first = 1088, .count = 1, .path = 0, .sent = 88 }), m.take(1024, 1100));
+
+    // Numbers in a row across two words are one piece, with the time of the word the last of them is in.
+    m = .{};
+    for (1086..1090) |pn| m.add(pn, 0, pn - 1000);
+    try testing.expectEqual(@as(?Run, .{ .first = 1086, .count = 4, .path = 0, .sent = 89 }), m.take(1080, 1095));
     try testing.expect(m.isEmpty());
 }
 
@@ -295,19 +335,29 @@ test "lost runs: single packets far apart all have a bit, and what the window le
     try testing.expectEqual(@as(u16, 1), m.near_count);
     try testing.expectEqual(@as(Kept, .{ .first = 1302, .count = 1, .path = 0 }), m.slice()[m.len - 1]);
 
-    // A number below the window, and one of the other path, are runs at once; a path that is forgotten takes its
-    // bits along.
+    // A number below the window, and one of the other path, are runs at once, the second a run of its own though
+    // its number follows; a path that is forgotten takes its bits along.
     m.add(2000, 0, 1);
+    m.add(2001, 1, 2);
     m.add(3001, 1, 2);
-    try testing.expectEqual(@as(u16, 1), m.near_count);
-    try testing.expectEqual(@as(Kept, .{ .first = 3001, .count = 1, .path = 1 }), m.slice()[m.len - 1]);
+    m.add(2900, 0, 2900);
+    try testing.expectEqual(@as(u16, 2), m.near_count);
+    try testing.expectEqualSlices(Kept, &.{
+        .{ .first = 1302, .count = 1, .path = 0 },
+        .{ .first = 2000, .count = 1, .path = 0 },
+        .{ .first = 2001, .count = 1, .path = 1 },
+        .{ .first = 3001, .count = 1, .path = 1 },
+    }, m.slice());
     try testing.expectEqual(@as(u64, 3001), m.top());
     m.forgetPath(0);
     try testing.expectEqual(@as(u16, 0), m.near_count);
-    try testing.expectEqualSlices(Kept, &.{.{ .first = 3001, .count = 1, .path = 1 }}, m.slice());
-    // An empty window begins where the next number is, on its path.
+    try testing.expectEqualSlices(Kept, &.{ .{ .first = 2001, .count = 1, .path = 1 }, .{ .first = 3001, .count = 1, .path = 1 } }, m.slice());
+    // An empty window begins where the next number is, on its path, and with no bit or time of the one before.
     m.add(5, 1, 7);
-    try testing.expectEqual(@as(?Run, .{ .first = 5, .count = 1, .path = 1, .sent = 7 }), m.take(5, 5));
+    try testing.expectEqual(@as(u16, 1), m.near_count);
+    try testing.expectEqual(@as(?Run, .{ .first = 5, .count = 1, .path = 1, .sent = 7 }), m.take(0, 127));
+    try testing.expectEqual(@as(?Run, null), m.take(0, 1000));
+    try testing.expectEqual(@as(u16, 0), m.near_count);
 }
 
 test "lost runs: with no room the oldest run goes, also when a run is cut in two" {
@@ -319,6 +369,17 @@ test "lost runs: with no room the oldest run goes, also when a run is cut in two
     m.add(9, 0, 1);
     try testing.expectEqual(@as(u64, 3), m.slice()[0].first);
     try testing.expectEqual(@as(?Run, null), m.take(1, 1));
+
+    // The front of a run, its back, and a piece out of the middle while there is room: what is left stays.
+    m = .{};
+    m.add(high, 0, 1);
+    for (10..20) |pn| m.add(pn, 0, 1);
+    try testing.expectEqual(@as(?Run, .{ .first = 10, .count = 2, .path = 0 }), m.take(5, 11));
+    try testing.expectEqualSlices(Kept, &.{.{ .first = 12, .count = 8, .path = 0 }}, m.slice());
+    try testing.expectEqual(@as(?Run, .{ .first = 18, .count = 2, .path = 0 }), m.take(18, 25));
+    try testing.expectEqualSlices(Kept, &.{.{ .first = 12, .count = 6, .path = 0 }}, m.slice());
+    try testing.expectEqual(@as(?Run, .{ .first = 14, .count = 2, .path = 0 }), m.take(14, 15));
+    try testing.expectEqualSlices(Kept, &.{ .{ .first = 12, .count = 2, .path = 0 }, .{ .first = 16, .count = 2, .path = 0 } }, m.slice());
 
     // Full, and the oldest run is cut: its lower part is the one forgotten.
     m = .{};
@@ -354,6 +415,12 @@ test "lost runs: with no room the oldest run goes, also when a run is cut in two
 }
 
 test "lost runs: against a set of numbers, nothing comes out that did not go in or came out before" {
+    // One word, which every move empties, and two, of which a move by one keeps the upper.
+    try againstModel(64);
+    try againstModel(128);
+}
+
+fn againstModel(comptime window: u16) !void {
     var prng: std.Random.DefaultPrng = .init(0x10575);
     const random = prng.random();
     var exact: usize = 0;
@@ -361,8 +428,8 @@ test "lost runs: against a set of numbers, nothing comes out that did not go in 
     for (0..400) |round| {
         // The model: which numbers are remembered, and on which path they left. Null: not remembered.
         var model: [512]?u1 = @splat(null);
-        // A window of 64, so that the numbers leave it in every longer round.
-        var m: LostRunsOf(64) = .{};
+        // A small window, so that the numbers leave it in every longer round.
+        var m: LostRunsOf(window) = .{};
         var next: usize = 0;
         // Whether the fixed room of the runs ever fell short; until then the two agree number for number.
         var forgot = false;
@@ -422,7 +489,7 @@ test "lost runs: against a set of numbers, nothing comes out that did not go in 
                 bits += 1;
             };
             try testing.expectEqual(@as(usize, m.near_count), bits);
-            try testing.expect(m.len <= LostRunsOf(64).capacity);
+            try testing.expect(m.len <= LostRunsOf(window).capacity);
             for (model, 0..) |p, pn| {
                 // A bit stays until its number is taken or the window has moved on, and then it is a run or
                 // forgotten.

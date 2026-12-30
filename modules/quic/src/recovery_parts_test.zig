@@ -1093,6 +1093,13 @@ test "reordering: the time threshold of a path only rises, from 9/8 of the round
     r.late(ms);
     r.late(std.math.maxInt(u64));
     try testing.expectEqual(@as(u8, 12), r.reorder_time);
+
+    // A round trip so short that the granularity is what the clock waits: a packet acknowledged within it was
+    // not given up by the clock, however many eighths of the round trip that was.
+    var fast: recovery_path.Path = .init(.cubic, 1200, ms / 10);
+    try testing.expectEqual(@as(u64, ms), fast.lossDelay());
+    fast.late(ms * 3 / 20);
+    try testing.expectEqual(@as(u8, 9), fast.reorder_time);
 }
 
 test "reordering: the packet threshold of a path only rises, from 3 to 128" {

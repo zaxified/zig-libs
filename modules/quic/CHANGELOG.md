@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests only, from the mutation run over the two entries below (the
+  memory of packets given up, the time threshold, persistent congestion taken back): a run alone is something to look
+  for; the window of bits moves by whole words and each word keeps its bits and its time; the last number of the
+  window, a range that begins in a word without bits, a piece across two words; the front, the back and the middle of
+  a run; a number of the other path that follows is a run of its own; a round trip below the granularity teaches the
+  clock nothing; 127 and 128 packets behind; persistent congestion on the path that was left does not mark the
+  reduction of the one in use. The model test runs with a window of one word and of two. One branch of
+  `LostRuns.take` that did what the branch after it does is gone.
+
 - **2026-12-30** — **REMOVED, FIXED**, from the review of the entry below, before any release had it.
   `recovery_path.Rtt.lossDelay()` is gone: nothing but tests called it once the threshold became the path's, and the
   9/8 rule stood twice; `Path.lossDelay()` is the one. Persistent congestion that is taken back no longer counts the
