@@ -5,6 +5,53 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests only, from the mutation run over the two entries below (the
+  memory of packets given up, the time threshold, persistent congestion taken back): a run alone is something to look
+  for; the window of bits moves by whole words and each word keeps its bits and its time; the last number of the
+  window, a range that begins in a word without bits, a piece across two words; the front, the back and the middle of
+  a run; a number of the other path that follows is a run of its own; a round trip below the granularity teaches the
+  clock nothing; 127 and 128 packets behind; persistent congestion on the path that was left does not mark the
+  reduction of the one in use. The model test runs with a window of one word and of two. One branch of
+  `LostRuns.take` that did what the branch after it does is gone.
+
+- **2026-12-30** — **REMOVED, FIXED**, from the review of the entry below, before any release had it.
+  `recovery_path.Rtt.lossDelay()` is gone: nothing but tests called it once the threshold became the path's, and the
+  9/8 rule stood twice; `Path.lossDelay()` is the one. Persistent congestion that is taken back no longer counts the
+  silence as time on the curve of CUBIC (RFC 9438 §5.8): the stage that comes back stands still from the reduction
+  on, also with packets in flight (before: with some in flight the seconds between counted, and the window that had
+  just come back could grow by half each round trip). The window of bits is the last 449 to 512 numbers, not 512: it
+  goes by whole words of 64 (the texts said 512).
+
+- **2026-12-30** — **BEHAVIOURAL, ADDED**, loss recovery, the second half of the entry of 2026-12-29 (a loss that
+  proves spurious): a packet that is late by time is waited for once the path has shown one, single late packets far
+  apart are all recognised, and persistent congestion over packets that all arrived is taken back.
+  **The time threshold of a path rises** (RFC 9002 §6.1.2; `recovery.Options.adapt_reordering`, on by default): a
+  packet the clock gave up that is acknowledged after all makes the clock wait as many eighths of the round trip as
+  that packet took, from 9/8 up to 16/8; later than two round trips, or 128 and more packets behind, changes nothing.
+  On a simulated 10 Mbit/s path of 40 ms where one packet in a hundred is up to 30 ms late, 10 (NewReno) and 6
+  (CUBIC) packets of 31,000 sent in 30 s are given up though they arrived, where it was 213 (NewReno), each of them
+  sent again and its reduction taken back; with packets up to 8 ms late, 4 where it was 19 and 13. **The price:** a
+  packet truly lost with fewer packets behind it than the packet threshold is found up to 7/8 of a round trip later
+  on a path that taught its clock to wait; a path that showed no such packet keeps 9/8.
+  **The memory of packets given up holds a bit for each of the last 449 to 512 numbers** beside its four runs, and the time
+  the newest of every 64 was sent. With 2 % of the packets up to 3 ms late at 500 Mbit/s the sender now recognises
+  every such packet (522 of 522; 442 of 531 before), so `Stats.packets_lost_spurious` is what happened; with 5 % up
+  to 60 ms late 713 of 4,117 (75 before). That last case is not cured: a packet 3,100 numbers behind is given up
+  by the packet threshold at its cap (SPEC, backlog).
+  **Persistent congestion is taken back** with the reduction it followed (RFC 9438 §4.9.1; `Options.undo_spurious`)
+  when every packet given up in that period is acknowledged after all: the window from before comes back in place of
+  the minimum, unless slow start has passed it. Rare: it needs packets held back for more than three probe timeouts
+  while a later one gets through.
+  New: `recovery_path.Path.reorder_time`, `Path.lossDelay`, `Path.late`, `Path.time_threshold`,
+  `Path.max_time_threshold`, `Path.Undo.collapsed`; `lost_runs.LostRunsOf`, `lost_runs.Kept`, `LostRuns.isEmpty`,
+  `Run.sent`. **Changed signatures** (inside the module's own parts, none of them a call of a connection's owner):
+  `Path.persistentCongestion(undo)` takes the reduction that is remembered or null; `LostRuns.add(pn, path, sent)`
+  takes the send time; `LostRuns.slice()` gives `Kept`.
+  **Cost:** a connection is 144 octets larger, all of it in `Recovery` (136 the bits and their times, 8 the mark of
+  a collapse): idle 8,587 octets at a client and 8,436 at a server, and the bound the test holds is 8,704 where it
+  was 8,448. The figures of 2026-12-29 (8,331 and 8,180) were 112 octets behind by today (8,443 and 8,292 measured
+  before this change): what the changes in between added was not written down.
+
 - **2026-12-30** — **CHANGED** (connection), from the mutation run over `probe`, before any release had it: `probe` at
   the label the connection moved from, while that move is not proved, is `error.SamePath` (before: it began a look
   there, which was at the label of the path in use once the move failed or was abandoned). A look no longer makes the
