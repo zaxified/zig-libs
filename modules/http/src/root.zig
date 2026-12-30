@@ -698,6 +698,7 @@ test {
     _ = @import("own_answers_test.zig");
     _ = @import("tls_listener.zig");
     _ = @import("tls_threads_test.zig");
+    _ = @import("upgrade_tls_test.zig");
     _ = @import("h2_send_test.zig");
     _ = @import("h2_server_clock_test.zig");
     _ = @import("flush_live_test.zig");

@@ -3306,11 +3306,20 @@ const Conn = struct {
         return n;
     }
 
-    /// Only a body goes this way, and only once: counted as sent, come what may.
+    /// Only a body goes this way. A transport that takes no files says so before
+    /// it writes (`error.Unimplemented`, what std's sockets answer today): the
+    /// caller then reads the file and drains, and that write is the one that
+    /// counts. Any other end counts as sent: a failure in the middle may have
+    /// left octets on the wire, and what a transport that takes files did with
+    /// the buffered head when the file had no more to give is not known here.
     fn watchedSendFile(io_w: *std.Io.Writer, file: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
         const conn = ofWriter(io_w);
+        const n = conn.sw_vtable.sendFile(io_w, file, limit) catch |err| {
+            if (err != error.Unimplemented) conn.sendSeen();
+            return err;
+        };
         conn.sendSeen();
-        return conn.sw_vtable.sendFile(io_w, file, limit);
+        return n;
     }
 
     fn ofWriter(io_w: *std.Io.Writer) *Conn {
@@ -15541,6 +15550,8 @@ const MdAgain = struct {
     after_eof: bool = false,
     stop: std.atomic.Value(u32) = .init(0),
     accepted: std.atomic.Value(u32) = .init(0),
+    /// `second` is on its way.
+    said: std.atomic.Value(u32) = .init(0),
     got: [32]u8 = @splat(0),
 
     fn run(p: *MdAgain) void {
@@ -15567,6 +15578,7 @@ const MdAgain = struct {
             if (asked != p.after_eof) {
                 try sw.interface.writeAll(p.second);
                 try sw.interface.flush();
+                p.said.store(1, .release);
                 if (asked) _ = sr.interface.discardRemaining() catch {};
                 return;
             }
@@ -15639,6 +15651,79 @@ test "pooled connection: an answer to a request of which nothing left is not its
     try up.writer().writeAll("abc");
     try up.conn.stream.shutdown(rig.threaded.io(), .send);
     try testing.expectError(error.WriteFailed, up.finish());
+}
+
+/// A transport that fails in the middle of a file: some of it may have left.
+fn mdFileFails(_: *std.Io.Writer, _: *std.Io.File.Reader, _: std.Io.Limit) std.Io.Writer.FileError!usize {
+    return error.WriteFailed;
+}
+
+/// A transport that takes a file itself, and what was buffered ahead of it.
+fn mdFileTaken(w: *std.Io.Writer, file: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+    var sink: [64]u8 = undefined;
+    const n = try file.interface.readSliceShort(limit.slice(&sink));
+    if (n == 0) return error.EndOfStream;
+    w.end = 0;
+    return n;
+}
+
+test "pooled connection: a file counts as sent when the transport took or lost some of it, not when it refused files" {
+    const Way = enum { refused, lost, taken };
+    for ([_]Way{ .refused, .lost, .taken }) |way| {
+        errdefer std.debug.print("way {t}\n", .{way});
+        var rig: MdAgainRig = undefined;
+        try rig.start(md_408, true);
+        defer rig.stop();
+        const io = rig.threaded.io();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "abc" });
+        var file = try tmp.dir.openFile(io, "f", .{});
+        defer file.close(io);
+        var rbuf: [16]u8 = undefined;
+        var fr = file.reader(io, &rbuf);
+
+        var up = try rig.client.requestStreaming(.post, rig.url, .{}, 3);
+        // Until `finish` has it: a peer that waits for the connection's end gets it.
+        var open = true;
+        defer if (open) up.abort();
+        // The head waits in the buffer for the body: nothing left yet.
+        try testing.expect(up.conn.nothing_sent);
+        // std's sockets take no files (`netWriteFile` answers `Unimplemented`);
+        // the other two ways stand in for a transport that does.
+        var other = up.conn.sw_vtable.*;
+        other.sendFile = if (way == .lost) mdFileFails else mdFileTaken;
+        if (way != .refused) up.conn.sw_vtable = &other;
+        if (way != .taken) {
+            // The server answers 408 to nothing, and no write gets through any more.
+            try up.conn.stream.shutdown(io, .send);
+            try testing.expect(awaitPeerFlag(io, &rig.peer.said, 10_000));
+        }
+        const sent = up.writer().sendFileAll(&fr, .unlimited);
+        switch (way) {
+            // Read into the buffer instead, and the write of that fails with
+            // nothing gone: the 408 that lies there answers something else.
+            .refused => {
+                try testing.expectEqual(@as(usize, 3), try sent);
+                try testing.expect(up.conn.nothing_sent);
+                open = false;
+                try testing.expectError(error.WriteFailed, up.finish());
+            },
+            // Who knows how much of it left: what the server said is looked at.
+            .lost => {
+                try testing.expectError(error.WriteFailed, sent);
+                try testing.expect(!up.conn.nothing_sent);
+                open = false;
+                var res = try up.finish();
+                defer res.deinit();
+                try testing.expectEqual(408, res.status);
+            },
+            .taken => {
+                try testing.expectEqual(@as(usize, 3), try sent);
+                try testing.expect(!up.conn.nothing_sent);
+            },
+        }
+    }
 }
 
 /// A jar that ends its connection's sending half while the head is written,

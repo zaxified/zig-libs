@@ -397,10 +397,84 @@ test "h2 over TLS: a client that writes before it reads is read, while a respons
     }
 }
 
+/// Whether the handlers below say that they have two tasks (`Upgraded.share`).
+var two_tasks = false;
+
+/// Upgraded, then one thread writes without end while the handler's own takes
+/// what comes.
+fn floodAndTake(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.upgrade("websocket");
+    const up = req.upgraded(rw).?;
+    if (two_tasks) try up.share();
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(w: *std.Io.Writer) void {
+            const part: [16 * 1024]u8 = @splat('b');
+            while (true) {
+                w.writeAll(&part) catch return;
+                w.flush() catch return;
+                _ = written.fetchAdd(part.len, .release);
+            }
+        }
+    }.run, .{up.writer});
+    defer writer.join();
+    // A write that waits for a client that is gone ends with the socket.
+    defer up.shutdown();
+    while (true) {
+        const got = up.reader.peekGreedy(1) catch return;
+        _ = taken.fetchAdd(got.len, .release);
+        up.reader.toss(got.len);
+    }
+}
+
+test "upgrade over https and HTTP/1.1: a handler that said it has two tasks reads a client that writes before it reads, while its write waits" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    written.store(0, .release);
+    taken.store(0, .release);
+    two_tasks = true;
+    defer two_tasks = false;
+    var r: Rig = undefined;
+    try r.start(.{ .handler = floodAndTake, .write_timeout_ms = 60_000, .read_timeout_ms = 0, .request_timeout_ms = 0, .idle_timeout_ms = 0 });
+    defer r.stop();
+    const io = r.threaded.io();
+    var client = Client.init(io, testing.allocator, .{ .tls = .{ .verify = .insecure_no_verify } });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{r.server.boundAddress().getPort()});
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expectEqual(101, res.status);
+    const up = res.upgraded().?;
+    // Nothing is read here: the server's write comes to a stand, and has
+    // stood for 400 ms before it is believed (a writer that only was not
+    // scheduled for a while would make the test pass without `share`).
+    var before: usize = 0;
+    var still: u32 = 0;
+    var rounds: u32 = 0;
+    while (still < 10) : (rounds += 1) {
+        // A handler that failed before its first write never gets there.
+        if (rounds > 750) return error.ServerNeverWrote;
+        try io.sleep(.fromMilliseconds(40), .awake);
+        const now = written.load(.acquire);
+        still = if (now != 0 and now == before) still + 1 else 0;
+        before = now;
+    }
+    // Little enough to leave without the server's help, so the wait below is
+    // for the server alone.
+    const part: [64 * 1024]u8 = @splat('t');
+    try up.writer().writeAll(&part);
+    try up.flush();
+    var waited: u32 = 0;
+    while (taken.load(.acquire) != part.len) : (waited += 5) {
+        if (waited > 30_000) return error.ServerStoppedReading;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
 /// Upgraded, then one thread writes `echoed` octets while another reads as many.
 fn duplex(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
     try rw.upgrade("websocket");
     const up = req.upgraded(rw).?;
+    if (two_tasks) try up.share();
     const writer = try std.Thread.spawn(.{}, struct {
         fn run(w: *std.Io.Writer) void {
             var at: usize = 0;
@@ -429,6 +503,16 @@ fn duplex(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
 
 test "upgrade over https and HTTP/1.1: the handler reads on one thread and writes on another, and every octet is in its place" {
     if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    // The same whether or not the handler said that it has two tasks.
+    for ([_]bool{ false, true }) |said| {
+        errdefer std.debug.print("two tasks said: {}\n", .{said});
+        two_tasks = said;
+        defer two_tasks = false;
+        try duplexOnce();
+    }
+}
+
+fn duplexOnce() !void {
     taken.store(0, .release);
     var r: Rig = undefined;
     try r.start(.{ .handler = duplex });

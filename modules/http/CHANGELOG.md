@@ -5,6 +5,30 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDITIVE** (server, a tunnel over HTTP/1.1 and TLS): `Server.Upgraded.share()`. A handler that reads
+  on one task and writes on another calls it before it starts the second, and a write that waits for the client no
+  longer stops the reads. Without it the two took turns at the connection's lock, which a write holds while it waits, so
+  a client that wrote and read nothing meanwhile was not read and both sides stood. It costs a copy of what is written
+  and up to about 80 KiB that stay with the connection, as HTTP/2 with a dispatcher has had; without the call nothing
+  changes. Nothing to do without TLS or after an extended CONNECT.
+
+- **2026-12-30** — **FIXED** (HTTP/2 server, and the framer both sides use): credit for a client whose WINDOW_UPDATE
+  found no memory was lost. The window was raised and the debt forgotten, the frame never written: the client's upload
+  stood until a clock ended the stream. `h2.Connection.sendWindowUpdate` now takes the frame's room before it counts
+  anything, and the server keeps what it could not give and offers it again before its task waits for the client, and
+  with a dispatcher whenever a handler lets go of the session's lock (it is then sent by that handler). The client's
+  side still forgets such credit (backlog).
+
+- **2026-12-30** — **FIXED** (client, HTTP/1.1 without TLS): a streamed upload of a declared length on a pooled
+  connection whose first write is a file (`Upload.writer().sendFileAll`) and fails with nothing gone no longer takes a
+  response that lay on the connection for its answer. A chunked upload and one over TLS never hand a file to the
+  connection, and were not affected. The server's 408 to an idle connection is the usual one; `finish` now fails with `error.WriteFailed`, as
+  it does when the first write is of octets. A file counted as sent the moment it was handed to the transport, and
+  std's sockets refuse files before they write (`netWriteFile` is unimplemented in 0.17.1); it now counts when the
+  transport took it or failed in the middle. Found by a mutation survivor of 2026-12-28 that was right where the line
+  was not. Tests for the other three open survivors (the size of a DATA piece beside a send, a new HTTP/2 connection
+  that ends before its SETTINGS, an upgrade made again over TLS): no change of behaviour.
+
 - **2026-12-30** — **ADDITIVE** (HTTP/2 server, and the multiplexer HTTP/3 shares): the limits of a request's body for one
   route. `h2_server.Options.body_limits` (`Server.Options.h2_body_limits`) is asked once for a request that may bring a
   body, with the decoded fields, and answers `BodyLimits{ timeout, rate, max_bytes }`: values for that request in place

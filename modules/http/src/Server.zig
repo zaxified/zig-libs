@@ -1976,6 +1976,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         };
         app_in = &t.app_in.reader;
         app_out = &t.app_out.writer;
+        control.tls = t;
         tls_h2 = if (alpn) |p| std.mem.eql(u8, p, http.alpn_h2) else false;
         if (comptime tls_enabled) if (tls_h2 and o.h2_dispatcher != null) t.share();
     }
@@ -2636,6 +2637,9 @@ pub const ConnControl = struct {
     /// open. Set by the session, and cleared before it ends. Read by the
     /// connection's own task.
     probe: ?Probe = null,
+    /// The connection's TLS session, once its handshake is through
+    /// (`Upgraded.share`).
+    tls: ?*TlsSession = null,
     node: std.DoublyLinkedList.Node = .{},
 
     pub const Probe = struct {
@@ -3826,6 +3830,27 @@ pub const Upgraded = struct {
         }
         const c = u.control orelse return;
         c.stream.shutdown(c.server.io, .both) catch {};
+    }
+
+    /// The handler says that one task reads while another writes. Call it
+    /// before the second task exists; what was written so far is flushed.
+    ///
+    /// Over TLS the two take turns at the connection's lock, and without this
+    /// a write holds it while it waits for the client: a client that writes and
+    /// reads nothing meanwhile is not read either, and both sides stand. After
+    /// it a write that waits no longer stops the reads
+    /// (`tls_listener.Session.share`), for a copy of what is written and up to
+    /// about 80 KiB that stay with the connection, which a tunnel of one task
+    /// need not pay. Without TLS, after an extended CONNECT (HTTP/2 has its
+    /// own turns) and the second time it does nothing.
+    pub fn share(u: Upgraded) Writer.Error!void {
+        if (comptime !tls_enabled) return;
+        if (u.sink != null) return;
+        const c = u.control orelse return;
+        const t = c.tls orelse return;
+        if (t.raw != null) return;
+        try u.writer.flush();
+        t.share();
     }
 };
 
