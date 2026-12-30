@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (631/668, 37 eq) · src 87be973579073749
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (687/728, 41 eq) · src 468045d9d88b7035
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -541,6 +541,28 @@ Equivalent: the wildcard flag of the other socket (a connection that has heard n
 address), the entry's `client` (`quic` refuses a server's connection itself). Unobservable: an empty receive not
 taken as idle (the worker turns for at most 10 ms; a clock the test moves would show it). *Not tested:* more than
 64 reports at once (the bound of eight reads), `takeErrors` failing, and `initSockets` with the option.
+
+**Mutation 2026-12-30, delta of the sockets that are kept** (`Options.kept_sockets`: the changed lines of `worker.zig`
+and `group.zig`; 60 mutants, ReleaseSafe): 56 killed, 4 equivalent, none open. The first run left 28, and its
+baseline showed a test that counted descriptors from another thread than the worker's, now counted there. The tests
+of `move_test.zig` run the worker on a thread and see what a connection sees; what was left is about single turns,
+and `kept_sockets_test.zig` has it, with the groups driven a turn at a time: two kept sockets, each with a place of
+its own, read in its turn, and the way out of who is there (the server knows each connection by its own address);
+the kept sockets read before the others every other time, a batch of one not written over by the next receive, and
+one with nothing to read not ending the look at the others; a batch of one that stays when the socket before a move
+goes in that turn; the epoll instance, which has a kept socket while the worker sleeps and not while it is deaf; an
+ICMP report taken when the socket is read; a receive that fails for want of memory (`udpio`'s seam), after which the
+socket stays, the report is taken and nothing is read for 10 ms; a full one, where the batch is lost and nothing
+waits; a caller's socket that is one of them, refused; one that breaks while its connection may move, which goes on
+from the current socket at once; one whose connection moves on, kept until that is proved elsewhere, its place free
+for the next; what was received from one and not looked at, lost with it; on a wildcard, the answer to what the
+server asks at the address a connection left, from that socket; and at a worker that takes clients, a new client at
+the listener after a read from a kept socket, and a client that came to a wildcard socket which is kept, answered
+from the address it asked. *Equivalent, cost only (3):* whether `arrivals` fetches once more in the turn that took
+a batch (twice), and the look at the kept sockets after an empty receive at the others: the next turn, or the sleep
+that the readable socket ends at once, comes to them. *Equivalent (1):* `got_left` cleared by a move; it names a slot
+that is kept, so the next fetch clears it before anything reads it. *Not tested:* a kept socket whose receive says
+the network is down (the same arm as want of memory).
 
 ## Anchoring
 

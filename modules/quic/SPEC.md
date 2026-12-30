@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3157/3284, 127 eq) · src 3a458568bb82dfc9
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (3255/3391, 136 eq) · src 58fd1613efc75896
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1494,6 +1494,29 @@ address; a server that has heard nothing refuses `peerUnreachable`; `qlog` tells
 - *Without a mutant:* the plumbing of the options in `init`, the body of `Validated.proved`, `bucketsFor`, the `+% 1`
   of `live`, the count of clients with a token that proved nothing, the CUBIC `epoch` saved for an undo, and what the
   runs' reports call cost only (`gone.len != 0`, the guard at `maxInt(u32)`).
+
+**Mutation 2026-12-30, delta of a look before a move and of `expectAnswer` (107 mutants: `Connection.probe`, the
+answers that come late, a move to where it looked, connection IDs retired or missing under a look, `expectAnswer`
+answered by an acknowledgement):** 98 killed, 9 equivalent or unobservable, 0 open. 27 survived the suite. One was a
+defect: `probe` took the label the connection had moved from, and when that move failed or was abandoned the look was
+at the label of the path in use (now `error.SamePath`, with a mutant and a test of its own; the guard that had
+covered this order went with it). 13 got a test: the late answer of a look that left no path behind; an answer that comes when the next question is due; an
+answered look that is moved to keeps what is remembered of the one before; a move to where it asked and on gives the
+look's connection ID up; a question at a third label is not the look's; a proved label asked again keeps its ID; the
+back-off of the questions; the look's timer beside a move's; the server's choice of the client's ID at the look's
+label says nothing of the path in use; and `expectAnswer` asked twice, at a time after the connection's own, in
+`probe` likewise, and with longer than the idle timeout. Five went with their lines: the guard above, a check for a
+server without connection IDs that the next line repeats, and three bumps of `paths_changed` (a look changes none of
+the endpoint's reset tokens).
+- *Equivalent (8):* of a client's side paths only the look's is ever asked, and a server has none (3 mutants); a look
+  that was asked and has no answer always has its end set; `again_at` is read only while the end is set; asking a
+  proved label again has nothing to clear; a client has two side paths at the most, so the turn-taking of free slots
+  never meets a look; `proved` is false already when a look is removed while it asks.
+- *Unobservable (1):* `>` for `>=` in the room for a question after an answer. The expression is older and only got
+  a name here; at the default factor a datagram to a side path has 72 octets at the least, so an exact fit needs a
+  factor below 3 on a server's path before.
+- *Without a mutant:* `freeIfEmpty` after a look is given up or fails; the initialisers of the new slot beside
+  `validated` and `ask`; the early return of `answered`.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
