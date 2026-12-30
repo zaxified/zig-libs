@@ -212,6 +212,11 @@ pub const Exchange = struct {
     /// Received and not taken, and to be sent.
     datagrams_in: datagram.Queue = .{},
     datagrams_out: datagram.Queue = .{},
+    /// The caller found `datagrams_out` full and waits for room (`Datagrams.sendBy`).
+    datagrams_full: bool = false,
+    /// The caller's, while it listens (`Datagrams.listen`): the owner tells it what comes, and `datagrams_in` stays
+    /// empty.
+    datagrams_listener: ?datagram.Listener = null,
     /// Those the caller has not taken yet. All of them came before `head`.
     interims: std.ArrayList(HeaderList) = .empty,
     down: Ring = .{},
@@ -441,7 +446,20 @@ pub const Exchange = struct {
         return .{ .ctx = x, .id = 0, .table = &datagram_table };
     }
 
-    const datagram_table: datagram.Datagrams.Table = .{ .maxSize = datagramSize, .send = datagramSend, .receive = datagramReceive };
+    const datagram_table: datagram.Datagrams.Table = .{ .maxSize = datagramSize, .send = datagramSend, .receive = datagramReceive, .listen = datagramListen };
+
+    /// Under the lock from the first call to the last line, and the owner calls a listener under it too: what was
+    /// queued is told first, and for null no call is under way when this returns.
+    fn datagramListen(ctx: *anyopaque, _: u62, listener: ?datagram.Listener) void {
+        const x: *Exchange = @ptrCast(@alignCast(ctx));
+        x.acquire();
+        defer x.release();
+        if (listener) |l| while (x.datagrams_in.take()) |item| {
+            l.call(l.ctx, item);
+            datagram.Queue.free(x.gpa, item);
+        };
+        x.datagrams_listener = listener;
+    }
 
     fn datagramSize(ctx: *anyopaque, _: u62) ?usize {
         const x: *Exchange = @ptrCast(@alignCast(ctx));
@@ -450,29 +468,47 @@ pub const Exchange = struct {
         return if (x.datagram_max) |most| @min(most, x.datagrams.?.octets) else null;
     }
 
-    fn datagramSend(ctx: *anyopaque, _: u62, bytes: []const u8) datagram.SendError!void {
+    fn datagramSend(ctx: *anyopaque, _: u62, bytes: []const u8, wait: datagram.Wait) (datagram.SendError || datagram.SendByError)!void {
         const x: *Exchange = @ptrCast(@alignCast(ctx));
         x.acquire();
         defer x.release();
-        if (x.failure != null or x.box == null or x.quit or x.up_end or x.up_closed) return error.Closed;
-        const most = x.datagram_max orelse return error.Unsupported;
-        if (bytes.len > most or bytes.len > x.datagrams.?.octets) return error.TooLarge;
-        x.datagrams_out.push(x.gpa, x.datagrams.?, bytes) catch |err| return switch (err) {
-            error.Full => error.QueueFull,
-            error.OutOfMemory => error.OutOfMemory,
-        };
+        const until = x.datagramUntil(wait);
+        while (true) {
+            if (x.failure != null or x.box == null or x.quit or x.up_end or x.up_closed) return error.Closed;
+            const most = x.datagram_max orelse return error.Unsupported;
+            if (bytes.len > most or bytes.len > x.datagrams.?.octets) return error.TooLarge;
+            if (x.datagrams_out.push(x.gpa, x.datagrams.?, bytes)) |_| break else |err| switch (err) {
+                error.Full => {},
+                error.OutOfMemory => return error.OutOfMemory,
+            }
+            if (wait == .none) return error.QueueFull;
+            if (passed(x.io, until)) return error.Timeout;
+            // The owner rings when it has taken one out.
+            x.datagrams_full = true;
+            try x.park(until);
+        }
         x.poke();
     }
 
-    fn datagramReceive(ctx: *anyopaque, _: u62, buf: []u8, wait: bool) datagram.ReceiveError!?[]u8 {
+    fn datagramUntil(x: *const Exchange, wait: datagram.Wait) ?Io.Timestamp {
+        return switch (wait) {
+            // `after` reads 0 as no end; a wait of nothing ends at once.
+            .ms => |ms| after(x.io, ms) orelse Io.Clock.awake.now(x.io),
+            .none, .forever => null,
+        };
+    }
+
+    fn datagramReceive(ctx: *anyopaque, _: u62, buf: []u8, wait: datagram.Wait) datagram.ReceiveByError!?[]u8 {
         const x: *Exchange = @ptrCast(@alignCast(ctx));
         x.acquire();
         defer x.release();
+        const until = x.datagramUntil(wait);
         while (true) {
             if (try x.datagrams_in.read(x.gpa, buf)) |bytes| return bytes;
             if (x.failure != null) return error.Closed;
-            if (x.down_end or !wait) return null;
-            try x.park(null);
+            if (x.down_end or wait == .none) return null;
+            if (passed(x.io, until)) return error.Timeout;
+            try x.park(until);
         }
     }
 
@@ -673,4 +709,60 @@ test "datagrams go until the request has its end, and what came before the end o
     try testing.expectEqual(null, try d.receive(&buf));
     x.box = null;
     try testing.expectError(error.Closed, d.send("late"));
+}
+
+/// What the owner does a while later: a datagram has come, or the response has ended.
+fn laterAtOwner(x: *Exchange, what: enum { datagram, end }) void {
+    std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    x.acquire();
+    defer x.release();
+    switch (what) {
+        .datagram => x.datagrams_in.pushDropping(x.gpa, x.datagrams.?, "came", 0),
+        .end => x.down_end = true,
+    }
+    x.ring();
+}
+
+test "a caller's waits with a time: Timeout when nothing came or no room was made, and at once without a time to wait" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var box: Mailbox = .{ .io = testing.io, .ctx = undefined, .nudge = struct {
+        fn nothing(_: *anyopaque) void {}
+    }.nothing };
+    const x = try gpa.create(Exchange);
+    x.* = .{ .gpa = gpa, .io = testing.io, .refs = .init(1), .box = &box, .datagrams = .{ .queue = 1 }, .datagram_max = 100 };
+    defer x.unref();
+    const d = x.datagramHandle().?;
+    var buf: [16]u8 = undefined;
+
+    // Nothing is there. Without a time it is said at once, and no flag asks the owner for anything.
+    try testing.expectError(error.Timeout, d.receiveBy(&buf, 0));
+    var began = Io.Clock.awake.now(testing.io).nanoseconds;
+    try testing.expectError(error.Timeout, d.receiveBy(&buf, 30));
+    try testing.expect(Io.Clock.awake.now(testing.io).nanoseconds - began >= 30 * std.time.ns_per_ms);
+    // One that comes while the caller waits is read, long before the minute is over.
+    var owner = try std.Thread.spawn(.{}, laterAtOwner, .{ x, .datagram });
+    try testing.expectEqualStrings("came", (try d.receiveBy(&buf, 60_000)).?);
+    owner.join();
+    // The end of the response is no Timeout: none will come.
+    owner = try std.Thread.spawn(.{}, laterAtOwner, .{ x, .end });
+    try testing.expectEqual(null, try d.receiveBy(&buf, 60_000));
+    owner.join();
+
+    // A queue of one that is full.
+    try d.send("1st");
+    try testing.expectError(error.QueueFull, d.send("2nd"));
+    try testing.expectError(error.Timeout, d.sendBy("2nd", 0));
+    try testing.expect(!x.datagrams_full);
+    began = Io.Clock.awake.now(testing.io).nanoseconds;
+    try testing.expectError(error.Timeout, d.sendBy("2nd", 30));
+    try testing.expect(Io.Clock.awake.now(testing.io).nanoseconds - began >= 30 * std.time.ns_per_ms);
+    // The owner is asked to say when it has taken one out.
+    try testing.expect(x.datagrams_full);
+    try testing.expectEqual(1, x.datagrams_out.len());
+    // What a wait cannot mend is said before any wait.
+    const long: [101]u8 = @splat('x');
+    try testing.expectError(error.TooLarge, d.sendBy(&long, 60_000));
+    x.up_end = true;
+    try testing.expectError(error.Closed, d.sendBy("2nd", 60_000));
 }

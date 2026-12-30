@@ -740,8 +740,10 @@ pub fn Pool(comptime E: type) type {
                     x.acquire();
                     defer x.release();
                     if (x.datagrams) |o| {
-                        x.datagrams_in.pushDropping(p.gpa, o, d.payload, 0);
-                        x.ring();
+                        if (x.datagrams_listener) |l| l.call(l.ctx, d.payload) else {
+                            x.datagrams_in.pushDropping(p.gpa, o, d.payload, 0);
+                            x.ring();
+                        }
                     }
                 },
                 .can_request => pl.full = false,
@@ -902,6 +904,10 @@ pub fn Pool(comptime E: type) type {
                         break;
                     };
                     datagram.Queue.free(p.gpa, item);
+                    if (x.datagrams_full) {
+                        x.datagrams_full = false;
+                        x.ring();
+                    }
                 }
             }
             while (!x.up_done) {

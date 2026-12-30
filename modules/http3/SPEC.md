@@ -47,7 +47,7 @@ the project's public reputation, not read or measured.
 | admission by client address, a certificate chosen for each client, bound for one address: `Options.admission` | done |
 | who is on the connection, for a handler: server name, client certificate (quic-go `r.TLS`): `Server.peerOf` | done |
 | qlog: `quic.Config.qlog` is there, `Options` do not reach it | missing here, nobody would who has a capture and the key log (S, both) |
-| HTTP datagrams (RFC 9297), bound to a request of extended CONNECT: `Server.datagrams`, `Client.datagrams`; capsules over the stream (`http3.capsule`) | done, opt-in |
+| HTTP datagrams (RFC 9297), bound to a request of extended CONNECT: `Server.datagrams`, `Client.datagrams` (waits with a time, a listener, a short wait for one that is ahead of its request); capsules over the stream (`http3.capsule`) | done, opt-in |
 | keys for stateless reset and address tokens from outside (nginx `quic_host_key`, quic-go `StatelessResetKey`) | done: `Options.host_key`, one secret from which both keys are derived (HKDF-SHA256, a label each); a rotation keeps no previous key, and there is no stack probe of the derivation |
 | what the server counts (quic-go has it per connection) | done: `Server.stats().transport` sums over the workers packets, octets, losses, handshakes begun, done and refused, Retry and reset packets, tokens and datagrams the kernel dropped, closed connections included. No round trip time: it is one connection's |
 | figures of one connection for the handler of a request (quinn `Connection::stats`, ngtcp2 `ngtcp2_conn_info`) | done: `Server.connectionInfo` (round trip, window, octets in flight, datagram size, counters); the handler waits for one turn of the worker, who alone reads the connection. The client has sums, `Client.stats().transport`, and no call for one response: a response read to its end has left its connection, so its figures would have to be copied for every request |
@@ -131,9 +131,16 @@ without a copy is in the backlog.
 **HTTP datagrams** (RFC 9297; `session.Limits.datagrams`, a transport with `caps.datagrams`). A datagram is the quarter
 stream id and the payload; `sendDatagram` needs the peer's SETTINGS_H3_DATAGRAM and, at a server, the head of the
 response sent. What arrives is checked as section 2.1 says: too short or a quarter id above 2^60-1 closes with
-H3_DATAGRAM_ERROR, a stream the peer may not open with H3_ID_ERROR; for a stream that is over, or not there yet, it is
+H3_DATAGRAM_ERROR, a stream the peer may not open with H3_ID_ERROR; for a stream that is over it is
 dropped; for a request that gives datagrams no meaning (any but an extended CONNECT other than a WebSocket, or a CONNECT
-refused) the stream ends with H3_DATAGRAM_ERROR. A request has one queue each way (`datagram.Options`: 32 datagrams and
+refused) the stream ends with H3_DATAGRAM_ERROR. **One that is ahead of its request** (a server's: the stream is not
+open yet, or its head is not read, because another packet carried the datagram or the head's was lost) is kept by the
+session, as section 2.1 allows: `Limits.datagrams_ahead` (`session.Ahead`: 4 datagrams and 16 KiB for the whole
+connection, half a second each; `datagram.Options.ahead` and `ahead_wait_ms` at a `Server`, 0 keeps none). When the
+head is read they are told in the order they came, before any that came behind them; one over the bound pushes the
+oldest out, one that waited too long goes (seen when the owner next asks for events), and one whose request turns out
+to take no datagrams ends that request with H3_DATAGRAM_ERROR like any other. A client keeps none ahead: it opened the
+stream, and what comes before the 2xx waits in the request's queue like what comes after. A request has one queue each way (`datagram.Options`: 32 datagrams and
 64 KiB): a full one refuses what is sent (`QueueFull`) and drops the oldest of what is received, so a slow reader has the
 newest. What a server holds received and unread is bounded for the connection too (`connection_octets`, 1 MiB, the
 oldest of the connection go), and a request no handler has begun keeps 4. A client has no bound beside its requests'
@@ -142,6 +149,19 @@ before `.end`, a server sends queued datagrams before its FIN (what the transpor
 after a reset what was not told may be dropped. A request killed for a stray datagram counts in `limits.resets`. `Server` and `Client` offer QUIC datagrams and say the setting only with `Options.datagrams`; without it
 nothing is allocated and nothing changes on the wire. `capsule` reads and writes the capsule protocol (section 3) over a
 tunnel's stream, for a peer or a path without datagrams; the module does not choose between the two.
+
+*The handle* (`datagram.Datagrams`, the same at a handler and at a client's caller) has three ways to take and two to
+send. `receive` waits, `tryReceive` does not, `receiveBy(buf, ms)` waits so long and says `Timeout`, after which the
+request goes on. `send` says `QueueFull` at a full queue; `sendBy(bytes, ms)` waits there for room, which the owner of
+the connection makes as fast as the transport takes datagrams (it wakes the sender when it has taken one out of a
+queue somebody found full), and says `Timeout`. The waits are `http.mux.Gate.waitUntil` at a server and the
+exchange's own at a client. `listen(listener)` turns the receiving queue off: what waits there is told inside the call,
+in order, and each datagram after it is given to the listener by the task that drives the connection, **with the
+connection's lock held** (a server's gate, a client's exchange), so that no thread of the caller's stands between a
+datagram and where it goes (a UDP socket, a queue of the caller's own). The listener may call nothing of the handle, the
+request or the connection. `listen(null)` gives the queue back, and when it returns no call is under way. Not
+covered: while the owner has a datagram out of a full sending queue and in its hand, one more fits than the bound says;
+and a tunnel cannot outlive its handler (see the backlog), so a handler that listens still has to stay.
 
 **Errors.** A broken rule of the connection closes it with the RFC's code (`closed` with `code`); a malformed message,
 a wrong `content-length`, a request that ends early or a time that ran out reset that stream only (`failed`). Calls of
@@ -287,7 +307,7 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
 | … by a running handler that takes nothing and holds back less than `max_unread`, over a transport with `per_stream_backpressure` | **not covered** | if that shuts the window all streams share, bodies of the others wait until the handler reads or returns: see below |
 | … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
-| datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun | the oldest dropped |
+| datagrams nobody reads (`Options.datagrams`) | `queue` 32 and `octets` 64 KiB for a request, `connection_octets` 1 MiB for the connection; 4 of a request no handler has begun; `ahead` 4 (and 16 KiB) of a connection whose requests' heads are not read yet, `ahead_wait_ms` 500 each | the oldest dropped |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
 | a client that acknowledges no octet of any answer while some are out, whatever PINGs or other packets it sends or acknowledges | `write_timeout` 60 s, looked at 16 times in it (only with `caps.send_progress`) | connection closed, H3_EXCESSIVE_LOAD |
 | a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took, of the time in which the answer waited for the client | reset |
@@ -1096,7 +1116,12 @@ over TCP, as if it had not been early ("Sent or not").
 - `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig); last run 2026-12-28): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
   trailer, 200 requests at once, 0-RTT, 103 and trailers, a download given up, an event stream left, the same handler over
   all three protocols by `alt-svc`), ngtcp2's client with nghttp3 (three requests) and curl with quiche 0.22 (a GET, 1 MB
-  down, 1 MB up on one connection).
+  down, 1 MB up on one connection). 2026-12-31, the quic-go cases alone (zig-fast Debug), with the new `datagrams`: an
+  extended CONNECT whose first datagram leaves 50 ms before the request, so it waits here ahead of the head, then three
+  more (one empty, one of 1000 octets), each sent back by a handler; with `ahead = 0` the client does not get the
+  first one back. The same day `zig build interop-http3-client`, its twelve quic-go cases: `datagrams` there is
+  `Client.datagrams` against quic-go's server (`receiveBy` that times out, three echoes by `sendBy` and `receiveBy`,
+  one taken by `listen`).
 - `client_test`, `client_life_test`, `client_find_test`: `Client` behind `http.Client` over the loopback address, against
   `Server`, and against a server that does what no good one does (falls silent, rejects, resets, refuses streams, leaves);
   bodies larger than every window against slow readers and writers, 50 callers on one connection, cancels, time limits,
@@ -1414,7 +1439,19 @@ over a kernel's QUIC sockets has to answer these.
 - **A server over QUIC sockets of the kernel**, a second `Options.Engine`, when a kernel has them.
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it
   holds.
-- **Datagrams** (2026-12-26): `receive` takes no deadline; a detached response has none and there is no `on_datagram`;
-  one that comes before its request or before the 2xx is dropped (RFC 9297 would allow a short wait); no wait for room to send (`QueueFull` is the answer); no interoperability run against
-  another implementation; speed not measured.
+- **Datagrams** (2026-12-26; 2026-12-31: the waits with a time, `listen`, the wait ahead of a head and the run
+  against quic-go are done). What is left:
+  - **A tunnel that outlives its handler.** A detached response has no datagrams, and cannot have: `http.mux` ends
+    an upgraded stream when its handler returns (`serveJob` does not detach what was handed over), and answers 501 to
+    a 2xx of an extended CONNECT whose handler did not `upgrade`. So a tunnel costs a handler's thread for as long as it
+    lasts, also when a listener does all the work. Leaving a tunnel to the owner is a change in `http` first
+    (`ResponseWriter`, `mux.detachJob` and `stopReading`, the idle clocks, the same for HTTP/2), then `Detached` here
+    gets `datagrams()`.
+  - **One over the bound when sending:** while the owner has a datagram out of the queue and in its hand, a sender
+    finds room for one more than `queue` says. Harmless as a bound (one datagram), not what the option says.
+  - **The wait ahead of a head is a time, not a round trip**, as the session does not know the connection's; and it
+    ends when the owner next asks for events, not by a timer of its own.
+  - Speed not measured. The interoperability run has one peer (quic-go v0.60.0, both directions,
+    `tools/interop.zig` and `tools/interop_client.zig`, case `datagrams`); the other peers of these tools were not
+    tried for datagrams.
 - Server push: not asked for, and nghttp3 has none.

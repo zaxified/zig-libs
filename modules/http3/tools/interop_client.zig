@@ -35,7 +35,7 @@ const Case = struct {
     /// Asks over TCP first, as somebody who knows nothing of the server.
     discover: bool = false,
     early: bool = false,
-    peer: enum { go, go_tcp_only, ngtcp2, nginx, caddy } = .go,
+    peer: enum { go, go_tcp_only, go_datagrams, ngtcp2, nginx, caddy } = .go,
 };
 
 const cases = [_]Case{
@@ -50,6 +50,7 @@ const cases = [_]Case{
     .{ .name = "goaway", .run = goaway },
     .{ .name = "discover", .run = discover, .discover = true },
     .{ .name = "fallback", .run = fallback, .discover = true, .peer = .go_tcp_only },
+    .{ .name = "datagrams", .run = datagrams, .peer = .go_datagrams },
     .{ .name = "ngtcp2", .run = files, .peer = .ngtcp2 },
     .{ .name = "nginx", .run = files, .peer = .nginx },
     .{ .name = "caddy", .run = files, .peer = .caddy },
@@ -208,6 +209,54 @@ fn fallback(l: *Lab) !void {
     if (s.fallbacks != 1 or s.connections_opened != 0) return error.WrongFacts;
 }
 
+/// What a listener was told last, and how many times.
+const Heard = struct {
+    count: std.atomic.Value(u32) = .init(0),
+    last: [16]u8 = undefined,
+    len: usize = 0,
+
+    fn call(ctx: ?*anyopaque, payload: []const u8) void {
+        const x: *Heard = @ptrCast(@alignCast(ctx.?));
+        x.len = @min(payload.len, x.last.len);
+        @memcpy(x.last[0..x.len], payload[0..x.len]);
+        _ = x.count.fetchAdd(1, .release);
+    }
+};
+
+/// An extended CONNECT with HTTP datagrams (RFC 9297): the handler there sends each one back. Taken with a wait
+/// that has a time, and by a listener.
+fn datagrams(l: *Lab) !void {
+    var res = try l.client.request(.get, try l.url("/chat"), .{ .upgrade = .{ .protocol = "chat" } });
+    defer res.deinit();
+    if (res.status != 200 or res.proto() != .http3) return error.AnswerDiffers;
+    var up = res.upgraded() orelse return error.NoTunnel;
+    if (!std.mem.eql(u8, try up.reader().take(5), "h3dg ")) return error.AnswerDiffers;
+    const d = l.h3.datagrams(&res) orelse return error.NoDatagrams;
+    var buf: [1500]u8 = undefined;
+    // Nothing was sent, so nothing comes back.
+    if (d.receiveBy(&buf, 30)) |_| return error.DatagramFromNowhere else |err| if (err != error.Timeout) return err;
+    var long: [1000]u8 = undefined;
+    for (&long, 0..) |*b, i| b.* = octet(i);
+    for ([_][]const u8{ "one", "", &long }) |m| {
+        try d.sendBy(m, 1_000);
+        const got = try d.receiveBy(&buf, 10_000) orelse return error.TunnelEnded;
+        if (!std.mem.eql(u8, got, m)) return error.DatagramDiffers;
+    }
+    var heard: Heard = .{};
+    d.listen(.{ .ctx = &heard, .call = Heard.call });
+    try d.sendBy("to a listener", 1_000);
+    const began = Io.Clock.awake.now(l.io);
+    while (heard.count.load(.acquire) == 0) {
+        if (began.durationTo(Io.Clock.awake.now(l.io)).toMilliseconds() > 10_000) return error.NeverHeard;
+        try l.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    d.listen(null);
+    if (heard.count.load(.acquire) != 1 or !std.mem.eql(u8, heard.last[0..heard.len], "to a listener")) return error.DatagramDiffers;
+    if (try d.tryReceive(&buf) != null) return error.DatagramFromNowhere;
+    if (!up.finish(10_000)) return error.NoEnd;
+    try l.connections(1);
+}
+
 /// Against a server of static files: `/large`, `/small`, and nothing else.
 fn files(l: *Lab) !void {
     try l.octets("/large", 3_000_000);
@@ -225,8 +274,8 @@ const Peer = struct {
 
     fn start(l: *Lab, c: *const Case) !Peer {
         const cwd = Io.Dir.cwd();
-        if (c.peer == .go or c.peer == .go_tcp_only) {
-            const all = [_][]const u8{ go_peer, "serve", dir ++ "/cert.pem", dir ++ "/key.pem", "tcp-only" };
+        if (c.peer == .go or c.peer == .go_tcp_only or c.peer == .go_datagrams) {
+            const all = [_][]const u8{ go_peer, "serve", dir ++ "/cert.pem", dir ++ "/key.pem", if (c.peer == .go_datagrams) "datagrams" else "tcp-only" };
             var child = try std.process.spawn(l.io, .{ .argv = all[0..if (c.peer == .go) 4 else 5], .stdin = .pipe, .stdout = .pipe });
             errdefer child.kill(l.io);
             var buf: [64]u8 = undefined;
@@ -296,7 +345,7 @@ const Peer = struct {
                 , .{port}) });
                 try argv.appendSlice(l.arena, &.{ caddy_image, "caddy", "run", "--config", "/work/Caddyfile", "--adapter", "caddyfile" });
             },
-            .go, .go_tcp_only => unreachable,
+            .go, .go_tcp_only, .go_datagrams => unreachable,
         }
         const child = try std.process.spawn(l.io, .{ .stdout = .ignore, .stderr = .ignore, .argv = argv.items });
         return .{ .child = child, .container = container };
@@ -325,6 +374,7 @@ fn run(l: *Lab, c: *const Case) !void {
         // The certificate was made a moment ago for this run.
         .tls = .{ .trust = .self_signed, .early_data = c.early },
         .connections = .{ .idle_ms = if (c.early) 300 else 30_000 },
+        .datagrams = if (c.peer == .go_datagrams) .{} else null,
         .discovery = .{ .fallback_ms = if (c.peer == .go_tcp_only) 100 else 5_000 },
     });
     defer l.h3.deinit();

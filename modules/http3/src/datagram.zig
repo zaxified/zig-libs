@@ -18,6 +18,11 @@ pub const Options = struct {
     /// Server: the most octets of datagrams received and not yet read, of all requests of one connection; over it
     /// the oldest of the connection go.
     connection_octets: u32 = 1 << 20,
+    /// Server: datagrams kept that came before the head of their request was read, of all requests of one
+    /// connection (RFC 9297 section 2.1; `session.Ahead`). 0: they are dropped.
+    ahead: u8 = 4,
+    /// How long such a one waits for the head, in milliseconds.
+    ahead_wait_ms: u32 = 500,
 };
 
 pub const SendError = error{
@@ -41,6 +46,33 @@ pub const ReceiveError = error{
     BufferTooSmall,
 };
 
+/// Of `Datagrams.sendBy`: `SendError` without `QueueFull`, which it waits out.
+pub const SendByError = error{
+    Closed,
+    Unsupported,
+    TooLarge,
+    OutOfMemory,
+    /// The queue was full for all of the time given.
+    Timeout,
+    /// The wait was canceled.
+    Canceled,
+};
+
+/// Of `Datagrams.receiveBy`.
+pub const ReceiveByError = ReceiveError || error{
+    /// None came in the time given.
+    Timeout,
+};
+
+/// How long a call waits: not at all, for as long as it takes, or so many milliseconds.
+pub const Wait = union(enum) { none, forever, ms: u32 };
+
+/// Who is told of each datagram as it comes (`Datagrams.listen`). `payload` is good until `call` returns.
+pub const Listener = struct {
+    ctx: ?*anyopaque,
+    call: *const fn (ctx: ?*anyopaque, payload: []const u8) void,
+};
+
 /// The datagrams of one request. A value: copy it, keep it as long as the request lives (in a handler, until it
 /// returns; at a client, until the response's `deinit`).
 pub const Datagrams = struct {
@@ -48,10 +80,13 @@ pub const Datagrams = struct {
     id: u62,
     table: *const Table,
 
+    /// What stands behind a handle. `send` waits only with `.ms`, and says `QueueFull` only without it; `receive`
+    /// says `Timeout` only with `.ms`.
     pub const Table = struct {
         maxSize: *const fn (ctx: *anyopaque, id: u62) ?usize,
-        send: *const fn (ctx: *anyopaque, id: u62, bytes: []const u8) SendError!void,
-        receive: *const fn (ctx: *anyopaque, id: u62, buf: []u8, wait: bool) ReceiveError!?[]u8,
+        send: *const fn (ctx: *anyopaque, id: u62, bytes: []const u8, wait: Wait) (SendError || SendByError)!void,
+        receive: *const fn (ctx: *anyopaque, id: u62, buf: []u8, wait: Wait) ReceiveByError!?[]u8,
+        listen: *const fn (ctx: *anyopaque, id: u62, listener: ?Listener) void,
     };
 
     /// The most `send` takes now, a hint: it follows the path. Null when none can be sent.
@@ -61,17 +96,59 @@ pub const Datagrams = struct {
 
     /// Copies `bytes`. It goes out when the connection has room for it, or never.
     pub fn send(d: Datagrams, bytes: []const u8) SendError!void {
-        return d.table.send(d.ctx, d.id, bytes);
+        return d.table.send(d.ctx, d.id, bytes, .none) catch |err| switch (err) {
+            error.Timeout, error.Canceled => unreachable, // it did not wait
+            else => |e| e,
+        };
+    }
+
+    /// `send` that waits for room in the queue of this request, `timeout_ms` at the most, where `send` says
+    /// `QueueFull`: for a sender that would rather be slowed down than lose what it sends. The queue empties as
+    /// fast as the connection takes datagrams, which is as fast as its congestion control lets them go. With 0 it
+    /// does not wait, and a full queue is `Timeout`.
+    pub fn sendBy(d: Datagrams, bytes: []const u8, timeout_ms: u32) SendByError!void {
+        return d.table.send(d.ctx, d.id, bytes, .{ .ms = timeout_ms }) catch |err| switch (err) {
+            error.QueueFull => unreachable, // it waited, and said `Timeout`
+            else => |e| e,
+        };
     }
 
     /// The oldest received, in `buf`; waits for one. Null: the peer ended its side of the request and none is left.
     pub fn receive(d: Datagrams, buf: []u8) ReceiveError!?[]u8 {
-        return d.table.receive(d.ctx, d.id, buf, true);
+        return d.table.receive(d.ctx, d.id, buf, .forever) catch |err| switch (err) {
+            error.Timeout => unreachable, // the wait has no end
+            else => |e| e,
+        };
+    }
+
+    /// `receive` that waits `timeout_ms` at the most: `error.Timeout` when none came, and the request goes on. For
+    /// a tunnel that has something else to do when its peer is silent (a keep-alive, an idle limit of its own).
+    pub fn receiveBy(d: Datagrams, buf: []u8, timeout_ms: u32) ReceiveByError!?[]u8 {
+        return d.table.receive(d.ctx, d.id, buf, .{ .ms = timeout_ms });
     }
 
     /// `receive` that does not wait: null when there is none now.
     pub fn tryReceive(d: Datagrams, buf: []u8) ReceiveError!?[]u8 {
-        return d.table.receive(d.ctx, d.id, buf, false);
+        return d.table.receive(d.ctx, d.id, buf, .none) catch |err| switch (err) {
+            error.Timeout => unreachable, // it did not wait
+            else => |e| e,
+        };
+    }
+
+    /// From now on every datagram that comes for this request is given to `listener` as it comes, in the order
+    /// of coming, and none is queued: nobody has to sit in `receive` for them. Those that are queued now are given
+    /// first, inside this call. Null ends it, and the queue is as before; when the call returns, no call of the
+    /// listener is under way and none will come.
+    ///
+    /// The listener runs on the task that drives the connection, **with the connection's lock held**: it has to
+    /// be quick and may call nothing of this handle, of the request or of its connection (a wait for the lock that
+    /// it holds never ends). Handing the payload to a socket or a queue of its own is what it is for. While one is
+    /// set `receive` gets nothing.
+    ///
+    /// Take it away before what its `ctx` points to goes: in a handler before it returns, at a client before the
+    /// response's `deinit`.
+    pub fn listen(d: Datagrams, listener: ?Listener) void {
+        d.table.listen(d.ctx, d.id, listener);
     }
 };
 

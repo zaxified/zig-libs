@@ -513,6 +513,10 @@ pub fn ServerConnection(comptime T: type) type {
         const Dgrams = struct {
             in: datagram.Queue = .{},
             out: datagram.Queue = .{},
+            /// A handler found `out` full and waits for room (`Datagrams.sendBy`): whoever takes one out says so.
+            full: bool = false,
+            /// The handler's, while it listens (`Datagrams.listen`): what comes is told, and `in` stays empty.
+            listener: ?datagram.Listener = null,
         };
 
         const Phase = enum { serving, announced, final, lingering, closing };
@@ -614,6 +618,11 @@ pub fn ServerConnection(comptime T: type) type {
             limits.body_timeout = 0;
             limits.connect_protocol = options.websocket or options.connect_protocols.len != 0;
             limits.datagrams = T.caps.datagrams and options.datagrams != null;
+            if (options.datagrams) |dg| limits.datagrams_ahead = .{
+                .count = dg.ahead,
+                .octets = @min(dg.octets, limits.datagrams_ahead.octets),
+                .wait = @as(u64, dg.ahead_wait_ms) * std.time.ns_per_ms,
+            };
             c.* = .{
                 .gpa = gpa,
                 .gate = .init(options.dispatcher),
@@ -808,6 +817,10 @@ pub fn ServerConnection(comptime T: type) type {
                     else => {},
                 };
                 datagram.Queue.free(c.gpa, item);
+                if (d.full) {
+                    d.full = false;
+                    c.gate.announce();
+                }
             }
             return true;
         }
@@ -837,6 +850,8 @@ pub fn ServerConnection(comptime T: type) type {
             const job = c.jobs.getPtr(id) orelse return;
             if (o.ended) return;
             const d = c.dgrams(o) orelse return;
+            // The handler listens: it has it now, in its order, and nothing is kept.
+            if (d.listener) |l| return l.call(l.ctx, bytes);
             var bounds = c.opts.datagrams.?;
             // Who knows when a handler comes for it: a few are kept until then.
             if (!job.dispatched) bounds.queue = @min(bounds.queue, waiting_datagrams);
@@ -949,7 +964,30 @@ pub fn ServerConnection(comptime T: type) type {
             .maxSize = datagramSize,
             .send = datagramSend,
             .receive = datagramReceive,
+            .listen = datagramListen,
         };
+
+        /// With the gate held from the first call to the last line: what was queued is told first, and nothing
+        /// that comes meanwhile gets in front of it. The owner calls a listener with the gate held too, so when
+        /// this returns for null no call is under way.
+        fn datagramListen(ptr: *anyopaque, id: u62, listener: ?datagram.Listener) void {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            const o = c.find(id) orelse return;
+            const l = listener orelse {
+                if (o.dg) |d| d.listener = null;
+                return;
+            };
+            // Without memory for the record there is no queue either: what comes is lost, as it would be.
+            const d = c.dgrams(o) orelse return;
+            while (d.in.take()) |item| {
+                c.dg_held -= item.len;
+                l.call(l.ctx, item);
+                datagram.Queue.free(c.gpa, item);
+            }
+            d.listener = l;
+        }
 
         fn datagramSize(ptr: *anyopaque, id: u62) ?usize {
             const c = of(ptr);
@@ -959,8 +997,19 @@ pub fn ServerConnection(comptime T: type) type {
             return @min(most -| varint.len(id / 4), c.opts.datagrams.?.octets);
         }
 
-        fn datagramSend(ptr: *anyopaque, id: u62, bytes: []const u8) datagram.SendError!void {
+        fn datagramSend(ptr: *anyopaque, id: u62, bytes: []const u8, wait: datagram.Wait) (datagram.SendError || datagram.SendByError)!void {
             const c = of(ptr);
+            const until = c.datagramUntil(wait);
+            while (true) {
+                const seen = try c.datagramPut(id, bytes, wait != .none) orelse return;
+                if (wait == .none) return error.QueueFull;
+                try c.datagramWait(seen, until);
+            }
+        }
+
+        /// Null: it is in the queue. A ticket: the queue is full; for a caller that `waits`, whoever takes one out
+        /// of it announces that.
+        fn datagramPut(c: *Self, id: u62, bytes: []const u8, waits: bool) error{ Closed, Unsupported, TooLarge, OutOfMemory }!?u32 {
             c.gate.lock();
             defer c.gate.unlock();
             const o = c.find(id) orelse return error.Closed;
@@ -968,28 +1017,46 @@ pub fn ServerConnection(comptime T: type) type {
             const most = c.dg_max orelse return error.Unsupported;
             if (bytes.len > most -| varint.len(id / 4) or bytes.len > c.opts.datagrams.?.octets) return error.TooLarge;
             const d = c.dgrams(o) orelse return error.OutOfMemory;
-            d.out.push(c.gpa, c.opts.datagrams.?, bytes) catch |err| return switch (err) {
-                error.Full => error.QueueFull,
-                error.OutOfMemory => error.OutOfMemory,
+            d.out.push(c.gpa, c.opts.datagrams.?, bytes) catch |err| switch (err) {
+                error.Full => {
+                    if (waits) d.full = true;
+                    return c.gate.ticket();
+                },
+                error.OutOfMemory => return error.OutOfMemory,
             };
             c.dg_waiting = true;
             c.mark();
+            return null;
         }
 
-        fn datagramReceive(ptr: *anyopaque, id: u62, buf: []u8, wait: bool) datagram.ReceiveError!?[]u8 {
-            const c = of(ptr);
+        fn datagramUntil(c: *const Self, wait: datagram.Wait) ?std.Io.Timestamp {
+            return switch (wait) {
+                .ms => |ms| c.gate.deadlineIn(ms),
+                .none, .forever => null,
+            };
+        }
+
+        /// Until the connection moved past `seen`, or `until`. Not with the gate held.
+        fn datagramWait(c: *Self, seen: u32, until: ?std.Io.Timestamp) error{ Closed, Canceled, Timeout }!void {
+            if (until) |deadline| return c.gate.waitUntil(seen, deadline);
             var stall: mux.Gate.Stall = .{ .bounded = false };
+            c.gate.wait(seen, &stall) catch |err| return switch (err) {
+                error.Closed => error.Closed,
+                error.Canceled => error.Canceled,
+                error.Stalled => unreachable, // the wait has no end of its own
+            };
+        }
+
+        fn datagramReceive(ptr: *anyopaque, id: u62, buf: []u8, wait: datagram.Wait) datagram.ReceiveByError!?[]u8 {
+            const c = of(ptr);
+            const until = c.datagramUntil(wait);
             while (true) {
                 const seen = switch (try c.datagramNow(id, buf)) {
                     .one => |bytes| return bytes,
                     .over => return null,
-                    .none => |ticket| if (wait) ticket else return null,
+                    .none => |ticket| if (wait == .none) return null else ticket,
                 };
-                c.gate.wait(seen, &stall) catch |err| return switch (err) {
-                    error.Closed => error.Closed,
-                    error.Canceled => error.Canceled,
-                    error.Stalled => unreachable, // the wait has no end of its own
-                };
+                try c.datagramWait(seen, until);
             }
         }
 
