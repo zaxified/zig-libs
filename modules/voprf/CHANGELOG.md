@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **NO CONSUMER-VISIBLE CHANGE** (secrets): the ristretto255 group multiplies by a secret scalar through `ct25519.mulRistrettoInto` and `mulRistrettoBaseInto` (by pointer), so the by-value argument, which a build for size kept as a copy of the scalar in the group's frame, is gone. Same elements.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** hash-to-curve's `sqrt_ratio` exponentiation (`powC1`, P-256/P-384/P-521) uses a comptime sliding-window schedule instead of square-and-multiply; same results (differential test against the old one), P-521 OPRF/VOPRF/POPRF rows 2-7 % faster.
 
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `h2c.expandMessageXof` (pub signature unchanged) now calls `sha2.expandMessageXof` instead of its own SHAKE256 copy; same bytes.

@@ -315,7 +315,9 @@ pub fn publicKey(sk: *const SecretKey) PublicKey {
 noinline fn publicKeyUnburned(sk: *const SecretKey) PublicKey {
     var x = expandSecretKey(sk.*).x;
     defer std.crypto.secureZero(u8, &x);
-    return ct25519.mulBase(x).toBytes();
+    var y: Edwards25519 = undefined;
+    ct25519.mulBaseInto(&y, &x);
+    return y.toBytes();
 }
 
 /// RFC 9381 §5.4.1.1 `ECVRF_encode_to_curve_try_and_increment`, fixed to
@@ -507,7 +509,9 @@ noinline fn proveUnburned(comptime suite: Suite, sk_ptr: *const SecretKey, alpha
     // Step 1: x, Y = x*B. `ct25519.mulBase` (constant-time, no error union)
     // — `x` is the VRF secret scalar; see the module doc comment for why
     // std's `mul` is not usable on a secret here.
-    return proveExpanded(suite, sk, &exp, ct25519.mulBase(exp.x).toBytes(), alpha_string);
+    var y: Edwards25519 = undefined;
+    ct25519.mulBaseInto(&y, &exp.x);
+    return proveExpanded(suite, sk, &exp, y.toBytes(), alpha_string);
 }
 
 /// A secret key with its public key derived once (A1 E10). `prove` spends
@@ -562,7 +566,8 @@ fn proveExpanded(comptime suite: Suite, sk: *const SecretKey, exp: *const Expand
     // mod q, so neither of std's two rejections could ever have fired here
     // — they were pure secret-dependent branches, which is why
     // `ct25519.mul` drops them rather than keeping a `catch unreachable`.
-    const gamma_point = ct25519.mul(h_point, exp.x);
+    var gamma_point: Edwards25519 = undefined;
+    ct25519.mulInto(&gamma_point, h_point, &exp.x);
     const gamma_string = gamma_point.toBytes();
 
     // Step 5: k = nonce_generation(SK, h_string).
@@ -582,8 +587,10 @@ fn proveExpanded(comptime suite: Suite, sk: *const SecretKey, exp: *const Expand
     // was a genuine leak rather than dead code. `ct25519.mul`/`mulBase`
     // return the neutral element as a value; `verify` recomputes `U`/`V`
     // identically.
-    const u_point = ct25519.mulBase(k);
-    const v_point = ct25519.mul(h_point, k);
+    var u_point: Edwards25519 = undefined;
+    ct25519.mulBaseInto(&u_point, &k);
+    var v_point: Edwards25519 = undefined;
+    ct25519.mulInto(&v_point, h_point, &k);
     const c = challengeGeneration(suite, y_string, h_string, gamma_string, u_point.toBytes(), v_point.toBytes());
 
     // Step 7: s = (k + c*x) mod q.

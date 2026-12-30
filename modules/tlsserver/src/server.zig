@@ -1149,6 +1149,22 @@ fn notAfterSeconds(der: []const u8) i64 {
     return std.math.cast(i64, v.not_after) orelse std.math.maxInt(i64);
 }
 
+/// The earliest `notAfter` among the certificates a client sent after its
+/// leaf, seconds since the epoch: `maxInt` with none, 0 (long past) when one
+/// of them cannot be read. Every certificate sent counts, also one the
+/// verifier built no path through: which ones it used is not known here, and
+/// the early end costs a full handshake, nothing else. These octets came off
+/// the wire and the verifier need not have parsed them, so each is checked
+/// as `x509.verifyChain` checks its input before the walk reads it.
+fn chainNotAfterSeconds(rest: []const []const u8) i64 {
+    var earliest: i64 = std.math.maxInt(i64);
+    for (rest) |der| {
+        x509.safe.validateForStdParse(der) catch return 0;
+        earliest = @min(earliest, notAfterSeconds(der));
+    }
+    return earliest;
+}
+
 /// What this server appends to the `SessionState` in a ticket. The suite is
 /// last, so it is read from the same place whichever hash length the prefix
 /// was parsed with: a ticket of the other hash never matches the suite.
@@ -1165,9 +1181,11 @@ const TicketFields = struct {
     /// When the client proved that certificate (the full handshake's time,
     /// carried across resumptions), ms since the epoch.
     peer_auth_ms: i64 = 0,
-    /// The leaf's `notAfter`, seconds since the epoch: past it the ticket is
-    /// not resumed. `maxInt` for a raw public key, 0 for a leaf whose
-    /// validity could not be read.
+    /// The earliest `notAfter` of the chain the client sent (leaf and what
+    /// followed it), seconds since the epoch: past it the ticket is not
+    /// resumed. `maxInt` for a raw public key, 0 when the validity of one
+    /// of them could not be read. Tickets from before 2026-12-30 carry the
+    /// leaf's alone.
     peer_not_after: i64 = 0,
     /// The `max_early_data_size` the ticket was issued with (0: none).
     max_early_data: u32 = 0,
@@ -1281,7 +1299,8 @@ const TicketFields = struct {
 /// carries). A client certificate is good for the lifetime from the full
 /// handshake that proved it, however many resumptions re-issued it
 /// (stricter than rustls, whose re-issued tickets keep a certificate alive
-/// indefinitely — past revocation), and never past its `notAfter`.
+/// indefinitely — past revocation), and never past the earliest
+/// `notAfter` of the chain it came with.
 const Resumable = struct {
     suite: u16,
     sni: ?[]const u8,
@@ -1663,8 +1682,9 @@ pub const Server = struct {
     peer_scheme: u16 = 0,
     /// When the client proved the leaf (`TicketFields.peer_auth_ms`).
     peer_auth_ms: i64 = 0,
-    /// The leaf's `notAfter` (`TicketFields.peer_not_after`), only for the
-    /// tickets this connection issues.
+    /// The earliest `notAfter` of the client's chain
+    /// (`TicketFields.peer_not_after`), only for the tickets this
+    /// connection issues.
     peer_not_after: i64 = 0,
     /// RFC 7250 at the last ClientHello: the `server_certificate_type` and
     /// `client_certificate_type` chosen (null: the client sent none).
@@ -3869,6 +3889,10 @@ pub const Server = struct {
         self.peer_not_after = notAfterSeconds(self.peer_buf[ticket_head_len..][0..chain[0].len]);
         const now_s = @divFloor(ca.clock.now_ms(ca.clock.ctx), 1000);
         try ca.verifier.verify(ca.verifier.ctx, chain[0..n], now_s);
+        // The tickets of this handshake end with the first certificate of
+        // the chain to end, not with the leaf alone: a resumption verifies
+        // nothing again, so it must not outlive an intermediate either.
+        self.peer_not_after = @min(self.peer_not_after, chainNotAfterSeconds(chain[1..n]));
         self.peer_len = @intCast(chain[0].len);
         if (self.peer_chain_buf.len != 0) {
             var at: usize = 0;
@@ -10231,6 +10255,53 @@ test "peerCertificates: the whole chain the client sent with setPeerChainBuffer,
     s.peer_chain_buf = chain_buf[0 .. 3 + chain_certs.inter_cert.len];
     try testing.expect(try s.onHandshake(handshakeMessage(&msg)) == null);
     try testing.expectEqual(@as(u32, 3 + chain_certs.inter_cert.len), s.peer_chain_len);
+}
+
+test "a ticket's limit is the earliest notAfter of the chain the client sent, wherever in it; 0 when one cannot be read" {
+    const chain_certs = @import("client_chain_certs.zig");
+    const expiring = @import("client_expiring_chain_certs.zig");
+    var prng = std.Random.DefaultPrng.init(1);
+    var auth: ClientAuth = .{ .verifier = .{ .verify = AcceptAny.verify }, .clock = .{ .now_ms = AcceptAny.clock } };
+    const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .client_auth = &auth };
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    var peer: [peerBufferLen(clientauth.default_max_leaf_len)]u8 = undefined;
+    // `chain_certs` and the expiring chain's leaf end in 2046, its
+    // intermediate in 2036.
+    const end_2046 = notAfterSeconds(&chain_certs.leaf_cert);
+    try testing.expectEqual(@as(i64, 2_398_377_600), end_2046);
+    try testing.expectEqual(end_2046, notAfterSeconds(&chain_certs.inter_cert));
+    try testing.expectEqual(expiring.inter_not_after, notAfterSeconds(&expiring.inter_cert));
+    const cut = expiring.inter_cert[0 .. expiring.inter_cert.len - 1];
+    const Case = struct { certs: []const []const u8, want: i64 };
+    for ([_]Case{
+        .{ .certs = &.{&chain_certs.leaf_cert}, .want = end_2046 },
+        .{ .certs = &.{ &chain_certs.leaf_cert, &chain_certs.inter_cert }, .want = end_2046 },
+        .{ .certs = &.{ &chain_certs.leaf_cert, &expiring.inter_cert }, .want = expiring.inter_not_after },
+        // Not the first after the leaf alone, nor the last alone.
+        .{ .certs = &.{ &chain_certs.leaf_cert, &expiring.inter_cert, &chain_certs.inter_cert }, .want = expiring.inter_not_after },
+        .{ .certs = &.{ &chain_certs.leaf_cert, &chain_certs.inter_cert, &expiring.inter_cert }, .want = expiring.inter_not_after },
+        // What the verifier took and nobody can read ends at once: an
+        // empty SEQUENCE, a certificate short of its last octet.
+        .{ .certs = &.{ &chain_certs.leaf_cert, &.{ 0x30, 0x00 } }, .want = 0 },
+        .{ .certs = &.{ &chain_certs.leaf_cert, &chain_certs.inter_cert, cut }, .want = 0 },
+    }) |case| {
+        var msg: [4096]u8 = undefined;
+        var at: usize = 8;
+        for (case.certs) |der| {
+            std.mem.writeInt(u24, msg[at..][0..3], @intCast(der.len), .big);
+            @memcpy(msg[at + 3 ..][0..der.len], der);
+            std.mem.writeInt(u16, msg[at + 3 + der.len ..][0..2], 0, .big);
+            at += 3 + der.len + 2;
+        }
+        msg[0] = 11;
+        std.mem.writeInt(u24, msg[1..4], @intCast(at - 4), .big);
+        msg[4] = 0;
+        std.mem.writeInt(u24, msg[5..8], @intCast(at - 8), .big);
+        var s = rfc8448S6Server(&cfg, &joiner, &out, &peer);
+        try testing.expect(try s.onHandshake(handshakeMessage(msg[0..at])) == null);
+        try testing.expectEqual(case.want, s.peer_not_after);
+    }
 }
 
 test "RFC 9149: ticket_request picks the ticket count within max_requested, echoed in the EncryptedExtensions (rustls)" {

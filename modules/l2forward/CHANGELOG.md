@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **Fix (performance under churn) + ADDITIVE:** the FDB of an I-SID is an array hash map under a secret SipHash-1-3 key (`keyedhash`), not a `std.HashMap`. The old table left a tombstone for every entry that aged out or was forgotten and never rehashed: after 100 000 addresses had come and gone at 8192 entries a lookup that misses cost 77 µs instead of 29 ns (std 0.17.1, measured; SPEC § *The FDB under churn*), on the forwarding thread. Now a miss costs the same after any number of removals, and addresses prepared in advance cannot share a probe chain. New `Options.hash_key` (`null`: `keyedhash.Key.local()`). New dependency: `keyedhash`. `fdbIterator`'s order changes (none was promised). **BREAKING only for a `Table` built by a struct literal:** it needs `.hash_key` now (`Table.init` is unchanged).
+
 - **2026-12-23** — Fix: `addMember` that fails no longer leaves behind an I-SID it created; `removeMember` and `tick` allocate nothing, so their FDB purge is no longer left partial when memory runs out.
 
 - **2026-11-21** — ADDED the local-port dimension (a bridge learns the source port; Linux bridge FDB and Open vSwitch learn per port): `Port`, `Location` (`.pe` / `.port`), `Table.learnPort`, `learnStaticPort`, `lookupLocation`, `Ingress.access_port`, `Decision.local_port` and `Decision.filtered`. **Source-breaking:** `Decision` has two new variants (an exhaustive `switch` over it needs them) and `Table.FdbInfo.pe: PeId` is replaced by `location: Location`. Behaviour of existing calls is unchanged until a port is learned; then a unicast (also from the core) to that MAC is `local_port` instead of `unicast` / `local_only`.

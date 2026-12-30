@@ -194,7 +194,9 @@ fn calculateKeyPair(montgomery_priv: [32]u8) struct {
     // by 8, while the only multiples of `L` that reduce to 0 are `m*L`, and
     // `8L > 2^255` while `m <= 7` is never divisible by 8. So the panic was
     // unreachable AND leaked; only the leak was real.
-    const e = ct25519.mulBase(k);
+    // By pointer: a by-value scalar is a copy in this frame that nothing wipes.
+    var e: Edwards25519 = undefined;
+    ct25519.mulBaseInto(&e, &k);
     var public = e.toBytes();
     const sign_bit: u8 = public[31] >> 7;
     public[31] &= 0x7F;
@@ -256,7 +258,8 @@ fn signBody(montgomery_priv: *const [32]u8, msg: []const u8, z: RandomData) Sign
     // `r` is the per-signature SECRET nonce — `s = r + h*a` hands `a` to
     // anyone who learns it — so the same constant-time ladder, and no
     // `catch @panic` deciding a control-flow question from `r`'s value.
-    const r_point = ct25519.mulBase(r);
+    var r_point: Edwards25519 = undefined;
+    ct25519.mulBaseInto(&r_point, &r);
     const r_bytes = r_point.toBytes();
 
     st = Sha512.init(.{});
@@ -341,7 +344,8 @@ fn naturalKeyPair(montgomery_priv: [32]u8) struct {
     // unreachable for an honest key, not attacker-triggerable through
     // verify.
     // SECRET scalar — see `calculateKeyPair`.
-    const e = ct25519.mulBase(k);
+    var e: Edwards25519 = undefined;
+    ct25519.mulBaseInto(&e, &k);
     return .{ .scalar = k, .public = e.toBytes() };
 }
 
@@ -385,7 +389,8 @@ pub const libsignal = struct {
         defer std.crypto.secureZero(u8, &r);
 
         // SECRET nonce — see the top-level `sign`.
-        const r_point = ct25519.mulBase(r);
+        var r_point: Edwards25519 = undefined;
+        ct25519.mulBaseInto(&r_point, &r);
         const r_bytes = r_point.toBytes();
 
         st = Sha512.init(.{});

@@ -188,6 +188,17 @@ pub fn mul(p: Edwards25519, s: [32]u8) Edwards25519 {
     return r;
 }
 
+/// `mul` with the scalar by pointer and the point written to `out`: the same
+/// result as `mul(p, s.*)` for every 256-bit `s`. The form for a secret `s`,
+/// for the reason `mulBaseInto` gives: a by-value scalar is a copy in the
+/// caller's frame, and a build for size keeps it there (stack probe, x86_64
+/// ReleaseSmall, 2026-12-30). The point is taken by value: it is not validated
+/// and not treated as a secret here.
+pub fn mulInto(out: *Edwards25519, p: Edwards25519, s: *const [32]u8) void {
+    out.* = mulBody(p, s);
+    burn.stack(burn.mul_burn);
+}
+
 /// `mul` without the burn, one frame down (the callers burn). A runtime point
 /// goes to the 4×64 field (`fastMulVar`) where the target has MULX; the base
 /// point (a PUBLIC flag) and every other target take the std-field ladder.
@@ -352,6 +363,17 @@ pub fn mulBase(s: [32]u8) Edwards25519 {
     return r;
 }
 
+/// `mulBase` with the scalar by pointer and the point written to `out`: the
+/// same result as `mulBase(s.*)` for every 256-bit `s`. Use this one where
+/// `s` is a secret: a by-value scalar is a copy in the CALLER's frame, which
+/// this module cannot reach, and a build for size keeps it there (stack
+/// probe, x86_64 ReleaseSmall, 2026-12-29). Nothing here copies `s`; the
+/// comb's frames are burned as `mulBase`'s are.
+pub fn mulBaseInto(out: *Edwards25519, s: *const [32]u8) void {
+    out.* = baseMul(s);
+    burn.stack(burn.base_burn);
+}
+
 /// Whether the fixed-base scalar multiplications (`mulBase`,
 /// `mulRistrettoBase`, `X25519.recoverPublicKey`) use the comb.
 ///
@@ -405,6 +427,13 @@ pub fn mulRistretto(p: Ristretto255, s: [32]u8) Ristretto255 {
     const r: Ristretto255 = .{ .p = mulBody(p.p, &sc) };
     burn.stack(burn.mul_burn);
     return r;
+}
+
+/// `mulRistretto` with the scalar by pointer and the element written to `out`
+/// (see `mulInto`): the form for a secret `s`.
+pub fn mulRistrettoInto(out: *Ristretto255, p: Ristretto255, s: *const [32]u8) void {
+    out.* = .{ .p = mulBody(p.p, s) };
+    burn.stack(burn.mul_burn);
 }
 
 // ── X25519 key generation on the comb ────────────────────────────────────
@@ -2185,6 +2214,13 @@ pub fn mulRistrettoBase(s: [32]u8) Ristretto255 {
     return r;
 }
 
+/// `mulRistrettoBase` with the scalar by pointer and the element written to
+/// `out` (see `mulBaseInto`): the form for a secret `s`.
+pub fn mulRistrettoBaseInto(out: *Ristretto255, s: *const [32]u8) void {
+    out.* = .{ .p = baseMul(s) };
+    burn.stack(burn.base_burn);
+}
+
 /// Everything `std.crypto.sign.Ed25519.KeyPair.sign` can answer (the same
 /// set, so `signEd25519` drops in where that function's error set is named
 /// by type).
@@ -2760,6 +2796,57 @@ test "mul: degenerate INPUT points, where std refuses to answer at all" {
         const is_id = std.mem.eql(u8, &acc.toBytes(), &id_bytes);
         try testing.expectEqual(k % 8 == 0, is_id);
         acc = acc.add(t8);
+    }
+}
+
+test "mulBaseInto and mulRistrettoBaseInto give what the by-value forms give, edge and full-width scalars, and leave the scalar as it was" {
+    var cases: [12][32]u8 = undefined;
+    cases[0] = @splat(0);
+    cases[1] = @splat(0xff);
+    cases[2] = @splat(0);
+    cases[2][0] = 1;
+    cases[3] = @splat(0);
+    cases[3][31] = 0x80;
+    var i: u32 = 4;
+    while (i < cases.len) : (i += 1) cases[i] = nthScalar(i +% 9_000);
+    for (&cases) |*s| {
+        const before = s.*;
+        // Filled first, so a form that wrote nothing would be seen.
+        var p: Edwards25519 = mulBase(nthScalar(1));
+        mulBaseInto(&p, s);
+        try testing.expectEqualSlices(u8, &mulBase(before).toBytes(), &p.toBytes());
+        var r: Ristretto255 = mulRistrettoBase(nthScalar(1));
+        mulRistrettoBaseInto(&r, s);
+        try testing.expectEqualSlices(u8, &mulRistrettoBase(before).toBytes(), &r.toBytes());
+        try testing.expectEqualSlices(u8, &before, s);
+    }
+}
+
+test "mulInto and mulRistrettoInto give what the by-value forms give, runtime and base point, and leave the scalar as it was" {
+    var cases: [10][32]u8 = undefined;
+    cases[0] = @splat(0);
+    cases[1] = @splat(0xff);
+    cases[2] = @splat(0);
+    cases[2][0] = 1;
+    cases[3] = @splat(0);
+    cases[3][31] = 0x80;
+    var i: u32 = 4;
+    while (i < cases.len) : (i += 1) cases[i] = nthScalar(i +% 11_000);
+    // A runtime point (the 4x64 path where the target has it) and the base
+    // point itself (the ladder: `is_base` is set).
+    const points = [_]Edwards25519{ mulBase(nthScalar(77)), Edwards25519.basePoint };
+    for (points) |pt| {
+        for (&cases) |*s| {
+            const before = s.*;
+            // Filled first, so a form that wrote nothing would be seen.
+            var p: Edwards25519 = mulBase(nthScalar(1));
+            mulInto(&p, pt, s);
+            try testing.expectEqualSlices(u8, &mul(pt, before).toBytes(), &p.toBytes());
+            var r: Ristretto255 = mulRistrettoBase(nthScalar(1));
+            mulRistrettoInto(&r, .{ .p = pt }, s);
+            try testing.expectEqualSlices(u8, &mulRistretto(.{ .p = pt }, before).toBytes(), &r.toBytes());
+            try testing.expectEqualSlices(u8, &before, s);
+        }
     }
 }
 

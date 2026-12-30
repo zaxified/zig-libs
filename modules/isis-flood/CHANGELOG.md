@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **Fix (performance under churn); BREAKING only for a `Scheduler` built by a struct literal** (it needs `.hash_key = .local()` now; `Scheduler.init` is unchanged)**:** the scheduler's last-sent map is an array hash map under a secret SipHash-1-3 key (`keyedhash`), not a `std.HashMap`, which left a tombstone for every pair pruned and never rehashed, so a lookup of a pair not yet sent slowed down for as long as the scheduler ran (std 0.17.1, measured on std's maps: SPEC § 7). The prune and the circuit-down sweep remove in one pass and allocate nothing, so no entry outlives its flag when memory is short. New dependency: `keyedhash`. Same effects in the same order.
+
 - **2026-12-22** — **Fix:** `setDis` ignores circuit index 255 (no such circuit) instead of indexing out of range; `Scheduler.init` no longer asserts `Config.lsp_entries_per_pdu`, which is clamped where it is used.
 
 - **2026-11-21** — **Behaviour change:** PSNPs now wait `Config.partial_snp_interval` (ISO 10589 `partialSNPInterval`, default 2 time units, as RFC 9681 §3 and FRR) after the first SSN flag appears on a circuit and then carry everything pending in one batch; they used to leave on the first poll that saw a flag. Set `partial_snp_interval = 0` for the old timing. `next_wakeup` now names the PSNP deadline.

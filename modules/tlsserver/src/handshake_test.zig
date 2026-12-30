@@ -1801,6 +1801,36 @@ test "tlsclient ↔ Server: a ticket is not resumed past the client certificate'
     }
 }
 
+test "tlsclient ↔ Server: a ticket is not resumed past the notAfter of an intermediate the client sent" {
+    const expiring = @import("client_expiring_chain_certs.zig");
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    var verifier: clientauth.X509Verifier = .{ .gpa = testing.allocator, .anchors = &.{&expiring.anchor_cert} };
+    const auth: server_mod.ClientAuth = .{ .verifier = verifier.verifier(), .mandatory = true, .clock = .{ .now_ms = ClientAuthFixture.clock2030 } };
+    const key: ZlClient.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = expiring.leaf_scalar };
+    const chain = [_][]const u8{ &expiring.leaf_cert, &expiring.inter_cert };
+    var tf: TicketFixture = undefined;
+    tf.init();
+    tf.stek.policy.lifetime_s = 1_000_000_000; // the STEK outlives 2036
+    const entries = try testing.allocator.alloc(ZlClient.ClientSession, 2);
+    defer testing.allocator.free(entries);
+    var cache: ZlClient.SessionCache = .init(entries, null);
+    defer cache.deinit();
+    // The leaf is valid to 2046, the intermediate that issued it to
+    // 2036-01-01T00:00:00Z. The verifier's clock stays in 2030; the tickets'
+    // clock walks up to the intermediate's last second and past it, inside
+    // the ticket lifetime.
+    const not_after_ms: i64 = expiring.inter_not_after * 1000;
+    for ([_]struct { i64, bool }{ .{ -20_000, false }, .{ -10_000, true }, .{ 999, true }, .{ 1000, false } }) |step| {
+        tf.now_ms = not_after_ms + step[0];
+        const o = try handshake(ZlClient, testing.allocator, &ck, .{ .tickets = &tf.tickets, .client_auth = &auth }, .{ .session_cache = &cache, .client_auth = .{ .certificate_chain = &chain, .key = &key } });
+        defer o.deinit(testing.allocator);
+        try testing.expectEqual(step[1], o.resumed);
+        try testing.expectEqualSlices(u8, &expiring.leaf_cert, o.peer.?);
+    }
+}
+
 // ── tlsclient's Encrypted Client Hello (RFC 9849) against this server's ──
 
 const ech_mod = server_mod.ech;

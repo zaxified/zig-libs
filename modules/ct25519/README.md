@@ -27,7 +27,9 @@ public scalar through std is that this module refuses to have the error
 union std's rejection would force on the caller, not raw speed.
 
 **API.** `mul(p, s)` / `mulBase(s)` on `Edwards25519`, `mulRistretto(p, s)` /
-`mulRistrettoBase(s)` on `Ristretto255`, and `mulMultiRistretto(scalars,
+`mulRistrettoBase(s)` on `Ristretto255` (for a secret scalar: `mulInto(out, p, s)` /
+`mulRistrettoInto(out, p, s)` / `mulBaseInto(out, s)` / `mulRistrettoBaseInto(out, s)`,
+which take the scalar by pointer and leave no copy of it in the caller's frame), and `mulMultiRistretto(scalars,
 points)` — `Σ s_i·P_i` for secret scalars by Straus's interleaving: one shared
 chain of doublings instead of one ladder per term, constant-time in every
 scalar, the same group element as summing `mulRistretto` (SPEC.md § B9).

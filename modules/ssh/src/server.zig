@@ -357,26 +357,37 @@ pub const HostKey = union(enum) {
     ///     fixed-width form; `transport.zig`'s `verifySignature` decodes this
     ///     mpint pair back out on the client side).
     ///
-    /// Signing failures cannot occur for a key that loaded/validated
-    /// successfully (the std/rsa sign paths only fail on malformed key
-    /// material or too-small moduli, both rejected at load time), so they
-    /// panic rather than widening the error set.
-    pub fn sign(self: *const HostKey, gpa: std.mem.Allocator, exchange_hash: []const u8) std.mem.Allocator.Error![]u8 {
+    /// A key that `fromOpenSSH` loaded always signs. One put together by
+    /// hand may not: `error.InvalidPrivateKey` (see `SignError`), where it
+    /// used to panic.
+    pub fn sign(self: *const HostKey, gpa: std.mem.Allocator, exchange_hash: []const u8) SignError![]u8 {
         return self.signWithHash(gpa, exchange_hash, null);
     }
+
+    pub const SignError = std.mem.Allocator.Error || SignBodyError;
+
+    const SignBodyError = error{
+        /// The key cannot sign: an ed25519 pair whose public half is not
+        /// the one inside its secret key (halves of two pairs), a private
+        /// scalar outside [1, n - 1], an rsa key the `rsa` module refuses.
+        /// Only a key assembled by hand gets here; `check` tells before
+        /// the first signature.
+        InvalidPrivateKey,
+    };
 
     /// `sign`, with an rsa key signing under `rsa_hash` instead of its own
     /// `.hash` (`null`: its own) — how `userauth` honours RFC 8308
     /// `server-sig-algs` without copying the key. Other key types ignore it.
-    pub fn signWithHash(self: *const HostKey, gpa: std.mem.Allocator, data: []const u8, rsa_hash: ?RsaHash) std.mem.Allocator.Error![]u8 {
+    pub fn signWithHash(self: *const HostKey, gpa: std.mem.Allocator, data: []const u8, rsa_hash: ?RsaHash) SignError![]u8 {
         var buf: [sig_blob_buf_len]u8 = undefined;
         // std's ML-DSA keeps its expanded key, matrix and masking vectors on
         // the stack: the hybrid key types get deeper burns, so an ed25519 or
         // ecdsa signature does not pay for zeroing it.
-        const blob = switch (self.*) {
-            .mldsa44_ed25519 => burn.run(burn.sign_mldsa_burn, []const u8, signBody, .{ self, data, rsa_hash, &buf }),
-            .mldsa87_p384 => burn.run(burn.sign_mldsa87_burn, []const u8, signBody, .{ self, data, rsa_hash, &buf }),
-            else => burn.run(burn.sign_burn, []const u8, signBody, .{ self, data, rsa_hash, &buf }),
+        const R = SignBodyError![]const u8;
+        const blob = try switch (self.*) {
+            .mldsa44_ed25519 => burn.run(burn.sign_mldsa_burn, R, signBody, .{ self, data, rsa_hash, &buf }),
+            .mldsa87_p384 => burn.run(burn.sign_mldsa87_burn, R, signBody, .{ self, data, rsa_hash, &buf }),
+            else => burn.run(burn.sign_burn, R, signBody, .{ self, data, rsa_hash, &buf }),
         };
         return gpa.dupe(u8, blob);
     }
@@ -457,33 +468,41 @@ pub const HostKey = union(enum) {
     /// is 2511, rsa-8192's ~1044.
     const sig_blob_buf_len = 4 + mldsa_p384.name.len + 4 + mldsa_p384.max_signature_length;
 
-    fn signBody(self: *const HostKey, data: []const u8, rsa_hash: ?RsaHash, buf: *[sig_blob_buf_len]u8) []const u8 {
+    /// A key the caller built can be refused by any signer below (a pair
+    /// of two halves, a scalar out of range): that is an error for the
+    /// caller, never a panic. Nothing is written to `buf` for such a key
+    /// but the signer's own scratch, which the burn above covers.
+    fn signBody(self: *const HostKey, data: []const u8, rsa_hash: ?RsaHash, buf: *[sig_blob_buf_len]u8) SignBodyError![]const u8 {
         var w: std.Io.Writer = .fixed(buf);
         switch (self.*) {
             .ed25519 => |*kp| {
-                const sig = kp.sign(data, null) catch
-                    @panic("ed25519 host-key signing failed on a validated key");
+                // std compares the two stored public halves first
+                // (`error.KeyMismatch`).
+                const sig = kp.sign(data, null) catch return error.InvalidPrivateKey;
                 messages.writeString(&w, "ssh-ed25519") catch unreachable;
                 messages.writeString(&w, &sig.toBytes()) catch unreachable;
             },
             .rsa => |*r| {
                 var sbuf: [rsa.max_modulus_len]u8 = undefined;
-                const raw = switch (rsa_hash orelse r.hash) {
+                const raw = (switch (rsa_hash orelse r.hash) {
                     .sha2_256 => rsa.signPkcs1v15(&r.secret_key, Sha256, data, &sbuf),
                     .sha2_512 => rsa.signPkcs1v15(&r.secret_key, Sha512, data, &sbuf),
-                } catch @panic("rsa host-key signing failed on a validated key");
+                    // Every error here is the key's: a CRT half that does not
+                    // belong (`FaultDetected`), a modulus too short for the
+                    // hash. `EntropyFailure` is in the set for the blinded
+                    // form only; this one draws nothing.
+                }) catch return error.InvalidPrivateKey;
                 messages.writeString(&w, self.algorithmNameFor(rsa_hash)) catch unreachable;
                 messages.writeString(&w, raw) catch unreachable;
             },
-            .ecdsa_p256 => |*kp| signEcdsa(p256_mod.EcdsaP256Sha256, &kp.secret_key.bytes, "ecdsa-sha2-nistp256", data, &w),
-            .ecdsa_p384 => |*kp| signEcdsa(p384_mod.EcdsaP384Sha384, &kp.secret_key.bytes, "ecdsa-sha2-nistp384", data, &w),
+            .ecdsa_p256 => |*kp| try signEcdsa(p256_mod.EcdsaP256Sha256, &kp.secret_key.bytes, "ecdsa-sha2-nistp256", data, &w),
+            .ecdsa_p384 => |*kp| try signEcdsa(p384_mod.EcdsaP384Sha384, &kp.secret_key.bytes, "ecdsa-sha2-nistp384", data, &w),
             .ecdsa_p521 => |*kp| {
-                const sig = kp.sign(data, null) catch
-                    @panic("ecdsa host-key signing failed on a validated key");
+                const sig = kp.sign(data, null) catch return error.InvalidPrivateKey;
                 writeEcdsaSig("ecdsa-sha2-nistp521", &sig.r, &sig.s, &w);
             },
-            .mldsa44_ed25519 => |*kp| signHybrid(kp, data, &w),
-            .mldsa87_p384 => |*kp| signHybrid87(kp, data, &w),
+            .mldsa44_ed25519 => |*kp| try signHybrid(kp, data, &w),
+            .mldsa87_p384 => |*kp| try signHybrid87(kp, data, &w),
         }
         return w.buffered();
     }
@@ -493,31 +512,28 @@ pub const HostKey = union(enum) {
 /// `noinline`: inlined, its 2.4 KiB signature and the ML-DSA frames it
 /// pulls in widened `signBody`'s frame for every key type (the ecdsa-p384
 /// signature then ran past `sign_burn`, stack probe 2026-12-04).
-noinline fn signHybrid(kp: *const mldsa_ed25519.KeyPair, data: []const u8, w: *std.Io.Writer) void {
+noinline fn signHybrid(kp: *const mldsa_ed25519.KeyPair, data: []const u8, w: *std.Io.Writer) error{InvalidPrivateKey}!void {
     var sig: [mldsa_ed25519.signature_length]u8 = undefined;
-    kp.sign(data, &sig) catch
-        @panic("ssh-mldsa44-ed25519 host-key signing failed on a validated key");
+    kp.sign(data, &sig) catch return error.InvalidPrivateKey;
     messages.writeString(w, mldsa_ed25519.name) catch unreachable;
     messages.writeString(w, &sig) catch unreachable;
 }
 
 /// `string "ssh-mldsa87-p384" || string(mldsa_sig || mpint r || mpint s)`.
 /// `noinline` for `signHybrid`'s reason.
-noinline fn signHybrid87(kp: *const mldsa_p384.KeyPair, data: []const u8, w: *std.Io.Writer) void {
+noinline fn signHybrid87(kp: *const mldsa_p384.KeyPair, data: []const u8, w: *std.Io.Writer) error{InvalidPrivateKey}!void {
     var buf: [mldsa_p384.max_signature_length]u8 = undefined;
-    const sig = kp.sign(data, &buf) catch
-        @panic("ssh-mldsa87-p384 host-key signing failed on a validated key");
+    const sig = kp.sign(data, &buf) catch return error.InvalidPrivateKey;
     messages.writeString(w, mldsa_p384.name) catch unreachable;
     messages.writeString(w, sig) catch unreachable;
 }
 
 /// Signs through the sibling curve module `S` with the scalar of a std pair.
-fn signEcdsa(comptime S: type, scalar: *const [S.SecretKey.encoded_length]u8, comptime name: []const u8, data: []const u8, w: *std.Io.Writer) void {
+fn signEcdsa(comptime S: type, scalar: *const [S.SecretKey.encoded_length]u8, comptime name: []const u8, data: []const u8, w: *std.Io.Writer) error{InvalidPrivateKey}!void {
     var sk: S.SecretKey = .{ .bytes = scalar.* };
     defer std.crypto.secureZero(u8, &sk.bytes);
     var sig: S.Signature = undefined;
-    S.signWithSecretKey(&sig, &sk, data, null) catch
-        @panic("ecdsa host-key signing failed on a validated key");
+    S.signWithSecretKey(&sig, &sk, data, null) catch return error.InvalidPrivateKey;
     writeEcdsaSig(name, &sig.r, &sig.s, w);
 }
 
@@ -1197,7 +1213,7 @@ fn curve25519KexServerBody(
         sh.final(&h);
     }
 
-    const sig = try host.key.sign(gpa, &h);
+    const sig = try signExchangeHash(host.key, gpa, &h);
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string Q_S || string sig.
@@ -1301,7 +1317,10 @@ fn ecdhNistKexServerBody(
     out.* = .{};
     try transport.ecdhNistFinish(c, out, &shared, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, q_c, &kp.public);
 
-    const sig = try host.key.sign(gpa, out.hash());
+    // From here on a failure returns: the shared secret does not stay in
+    // the result (a failed signature was a panic before 2026-12-30).
+    errdefer out.zeroize();
+    const sig = try signExchangeHash(host.key, gpa, out.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string Q_S || string sig.
@@ -1413,7 +1432,10 @@ fn dhGroupKexServerBody(
         res.k_enc_len = @intCast(kw.buffered().len);
     }
 
-    const sig = try host.key.sign(gpa, res.hash());
+    // From here on a failure returns: the shared secret does not stay in
+    // the result (a failed signature was a panic before 2026-12-30).
+    errdefer res.zeroize();
+    const sig = try signExchangeHash(host.key, gpa, res.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEXDH_REPLY: byte || string K_S || mpint f || string sig.
@@ -1544,7 +1566,10 @@ fn dhGexKexServerBody(
     out.* = .{};
     try transport.gexFinishDigest(d, out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, group.prime, &g, e, f, k_mag);
 
-    const sig = try host.key.sign(gpa, out.hash());
+    // From here on a failure returns: the shared secret does not stay in
+    // the result (a failed signature was a panic before 2026-12-30).
+    errdefer out.zeroize();
+    const sig = try signExchangeHash(host.key, gpa, out.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_DH_GEX_REPLY: byte || string K_S || mpint f || string sig.
@@ -1669,7 +1694,10 @@ fn mlkem768x25519KexServerBody(
         sh.final(res.exchange_hash[0..32]);
     }
 
-    const sig = try host.key.sign(gpa, res.hash());
+    // From here on a failure returns: the shared secret does not stay in
+    // the result (a failed signature was a panic before 2026-12-30).
+    errdefer res.zeroize();
+    const sig = try signExchangeHash(host.key, gpa, res.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string S || string sig.
@@ -1794,7 +1822,10 @@ fn mlkemNistKexServerBody(
     defer std.crypto.secureZero(u8, &k_raw);
     transport.mlkemNistExchangeHash(m, res, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, cinit, &sreply, &k_raw);
 
-    const sig = try host.key.sign(gpa, res.hash());
+    // From here on a failure returns: the shared secret does not stay in
+    // the result (a failed signature was a panic before 2026-12-30).
+    errdefer res.zeroize();
+    const sig = try signExchangeHash(host.key, gpa, res.hash());
     defer gpa.free(sig);
 
     const obuf = try gpa.alloc(u8, 16 + sreply.len + 8 + k_s.len + sig.len);
@@ -1941,11 +1972,23 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
     }
 }
 
+/// The exchange hash signed by the host key. A key that cannot sign (one
+/// assembled by hand with a private scalar out of range; `checkHostKeyHalves`
+/// has refused the mismatches it can see before any packet) is the same
+/// fault of the caller's configuration, under the same name.
+fn signExchangeHash(key: *const HostKey, gpa: std.mem.Allocator, hash: []const u8) transport.TransportError![]u8 {
+    return key.sign(gpa, hash) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidPrivateKey => error.UnsupportedAlgorithm,
+    };
+}
+
 /// Refuse a key assembled by hand from halves of two pairs, where comparing
-/// stored bytes can tell: an ed25519 key would panic at its first signature,
-/// an rsa key would advertise a key its signatures do not verify under. For
+/// stored bytes can tell: an ed25519 key would not sign
+/// (`error.InvalidPrivateKey`, after the exchange had begun), an rsa key
+/// would advertise a key its signatures do not verify under. For
 /// ecdsa and the hybrid key only deriving the public half again could tell, at
-/// the cost of a signature per handshake; a mismatch there does not panic, the
+/// the cost of a signature per handshake; a mismatch there signs, and the
 /// client refuses the signature. `HostKey.check` does derive it, for a caller
 /// to run once.
 fn checkHostKeyHalves(key: *const HostKey) transport.TransportError!void {
@@ -2327,6 +2370,64 @@ test "HostKey.check: every key type passes as loaded and fails with another key'
             try t.expectError(error.InvalidPrivateKey, tail.check());
         }
     }
+}
+
+test "HostKey.sign: a key put together by hand that cannot sign is error.InvalidPrivateKey, where it panicked" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const texts = [_][]const u8{
+        fixture_ed25519_key,
+        fixture_ecdsa_p256_key,
+        fixture_ecdsa_p384_key,
+        fixture_ecdsa_p521_key,
+        vectors.mldsa87_p384_key,
+        fixture_rsa_key,
+    };
+    for (texts) |text| {
+        var key: HostKey = undefined;
+        try HostKey.fromOpenSSH(&key, text, null);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+        // As loaded it signs.
+        gpa.free(try key.sign(gpa, "exchange hash"));
+        switch (key) {
+            // One CRT exponent off by one: the modulus and the public
+            // exponent still agree with the public half, so nothing before
+            // the signature sees it; `rsa` checks its result and refuses.
+            .rsa => |*r| r.secret_key.dp = r.secret_key.p.add(r.secret_key.dp, r.secret_key.p.one()),
+            // The public half of another pair beside this pair's secret
+            // key: std compares the two before it signs.
+            .ed25519 => |*kp| kp.public_key = (try Ed25519.KeyPair.generateDeterministic(@splat(2))).public_key,
+            // A private scalar of all ones is past every group order here.
+            .ecdsa_p256 => |*kp| kp.secret_key.bytes = @splat(0xff),
+            .ecdsa_p384 => |*kp| kp.secret_key.bytes = @splat(0xff),
+            .ecdsa_p521 => |*kp| kp.secret_key.bytes = @splat(0xff),
+            // `mldsa_seed || d`: the P-384 scalar is the tail.
+            .mldsa87_p384 => |*kp| @memset(kp.seed[kp.seed.len - 48 ..], 0xff),
+            else => unreachable,
+        }
+        try t.expectError(error.InvalidPrivateKey, key.sign(gpa, "exchange hash"));
+        try t.expectError(error.InvalidPrivateKey, key.signWithHash(gpa, "exchange hash", null));
+        // A certificate authority is such a key too.
+        var ok: HostKey = undefined;
+        try HostKey.fromOpenSSH(&ok, fixture_ed25519_key, null);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&ok));
+        const blob = try ok.publicBlob(gpa);
+        defer gpa.free(blob);
+        try t.expectError(error.InvalidPrivateKey, certs.sign(gpa, try @import("keys.zig").PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .host, .principals = &.{"p"} }, &key, null));
+    }
+}
+
+test "signExchangeHash (every key exchange's signature): a host key whose scalar is out of range is UnsupportedAlgorithm, not a panic" {
+    const t = std.testing;
+    var key: HostKey = undefined;
+    try HostKey.fromOpenSSH(&key, fixture_ecdsa_p256_key, null);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    key.ecdsa_p256.secret_key.bytes = @splat(0xff);
+    try t.expectError(error.UnsupportedAlgorithm, signExchangeHash(&key, t.allocator, "exchange hash"));
+    var good: HostKey = undefined;
+    try HostKey.fromOpenSSH(&good, fixture_ecdsa_p256_key, null);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&good));
+    t.allocator.free(try signExchangeHash(&good, t.allocator, "exchange hash"));
 }
 
 test "ServerConfig is constructible with a default server_software" {

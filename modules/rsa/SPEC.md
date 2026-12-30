@@ -454,7 +454,11 @@ Consumer build options (CONVENTIONS §4.2), first in zig-libs (2026-10-17):
 
 ## Backlog / deferred
 
-None open.
+- **An `unreachable` that a `SecretKey` spliced by hand can reach** (2026-12-30, from a review of `ssh`, read from the
+  code, not run): `signPkcs1v15`'s `error.MessageRepresentativeOutOfRange => unreachable` (`src/root.zig`, the PKCS#1
+  v1.5 signer) holds while `sk.n` and the Montgomery context agree. Both are public fields: a key whose `n` was
+  replaced by a longer modulus encodes a message past the old modulus and hits it (a panic in safe builds, undefined
+  in ReleaseFast). No loader builds such a key. Fix: return `error.FaultDetected` there. Size: S.
 
 
 ## Anchoring

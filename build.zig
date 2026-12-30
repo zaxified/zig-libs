@@ -242,7 +242,7 @@ pub const module_list = [_]Module{
     .{ .name = "spf-ect", .libs = &.{"net"} },
     .{ .name = "ethfrag", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
     .{ .name = "l2encap", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
-    .{ .name = "l2forward", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
+    .{ .name = "l2forward", .libs = &.{"net"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "pbb", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
     .{ .name = "bumtree", .libs = &.{"net"}, .deps = &.{"spf-ect"} },
     .{ .name = "spbfib", .libs = &.{"net"}, .deps = &.{ "isis-spf", "bumtree" }, .test_deps = &.{ "spf-ect", "isis", "isis-lsdb" } },
@@ -250,7 +250,7 @@ pub const module_list = [_]Module{
     .{ .name = "isis-adj", .libs = &.{"net"}, .deps = &.{"isis"}, .test_deps = &.{"testkit"} },
     .{ .name = "isis-dis", .libs = &.{"net"}, .deps = &.{"isis"} },
     .{ .name = "isis-lsdb", .libs = &.{"net"}, .deps = &.{"isis"}, .test_deps = &.{"testkit"} },
-    .{ .name = "isis-flood", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb" } },
+    .{ .name = "isis-flood", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "keyedhash" } },
     .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "isis-sim", .libs = &.{"net"}, .deps = &.{ "netsim", "isis", "isis-lsdb", "isis-flood", "isis-spf", "isis-dis", "isis-adj" } },
     .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm" }, .test_deps = &.{"testkit"} }, // aesgcm: AesGcmChannel's AES-256-GCM (its key schedule is table-free on std's software AES backend)

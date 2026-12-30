@@ -55,7 +55,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .single_owner,
     .model_after = "ISO/IEC 10589 §7.3.15 flooding + §7.3.16.3/.4 transmission pacing",
-    .deps = .{ "isis", "isis-lsdb" },
+    .deps = .{ "isis", "isis-lsdb", "keyedhash" }, // keyedhash: the last-sent map's hash, under a secret key
 };
 
 pub const scheduler = @import("scheduler.zig");

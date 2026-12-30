@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **NO CONSUMER-VISIBLE CHANGE** (secrets): the secret scalar and the proof nonce go to `ct25519` by pointer (`mulBaseInto`, `mulInto`) for every multiplication of the edwards25519 suites, so the by-value argument, which a build for size kept as a copy of them in this module's frames, is gone (other copies of the two, under the entry point's own clearing, were not looked at). Same keys and proofs.
 - **2026-12-23** — **Performance:** the TAI suites hash `alpha` once per `encodeToCurve`, not once per counter tried.
   Same bytes. A sender who searched for inputs with a high counter could multiply the hashing of a long `alpha`.
 - **2026-12-22** — **BREAKING, MED (P-256 suites):** `p256_sha256_tai` / `p256_sha256_sswu` `KeyPair.prove` returns `KeyError!Proof` instead of `Proof`: write `try kp.prove(alpha)`. A key pair whose public fields were filled in by hand with `SK` of 0 or `>= q`, or one already wiped, hit `catch unreachable` (a panic in safe builds, undefined behaviour in ReleaseFast); it is now `error.InvalidSecretKey`. After `KeyPair.init` the call cannot fail, and the proofs are the same bytes. The edwards25519 suites are unchanged. README: draw the secret key with `io.randomSecure`, not `io.random`. No-panic sweep of the whole module recorded in SPEC.

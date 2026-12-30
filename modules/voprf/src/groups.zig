@@ -89,10 +89,17 @@ pub const Ristretto255Sha512 = struct {
     }
     /// `ct25519`: std's ladder without its identity-rejecting tail.
     pub fn mulSecret(p: Point, s: *const [Ns]u8) Point {
-        return ct25519.mulRistretto(p, s.*);
+        // By pointer all the way, as in `mulBaseSecret` below.
+        var out: Point = undefined;
+        ct25519.mulRistrettoInto(&out, p, s);
+        return out;
     }
     pub fn mulBaseSecret(s: *const [Ns]u8) Point {
-        return ct25519.mulRistrettoBase(s.*);
+        // By pointer all the way: `s.*` as an argument is a copy of the
+        // secret in this frame.
+        var p: Point = undefined;
+        ct25519.mulRistrettoBaseInto(&p, s);
+        return p;
     }
     pub fn mulPublic(p: Point, s: [Ns]u8) IdentityError!Point {
         return p.mul(s) catch error.IdentityElement;
