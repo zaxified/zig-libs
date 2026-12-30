@@ -440,6 +440,8 @@ pub const Pair = struct {
         close_ns: u64 = std.time.ns_per_s,
         /// `Options.icmp` of the clients.
         icmp: bool = false,
+        /// `Options.kept_sockets` of the clients.
+        kept_sockets: u8 = 0,
     };
 
     /// In place. `deinit` after it.
@@ -469,6 +471,7 @@ pub const Pair = struct {
         options.receive_slots = 1;
         options.close_code = 8;
         options.icmp = o.icmp;
+        options.kept_sockets = o.kept_sockets;
         try make(&p.client, testing.allocator, p.apps[most..][0..o.clients], options);
     }
 

@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED:** `Options.kept_sockets` (0 by default, `max_kept_sockets` = 8 at the most, more is
+  `InvalidConfig`). A worker has two sockets after a move, and at the next move a connection that could neither move
+  nor return from the one given up was closed: a client's whose server forbids migration lost what it had under way
+  at the second change of network. With the option that socket is kept beside the two, for those connections alone,
+  until the last of them has gone or is proved elsewhere; `App.stayed` hears of them at every later move. What such
+  a socket does not take at once is lost and sent again by recovery. Nothing changes for a group that leaves it at 0.
+
 - **2026-12-30** — **ADDED:** the group's address check carries `quic`'s new `AddressCheck.retries_per_second`: it
   begins with `Options.endpoint.retries_per_second` (as before, 100,000 for each worker) and `Group.setAddressCheck`
   changes it while the group runs. `Stats.fresh_tokens`: first uses of a token that proved an address

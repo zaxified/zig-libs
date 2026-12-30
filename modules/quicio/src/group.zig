@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const quic = @import("quic");
 const udpio = @import("udpio");
 const worker_mod = @import("worker.zig");
+const max_kept_sockets = worker_mod.max_left;
 const Shared = worker_mod.Shared;
 const Address = quic.Address;
 
@@ -66,6 +67,11 @@ pub const Options = struct {
     /// How long peers have after `stop` and its grace to hear that it is over, at most. It is not waited for those
     /// that have said so themselves, nor for one whose handshake is not done: it is told once.
     close_ns: u64 = std.time.ns_per_s,
+    /// `Worker.move`: how many sockets a worker keeps open, beside the current one and the one before, for
+    /// connections that can neither move nor return when their socket is given up (a client's whose server forbids
+    /// migration, at the second move after it began). 0: such a connection is closed then. `max_kept_sockets` at
+    /// the most, or `InvalidConfig`.
+    kept_sockets: u8 = 0,
     /// What they hear. The reason is borrowed until `Group.deinit`.
     close_code: u62 = 0,
     close_reason: []const u8 = "",
@@ -183,6 +189,7 @@ pub fn Group(comptime App: type) type {
                 // The kernel gives a report to any socket of the port, and only its own worker knows the connection.
                 (n > 1 and o.shared_port and o.icmp)) return error.InvalidConfig;
             if (o.endpoint.address_check != null) return error.InvalidConfig;
+            if (o.kept_sockets > max_kept_sockets) return error.InvalidConfig;
             if (o.endpoint.ceiling) |x| if (x.shared != null) return error.InvalidConfig;
             if (@hasDecl(App, "nonQuic") and o.endpoint.connection.grease) return error.InvalidConfig;
             g.* = .{
@@ -190,6 +197,7 @@ pub fn Group(comptime App: type) type {
                 .shared = .{
                     .io = io,
                     .origin = Io.Clock.awake.now(io),
+                    .kept_sockets = o.kept_sockets,
                     .close_ns = o.close_ns,
                     .close_code = o.close_code,
                     .close_reason = o.close_reason,

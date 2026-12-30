@@ -16,6 +16,8 @@ pub const Move = worker.Move;
 pub const Moved = worker.Moved;
 pub const MoveError = worker.MoveError;
 pub const StayError = worker.StayError;
+/// The most that `Options.kept_sockets` may be.
+pub const max_kept_sockets = worker.max_left;
 pub const SendError = worker.SendError;
 pub const RunError = worker.RunError;
 pub const Decision = worker.Decision;

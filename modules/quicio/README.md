@@ -166,7 +166,9 @@ know that its address changed. A new way that does not answer is given up and th
 The old socket is read until no connection needs it, then closed (one of yours is only let go). A move while two
 sockets are open drops one of them: the current one if nothing was proved on it, else the older one, whose
 connections that cannot leave are closed. That is also the end of a connection that a client of yours opened at the socket
-that goes: it knows no other address. A group with several workers on one port refuses (`SharedPort`), and a socket on every
+that goes: it knows no other address. With `Options.kept_sockets = n` such a socket is not dropped while a connection
+is there that cannot leave it: up to `n` of them (8 at the most) stay open beside the two, each until its last connection has
+gone, so a long answer of a server that forbids migration survives every later move. A group with several workers on one port refuses (`SharedPort`), and a socket on every
 address may not have the port of another one here (`InvalidSocket`).
 
 After the first move `Wait.fds[0]` is another descriptor (an `epoll` instance that holds the sockets): a loop of your

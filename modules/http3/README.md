@@ -79,8 +79,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   itself (Linux, no privilege needed); without it, word has to come from the application, which calls `move`, or
   `moveIfChanged` when it knows only that something may have changed. A connection that cannot move (its server forbids it) ends
   what it has and takes no more requests: the next one has a new connection. If the network it was on is gone, what it had
-  fails after `connections.left_behind_ms` (3 s) and not after `silence_ms`. A second move before it has ended closes it,
-  and what it still had fails. After `move(address)` the client stays on that address until `move(null)`.
+  fails after `connections.left_behind_ms` (3 s) and not after `silence_ms`. If its server still answers, it goes on
+  through the moves after that one too. After `move(address)` the client stays on that address until `move(null)`.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe

@@ -55,6 +55,8 @@ pub const World = struct {
         out: usize = 1,
         in: bool = false,
         cid_len: u8 = 8,
+        /// `Options.kept_sockets` of `middle`.
+        kept_sockets: u8 = 0,
     };
 
     /// In place; the connections are made, and all is quiet.
@@ -70,8 +72,10 @@ pub const World = struct {
         o.address = s.at;
         o.endpoint = app.endpoint(s.takes);
         o.endpoint.cid_len = s.cid_len;
+        o.kept_sockets = s.kept_sockets;
         try app.make(&x.middle, testing.allocator, x.apps[1..2], o);
         errdefer x.middle.deinit();
+        o.kept_sockets = 0;
         o.address = s.near;
         o.endpoint = app.endpoint(false);
         try app.make(&x.near, testing.allocator, x.apps[2..3], o);

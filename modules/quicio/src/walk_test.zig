@@ -31,6 +31,20 @@ fn atOpen(w: *Worker, a: *const Address) bool {
     for (sockets) |s| if (s) |y| {
         if (if (y[1]) y[0].getPort() == a.getPort() else y[0].eql(a)) return true;
     };
+    for (w.left) |slot| if (slot) |p| {
+        const label = p.socket.address();
+        if (if (p.wildcard) label.getPort() == a.getPort() else label.eql(a)) return true;
+    };
+    return false;
+}
+
+/// Whether somebody is at this one of the sockets that were kept, or was proved there.
+fn inUse(w: *Worker, p: anytype) bool {
+    const label = p.socket.address();
+    for (w.entries) |slot| if (slot) |e| {
+        const local = w.e.get(e.h).?.path.local;
+        if (e.home.eql(&label) or (if (p.wildcard) label.getPort() == local.getPort() else label.eql(&local))) return true;
+    };
     return false;
 }
 
@@ -45,6 +59,14 @@ fn whole(x: *World) !void {
     };
     // It is there for somebody.
     if (w.prior != null and !w.cfg.server) try testing.expect(world.onPrior(w) != 0);
+    // So is each that was kept, and no more of them than the options allow.
+    var kept: u8 = 0;
+    for (w.left) |slot| if (slot) |p| {
+        kept += 1;
+        if (!inUse(w, &p)) return error.KeptForNobody;
+    };
+    try testing.expectEqual(kept, w.left_n);
+    try testing.expect(kept <= w.shared.kept_sockets);
     try testing.expectEqual(live, w.live);
     try testing.expectEqual(@as(u64, 0), w.counts.kernel_drops);
 }
@@ -63,7 +85,8 @@ fn walk(seed: u64) !void {
         var own: [2]udpio.Socket = .{ if (silent) try deaf(ip4(5)) else try bound(ip4(5), .{}), try bound(if (six) every6 else every4, .{ .ip6_only = if (six) false else null }) };
         defer for (&own) |*s| s.close(io);
         var x: World = .{};
-        try x.init(.{ .takes = takes, .at = start, .out = 2, .in = takes });
+        // In two walks of six one socket is kept for those that cannot leave it, in two of them two.
+        try x.init(.{ .takes = takes, .at = start, .out = 2, .in = takes, .kept_sockets = @intCast((seed / 2) % 3) });
         defer x.deinit();
         const w = x.worker();
         var more: [6]app.Job = undefined;
@@ -99,6 +122,13 @@ fn walk(seed: u64) !void {
                         try world.breakIt(s);
                         broken = true;
                     }
+                } else if (seed % 2 == 0) for (&w.left) |*slot| if (slot.*) |*p| {
+                    // One that was kept breaks too: who is there goes on elsewhere or ends.
+                    if (p.owned) {
+                        try world.breakIt(&p.socket);
+                        broken = true;
+                    }
+                    break;
                 },
                 9 => if (!said) {
                     said = true;

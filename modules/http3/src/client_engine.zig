@@ -22,6 +22,10 @@ const Address = exchange.Address;
 const Group = quicio.Group(App);
 const Pool = pool.Pool(Driver);
 
+/// How many sockets a worker keeps, beside the current one and the one before, for connections that stayed at a move:
+/// so many changes of network such a connection outlives for certain, while new ones are made after each.
+const kept_sockets = 4;
+
 /// What `Pool` wants of an engine, for one worker.
 const Driver = struct {
     engine: *Engine,
@@ -249,6 +253,8 @@ pub const Engine = struct {
                 .unix_at_zero = 0,
             },
             .shared_port = false,
+            // A connection that stayed at a move, and has requests yet, is not closed by the moves after it.
+            .kept_sockets = kept_sockets,
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,
             .ip6_only = ip6_only,

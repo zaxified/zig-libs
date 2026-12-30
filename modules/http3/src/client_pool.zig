@@ -422,8 +422,8 @@ pub fn Pool(comptime E: type) type {
 
         /// The client sends from elsewhere now (`Client.move`), and `pl` could not come along: it is where it was, on a
         /// network that may be gone, where a request would wait until the connection counts as lost. So it takes no
-        /// more requests. Those it has go on, and it ends with the last of them, or when `E` closes it (a second
-        /// move gives up the socket it is on). It still counts as one of `Settings.connections` until then. One that
+        /// more requests. Those it has go on, and it ends with the last of them, or when `E` closes it (its server
+        /// gives no sign of life). It still counts as one of `Settings.connections` until then. One that
         /// was not up yet ends at once, and its address is tried again from where the client sends now, with those
         /// behind it. It has done nothing wrong: nothing is said against its address, now or when it ends, and
         /// nobody's patience is used up. That holds for one that took no more requests already (the server's

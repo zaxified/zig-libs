@@ -393,8 +393,8 @@ pub const Client = struct {
     /// `workers` is more than one. Nothing calls this by itself but `connections.watch_network`, through
     /// `moveIfChanged`. A connection that may not move (handshake not yet confirmed, the server has forbidden it, or
     /// it has no connection ID left for it) stays where it is: it ends what it has, takes no more requests, and is
-    /// closed. The socket it is on is kept for one move: a second move before it has ended closes it, and what it
-    /// still had fails. One whose new way does not answer goes back. Connections made from now on use the new
+    /// closed. Its server is asked for a sign of life (`connections.left_behind_ms`); the socket it is on is kept
+    /// for it through later moves, until it has ended. One whose new way does not answer goes back. Connections made from now on use the new
     /// socket. With an `address`, the client stays on it: `moveIfChanged` and the watch do nothing until `move(null)`
     /// gives the choice back to the system. Connections over TCP are not touched. Any thread but the client's own;
     /// it waits until its workers have done it. An error is that of the first worker that could not; others may

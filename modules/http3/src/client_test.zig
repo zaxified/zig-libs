@@ -422,6 +422,36 @@ test "move: a connection whose server forbids it stays, ends its download, and t
     try testing.expectEqual(2, r.h3.stats().connections_opened);
 }
 
+test "move: a download on a connection that stayed goes on through two more moves, with a new connection made after each" {
+    const Fixed = struct {
+        fn tweak(o: *serve.Options) void {
+            o.connections.migration = false;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, Fixed.tweak);
+    defer r.deinit();
+    var res = try r.http.request(.get, r.url("/endless"), .{});
+    defer res.deinit();
+    const body = res.reader();
+    try body.discardAll(1000);
+    try testing.expectEqual(client.Moved{ .stayed = 1 }, try r.h3.move(null));
+    // A connection that is proved on the new socket: the next move gives up the one before, where the download is.
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(2, r.h3.stats().connections_opened);
+    for (3..5) |opened| {
+        const m = try r.h3.move(null);
+        // The download's, and the last one's unless it has ended already.
+        try testing.expectEqual(0, m.moved);
+        try testing.expect(m.stayed >= 1);
+        // More than the server may be ahead: the connection takes and gives on the socket it began at.
+        try body.discardAll(8 << 20);
+        try r.expect("/hello", "Hello over HTTP/3\n");
+        try testing.expectEqual(opened, r.h3.stats().connections_opened);
+    }
+    try body.discardAll(8 << 20);
+}
+
 // ── the network changes ─────────────────────────────────────────────────────
 
 /// Where the machine would send from, as a test says.

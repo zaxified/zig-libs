@@ -811,9 +811,13 @@ network is gone, so its server is asked (`connections.left_behind_ms`, 2026-12-3
 `stayed`): a PING goes out from the socket it is on, and without any packet of the server within that time (3 s by default; three
 probe timeouts of the connection at the least, so that one lost datagram does not end it) the connection is lost and its requests
 fail, as `ConnectionClosed` or a failed read. A server that answers keeps it, and nothing is asked again. The client does not send
-those requests again (backlog, repeats). *Two limits.* `quicio` keeps the
-socket a worker left for one move only: a second move before a retired connection has ended closes it, and what it still had fails
-with `ConnectionClosed` (backlog). And until it has ended it is one of `connections.max`: with a limit of one, a tunnel that stayed
+those requests again (backlog, repeats). *The moves after it* leave it where it is (2026-12-30): `quicio` keeps the socket a worker
+left for one move only, and a second move, with a new connection proved in between, closed a retired connection with what it still
+had. Servers behind a load balancer commonly forbid migration, so that was the end of every long answer at the second change of
+network. The engine asks `quicio` for four kept sockets (`Options.kept_sockets`): the socket of such a connection stays open for it
+alone until it has ended, through any number of later moves while no more than four sockets are held so (a fifth one given up closes
+who is there, as before). At each later move it is asked to move again, stays again, and its server is asked for a sign of life
+again. *One limit.* Until it has ended it is one of `connections.max`: with a limit of one, a tunnel that stayed
 holds every new request until it ends, where before the move they shared its connection.
 
 *Whether the network has changed* is asked of the system, not guessed from messages: for each connection, where the machine would send
@@ -859,8 +863,8 @@ kept. *What the kernel says* is tested by one test that needs `CAP_NET_ADMIN` ov
 addresses to `lo`, 20 ms apart, and wants one question for them, no move, and the connection as it was; where `lo` is up already it
 changes nothing and is skipped). It is skipped in the ordinary run and in CI, whose namespace gives the tests no privilege; run by hand
 that day: `unshare -rn zig build test-http3 -Dfresh-run -Dtest-filter="an address that comes"`, passed. Never tested: a real change of
-network with a server on another machine (the source address that changes, a move that follows from the watch alone); a second move
-with a retired connection that still has a request; a rule that changes alone; `init` where netlink is forbidden. What the review
+network with a server on another machine (the source address that changes, a move that follows from the watch alone); a rule that
+changes alone; `init` where netlink is forbidden. What the review
 read as surviving went into the mutation run of this change (Verification, "Mutation 2026-12-30"), and has tests since: the wake in
 `stayed`, the address an attempt is begun again at, `settle_max_ms` and the drain (both in the namespace test: the question comes
 within 700 ms of a burst's last message, and during 70 changes 20 ms apart), an error of a worker in `follow` (no descriptor to be
@@ -871,7 +875,8 @@ it is the silence; one whose server answers downloads on long after that time; t
 move, once, also after a `move` made while there was none; another router or interface with the same address is a move, and what the
 system does not say changes nothing; and what the system itself says of the way to the loopback address (the tests run in a
 namespace that has nothing else; an address beyond the link was asked about by hand that day, with an interface and a router of both
-families in the answer).
+families in the answer); and a download on a connection that stayed goes on through two more moves with a new connection made after
+each (with no kept socket in the engine the same test fails at the second move, tried that day).
 
 **The seam.** `client_engine.zig` alone imports `quicio`. An engine gets a `client.Setup` and has `init`, `start`,
 `mailbox`, `finish`, `deinit` and `counts`; the pool asks of it `connect`, `now` and a carrier. Which one runs is a field,
@@ -1330,10 +1335,6 @@ over a kernel's QUIC sockets has to answer these.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
-- **Client: a second move closes a connection that stayed at the first**, with the requests it still had (2026-12-30):
-  `quicio` keeps one socket behind the current one. A worker that kept every socket with a connection on it would let
-  them end; so would a client that puts off a move by itself while a retired connection has requests, for a bounded
-  time. Size: S in `quicio` (a list in place of `prior`), or XS here.
 - **Client: a retired connection is one of `connections.max`** until its requests have ended. Size: XS (count only what
   takes requests), once somebody runs with a limit that small.
 - **Client: a change of network that keeps the address, the interface and the router's address**, with no call of

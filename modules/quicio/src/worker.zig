@@ -238,11 +238,16 @@ const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packe
 const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "retry_clients", "fresh_tokens", "refusals", "retries", "resets", "bad_tokens", "dropped_full", "memory_held", "memory_refused", "memory_closed" };
 const of_both = [_][]const u8{ "unproved_octets_received", "unproved_octets_sent" };
 
+/// The most that `Options.kept_sockets` may be.
+pub const max_left = 8;
+
 /// What the workers of a group have in common.
 pub const Shared = struct {
     io: Io,
     /// Instant 0.
     origin: Io.Timestamp,
+    /// `Options.kept_sockets`.
+    kept_sockets: u8 = 0,
     close_ns: u64,
     close_code: u62,
     close_reason: []const u8,
@@ -349,6 +354,16 @@ pub fn Worker(comptime App: type) type {
         /// `got` came from `prior`; which of the two was read last.
         got_prior: bool = false,
         read_prior: bool = false,
+        /// Sockets a move gave up while a connection was there that could neither move nor return
+        /// (`Options.kept_sockets`): kept for those, until the last of them has gone. Nothing begins there, and
+        /// nothing moves there.
+        left: [max_left]?Prior = @splat(null),
+        left_n: u8 = 0,
+        /// `got` came from this one of `left`; which of them was read last, and whether they were asked before the
+        /// two the last time.
+        got_left: ?u8 = null,
+        read_left: u8 = 0,
+        left_first: bool = false,
 
         const Self = @This();
         const takes_others = @hasDecl(App, "nonQuic");
@@ -473,6 +488,7 @@ pub fn Worker(comptime App: type) type {
             w.marks.deinit(gpa);
             w.signal.deinit();
             if (w.prior) |p| w.dispose(p);
+            for (w.left) |slot| if (slot) |p| w.dispose(p);
             if (w.both != -1) _ = linux.close(w.both);
             if (w.owned) w.socket.close(w.shared.io);
             secureZero(u8, &w.reset);
@@ -604,6 +620,7 @@ pub fn Worker(comptime App: type) type {
             if (w.unsure) {
                 w.unsure = false;
                 if (w.prior != null and !w.needsPrior()) w.retire();
+                if (w.left_n != 0) w.sweepLeft();
             }
             if (!busy) return w.rest();
             w.look = true;
@@ -705,6 +722,8 @@ pub fn Worker(comptime App: type) type {
                     const full_prior = if (w.kept) |*k| w.byPrior(k.t.local) else false;
                     w.watch(w.socket.net.handle, in | if (w.e.blocked and !full_prior) @as(i16, linux.POLL.OUT) else 0);
                     if (w.prior) |*p| w.watch(p.socket.net.handle, in | if (w.e.blocked and full_prior) @as(i16, linux.POLL.OUT) else 0);
+                    // Nothing waits for room there: what such a socket does not take is lost.
+                    for (&w.left) |*slot| if (slot.*) |*p| w.watch(p.socket.net.handle, in);
                     x.fds[0] = .{ .fd = w.both, .events = linux.POLL.IN, .revents = 0 };
                 }
             }
@@ -793,8 +812,48 @@ pub fn Worker(comptime App: type) type {
             }
         }
 
-        /// The next batch, from the socket, or from the two in turn. After a failure `got` stays empty.
+        /// The next batch: from the socket, from the two in turn, or from one that was kept for those that could not
+        /// leave it, which are asked before the two every other time. After a failure `got` stays empty.
         fn fetch(w: *Self) RunError!void {
+            if (w.left_n == 0) return w.fetchTwo();
+            w.got_left = null;
+            w.left_first = !w.left_first;
+            if (w.left_first and w.fetchLeft()) return;
+            try w.fetchTwo();
+            if (w.got.len != 0) {
+                // There may be more, there or at one that was kept.
+                w.look = true;
+                return;
+            }
+            if (!w.left_first) _ = w.fetchLeft();
+        }
+
+        /// From the sockets that were kept, one after the other from where the last look ended. False: none has
+        /// anything.
+        fn fetchLeft(w: *Self) bool {
+            const batch: udpio.Batch = .init(w.slots, w.controls, w.in);
+            for (0..max_left) |_| {
+                w.read_left = (w.read_left + 1) % max_left;
+                const p = if (w.left[w.read_left]) |*x| x else continue;
+                w.got = p.socket.tryReceive(batch) catch |err| {
+                    w.reportsAt(&p.socket, p.wildcard, true);
+                    w.count("receive_errors", 1);
+                    // It may be beyond repair, and is not worth the worker: who is there goes on elsewhere, or ends.
+                    if (err == error.Unexpected or err == error.OptionUnsupported) w.abandonLeft(w.read_left);
+                    w.got = &.{};
+                    continue;
+                };
+                w.reportsAt(&p.socket, p.wildcard, w.got.len == 0);
+                if (w.got.len == 0) continue;
+                w.got_left = w.read_left;
+                w.got_prior = false;
+                w.look = true;
+                return true;
+            }
+            return false;
+        }
+
+        fn fetchTwo(w: *Self) RunError!void {
             const batch: udpio.Batch = .init(w.slots, w.controls, w.in);
             if (w.prior == null) {
                 w.got_prior = false;
@@ -844,11 +903,14 @@ pub fn Worker(comptime App: type) type {
         /// sleep. A worker that always finds datagrams looks now and then, so that a report does not wait for the
         /// end of a download.
         fn reports(w: *Self, of_prior: bool, idle: bool) void {
+            const socket = if (of_prior) &w.prior.?.socket else &w.socket;
+            w.reportsAt(socket, if (of_prior) w.prior.?.wildcard else w.wildcard, idle);
+        }
+
+        fn reportsAt(w: *Self, socket: *udpio.Socket, wildcard: bool, idle: bool) void {
             if (!w.options.recv_errors) return;
             if (!idle and w.now -| w.reported < reports_every) return;
             w.reported = w.now;
-            const socket = if (of_prior) &w.prior.?.socket else &w.socket;
-            const wildcard = if (of_prior) w.prior.?.wildcard else w.wildcard;
             var room: [8]udpio.QueuedError = undefined;
             // Each look goes over every place for a connection: so many a call, the rest is only counted.
             var looks: u32 = 8;
@@ -903,7 +965,7 @@ pub fn Worker(comptime App: type) type {
         fn message(w: *Self, d: *const udpio.Datagram) void {
             if (d.meta.drops) |x| {
                 // Each socket has its own count.
-                const seen = if (w.got_prior) &w.prior.?.drops else &w.drops;
+                const seen = if (w.got_left) |i| &w.left[i].?.drops else if (w.got_prior) &w.prior.?.drops else &w.drops;
                 // Less: it was in the queue of a socket of the caller's before that was given here.
                 const more: i32 = @bitCast(x -% seen.*);
                 if (more > 0) {
@@ -911,7 +973,7 @@ pub fn Worker(comptime App: type) type {
                     seen.* = x;
                 }
             }
-            const socket = if (w.got_prior) &w.prior.?.socket else &w.socket;
+            const socket = if (w.got_left) |i| &w.left[i].?.socket else if (w.got_prior) &w.prior.?.socket else &w.socket;
             var local = d.meta.local orelse socket.address();
             local.setPort(socket.address().getPort());
             var batch: Batch = .{
@@ -956,7 +1018,11 @@ pub fn Worker(comptime App: type) type {
 
         fn feed(w: *Self, batch: *Batch) void {
             // While there are two, a client connection knows a path by the address of its socket.
-            if (w.prior != null and w.ofClient(batch.bytes)) batch.local = (if (w.byPrior(batch.local)) &w.prior.?.socket else &w.socket).address();
+            if ((w.prior != null or w.left_n != 0) and w.ofClient(batch.bytes)) {
+                if (w.leftAt(&batch.local)) |i| {
+                    batch.local = w.left[i].?.socket.address();
+                } else if (w.prior != null) batch.local = (if (w.byPrior(batch.local)) &w.prior.?.socket else &w.socket).address();
+            }
             var reply: [quic.endpoint.max_reply]u8 = undefined;
             while (w.e.receive(w.now, batch, &reply)) |outcome| switch (outcome) {
                 .reply => |t| w.answer(&t, &reply),
@@ -1175,6 +1241,12 @@ pub fn Worker(comptime App: type) type {
         /// a socket given up since moves on to an open one (and `Notice.migrated` names that one), or is closed.
         /// A socket on every address and another one may not share a port: `error.InvalidSocket`.
         ///
+        /// With `Options.kept_sockets` those are not closed: the socket given up is kept beside the two, for them
+        /// alone, until the last of them has gone or is proved elsewhere, and they hear `App.stayed` at each later
+        /// move as at this one. So many sockets at a time; when all are in use, the next one given up closes who
+        /// is there, as above. What such a socket does not take at once is lost and sent again by recovery; what is
+        /// not QUIC and arrives there goes to the App, whose answer leaves by one of the two.
+        ///
         /// A socket of the caller's is let go at a later move or when its connections have left it, without a word:
         /// keep it open until `deinit`. What was received and not yet looked at is lost. After an error nothing
         /// has changed.
@@ -1191,6 +1263,7 @@ pub fn Worker(comptime App: type) type {
             const wildcard = isWildcard(&label);
             if (alike(&socket, wildcard, &w.socket, w.wildcard)) return error.InvalidSocket;
             if (w.prior) |*p| if (alike(&socket, wildcard, &p.socket, p.wildcard)) return error.InvalidSocket;
+            for (&w.left) |*slot| if (slot.*) |*p| if (alike(&socket, wildcard, &p.socket, p.wildcard)) return error.InvalidSocket;
             if (w.both == -1) {
                 const rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
                 w.both = switch (linux.errno(rc)) {
@@ -1209,6 +1282,9 @@ pub fn Worker(comptime App: type) type {
             const reach: Reach = .of(&socket);
             w.now = w.shared.now();
             if (gone != null) w.dropKept(!new_current);
+            // Where the socket given up is kept if somebody cannot leave it; none: such a one is closed.
+            const room: ?usize = if (gone != null) w.roomLeft() else null;
+            var kept = false;
 
             // While both of the old sockets are there: what has to be said on the one given up still can be.
             var out: Moved = .{};
@@ -1231,16 +1307,19 @@ pub fn Worker(comptime App: type) type {
                 if (why != null) {
                     out.stayed += 1;
                     // It may not be sent from another address without moving.
-                    if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local) and !w.returns(c, g)) w.sayClosed(c);
+                    if (gone) |*g| if (isAt(&g.socket, g.wildcard, &c.path.local) and !w.returns(c, g)) {
+                        if (room != null) kept = true else w.sayClosed(c);
+                    };
                 } else out.moved += 1;
                 w.e.wake(entry.h);
             };
 
-            if (w.prior) |old| {
-                if (new_current) w.dispose(current) else {
-                    w.dispose(old);
-                    w.prior = current;
-                }
+            if (gone) |g| {
+                if (!new_current) w.prior = current;
+                if (kept) {
+                    w.left[room.?] = g;
+                    w.left_n += 1;
+                } else w.dispose(g);
             } else w.prior = current;
             w.socket = socket;
             w.owned = owned;
@@ -1250,6 +1329,7 @@ pub fn Worker(comptime App: type) type {
             // What was received and not looked at is lost, as on a network.
             w.got = &.{};
             w.got_prior = false;
+            w.got_left = null;
             w.look = true;
 
             w.remember();
@@ -1295,7 +1375,55 @@ pub fn Worker(comptime App: type) type {
         fn has(w: *const Self, a: *const Address) bool {
             if (w.both == -1) return true;
             if (w.prior) |*p| if (isAt(&p.socket, p.wildcard, a)) return true;
-            return isAt(&w.socket, w.wildcard, a);
+            return isAt(&w.socket, w.wildcard, a) or w.leftAt(a) != null;
+        }
+
+        /// Which of the sockets kept for those that could not leave them `a`, the label of a path, names.
+        fn leftAt(w: *const Self, a: *const Address) ?u8 {
+            if (w.left_n == 0) return null;
+            for (&w.left, 0..) |*slot, i| if (slot.*) |*p| if (isAt(&p.socket, p.wildcard, a)) return @intCast(i);
+            return null;
+        }
+
+        /// A place for one more socket that is kept, if `Options.kept_sockets` has one.
+        fn roomLeft(w: *const Self) ?usize {
+            if (w.left_n >= w.shared.kept_sockets) return null;
+            for (&w.left, 0..) |*slot, i| if (slot.* == null) return i;
+            return null;
+        }
+
+        /// A socket that was kept and where nobody is any more is closed. Asked when a connection has gone, or is
+        /// proved elsewhere.
+        fn sweepLeft(w: *Self) void {
+            for (&w.left, 0..) |*slot, i| {
+                const p = if (slot.*) |*x| x else continue;
+                const label = p.socket.address();
+                const used = for (w.entries) |s| {
+                    const entry = s orelse continue;
+                    if (entry.home.eql(&label) or isAt(&p.socket, p.wildcard, &w.e.get(entry.h).?.path.local)) break true;
+                } else false;
+                if (!used) w.dropLeft(@intCast(i));
+            }
+        }
+
+        /// A socket that was kept is broken: who is there goes on from the current one, or returns to where it
+        /// was proved, or is closed.
+        fn abandonLeft(w: *Self, i: u8) void {
+            const p = w.left[i].?;
+            w.evacuate(&p, &w.socket);
+            w.dropLeft(i);
+        }
+
+        fn dropLeft(w: *Self, i: u8) void {
+            const p = w.left[i].?;
+            w.left[i] = null;
+            w.left_n -= 1;
+            if (w.got_left == i) {
+                w.got = &.{};
+                w.got_left = null;
+                w.look = true;
+            }
+            w.dispose(p);
         }
 
         /// Whether a connection that is asking at a socket that goes, or has gone, has a path at another one of ours to
@@ -1468,6 +1596,11 @@ pub fn Worker(comptime App: type) type {
             };
             if (n == t.len) return true;
             w.count("full", 1);
+            // Nothing waits for room at a socket that was kept: as on a network that loses datagrams.
+            if (w.leftAt(&t.local) != null) {
+                w.count("lost", 1);
+                return true;
+            }
             w.kept = .{ .t = t.*, .at = n };
             return false;
         }
@@ -1500,9 +1633,10 @@ pub fn Worker(comptime App: type) type {
         fn send(w: *Self, t: *const Transmit, bytes: []const u8) udpio.TrySendError!usize {
             // With no socket for it nothing leaves: another would link two addresses (RFC 9000 section 9.5).
             if (!w.has(&t.local)) return bytes.len;
-            const prior = w.byPrior(t.local);
-            const socket = if (prior) &w.prior.?.socket else &w.socket;
-            const wildcard = if (prior) w.prior.?.wildcard else w.wildcard;
+            const left = w.leftAt(&t.local);
+            const prior = left == null and w.byPrior(t.local);
+            const socket = if (left) |i| &w.left[i].?.socket else if (prior) &w.prior.?.socket else &w.socket;
+            const wildcard = if (left) |i| w.left[i].?.wildcard else if (prior) w.prior.?.wildcard else w.wildcard;
             const n = try socket.trySend(.{
                 .to = &t.remote,
                 .data = bytes,

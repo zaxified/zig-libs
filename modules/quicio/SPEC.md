@@ -141,8 +141,8 @@ packets of connections that are not its own.
 
 `Worker.move` opens the new socket as `init` does, then asks each client connection to `migrate`, labelled with that
 socket's address; `Transmit.local` then says by which socket a datagram leaves, so a connection that stays, or goes back
-after a failed proof, needs nothing else. At most two sockets: the current one (new connections) and the one before,
-which is closed when no client connection is proved only there. A server worker keeps its listener for good. With two
+after a failed proof, needs nothing else. At most two sockets (and those of `Options.kept_sockets`, below): the current one
+(new connections) and the one before, which is closed when no client connection is proved only there. A server worker keeps its listener for good. With two
 sockets the thread waits on an `epoll` instance, so that `Wait` keeps its two descriptors; a worker that never moves has
 none. A GSO batch, the datagram kept after a full socket and ECN belong to the socket they were built for. quinn's
 `Endpoint::rebind` drops the old socket at once; keeping it is what lets a failed move go back. Datagrams received and not
@@ -157,6 +157,25 @@ Nothing leaves by a socket its label does not name (RFC 9000 section 9.5): witho
 
 Whether the socket before is needed is asked of the connections when one has been proved elsewhere or has gone, not counted:
 a count has to be right at each way a connection comes to a socket and leaves it, and was not.
+
+**Sockets kept for those that cannot leave** (`Options.kept_sockets`, 0 by default, 8 at the most; 2026-12-30). The rule above
+closes a connection that can neither move nor return when its socket goes. That is a client's whose server forbids
+migration, at the second move after it began and with something proved at the socket between, and many servers behind a load
+balancer forbid it: a long answer there ended at the second change of network, though its socket, bound to no address, would
+have gone on by whatever way the kernel has. With the option the socket given up is kept beside the two (`Worker.left`) when
+such a connection is there, for those alone: nothing begins there and nothing moves there, though one that was proved there
+may return. It is read in turn with the two (every other look at the sockets begins with the kept ones, one after another), it
+is in the `epoll` instance for reading only, and what it does not take at once is lost and left to recovery, so that the one
+kept batch and its wait for room stay with the two. Its ICMP reports are read as those of the two. It is closed when no
+connection has its path there or was proved there (asked with the question about the socket before), and with the worker. One
+that breaks (a receive that fails as no UDP socket does) is given up, and who is there moves to the current socket, returns,
+or is closed. When as many are kept as the option allows, the next socket given up closes who cannot leave it, as without
+the option. At every later move those connections are asked to move again and `App.stayed` hears of them again. Not
+done for them: `sendNonQuic` from such a socket (an answer to what is not QUIC and arrived there leaves by one of the two).
+*Tested* in `move_test.zig` ("kept sockets: …": a transfer that goes on through a second and a third move and the
+descriptors after it, the limit, one that breaks) and by the walk of random moves, which keeps none, one or two sockets by
+its seed, breaks one now and then, and asks after every turn that each kept socket is there for somebody and that every
+connection is at a socket that is there (2026-12-30: 200 walks from seed 80 and 60 from 0).
 
 At a wildcard a socket is told by its port, so a move to a socket on the port of a wildcard one is `InvalidSocket`. With port 0
 that can happen by itself once in about 28,000 moves from all IPv4 addresses to an IPv6 one, whose ports are drawn
