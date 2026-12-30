@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — Performance (the multiplexer, for a session that asks): `mux.checkHead` takes `fields_checked`, and a
+  session type may declare `pub const fields_checked = true`. The octets of names, values, the method, the scheme, the
+  path and `:protocol`, the connection-specific names and `te` are then not scanned again; the shape of the head, a
+  `host`, the authority and a `content-length` are. HTTP/2 does not declare it: `checkHead` is its only check. A session
+  that declares it must refuse at least what is left out, or a CR or LF of a value reaches the block a handler reads.
+
 - **2026-12-30** — Performance (HTTP/2 and the multiplexer HTTP/3 shares): a request's rebuilt header block lies in the slab
   that already holds its `ResponseWriter` and buffers, so the request's arena takes one block from the allocator where it
   took two (the header block by itself was the arena's first chunk, and the slab never fitted beside it). One more request

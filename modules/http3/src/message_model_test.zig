@@ -168,6 +168,8 @@ fn same(kind: Kind, fields: []const qpack.Field) !void {
     const want = plain(kind, fields);
     const got = message.check(kind, fields);
     if (want) |_| passed[@backingInt(kind)] += 1 else |_| failed[@backingInt(kind)] += 1;
+    // What passes goes to `http.mux` in a server, which then leaves out what was looked at here.
+    if (kind == .request) try @import("message_mux_test.zig").agree(fields);
     if (std.meta.eql(want, got)) return;
     std.debug.print("{t}: plain says {any}, check {any}, of\n", .{ kind, want, got });
     for (fields) |f| std.debug.print("  \"{f}\" = \"{f}\"\n", .{ std.zig.fmtString(f.name), std.zig.fmtString(f.value) });
@@ -216,7 +218,8 @@ test "every octet at every place of a value" {
     try testing.expectEqual(@as(usize, longest + 1 + places * (256 - 32) - ends * 2), passed[1]);
 }
 
-test "every octet at every place of a path, an authority and a host" {
+test "every octet at every place of a request's value, of a path, an authority and a host" {
+    try everyOctet(.request, &get, 4, "x", 'v', 'v');
     try everyOctet(.request, &get, 3, ":path", 'p', '/');
     try everyOctet(.request, &get, 2, ":authority", 'a', 'a');
     try everyOctet(.request, get[0..2] ++ get[3..4], 3, "host", 'h', 'h');

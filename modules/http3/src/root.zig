@@ -97,6 +97,7 @@ test {
     _ = @import("priority.zig");
     _ = @import("message.zig");
     _ = @import("message_model_test.zig");
+    _ = @import("message_mux_test.zig");
     _ = @import("streams_transport.zig");
     _ = @import("socket_model.zig");
     _ = @import("socket_model_test.zig");

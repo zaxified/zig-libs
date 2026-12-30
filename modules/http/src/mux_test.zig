@@ -1457,6 +1457,41 @@ test "mux: which requests need an authority (RFC 9114, 4.3.1)" {
     }
 }
 
+test "mux: of fields a session has checked, what the head is made of, a host and a length are looked at all the same" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const method: F = .{ .name = ":method", .value = "GET" };
+    const scheme: F = .{ .name = ":scheme", .value = "https" };
+    const path: F = .{ .name = ":path", .value = "/" };
+    const authority: F = .{ .name = ":authority", .value = "a.example" };
+    const x: F = .{ .name = "x", .value = "y" };
+    for ([_]struct { []const F, bool }{
+        .{ &.{ method, scheme, path, authority, x }, false },
+        .{ &.{ method, scheme, path, authority, .{ .name = "host", .value = "A.example" }, .{ .name = "content-length", .value = "0" } }, false },
+        .{ &.{ method, scheme, path, authority, .{ .name = "", .value = "y" } }, true },
+        .{ &.{ method, scheme, path, x, authority }, true },
+        .{ &.{ method, scheme, path, authority, .{ .name = ":status", .value = "200" } }, true },
+        .{ &.{ method, scheme, path, authority, .{ .name = ":protocol", .value = "websocket" } }, true },
+        .{ &.{ method, method, scheme, path, authority }, true },
+        .{ &.{ scheme, path, authority }, true },
+        .{ &.{ method, path, authority }, true },
+        .{ &.{ method, scheme, authority }, true },
+        .{ &.{ method, scheme, path }, true },
+        .{ &.{ method, scheme, path, .{ .name = ":authority", .value = "a,b" } }, true },
+        .{ &.{ method, scheme, path, .{ .name = "host", .value = "a/b" } }, true },
+        .{ &.{ method, scheme, path, authority, .{ .name = "host", .value = "b.example" } }, true },
+        .{ &.{ method, scheme, path, authority, .{ .name = "content-length", .value = "+0" } }, true },
+        .{ &.{ method, scheme, path, authority, .{ .name = "content-length", .value = "0" }, .{ .name = "content-length", .value = "1" } }, true },
+        .{ &.{ method, scheme, path, authority, .{ .name = "content-length", .value = "1" } }, true },
+        .{ &.{ method, scheme, .{ .name = ":path", .value = "x" }, authority }, true },
+    }, 0..) |c, i| {
+        const got = try mux.checkHead(arena_state.allocator(), c[0], .{ .allow_connect = false, .decode_gzip = false, .body_len = 0, .needs_authority = true, .fields_checked = true });
+        errdefer std.debug.print("case {d}: {any}\n", .{ i, got });
+        try testing.expectEqual(c[1], got == .malformed);
+        if (!c[1]) try testing.expect(got == .ok);
+    }
+}
+
 test "mux: a server_name or alt_svc that cannot go on the wire is dropped" {
     for ([_]struct { []const u8, []const u8, Server.Handler, []const u8 }{
         .{ "s\r\nx-evil: 1", "h3=\":1\"\r\nx-evil: 1", handlers.hello, "/" },
