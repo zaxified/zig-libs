@@ -396,6 +396,9 @@ pub const SignError = std.mem.Allocator.Error || error{
     /// No principal or an empty one, a duplicated option name, or the
     /// result would exceed `max_cert_blob_len`.
     InvalidCertificate,
+    /// The CA key cannot sign (`HostKey.SignError`): only one assembled by
+    /// hand, never one that `fromOpenSSH` loaded.
+    InvalidPrivateKey,
 };
 
 /// Certify `subject` with the CA key `ca` (Go `Certificate.SignCert`),

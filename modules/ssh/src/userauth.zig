@@ -139,8 +139,9 @@ pub const UserauthError = transport.TransportError || error{
     /// enabled (and `no_client_auth` off), one method configured through both
     /// its `AuthConfig` field and `AuthConfig.callbacks`, a partial success
     /// that leaves no method to continue with, a `ClientMethod.retryable`
-    /// wrapping another `retryable`, or a `KbdPrompter.challenge` asked with
-    /// more prompts than `max_kbd_prompts` or a mismatched `answers` length.
+    /// wrapping another `retryable`, a `KbdPrompter.challenge` asked with
+    /// more prompts than `max_kbd_prompts` or a mismatched `answers` length,
+    /// or a `hostbased` key that cannot sign (put together by hand).
     InvalidAuthConfig,
 };
 
@@ -467,7 +468,7 @@ const LocalKeySign = struct {
 
     fn sign(ctx: *anyopaque, gpa: std.mem.Allocator, _: []const u8, data: []const u8) SignerError![]u8 {
         const self: *LocalKeySign = @ptrCast(@alignCast(ctx));
-        return self.key.signWithHash(gpa, data, self.rsa_hash);
+        return signOrSkip(self.key, gpa, data, self.rsa_hash);
     }
 };
 
@@ -920,6 +921,16 @@ pub const ClientMethod = union(enum) {
     }
 };
 
+/// A caller's key as a `Signer` signs: one that cannot (a pair assembled by
+/// hand from two halves, a scalar out of range) is a key to skip, as an
+/// agent's refusal is, not a reason to stop the program.
+fn signOrSkip(key: *const AuthKey, gpa: std.mem.Allocator, data: []const u8, rsa_hash: ?AuthKey.RsaHash) SignerError![]u8 {
+    return key.signWithHash(gpa, data, rsa_hash) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidPrivateKey => error.SignFailed,
+    };
+}
+
 pub const SignerError = std.mem.Allocator.Error || error{
     /// The signer could not or would not sign (an agent's
     /// SSH_AGENT_FAILURE, a locked agent, an algorithm the key cannot sign
@@ -989,7 +1000,7 @@ pub const KeySigner = struct {
         const rsa_hash: ?AuthKey.RsaHash = if (std.mem.eql(u8, algorithm, "rsa-sha2-512"))
             .sha2_512
         else if (std.mem.eql(u8, algorithm, "rsa-sha2-256")) .sha2_256 else null;
-        return self.key.signWithHash(gpa, data, rsa_hash);
+        return signOrSkip(self.key, gpa, data, rsa_hash);
     }
 };
 
@@ -1312,7 +1323,12 @@ fn hostbasedStep(
     defer gpa.free(to_sign);
     var bw: std.Io.Writer = .fixed(to_sign);
     try signedBlobHostbased(&bw, session_id, user, connection_service, algorithm, blob, hb.client_host, hb.client_user);
-    const signature = try hb.key.signWithHash(gpa, bw.buffered(), rsa_hash);
+    // The one credential of this method: a key that cannot sign is the
+    // caller's configuration, there is nothing to go on to.
+    const signature = hb.key.signWithHash(gpa, bw.buffered(), rsa_hash) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidPrivateKey => error.InvalidAuthConfig,
+    };
     defer gpa.free(signature);
 
     const buf = try gpa.alloc(u8, fixed_len + signature.len);
@@ -4352,6 +4368,55 @@ test "authenticateWith: a retryable method is asked again after a plain failure,
         var sink: std.Io.Writer = .fixed(&sink_buf);
         var progress: AuthProgress = .{};
         try t.expectError(error.InvalidAuthConfig, clientCanned(&.{}, &sink, &.{.{ .retryable = .{ .method = &mid } }}, &progress));
+    }
+}
+
+test "authenticateWith: a key that cannot sign is skipped and the next one logs in; as the one hostbased key it is InvalidAuthConfig" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const Ed = std.crypto.sign.Ed25519;
+    const good: AuthKey = .{ .ed25519 = try Ed.KeyPair.generateDeterministic(@as([32]u8, @splat(1))) };
+    // The secret key of one pair with the public half of another: std
+    // refuses to sign with it (this stopped the program before).
+    var mixed: AuthKey = .{ .ed25519 = try Ed.KeyPair.generateDeterministic(@as([32]u8, @splat(2))) };
+    mixed.ed25519.public_key = (try Ed.KeyPair.generateDeterministic(@as([32]u8, @splat(3)))).public_key;
+    const blob_mixed = try mixed.publicBlob(gpa);
+    defer gpa.free(blob_mixed);
+    const blob_good = try good.publicBlob(gpa);
+    defer gpa.free(blob_good);
+    const pk_ok = @backingInt(messages.MessageType.SSH_MSG_USERAUTH_PK_OK);
+    const success = @backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS);
+    var store: [8][512]u8 = undefined;
+    var names: [8][]const u8 = undefined;
+    {
+        var m: [4]Msg = undefined;
+        var sink_buf: [4096]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        var progress: AuthProgress = .{};
+        try clientCanned(&.{
+            m[0].failure("publickey", false).bytes(),
+            m[1].begin(pk_ok).str("ssh-ed25519").str(blob_mixed).bytes(),
+            m[2].begin(pk_ok).str("ssh-ed25519").str(blob_good).bytes(),
+            m[3].begin(success).bytes(),
+        }, &sink, &.{.{ .publickey = &.{ &mixed, &good } }}, &progress);
+        try t.expectEqual(@as(?AuthMethod, .publickey), progress.succeeded);
+        // The probe, the query for each key, one signed request: nothing
+        // went out for the key that could not sign.
+        try t.expectEqual(@as(usize, 4), (try requestMethods(sink.buffered(), &store, &names)).len);
+    }
+    {
+        var ks = try KeySigner.init(gpa, &mixed, null);
+        const s = ks.signer();
+        try t.expectError(error.SignFailed, s.signFn(s.ctx, gpa, "ssh-ed25519", "data"));
+    }
+    {
+        var m: [1]Msg = undefined;
+        var sink_buf: [4096]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        var progress: AuthProgress = .{};
+        try t.expectError(error.InvalidAuthConfig, clientCanned(&.{
+            m[0].failure("hostbased", false).bytes(),
+        }, &sink, &.{.{ .hostbased = .{ .key = &mixed, .client_host = "host", .client_user = "user" } }}, &progress));
     }
 }
 
