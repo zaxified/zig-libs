@@ -49,6 +49,8 @@ const Id = struct {
     const version_information = 0x11;
     const max_datagram_frame_size = 0x20;
     const grease_quic_bit = 0x2ab2;
+    /// draft-ietf-quic-ack-frequency-14 §3; the codepoint is the draft's, provisional.
+    const min_ack_delay = 0xff04de1b;
 };
 
 pub const PreferredAddress = struct {
@@ -107,6 +109,10 @@ pub const Parameters = struct {
     grease_quic_bit: bool = false,
     /// RFC 9221 §3: the largest DATAGRAM frame taken, type and length included; 0: none at all.
     max_datagram_frame_size: u62 = 0,
+    /// draft-ietf-quic-ack-frequency-14 §3, microseconds: the sender takes ACK_FREQUENCY and IMMEDIATE_ACK
+    /// frames, and delays an acknowledgement by no less than this when asked. Null: it takes neither. Not
+    /// to be remembered for 0-RTT.
+    min_ack_delay_us: ?u62 = null,
 };
 
 pub const Error = error{
@@ -145,6 +151,7 @@ pub fn parse(bytes: []const u8, sender: Side) Error!Parameters {
             0x00...0x11 => @intCast(id),
             Id.grease_quic_bit => 0x12,
             Id.max_datagram_frame_size => 0x13,
+            Id.min_ack_delay => 0x14,
             else => null,
         };
         if (slot) |s| {
@@ -202,6 +209,7 @@ pub fn parse(bytes: []const u8, sender: Side) Error!Parameters {
                 if (value.len != 0) return error.BadValue;
                 p.grease_quic_bit = true;
             },
+            Id.min_ack_delay => p.min_ack_delay_us = try integer(value),
             else => unreachable, // unreachable: `slot` is null for every other id
         }
     }
@@ -247,6 +255,8 @@ fn check(p: *const Parameters, sender: Side) Error!void {
     if (p.initial_max_streams_bidi > max_streams_limit or p.initial_max_streams_uni > max_streams_limit) return error.BadValue;
     if (p.ack_delay_exponent > max_ack_delay_exponent) return error.BadValue;
     if (p.max_ack_delay_ms > max_max_ack_delay_ms) return error.BadValue;
+    // draft-ietf-quic-ack-frequency-14 §3: not above the sender's own max_ack_delay, which is in milliseconds.
+    if (p.min_ack_delay_us) |us| if (us > p.max_ack_delay_ms * 1000) return error.BadValue;
     if (p.active_connection_id_limit < min_active_connection_id_limit) return error.BadValue;
     // §18.2: a preferred address needs a connection ID of at least one octet.
     if (p.preferred_address) |a| if (a.cid.len == 0 or a.cid.len > types.max_cid_len) return error.BadValue;
@@ -338,6 +348,11 @@ fn encode(out: *Out, p: *const Parameters, grease: ?Grease) Out.Error!void {
     }
     try number(out, Id.max_datagram_frame_size, p.max_datagram_frame_size, 0);
     if (p.grease_quic_bit) try blob(out, Id.grease_quic_bit, &.{});
+    if (p.min_ack_delay_us) |us| {
+        try out.int(Id.min_ack_delay);
+        try out.int(@intCast(varint.len(us)));
+        try out.int(us);
+    }
     if (grease) |g| try blob(out, g.id(), g.value);
 }
 

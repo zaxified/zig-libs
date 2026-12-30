@@ -15,6 +15,7 @@ const recovery = @import("recovery.zig");
 const congestion = @import("congestion.zig");
 const check = @import("recovery_check.zig");
 const frame = @import("frame.zig");
+const ack_frequency = @import("connection_ack_frequency.zig");
 const testkit = @import("testkit");
 const Recovery = check.Recovery;
 const ms = check.ms;
@@ -77,6 +78,9 @@ const Setup = struct {
     /// `Options.undo_spurious` and `Options.adapt_reordering` of every end.
     undo: bool = true,
     adapt: bool = true,
+    /// `Config.ack_frequency.ask_packets` of the sender, 0 for none. What it would ask reaches the receiver
+    /// with no frame and no delay, whenever the sender has something to send.
+    ask_packets: u16 = 0,
 };
 
 const World = struct {
@@ -186,6 +190,12 @@ const World = struct {
         e.probes += due.probes[2];
         e.probe_events += @intFromBool(due.probes[2] != 0);
         if (e.sender and sim.timeNow() >= e.starts_us) {
+            if (w.s.ask_packets != 0) {
+                const p = e.r.path();
+                const a = ack_frequency.wanted(w.s.ask_packets, p.congestion.window(), mss, p.reorder);
+                const peer = &f.ends[1].r;
+                peer.ackFrequency(a.packets, peer.received.max_delay, a.reordering);
+            }
             while (true) {
                 if (f.fixed_window) |n| {
                     e.r.path().congestion.cubic.window = n;
@@ -395,6 +405,47 @@ test "bottleneck: CE marks keep a queue short that nothing else bounds" {
                 try testing.expect(w.queue_peak > 200);
             }
         }
+    }
+}
+
+test "bottleneck: a peer asked for fewer acknowledgements, and the link is filled as before" {
+    // `tens`: the rate of the link, in 10 Mbit/s. `of`: the acknowledgements that are left, in percent, at the most.
+    // A window of 42 to 84 packets asks for 2 to 5 packets without an acknowledgement, a tenfold one for the
+    // 10 that were allowed; at 1 % loss the window holds 12 packets and nothing is asked.
+    const Case = struct { name: []const u8, l: net.Link, of: usize, tens: u64 = 1, seconds: u64 = 20, runs: usize = 2 };
+    for ([_]Case{
+        .{ .name = "ask, queue of one BDP", .l = .{ .queue_limit = 42 }, .of = 50 },
+        .{ .name = "ask, queue of a quarter BDP", .l = .{ .queue_limit = 10 }, .of = 70 },
+        .{ .name = "ask, one BDP, 0.1 % loss", .l = .{ .queue_limit = 42, .loss_pm = 1 }, .of = 70 },
+        .{ .name = "ask, one BDP, 1 % loss", .l = .{ .queue_limit = 42, .loss_pm = 10 }, .of = 105 },
+        .{ .name = "ask, marks", .l = .{ .queue_limit = 1_000_000, .mark_at = 20 }, .of = 65 },
+        .{ .name = "ask, 100 Mbit/s, queue of a quarter BDP", .l = .{ .queue_limit = 104 }, .of = 25, .tens = 10, .seconds = 10, .runs = 1 },
+    }) |c| {
+        // Sums over the runs: one run of a deterministic flow says little, two points up or down.
+        var used: [2]u64 = .{ 0, 0 };
+        var acks: [2]usize = .{ 0, 0 };
+        var lost: [2]usize = .{ 0, 0 };
+        for ([_]u16{ 0, 10 }, 0..) |ask, i| {
+            for (1..c.runs + 1) |seed| {
+                var profile = link(c.l);
+                profile.up.rate = profile.up.rate.? * c.tens;
+                // Less than the time between two packets, so that none overtakes another.
+                profile.up.jitter_us = 20 * seed;
+                const w: *World = try .init(testing.allocator, &profile, .{ .seconds = c.seconds, .measure_from_us = 2 * sec, .ask_packets = ask, .seed = seed });
+                defer w.deinit();
+                try w.run();
+                w.say(c.name);
+                used[i] += w.utilization(0);
+                acks[i] += w.flows[0].ends[1].acks_sent;
+                lost[i] += w.flows[0].ends[0].l.count(.lost);
+            }
+        }
+        const said = "{s}, {d} runs: {any} % of the link, {any} acknowledgements, {any} packets given up\n";
+        if (testkit.getEnv("QUIC_RECOVERY_STATS") != null) std.debug.print(said, .{ c.name, c.runs, used, acks, lost });
+        errdefer std.debug.print(said, .{ c.name, c.runs, used, acks, lost });
+        // Two points of the link a run, which is what one run differs from the next by.
+        try testing.expect(used[1] + 2 * c.runs >= used[0]);
+        try testing.expect(acks[1] * 100 <= acks[0] * c.of);
     }
 }
 

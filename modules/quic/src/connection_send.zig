@@ -17,6 +17,10 @@ const recovery_mod = @import("recovery.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const mtu = @import("connection_mtu.zig");
+const ack_frequency = @import("connection_ack_frequency.zig");
+
+/// The one octet of an IMMEDIATE_ACK frame.
+const immediate_ack: u8 = @intCast(frame.Kind.wireType(.immediate_ack));
 const varint = @import("varint.zig");
 const qlog = @import("qlog.zig");
 const Connection = connection.Connection;
@@ -291,10 +295,23 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     // A client's probe says always that it is where it comes from: what it repeats may be nothing but
     // NEW_CONNECTION_ID, which moves no server (RFC 9000 §9.1).
     const here = probe and level == .application and c.side == .client and o.payload < payload.len;
+    // A peer that was asked to acknowledge less often would let a probe wait as well: it is told not to
+    // (draft-ietf-quic-ack-frequency-14 §5). IMMEDIATE_ACK asks for an ACK and moves a server, as PING does.
+    const at_once = level == .application and c.ack_ask.asked();
     if (here or (ping and !o.eliciting)) {
-        payload[o.payload] = @intCast(comptime frame.Kind.wireType(.ping));
+        payload[o.payload] = if (at_once) immediate_ack else @intCast(comptime frame.Kind.wireType(.ping));
         o.payload += 1;
         o.eliciting = true;
+        if (at_once) ack_frequency.told(c);
+    } else if (at_once and o.eliciting) {
+        // So does the last packet of what there was to send (§8.1.1), if RFC 9000 would have had an ACK by now.
+        const fits = o.payload < payload.len;
+        const last = ack_frequency.atFlightEnd(c, fits and !hasData(c, level));
+        if (last or (probe and fits)) {
+            payload[o.payload] = immediate_ack;
+            o.payload += 1;
+            ack_frequency.told(c);
+        }
     }
     if (o.eliciting) c.ping_owed = false;
     if (o.payload == 0) return;
@@ -325,7 +342,7 @@ fn hasOwn(c: *Connection, level: Level) bool {
         .initial, .handshake => if (c.cryptoOf(level.space())) |s| s.wants() else false,
         .early => false,
         .application => c.crypto.wants() or c.handshake_done_owed or c.new_token_owed or c.path.answer != null or c.path.ask or
-            c.local_ids.owed() != null or c.remote_ids.owed() != null,
+            c.local_ids.owed() != null or c.remote_ids.owed() != null or c.ack_ask.owed,
     };
 }
 
@@ -419,6 +436,10 @@ fn ownFrames(b: *Builder, o: *Open, payload: []u8) void {
     if (c.new_token_owed and put(o, payload, .{ .new_token = c.token })) {
         c.new_token_owed = false;
         o.own.new_token = true;
+    }
+    if (c.ack_ask.owed) {
+        const f = ack_frequency.next(c);
+        if (put(o, payload, .{ .ack_frequency = f })) o.own.ack_frequency = ack_frequency.sent(c, &f);
     }
 }
 
@@ -524,7 +545,8 @@ fn search(c: *Connection, buf: []u8) ?connection.Transmit {
     const head = writeHeader(c, buf, .application, pn, c.recovery.largestAcked(space)) orelse return null;
     const payload = buf[head.len .. buf.len - tag_len];
     @memset(payload, 0);
-    _ = (@as(frame.Frame, .ping)).write(payload) catch return null;
+    // §8.3 of the ACK frequency draft: the answer to a probe should not wait where we asked for fewer ACKs.
+    _ = (if (c.ack_ask.asked()) @as(frame.Frame, .immediate_ack) else @as(frame.Frame, .ping)).write(payload) catch return null;
     if (c.config.qlog) |*sink| tellSent(c, sink, .application, pn, buf, head, payload.len);
     const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
     c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = true, .mtu_probe = true, .record = .empty }) catch return null;

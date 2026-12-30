@@ -50,6 +50,10 @@ pub const Kind = enum {
     handshake_done,
     /// RFC 9221.
     datagram,
+    /// draft-ietf-quic-ack-frequency-14 §4: how the receiver of the frame is asked to acknowledge.
+    ack_frequency,
+    /// The same draft, §5: an acknowledgement of this packet at once.
+    immediate_ack,
 
     /// The lowest frame type of the kind, for the Frame Type field of CONNECTION_CLOSE (§19.19)
     /// when the frame was not received. A received one has its exact type in `Iterator.frameType`.
@@ -77,6 +81,8 @@ pub const Kind = enum {
             .application_close => 0x1d,
             .handshake_done => 0x1e,
             .datagram => 0x30,
+            .ack_frequency => ack_frequency_type,
+            .immediate_ack => 0x1f,
         };
     }
 };
@@ -177,6 +183,21 @@ pub const Datagram = struct {
     last: bool = false,
 };
 
+/// ACK_FREQUENCY (draft-ietf-quic-ack-frequency-14 §4). The codepoint is the draft's, provisional.
+pub const ack_frequency_type = 0xaf;
+
+pub const AckFrequency = struct {
+    /// Rising; a frame whose number is not above the largest one seen is ignored.
+    sequence: u62,
+    /// Ack-eliciting packets taken without an acknowledgement: one more brings it. 1 is what RFC 9000 does.
+    eliciting_threshold: u62,
+    /// Microseconds: the new `max_ack_delay` of the receiver of the frame.
+    max_ack_delay_us: u62,
+    /// How far behind a missing packet has to be before the gap is acknowledged at once. 1 is what
+    /// RFC 9000 does, 0: never for a gap.
+    reordering_threshold: u62,
+};
+
 pub const Frame = union(Kind) {
     /// Consecutive PADDING octets, as one value.
     padding: usize,
@@ -201,6 +222,8 @@ pub const Frame = union(Kind) {
     application_close: ApplicationClose,
     handshake_done,
     datagram: Datagram,
+    ack_frequency: AckFrequency,
+    immediate_ack,
 
     /// Octets `write` takes for a frame it accepts.
     pub fn encodedLen(f: *const Frame) usize {
@@ -489,6 +512,14 @@ fn encode(f: *const Frame, out: *Out) WriteError!void {
             if (!d.last) try out.int(@intCast(d.data.len));
             try out.bytes(d.data);
         },
+        .ack_frequency => |a| {
+            try out.int(ack_frequency_type);
+            try out.int(a.sequence);
+            try out.int(a.eliciting_threshold);
+            try out.int(a.max_ack_delay_us);
+            try out.int(a.reordering_threshold);
+        },
+        .immediate_ack => try out.byte(0x1f),
     }
 }
 
@@ -525,7 +556,16 @@ pub fn parse(buf: []const u8) Error!Parsed {
     const t = buf[0];
     if (t >= 0x40) {
         const r = try varint.read(buf);
-        return if (varint.len(r.value) < r.len) error.NonMinimalType else error.UnknownFrame;
+        if (varint.len(r.value) < r.len) return error.NonMinimalType;
+        if (r.value != ack_frequency_type) return error.UnknownFrame;
+        in.pos = r.len;
+        const f: Frame = .{ .ack_frequency = .{
+            .sequence = try in.int(),
+            .eliciting_threshold = try in.int(),
+            .max_ack_delay_us = try in.int(),
+            .reordering_threshold = try in.int(),
+        } };
+        return .{ .frame = f, .len = in.pos };
     }
     in.pos = 1;
     const f: Frame = switch (t) {
@@ -604,6 +644,7 @@ pub fn parse(buf: []const u8) Error!Parsed {
             break :blk .{ .application_close = .{ .code = c, .reason = reason } };
         },
         0x1e => .handshake_done,
+        0x1f => .immediate_ack,
         0x30 => .{ .datagram = .{ .data = in.rest(), .last = true } },
         0x31 => .{ .datagram = .{ .data = try in.bytes(try in.int()) } },
         else => return error.UnknownFrame,

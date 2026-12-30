@@ -79,6 +79,8 @@ pub const FrameInfo = union(frame.Kind) {
     application_close: struct { code: u62, reason: []const u8 },
     handshake_done,
     datagram: struct { length: usize },
+    ack_frequency: frame.AckFrequency,
+    immediate_ack,
 
     pub fn of(f: *const frame.Frame) FrameInfo {
         return switch (f.*) {
@@ -105,6 +107,8 @@ pub const FrameInfo = union(frame.Kind) {
             .application_close => |x| .{ .application_close = .{ .code = x.code, .reason = x.reason } },
             .handshake_done => .handshake_done,
             .datagram => |x| .{ .datagram = .{ .length = x.data.len } },
+            .ack_frequency => |x| .{ .ack_frequency = x },
+            .immediate_ack => .immediate_ack,
         };
     }
 };
@@ -309,7 +313,8 @@ pub const Writer = struct {
         try out.print("{{\"frame_type\":\"{s}\"", .{name});
         switch (f.*) {
             .padding => |n| try out.print(",\"raw\":{{\"payload_length\":{d}}}", .{n}),
-            .ping, .handshake_done, .path_challenge, .path_response => {},
+            .ping, .handshake_done, .path_challenge, .path_response, .immediate_ack => {},
+            .ack_frequency => |x| try out.print(",\"sequence_number\":{d},\"ack_eliciting_threshold\":{d},\"requested_max_ack_delay\":{d},\"reordering_threshold\":{d}", .{ x.sequence, x.eliciting_threshold, x.max_ack_delay_us, x.reordering_threshold }),
             .ack => |*a| {
                 try out.writeAll(",\"acked_ranges\":[");
                 var it = a.ranges();

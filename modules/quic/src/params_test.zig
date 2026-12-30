@@ -220,3 +220,33 @@ test "max_datagram_frame_size (RFC 9221 §3): absent is 0, and it is written onl
     try testing.expectError(error.Duplicate, tp.parse(&.{ 0x20, 1, 5, 0x20, 1, 5 }, .client));
     try testing.expectError(error.BadValue, tp.parse(&.{ 0x20, 2, 5, 0 }, .client));
 }
+
+test "min_ack_delay (draft-ietf-quic-ack-frequency-14 §3): absent is null, microseconds, and not above max_ack_delay" {
+    var buf: [32]u8 = undefined;
+    const none = try tp.parse(buf[0..try tp.write(&buf, &.{}, .client, null)], .client);
+    try testing.expectEqual(@as(?u62, null), none.min_ack_delay_us);
+    // The identifier takes the eight-octet form of a varint.
+    const id = [_]u8{ 0xc0, 0, 0, 0, 0xff, 0x04, 0xde, 0x1b };
+    const n = try tp.write(&buf, &.{ .min_ack_delay_us = 1000 }, .server, null);
+    try testing.expectEqualSlices(u8, &(id ++ [_]u8{ 2, 0x43, 0xe8 }), buf[0..n]);
+    try testing.expectEqual(n, tp.encodedLen(&.{ .min_ack_delay_us = 1000 }, null));
+    try testing.expectEqual(@as(?u62, 1000), (try tp.parse(buf[0..n], .server)).min_ack_delay_us);
+    // 0 is a value, and is written.
+    try testing.expectEqualSlices(u8, &(id ++ [_]u8{ 1, 0 }), buf[0..try tp.write(&buf, &.{ .min_ack_delay_us = 0 }, .client, null)]);
+    try testing.expectEqual(@as(?u62, 0), (try tp.parse(&(id ++ [_]u8{ 1, 0 }), .client)).min_ack_delay_us);
+
+    // The default max_ack_delay is 25 ms: exactly that is the most, one microsecond more is refused, read or written.
+    _ = try tp.parse(&(id ++ [_]u8{ 4, 0x80, 0x00, 0x61, 0xa8 }), .client);
+    try refuses(error.BadValue, &(id ++ [_]u8{ 4, 0x80, 0x00, 0x61, 0xa9 }), .client);
+    try testing.expectError(error.Unencodable, tp.write(&buf, &.{ .min_ack_delay_us = 25_001 }, .client, null));
+    // With a max_ack_delay of 1 ms, whichever of the two comes first.
+    _ = try tp.parse(&(id ++ [_]u8{ 2, 0x43, 0xe8, 0x0b, 1, 1 }), .client);
+    try refuses(error.BadValue, &(id ++ [_]u8{ 2, 0x43, 0xe9, 0x0b, 1, 1 }), .client);
+    try refuses(error.BadValue, &([_]u8{ 0x0b, 1, 1 } ++ id ++ [_]u8{ 2, 0x43, 0xe9 }), .client);
+    try refuses(error.BadValue, &([_]u8{ 0x0b, 1, 0 } ++ id ++ [_]u8{ 1, 1 }), .client);
+    _ = try tp.parse(&([_]u8{ 0x0b, 1, 0 } ++ id ++ [_]u8{ 1, 0 }), .client);
+
+    try refuses(error.Duplicate, &(id ++ [_]u8{ 1, 0 } ++ id ++ [_]u8{ 1, 0 }), .client);
+    try refuses(error.BadValue, &(id ++ [_]u8{ 2, 5, 0 }), .client);
+    try refuses(error.Truncated, &(id ++ [_]u8{0}), .client);
+}
