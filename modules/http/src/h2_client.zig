@@ -5885,6 +5885,223 @@ test "h2 client: a write that fails while another task reads waits for that task
     try testing.expectEqual(@as(u16, 200), (try d.s.awaitHead(sid)).status);
 }
 
+test "h2 client: a writer whose write failed waits for the task that reads, and reads the rest itself only when that one left before the end" {
+    const How = enum {
+        /// The reader came to the end of the transport.
+        ended,
+        /// The same, by the task that is the session's reader for good.
+        ended_own,
+        /// The reader left with the transport still open.
+        left,
+    };
+    for ([_]How{ .ended, .ended_own, .left }) |how| {
+        errdefer std.debug.print("the reader: {t}\n", .{how});
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        // The other task comes when the machine lets it.
+        d.s.rest_ms = 10_000;
+        var o: HookCount = .{};
+        d.sync.read_canceled = .{ .ctx = &o, .func = HookCount.readCanceled };
+        const sid = try d.open();
+        const srv = try d.server();
+        try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, true);
+        if (how == .ended_own) d.sync.own_reader = true else d.sync.reading = true;
+        defer d.sync.own_reader = false;
+        const Reads = struct {
+            d: *Desk,
+            how: How,
+            err: ?anyerror = null,
+
+            fn run(r: *@This()) void {
+                r.go() catch |err| {
+                    r.err = err;
+                };
+            }
+
+            fn go(r: *@This()) !void {
+                const desk = r.d;
+                var rounds: usize = 0;
+                while (true) : (rounds += 1) {
+                    desk.sync.lock();
+                    if (desk.sync.following == 1) break;
+                    desk.sync.unlock();
+                    if (rounds == 2000) return error.WriterNeverWaited;
+                    try testing.io.sleep(.fromMilliseconds(1), .awake);
+                }
+                defer desk.sync.unlock();
+                switch (r.how) {
+                    .ended => {
+                        desk.s.latch(error.ConnectionClosed);
+                        desk.sync.reading = false;
+                    },
+                    // Its flag stays: it is the reader as long as it lives.
+                    .ended_own => desk.s.latch(error.ConnectionClosed),
+                    .left => {
+                        desk.in = .fixed(desk.srv.?.wire.items);
+                        desk.sync.reading = false;
+                    },
+                }
+                desk.sync.progress.broadcast(testing.io);
+            }
+        };
+        var reads: Reads = .{ .d = &d, .how = how };
+        var task = try testing.io.concurrent(Reads.run, .{&reads});
+        defer {
+            // It may be waiting for the lock this test holds.
+            d.sync.unlock();
+            task.cancel(testing.io);
+            d.sync.lock();
+        }
+        const before = awakeMs(testing.io);
+        d.s.readRest();
+        const took = awakeMs(testing.io) - before;
+        {
+            d.sync.unlock();
+            defer d.sync.lock();
+            task.await(testing.io);
+        }
+        try testing.expectEqual(@as(?anyerror, null), reads.err);
+        // The reader's word ended the wait, not the clock.
+        try testing.expect(took < 8_000);
+        try testing.expectEqual(0, d.sync.following);
+        if (how == .left) {
+            try testing.expectEqual(1, o.reads_undone);
+            try testing.expectEqual(@as(u16, 200), (try d.s.awaitHead(sid)).status);
+        } else try testing.expectEqual(0, o.reads_undone);
+    }
+}
+
+test "h2 client: a writer's wait for the reader that ends by its clock counts itself out and passes a wake-up on" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    var z: Sleeper = .{ .sync = &d.sync, .on = .progress };
+    try z.start();
+    defer z.stop();
+    d.sync.reading = true;
+    defer d.sync.reading = false;
+    d.s.awaitReader(Desk.soon(30));
+    try testing.expectEqual(0, d.sync.following);
+    try testing.expect(z.wakes());
+}
+
+test "h2 client: a writer canceled while it waits for the reader waits on, and its cancelation is there after" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.rest_ms = 200;
+    d.sync.reading = true;
+    defer d.sync.reading = false;
+    const Writes = struct {
+        d: *Desk,
+        took_ms: i64 = 0,
+        kept: bool = false,
+
+        fn run(w: *@This()) void {
+            {
+                w.d.sync.lock();
+                defer w.d.sync.unlock();
+                const before = awakeMs(testing.io);
+                w.d.s.readRest();
+                w.took_ms = awakeMs(testing.io) - before;
+            }
+            testing.io.sleep(.fromMilliseconds(1), .awake) catch {
+                w.kept = true;
+            };
+        }
+    };
+    var writes: Writes = .{ .d = &d };
+    var task = try testing.io.concurrent(Writes.run, .{&writes});
+    defer {
+        d.sync.unlock();
+        task.cancel(testing.io);
+        d.sync.lock();
+    }
+    var rounds: usize = 0;
+    while (d.sync.following != 1) : (rounds += 1) {
+        if (rounds == 2000) return error.WriterNeverWaited;
+        d.sync.unlock();
+        defer d.sync.lock();
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    {
+        d.sync.unlock();
+        defer d.sync.lock();
+        task.cancel(testing.io);
+    }
+    try testing.expect(writes.took_ms >= 150);
+    try testing.expect(writes.kept);
+}
+
+test "h2 client: a session is quiet only when it is shared and whole, carries nothing, and nobody reads, writes or waits" {
+    const What = enum { broken, goaway, stream, reading, own_reader, sending, waiting, following, alone };
+    inline for (@typeInfo(What).@"enum".field_names) |name| {
+        const what = @field(What, name);
+        errdefer std.debug.print("not quiet by: {t}\n", .{what});
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        try testing.expect(d.s.isQuiet());
+        switch (what) {
+            .broken => d.s.latch(error.ProtocolError),
+            .goaway => d.s.goaway = .{ .last_stream_id = 0, .code = .no_error },
+            .stream => _ = try d.open(),
+            .reading => d.sync.reading = true,
+            .own_reader => d.sync.own_reader = true,
+            .sending => d.sync.sending = true,
+            .waiting => d.sync.waiting = 1,
+            .following => d.sync.following = 1,
+            .alone => d.s.sync = null,
+        }
+        defer {
+            d.sync.reading = false;
+            d.sync.own_reader = false;
+            d.sync.sending = false;
+            d.sync.waiting = 0;
+            d.sync.following = 0;
+            d.s.sync = &d.sync;
+        }
+        try testing.expect(!d.s.isQuiet());
+    }
+}
+
+test "h2 client: a look at a quiet session reads with the time it was given, and its cancelation is the caller's" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    const Probe = struct {
+        reader: Reader,
+        sync: *Session.Sync,
+        left_ms: i64 = 0,
+        cancel: bool = false,
+
+        fn stream(r: *Reader, _: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
+            const p: *@This() = @alignCast(@fieldParentPtr("reader", r));
+            const left = p.sync.read_deadline.?.durationFromNow(testing.io).raw.nanoseconds;
+            p.left_ms = @intCast(@divTrunc(left, std.time.ns_per_ms));
+            // As the owner's clock does when the time is over.
+            p.sync.read_timed_out = !p.cancel;
+            return error.ReadFailed;
+        }
+
+        fn canceled(ctx: *anyopaque) bool {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            return p.cancel;
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var p: Probe = .{ .sync = &d.sync, .reader = .{ .vtable = &.{ .stream = Probe.stream }, .buffer = &buf, .seek = 0, .end = 0 } };
+    d.s.in = &p.reader;
+    d.sync.read_canceled = .{ .ctx = &p, .func = Probe.canceled };
+    try d.s.pollFor(10_000);
+    try testing.expect(p.left_ms > 5_000 and p.left_ms <= 10_000);
+    try testing.expect(d.s.broken == null);
+    try testing.expect(d.s.isQuiet());
+    p.cancel = true;
+    try testing.expectError(error.Canceled, d.s.pollFor(10_000));
+}
+
 test "h2 client: a sent frame does not count when the stream was refused or the session lost meanwhile" {
     for ([_]bool{ false, true }) |lost| {
         var d: Desk = undefined;

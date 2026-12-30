@@ -9966,7 +9966,41 @@ test "integration: an HTTP/1.1 connection that ends with a request unread is clo
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const Case = struct { name: []const u8, max_body: ?u64, declared: usize, first: usize, status: []const u8, ends: bool = true, stops: bool = false };
+    const Case = struct {
+        name: []const u8,
+        max_body: ?u64,
+        declared: usize,
+        first: usize,
+        status: []const u8,
+        ends: bool = true,
+        stops: bool = false,
+        /// How the request says what follows its head.
+        head: enum { length, chunked, bad_version, get_close } = .length,
+        /// Nothing to lend to the request: 503.
+        no_buffers: bool = false,
+        /// A server without a timeout, and so without a clock for the wait.
+        no_clock: bool = false,
+        /// The client sends on, as fast as it can, and never ends.
+        floods: bool = false,
+        /// No wait for what the client still sends: the connection is gone
+        /// with its answer.
+        at_once: bool = false,
+        /// The handler comes to the body after the request's time is over.
+        late: bool = false,
+    };
+    const Late = struct {
+        fn handle(req: *Request, _: *ResponseWriter) anyerror!void {
+            const at: *const std.Io = @ptrCast(@alignCast(req.context.?));
+            try sleepMs(at.*, 150);
+            _ = try req.reader().discardRemaining();
+        }
+    };
+    const Nothing = struct {
+        fn acquire(_: ?*anyopaque) ?StreamBuffers {
+            return null;
+        }
+        fn release(_: ?*anyopaque, _: StreamBuffers) void {}
+    };
     for ([_]Case{
         // The handler reads nothing; more than the 256 KiB that are read for
         // it lie behind its answer.
@@ -9978,14 +10012,46 @@ test "integration: an HTTP/1.1 connection that ends with a request unread is clo
         .{ .name = "silent", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 413 ", .ends = false },
         // A server that is asked to stop meanwhile does not wait for it.
         .{ .name = "silent, the server stops", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 413 ", .ends = false, .stops = true },
+        // A body in chunks counts as one with a length does.
+        .{ .name = "unread body in chunks", .max_body = null, .declared = 400_000, .first = 300_000, .status = "HTTP/1.1 200 ", .head = .chunked },
+        // A head that is refused: what lies behind it was not looked at.
+        .{ .name = "505", .max_body = null, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 505 ", .head = .bad_version },
+        // Refused before its head is read, for want of memory.
+        .{ .name = "503", .max_body = null, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 503 ", .no_buffers = true },
+        // Without a clock a silent client would be waited for without end.
+        .{ .name = "silent, no clock", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "", .ends = false, .no_clock = true },
+        // What is read and dropped has a limit, well before the second is over.
+        .{ .name = "sends on", .max_body = 1000, .declared = 200_000, .first = 100_000, .status = "HTTP/1.1 413 ", .ends = false, .floods = true },
+        // A request without a body leaves nothing unread: no wait for the
+        // client's end, which does not come here.
+        .{ .name = "no body, Connection: close", .max_body = null, .declared = 0, .first = 0, .status = "HTTP/1.1 200 ", .ends = false, .head = .get_close, .at_once = true },
+        // A connection that its clock ended is not one that ends by our
+        // choice: the client that was not heard in time is not waited for.
+        // The clock is seen by the read itself here, with the socket whole.
+        .{ .name = "out of time", .max_body = null, .declared = 200_000, .first = 100, .status = "", .ends = false, .at_once = true, .late = true },
     }) |c| {
         errdefer std.debug.print("case: {s}\n", .{c.name});
-        var server = init(io, testing.allocator, .{
+        var options: Options = .{
             .handler = testHandler,
             .read_timeout_ms = 20_000,
             .request_timeout_ms = 20_000,
             .max_body_bytes = c.max_body,
-        });
+        };
+        if (c.no_buffers) options.buffers_provider = .{ .acquire = Nothing.acquire, .release = Nothing.release };
+        if (c.late) {
+            options.handler = Late.handle;
+            options.context = @ptrCast(@constCast(&io));
+            options.request_timeout_ms = 100;
+        }
+        if (c.no_clock) {
+            options.read_timeout_ms = 0;
+            options.request_timeout_ms = 0;
+            options.write_timeout_ms = 0;
+            options.read_header_timeout_ms = 0;
+            options.idle_timeout_ms = 0;
+            options.response_timeout_ms = 0;
+        }
+        var server = init(io, testing.allocator, options);
         defer server.deinit();
         server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
         const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
@@ -10002,12 +10068,45 @@ test "integration: an HTTP/1.1 connection that ends with a request unread is clo
         const octets = try testing.allocator.alloc(u8, c.declared);
         defer testing.allocator.free(octets);
         @memset(octets, 'u');
-        try sw.interface.print("POST /hello HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{c.declared});
+        switch (c.head) {
+            .length => try sw.interface.print("POST /hello HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{c.declared}),
+            .chunked => try sw.interface.print("POST /hello HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n", .{c.declared}),
+            .bad_version => try sw.interface.print("POST /hello HTTP/9.9\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{c.declared}),
+            .get_close => try sw.interface.writeAll("GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+        }
         try sw.interface.writeAll(octets[0..c.first]);
         try sw.interface.flush();
         const began_ns = nowNs(io);
         // The answer is out and the server is done with the request.
         try sleepMs(io, 100);
+        if (c.floods) {
+            try testing.expect(std.mem.startsWith(u8, try sr.interface.takeDelimiterInclusive('\n'), c.status));
+            const flood_ns = nowNs(io);
+            var cut = false;
+            while (!cut and (nowNs(io) - flood_ns) / std.time.ns_per_ms < 3_000) {
+                sw.interface.writeAll(octets[0 .. 64 * 1024]) catch {
+                    cut = true;
+                };
+                sw.interface.flush() catch {
+                    cut = true;
+                };
+            }
+            // After `max_unread_linger` octets, not after `unread_linger_ms`.
+            try testing.expect(cut);
+            try testing.expect((nowNs(io) - flood_ns) / std.time.ns_per_ms < unread_linger_ms - 300);
+            try waitNoConns(io, &server);
+            continue;
+        }
+        if (c.no_clock) {
+            // Closed at once, with octets unread: the answer may be lost to
+            // the reset. What counts is that nobody is waited for.
+            var lost: [1024]u8 = undefined;
+            var lw: Writer = .fixed(&lost);
+            _ = sr.interface.streamRemaining(&lw) catch {};
+            try waitNoConns(io, &server);
+            try testing.expect((nowNs(io) - began_ns) / std.time.ns_per_ms < unread_linger_ms - 300);
+            continue;
+        }
         if (c.ends) {
             // What a client that did not look yet still sends: all of it is
             // taken, where a reset would fail one of the writes or the read.
@@ -10028,7 +10127,9 @@ test "integration: an HTTP/1.1 connection that ends with a request unread is clo
         _ = try sr.interface.streamRemaining(&w);
         try testing.expect(std.mem.startsWith(u8, w.buffered(), c.status));
         try waitNoConns(io, &server);
-        if (!c.ends and !c.stops) {
+        if (c.at_once) {
+            try testing.expect((nowNs(io) - began_ns) / std.time.ns_per_ms < unread_linger_ms - 300);
+        } else if (!c.ends and !c.stops) {
             const ms = (nowNs(io) - began_ns) / std.time.ns_per_ms;
             // The wait began after the request's last octets left here.
             try testing.expect(ms >= unread_linger_ms - 100);
@@ -12796,6 +12897,53 @@ test "integration: an h2c session ends in FIN, not RST, while the peer is still 
         return err;
     };
     // The server's GOAWAY made it across.
+    try testing.expect(std.mem.find(u8, got.items, &[_]u8{ 0, 0, 8, 7, 0 }) != null);
+}
+
+test "integration: an h2c session that has ended still reads what its client sends after it, and ends in FIN" {
+    // The test above has all its octets on the way when the session ends,
+    // and one read may have taken them all. Here they come after it: the
+    // session ended at the GOAWAY, our FIN is out, and only the lingering
+    // close reads on.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = init(io, testing.allocator, .{ .handler = testHandler, .enable_h2c = true });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer stream.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    const settings = [_]u8{ 0, 0, 0, 4, 0, 0, 0, 0, 0 };
+    const goaway = [_]u8{ 0, 0, 8, 7, 0, 0, 0, 0, 0 } ++ @as([8]u8, @splat(0));
+    const ping = [_]u8{ 0, 0, 8, 6, 0, 0, 0, 0, 0 } ++ "lingerok".*;
+    try sw.interface.writeAll(h2.preface ++ settings ++ goaway);
+    try sw.interface.flush();
+    try sleepMs(io, 100);
+    // What a client that did not look yet still sends: a reset would fail
+    // the second of these writes, or the read.
+    for (0..2) |_| {
+        for (0..8 * 1024 / ping.len) |_| try sw.interface.writeAll(&ping);
+        try sw.interface.flush();
+        try sleepMs(io, 30);
+    }
+    try stream.shutdown(io, .send);
+
+    var rbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    sr.interface.appendRemainingUnlimited(testing.allocator, &got) catch |err| {
+        std.debug.print("read ended in {t} ({?t}), not EOF\n", .{ err, sr.err });
+        return err;
+    };
     try testing.expect(std.mem.find(u8, got.items, &[_]u8{ 0, 0, 8, 7, 0 }) != null);
 }
 

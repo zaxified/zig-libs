@@ -1944,6 +1944,17 @@ test "last-sent map after 200 rounds of ack and re-flood: a pair not there compa
     var other = Scheduler.init(testing.allocator, testCfg());
     defer other.deinit();
     try testing.expect(!std.mem.eql(u8, &sched.hash_key.bytes, &other.hash_key.bytes));
+    // And the map hashes under the scheduler's key (mutation 2026-12-30: with
+    // a fixed key in its place every pair was still found).
+    {
+        var keyed = Scheduler.init(testing.allocator, testCfg());
+        defer keyed.deinit();
+        keyed.hash_key = .{ .bytes = @splat(0x5a) };
+        const probe: Key = .{ .id = idNth(sys_other, 1), .iface = 0 };
+        const fixed: LastSentContext = .{ .key = .{ .bytes = @splat(0) } };
+        try testing.expectEqual((LastSentContext{ .key = keyed.hash_key }).hash(probe), keyed.lastSentContext().hash(probe));
+        try testing.expect(keyed.lastSentContext().hash(probe) != fixed.hash(probe));
+    }
 
     var lbuf: [128]u8 = undefined;
     var out: [128]Effect = undefined;

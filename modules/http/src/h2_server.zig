@@ -4418,6 +4418,80 @@ test "h2 streaming request: credit that finds no memory for its frame stays owed
     }
 }
 
+test "h2 streaming request: lost credit is offered again to a response left open while its request goes on, and to no request that ended or was given up" {
+    const Case = enum { complete, rst, open, open_ended };
+    for ([_]Case{ .complete, .rst, .open, .open_ended }) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var counted: testing.FailingAllocator = .init(testing.allocator, .{});
+        const gpa = counted.allocator();
+        var peer: TestPeer = .init(testing.allocator, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/stream-count"), false);
+        const body = try testing.allocator.alloc(u8, coalesce_body_len);
+        defer testing.allocator.free(body);
+        @memset(body, 'w');
+        try peer.conn.sendData(&peer.wire, sid, body, false);
+
+        var in: Reader = .fixed("x");
+        in.toss(1);
+        var sent: [64]u8 = undefined;
+        var out: Writer = .fixed(&sent);
+        var opts = streamOpts();
+        opts.limits.max_unread = 0;
+        var s: Session = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &out, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+        defer s.deinit();
+        try s.conn.recv(peer.wire.items, &s.wire, &s.events);
+        s.processEvents();
+        s.wire.clearAndFree(gpa);
+        const full = h2.default_initial_window_size;
+        const job = s.jobs.getPtr(sid).?;
+        // WINDOW_UPDATE for all of the body; its stream is filled in below.
+        var frame: [13]u8 = undefined;
+        frame[0..5].* = .{ 0, 0, 4, 8, 0 };
+        std.mem.writeInt(u32, frame[9..13], coalesce_body_len, .big);
+
+        s.gate.lock();
+        defer s.gate.unlock();
+        switch (case) {
+            .complete, .rst => {
+                // The handler took the body, and no frame found memory.
+                counted.fail_index = counted.alloc_index;
+                s.credit(sid, coalesce_body_len);
+                counted.fail_index = std.math.maxInt(usize);
+                try testing.expect(s.credit_lost);
+                try testing.expectEqual(@as(usize, coalesce_body_len), job.unsent);
+                // The client can send no more on the stream: what its window
+                // is owed is dead weight (§6.9).
+                if (case == .complete) job.complete = true else job.rst = true;
+                s.grantAgain();
+                // The connection's alone.
+                std.mem.writeInt(u32, frame[5..9], 0, .big);
+                try testing.expectEqualSlices(u8, &frame, s.wire.items);
+                try testing.expectEqual(@as(i64, full - coalesce_body_len), s.conn.stream(sid).?.recv_window);
+            },
+            .open, .open_ended => {
+                // The body is with a response left open, nothing of it taken:
+                // the connection's window is owed nothing yet.
+                try s.detached.append(gpa, .{ .id = sid, .incomplete = case == .open, .allowed = 0, .unsent = coalesce_body_len, .remaining = null });
+                s.credit_lost = true;
+                s.grantAgain();
+                const open = &s.detached.items[0];
+                if (case == .open) {
+                    std.mem.writeInt(u32, frame[5..9], sid, .big);
+                    try testing.expectEqualSlices(u8, &frame, s.wire.items);
+                    try testing.expectEqual(@as(usize, 0), open.unsent);
+                    try testing.expectEqual(@as(i64, full), s.conn.stream(sid).?.recv_window);
+                } else {
+                    try testing.expectEqual(@as(usize, 0), s.wire.items.len);
+                    try testing.expectEqual(@as(usize, coalesce_body_len), open.unsent);
+                }
+            },
+        }
+        try testing.expect(!s.credit_lost);
+    }
+}
+
 test "h2 streaming request: max_body_bytes → 413, the connection survives" {
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});

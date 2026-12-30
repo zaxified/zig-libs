@@ -830,6 +830,36 @@ test "mux: stream ids over 32 bits and early data reach the handler" {
     try testing.expectEqualStrings("1099511627776 h3 false", c.out.getPtr(1 << 40).?.body.items);
 }
 
+test "mux: a handler reads its request's fields whole after a response larger than its buffers" {
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var opts = options(waiting, &probe);
+    opts.handler = struct {
+        fn late(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            // Twice the response's buffer: every octet of it, and of the
+            // framer's beside it, is written before the field is read.
+            const part: [4 * 1024]u8 = @splat('p');
+            try rw.writeAll(&part);
+            try rw.writeAll(&part);
+            try rw.writer().print("|{d}", .{std.mem.count(u8, req.header("x-long").?, "h")});
+        }
+    }.late;
+    opts.dispatcher = threads.dispatcher();
+    var c: Conn = .init(testing.allocator, opts);
+    defer c.deinit();
+    c.room = 4096;
+    // Longer than those buffers' ends, where it would lie if its place were
+    // not counted into the request's memory.
+    const long: [3000]u8 = @splat('h');
+    try c.request(0, get("/", &.{.{ .name = "x-long", .value = &long }}), .{ .complete = true });
+    try c.settle();
+    Conn.core.drain(&c);
+    const body = c.out.getPtr(0).?.body.items;
+    try testing.expectEqual(@as(usize, 2 * 4 * 1024 + "|3000".len), body.len);
+    try testing.expect(std.mem.endsWith(u8, body, "|3000"));
+}
+
 test "mux: a response stays open for the owner, handlers on threads" {
     var probe: Probe = .{};
     var threads: Threads = .{};
@@ -1620,6 +1650,8 @@ const Timed = struct {
         take: u32 = 0,
         /// A handler waits for its body first.
         read: bool = false,
+        /// A handler waits for room in the client's window first.
+        starved: bool = false,
         /// What `Waits.received` has to say before it.
         received: ?usize = null,
         send: []const u8 = ping,
@@ -1656,6 +1688,7 @@ const Timed = struct {
         const all = t.go.fetchAdd(step.take, .release) + step.take;
         until(&t.taken, all);
         while (step.read and !t.waits.state.load(.monotonic).body) std.Thread.yield() catch {};
+        while (step.starved and !t.waits.state.load(.monotonic).credit) std.Thread.yield() catch {};
         clock_ns += step.after;
         try w.writeAll(step.send);
         return step.send.len;
@@ -1665,6 +1698,11 @@ const Timed = struct {
         const t: *Timed = @ptrCast(@alignCast(req.context.?));
         if (std.mem.eql(u8, req.path, "/work")) clock_ns += hour;
         if (std.mem.eql(u8, req.path, "/early")) return;
+        if (std.mem.eql(u8, req.path, "/own-much")) {
+            // More than the client's window takes, its body never looked at.
+            const part: [window + 1000]u8 = @splat('m');
+            return rw.writeAll(&part);
+        }
         if (std.mem.eql(u8, req.path, "/count") or std.mem.eql(u8, req.path, "/read") or std.mem.eql(u8, req.path, "/work") or
             std.mem.startsWith(u8, req.path, "/own-"))
             return rw.writer().print("{d}", .{try req.reader().discardRemaining()});
@@ -1918,6 +1956,17 @@ test "mux: over HTTP/2 body_limits takes a route's body out of the clock, collec
     const two: []const T.Step = &.{.{ .send = T.hello ++ T.open(1, "POST", "/own-count", false) ++ T.open(3, "POST", "/count", false) ++ T.data(1, 2, true) ++ T.data(3, 2, true) }};
     try testing.expectEqualStrings(whole ++ ", 3: :status=200 content-length=1 | 2 | end", try T.answersOf(arena, limits, two, &.{ 1, 3 }, false));
     try testing.expectEqual(@as(u32, 2), T.asked);
+
+    // Only the wait for its body is left out of the count. A handler of such
+    // a route that waits for room in the client's window is counted as any
+    // other is (`Waits.State.credit`): the second step waits to see it.
+    const much: []const T.Step = &.{ .{ .send = T.hello ++ T.open(1, "POST", "/own-much", false) }, .{ .starved = true } };
+    try testing.expect(std.mem.startsWith(u8, try T.answersOf(arena, limits, much, &.{1}, true), "1: :status=200"));
+    // And a route with a time of its own, not zero, owes its body as ever
+    // (`Waits.State.body`).
+    T.own = .{ .timeout = 2 * T.second };
+    const owed: []const T.Step = &.{ .{ .send = T.hello ++ T.open(1, "POST", "/own-read", false) }, .{ .read = true, .send = T.data(1, 2, true) } };
+    try testing.expectEqualStrings(whole, try T.answersOf(arena, limits, owed, &.{1}, false));
 }
 
 test "mux: over HTTP/2 body_limits gives a route a rate where the connection has none, and a longer time" {
