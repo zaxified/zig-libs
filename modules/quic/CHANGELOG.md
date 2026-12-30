@@ -9,8 +9,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   the label the connection moved from, while that move is not proved, is `error.SamePath` (before: it began a look
   there, which was at the label of the path in use once the move failed or was abandoned). A look no longer makes the
   endpoint build its rows of reset tokens anew: it changes none of them. Tests for the mutants that had survived,
-  among them the late answer of a look that left no path behind, the back-off of its questions, a question that fits
-  its datagram exactly, and `expectAnswer` asked twice, at a time after the connection's own, and with longer than
+  among them the late answer of a look that left no path behind, the back-off of its questions, the server's
+  choice of the client's ID at the look's label, and `expectAnswer` asked twice, at a time after the connection's own, and with longer than
   the idle timeout.
 - **2026-12-30** — **CHANGED** (connection), from the review of the two entries below, before any release had them:
   `expectAnswer` is answered only by an acknowledgement of the PING or of something sent after the call (before: by any

@@ -2889,9 +2889,9 @@ test "probe: the answer to a datagram below the full size proves nothing, the ne
     try c.probe(d.now, host(0));
     var answers: u8 = 0;
     const ours = c.path.ours;
-    // The first time there is room for the question and not an octet more.
+    // The first time in the smallest datagram that may go there.
     const least = paths.askSize(c, look(c), c.remote_ids.cidOf(look(c).theirs).?.len);
-    try testing.expect(least < 100);
+    try testing.expectEqual(@as(usize, paths.challenge_size), least);
     for ([_]usize{ least, 2048 }, 1..) |room, nth| {
         const t = c.transmit(d.now, d.out[0..room], 1).?;
         try testing.expect(t.local.eql(&host(0)) and (t.len >= paths.full_size) == (room == 2048));
