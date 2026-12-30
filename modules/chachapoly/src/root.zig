@@ -1114,6 +1114,14 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
                 note(&aead_path, .wide);
                 return xcryptoSeal(c, tag, m, ad, &npub, k);
             }
+            sealBurned(c, tag, m, ad, npub, k);
+        }
+
+        /// The module's own engines: the body one frame down, then the burn. Apart
+        /// from `sealFrom`, so that the frame that burns makes no call but the body
+        /// (`check-secret-api`'s burn-frame rule); the engine's branch has no burn
+        /// and keeps only addresses and lengths.
+        inline fn sealBurned(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) void {
             defer burnAead(burnKind(m, ad));
             encryptBody(c, tag, m, ad, npub, k);
         }
@@ -1195,6 +1203,11 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
                 if (refuseTooLong(m, c.len)) return error.AuthenticationFailed;
                 return xcryptoOpen(m, c, &tag, ad, &npub, k);
             }
+            return openBurned(m, c, tag, ad, npub, k);
+        }
+
+        /// `sealBurned` for the two decrypting entry points.
+        inline fn openBurned(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) AuthenticationError!void {
             defer burnAead(burnKind(c, ad));
             return decryptBody(m, c, tag, ad, npub, k);
         }

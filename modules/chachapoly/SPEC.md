@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 8439 ChaCha20-Poly1305 as shipped by OpenSSL 4.0, plus what `std`, libsodium, Go `x/crypto` and RustCrypto add around it: XChaCha20-Poly1305 and the XChaCha20 stream, HChaCha20, the 8/12-round variants and the original 64-bit-nonce ChaCha (surveyed 2026-09-30; new releases re-read 2026-12-25, gaps closed 2026-10-13); libsodium's legacy pre-RFC AEAD and `secretstream` are out of scope
 
-**Audit:** review 2026-09-02 · mutation 2026-12-30 (309/326, 17 eq) · src ddde37ba3005f223
+**Audit:** review 2026-09-02 · mutation 2026-12-30 (309/326, 17 eq) · src 62353661d86712f9
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, _A_APOLY_FUZZ) · ct 2026-10-13 (ctgrind, re-checked after the variants and the u64-lane pass: counts unchanged, new `xaead` target for XChaCha20-Poly1305 and the 64-bit counter, digests updated) · panic 2026-10-30 (sweep + blind review: length asserts → checked panics, counterWouldWrap overflow-free, over-limit AEAD ciphertext refused before the MAC, aliasing documented; delta audit 11/12 + 1 call site reachable only above 256 GiB)
 
@@ -548,6 +548,9 @@ ends exactly at the deepest byte written. A larger frame turns it red rather tha
   bytes below the run of zeros), restored after. New tests: the refusal reached in the entry point, in the body
   with the engine off and under XChaCha20-Poly1305 (`sweep_test.zig`), and the pointer-keyed twins and
   XChaCha20-Poly1305 each reaching the engine once with the bytes of the Zig wide path (`xcrypto_test.zig`).
+  After the run the burning part of `sealFrom`/`openFrom` moved into `sealBurned`/`openBurned` (inline, for
+  `check-secret-api`'s burn-frame rule): the same statements, and the bench binary's `.text` is byte for byte the
+  one measured, so the mutants were not run again and the card's source hash was taken again by hand.
 
 ## Backlog / deferred
 
