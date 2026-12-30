@@ -139,6 +139,13 @@ test "kept sockets: they are read before the others every other time, and what o
         try testing.expect(c.stats.packets_received > before);
         try testing.expectEqual(@as(?u8, if (kept_first) 0 else null), w.got_left);
     }
+    // One that has nothing does not hold up the others in a turn that asks it first.
+    const c = connection(w, &x.out[1]);
+    try waits(&x, &x.out[1]);
+    const before = c.stats.packets_received;
+    w.left_first = false;
+    _ = try x.middle.turn(0);
+    try testing.expect(c.stats.packets_received > before);
     try x.quiet();
     for (x.out[0..2]) |*j| try testing.expect(try x.carries(&x.middle, j));
 }
@@ -197,35 +204,55 @@ test "kept sockets: a sleeper is woken by one of them, and not while the worker 
     try testing.expectEqual(@as(u32, IN), (try watched(w, k)).? & IN);
 }
 
-test "kept sockets: what the network says about one is looked at when it is read, whether the receive failed or found nothing" {
+/// The address of a port where nobody is.
+fn nobody() !Address {
+    var closed = try bound(ip4(1), .{});
+    defer closed.close(io);
+    return closed.address();
+}
+
+test "kept sockets: what the network says about a datagram that left one is taken when the socket is read" {
     var x: World = .{};
     try keptOne(&x, .{ .icmp = true });
     defer x.deinit();
     const w = x.worker();
     const k = &w.left[0].?.socket;
-    // Nobody is at this port.
-    var closed = try bound(ip4(1), .{});
-    const nobody = closed.address();
-    closed.close(io);
-    for ([_]bool{ false, true }) |taken| {
-        errdefer std.debug.print("taken: {}\n", .{taken});
-        const before = w.counts.icmp_reports;
-        try testing.expectEqual(@as(usize, 1), try k.trySend(.{ .to = &nobody, .data = "x" }));
-        try told(k);
-        if (taken) {
-            // As when something else that was sent there was told of it first: the receive only finds nothing then.
-            var err: u32 = 0;
-            var len: linux.socklen_t = @sizeOf(u32);
-            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(k.net.handle, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&err), &len)));
-            try testing.expect(err != 0);
-        }
-        // A look a moment ago is no reason to leave it there: the socket would wake the worker again and again.
-        w.reported = w.shared.now();
-        w.left_first = false;
-        _ = try x.middle.turn(0);
-        try testing.expectEqual(before + 1, w.counts.icmp_reports);
-    }
+    const to = try nobody();
+    const before = w.counts.icmp_reports;
+    try testing.expectEqual(@as(usize, 1), try k.trySend(.{ .to = &to, .data = "x" }));
+    try told(k);
+    // A look a moment ago is no reason to leave it there: the socket would wake the worker again and again.
+    w.reported = w.shared.now();
+    w.left_first = false;
+    _ = try x.middle.turn(0);
+    try testing.expectEqual(before + 1, w.counts.icmp_reports);
     try testing.expect(try x.carries(&x.middle, &x.out[0]));
+}
+
+test "kept sockets: one whose receive fails for want of memory is kept, what the network said is taken, and nothing is read for a while" {
+    var x: World = .{};
+    try keptOne(&x, .{ .icmp = true });
+    defer x.deinit();
+    const w = x.worker();
+    const k = &w.left[0].?.socket;
+    const to = try nobody();
+    try testing.expectEqual(@as(usize, 1), try k.trySend(.{ .to = &to, .data = "x" }));
+    try told(k);
+    // `udpio`'s seam for a receive that fails; the type has no public name.
+    var fault: @typeInfo(@typeInfo(@TypeOf(k.receive_fault)).optional.child).pointer.child = .{ .errno = .NOBUFS };
+    k.receive_fault = &fault;
+    const before = w.counts;
+    w.left_first = false;
+    _ = try x.middle.turn(0);
+    k.receive_fault = null;
+    try testing.expectEqual(@as(u16, 0), fault.count);
+    try testing.expectEqual(before.receive_errors + 1, w.counts.receive_errors);
+    try testing.expectEqual(before.icmp_reports + 1, w.counts.icmp_reports);
+    try testing.expectEqual(@as(u8, 1), w.left_n);
+    // What the socket has stays in it, and would wake the worker again at once.
+    try testing.expectEqual(w.now + 10 * std.time.ns_per_ms, w.deaf_until);
+    try io.sleep(.fromMilliseconds(12), .awake);
+    for (x.out[0..2]) |*j| try testing.expect(try x.carries(&x.middle, j));
 }
 
 test "kept sockets: what a full one does not take is lost, and nothing waits for room there" {
