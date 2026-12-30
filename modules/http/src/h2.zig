@@ -710,6 +710,9 @@ pub fn encodeWindowUpdate(
 
 pub const WindowUpdateError = error{InvalidIncrement} || Allocator.Error;
 
+/// A WINDOW_UPDATE frame on the wire: its header and the increment.
+const window_update_len = frame_header_len + 4;
+
 fn appendWindowUpdate(gpa: Allocator, out: *std.ArrayList(u8), stream_id: u31, increment: u31) Allocator.Error!void {
     std.debug.assert(increment > 0);
     var payload: [4]u8 = undefined;
@@ -1425,7 +1428,9 @@ pub const Connection = struct {
     /// connection window. Updates our receive accounting to match.
     /// `increment` must be > 0 (`error.InvalidIncrement`) and the resulting
     /// receive window must stay <= 2^31-1 (§6.9.1, `error.WindowOverflow`);
-    /// on either error nothing changes and nothing is written.
+    /// on any error nothing changes and nothing is written: the frame's room
+    /// is taken before a window is raised, or credit that found no memory
+    /// would be credit the peer never hears of.
     pub fn sendWindowUpdate(
         c: *Connection,
         out: *std.ArrayList(u8),
@@ -1433,6 +1438,7 @@ pub const Connection = struct {
         increment: u31,
     ) SendError!void {
         if (increment == 0) return error.InvalidIncrement;
+        try out.ensureUnusedCapacity(c.gpa, window_update_len);
         if (stream_id == 0) {
             if (c.conn_recv_window + increment > max_window_size) return error.WindowOverflow;
             c.conn_recv_window += increment;
@@ -3214,6 +3220,39 @@ test "connection: DATA past the receive window → FLOW_CONTROL_ERROR" {
     // 5 × 16000 = 80000 > 65535: the fifth frame overdraws the window.
     for (0..5) |_| try encodeData(gpa, &wire, 1, &chunk, .{});
     try expectViolation(&conn, wire.items, error.FlowControlError, .connection);
+}
+
+test "connection: a WINDOW_UPDATE that finds no memory raises no window, of the connection or of a stream" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try encodeHeaders(gpa, &wire, 1, &.{0x82}, .{});
+    try conn.recv(wire.items, &out, &events);
+    // Whatever was answered has left, with its memory.
+    out.clearAndFree(gpa);
+    const of_conn = conn.conn_recv_window;
+    const of_stream = conn.stream(1).?.recv_window;
+
+    var none: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    conn.gpa = none.allocator();
+    defer conn.gpa = gpa;
+    for ([_]u31{ 0, 1 }) |id| try testing.expectError(error.OutOfMemory, conn.sendWindowUpdate(&out, id, 1000));
+    try testing.expectEqual(of_conn, conn.conn_recv_window);
+    try testing.expectEqual(of_stream, conn.stream(1).?.recv_window);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    // With memory each is counted once, and said.
+    conn.gpa = gpa;
+    for ([_]u31{ 0, 1 }) |id| try conn.sendWindowUpdate(&out, id, 1000);
+    try testing.expectEqual(of_conn + 1000, conn.conn_recv_window);
+    try testing.expectEqual(of_stream + 1000, conn.stream(1).?.recv_window);
+    try testing.expectEqual(@as(usize, 2 * window_update_len), out.items.len);
 }
 
 test "connection: DATA past its stream's window is charged to the connection, and given back" {

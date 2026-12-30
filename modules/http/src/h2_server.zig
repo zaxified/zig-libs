@@ -819,6 +819,10 @@ const Session = struct {
     /// window yet (`offerConn`). With `h2.Connection`'s own books it makes a
     /// whole window at any time: `checkCredit`.
     conn_unsent: usize = 0,
+    /// A WINDOW_UPDATE found no memory: what it was to give back is still in
+    /// `conn_unsent`, `Job.unsent` or `OpenResponse.unsent`, and `grantAgain`
+    /// offers it once more.
+    credit_lost: bool = false,
     /// How often the connection's receive window was opened.
     opened: u32 = 0,
     /// Requests that are collected before their handler starts and are not whole,
@@ -1262,6 +1266,11 @@ const Session = struct {
     /// `Gate.leave`: a task other than the connection's lets the gate go.
     fn leaveHandler(g: *Gate) void {
         const s: *Session = @alignCast(@fieldParentPtr("gate", g));
+        // Credit that found no memory for its frame. Its client may wait for
+        // just that, and the connection's task may be in its read by now, where
+        // nothing but the client brings it back to `pump`. So every section of
+        // a handler offers it again, and what that stages leaves with the rest.
+        if (s.credit_lost and !s.broken) s.grantAgain();
         const owes = s.owes;
         s.owes = false;
         s.counted = s.wire.items.len;
@@ -1388,6 +1397,7 @@ const Session = struct {
         {
             s.gate.lock();
             defer s.unlockOwner();
+            if (s.credit_lost) s.grantAgain();
             s.flushWire() catch return error.Closed;
             s.startClocks();
         }
@@ -1661,9 +1671,9 @@ const Session = struct {
     fn grantRest(s: *Session, open: *OpenResponse) bool {
         const avail: i64 = if (s.conn.stream(open.id)) |st| st.recv_window else 0;
         if (!shouldSendCredit(open.unsent, s.conn.local_settings.initial_window_size, avail)) return false;
-        s.grant(open.id, open.unsent);
-        open.unsent = 0;
-        return true;
+        const given = s.grant(open.id, open.unsent);
+        open.unsent -= given;
+        return given != 0;
     }
 
     /// The handler took `n` octets of `id`: the stream's window gets them back,
@@ -1678,16 +1688,21 @@ const Session = struct {
         var staged = s.offerConn();
         if (!job.complete and !job.rst) {
             job.unsent += take;
-            const avail: i64 = if (s.conn.stream(id)) |st| st.recv_window else 0;
-            if (shouldSendCredit(job.unsent, s.conn.local_settings.initial_window_size, avail)) {
-                s.grant(id, job.unsent);
-                job.unsent = 0;
-                staged = true;
-            }
+            staged = s.offerStream(id, job) or staged;
         }
         // Unsent stream credit of a stream that ended is dropped with it:
         // the peer can never send on it again (§6.9 "dead weight").
         if (staged) s.stageWire() catch {};
+    }
+
+    /// Stage what the window of `id` is owed back, if it is worth a frame by
+    /// now. Returns whether one was staged.
+    fn offerStream(s: *Session, id: u31, job: *Job) bool {
+        const avail: i64 = if (s.conn.stream(id)) |st| st.recv_window else 0;
+        if (!shouldSendCredit(job.unsent, s.conn.local_settings.initial_window_size, avail)) return false;
+        const given = s.grant(id, job.unsent);
+        job.unsent -= given;
+        return given != 0;
     }
 
     /// Stage what the connection's window is owed back, if it is worth a frame
@@ -1695,10 +1710,30 @@ const Session = struct {
     fn offerConn(s: *Session) bool {
         const n = s.conn_unsent -| s.aboveUnread();
         if (!shouldSendCredit(n, h2.default_initial_window_size, s.conn.conn_recv_window)) return false;
-        s.grant(0, n);
-        s.conn_unsent -= n;
+        const given = s.grant(0, n);
+        if (given == 0) return false;
+        s.conn_unsent -= given;
         s.opened +%= 1;
         return true;
+    }
+
+    /// Credit that found no memory for its frame, once more: the connection's,
+    /// that of every request that can still receive, and that of responses left
+    /// open. Called where the connection would otherwise stand until a clock:
+    /// before its task waits for the client (`pump`), and with a dispatcher at
+    /// the end of every section of a handler (`leaveHandler`), which is also
+    /// what sends it. **Caller holds the lock.**
+    fn grantAgain(s: *Session) void {
+        s.credit_lost = false;
+        var staged = s.offerConn();
+        for (s.jobs.keys(), s.jobs.values()) |id, *job| {
+            if (job.unsent == 0 or job.complete or job.rst) continue;
+            staged = s.offerStream(id, job) or staged;
+        }
+        for (s.detached.items) |*open| {
+            if (open.unsent != 0 and open.incomplete) staged = s.grantRest(open) or staged;
+        }
+        if (staged) s.stageWire() catch {};
     }
 
     /// How many of the octets nobody has taken are more than `Limits.max_unread`.
@@ -1727,15 +1762,28 @@ const Session = struct {
 
     const shouldSendCredit = h2.shouldSendCredit;
 
-    /// Stage WINDOW_UPDATE(s) worth `n` octets for `id` (0 = connection).
-    /// Split so a single grant larger than 2^31-1 cannot be mis-encoded.
-    fn grant(s: *Session, id: u31, n: usize) void {
+    /// Stage WINDOW_UPDATE(s) worth `n` octets for `id` (0 = connection), and
+    /// say how many of them are given. Split so a single grant larger than
+    /// 2^31-1 cannot be mis-encoded.
+    ///
+    /// Fewer than `n` only when a frame found no memory: nothing was counted
+    /// for it (`h2.Connection.sendWindowUpdate`), the caller keeps the rest as
+    /// owed, and `credit_lost` has it offered again. A window that cannot take
+    /// the credit, or a stream that never was, is not owed anything: given.
+    fn grant(s: *Session, id: u31, n: usize) usize {
         var left = n;
         while (left != 0) {
             const inc: u31 = @intCast(@min(left, @as(usize, h2.max_window_size)));
-            s.conn.sendWindowUpdate(&s.wire, id, inc) catch return;
+            s.conn.sendWindowUpdate(&s.wire, id, inc) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    s.credit_lost = true;
+                    return n - left;
+                },
+                else => return n,
+            };
             left -= inc;
         }
+        return n;
     }
 
     /// A detached stream was reset, by the peer or for an error of the peer's:
@@ -4282,6 +4330,92 @@ test "h2 streaming request: a stream that has ended gets no credit, the connecti
     try testing.expect(peer.wu_conn <= coalesce_body_len);
     try testing.expectEqual(@as(u64, 0), peer.streamCredit(sid));
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
+}
+
+test "h2 streaming request: credit that finds no memory for its frame stays owed, and is offered again before anybody waits" {
+    // Who offers it again: with a dispatcher the next section of a handler,
+    // which sends it too, since the connection's task may be in its read; else
+    // the connection's task before it waits for the client.
+    for ([_]enum { handler, owner }{ .handler, .owner }) |who| {
+        errdefer std.debug.print("offered again by the {t}\n", .{who});
+        var counted: testing.FailingAllocator = .init(testing.allocator, .{});
+        const gpa = counted.allocator();
+        var peer: TestPeer = .init(testing.allocator, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/stream-count"), false);
+        const body = try testing.allocator.alloc(u8, coalesce_body_len);
+        defer testing.allocator.free(body);
+        @memset(body, 'w');
+        try peer.conn.sendData(&peer.wire, sid, body, false);
+
+        // A client that has ended: nothing more comes from it.
+        var in: Reader = .fixed("x");
+        in.toss(1);
+        var sent: [64]u8 = undefined;
+        var out: Writer = .fixed(&sent);
+        // Nothing unread is given back before a handler took it: the
+        // connection's credit waits for the same call as the stream's.
+        var opts = streamOpts();
+        opts.limits.max_unread = 0;
+        var s: Session = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &out, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+        defer s.deinit();
+        try s.conn.recv(peer.wire.items, &s.wire, &s.events);
+        s.processEvents();
+        const full = h2.default_initial_window_size;
+        try testing.expectEqual(@as(usize, coalesce_body_len), s.conn_unsent);
+        try testing.expectEqual(@as(usize, coalesce_body_len), s.jobs.getPtr(sid).?.owed);
+        // What the session said so far has left, and took its memory along.
+        s.wire.clearAndFree(gpa);
+
+        if (who == .handler) {
+            s.gate.threaded = true;
+            s.gate.leave = Session.leaveHandler;
+        }
+
+        // The handler takes all of it, and no frame finds memory: not in its
+        // section, and not at the end of it.
+        counted.fail_index = counted.alloc_index;
+        s.gate.lock();
+        s.credit(sid, coalesce_body_len);
+        s.gate.unlock();
+        try testing.expect(s.credit_lost);
+        try testing.expectEqual(@as(usize, 0), out.buffered().len);
+        try testing.expectEqual(@as(usize, 0), s.wire.items.len);
+        // Neither window was raised for a frame that does not exist, and both
+        // know what they are owed.
+        try testing.expectEqual(@as(i64, full - coalesce_body_len), s.conn.conn_recv_window);
+        try testing.expectEqual(@as(i64, full - coalesce_body_len), s.conn.stream(sid).?.recv_window);
+        try testing.expectEqual(@as(usize, coalesce_body_len), s.conn_unsent);
+        try testing.expectEqual(@as(usize, coalesce_body_len), s.jobs.getPtr(sid).?.unsent);
+        s.checkCredit();
+
+        counted.fail_index = std.math.maxInt(usize);
+        switch (who) {
+            // Its next section, whatever it is for: nobody else sends here.
+            .handler => {
+                s.gate.lock();
+                s.gate.unlock();
+            },
+            // The client has ended, so its turn ends there, with all sent.
+            .owner => try testing.expectError(error.Closed, s.pump()),
+        }
+        try testing.expect(!s.credit_lost);
+        try testing.expectEqual(@as(i64, full), s.conn.conn_recv_window);
+        try testing.expectEqual(@as(i64, full), s.conn.stream(sid).?.recv_window);
+        try testing.expectEqual(@as(usize, 0), s.conn_unsent);
+        try testing.expectEqual(@as(usize, 0), s.jobs.getPtr(sid).?.unsent);
+        // Two WINDOW_UPDATE frames: the connection's, then the stream's.
+        var want: [26]u8 = undefined;
+        for ([_]u31{ 0, sid }, 0..) |id, i| {
+            const frame = want[i * 13 ..][0..13];
+            frame[0..4].* = .{ 0, 0, 4, 8 };
+            frame[4] = 0;
+            std.mem.writeInt(u32, frame[5..9], id, .big);
+            std.mem.writeInt(u32, frame[9..13], coalesce_body_len, .big);
+        }
+        try testing.expectEqualSlices(u8, &want, out.buffered());
+    }
 }
 
 test "h2 streaming request: max_body_bytes → 413, the connection survives" {

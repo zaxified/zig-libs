@@ -5,6 +5,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDITIVE** (server, a tunnel over HTTP/1.1 and TLS): `Server.Upgraded.share()`. A handler that reads
+  on one task and writes on another calls it before it starts the second, and a write that waits for the client no
+  longer stops the reads. Without it the two took turns at the connection's lock, which a write holds while it waits, so
+  a client that wrote and read nothing meanwhile was not read and both sides stood. It costs a copy of what is written
+  and up to about 80 KiB that stay with the connection, as HTTP/2 with a dispatcher has had; without the call nothing
+  changes. Nothing to do without TLS or after an extended CONNECT.
+
+- **2026-12-30** — **FIXED** (HTTP/2 server, and the framer both sides use): credit for a client whose WINDOW_UPDATE
+  found no memory was lost. The window was raised and the debt forgotten, the frame never written: the client's upload
+  stood until a clock ended the stream. `h2.Connection.sendWindowUpdate` now takes the frame's room before it counts
+  anything, and the server keeps what it could not give and offers it again before its task waits for the client, and
+  with a dispatcher whenever a handler lets go of the session's lock (it is then sent by that handler). The client's
+  side still forgets such credit (backlog).
+
 - **2026-12-30** — **FIXED** (client, HTTP/1.1 without TLS): a streamed upload of a declared length on a pooled
   connection whose first write is a file (`Upload.writer().sendFileAll`) and fails with nothing gone no longer takes a
   response that lay on the connection for its answer. A chunked upload and one over TLS never hand a file to the

@@ -582,6 +582,24 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   otherwise. After a failed send no record follows. Cost: a copy of the sealed octets, and a list of up to about 80 KiB per
   connection, grown by the longest flush. A connection without a dispatcher has neither. The write clock is the transport's,
   so it counts from when the socket stops taking. HTTP/3 has no such write.
+- *A tunnel over HTTP/1.1 and TLS with two tasks* (`Server.Upgraded.share`, 2026-12-30): a handler that reads on one
+  task and writes on another says so before the second one exists, and the connection is shared in the same way from
+  there on (what was written is flushed first). Without it the two are free of a race but take turns at the
+  connection's mutex, which a write holds while it waits for the client: a client that writes and reads nothing meanwhile
+  is then not read, and both sides stand. It is the handler's to say because the copy is not free and a tunnel of one
+  task has no use for it. Nothing to do without TLS, after an extended CONNECT, or a second time. Tests
+  (`tls_threads_test.zig`): the server's write stands, 64 KiB written by a client that reads nothing are all read
+  (without the call none of it was within 30 s), and every octet of 1 MiB each way is in its place with and without it.
+- *Credit that finds no memory* (HTTP/2 server, 2026-12-30): `h2.Connection.sendWindowUpdate` takes the frame's room
+  before it raises a window, so a WINDOW_UPDATE that cannot be written counts nothing. `Session.grant` says how much
+  was given; what was not stays owed (`conn_unsent`, `Job.unsent`, `OpenResponse.unsent`) and is offered again where
+  the connection would otherwise stand: before its task waits for the client (`pump`), and with a dispatcher at the end
+  of every section of a handler under the session's lock (`leaveHandler`: a read that finds nothing and goes on to
+  wait, a write, the end of the response; a tunnel's too), which is the task that then sends it, since the connection's
+  task may be in its read. Before, the window was raised, the debt forgotten and the frame never sent: the client's
+  upload stood until a clock ended the stream. A connection where neither happens while memory is short still stands
+  until then. (The first cut of this asked from `awaitsBody`: never called without `wantsWaits`, and left through
+  `Gate.release`, which sends nothing. Found by the review, 2026-12-30.)
 - *WINDOW_UPDATE coalescing* (`Session.shouldSendCredit`): credit is sent once it is at least half the window
   (nghttp2 `nghttp2_should_send_window_update`, h2o's connection window) or at least the peer's remaining room
   (Go `x/net/http2` `inflow.add`, h2o's stream window); Go's extra 4 KiB floor is not taken (nghttp2 and h2o have
@@ -1403,20 +1421,17 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
   delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
   `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.
-- **Credit for a client is lost when there is no memory for its frame, HTTP/2 server** (2026-12-28). `h2_server.Session.grant`
-  raises our window and forgets what is owed, and then the 13 octets of WINDOW_UPDATE find no memory: the client never hears of
-  it, and its upload stands until a clock ends the stream. The frame's room has to be reserved before anything is counted, and
-  somebody has to try again. Size: S.
+- **Credit for a server is forgotten when there is no memory for its frame, HTTP/2 client** (2026-12-30).
+  `h2_client.Session.stageGrant` gives up at the first WINDOW_UPDATE that finds no memory and keeps no account of what it
+  was to give back: the window is no longer raised for it (the framer takes the frame's room first), but nobody offers
+  the credit again, so a download stands until a clock ends it. The server's side is repaired (`Session.grant`,
+  `grantAgain`); the client needs the same account, beside the one it has for credit that waits for another task's send
+  (`Session.credit`, `Pending.credit`). Size: S.
 - **`ProxyHandler`: the end of an answer over HTTP/2 and HTTP/3 waits for the end of the upload** (2026-12-25). The body of
   an early answer is flushed at once; END_STREAM, and the trailers before it, leave when the handler has returned, and it
   joins the upload first: up to 20 s behind a backend that takes the body slowly and has windows larger than the socket's
   buffer. It takes a way to end the stream before the handler returns, in the framer of `mux.zig` (`finish` behind
   `ResponseWriter.end` and a flush, once, with the request's body still being read by another task). Size: S-M.
-- **A tunnel over HTTP/1.1 and TLS: a write that waits stops the reads** (2026-12-25). `Server.Upgraded` read by one thread
-  and written by another is free of a race (`tls_listener.Session.mutex`), but that lock is held while a send waits, so both
-  sides stop when the client writes and does not read meanwhile. `tls_listener.Session.share` is the cure and is called for
-  HTTP/2 with a dispatcher only: it costs a copy, which a tunnel of one thread need not pay. To call it, `Upgraded` needs a
-  way for the handler to say that it has two. Size: S.
 - **The connection's own task sends its small frames itself when nobody else is sending** (2026-12-25): acks and credit, tens
   of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
   It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
