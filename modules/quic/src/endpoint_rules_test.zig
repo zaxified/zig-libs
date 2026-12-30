@@ -271,8 +271,9 @@ test "endpoint: with a shared address check the rate of Retries is that of the v
     for (0..100) |_| try testing.expect(r.hit(e, from(1), r.copy(sent)).? == .reply);
 }
 
-test "endpoint: the highest rate of Retries a configuration may name is taken, though a shared value could not hold it" {
-    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .retries_per_second = 1_000_000_000 }) });
+test "endpoint: a rate of Retries in the configuration that a shared value could not hold is no lower for that" {
+    // One more than 24 bits hold: cut to them it would be none at all.
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .retries_per_second = 1 << 24 }) });
     defer r.deinit();
     const e = r.server();
     const sent = try r.initial(.{});
