@@ -5,6 +5,33 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED, BEHAVIOURAL**, how often packets are acknowledged (draft-ietf-quic-ack-frequency-14;
+  provisional codepoints: transport parameter `min_ack_delay` 0xff04de1b, frames ACK_FREQUENCY 0xaf and
+  IMMEDIATE_ACK 0x1f). New `Config.ack_frequency` (`Config.AckFrequency`).
+  **On the wire by default:** every connection now sends `min_ack_delay` (1 ms, never above its `max_ack_delay`)
+  and does what a peer's ACK_FREQUENCY asks: after how many ack-eliciting packets an ACK leaves, how long one may
+  wait, how far behind a missing packet is before the gap hurries one; IMMEDIATE_ACK is answered at once. A delay
+  below what we said or of 2^14 ms and more closes with PROTOCOL_VIOLATION; an older or repeated frame counts as
+  useless. `min_ack_delay_us = null` restores the old wire: no parameter, and either frame is FRAME_ENCODING_ERROR
+  as before. Without a frame from the peer nothing changes, except that the delay of an ACK that waits now runs
+  from the first packet that waits, not from the last one (they were the same while every second packet was
+  acknowledged at once).
+  **Off by default:** `ask_packets`. With a number, a peer that sent `min_ack_delay` is asked to let up to so many
+  packets go unacknowledged (a sixteenth of the congestion window, at least 1) and to hurry for a gap only at the
+  path's packet threshold; one frame at a time, at most one a round trip; from the first frame on, probes,
+  keep-alives and probes for the datagram size say IMMEDIATE_ACK instead of PING. Measured on the simulated
+  bottleneck: at 100 Mbit/s 18 % of the acknowledgements at the same use of the link; at 10 Mbit/s 61 % of them,
+  for one point of the link where the queue is a quarter of the window (SPEC, *How often packets are acknowledged*).
+  **Also new: `Connection.acknowledgeNow()`**: the acknowledgement that waits for its delay leaves with the next
+  `transmit` (for a caller that is about to put a connection away for a while; nothing waits, nothing is sent);
+  `Recovery.acknowledgeNow`, the tracker's `hurry`.
+  New in the parts: `frame.Kind.ack_frequency`, `.immediate_ack`, `frame.AckFrequency`, `frame.ack_frequency_type`,
+  `transport_params.Parameters.min_ack_delay_us` (refused above `max_ack_delay`), `Recovery.ackFrequency`,
+  `Recovery.ackAtOnce`, the tracker's `ask` and `immediate`, `ack_tracker.reordering_threshold`, qlog frames
+  `ack_frequency` and `immediate_ack`. **Changed meaning:** `ack_tracker.eliciting_threshold` is 1, the packets
+  that may go without an ACK (was 2, the packet that gets one); a parser that got type 0x1f or 0x40 0xaf answers
+  with a frame where it said `UnknownFrame`.
+
 - **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests only, from the mutation run over the two entries below (the
   memory of packets given up, the time threshold, persistent congestion taken back): a run alone is something to look
   for; the window of bits moves by whole words and each word keeps its bits and its time; the last number of the

@@ -251,6 +251,8 @@ const FrLabel = enum {
     application_close,
     handshake_done,
     datagram,
+    ack_frequency,
+    immediate_ack,
     unencodable,
     damaged_parsed,
     damaged_refused,
@@ -379,6 +381,8 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             .path_response => .{ .path_response = data[0..8].* },
             .connection_close => .{ .connection_close = .{ .code = @fromBackingInt(number(src)), .frame_type = number(src), .reason = slice } },
             .application_close => .{ .application_close = .{ .code = number(src), .reason = slice } },
+            .ack_frequency => .{ .ack_frequency = .{ .sequence = number(src), .eliciting_threshold = number(src), .max_ack_delay_us = number(src), .reordering_threshold = number(src) } },
+            .immediate_ack => .immediate_ack,
         };
         const out = wire[pos..];
         const n = f.write(out) catch |err| switch (err) {

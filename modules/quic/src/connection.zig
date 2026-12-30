@@ -34,6 +34,7 @@ const paths = @import("connection_paths.zig");
 const datagram = @import("datagram.zig");
 const qlog = @import("qlog.zig");
 const mtu = @import("connection_mtu.zig");
+const ack_frequency = @import("connection_ack_frequency.zig");
 const Pool = @import("pool.zig").Pool;
 const SendBuffer = @import("send_buffer.zig").SendBuffer;
 const RecvBuffer = @import("recv_buffer.zig").RecvBuffer;
@@ -102,6 +103,8 @@ pub const Config = struct {
     max_datagram: u16 = 1452,
     algorithm: congestion.Algorithm = .cubic,
     max_ack_delay_ms: u14 = 25,
+    /// How often packets are acknowledged, where the two ends agree on it.
+    ack_frequency: AckFrequency = .{},
     /// Packets protected with one 1-RTT key before we change it; the limit of the AEAD holds anyway.
     key_update_after: u64 = 1 << 20,
     /// Useless but legal frames: how many at once, and how many per second (1 to 10^9). More close the
@@ -132,6 +135,24 @@ pub const Config = struct {
     /// file's line. The exporter secret is not among them. A server ignores this: it logs through
     /// `tlsserver.Config.key_log`.
     client_key_log: ?tlsserver.KeyLog = null,
+
+    /// ACK_FREQUENCY and IMMEDIATE_ACK (draft-ietf-quic-ack-frequency-14). An Internet-Draft: the transport
+    /// parameter and the frame types are its provisional ones, and a peer of another revision may not know them.
+    pub const AckFrequency = struct {
+        /// Microseconds, as the transport parameter `min_ack_delay` says it: the peer may send both frames, and
+        /// its packets are acknowledged as its ACK_FREQUENCY asks, after a delay of no less than this (and never
+        /// more than `max_ack_delay_ms`, which also bounds what is said). Until such a frame comes nothing
+        /// changes. Null: the parameter is not sent, and either frame closes the connection as one nobody knows.
+        min_ack_delay_us: ?u32 = 1000,
+        /// The most ack-eliciting packets a peer that takes ACK_FREQUENCY is asked to receive before it
+        /// acknowledges; RFC 9000 has it acknowledge every second one. 0, the default: it is asked nothing. Else
+        /// it is asked for an eighth of what the congestion window holds, from 1 to this number, as the window
+        /// moves, and to acknowledge a gap only when a packet is as far behind as loss detection here waits for;
+        /// its delay stays what it said at the handshake. Probes then carry IMMEDIATE_ACK. With 1 only the gap
+        /// is asked for.
+        ask_packets: u16 = 0,
+    };
+
     /// DATAGRAM frames. Sending needs only that the peer takes them; receiving needs
     /// `max_frame_size`.
     pub const Datagrams = struct {
@@ -424,6 +445,8 @@ const Own = struct {
     crypto_len: u32 = 0,
     handshake_done: bool = false,
     new_token: bool = false,
+    /// 0: no ACK_FREQUENCY frame; else how many had left with this one.
+    ack_frequency: u32 = 0,
     cid_count: u8 = 0,
     retire_count: u8 = 0,
     /// Sequence numbers of NEW_CONNECTION_ID, then of RETIRE_CONNECTION_ID.
@@ -431,7 +454,7 @@ const Own = struct {
     retired: [ids.max_retiring]u62 = undefined,
 
     pub fn isEmpty(o: *const Own) bool {
-        return o.crypto_len == 0 and !o.handshake_done and !o.new_token and o.cid_count == 0 and o.retire_count == 0;
+        return o.crypto_len == 0 and !o.handshake_done and !o.new_token and o.ack_frequency == 0 and o.cid_count == 0 and o.retire_count == 0;
     }
 };
 
@@ -535,6 +558,10 @@ pub const Connection = struct {
     peer_active_cids: u62 = 2,
     peer_grease_bit: bool = false,
     idle_timeout: u64,
+    /// What we ask of the peer's acknowledgements (ACK_FREQUENCY).
+    ack_ask: ack_frequency.State = .{},
+    /// One above the largest sequence number of the peer's ACK_FREQUENCY frames; 0: none came.
+    ack_asked_end: u62 = 0,
 
     own_rows: std.ArrayList(Own) = .empty,
     own_free: u32 = no_row,
@@ -721,6 +748,7 @@ pub const Connection = struct {
         var p: transport_params.Parameters = .{
             .max_idle_timeout_ms = cfg.idle_timeout_ms,
             .max_ack_delay_ms = cfg.max_ack_delay_ms,
+            .min_ack_delay_us = if (ack_frequency.least(c)) |us| @as(u62, us) else null,
             .active_connection_id_limit = ids.max_remote,
             .initial_source_connection_id = o.local_cid,
             .grease_quic_bit = cfg.grease,
@@ -1011,6 +1039,14 @@ pub const Connection = struct {
         const by = c.now +| @max(within, 3 * c.recovery.probeTimeout());
         if (c.answer_by == null) c.answer_from = c.recovery.numbers()[@backingInt(recovery_mod.Space.application)];
         c.answer_by = @min(by, c.answer_by orelse by);
+    }
+
+    /// The acknowledgement that waits for its delay leaves with the next `transmit`: for a caller that knows that
+    /// nothing more comes soon and is about to put the connection away, so that its peer need not send a probe
+    /// and no timer has to be served for an ACK alone. Nothing waits: nothing happens; 1-RTT packets only, the
+    /// others are acknowledged at once anyway. Behind an `Endpoint`, `wake` the connection after it.
+    pub fn acknowledgeNow(c: *Connection) void {
+        c.recovery.acknowledgeNow();
     }
 
     /// An ACK frame was processed: is it the answer `expectAnswer` waits for?
@@ -1546,6 +1582,7 @@ pub const Connection = struct {
         if (own.crypto_len != 0) if (c.cryptoOf(space)) |s| try s.out.onLost(c.gpa, own.crypto_offset, own.crypto_len, false);
         c.handshake_done_owed = c.handshake_done_owed or own.handshake_done;
         c.new_token_owed = c.new_token_owed or own.new_token;
+        if (own.ack_frequency != 0) ack_frequency.lost(c, own.ack_frequency);
         for (own.cids[0..own.cid_count]) |seq| c.local_ids.lost(seq);
         for (own.retired[0..own.retire_count]) |seq| c.remote_ids.lost(seq);
     }
@@ -1586,6 +1623,7 @@ pub const Connection = struct {
                 _ = try s.out.onAcked(c.pool, own.crypto_offset, own.crypto_len, false);
             };
             for (own.retired[0..own.retire_count]) |seq| c.remote_ids.acked(seq);
+            if (own.ack_frequency != 0) ack_frequency.acked(c, own.ack_frequency);
             if (!own.stream.isEmpty()) try c.streams.onAcked(own.stream);
         }
 

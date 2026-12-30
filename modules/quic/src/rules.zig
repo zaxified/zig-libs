@@ -74,6 +74,8 @@ fn rule(kind: Kind) Rule {
         .handshake_done => .{ .in = one, .only = .server },
         // RFC 9221 §4.
         .datagram => .{ .in = app },
+        // draft-ietf-quic-ack-frequency-14 §3: the parameter that allows them is not remembered, so never in 0-RTT.
+        .ack_frequency, .immediate_ack => .{ .in = one },
     };
 }
 
@@ -132,6 +134,8 @@ test "table 3 of RFC 9000, row by row (I, 0, H, 1; RETIRE_CONNECTION_ID without 
         .{ .k = .path_challenge, .pkts = "_0_1" },      .{ .k = .path_response, .pkts = "___1" },
         .{ .k = .connection_close, .pkts = "I0H1" },    .{ .k = .application_close, .pkts = "_0_1" },
         .{ .k = .handshake_done, .pkts = "___1" },      .{ .k = .datagram, .pkts = "_0_1" },
+        // Not of the table: draft-ietf-quic-ack-frequency-14 §3.
+        .{ .k = .ack_frequency, .pkts = "___1" },       .{ .k = .immediate_ack, .pkts = "___1" },
     };
     try testing.expectEqual(@typeInfo(Kind).@"enum".field_names.len, rows.len);
     for (rows) |row| {

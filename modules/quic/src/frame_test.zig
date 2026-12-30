@@ -21,7 +21,7 @@ test "refusals, and the transport error each closes with" {
     try refuses(error.NonMinimalType, &.{ 0x80, 0, 0, 0x3f });
     try refuses(error.UnknownFrame, &.{ 0x40, 0x40 });
     try refuses(error.Truncated, &.{0x40});
-    try refuses(error.UnknownFrame, &.{0x1f});
+    try refuses(error.UnknownFrame, &.{0x20});
     try refuses(error.UnknownFrame, &.{0x2f});
     try refuses(error.UnknownFrame, &.{0x32});
     try refuses(error.UnknownFrame, &.{0x3f});
@@ -158,7 +158,7 @@ test "padding is one value, and the iterator walks a payload" {
     try testing.expectError(error.NoFrames, empty.next());
     try testing.expectEqual(@as(?Frame, null), try empty.next());
 
-    var bad = frame.Iterator.init(&.{ 0x01, 0x1f, 0x01 });
+    var bad = frame.Iterator.init(&.{ 0x01, 0x20, 0x01 });
     _ = try bad.next();
     try testing.expectError(error.UnknownFrame, bad.next());
     try testing.expectEqual(@as(?Frame, null), try bad.next());
@@ -258,8 +258,40 @@ test "the iterator says which frame type it met, and each kind has its lowest" {
         try testing.expectError(c.err, bad.next());
         try testing.expectEqual(c.t, bad.frameType());
     }
-    const lowest = [_]u62{ 0, 1, 2, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x30 };
+    const lowest = [_]u62{ 0, 1, 2, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x30, 0xaf, 0x1f };
     for (std.enums.values(frame.Kind), lowest) |k, want| try testing.expectEqual(want, k.wireType());
+}
+
+test "ACK_FREQUENCY and IMMEDIATE_ACK of draft-ietf-quic-ack-frequency-14: the type in two octets, four numbers, and back" {
+    // 0xaf does not fit one octet of a varint: 0x40 0xaf. Sequence 5, 10 packets, 25 ms, a distance of 3.
+    const wire = [_]u8{ 0x40, 0xaf, 5, 10, 0x80, 0x00, 0x61, 0xa8, 3, 0x1f, 0x01 };
+    var it = frame.Iterator.init(&wire);
+    const f = (try it.next()).?;
+    try testing.expectEqual(@as(u62, 0xaf), it.frameType());
+    try testing.expectEqualDeep(frame.AckFrequency{ .sequence = 5, .eliciting_threshold = 10, .max_ack_delay_us = 25_000, .reordering_threshold = 3 }, f.ack_frequency);
+    try testing.expectEqual(Frame.immediate_ack, (try it.next()).?);
+    try testing.expectEqual(@as(u62, 0x1f), it.frameType());
+    try testing.expectEqual(Frame.ping, (try it.next()).?);
+    try testing.expectEqual(@as(?Frame, null), try it.next());
+
+    var buf: [16]u8 = undefined;
+    const n = try f.write(&buf);
+    try testing.expectEqual(f.encodedLen(), n);
+    try testing.expectEqualSlices(u8, wire[0..9], buf[0..n]);
+    try testing.expectEqualSlices(u8, &.{0x1f}, buf[0..try (@as(Frame, .immediate_ack)).write(&buf)]);
+    // Every number is one of 62 bits; none has a range of its own here, the connection knows what it said.
+    const most: Frame = .{ .ack_frequency = .{ .sequence = varint.max, .eliciting_threshold = varint.max, .max_ack_delay_us = varint.max, .reordering_threshold = 0 } };
+    var long: [40]u8 = undefined;
+    const m = try most.write(&long);
+    try testing.expectEqual(@as(usize, 2 + 8 + 8 + 8 + 1), m);
+    try testing.expectEqualDeep(most, (try frame.parse(long[0..m])).frame);
+
+    // Each field that ends early, the type in four octets, and the neighbours of the type.
+    for (1..9) |len| try refuses(error.Truncated, wire[0..len]);
+    try refuses(error.NonMinimalType, &.{ 0x80, 0, 0, 0xaf, 5, 10, 1, 3 });
+    try refuses(error.UnknownFrame, &.{ 0x40, 0xae, 5, 10, 1, 3 });
+    try refuses(error.UnknownFrame, &.{ 0x40, 0xb0, 5, 10, 1, 3 });
+    try testing.expectError(error.BufferTooShort, f.write(buf[0..8]));
 }
 
 test "DATAGRAM of RFC 9221 in both forms, parsed and written again" {

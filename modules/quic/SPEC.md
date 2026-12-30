@@ -50,7 +50,7 @@ the project's public reputation, not read or measured.
 | keying material exporter (RFC 5705) of a connection: quinn `export_keying_material`; `tlsclient.quic` and `tlsserver` have the call, `Connection` does not reach it | missing, nobody would (S, both) |
 | `preferred_address`: parsed (`transport_params.zig:100`), never offered, not acted on. No stack offers it without being configured *(verified)* | missing, nobody would |
 | BBR. **Not the default anywhere checked**: ngtcp2 CUBIC (`ngtcp2_settings.c:47`), quinn CUBIC, quiche CUBIC, nginx CUBIC only, curl keeps ngtcp2's, quic-go NewReno and has no BBR *(all verified)*; msquic and s2n-quic CUBIC *(inferred)* | missing, nobody would |
-| ACK_FREQUENCY (draft): quinn sends `min_ack_delay` by default and asks for nothing unless configured; ngtcp2 has none *(verified)* | missing, nobody would |
+| ACK_FREQUENCY (draft): quinn sends `min_ack_delay` by default and asks for nothing unless configured; ngtcp2 has none *(verified)* | done, as quinn: `min_ack_delay` is sent by default and a peer's frames are obeyed; nothing is asked unless `Config.ack_frequency.ask_packets` is set (section "How often packets are acknowledged"). The codepoints are those of draft 14; which draft quinn speaks was not checked |
 | multipath: none of ngtcp2, quinn, quiche, quic-go in these versions *(verified by search)* | nobody does |
 | reliable stream reset (quic-go, off by default; for WebTransport drafts) | missing, nobody would |
 | pluggable congestion control, a cap on the send rate, L4S / Prague | missing, nobody would |
@@ -410,7 +410,7 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 - **An ACK is refused before it is used.** All ranges are checked first, so a `ProtocolViolation` changed nothing.
   An `OutOfMemory` of the handler is reported after everything was done and told.
 
-`@sizeOf(Recovery(u64))` is about 2.8 KiB (2,824 octets), 1 KiB of it the bitmap, 336 what recognising a spurious
+`@sizeOf(Recovery(u64))` is about 2.8 KiB (2,872 octets), 1 KiB of it the bitmap, 336 what recognising a spurious
 loss takes. The ring comes on top, 32 octets per packet in
 flight, 256 octets at least.
 
@@ -425,7 +425,8 @@ flight, 256 octets at least.
 | persistent congestion | 3 probe timeouts | RFC 9002 §7.6.1 |
 | initial and minimum window | min(10 m, max(2 m, 14 720)), 2 m | RFC 9002 §7.2 |
 | probe packets, back-off limit | 2, 2^30 | RFC 9002 §6.2.4; the limit is ours |
-| ACK of every second packet, and at once after reordering, a gap or CE | 2 | RFC 9000 §13.2.1, §13.2.2 |
+| ACK of every second packet, and at once after reordering, a gap or CE, until the peer asks otherwise | 1 packet without, a distance of 1 | RFC 9000 §13.2.1, §13.2.2; → *How often packets are acknowledged* |
+| acknowledgements asked of a peer while a window arrives | 16 at least | ours; the draft wants one a round trip at the least (§8.1) |
 | ranges in one ACK frame | 32 | as ngtcp2 |
 | numbers left out | one per 2 · 256 at first, doubling to 2 · 128 Ki | as quic-go; RFC 9000 §21.4 asks for it |
 | CUBIC C, beta | 0.4, 0.7 | RFC 9438 §5 |
@@ -711,6 +712,80 @@ datagrams of one size and one ECN mark, only the last shorter; up to 64 octets m
 when more follows. After 16 packets with nothing but an ACK, the next one carries a PING, so that a pure receiver
 learns which of its ACKs arrived. Memory for the record of a packet is taken before the packet gets its number.
 
+### How often packets are acknowledged (draft-ietf-quic-ack-frequency-14)
+
+A draft: the transport parameter `min_ack_delay` (0xff04de1b) and the frames ACK_FREQUENCY (0xaf) and IMMEDIATE_ACK
+(0x1f) have provisional codepoints, and a peer of another version of the draft may use others. Both halves are in
+`Config.ack_frequency`.
+
+**What a peer may ask of us** (`min_ack_delay_us`, 1 ms by default; `null` turns it off). The parameter is sent,
+never above our `max_ack_delay`, which the draft forbids and a peer would refuse. From then on an ACK_FREQUENCY frame
+sets three things for the packets that come after it: after how many ack-eliciting packets an ACK leaves (the frame
+says how many may go without one, so 1 is the "every second packet" of RFC 9000), how long one may wait, and how far
+behind a missing packet has to be before the gap is acknowledged at once (1: any gap, as RFC 9000; 0: gaps never
+hurry an ACK). IMMEDIATE_ACK makes the ACK for its packet leave at once. The rules:
+
+- Only a frame with a sequence number above every one seen is used; an older one, or the same one again, is a
+  useless frame and counted as such (→ *Bounds*).
+- A delay below what we said, or of 2^14 ms and more, closes with PROTOCOL_VIOLATION, also in a frame that would be
+  ignored for its number. Counts above 65,535 are held to that.
+- The delay runs from the first packet that waits, not from the last: ten packets a millisecond apart are acknowledged
+  25 ms after the first, with the default delay.
+- A frame that comes while an ACK waits moves its time by the difference of the two delays, and ends the wait if
+  more packets wait already than the frame allows.
+- With a distance above 1, an ACK leaves at once when a packet arrives whose number is so far below the largest one
+  an ACK of ours has named, or when the lowest number still missing above that is so far below the largest received
+  (§6.2 of the draft, its tables 1 and 2 are a test). The lowest missing number is looked for in the bitmap of received
+  numbers, a word at a time.
+- A CE mark is acknowledged at once, as before; where the peer asked for fewer acknowledgements, of marks in a row
+  only the first (§6.3).
+- With `null` the parameter is not sent, and either frame is one we never said we know: FRAME_ENCODING_ERROR
+  (RFC 9000 §12.4).
+
+**Without waiting.** `Connection.acknowledgeNow()` makes the acknowledgement that waits for its delay leave with the
+next `transmit`. It is for a caller that has what it came for and is about to put the connection away (a client
+that keeps a connection between two queries): the peer need not send a probe for what did arrive, and no timer has
+to be served for an ACK alone. Where nothing waits nothing is sent, so it can be called without asking.
+
+**What we ask of the peer** (`ask_packets`, 0 by default: nothing is asked). With a number there, and a peer that sent
+`min_ack_delay`, the peer is asked to let as many packets go unacknowledged as a sixteenth of the congestion window
+holds, between 1 and `ask_packets`, and to hurry for a gap only when a packet is as far behind as loss detection
+here waits for (the packet threshold of the path, 3 until a loss proved spurious). The delay asked is the
+`max_ack_delay` the peer said at the handshake, unchanged, so the probe timeout is computed as before and §7 of the
+draft needs nothing. A window under 32 packets is acknowledged as before.
+
+Why a sixteenth: an acknowledgement that names more packets lets as many leave at once (the pacer allows a burst
+of 10 datagrams), and a short queue on the path overflows at a smaller window. Measured on the simulated bottleneck
+(`recovery_net_test.zig`, CUBIC, 10 Mbit/s and 40 ms, so a window of 42 to 84 packets; sums of three runs of 30 s):
+
+| Acknowledgements while a window arrives, at least | Link used, queue of a quarter of the window | The same, queue of a whole window and 0.1 % loss | Acknowledgements left |
+|---|---|---|---|
+| RFC 9000 (nothing asked) | 95 % | 86 % | 100 % |
+| 8 | 90 % | 82 % | 32 % |
+| **16** | 94 % | 85 % | 61 % |
+| 32 (one run; without, in that run: 95 % and 92 %) | 95 % | 92 % | 99 % |
+
+With a queue of a whole window and no other loss the link was full in every row. At 100 Mbit/s the window holds over
+400 packets and `ask_packets = 10` is what is asked whatever the divisor: 98 % of the link with and without (queue
+of a quarter of the window), 18 % of the acknowledgements left. One run differs from the next by about two points
+of the link, which is why the rows are sums. The cause is taken from the pattern (the loss of use follows the size
+of the burst against the queue, and is gone where the queue is long), not shown by a run with the pacer's burst
+changed.
+
+- A frame goes after the handshake is confirmed, when the distance differs from the last one asked or the count
+  differs by a quarter of the last one or more; at most one a smoothed round trip, and none while the last one is
+  neither acknowledged nor lost.
+- A frame that is lost is not sent again: the next one says what is wanted by then, with the next sequence number.
+  Each probe of a probe timeout that repeats the packet carries one.
+- Once a frame was sent, what asks for an acknowledgement and carries nothing else says IMMEDIATE_ACK instead of
+  PING: a probe after a probe timeout, a keep-alive, a probe for the size of datagrams. A probe that repeats data
+  gets an IMMEDIATE_ACK added. Otherwise the answer to a probe could wait for packets that do not come.
+- Nothing is remembered with a session ticket: 0-RTT packets are acknowledged as RFC 9000 says.
+
+Measured in a test (`connection_ack_frequency_test.zig`, two connections, no loss, 2 MiB from a server with
+`ask_packets = 10`): 1,799 datagrams of the server were answered by 905 of the client without it and by 205 with it,
+in four frames. Not measured: the processor time this saves at either end.
+
 ### Bounds
 
 The numbers are those of the list of attacks the transport is designed against (`sim/scripts.zig`).
@@ -762,10 +837,10 @@ connections of an endpoint and are not in the numbers.
 
 | | Octets | Of these |
 |---|--:|---|
-| idle, client | 8,587 | the object 8,032; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
-| idle, server | 8,436 | the same without a certificate |
+| idle, client | 8,667 | the object 8,112; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
+| idle, server | 8,516 | the same without a certificate |
 | **bound held by a test** | **8,704** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
-| server, half open | 34,140 | TLS: joiner 9,220, flight 3,848, object 3,360; the object 8,032; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
+| server, half open | 34,247 | TLS: joiner 9,220, flight 3,859, object 3,360; the object 8,112; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 296 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
 | server, before the first octet | 28 KB | |
@@ -1725,7 +1800,6 @@ not change.
 ## What is deliberately not done
 
 - **Never:** a list of ACK ranges or any other allocation in a parser.
-- **Not now:** ACK_FREQUENCY (a draft).
 - **Not now:** `preferred_address`, more than one path in use.
 
 ## Open
@@ -1765,8 +1839,16 @@ not change.
   reduction of its own by RFC 9002 B.8 and ends the slow start that had just begun; treating such a packet as
   part of the collapse would cure both.
 - **BBR** — see *What BBR would need*.
-- **ACK_FREQUENCY** (draft) — `AckTrackerOf.eliciting_threshold` and `max_delay` become fields the frame sets, and
-  a call asks the peer for a rate.
+- **ACK_FREQUENCY** (draft 14) — done 2026-12-30 (→ *How often packets are acknowledged*). What is left, none of
+  it begun: (a) a shorter delay is never asked, though on a path of a few milliseconds the peer's 25 ms are many
+  round trips; it needs §7 of the draft (the probe timeout takes the larger of the delay in use and the one in
+  flight); (b) §6.1: after more than a round trip without an acknowledgement the next ack-eliciting packet is not
+  acknowledged sooner than the count or the delay say; a sender here does not say IMMEDIATE_ACK after an idle
+  period either; (c) an ACK frame names 32 ranges, and with a large count and distance asked more of them can be
+  new in one frame than with RFC 9000's rules: nothing waits for an ACK of the ACK before the oldest are dropped
+  (the draft's §6 asks for more care there); (d) the codepoints are the draft's; when it becomes an RFC they
+  change, and a peer that speaks another version of the draft with other codepoints is not spoken to; (e) §8.4:
+  a client that moves to another address does not add IMMEDIATE_ACK to the first packet it sends from there.
 - **RTT from an ACK whose largest number is ACK-only** (§5.1) — a small ring per space of number and send time of the
   last such packets, sampled when `ack.largest` matches one and something ack-eliciting is newly acknowledged.
 - **Spurious loss: take the data out of the retransmission queue.** An acknowledgement for a record already

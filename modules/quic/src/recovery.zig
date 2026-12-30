@@ -454,6 +454,22 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             };
         }
 
+        /// ACK_FREQUENCY of the peer (draft-ietf-quic-ack-frequency-14 §4): its 1-RTT packets are acknowledged as it
+        /// asks from now on. The values are not checked here.
+        pub fn ackFrequency(r: *Self, eliciting_most: u16, max_delay: u64, reordering: u16) void {
+            r.received.ask(eliciting_most, max_delay, reordering);
+        }
+
+        /// IMMEDIATE_ACK of the peer (§5 there): the 1-RTT packet that is being read is acknowledged at once.
+        pub fn ackAtOnce(r: *Self) void {
+            r.received.immediate();
+        }
+
+        /// The acknowledgement of 1-RTT packets that waits for its delay is due now. None waits: nothing changes.
+        pub fn acknowledgeNow(r: *Self) void {
+            r.received.hurry();
+        }
+
         /// The ACKs that left of late did not arrive: each space owes one now.
         pub fn acknowledgeAgain(r: *Self) void {
             for (&r.received_early, r.spaces[0..2]) |*t, *s| if (!s.discarded) t.owe();
