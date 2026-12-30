@@ -1035,6 +1035,13 @@ test "what cannot be is refused at the start, and http3_only has no other way" {
         o.connections.attempt_delay_ms = 9;
         break :blk o;
     } }) |o| try testing.expectError(error.InvalidOptions, h3.init(gpa, ch.v4(), o));
+    {
+        // The least time between two attempts that is taken.
+        var o = ch.plain;
+        o.connections.attempt_delay_ms = 10;
+        try h3.init(gpa, ch.v4(), o);
+        h3.deinit();
+    }
 
     try h3.init(gpa, ch.v4(), ch.plain);
     defer h3.deinit();

@@ -30,12 +30,18 @@ const Engine = struct {
     serves: u16 = 0,
     useless: [4]u16 = undefined,
     fails: usize = 0,
+    /// How often the pool asked for a turn of each connection.
+    wakes: [4]u32 = @splat(0),
 
     pub const Carrier = SocketModel;
 
-    /// The test itself decides whose turn it is.
+    /// The test itself decides whose turn it is: a wake is counted, and nothing else.
     pub const Link = struct {
-        pub fn wake(_: *const Link) void {}
+        woken: ?*u32 = null,
+
+        pub fn wake(l: *const Link) void {
+            if (l.woken) |n| n.* += 1;
+        }
     };
 
     pub fn connect(e: *Engine, place: *Pool.Place, address: exchange.Address) pool.ConnectError!void {
@@ -44,7 +50,7 @@ const Engine = struct {
         try pair.init(gpa, 0, .{ .early_data = e.early, .luck = false });
         // The other end is never looked at, so a copy will do.
         place.carrier = pair.client;
-        place.link = .{};
+        place.link = .{ .woken = &e.wakes[e.n] };
         e.places[e.n] = place;
         e.ports[e.n] = address.getPort();
         e.n += 1;
@@ -79,6 +85,15 @@ const Engine = struct {
     fn gone(e: *Engine, p: *Pool, i: usize) void {
         e.left[i] = true;
         p.gone(e.places[i]);
+    }
+
+    /// The server of the connection `i` says `octets` on a stream of its own.
+    fn says(e: *Engine, i: usize, octets: []const u8) !void {
+        const pair = &e.pairs[i];
+        pair.client = e.places[i].carrier;
+        const id = try pair.server.openStream(.uni);
+        try testing.expectEqual(octets.len, try pair.server.write(id, octets));
+        e.places[i].carrier = pair.client;
     }
 
     fn end(e: *Engine, p: *Pool) void {
@@ -430,10 +445,12 @@ test "a connection that stayed at a move takes no more requests: the next one ha
     try testing.expectEqual(.connected, second.stage);
     try testing.expect(second.place == null);
 
+    const woken = e.wakes[0];
     p.stayed(e.places[0]);
     // Twice is once: a second move tells it again.
     p.stayed(e.places[0]);
     try testing.expect(e.places[0].retired);
+    try testing.expectEqual(woken + 1, e.wakes[0]);
     // What it has goes on, and it stays for that.
     try testing.expectEqual(.sent, first.stage);
     try testing.expectEqual(null, first.failure);
@@ -457,7 +474,10 @@ test "a connection that stayed at a move takes no more requests: the next one ha
     p.look();
     e.up(&p, 2);
     try testing.expect(e.places[2].streams.items.len == 0 and !e.places[2].retired);
+    const asleep = e.wakes[2];
     p.stayed(e.places[2]);
+    // Nothing else would give it a turn: it has nothing to do, and no clock that runs out soon.
+    try testing.expectEqual(asleep + 1, e.wakes[2]);
     try testing.expectEqual(.done, p.drive(e.places[2], e.time));
     e.gone(&p, 2);
     try testing.expectEqual(0, e.fails);
@@ -488,7 +508,9 @@ test "an attempt under way at a move ends, and its address is tried again with t
         _ = p.drive(e.places[0], e.time);
         try testing.expectEqualSlices(u16, &.{ 1, 2 }, e.ports[0..e.n]);
 
+        const woken = e.wakes;
         for (0..2) |i| p.stayed(e.places[i]);
+        for (0..2) |i| try testing.expectEqual(woken[i] + 1, e.wakes[i]);
         // What went early waits again, as if nothing had been sent.
         try testing.expect(x.place == null);
         try testing.expectEqual(null, x.failure);
@@ -504,6 +526,78 @@ test "an attempt under way at a move ends, and its address is tried again with t
         try testing.expectEqual(.sent, x.stage);
         try testing.expect(x.place == @as(?*anyopaque, e.places[2]));
     }
+}
+
+test "an attempt that stays at a move is begun again at its own address, and those before it are left alone" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const x = try ask(&p, false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{ 1, 2, 3 });
+    e.time += 250 * std.time.ns_per_ms;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, e.ports[0..e.n]);
+    // Only the second one: the first is on a socket that came along, or its worker did not move.
+    p.stayed(e.places[1]);
+    try testing.expectEqual(.done, p.drive(e.places[1], e.time));
+    e.gone(&p, 1);
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 2 }, e.ports[0..e.n]);
+    try testing.expectEqual(0, e.fails);
+    try testing.expectEqual(null, x.failure);
+}
+
+test "an end that was decided before the move is what it was: its address failed, and the next one is tried" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const x = try ask(&p, false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{ 1, 2 });
+    // The network said that nobody is there, and the move comes before the pool is told that the attempt is gone.
+    e.places[0].cause = .refused;
+    p.stayed(e.places[0]);
+    e.gone(&p, 0);
+    try testing.expectEqualSlices(u16, &.{1}, e.useless[0..e.fails]);
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, e.ports[0..e.n]);
+
+    // One that was up, and lost before the move with a request it never answered.
+    e.up(&p, 1);
+    try testing.expectEqual(.sent, x.stage);
+    e.places[1].cause = .lost;
+    p.stayed(e.places[1]);
+    e.gone(&p, 1);
+    try testing.expect(x.failure.? == error.ConnectionClosed);
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, e.useless[0..e.fails]);
+}
+
+test "a connection the server had told to take no more requests stays at a move like any other: its loss is no word against the address" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const first = try ask(&p, false);
+    defer first.drop();
+    p.look();
+    try located(&p, first, &.{1});
+    e.up(&p, 0);
+    try testing.expectEqual(.sent, first.stage);
+    // The server leaves in an orderly way: its control stream, SETTINGS, and a GOAWAY for every request after the first.
+    try e.says(0, "\x00\x04\x00\x07\x01\x04");
+    _ = p.drive(e.places[0], e.time);
+    try testing.expect(e.places[0].retired);
+    try testing.expectEqual(null, first.failure);
+
+    // The client moves, the connection cannot come along, and the network it is left on is gone.
+    const woken = e.wakes[0];
+    p.stayed(e.places[0]);
+    // It was told to go already: no turn is asked for that.
+    try testing.expectEqual(woken, e.wakes[0]);
+    e.places[0].cause = .lost;
+    e.gone(&p, 0);
+    try testing.expect(first.failure.? == error.ConnectionClosed);
+    try testing.expectEqual(0, e.fails);
 }
 
 /// One connection over a transport that has datagrams.

@@ -1083,6 +1083,46 @@ test "a head's block that stayed goes with trailers, with an end without a body,
     }
 }
 
+test "a head that is the whole answer keeps no block, also while the request's body still comes" {
+    inline for (both) |T| {
+        var counting: Counting = .{ .inner = gpa };
+        var h: Harness(T) = undefined;
+        var config: T.Config = .{};
+        if (@hasField(T.Config, "luck")) config.luck = false;
+        try h.init(gpa, .{ .client = null, .session_gpa = counting.allocator(), .config = config });
+        defer h.deinit();
+        _ = try h.control(.client);
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        // The stream stays: nothing that ends with it hides a block that was kept.
+        const id = try rawRequest(T, &h, try head(&bytes, &post), false);
+        const s = h.ses(.server);
+        const idle = counting;
+        try s.sendHead(h.t(.server), id, &ok, true, h.now);
+        try testing.expectEqual(idle.held, counting.held);
+    }
+}
+
+test "the header of a request body's first frame goes into the block of the request's head" {
+    inline for (both) |T| {
+        var counting: Counting = .{ .inner = gpa };
+        var h: Harness(T) = undefined;
+        var config: T.Config = .{};
+        if (@hasField(T.Config, "luck")) config.luck = false;
+        try h.init(gpa, .{ .session_gpa = counting.allocator(), .config = config });
+        defer h.deinit();
+        const c = h.ses(.client);
+        const q = h.t(.client);
+        const id = try c.request(q, &post, false, h.now);
+        const sent = counting;
+        try testing.expectEqual(@as(usize, 2), try c.sendData(q, id, "up", true, h.now));
+        // No block for the frame's header: the head's was kept for it, and goes with the end of the body.
+        try testing.expectEqual(sent.calls, counting.calls);
+        try testing.expect(counting.held < sent.held);
+        try h.run();
+    }
+}
+
 test "what an idle connection and a request cost" {
     var client: Counting = .{ .inner = gpa };
     var h: Harness(SocketModel) = undefined;

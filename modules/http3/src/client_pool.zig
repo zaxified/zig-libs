@@ -424,12 +424,15 @@ pub fn Pool(comptime E: type) type {
         /// move gives up the socket it is on). It still counts as one of `Settings.connections` until then. One that
         /// was not up yet ends at once, and its address is tried again from where the client sends now, with those
         /// behind it. It has done nothing wrong: nothing is said against its address, now or when it ends, and
-        /// nobody's patience is used up.
+        /// nobody's patience is used up. That holds for one that took no more requests already (the server's
+        /// GOAWAY, one that came second): it ends as it would have, and its loss on the network it was left on is
+        /// no word about the server. One whose end is decided is what it was.
         pub fn stayed(p: *Self, pl: *Place) void {
-            if (pl.retired or pl.cause != null) return;
+            if (pl.cause != null) return;
+            pl.left_behind = true;
+            if (pl.retired) return;
             const o = pl.origin;
             pl.retired = true;
-            pl.left_behind = true;
             pl.link.wake();
             if (pl.up) {
                 if (o.current != pl) return;
