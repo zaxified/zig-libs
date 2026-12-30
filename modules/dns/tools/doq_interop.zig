@@ -9,8 +9,9 @@
 //!     .zig-cache/interop-dns/doq_peer -cert-out .zig-cache/interop-dns/doq.pem     # prints "port N", ends with its input
 //!     zig build interop-dns -- --doq-server N .zig-cache/interop-dns/doq.pem
 //!
-//! The certificate is the peer's own, made at its start: it is read here and put among the trusted ones, so the
-//! chain and the name `localhost` are verified as they are against a public server.
+//! The certificate is the peer's own, made at its start: it is read here and given as the one trust anchor
+//! (`Options.tls_anchors`, with `tls_system_roots` off), so the chain and the name `localhost` are verified as
+//! they are against a public server.
 
 const std = @import("std");
 const dns = @import("dns");
@@ -22,29 +23,26 @@ const Ctx = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     port: u16,
-    /// The peer's certificate, DER.
-    cert: []const u8,
+    /// The peer's certificate, DER: the one trust anchor.
+    anchors: [1][]const u8,
     bad: usize = 0,
 
-    fn resolver(c: *Ctx, name: []const u8, reuse: bool) !dns.Resolver {
-        var r = dns.Resolver.init(c.io, c.gpa, .{
+    fn resolver(c: *Ctx, name: []const u8, reuse: bool) dns.Resolver {
+        return dns.Resolver.init(c.io, c.gpa, .{
             .servers = &.{loopback},
             // Nothing listens there: a query that left as plain DNS would not come back.
             .port = 9,
             .doq_port = c.port,
             .transport = .quic,
             .tls_server_name = name,
+            .tls_anchors = &c.anchors,
+            .tls_system_roots = false,
             .dot_reuse = reuse,
             .timeout_ms = 3000,
             .attempts = 1,
             .use_hosts = false,
             .use_search = false,
         });
-        errdefer r.deinit();
-        try r.dot_ca.bundle.bytes.appendSlice(c.gpa, c.cert);
-        try r.dot_ca.bundle.parseCert(c.gpa, 0, 0);
-        r.dot_ca.scanned = true;
-        return r;
     }
 
     fn check(c: *Ctx, ok: bool, what: []const u8) void {
@@ -90,11 +88,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, port: u16, cert_path: []const u8)
     defer gpa.free(pem);
     const cert = try pemToDer(gpa, pem);
     defer gpa.free(cert);
-    var c: Ctx = .{ .io = io, .gpa = gpa, .port = port, .cert = cert };
+    var c: Ctx = .{ .io = io, .gpa = gpa, .port = port, .anchors = .{cert} };
     const example: u32 = 0xc0000201; // 192.0.2.1
 
     {
-        var r = try c.resolver("localhost", false);
+        var r = c.resolver("localhost", false);
         defer r.deinit();
         const before = c.address(&r, "conns.example");
         c.check(c.address(&r, "example.com") == example, "an A query is answered through a verified connection");
@@ -117,7 +115,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, port: u16, cert_path: []const u8)
         c.check(found != null and found.?.items.len == 1, "lookupIp asks both families at once and has the one address");
     }
     {
-        var r = try c.resolver("localhost", true);
+        var r = c.resolver("localhost", true);
         defer r.deinit();
         const first = c.address(&r, "conns.example");
         _ = c.address(&r, "example.com");
@@ -130,7 +128,37 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, port: u16, cert_path: []const u8)
         c.check(c.address(&r, "example.com") == example, "a padded query with an OPT record is answered");
     }
     {
-        var r = try c.resolver("other.example", false);
+        // What the peer says of the connection a query came over: 1 made with a ticket, 2 its 0-RTT data taken,
+        // 4 this query read before the handshake was complete.
+        var r = c.resolver("localhost", false);
+        defer r.deinit();
+        r.options.doq_resumption = true;
+        const full = c.address(&r, "session.example");
+        const resumed = c.address(&r, "session.example");
+        c.check(full == 0 and resumed == 1, "doq_resumption: a full handshake, then a connection made with its ticket");
+        r.options.doq_early_data = true;
+        const early = c.address(&r, "session.example");
+        c.check(early == 7, "doq_early_data: the query of a resumed connection is read from 0-RTT data");
+        // The peer's next ticket comes behind the reply to an early query, and the connection was closed with
+        // the reply: whether one is left is the peer's timing. A query that waits for its handshake leaves one.
+        r.options.doq_early_data = false;
+        const refill = c.address(&r, "session.example");
+        c.check(refill == 0 or refill == 1, "a query after an early one is answered, with a ticket or without");
+        r.options.doq_early_data = true;
+        // An UPDATE does not go early, whatever the options say (RFC 9250 section 4.5); the peer takes one
+        // question under any opcode.
+        var packet: [64]u8 = undefined;
+        const q = try dns.message.encodeQuery(&packet, "session.example", .a, .{ .id = 9 });
+        packet[2] |= 5 << 3;
+        const raw: ?[]u8 = r.exchange(loopback, q) catch |err| blk: {
+            std.debug.print("  an UPDATE: {t}\n", .{err});
+            break :blk null;
+        };
+        defer if (raw) |x| gpa.free(x);
+        c.check(raw != null and raw.?.len >= 4 and std.mem.readInt(u32, raw.?[raw.?.len - 4 ..][0..4], .big) == 1, "a message that is no QUERY waits for the handshake of its resumed connection");
+    }
+    {
+        var r = c.resolver("other.example", false);
         defer r.deinit();
         const got = r.query("example.com", .a);
         if (got) |m| {
@@ -141,7 +169,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, port: u16, cert_path: []const u8)
     }
     {
         // A message the peer does not take (two questions): it closes the connection with DOQ_PROTOCOL_ERROR.
-        var r = try c.resolver("localhost", false);
+        var r = c.resolver("localhost", false);
         defer r.deinit();
         var packet: [64]u8 = undefined;
         const q = try dns.message.encodeQuery(&packet, "example.com", .a, .{ .id = 7 });

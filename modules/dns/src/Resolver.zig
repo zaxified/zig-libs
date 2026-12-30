@@ -186,6 +186,9 @@ const State = struct {
     dot: if (dot_enabled) ?*DotConn else void = if (dot_enabled) null else {},
     /// One idle DoQ connection, owned by whoever took it out.
     doq: if (doq_enabled) ?DoqConn else void = if (doq_enabled) null else {},
+    /// `Options.doq_resumption`: the sessions of DoQ servers, which outlive
+    /// their connections.
+    doq_sessions: if (doq_enabled) ?*doq.Sessions else void = if (doq_enabled) null else {},
     /// The Resolver's allocator behind a lock, with the lifetime of the state:
     /// what the two parallel family queries allocate through, and what a kept
     /// DoQ connection allocates through for as long as it lives. A QUIC
@@ -292,6 +295,18 @@ pub const Options = struct {
     /// RFC 7858 opportunistic privacy -- encrypted against a passive observer
     /// only.
     dot_tls: http.Client.TlsOptions = .{},
+    /// `transport = .tls` and `.quic` under `.strict`: trust anchors of the
+    /// caller's, DER certificates, beside the system CA store -- a private CA,
+    /// or the certificate of a server that signs its own. At most 16
+    /// (`tlsclient`'s bound; more is `InvalidOptions`). Borrowed for as long as the
+    /// Resolver lives. Not used by DoH, whose connections are `http.Client`'s.
+    tls_anchors: []const []const u8 = &.{},
+    /// False: the system CA store is not read, and `tls_anchors` are all a
+    /// strict `.tls` or `.quic` trusts (with none, every handshake is
+    /// `TlsFailed`): for a server of a private CA that no public one shall be
+    /// able to stand in for, and for a machine without a store, where reading
+    /// it is `TlsFailed`.
+    tls_system_roots: bool = true,
     /// Which address families `lookupIp` asks for (Go's
     /// "ip4"/"ip6" networks, hickory's `ip_strategy`). `.v4` sends no AAAA
     /// query at all; literals and /etc/hosts entries of the other family are
@@ -400,6 +415,30 @@ pub const Options = struct {
     /// over when its idle time (30 s, or the server's shorter one) has passed;
     /// the next query then makes a new one.
     dot_reuse: bool = false,
+    /// `transport = .quic` under `.strict`: the session tickets of DoQ servers
+    /// are kept (RFC 9250 §4.5), and the next connection to a server is made
+    /// with one: no certificate chain is sent or verified again. For a caller
+    /// without `dot_reuse`, where every query pays a handshake, and for a kept
+    /// connection that idled out. A ticket is offered once, and only from the
+    /// local address it came to (§5.5.3); the server can still tell that both
+    /// connections are one client's (§7.2), which is why this is off unless
+    /// asked for. Sessions of up to four server names, about 80 KiB, allocated
+    /// with the first query and wiped by `deinit`.
+    doq_resumption: bool = false,
+    /// With `doq_resumption` and a session that allows it, the query leaves
+    /// with the first flight of the handshake (0-RTT), a round trip sooner.
+    /// Whoever recorded those packets can send them again and watch what the
+    /// server does with the query a second time (RFC 9250 §7.1). Only a QUERY
+    /// or a NOTIFY goes early (§4.5); another message given to `exchange`
+    /// waits for the handshake. A server that refuses 0-RTT gets the query
+    /// again after it, within the same attempt. The reply to an early query
+    /// comes before the server's next ticket does, and a connection closed
+    /// right behind the reply never reads that ticket: without `dot_reuse`
+    /// the connection after an early one is a full handshake again, so at
+    /// best every second query goes early. With `dot_reuse` the kept
+    /// connection reads the ticket with its next query, and each connection
+    /// that replaces one which idled out begins with 0-RTT.
+    doq_early_data: bool = false,
     /// DNS 0x20 (draft-vixie-dnsext-dns0x20; c-ares `ARES_FLAG_DNS0X20`,
     /// hickory `case_randomization`): every UDP query spells its name with
     /// randomly mixed ASCII case, and a reply must echo the question in
@@ -597,6 +636,10 @@ pub fn deinit(r: *Resolver) void {
     if (r.state) |st| {
         if (dot_enabled) if (st.dot) |c| c.close(r.io, r.gpa);
         if (doq_enabled) if (st.doq) |c| c.conn.close();
+        if (doq_enabled) if (st.doq_sessions) |s| {
+            s.deinit();
+            r.gpa.destroy(s);
+        };
         r.gpa.destroy(st);
     }
     if (ca_enabled) r.dot_ca.deinit(r.gpa);
@@ -1908,7 +1951,15 @@ fn needsState(r: *const Resolver) bool {
     const o = r.options;
     if (o.server_failover != null or o.server_metrics) return true;
     if (o.cookies and o.doh_url == null) return true;
+    if (r.resumesDoq()) return true;
     return o.dot_reuse and o.doh_url == null and r.verifiesChain();
+}
+
+/// `Options.doq_resumption` where it means something: DoQ is what is spoken,
+/// and its server is verified (a session is kept under the verified name).
+fn resumesDoq(r: *const Resolver) bool {
+    const o = r.options;
+    return doq_enabled and o.doq_resumption and o.transport == .quic and o.doh_url == null and o.dot_tls.verify == .strict;
 }
 
 /// `transport` is one that this build has and that makes a TLS session of its
@@ -1923,7 +1974,7 @@ fn verifiesChain(r: *const Resolver) bool {
 
 fn transportBuilt(r: *const Resolver) Error!void {
     switch (r.options.transport) {
-        .auto, .tcp => {},
+        .auto, .tcp => return,
         .tls => if (!dot_enabled) return error.NoDotSupport,
         .quic => {
             if (!doq_enabled) return error.NoDoqSupport;
@@ -1931,6 +1982,13 @@ fn transportBuilt(r: *const Resolver) Error!void {
             if (r.options.doq_port == 53) return error.InvalidOptions;
         },
     }
+    if (r.options.tls_anchors.len > max_tls_anchors) return error.InvalidOptions;
+}
+
+/// The most `Options.tls_anchors`: what `tlsclient` takes beside a bundle.
+const max_tls_anchors = 16;
+comptime {
+    if (dot_enabled) std.debug.assert(max_tls_anchors == tlsclient.verify.max_extra_anchors);
 }
 
 /// The CA bundle of a transport that verifies a chain, loaded into this
@@ -1940,9 +1998,18 @@ fn transportBuilt(r: *const Resolver) Error!void {
 fn preloadCa(r: *Resolver) Error!void {
     if (!ca_enabled) return;
     if (r.options.doh_url != null or !r.verifiesChain() or r.options.dot_tls.verify != .strict) return;
+    return r.loadCa();
+}
+
+/// The system CA store of strict `.tls` and `.quic`, read once, unless
+/// `tls_system_roots` keeps it out.
+fn loadCa(r: *Resolver) Error!void {
+    if (!ca_enabled or !r.options.tls_system_roots) return;
     r.dot_ca.load(r.gpa, r.io) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
+        // A store that was asked for and cannot be read: nothing is
+        // authenticated by half of what the caller meant to trust.
         else => return error.TlsFailed,
     };
 }
@@ -1950,10 +2017,17 @@ fn preloadCa(r: *Resolver) Error!void {
 /// Allocate `state` when an option needs it. Called before anything copies
 /// the Resolver (the parallel family's copy shares the pointer).
 fn ensureState(r: *Resolver) Error!void {
-    if (r.state != null or !r.needsState()) return;
-    const st = try r.gpa.create(State);
-    st.* = .{ .locked = .{ .child = r.gpa } };
-    r.state = st;
+    if (r.state == null) {
+        if (!r.needsState()) return;
+        const st = try r.gpa.create(State);
+        st.* = .{ .locked = .{ .child = r.gpa } };
+        r.state = st;
+    }
+    if (doq_enabled and r.resumesDoq() and r.state.?.doq_sessions == null) {
+        const s = try r.gpa.create(doq.Sessions);
+        s.init(r.io);
+        r.state.?.doq_sessions = s;
+    }
 }
 
 fn nowNs(r: *const Resolver) i96 {
@@ -2821,7 +2895,7 @@ fn quicExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8
     // for the time of its two queries).
     const gpa = if (reuse) r.state.?.locked.allocator() else r.gpa;
     while (true) {
-        const c = conn orelse try r.doqConnect(gpa, server, deadline);
+        const c = conn orelse try r.doqConnect(gpa, server, deadline, replayable(packet));
         conn = null;
         // Whatever happens, the connection is closed unless it goes back.
         var keep = false;
@@ -2851,16 +2925,25 @@ fn quicExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8
     }
 }
 
-/// A new DoQ connection with the handshake done, owned by the caller.
-fn doqConnect(r: *Resolver, gpa: std.mem.Allocator, server: netaddr.Ip, deadline: ?std.Io.Clock.Timestamp) Error!*doq.Conn {
+/// RFC 9250 §4.5: of all messages only a QUERY or a NOTIFY may be sent in
+/// 0-RTT data, where it can be replayed.
+fn replayable(packet: []const u8) bool {
+    if (packet.len < 3) return false;
+    const opcode: u4 = @truncate(packet[2] >> 3);
+    return opcode == 0 or opcode == 4;
+}
+
+/// A new DoQ connection, owned by the caller: with the handshake done, or,
+/// when `early` and the options let the first message go in 0-RTT, with the
+/// handshake left to that message's round trip.
+fn doqConnect(r: *Resolver, gpa: std.mem.Allocator, server: netaddr.Ip, deadline: ?std.Io.Clock.Timestamp, early: bool) Error!*doq.Conn {
     const strict = r.options.dot_tls.verify == .strict;
-    if (strict) r.dot_ca.load(r.gpa, r.io) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => return error.TlsFailed, // no trust anchors: nothing can be authenticated
-    };
+    if (strict) try r.loadCa();
     var name_buf: [netaddr.max_ip_text_len]u8 = undefined;
+    const sessions: ?*doq.Sessions = if (r.state) |st| (if (r.resumesDoq()) st.doq_sessions else null) else null;
     return doq.Conn.connect(gpa, r.io, .{
+        .sessions = sessions,
+        .early = early and r.options.doq_early_data,
         .remote = toNetAddress(server, r.options.doq_port),
         .name = if (strict) r.options.tls_server_name orelse netaddr.formatIp(server, &name_buf) else null,
         .ca = if (strict) .{ .bundle = .{
@@ -2869,6 +2952,7 @@ fn doqConnect(r: *Resolver, gpa: std.mem.Allocator, server: netaddr.Ip, deadline
             .lock = &r.dot_ca.lock,
             .bundle = &r.dot_ca.bundle,
         } } else .no_verification,
+        .anchors = r.options.tls_anchors,
     }, deadline);
 }
 
@@ -2937,11 +3021,7 @@ fn dotConnect(r: *Resolver, server: netaddr.Ip) Error!*DotConn {
     const io = r.io;
     const gpa = r.gpa;
     const strict = r.options.dot_tls.verify == .strict;
-    if (strict) r.dot_ca.load(gpa, io) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => return error.TlsFailed, // no trust anchors: nothing can be authenticated
-    };
+    if (strict) try r.loadCa();
 
     // Socket-facing buffers hold a whole ciphertext record; the plaintext
     // side one record plus the 2-byte length. Heap, not stack: the handshake
@@ -2989,6 +3069,7 @@ fn dotConnect(r: *Resolver, server: netaddr.Ip) Error!*DotConn {
             .lock = &r.dot_ca.lock,
             .bundle = &r.dot_ca.bundle,
         } } else .no_verification,
+        .anchors = r.options.tls_anchors,
         .read_buffer = tls_r,
         .write_buffer = tls_w,
         .entropy = &entropy,
@@ -6366,6 +6447,8 @@ const DotRig = struct {
     stub: DotStub,
     plain: net.Socket,
     r: Resolver,
+    /// `Options.tls_anchors`: the stub's certificate.
+    anchor: [1][]const u8 = undefined,
 
     fn init(rig: *DotRig, io: std.Io, mode: DotStub.Mode, name: ?[]const u8, verify: http.Client.TlsOptions.Verify) !void {
         const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
@@ -6393,13 +6476,11 @@ const DotRig = struct {
                 .use_search = false,
             }),
         };
-        // Trust the stub's own certificate; `scanned` keeps the system store out.
+        // Trust the stub's own certificate, and nothing of the system's.
         rig.stub.ck = rig.pair.certifiedKey();
-        const cert = rig.pair.chain[0];
-        const ca = &rig.r.dot_ca;
-        try ca.bundle.bytes.appendSlice(testing.allocator, cert);
-        try ca.bundle.parseCert(testing.allocator, 0, 0);
-        ca.scanned = true;
+        rig.anchor = .{rig.pair.chain[0]};
+        rig.r.options.tls_anchors = &rig.anchor;
+        rig.r.options.tls_system_roots = false;
     }
 
     fn deinit(rig: *DotRig, io: std.Io) void {
@@ -6496,17 +6577,92 @@ test "DoT: strict verification against an untrusted certificate is TlsFailed" {
     defer threaded.deinit();
     const io = threaded.io();
 
+    const other = comptime tlsserver.testKeyVector("p384-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, other.cert_pem, other.key_pem);
+    defer pair.deinit(testing.allocator);
+    const somebody = [1][]const u8{pair.chain[0]};
+    // Without the trust anchor `init` added the self-signed stub is unknown; with the certificate of somebody
+    // else for one it is as unknown.
+    for ([_][]const []const u8{ &.{}, &somebody }) |anchors| {
+        var rig: DotRig = undefined;
+        try rig.init(io, .answer, "localhost", .strict);
+        defer rig.deinit(io);
+        rig.r.options.tls_anchors = anchors;
+        var fut = try io.concurrent(DotStub.run, .{&rig.stub});
+        defer fut.await(io);
+
+        try testing.expectError(error.TlsFailed, rig.r.query("example.com", .a));
+        try testing.expectEqual(@as(u32, 0), rig.stub.queries.load(.acquire));
+        // The system store was not asked: `tls_system_roots` is off in this rig.
+        try testing.expect(!rig.r.dot_ca.scanned);
+        try rig.expectNoPlainDns(io);
+    }
+    // With the system store it is as unknown, and the store was asked for (on a system without one there is
+    // nothing to load, and the load says so).
     var rig: DotRig = undefined;
     try rig.init(io, .answer, "localhost", .strict);
     defer rig.deinit(io);
-    // Drop the trust anchor `init` added: the self-signed stub is now unknown.
-    rig.r.dot_ca.bundle.deinit(testing.allocator);
-    rig.r.dot_ca.bundle = .empty;
+    rig.r.options.tls_anchors = &.{};
+    rig.r.options.tls_system_roots = true;
     var fut = try io.concurrent(DotStub.run, .{&rig.stub});
     defer fut.await(io);
-
     try testing.expectError(error.TlsFailed, rig.r.query("example.com", .a));
+    if (!rig.r.dot_ca.scanned) try testing.expectError(error.CertificateBundleLoadFailure, rig.r.dot_ca.load(testing.allocator, io));
     try rig.expectNoPlainDns(io);
+}
+
+test "doq_resumption: sessions are kept only for strict transport .quic without a DoH URL, and only when asked for" {
+    var r = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .transport = .quic, .doq_resumption = true });
+    defer r.deinit();
+    try testing.expectEqual(doq_enabled, r.resumesDoq());
+    try testing.expectEqual(doq_enabled, r.needsState());
+    try r.ensureState();
+    try testing.expectEqual(doq_enabled, r.state != null and r.state.?.doq_sessions != null);
+
+    for ([_]Transport{ .auto, .tcp, .tls }) |transport| {
+        r.options.transport = transport;
+        try testing.expect(!r.resumesDoq());
+        try testing.expect(!r.needsState());
+    }
+    r.options.transport = .quic;
+    r.options.doh_url = "https://dns.example/dns-query";
+    try testing.expect(!r.resumesDoq());
+    r.options.doh_url = null;
+    r.options.dot_tls.verify = .insecure_no_verify;
+    try testing.expect(!r.resumesDoq());
+    r.options.dot_tls.verify = .strict;
+    r.options.doq_resumption = false;
+    try testing.expect(!r.resumesDoq());
+
+    // State that something else asked for brings no sessions with it.
+    var other = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .transport = .quic, .dot_reuse = true });
+    defer other.deinit();
+    try other.ensureState();
+    try testing.expect(other.state != null);
+    if (doq_enabled) try testing.expect(other.state.?.doq_sessions == null);
+}
+
+test "tls_anchors: more than sixteen are InvalidOptions over .tls and .quic, before anything is sent; other transports do not look" {
+    const many: [max_tls_anchors + 1][]const u8 = @splat("");
+    var r = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .tls_anchors = &many });
+    defer r.deinit();
+    for ([_]Transport{ .tls, .quic }) |transport| {
+        r.options.transport = transport;
+        const built = switch (transport) {
+            .tls => dot_enabled,
+            else => doq_enabled,
+        };
+        if (!built) continue;
+        r.options.tls_anchors = &many;
+        try testing.expectError(error.InvalidOptions, r.transportBuilt());
+        try testing.expectError(error.InvalidOptions, r.query("example.com", .a));
+        r.options.tls_anchors = many[0..max_tls_anchors];
+        try r.transportBuilt();
+    }
+    r.options.tls_anchors = &many;
+    r.options.transport = .tcp;
+    try r.transportBuilt();
 }
 
 test "DoT: a frame shorter than its length prefix is an error, not a panic or a short answer" {
@@ -6971,6 +7127,21 @@ test "encodeFor: no COOKIE over DoH, no padding over plain transports, option co
     }
 }
 
+test "replayable: of the opcodes only QUERY and NOTIFY may go in 0-RTT data, and a message too short to have one may not" {
+    var packet: [12]u8 = @splat(0);
+    for (0..16) |opcode| {
+        // The bits around the opcode, QR and AA/TC/RD, are not looked at.
+        for ([_]u8{ 0x00, 0x87 }) |others| {
+            packet[2] = others | @as(u8, @intCast(opcode)) << 3;
+            try testing.expectEqual(opcode == 0 or opcode == 4, replayable(&packet));
+        }
+    }
+    packet[2] = 0;
+    try testing.expect(replayable(packet[0..3]));
+    try testing.expect(!replayable(packet[0..2]));
+    try testing.expect(!replayable(""));
+}
+
 test "encodeFor: an edns-tcp-keepalive option is refused over .quic and carried over every other transport" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
@@ -7244,7 +7415,8 @@ test "DoT: without verification no trust anchors are loaded by a lookup" {
     defer rig.deinit(io);
     var fut = try io.concurrent(DotStub.run, .{&rig.stub});
     defer fut.await(io);
-    rig.r.dot_ca.scanned = false;
+    // With the store asked for, a load would show.
+    rig.r.options.tls_system_roots = true;
     rig.r.options.family = .v4;
     var found = try rig.r.lookupIp("example.com");
     defer found.deinit();

@@ -12,9 +12,13 @@
 //!   caller's message had;
 //! - the server may open no stream, of either kind (4.2): our limits for it are zero, and `quic` closes a
 //!   connection whose peer passes them;
-//! - a query given up is cancelled with DOQ_REQUEST_CANCELLED, the connection is closed with DOQ_NO_ERROR (4.3).
-//! Not here: 0-RTT and session resumption (4.5, 5.5.3), which need a session cache that outlives the connection;
-//! zone transfers, which have several replies on a stream (4.2).
+//! - a query given up is cancelled with DOQ_REQUEST_CANCELLED, the connection is closed with DOQ_NO_ERROR (4.3);
+//! - a STOP_SENDING of the server's and a reply with an edns-tcp-keepalive option are fatal (4.3.3, 5.5.2): the
+//!   connection is closed with DOQ_PROTOCOL_ERROR;
+//! - with `Sessions`, a connection is made with the ticket of an earlier one (4.5, 5.5.3): a ticket is offered
+//!   once, and not from another local address than the one it came to; with `Options.early` the first query
+//!   leaves with the handshake (0-RTT), which is the caller's word that it may be replayed.
+//! Not here: zone transfers, which have several replies on a stream (4.2).
 
 const std = @import("std");
 const quic = @import("quic");
@@ -59,9 +63,91 @@ pub const Options = struct {
     /// The name the certificate must carry, and the SNI. Null: nothing of the server is verified (and `ca` is not
     /// looked at).
     name: ?[]const u8,
-    /// Whom to trust, with `name`. What it points to has to stay until `connect` returns.
+    /// Whom to trust, with `name`. What it points to has to stay until the first `roundTrip` returns (without
+    /// `early`: until `connect` does).
     ca: @FieldType(tlsclient.quic.Options, "ca") = .no_verification,
+    /// Trust anchors beside the bundle of `ca` (DER certificates; `tlsclient.Client.Options.anchors`), lent as
+    /// `ca` is.
+    anchors: []const []const u8 = &.{},
+    /// Where the tickets of servers are kept, by `name`: a connection is made with the session of an earlier one,
+    /// so without a certificate to verify, and leaves its own tickets there. Not without `name`: a server nobody
+    /// verified has no session. It has to outlive the connection.
+    sessions: ?*Sessions = null,
+    /// With a session that allows it, `connect` returns before the handshake and the first `roundTrip` sends its
+    /// query in 0-RTT packets. Whoever recorded them can send them again (RFC 9001 section 9.2), so that message
+    /// has to be one that may be answered twice: RFC 9250 section 4.5 allows a QUERY or a NOTIFY, nothing else. A
+    /// server that refuses 0-RTT gets the query once more after the handshake, within the same `roundTrip`.
+    /// The reply to an early query comes before the server's next ticket does: a connection closed right
+    /// behind that reply leaves no session, one that is kept for another query reads the ticket with it.
+    early: bool = false,
 };
+
+/// The sessions of DoQ servers (`Options.sessions`), for the connections of one or of several threads. It
+/// holds pointers into itself: it stays where `init` found it, until `deinit`.
+pub const Sessions = struct {
+    lock: std.Io.Mutex,
+    cache: tlsclient.Client.SessionCache,
+    entries: [capacity]tlsclient.Client.ClientSession,
+    /// Where each server was last reached from; the oldest goes first.
+    ways: [capacity]?Way,
+    ways_next: usize,
+
+    /// Names of servers with a session at a time; one more takes the place of the oldest.
+    pub const capacity = 4;
+
+    const Way = struct { remote: net.IpAddress, local: ?net.IpAddress };
+
+    pub fn init(s: *Sessions, io: std.Io) void {
+        s.lock = .init;
+        s.cache = .init(&s.entries, .{ .io = io, .mutex = &s.lock });
+        // RFC 9250 section 5.5.3: a ticket is used once (RFC 8446 appendix C.4).
+        s.cache.offer_once = true;
+        s.ways = @splat(null);
+        s.ways_next = 0;
+    }
+
+    /// Wipes every session.
+    pub fn deinit(s: *Sessions) void {
+        s.cache.deinit();
+    }
+
+    /// RFC 9250 section 5.5.3: no resumption once the client's connectivity has changed, or the server could tell
+    /// that the client in the new network is the one it knew in the old. What can be seen of that from here is
+    /// the local address a datagram to `remote` leaves from: the session of `name` is dropped unless that is
+    /// the one the server was last reached from. A network that hands out the address of the one before is not
+    /// told apart.
+    fn sameWay(s: *Sessions, io: std.Io, remote: *const net.IpAddress, name: []const u8) void {
+        const local = localFor(io, remote);
+        s.cache.acquire();
+        defer s.cache.release();
+        const way = for (&s.ways) |*w| {
+            if (w.*) |*x| if (x.remote.eql(remote)) break x;
+        } else {
+            // Not seen before, or pushed out since: whatever session the name has came over some other way.
+            _ = s.cache.dropKind(.quic, name);
+            s.ways[s.ways_next] = .{ .remote = remote.*, .local = local };
+            s.ways_next = (s.ways_next + 1) % capacity;
+            return;
+        };
+        const same = if (way.local) |*a| (if (local) |*b| a.eql(b) else false) else false;
+        if (!same) _ = s.cache.dropKind(.quic, name);
+        way.local = local;
+    }
+};
+
+/// The address this machine would send to `remote` from, without its port; null when it has no way there or
+/// cannot tell. Connecting a socket for datagrams sends nothing.
+fn localFor(io: std.Io, remote: *const net.IpAddress) ?net.IpAddress {
+    const s = remote.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| {
+        // The caller's, at the next place that can be cancelled.
+        if (err == error.Canceled) io.recancel();
+        return null;
+    };
+    defer s.close(io);
+    var local = s.socket.address;
+    local.setPort(0);
+    return local;
+}
 
 /// The limits of one such connection. The server opens no streams; a reply is read as it comes, so the windows
 /// need not hold a whole one; and datagrams stay at the size every path carries (1200), because the socket is an
@@ -96,9 +182,14 @@ pub const Conn = struct {
     connected: bool = false,
     /// The connection is over, and why.
     closed: ?quic.connection.Closed = null,
+    /// The server refused 0-RTT: the query's stream is gone with everything on it.
+    refused_early: bool = false,
+    /// The server sent a STOP_SENDING (RFC 9250 section 4.3.3: fatal).
+    stopped: bool = false,
 
     /// A new connection whose server is authenticated (or, without a name, merely there), by `deadline` (null:
-    /// by the handshake timeout of QUIC, ten seconds). The caller's: `close`.
+    /// by the handshake timeout of QUIC, ten seconds). With `Options.early` and a session that allows 0-RTT it
+    /// returns before the handshake, which the first `roundTrip` then goes through. The caller's: `close`.
     pub fn connect(gpa: Allocator, io: std.Io, o: Options, deadline: ?Clock.Timestamp) Error!*Conn {
         const c = try gpa.create(Conn);
         errdefer gpa.destroy(c);
@@ -143,9 +234,14 @@ pub const Conn = struct {
             error.Canceled => return error.Canceled,
             else => return error.TlsFailed,
         };
+        const sessions = if (o.name != null) o.sessions else null;
+        if (sessions) |s| s.sameWay(io, &o.remote, name);
         c.tls = .{
             .host = if (o.name != null) .{ .explicit = slab[0..name.len] } else .no_verification,
             .ca = if (o.name != null) o.ca else .no_verification,
+            .anchors = if (o.name != null) o.anchors else &.{},
+            .session_cache = if (sessions) |s| &s.cache else null,
+            .early_data = o.early,
             .alpn_protocols = &.{alpn},
             // `quic` puts them in.
             .transport_parameters = "",
@@ -164,11 +260,13 @@ pub const Conn = struct {
             .original_dcid = quic.Cid.init(ids[8..16]) catch unreachable,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // The configuration is this file's own.
-            error.InvalidConfig => unreachable,
+            // The configuration is this file's own, but for the anchors: more of them than `tlsclient` takes.
+            error.InvalidConfig => return error.TlsFailed,
         };
         errdefer c.c.deinit();
 
+        // 0-RTT is on offer: the first query leaves with the ClientHello, and its rounds are the handshake's.
+        if (c.c.earlyData()) return c;
         while (!c.connected) {
             try c.round(deadline);
             c.look();
@@ -219,18 +317,42 @@ pub const Conn = struct {
     }
 
     fn ask(c: *Conn, gpa: Allocator, message: []const u8, deadline: ?Clock.Timestamp) Error![]u8 {
-        try c.catchUp();
-        if (c.closed) |why| return failure(why);
+        // A connection that has not shaken hands yet was made a moment ago: nothing waits for it, and what it
+        // sends first shall have the query with it.
+        if (c.connected) try c.catchUp();
+        while (true) {
+            return c.askOnce(gpa, message, deadline) catch |err| switch (err) {
+                // Once at most: 0-RTT is refused with the handshake, and then the query goes the ordinary way.
+                error.EarlyRefused => continue,
+                else => |e| return e,
+            };
+        }
+    }
 
+    /// What `look` found that ends the query: the connection is over, the server stopped a stream, or it
+    /// refused 0-RTT and the query has to be sent again.
+    fn sound(c: *Conn) (Error || error{EarlyRefused})!void {
+        if (c.closed) |why| return failure(why);
+        // RFC 9250 section 4.3.3: fatal, whatever stream it was.
+        if (c.stopped) return error.MalformedResponse;
+        if (c.refused_early) {
+            c.refused_early = false;
+            return error.EarlyRefused;
+        }
+    }
+
+    fn askOnce(c: *Conn, gpa: Allocator, message: []const u8, deadline: ?Clock.Timestamp) (Error || error{EarlyRefused})![]u8 {
+        try c.sound();
         const id = while (true) {
             break c.c.openStream(.bidi) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Closed => return error.NetworkFailed,
-                // The server has not yet said that the stream before this one is over.
+                // The server has not yet said that the stream before this one is over, or, before the
+                // handshake is done, how many there may be.
                 error.StreamLimit => {
                     try c.round(deadline);
                     c.look();
-                    if (c.closed) |why| return failure(why);
+                    try c.sound();
                     continue;
                 },
             };
@@ -261,7 +383,9 @@ pub const Conn = struct {
                 const rest = parts[part][sent..];
                 const n = c.c.write(id, rest) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.UnknownStream, error.Finished, error.Stopped => return error.NetworkFailed,
+                    error.UnknownStream, error.Finished => return error.NetworkFailed,
+                    // RFC 9250 section 4.3.3: a client that receives a STOP_SENDING.
+                    error.Stopped => return error.MalformedResponse,
                 };
                 sent += n;
                 if (n < rest.len) break;
@@ -289,7 +413,7 @@ pub const Conn = struct {
             if (want) |w| if (reply.items.len == 2 + w) break;
             try c.round(deadline);
             c.look();
-            if (c.closed) |why| return failure(why);
+            try c.sound();
         }
         // A reply the server did not end is whole all the same; it is told that no more is read. RFC 9250 section
         // 4.3.3 lets a client close the connection for the missing end (SHOULD); to know that it is missing one
@@ -302,6 +426,8 @@ pub const Conn = struct {
 
         const w = want.?;
         if (w < 2 or reply.items[2] != 0 or reply.items[3] != 0) return error.MalformedResponse;
+        // RFC 9250 sections 4.3.3 and 5.5.2: the option of RFC 7828 has no place on a QUIC connection.
+        if (hasKeepalive(reply.items[2..])) return error.MalformedResponse;
         const out = try gpa.alloc(u8, w);
         @memcpy(out, reply.items[2..]);
         @memcpy(out[0..2], message[0..2]);
@@ -407,10 +533,178 @@ pub const Conn = struct {
             .closed => |why| c.closed = why,
             // Our limits allow the server none, and `quic` holds it to them.
             .stream_opened => |dir| while (c.c.acceptStream(dir) catch null) |_| {},
+            .early_data_rejected => c.refused_early = true,
+            .stop_sending => c.stopped = true,
             else => {},
         };
     }
 };
+
+const opt_type = 41;
+const keepalive_option = 11;
+
+/// Whether a DNS message carries an edns-tcp-keepalive option (RFC 7828) in an OPT record (RFC 6891). A message
+/// that cannot be walked has none here: what is wrong with it is the decoder's to say.
+fn hasKeepalive(msg: []const u8) bool {
+    if (msg.len < 12) return false;
+    var at: usize = 12;
+    for (0..std.mem.readInt(u16, msg[4..6], .big)) |_| {
+        at = skipName(msg, at) orelse return false;
+        at += 4;
+    }
+    var records: usize = 0;
+    for ([_]usize{ 6, 8, 10 }) |count| records += std.mem.readInt(u16, msg[count..][0..2], .big);
+    for (0..records) |_| {
+        at = skipName(msg, at) orelse return false;
+        if (msg.len < at + 10) return false;
+        const rtype = std.mem.readInt(u16, msg[at..][0..2], .big);
+        const rdlen: usize = std.mem.readInt(u16, msg[at + 8 ..][0..2], .big);
+        at += 10;
+        if (msg.len < at + rdlen) return false;
+        if (rtype == opt_type) {
+            var rest = msg[at..][0..rdlen];
+            while (rest.len >= 4) {
+                if (std.mem.readInt(u16, rest[0..2], .big) == keepalive_option) return true;
+                const len: usize = std.mem.readInt(u16, rest[2..4], .big);
+                if (rest.len < 4 + len) break;
+                rest = rest[4 + len ..];
+            }
+        }
+        at += rdlen;
+    }
+    return false;
+}
+
+/// Where the name at `from` ends: behind its root label or its compression pointer (RFC 1035 section 4.1.4). Behind
+/// a pointer that may be one past the message's end, which the caller's next bound finds.
+fn skipName(msg: []const u8, from: usize) ?usize {
+    var at = from;
+    while (at < msg.len) {
+        const len = msg[at];
+        if (len == 0) return at + 1;
+        if (len >= 0xc0) return at + 2;
+        if (len > 63) return null;
+        at += 1 + @as(usize, len);
+    }
+    return null;
+}
+
+test "Sessions: a session stays while its server is reached from the address it was last reached from, and four servers are remembered" {
+    const testing = std.testing;
+    const io = testing.io;
+    const s = try testing.allocator.create(Sessions);
+    defer testing.allocator.destroy(s);
+    s.init(io);
+    defer s.deinit();
+    try testing.expect(s.cache.offer_once);
+
+    var remotes: [capacity_plus]net.IpAddress = undefined;
+    for (&remotes, 1..) |*r, i| r.* = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, @intCast(i) }, .port = 853 } };
+    // Where no local address can be told (no loopback in a sandbox), nothing here can be either.
+    const here = localFor(io, &remotes[0]) orelse return error.SkipZigTest;
+    try testing.expectEqual(@as(u16, 0), here.getPort());
+
+    const Held = struct {
+        fn hold(x: *Sessions, name: []const u8) void {
+            _ = x.cache.reserveKind(.quic, name).?;
+        }
+        fn held(x: *Sessions, name: []const u8) bool {
+            return x.cache.findKind(.quic, name) != null;
+        }
+    };
+    // A server seen for the first time: a session under its name came some other way.
+    Held.hold(s, "a");
+    s.sameWay(io, &remotes[0], "a");
+    try testing.expect(!Held.held(s, "a"));
+    // Seen before, from here: it stays, and so does one of another name.
+    Held.hold(s, "a");
+    Held.hold(s, "b");
+    s.sameWay(io, &remotes[0], "a");
+    try testing.expect(Held.held(s, "a"));
+    try testing.expect(Held.held(s, "b"));
+    // The same address under another port is another server.
+    var other_port = remotes[0];
+    other_port.setPort(8853);
+    s.sameWay(io, &other_port, "a");
+    try testing.expect(!Held.held(s, "a"));
+    try testing.expect(Held.held(s, "b"));
+    s.ways[1] = null;
+    s.ways_next = 1;
+
+    // Last reached from elsewhere, or from nowhere that could be told: dropped, and here is what is remembered.
+    const elsewhere: [2]?net.IpAddress = .{ .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 0 } }, null };
+    for (elsewhere) |local| {
+        Held.hold(s, "a");
+        s.ways[0].?.local = local;
+        s.sameWay(io, &remotes[0], "a");
+        try testing.expect(!Held.held(s, "a"));
+        try testing.expect(s.ways[0].?.local.?.eql(&here));
+        Held.hold(s, "a");
+        s.sameWay(io, &remotes[0], "a");
+        try testing.expect(Held.held(s, "a"));
+    }
+
+    // Three more servers fill the table; the fifth takes the place of the first, and only of the first.
+    for (remotes[1..capacity_plus]) |*r| s.sameWay(io, r, "a");
+    try testing.expect(!s.ways[0].?.remote.eql(&remotes[0]));
+    try testing.expect(s.ways[0].?.remote.eql(&remotes[Sessions.capacity]));
+    for (1..Sessions.capacity) |i| try testing.expect(s.ways[i].?.remote.eql(&remotes[i]));
+    Held.hold(s, "a");
+    s.sameWay(io, &remotes[1], "a");
+    try testing.expect(Held.held(s, "a"));
+    s.sameWay(io, &remotes[0], "a");
+    try testing.expect(!Held.held(s, "a"));
+    // Which took the place of the second.
+    try testing.expect(s.ways[1].?.remote.eql(&remotes[0]));
+}
+
+const capacity_plus = Sessions.capacity + 1;
+
+test "hasKeepalive: the option is found in an OPT record of any section, behind other records and other options, and only there" {
+    const testing = std.testing;
+    const question = "\x07example\x03com\x00\x00\x01\x00\x01";
+    const a = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
+    const opt_head = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00";
+    const padding = "\x00\x0c\x00\x03\x00\x00\x00";
+    const keepalive = "\x00\x0b\x00\x02\x00\x64";
+    const header = "\x00\x00\x81\x80";
+
+    // A question, an answer, an OPT record with the option behind another one.
+    const with = header ++ "\x00\x01\x00\x01\x00\x00\x00\x01" ++ question ++ a ++ opt_head ++ "\x00\x0d" ++ padding ++ keepalive;
+    try testing.expect(hasKeepalive(with));
+    // An empty option is one too, and the first of two as well.
+    try testing.expect(hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x04" ++ "\x00\x0b\x00\x00"));
+    try testing.expect(hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x0d" ++ keepalive ++ padding));
+    // Counted in the answer or the authority section, it is the same record.
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x01\x00\x00\x00\x00" ++ opt_head ++ "\x00\x06" ++ keepalive));
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x01\x00\x00" ++ opt_head ++ "\x00\x06" ++ keepalive));
+    // Two questions before it.
+    try testing.expect(hasKeepalive(header ++ "\x00\x02\x00\x00\x00\x00\x00\x01" ++ question ++ question ++ opt_head ++ "\x00\x06" ++ keepalive));
+
+    // None: no OPT record, an OPT record without it, the option's octets in a record of another type.
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x01\x00\x00\x00\x00" ++ question ++ a));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x07" ++ padding));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x00"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x01\x00\x00\x00\x00" ++ "\x00\x00\x10\x00\x01\x00\x00\x00\x00" ++ "\x00\x06" ++ keepalive));
+    // A code that only begins or only ends like it.
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x04" ++ "\x00\x0a\x00\x00"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x04" ++ "\x0b\x0b\x00\x00"));
+    // The record the header counts is not there, or not whole: nothing to find, and nothing read past the end.
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01"));
+    for (0..with.len) |n| try testing.expect(!hasKeepalive(with[0..n]));
+    try testing.expect(!hasKeepalive(with[0 .. with.len - keepalive.len - 1]));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ "\x07exam"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x40"));
+    // A label of 64 octets is none (RFC 1035 section 2.3.4): what stands behind it is not looked at.
+    const label: [64]u8 = @splat('a');
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x40" ++ label ++ opt_head ++ "\x00\x06" ++ keepalive));
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x3f" ++ label[0..63].* ++ opt_head ++ "\x00\x06" ++ keepalive));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\xc0"));
+    try testing.expect(!hasKeepalive("\x00\x00\x81\x80\x00\x00\x00\x00\x00\x00\x00"));
+    // An option whose length runs past the record ends the walk of that record, not the search before it.
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x0a" ++ keepalive ++ "\x00\x0c\x00\x09"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x0a" ++ "\x00\x0c\x00\x09" ++ keepalive));
+}
 
 fn failure(why: quic.connection.Closed) Error {
     return switch (why) {

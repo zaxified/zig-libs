@@ -1431,6 +1431,11 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **The client takes no trust anchors of the caller's** (2026-12-30, from `dns`). `TlsOptions` has `verify` only;
+  strict verification trusts the system store (`ensureCaBundle`, or a `shared_ca` loaded from it). A server behind a
+  private CA needs its certificate in the system store, or a caller that appends to `CaBundle.bundle` by hand, which
+  nothing here promises. `tlsclient` has `Options.anchors` (DER, at most sixteen), and `dns` hands it on for DoT and
+  DoQ as `tls_anchors` with `tls_system_roots`; DoH through this client has no equivalent. Size: S.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

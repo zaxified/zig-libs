@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 //! DNS over QUIC (RFC 9250) against a loopback server: the collection's own `quic.Endpoint` and `tlsserver`, with
-//! the published P-256 test key vector (a self-signed CA certificate, SAN `localhost`). Strict tests put that
-//! certificate into the Resolver's CA bundle by hand, so chain and name are verified without a system CA store.
-//! The server here and the client under test share `quic`; the foreign peer is `tools/doq_peer` (quic-go).
+//! the published P-256 test key vector (a self-signed CA certificate, SAN `localhost`). Strict tests give that
+//! certificate as `Options.tls_anchors` with `tls_system_roots` off, so chain and name are verified without a
+//! system CA store. The server here and the client under test share `quic`; the foreign peer is `tools/doq_peer`
+//! (quic-go).
 
 const std = @import("std");
 const testing = std.testing;
@@ -16,6 +17,7 @@ const message = @import("message.zig");
 const enabled = Resolver.doq_enabled;
 const quic = if (enabled) @import("quic") else void;
 const tlsserver = if (enabled) @import("tlsserver") else void;
+const tlsresume = if (enabled) @import("tlsresume") else void;
 const doq = if (enabled) @import("doq.zig") else void;
 const net = std.Io.net;
 const Clock = std.Io.Clock;
@@ -39,9 +41,19 @@ const Stub = struct {
     alt: ?net.Socket = null,
     /// Of its connections; the client's is the smaller of the two.
     idle_ms: u32 = 30_000,
+    /// Session tickets after every handshake, and whether they allow 0-RTT.
+    tickets: bool = false,
+    early: bool = false,
+    /// 0-RTT is refused from now on, whatever a ticket allows.
+    refuse_early: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
     /// Handshakes completed.
     conns: std.atomic.Value(u32) = .init(0),
+    /// Of them, those made with a ticket, and those whose 0-RTT data was taken.
+    resumed: std.atomic.Value(u32) = .init(0),
+    took_early: std.atomic.Value(u32) = .init(0),
+    /// Queries that were read out of 0-RTT packets.
+    early_queries: std.atomic.Value(u32) = .init(0),
     /// Queries that came whole: the length, its octets, the end of the stream.
     queries: std.atomic.Value(u32) = .init(0),
     /// Of them, those whose Message ID was not 0.
@@ -95,7 +107,22 @@ const Stub = struct {
         stall,
         /// The client may open no stream.
         no_streams,
+        /// As `answer`, with an OPT record that carries an edns-tcp-keepalive option (RFC 7828).
+        keepalive,
+        /// As `stall`, and the stream is answered with STOP_SENDING.
+        stop_sending,
     };
+
+    /// `tlsserver.Clock` and `tlsserver.server.ReplayGuard` over a stub.
+    fn nowMs(ctx: ?*anyopaque) i64 {
+        const st: *Stub = @ptrCast(@alignCast(ctx.?));
+        return @intCast(@divFloor(Clock.real.now(st.io).nanoseconds, std.time.ns_per_ms));
+    }
+
+    fn admitEarly(ctx: ?*anyopaque, _: []const u8, _: i64) bool {
+        const st: *Stub = @ptrCast(@alignCast(ctx.?));
+        return !st.refuse_early.load(.acquire);
+    }
 
     const stall_window = 16;
 
@@ -130,17 +157,29 @@ const Stub = struct {
         const gpa = testing.allocator;
         const io = st.io;
         var prng = std.Random.DefaultPrng.init(0xd09);
-        const quic_mode: tlsserver.server.Quic = .{ .transport_parameters = "" };
-        const alpns = [_][]const u8{st.alpn};
-        const tls: tlsserver.Config = .{ .certificate = .{ .fixed = &st.ck }, .alpn_protocols = &alpns, .random = prng.random(), .quic = &quic_mode };
         const conn_config: quic.connection.Config = .{
             .max_datagram = 1200,
             .idle_timeout_ms = st.idle_ms,
             .streams = switch (st.mode) {
-                .stall => .{ .stream_data_bidi_remote = stall_window },
+                .stall, .stop_sending => .{ .stream_data_bidi_remote = stall_window },
                 .no_streams => .{ .max_streams_bidi = 0 },
                 else => .{},
             },
+        };
+        const quic_mode: tlsserver.server.Quic = .{ .transport_parameters = "", .accept_early = conn_config.acceptEarly() };
+        const alpns = [_][]const u8{st.alpn};
+        var ring: tlsresume.stek.DefaultRing = .init();
+        ring.rotate(1, &@as([32]u8, @splat(0x33)), @divFloor(nowMs(st), 1000));
+        const stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing) = .{ .ring = &ring };
+        const tickets: tlsserver.Tickets = .{ .ticketer = stek.ticketer(), .clock = .{ .ctx = st, .now_ms = nowMs } };
+        const early: tlsserver.server.EarlyData = .{ .max_size = 0xffffffff, .replay = .{ .ctx = st, .admit = admitEarly } };
+        const tls: tlsserver.Config = .{
+            .certificate = .{ .fixed = &st.ck },
+            .alpn_protocols = &alpns,
+            .random = prng.random(),
+            .quic = &quic_mode,
+            .tickets = if (st.tickets) &tickets else null,
+            .early_data = if (st.early) &early else null,
         };
         const config: quic.endpoint.Config = .{ .connection = &conn_config, .server = true, .max_connections = 8, .unix_at_zero = 1_797_984_000 };
         const seed: [32]u8 = @splat(7);
@@ -228,12 +267,20 @@ const Stub = struct {
 fn turn(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle) !void {
     const st = loop.st;
     while (c.notice()) |n| switch (n) {
-        .connected => _ = st.conns.fetchAdd(1, .release),
+        .connected => |x| {
+            _ = st.conns.fetchAdd(1, .release);
+            if (x.resumed) _ = st.resumed.fetchAdd(1, .release);
+            if (x.early) _ = st.took_early.fetchAdd(1, .release);
+        },
         else => {},
     };
     while (c.event()) |ev| switch (ev) {
         .stream_opened => |dir| while (try c.acceptStream(dir)) |id| {
             if (st.mode == .stall) continue;
+            if (st.mode == .stop_sending) {
+                c.stopSending(id, doq.code.excessive_load);
+                continue;
+            }
             try loop.pending.append(testing.allocator, .{ .h = h, .id = id });
             try read(loop, c, h, id);
         },
@@ -256,6 +303,8 @@ fn read(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: quic
     while (true) {
         const r = c.peek(id) catch return;
         if (r.bytes.len == 0 and !r.fin) return;
+        // Read while the client's Finished is still to come: it came in 0-RTT packets.
+        if (c.earlyData() and p.len == 0) _ = loop.st.early_queries.fetchAdd(1, .release);
         if (p.len + r.bytes.len > p.buf.len) return error.QueryTooLong;
         @memcpy(p.buf[p.len..][0..r.bytes.len], r.bytes);
         p.len += r.bytes.len;
@@ -290,6 +339,11 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
     try w.writeInt(u32, 0, .big);
     try w.writeAll(q[message.header_len..end]);
     if (is_a) try w.writeAll(a_record);
+    if (st.mode == .keepalive) {
+        // The root name, OPT, a payload size of 1232, no flags; one option: code 11, a timeout of two octets.
+        try w.writeAll("\x00\x00\x29\x04\xd0\x00\x00\x00\x00" ++ "\x00\x06" ++ "\x00\x0b\x00\x02\x00\x64");
+        out[2 + 11] = 1;
+    }
     const len = w.buffered().len;
     std.mem.writeInt(u16, out[0..2], @intCast(len), .big);
     const reply = out[0 .. 2 + len];
@@ -299,7 +353,7 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
         else => |m| m,
     };
     switch (mode) {
-        .answer, .nonzero_id, .forget => {
+        .answer, .nonzero_id, .forget, .keepalive => {
             _ = try c.write(id, reply);
             try c.finish(id);
             // Late enough for the client to have its reply, and for what it says behind it.
@@ -344,7 +398,7 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
         .close => c.close(st.close_code, ""),
         .silent => {},
         // No query comes whole.
-        .stall, .no_streams => unreachable,
+        .stall, .no_streams, .stop_sending => unreachable,
         // Resolved above.
         .reset_later => unreachable,
     }
@@ -358,6 +412,8 @@ const Rig = struct {
     plain: net.Socket,
     r: Resolver,
     fut: ?std.Io.Future(void) = null,
+    /// `Options.tls_anchors`: the stub's certificate.
+    anchor: [1][]const u8 = undefined,
 
     const Setup = struct {
         mode: Stub.Mode = .answer,
@@ -368,6 +424,11 @@ const Rig = struct {
         timeout_ms: u32 = 5000,
         /// The server answers from another port than the one it is asked at.
         other_port: bool = false,
+        /// The server gives tickets, and takes 0-RTT with them; the client keeps them, and sends its query early.
+        tickets: bool = false,
+        server_early: bool = false,
+        resumption: bool = false,
+        early_data: bool = false,
     };
 
     fn init(rig: *Rig, io: std.Io, s: Setup) !void {
@@ -381,7 +442,7 @@ const Rig = struct {
         const plain = loopback.bind(io, .{ .mode = .dgram }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
         rig.* = .{
             .pair = pair,
-            .stub = .{ .io = io, .sock = sock, .ck = undefined, .mode = s.mode },
+            .stub = .{ .io = io, .sock = sock, .ck = undefined, .mode = s.mode, .tickets = s.tickets, .early = s.server_early },
             .plain = plain,
             .r = Resolver.init(io, testing.allocator, .{
                 .servers = &loopback_servers,
@@ -391,6 +452,10 @@ const Rig = struct {
                 .tls_server_name = s.name,
                 .dot_tls = .{ .verify = s.verify },
                 .dot_reuse = s.reuse,
+                .doq_resumption = s.resumption,
+                .doq_early_data = s.early_data,
+                // The system store stays out, trusted or not.
+                .tls_system_roots = false,
                 .timeout_ms = s.timeout_ms,
                 .attempts = 1,
                 .use_hosts = false,
@@ -399,13 +464,8 @@ const Rig = struct {
         };
         rig.stub.ck = rig.pair.certifiedKey();
         if (s.other_port) rig.stub.alt = loopback.bind(io, .{ .mode = .dgram }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
-        // `scanned` keeps the system store out, trusted or not.
-        const ca = &rig.r.dot_ca;
-        if (s.trusted) {
-            try ca.bundle.bytes.appendSlice(testing.allocator, rig.pair.chain[0]);
-            try ca.bundle.parseCert(testing.allocator, 0, 0);
-        }
-        ca.scanned = true;
+        rig.anchor = .{rig.pair.chain[0]};
+        if (s.trusted) rig.r.options.tls_anchors = &rig.anchor;
     }
 
     fn start(rig: *Rig, io: std.Io) !void {
@@ -439,12 +499,12 @@ const Rig = struct {
 };
 
 /// Waits until the server has seen it: what a client sends last, it does not wait an answer for.
-fn expectSoon(io: std.Io, value: *const std.atomic.Value(u64), want: u64) !void {
+fn expectSoon(io: std.Io, value: anytype, want: u64) !void {
     for (0..400) |_| {
         if (value.load(.acquire) == want) return;
         try io.sleep(.fromMilliseconds(5), .awake);
     }
-    try testing.expectEqual(want, value.load(.acquire));
+    try testing.expectEqual(want, @as(u64, value.load(.acquire)));
 }
 
 fn elapsedMs(io: std.Io, since: Clock.Timestamp) i64 {
@@ -813,7 +873,7 @@ test "DoQ: a strict query to one server loads the trust anchors itself" {
     try rig.init(io, .{ .trusted = false, .timeout_ms = 2000 });
     defer rig.deinit(io);
     try rig.start(io);
-    rig.r.dot_ca.scanned = false;
+    rig.r.options.tls_system_roots = true;
     // Whatever the system's store holds, it does not hold the stub's certificate.
     try testing.expectError(error.TlsFailed, rig.r.query("example.com", .a));
     // On a system without a store there is nothing to load, and the load says so.
@@ -895,7 +955,7 @@ test "DoQ: parallel_servers loads the trust anchors once, into the Resolver that
     // The system's store is read, as in a program, into a bundle that is empty until then; what it holds, and
     // whether there is one, does not matter here. Each server is asked through a copy of the Resolver: anchors
     // loaded into a copy are a leak, which `testing.allocator` reports.
-    rig.r.dot_ca.scanned = false;
+    rig.r.options.tls_system_roots = true;
     rig.r.options.servers = &.{ .{ .v4 = .{ 127, 0, 0, 1 } }, .{ .v4 = .{ 127, 0, 0, 2 } } };
     rig.r.options.parallel_servers = 2;
     if (rig.r.query("example.com", .a)) |m| {
@@ -966,6 +1026,278 @@ test "DoQ: edns_padding_block pads the query, and an edns-tcp-keepalive option i
     try testing.expectEqual(@as(u32, 1), rig.stub.queries.load(.acquire));
     try testing.expectEqual(@as(u32, 1), rig.stub.conns.load(.acquire));
     try rig.expectServerSound(io);
+}
+
+test "DoQ: tls_anchors are all a strict query trusts with tls_system_roots off: the server's own certificate, not somebody else's, and at most sixteen" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .timeout_ms = 2000 });
+    defer rig.deinit(io);
+    try rig.start(io);
+    var msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+
+    const kv = comptime tlsserver.testKeyVector("p384-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(testing.allocator);
+    const other = [1][]const u8{pair.chain[0]};
+    rig.r.options.tls_anchors = &other;
+    try testing.expectError(error.TlsFailed, rig.r.query("example.com", .a));
+
+    // The right one among others, and one more than `tlsclient` takes.
+    var many: [17][]const u8 = @splat(pair.chain[0]);
+    many[15] = rig.anchor[0];
+    rig.r.options.tls_anchors = many[0..16];
+    msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    rig.r.options.tls_anchors = &many;
+    try testing.expectError(error.InvalidOptions, rig.r.query("example.com", .a));
+    // The transport by itself, whose caller did not count them.
+    try testing.expectError(error.TlsFailed, doq.Conn.connect(testing.allocator, io, .{
+        .remote = .{ .ip4 = .loopback(rig.stub.sock.address.ip4.port) },
+        .name = "localhost",
+        .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = io, .lock = &rig.r.dot_ca.lock, .bundle = &rig.r.dot_ca.bundle } },
+        .anchors = &many,
+    }, null));
+
+    try testing.expectEqual(@as(u32, 2), rig.stub.queries.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), rig.stub.conns.load(.acquire));
+    try testing.expect(!rig.r.dot_ca.scanned);
+    try rig.expectNoPlainDns(io);
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: doq_resumption makes a connection with the ticket of the one before; without it, or without verification, every handshake is a full one" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Case = struct { resumption: bool, verify: http.Client.TlsOptions.Verify = .strict, resumed: u32 };
+    for ([_]Case{
+        .{ .resumption = true, .resumed = 2 },
+        .{ .resumption = false, .resumed = 0 },
+        .{ .resumption = true, .verify = .insecure_no_verify, .resumed = 0 },
+    }) |case| {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .tickets = true, .resumption = case.resumption, .verify = case.verify });
+        defer rig.deinit(io);
+        try rig.start(io);
+        for (0..3) |_| {
+            var msg = try rig.r.query("example.com", .a);
+            defer msg.deinit();
+            try testing.expectEqual(@as(usize, 1), msg.answers.len);
+        }
+        try testing.expectEqual(@as(u32, 3), rig.stub.conns.load(.acquire));
+        try testing.expectEqual(case.resumed, rig.stub.resumed.load(.acquire));
+        try testing.expectEqual(@as(u32, 0), rig.stub.took_early.load(.acquire));
+        // The sessions are there only where they are used.
+        try testing.expectEqual(case.resumed != 0, rig.r.state != null and rig.r.state.?.doq_sessions != null);
+        // An option taken back is taken back: the sessions that are there are left alone.
+        rig.r.options.doq_resumption = false;
+        var msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try testing.expectEqual(@as(u32, 4), rig.stub.conns.load(.acquire));
+        try testing.expectEqual(case.resumed, rig.stub.resumed.load(.acquire));
+        try rig.expectNoPlainDns(io);
+        try rig.expectServerSound(io);
+    }
+}
+
+test "DoQ: a ticket is offered once, and only from the local address it came to" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    var msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    const sessions = rig.r.state.?.doq_sessions.?;
+
+    // A connection that has taken the ticket for 0-RTT and sent nothing yet; one made beside it finds none.
+    const o: doq.Options = .{
+        .remote = .{ .ip4 = .loopback(rig.stub.sock.address.ip4.port) },
+        .name = "localhost",
+        .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = io, .lock = &rig.r.dot_ca.lock, .bundle = &rig.r.dot_ca.bundle } },
+        .anchors = &rig.anchor,
+        .sessions = sessions,
+        .early = true,
+    };
+    {
+        const first = try doq.Conn.connect(testing.allocator, io, o, null);
+        defer first.close();
+        try testing.expect(!first.connected);
+        const second = try doq.Conn.connect(testing.allocator, io, o, null);
+        try testing.expect(second.connected);
+        second.close();
+        // The server knows a handshake done when the client's last flight has come.
+        try expectSoon(io, &rig.stub.conns, 2);
+        try testing.expectEqual(@as(u32, 0), rig.stub.resumed.load(.acquire));
+
+        var packet: [64]u8 = undefined;
+        const q = try message.encodeQuery(&packet, "example.com", .a, .{ .id = 0x77 });
+        const raw = try first.roundTrip(testing.allocator, q, null);
+        testing.allocator.free(raw);
+        try testing.expect(first.connected);
+        try testing.expectEqual(@as(u32, 1), rig.stub.early_queries.load(.acquire));
+        try expectSoon(io, &rig.stub.conns, 3);
+        try testing.expectEqual(@as(u32, 1), rig.stub.resumed.load(.acquire));
+        try testing.expectEqual(@as(u32, 1), rig.stub.took_early.load(.acquire));
+    }
+
+    // From here on every query waits for its handshake, and so for the ticket that follows it. Whatever this
+    // one is made with, it leaves one, and the next is made with that.
+    rig.r.options.doq_early_data = false;
+    msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    var resumed = rig.stub.resumed.load(.acquire);
+    msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    try testing.expectEqual(resumed + 1, rig.stub.resumed.load(.acquire));
+    resumed += 1;
+
+    // Had the server last been reached from another address, or from none that could be told, the ticket
+    // stays where it is: a full handshake, after which this address is the one the server knows.
+    const elsewhere: [2]?net.IpAddress = .{ .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 0 } }, null };
+    for (elsewhere) |local| {
+        sessions.ways[0].?.local = local;
+        msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try testing.expectEqual(resumed, rig.stub.resumed.load(.acquire));
+        msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try testing.expectEqual(resumed + 1, rig.stub.resumed.load(.acquire));
+        resumed += 1;
+    }
+    try rig.expectNoPlainDns(io);
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: doq_early_data sends the query of a resumed connection in 0-RTT; a server that refuses it gets the query again; only a QUERY or a NOTIFY goes early" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    const Seen = struct { conns: u32, resumed: u32, took_early: u32, early_queries: u32, queries: u32 };
+    const seen = struct {
+        fn of(st: *const Stub) Seen {
+            return .{ .conns = st.conns.load(.acquire), .resumed = st.resumed.load(.acquire), .took_early = st.took_early.load(.acquire), .early_queries = st.early_queries.load(.acquire), .queries = st.queries.load(.acquire) };
+        }
+    }.of;
+
+    // No session yet: a full handshake.
+    var msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    try testing.expectEqual(Seen{ .conns = 1, .resumed = 0, .took_early = 0, .early_queries = 0, .queries = 1 }, seen(&rig.stub));
+
+    msg = try rig.r.query("example.com", .a);
+    try testing.expectEqual(@as(usize, 1), msg.answers.len);
+    msg.deinit();
+    // The reply came before the server had the client's Finished, with which it counts the connection.
+    try expectSoon(io, &rig.stub.conns, 2);
+    try testing.expectEqual(Seen{ .conns = 2, .resumed = 1, .took_early = 1, .early_queries = 1, .queries = 2 }, seen(&rig.stub));
+
+    // The reply to an early query comes before the server's next ticket, and the connection is closed behind
+    // it: whether a session is left is not said. A query that waits for its handshake leaves one, whatever it
+    // was made with; with `doq_early_data` off the session of the one before it resumes and nothing goes early.
+    rig.r.options.doq_early_data = false;
+    for (0..2) |_| {
+        msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+    }
+    const was = seen(&rig.stub);
+    try testing.expectEqual(@as(u32, 4), was.conns);
+    try testing.expect(was.resumed >= 2);
+    try testing.expectEqual(@as(u32, 1), was.took_early);
+    try testing.expectEqual(@as(u32, 1), was.early_queries);
+    rig.r.options.doq_early_data = true;
+
+    // Refused: the server never read the early query, and has it once, after the handshake.
+    rig.stub.refuse_early.store(true, .release);
+    msg = try rig.r.query("example.com", .a);
+    try testing.expectEqual(@as(usize, 1), msg.answers.len);
+    msg.deinit();
+    try testing.expectEqual(Seen{ .conns = 5, .resumed = was.resumed + 1, .took_early = 1, .early_queries = 1, .queries = 5 }, seen(&rig.stub));
+    rig.stub.refuse_early.store(false, .release);
+
+    // An UPDATE (opcode 5) waits for the handshake; a NOTIFY (opcode 4) need not.
+    var packet: [64]u8 = undefined;
+    const q = try message.encodeQuery(&packet, "example.com", .a, .{ .id = 0x99 });
+    packet[2] |= 5 << 3;
+    var raw = try rig.r.exchange(loopback_servers[0], q);
+    testing.allocator.free(raw);
+    try testing.expectEqual(Seen{ .conns = 6, .resumed = was.resumed + 2, .took_early = 1, .early_queries = 1, .queries = 6 }, seen(&rig.stub));
+    packet[2] = 4 << 3;
+    raw = try rig.r.exchange(loopback_servers[0], q);
+    testing.allocator.free(raw);
+    try expectSoon(io, &rig.stub.conns, 7);
+    try testing.expectEqual(Seen{ .conns = 7, .resumed = was.resumed + 3, .took_early = 2, .early_queries = 2, .queries = 7 }, seen(&rig.stub));
+    try rig.expectNoPlainDns(io);
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: with dot_reuse the kept connection reads the ticket that comes behind an early reply, so every connection after the first begins in 0-RTT" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true, .reuse = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    for (0..4) |i| {
+        // Two queries over each connection: the second is a stream on the kept one.
+        for (0..2) |_| {
+            var msg = try rig.r.query("example.com", .a);
+            defer msg.deinit();
+            try testing.expectEqual(@as(usize, 1), msg.answers.len);
+        }
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), rig.stub.conns.load(.acquire));
+        try testing.expectEqual(@as(u32, @intCast(i)), rig.stub.resumed.load(.acquire));
+        try testing.expectEqual(@as(u32, @intCast(i)), rig.stub.took_early.load(.acquire));
+        try testing.expectEqual(@as(u32, @intCast(i)), rig.stub.early_queries.load(.acquire));
+        // The kept connection is gone, as after its idle time.
+        const st = rig.r.state.?;
+        st.doq.?.conn.close();
+        st.doq = null;
+    }
+    try testing.expectEqual(@as(u32, 8), rig.stub.queries.load(.acquire));
+    try rig.expectNoPlainDns(io);
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: a reply with an edns-tcp-keepalive option and a STOP_SENDING of the server's are MalformedResponse and close with DOQ_PROTOCOL_ERROR" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    for ([_]Stub.Mode{ .keepalive, .stop_sending }) |mode| {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .mode = mode, .timeout_ms = 2000 });
+        defer rig.deinit(io);
+        try rig.start(io);
+        try testing.expectError(error.MalformedResponse, rig.r.query("example.com", .a));
+        try expectSoon(io, &rig.stub.closed_with, doq.code.protocol_error + 1);
+        try testing.expectEqual(@as(u32, @intFromBool(mode == .keepalive)), rig.stub.queries.load(.acquire));
+        try rig.expectNoPlainDns(io);
+        try rig.expectServerSound(io);
+    }
 }
 
 test "DoQ: a build without it refuses transport .quic and sends nothing" {
