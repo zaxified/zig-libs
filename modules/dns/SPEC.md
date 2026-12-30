@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go net resolver (reference) / c-ares / hickory-resolver / libunbound / dnspython / systemd-resolved / Node `dns` (surveyed 2026-11-15; parity -> core 2026-11-15 for the blocking-only API alone, core -> parity 2026-11-16: many lookups in flight through `std.Io` (`lookupIpMany`, `io.async` on the thread-safe `CachingResolver`), request coalescing and prefetch; what remains behind — in-line DNSSEC, IDNA — is in the Backlog or *What is deliberately not done* with its reason, see "Where we are behind")
 
-**Audit:** review 2026-09-12 · mutation 2026-12-30 (621/658, 37 eq) · src 0db0e0267238cdc9
+**Audit:** review 2026-09-12 · mutation 2026-12-30 (700/739, 39 eq) · src 2c119635f848a163
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DNS_FUZZ); 2026-11-02 `dns-query-roundtrip` (random QueryOptions incl. DO/AD/CD and EDNS options → encode → decode equal, or the documented refusal; 200,000 driver runs clean, ReleaseSafe) · ct n/a — public DNS codec (keyword review, 2026-10-07); TSIG (2026-10-16): std HMAC, MAC compared with `timing_safe.eql`, secret frames burned (stack probe) · panic 2026-10-31 (sweep + blind review: `RequestTooLarge` for > 65535 B, TSIG length guards, spoofed/QR-clear/undecodable UDP replies dropped to the same deadline, DoH body ≤ 65535, owner-name sharing 17.8 → 0.85 MB on a pointer flood; delta audit 28/31 + 3 eq)
 
@@ -570,6 +570,18 @@ short `write` (a message never exceeds the stream's send buffer), a datagram cut
 authenticate). Unobservable: a close between `alive` and `ask` of one query; the two families under different locks
 and a kept connection made outside the lock (an allocator that detects concurrent entry would show them, by
 timing); `NoDoqSupport` in `CachingResolver` (only in a build without DoQ).
+
+**Delta mutation 2026-12-30, second** (DoQ to the end: `doq.Sessions`, `sameWay`, `localFor`, the early return of
+`connect`, `sound`, `hasKeepalive`, `skipName`, and in `Resolver.zig` `resumesDoq`, `ensureState`, `loadCa`,
+`replayable`, the anchors and their bound), ReleaseSafe, schemata: 81 mutants, 79 killed (2 of them by hang: a
+refused 0-RTT that is never forgotten, a state made again for every query), 2 equivalent, 0 open. 8 had survived
+the suite; 6 got a test and were rerun in a copy of the commit with it: a cancel while the local address is asked
+for, a connection that idles out while its query waits for a stream and one that idled out before its first query
+(`Timeout`, not `NetworkFailed`), no note of the server and no look at the anchors without a name, and an address
+that could not be told (the comparison became `Sessions.sameLocal` so that the case needs no machine without a
+route). Equivalent: `catchUp` before an early query (cost only: the ClientHello leaves a datagram ahead of the
+query), and the `Stopped` of a write (`look` reports the STOP_SENDING before the next write, so `sound` returns
+first).
 
 ## Build options
 
