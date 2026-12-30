@@ -1599,6 +1599,14 @@ not change.
 
 ## Backlog / deferred
 
+- **A STREAM payload is copied into the packet and sealed there** (2026-12-30, a consumer's request with its
+  profile of an HTTP/3 server sending answers of 64 KiB: `Streams.writeData` into the packet 4.4 % of a worker's
+  cycles, `NiKey(256).sealBody` 16.5 %, the copy into the send buffer before it 4.3 %). Sealing from the send
+  buffer's pieces straight into the datagram (the counter mode over the pieces, GHASH over what was written) would
+  leave the copy into the packet out. As far as known the other stacks copy and seal in place too (not checked in
+  their sources), so this goes beyond the field; the share is a profile's, so an upper bound. Size: M (a seal that
+  takes its plaintext in pieces, for both ciphers and the soft path). Measured with it and NOT asked for: a larger
+  chunk pool (the endpoint keeps 64 chunks of 2 KiB; keeping 2,048 gave -1.1 % instructions, inside the noise).
 - **A time threshold that adapts** (RFC 9002 §6.1.2 permits it; Google's quiche has one) — the packet threshold
   that rises (2026-12-29) cures overtaking by packets, not by time: with 5 % of the packets up to 60 ms late on a
   100 ms path, 4.1 % of what is sent is still given up though it arrived (4.3 % with the threshold fixed at 3),

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! REAL-INTERNET checks for `dns`: recursive UDP and TCP against whatever
-//! resolver `/etc/resolv.conf` names, a reverse PTR against 8.8.8.8, and the
-//! three DoH shapes against `dns.google` and `cloudflare-dns.com`.
+//! resolver `/etc/resolv.conf` names, a reverse PTR against 8.8.8.8, the
+//! three DoH shapes against `dns.google` and `cloudflare-dns.com`, and DNS over
+//! QUIC against `dns.adguard-dns.com`.
 //!
 //! ## Why this is a PROGRAM and not seven tests
 //!
@@ -95,7 +96,31 @@ const checks = [_]Check{
         .why = "DoH-JSON to dns.google/resolve — a different response shape entirely",
         .run = dohJson,
     },
+    .{
+        .name = "doq",
+        .why = "DNS over QUIC to dns.adguard-dns.com (94.140.14.14:853), chain and name verified, three queries on one connection",
+        .run = doqA,
+    },
 };
+
+fn doqA(io: std.Io, gpa: std.mem.Allocator) !void {
+    var r = dns.Resolver.init(io, gpa, .{
+        .servers = &.{.{ .v4 = .{ 94, 140, 14, 14 } }},
+        .transport = .quic,
+        .tls_server_name = "dns.adguard-dns.com",
+        .dot_reuse = true,
+        .edns_padding_block = 128,
+        .timeout_ms = 4000,
+    });
+    defer r.deinit();
+
+    for ([_][]const u8{ "example.com", "example.org", "example.net" }) |name| {
+        var msg = try r.resolve(name, .a);
+        defer msg.deinit();
+        if (msg.rcode() != .no_error) return error.UnexpectedRcode;
+        if (msg.answers.len == 0) return error.NoAnswers;
+    }
+}
 
 fn udpA(io: std.Io, gpa: std.mem.Allocator) !void {
     var r = dns.Resolver.init(io, gpa, .{ .timeout_ms = 3000 });

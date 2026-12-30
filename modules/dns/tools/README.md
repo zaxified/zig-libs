@@ -1,6 +1,6 @@
 # `dns` verification instruments
 
-Eight instruments. Two are wired into `zig build`; six are run by
+Nine instruments. Two are wired into `zig build`; seven are run by
 hand. They live here rather than in `src/` because each needs something
 `zig build test-dns` must not require — a foreign toolchain (dnspython), a real
 socket and a second schedulable thread, or the live internet
@@ -18,7 +18,7 @@ Figures below were measured on 2026-09-16 against the tree as it stands.
 | tool | what it is |
 |---|---|
 | `interop.zig` | `zig build interop-dns` — the `Resolver` against a hostile loopback UDP server over a real socket, plus the `--capture` recorder that turns each exchange into a committed frame in `src/testdata/` which `test-dns` replays with no socket, no thread and no clock. `zig build check-interop` compiles it on every run as a rot guard. |
-| `live.zig` | Real-internet checks — recursive UDP and TCP, a reverse PTR, and three DoH shapes. A program rather than seven tests, because a slow DNS server is not a defect in this module and must not redden the gate. |
+| `live.zig` | Real-internet checks — recursive UDP and TCP, a reverse PTR, three DoH shapes and DNS over QUIC. A program rather than seven tests, because a slow DNS server is not a defect in this module and must not redden the gate. |
 
 Both carry a long argument in their own headers for why they are programs and
 not tests. That argument is the reason the hostile-stub harness the 2026-09-04
@@ -42,6 +42,24 @@ It builds, so run it under `hw run`:
 
 It exits non-zero when any check fails (its first run caught the ARCOUNT-not-restored resend bug
 in `update.send`).
+
+## DNS over QUIC against quic-go (2026-12-30)
+
+`doq_peer/` is a DNS over QUIC server (RFC 9250) on quic-go v0.60.0, the version `quicio`'s peer pins, for a loopback
+address only. It makes its own certificate for `localhost`, answers A and TXT questions, counts its connections (asked
+through the name `conns.…`), and closes the connection with DOQ_PROTOCOL_ERROR when a client breaks the framing: a
+wrong length, a Message ID other than 0, not exactly one question. A message without the end of its stream gets no
+answer. `doq_interop.zig` is our half, reached through
+`interop-dns`; the certificate is read from the file the peer wrote, so chain and name are verified. By hand, the Go
+modules from the local cache:
+
+    (cd modules/dns/tools/doq_peer && GOPROXY=off go build -o "$OLDPWD/.zig-cache/interop-dns/doq_peer" .)
+    sleep 300 | .zig-cache/interop-dns/doq_peer -cert-out .zig-cache/interop-dns/doq.pem &   # prints "port N"
+    hw run -- zig build interop-dns -- --doq-server N .zig-cache/interop-dns/doq.pem
+
+Eight checks, each a line `ok:` or `FAIL:`; non-zero when one fails. The peer ends when its input does. Its first run
+passed; what it adds to `src/doq_test.zig`, whose server is this collection's own `quic`, is a second implementation's
+reading of the handshake, the streams and the framing. A public server is in `live.zig` (`--check doq`).
 
 ## Go dnsmessage oracle (frozen, replayed by `test-dns`)
 

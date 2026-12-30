@@ -518,3 +518,34 @@ test "the README's hook, with the module `dns`: an answer, and a server that is 
         }
     }
 }
+
+test "DoH3: the resolver of `dns` asks over this client when it is given as its doh_round_tripper, by POST and by GET" {
+    var r: ch.Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    for ([_]dns.Resolver.DohMethod{ .post, .get }) |method| {
+        var resolver: dns.Resolver = .init(io, gpa, .{
+            .doh_url = r.url("/dns-query"),
+            .doh_method = method,
+            .doh_round_tripper = r.h3.roundTripper(),
+            // Nothing listens there: what did not go over HTTP/3 would not come back.
+            .servers = &.{.{ .v4 = .{ 127, 0, 0, 1 } }},
+            .port = 9,
+            .use_hosts = false,
+            .use_search = false,
+        });
+        defer resolver.deinit();
+        var found = try resolver.lookupIp("example.com");
+        defer found.deinit();
+        try testing.expectEqual(1, found.items.len);
+        try testing.expect(found.items[0].eql(.{ .v4 = .{ 192, 0, 2, 1 } }));
+    }
+    // Both families of both lookups, each a request, on one connection.
+    const s = r.h3.stats();
+    try testing.expectEqual(4, s.answered);
+    try testing.expectEqual(1, s.connections_opened);
+    try testing.expectEqual(0, s.fallbacks);
+    // `doh_method` decided how each lookup asked.
+    try testing.expectEqual(2, r.site.dns_posts.load(.acquire));
+    try testing.expectEqual(2, r.site.dns_gets.load(.acquire));
+}

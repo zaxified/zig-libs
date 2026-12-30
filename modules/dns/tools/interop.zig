@@ -267,6 +267,9 @@ const usage =
     \\  zig build interop-dns -- --update-server PORT
     \\                                          RFC 2136 + TSIG against a live server
     \\                                          (run by tools/update_server.py check)
+    \\  zig build interop-dns -- --doq-server PORT CERT.pem
+    \\                                          DNS over QUIC against quic-go
+    \\                                          (tools/doq_peer; see tools/doq_interop.zig)
     \\
     \\Needs no peer and no network: the server is this program, on 127.0.0.1.
     \\The hermetic half — replaying the frames it commits — is `zig build test-dns`.
@@ -319,6 +322,17 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
                 return 2;
             };
             return @import("update_interop.zig").run(io, gpa, port);
+        } else if (std.mem.eql(u8, arg, "--doq-server")) {
+            const text = args.next() orelse "";
+            const cert = args.next() orelse {
+                std.debug.print("--doq-server needs a port and the peer's certificate\n{s}", .{usage});
+                return 2;
+            };
+            const port = std.fmt.parseInt(u16, text, 10) catch {
+                std.debug.print("bad port \"{s}\"\n", .{text});
+                return 2;
+            };
+            return @import("doq_interop.zig").run(io, gpa, port, cert);
         } else if (std.mem.eql(u8, arg, "--repo-root")) {
             repo_root = args.next() orelse {
                 std.debug.print("--repo-root needs a path\n{s}", .{usage});

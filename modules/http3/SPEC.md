@@ -1206,6 +1206,15 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **A response body is copied once more than the transport needs** (2026-12-30, a consumer's request with its
+  profile: a server of 16 connections with 2 streams each, answers of 64 KiB, 124.5 us of CPU a request). `memcpy`
+  is 13 % of a worker's cycles in three places: `mux.Framer.emit` -> `sendData` -> `stage` into the stream's staged
+  octets (3.4 %), then `drive` -> `Carrier.write` into `quic`'s send buffer (4.3 %), then `quic`'s copy into the
+  packet (4.4 %; its entry is in `quic`'s backlog). With `inline_handlers` the handler runs on the connection's own
+  thread, so `sendData` could write to the transport at once when nothing is staged before it and leave the first
+  copy out. The shares are a profile's, so upper bounds. No defect and no gap against a reference: speed alone
+  decides. Size: M (the order of what is staged and what is written at once, backpressure when the transport takes
+  only part).
 - **The server has no option for `quic`'s `Config.used_tokens`** (2026-12-29): with it the first use of a token of an
   earlier visit proves the client's address, so a first flight of more than three datagrams (a long chain, post-quantum
   keys) does not wait a round trip. Needs the table made once for all workers of `serve`, a size in the options, and a
