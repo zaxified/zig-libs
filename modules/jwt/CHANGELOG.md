@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **NO CONSUMER-VISIBLE CHANGE** (secrets): the EdDSA signer hands its nonce to `ct25519` by pointer (`mulBaseInto`), so the by-value argument, which a build for size kept as a copy of it in the signer's frame, is gone. Same signatures.
 - **2026-12-29** — **Fix** (secrets, no API change): signing with ML-DSA-44 clears 176 KiB of stack instead of 112 KiB, and with ML-DSA-65 224 KiB instead of 192 KiB, in
   every build mode. How deep std's frames reach depends on the mode (x86_64, ML-DSA-44: 96,416 octets in ReleaseFast, 124,512 in ReleaseSmall, 132,256 in ReleaseSafe;
   ML-DSA-65: 165,920, 176,736 and 206,912), and its polynomials were left below the cleared part in ReleaseSmall and ReleaseSafe (ML-DSA-44) and in ReleaseSafe (ML-DSA-65);

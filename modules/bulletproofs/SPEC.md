@@ -425,4 +425,10 @@ transcript is the caller's, as its comment says.
 
 ## Backlog / deferred
 
-Nothing open.
+- **Secret scalars go to `ct25519` by value** (2026-12-30, from a review of `ct25519`'s pointer forms; read, not
+  probed): `scalarvec.mulCt` is `ct25519.mulRistretto`, called with the witness `v`, the blinding `gamma`, `alpha`,
+  `rho`, `tau1`, `tau2` and the vectors of the prover (`rangeproof.zig` `commit`, `mpc.zig`, `ipa.zig`). A by-value
+  `[32]u8` argument is a copy in this module's frame that a build for size keeps (x86_64 ReleaseSmall, seen in
+  `ct25519`'s probe). `ct25519.mulRistrettoInto(out, p, s)` takes the scalar by pointer; the scalars here travel by
+  value through the prover's own functions too, so the move is a pass over the module (CONVENTIONS §2.1.1) with a
+  stack probe in ReleaseSmall as its test. Size: M.

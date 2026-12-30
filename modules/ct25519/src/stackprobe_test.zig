@@ -134,10 +134,12 @@ noinline fn snapshot() void {
 var hit_min_depth: usize = 0;
 var hit_max_depth: usize = 0;
 
-/// `mulBase` and `mulRistrettoBase` take the scalar by value. A build for size keeps the copy it passes in the frame
-/// of the CALLER (`callMulBase`, `callMulRistrettoBase` here): 32 octets, 111..127 below the region top on x86_64
-/// (ReleaseSmall, 2026-12-29). That copy is the caller's, the module cannot reach it (SPEC, "No secrets are held"),
-/// so in that build `scan` leaves the caller's own frame out for these two calls. Its length is not a constant per
+/// `mul`, `mulBase`, `mulRistretto` and `mulRistrettoBase` take the scalar by value. A build for size keeps the copy
+/// it passes in the frame of the CALLER (`callMul`, `callMulBase`, `callMulRistretto`, `callMulRistrettoBase` here):
+/// 32 octets, 111..127 below the region top on x86_64 (ReleaseSmall; the two base-point forms 2026-12-29, the other
+/// two 2026-12-30). That copy is the caller's, the module cannot reach it (SPEC, "No secrets are held"), so in that
+/// build `scan` leaves the caller's own frame out for these four calls; their pointer twins (`mulInto`, …) are
+/// scanned whole. Its length is not a constant per
 /// target: the call measures it (`caller_frame`: from the region top to `stackHere`'s local, which lies in the first
 /// frame below its own). That local sits a few octets under the caller's frame, so the part left out also takes in
 /// the slot of the return address of the probed call and up to the first octets pushed after it; no local of the
@@ -220,7 +222,8 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
 
     const neg = measure(callInnocent, n);
     const pos = measure(callLeaky, n);
-    leave_out_caller = builtin.mode == .small and (call == &callMulBase or call == &callMulRistrettoBase);
+    leave_out_caller = builtin.mode == .small and
+        (call == &callMul or call == &callMulBase or call == &callMulRistretto or call == &callMulRistrettoBase);
     defer leave_out_caller = false;
 
     var total: Hits = @splat(0);
@@ -284,6 +287,7 @@ var msm_points: [2]ct.Ristretto255 = undefined;
 var msm_epoints: [2]ct.Edwards25519 = undefined;
 
 noinline fn callMul() void {
+    caller_frame = region_hi - stackHere();
     const q = ct.mul(cur_p, cur_s);
     std.mem.doNotOptimizeAway(&q);
 }
@@ -293,6 +297,7 @@ noinline fn callMulBase() void {
     std.mem.doNotOptimizeAway(&q);
 }
 noinline fn callMulRistretto() void {
+    caller_frame = region_hi - stackHere();
     const q = ct.mulRistretto(cur_r, cur_s);
     std.mem.doNotOptimizeAway(&q);
 }
@@ -300,6 +305,22 @@ noinline fn callMulRistrettoBase() void {
     caller_frame = region_hi - stackHere();
     const q = ct.mulRistrettoBase(cur_s);
     std.mem.doNotOptimizeAway(&q);
+}
+// The pointer twins: no frame is left out for these four, the caller's own
+// is scanned in every build mode.
+var into_p: ct.Edwards25519 = undefined;
+var into_r: ct.Ristretto255 = undefined;
+noinline fn callMulInto() void {
+    ct.mulInto(&into_p, cur_p, &cur_s);
+}
+noinline fn callMulRistrettoInto() void {
+    ct.mulRistrettoInto(&into_r, cur_r, &cur_s);
+}
+noinline fn callMulBaseInto() void {
+    ct.mulBaseInto(&into_p, &cur_s);
+}
+noinline fn callMulRistrettoBaseInto() void {
+    ct.mulRistrettoBaseInto(&into_r, &cur_s);
 }
 noinline fn callMulMulti() void {
     // The scalars array is the caller's own data: kept in static memory.
@@ -356,6 +377,10 @@ test "STACKPROBE: no scalar or shared-secret residue on the dead stack after the
             .{ .name = "mulBase", .f = callMulBase },
             .{ .name = "mulRistretto", .f = callMulRistretto },
             .{ .name = "mulRistrettoBase", .f = callMulRistrettoBase },
+            .{ .name = "mulInto", .f = callMulInto },
+            .{ .name = "mulRistrettoInto", .f = callMulRistrettoInto },
+            .{ .name = "mulBaseInto", .f = callMulBaseInto },
+            .{ .name = "mulRistrettoBaseInto", .f = callMulRistrettoBaseInto },
             .{ .name = "mulMultiRistretto", .f = callMulMulti },
             .{ .name = "mulMulti", .f = callMulMultiEdwards },
             .{ .name = "X25519.recoverPublicKey", .f = callX25519Public },

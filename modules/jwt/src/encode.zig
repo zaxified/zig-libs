@@ -329,7 +329,8 @@ fn signEd25519(kp: *const root.Ed25519.KeyPair, input: []const u8, buf: []u8) En
     h.final(&r64);
     var r = Curve.scalar.reduce64(r64);
     defer std.crypto.secureZero(u8, &r);
-    const big_r = ct25519.mulBase(r);
+    var big_r: Curve = undefined;
+    ct25519.mulBaseInto(&big_r, &r);
     // std's `basePoint.mul` fails on the identity (r ≡ 0 mod L, probability
     // 2^-252); keep the same refusal.
     big_r.rejectIdentity() catch return error.SigningFailed;

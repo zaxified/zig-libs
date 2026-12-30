@@ -345,6 +345,11 @@ vodozemac).
 
 ## Backlog / deferred
 
+- **A signature nonce and a key scalar go to `ct25519.mulBaseEncode` by value** (2026-12-30, from a review of
+  `ct25519`'s pointer forms; read, not probed): `src/account.zig`, two calls. A by-value `[32]u8` argument is a copy
+  in this module's frame that a build for size keeps. Needs `mulBaseEncodeInto` in `ct25519` (its Backlog), then
+  the two calls. Size: S.
+
 
 ### Deliberately excluded (survey 2026-12-06)
 
