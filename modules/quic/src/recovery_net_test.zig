@@ -265,9 +265,10 @@ const World = struct {
         for (w.flows, 0..) |*f, i| {
             const a = &f.ends[0];
             const b = &f.ends[1];
-            std.debug.print("[{t} {d} %, sent {d}, lost {d}, spurious {d} (seen {d}, undone {d}, threshold {d}), received {d}, dup {d}, too old {d}, ack {d} octets, table {d}/{d}, probes {d}, acks {d}] ", .{
-                a.r.algorithm, if (w.n.profile.up.rate != null) w.utilization(i) else 0, a.l.fates.items.len, a.l.count(.lost), w.spurious(i), a.late,      a.undone,       a.r.current.reorder,
-                b.received,    b.duplicates,                                             b.too_old,           b.longest_ack,    a.table_peak,  a.ring_peak, a.probe_events, b.acks_sent,
+            std.debug.print("[{t} {d} %, sent {d}, lost {d}, spurious {d} (seen {d}, undone {d}, threshold {d} and {d}/8), received {d}, dup {d}, too old {d}, ack {d} octets, table {d}/{d}, probes {d}, acks {d}] ", .{
+                a.r.algorithm,            if (w.n.profile.up.rate != null) w.utilization(i) else 0, a.l.fates.items.len, a.l.count(.lost), w.spurious(i), a.late,       a.undone,    a.r.current.reorder,
+                a.r.current.reorder_time, b.received,                                               b.duplicates,        b.too_old,        b.longest_ack, a.table_peak, a.ring_peak, a.probe_events,
+                b.acks_sent,
             });
         }
         std.debug.print("queue peak {d}, mean {d}; dropped {d}, marked {d}\n", .{ w.queue_peak, w.queue_sum / @max(1, w.queue_seen), w.n.stats.drops(.queue), w.n.stats.marked });
@@ -328,10 +329,45 @@ test "bottleneck: packets that are only late cost no window once the path is kno
             }
         }
         // Measured 2026-12-29: 35 and 37 % of the link with the RFC's constants, each late packet a reduction;
-        // 99 and 100 % with the two answers, and a fifth to a third of the spurious losses.
+        // 99 and 100 % with the two answers, and a fifth to a third of the spurious losses. 2026-12-30, with a
+        // clock that learns as well (an eighth of the round trip is 5 ms while the queue is short, so the
+        // clock gave up the latest of them; it settles at 10/8): 4 of them where there were 19 and 13, against
+        // 62 and 71.
         try testing.expect(used[0] <= 60);
         try testing.expect(used[1] >= 90);
-        try testing.expect(given_up[1] * 2 <= given_up[0]);
+        try testing.expect(given_up[1] * 5 <= given_up[0]);
+    }
+}
+
+test "bottleneck: packets later than the clock waits are waited for once the path has shown how late they come" {
+    // One packet in a hundred is up to 30 ms late: up to 25 packets behind at 10 Mbit/s, which the packet
+    // threshold learns, and up to three quarters of the round trip of the empty link, which is past the 1/8
+    // the clock begins with.
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        for ([_]bool{ false, true }) |on| {
+            const profile = link(.{ .queue_limit = 42, .reorder_pm = 10, .reorder_us = 30_000 });
+            const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{algorithm}, .seconds = 30, .measure_from_us = 2 * sec, .undo = on, .adapt = on });
+            defer w.deinit();
+            try w.run();
+            w.say(if (on) "later packets, undo and thresholds that rise" else "later packets, the RFC's constants");
+            const a = &w.flows[0].ends[0];
+            const sent = a.l.fates.items.len;
+            try testing.expectEqual(w.spurious(0), a.late);
+            // Measured 2026-12-30: 26 and 29 % of the link with the RFC's constants, 78 and 90 packets given up
+            // that had arrived, of 8,464 and 9,346 sent. With the two answers 99 % both, and 10 and 6 such packets
+            // of 31,164 and 31,291: the clock waits 14/8 and 12/8 of the round trip. With the clock left at 9/8
+            // and the rest as it is (NewReno; before this date) it was 98 %, and 213 of 30,807: each of them
+            // given up, sent again, and its reduction taken back.
+            if (on) {
+                try testing.expect(w.utilization(0) >= 90);
+                try testing.expect(w.spurious(0) * 1000 <= sent);
+                try testing.expect(a.r.current.reorder_time > 9 and a.r.current.reorder_time <= 16);
+                try testing.expect(a.r.current.reorder > 3 and a.r.current.reorder <= 40);
+            } else {
+                try testing.expect(w.utilization(0) <= 50);
+                try testing.expectEqual(a.l.count(.lost), w.spurious(0));
+            }
+        }
     }
 }
 
@@ -393,7 +429,9 @@ test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
     // 5243 packets in flight on 100 ms: 500 Mbit/s. No queue; the controller is held at the window,
     // which no real one would keep at such a loss, so that every bound sees the worst.
     // `spurious_pm`: with the packet threshold fixed at 3 (null: not run, it says nothing more), and with one that rises.
-    const Case = struct { name: []const u8, up: net.Link, blackouts: []const net.Window = &.{}, spurious_pm: [2]?u64 };
+    // `seen_percent`: so many of them at least the sender itself recognises when their acknowledgement comes
+    // (measured: all of them where nothing else is said; the bound leaves room for those under way at the end).
+    const Case = struct { name: []const u8, up: net.Link, blackouts: []const net.Window = &.{}, spurious_pm: [2]?u64, seen_percent: u64 = 95 };
     const base: net.Link = .{ .delay_us = 50_000, .loss_pm = 50 };
     var jittery = base;
     jittery.reorder_pm = 20;
@@ -406,8 +444,11 @@ test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
         // Measured 2026-12-29: 17.4 per mille of what was sent with the threshold fixed, 5.3 with one that rises
         // (to its cap: 3 ms are 156 packets here).
         .{ .name = "2 % late by up to 3 ms", .up = jittery, .spurious_pm = .{ 25, 8 } },
-        // 41.5: so late a packet is given up by the clock, whatever the packet threshold.
-        .{ .name = "5 % late by up to 60 ms", .up = wild, .spurious_pm = .{ null, 60 } },
+        // 41.4: 60 ms are 3,100 packets here, so the packet threshold gives such a packet up at its cap of 128
+        // whatever the clock would wait, and the clock learns only from the few that came less than 128 behind
+        // (10/8 here). The sender itself sees 713 of the 4,117 (75 before 2026-12-30): those that come while
+        // their number is within the window of bits (the last 449 to 512 numbers).
+        .{ .name = "5 % late by up to 60 ms", .up = wild, .spurious_pm = .{ null, 60 }, .seen_percent = 15 },
     }) |c| for ([_]bool{ false, true }, c.spurious_pm) |adapt, bound| {
         const spurious_pm = bound orelse continue;
         const profile: net.Profile = .{ .name = c.name, .up = c.up, .down = .{ .delay_us = 50_000, .loss_pm = 50 }, .blackouts = c.blackouts };
@@ -425,6 +466,7 @@ test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
         try testing.expect(w.spurious(0) * 1000 <= sent * spurious_pm);
         // The sender never counts a loss as spurious that was none.
         try testing.expect(a.late <= w.spurious(0));
+        try testing.expect(a.late * 100 >= w.spurious(0) * c.seen_percent);
         try testing.expectEqual(@as(usize, 0), b.too_old);
         // The table holds the window and no more.
         try testing.expect(a.table_peak <= 5243 + 700);

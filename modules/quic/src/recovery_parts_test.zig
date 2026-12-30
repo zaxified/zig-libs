@@ -464,10 +464,8 @@ test "RTT arithmetic holds at the ends of the type" {
     const top = std.math.maxInt(u64);
     var r: recovery_path.Rtt = .init(top);
     try testing.expectEqual(@as(u64, top), r.probeTimeout());
-    try testing.expectEqual(@as(u64, top), r.lossDelay());
     r.update(0, 0, 0);
     try testing.expectEqual(@as(u64, 1), r.smoothed);
-    try testing.expectEqual(@as(u64, ms), r.lossDelay());
     for ([_]u64{ top, 0, top, top, 5, 0 }) |v| {
         r.update(0, v, top);
         r.update(0, v, 0);
@@ -973,10 +971,135 @@ test "undo: not when the window has grown past the old one meanwhile; persistent
         try testing.expectEqual(start, low.recovery_start);
 
         p.reordered(9);
+        p.late(60 * ms);
         try testing.expectEqual(@as(u16, 10), p.reorder);
-        p.persistentCongestion();
+        try testing.expectEqual(@as(u8, 10), p.reorder_time);
+        p.persistentCongestion(null);
         try testing.expectEqual(@as(u16, 3), p.reorder);
+        try testing.expectEqual(@as(u8, 9), p.reorder_time);
     }
+}
+
+test "undo: persistent congestion over packets that all came through is taken back with their reduction" {
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        var p = seasoned(algorithm);
+        p.in_flight = 6000;
+        var undo: ?recovery_path.Path.Undo = null;
+        const before = p.congestion;
+        const start = p.recovery_start;
+        // Ten packets given up, and the silence over them was long enough.
+        try testing.expect(p.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 10));
+        p.persistentCongestion(&undo.?);
+        try testing.expect(undo.?.collapsed);
+        try testing.expectEqual(@as(?u64, null), p.recovery_start);
+        try testing.expectEqual(congestion.minimumWindow(1200), p.congestion.window());
+        // Nine of them say nothing yet.
+        try testing.expect(!p.lossTakenBack(&undo, 2100 * ms, 50, 9));
+        try testing.expectEqual(congestion.minimumWindow(1200), p.congestion.window());
+        try testing.expectEqual(@as(?u64, null), p.recovery_start);
+        // The tenth: the window and the period are those from before the loss.
+        try testing.expect(p.lossTakenBack(&undo, 5100 * ms, 59, 1));
+        try testing.expectEqual(start, p.recovery_start);
+        try testing.expectEqual(@as(?recovery_path.Path.Undo, null), undo);
+        switch (algorithm) {
+            .new_reno => try expectWindowAs(before, p.congestion),
+            .cubic => {
+                // The seconds between were no time on the curve (RFC 9438 §5.8): the stage that comes back
+                // stands still since the reduction, with packets in flight or without, and goes on from
+                // where the next acknowledged packet was sent.
+                var want = before;
+                want.cubic.paused = 2000 * ms;
+                try expectWindowAs(want, p.congestion);
+                const window = p.congestion.window();
+                const later = 5100 * ms;
+                p.congestion.onAcked(&.{ .now = later + 50 * ms, .octets = window, .sent = later, .newest_sent = later, .last_sent = later + 50 * ms, .rtt = 50 * ms, .smoothed_rtt = 50 * ms, .idle = false, .max_datagram = 1200 });
+                try testing.expectEqual(before.cubic.epoch.? + (later - 2000 * ms), p.congestion.cubic.epoch.?);
+                try testing.expect(p.congestion.window() < window + window / 8);
+            },
+        }
+
+        // A loss after it is a reduction of its own: what was before the collapse is gone for good.
+        var q = seasoned(algorithm);
+        q.in_flight = 6000;
+        try testing.expect(q.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 10));
+        q.persistentCongestion(&undo.?);
+        try testing.expect(q.lossEvent(&undo, 2200 * ms, 2150 * ms, 70, 1));
+        try testing.expect(!undo.?.collapsed);
+        try testing.expectEqual(@as(u64, 70), undo.?.first);
+        try testing.expectEqual(congestion.minimumWindow(1200), undo.?.saved.window);
+        try testing.expect(!q.lossTakenBack(&undo, 2300 * ms, 50, 10));
+        try testing.expectEqual(congestion.minimumWindow(1200), q.congestion.window());
+
+        // Slow start that has passed the old window meanwhile keeps what it has.
+        var g = seasoned(algorithm);
+        g.in_flight = 6000;
+        try testing.expect(g.lossEvent(&undo, 2000 * ms, 1990 * ms, 50, 1));
+        g.persistentCongestion(&undo.?);
+        switch (g.congestion) {
+            inline else => |*c| c.window = before.window() + 1,
+        }
+        try testing.expect(!g.lossTakenBack(&undo, 2100 * ms, 50, 1));
+        try testing.expectEqual(before.window() + 1, g.congestion.window());
+        try testing.expectEqual(@as(?u64, null), g.recovery_start);
+    }
+}
+
+test "reordering: the time threshold of a path only rises, from 9/8 of the round trip to twice" {
+    var p: recovery_path.Path = .init(.cubic, 1200, 80 * ms);
+    try testing.expectEqual(@as(u8, 9), p.reorder_time);
+    try testing.expectEqual(@as(u64, 90 * ms), p.lossDelay());
+    // Acknowledged sooner than the clock waits anyway: the count gave it up, the clock has nothing to learn.
+    p.late(90 * ms - 1);
+    try testing.expectEqual(@as(u8, 9), p.reorder_time);
+    // At the moment the clock gave it up: one eighth more, and such a packet is kept.
+    p.late(90 * ms);
+    try testing.expectEqual(@as(u8, 10), p.reorder_time);
+    try testing.expectEqual(@as(u64, 100 * ms), p.lossDelay());
+    // 125 ms after it was sent: 12.5 eighths, so 13.
+    p.late(125 * ms);
+    try testing.expectEqual(@as(u8, 13), p.reorder_time);
+    try testing.expectEqual(@as(u64, 130 * ms), p.lossDelay());
+    // An earlier one does not lower it.
+    p.late(131 * ms);
+    p.late(100 * ms);
+    try testing.expectEqual(@as(u8, 14), p.reorder_time);
+    // Just short of two round trips is the last that helps.
+    p.late(160 * ms - 1);
+    try testing.expectEqual(@as(u8, 16), p.reorder_time);
+    try testing.expectEqual(@as(u64, 160 * ms), p.lossDelay());
+    // Two round trips and more: no threshold allowed here would have kept it, so none is raised for it.
+    var q: recovery_path.Path = .init(.cubic, 1200, 80 * ms);
+    q.late(160 * ms);
+    q.late(std.math.maxInt(u64));
+    try testing.expectEqual(@as(u8, 9), q.reorder_time);
+    q.late(160 * ms - 1);
+    try testing.expectEqual(@as(u8, 16), q.reorder_time);
+
+    // The larger of the latest and the smoothed round trip is the measure, as for the delay itself, and what is
+    // left of a division by eight is not lost.
+    var r: recovery_path.Path = .init(.cubic, 1200, 80 * ms);
+    r.rtt.latest = 100 * ms + 7;
+    try testing.expectEqual(@as(u64, 112_500_007), r.lossDelay());
+    r.late(150 * ms);
+    try testing.expectEqual(@as(u8, 12), r.reorder_time);
+    try testing.expectEqual(@as(u64, 150 * ms + 10), r.lossDelay());
+    // At the ends of the type nothing overflows, and a path without a round trip waits the granularity.
+    r.rtt.latest = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), r.lossDelay());
+    r.late(std.math.maxInt(u64));
+    r.rtt.latest = 0;
+    r.rtt.smoothed = 0;
+    try testing.expectEqual(@as(u64, ms), r.lossDelay());
+    r.late(ms);
+    r.late(std.math.maxInt(u64));
+    try testing.expectEqual(@as(u8, 12), r.reorder_time);
+
+    // A round trip so short that the granularity is what the clock waits: a packet acknowledged within it was
+    // not given up by the clock, however many eighths of the round trip that was.
+    var fast: recovery_path.Path = .init(.cubic, 1200, ms / 10);
+    try testing.expectEqual(@as(u64, ms), fast.lossDelay());
+    fast.late(ms * 3 / 20);
+    try testing.expectEqual(@as(u8, 9), fast.reorder_time);
 }
 
 test "reordering: the packet threshold of a path only rises, from 3 to 128" {

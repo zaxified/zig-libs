@@ -375,9 +375,11 @@ key update.
 
 A packet reported lost that is acknowledged after all is counted in what `ackReceived` returns (`spurious`), and
 the handler hears nothing more of it. By default the window reduction such packets caused is taken back when all
-of them arrived (`undone`), and the path's packet threshold rises so that the next one that late is waited for
+of them arrived (`undone`), persistent congestion included, and the path's two thresholds rise so that the next one
+that late is waited for: the packet threshold up to 128, the time threshold up to two round trips
 (`Options.undo_spurious`, `Options.adapt_reordering`); a connection counts both in `Stats.packets_lost_spurious`
-and `Stats.reductions_undone`.
+and `Stats.reductions_undone`. A packet that is truly lost with fewer sent after it than the packet threshold is then found
+up to 7/8 of a round trip later than the RFC's constants would find it.
 
 ## Tests and tools
 

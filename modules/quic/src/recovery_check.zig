@@ -73,16 +73,24 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
     for ([_]?*const recovery_path.Path{ &r.current, r.other }) |maybe| if (maybe) |p| {
         if (p.reorder < recovery.packet_threshold or p.reorder > recovery_path.Path.max_packet_threshold) return error.PacketThresholdOutOfRange;
         threshold = @max(threshold, p.reorder);
+        // Nor does the time threshold leave 9/8 to 2 round trips.
+        if (p.reorder_time < recovery_path.Path.time_threshold or p.reorder_time > recovery_path.Path.max_time_threshold) return error.TimeThresholdOutOfRange;
+        if (!r.adapts and (p.reorder != recovery.packet_threshold or p.reorder_time != recovery_path.Path.time_threshold)) return error.ThresholdMoved;
     };
     // A threshold that adapts also falls back to 3 (persistent congestion, another path), and what was kept
     // under the higher one stays until losses are looked for again: only the cap bounds that.
     if (r.adapts) threshold = recovery_path.Path.max_packet_threshold;
-    // A reduction can be taken back only while its recovery period lasts, and only with packets still missing.
-    if (r.undo) |u| if (r.current.recovery_start == null or u.spurious >= u.lost) return error.UndoWithoutPeriod;
+    // A reduction can be taken back only while its recovery period lasts, or after persistent congestion ended
+    // that period and before the next one, and only with packets still missing.
+    if (r.undo) |u| if ((r.current.recovery_start == null) != u.collapsed or u.spurious >= u.lost) return error.UndoWithoutPeriod;
     // What is remembered as lost was sent, and on a path that somebody still has.
     for (r.gone.slice()) |run| {
         if (run.count == 0 or run.first + run.count > r.spaces[2].next) return error.LostRunOutOfRange;
         if (run.path != r.active and r.other == null) return error.PathOfNobody;
+    }
+    if (r.gone.near_count != 0) {
+        if (r.gone.top() >= r.spaces[2].next) return error.LostRunOutOfRange;
+        if (r.gone.near_path != r.active and r.other == null) return error.PathOfNobody;
     }
     for (&r.spaces) |*s| {
         var eliciting: usize = 0;

@@ -70,10 +70,13 @@ pub const Options = struct {
     /// in the middle of the handshake, and then may be short of octets once more.
     patient: bool = false,
     /// A reduction of the window is taken back when every packet whose loss made it is acknowledged after
-    /// all (RFC 9438 §4.9.2), with either algorithm.
+    /// all (RFC 9438 §4.9.2), with either algorithm; persistent congestion declared over those packets
+    /// goes with it (§4.9.1).
     undo_spurious: bool = true,
     /// A loss that proves spurious raises the packet threshold of its path to where that packet would have
-    /// been waited for (RFC 9002 §6.1.1), up to `Path.max_packet_threshold`.
+    /// been waited for (RFC 9002 §6.1.1), up to `Path.max_packet_threshold`, and, where the clock gave the
+    /// packet up, the time threshold likewise (§6.1.2), up to `Path.max_time_threshold` eighths of the
+    /// round trip.
     adapt_reordering: bool = true,
 };
 
@@ -175,7 +178,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// packets are not remembered: a handful, and their spaces are soon gone.
         gone: LostRuns = .{},
         /// The last reduction of `current`, while it can be taken back: made by loss in the application space
-        /// alone, with no mark and no persistent congestion since.
+        /// alone, with no mark and no other reduction since.
         undo: ?Path.Undo = null,
 
         const Self = @This();
@@ -563,7 +566,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             // how far behind the late packet came.
             // A packet that was truly lost stays remembered for good, and its connection goes on: the usual frame,
             // one range above everything given up, must not walk the runs each time.
-            if (space == .application and r.gone.len != 0 and (ack.tail.len != 0 or ack.largest -| ack.first_range <= r.gone.top())) {
+            if (space == .application and !r.gone.isEmpty() and (ack.tail.len != 0 or ack.largest -| ack.first_range <= r.gone.top())) {
                 // A CE mark that this frame is the first to report came in the period too: its reduction stays,
                 // whether `checkEcn` below gets to count the mark or not.
                 if (ack.ecn) |c| if (c.ce > s.ce_seen) {
@@ -578,7 +581,11 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     const p = r.path();
                     if (r.adapts) if (s.largest_acked) |l| if (l > run.first) {
                         const missing = if (s.skips) |*k| k.within(run.first, l) else 0;
-                        p.reordered(l - run.first - missing);
+                        const distance = l - run.first - missing;
+                        p.reordered(distance);
+                        // The clock learns only where the count can wait as long: a packet further behind than
+                        // the packet threshold ever reaches is given up by it whatever the clock says.
+                        if (run.sent) |sent| if (distance < Path.max_packet_threshold) p.late(now -| sent);
                     };
                     if (p.lossTakenBack(&r.undo, now, run.first, run.count)) {
                         out.undone = true;
@@ -702,7 +709,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             var delays: [2]u64 = undefined;
             var thresholds: [2]u16 = undefined;
             for (both, &delays, &thresholds) |p, *d, *t| {
-                d.* = if (p) |x| x.rtt.lossDelay() else 0;
+                d.* = if (p) |x| x.lossDelay() else 0;
                 t.* = if (p) |x| x.reorder else packet_threshold;
             }
 
@@ -726,7 +733,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     run.newest = @max(e.time_sent, run.newest orelse 0);
                     if (run.count == 0) run.lowest = e.pn;
                     run.count += 1;
-                    if (space == .application) r.gone.add(e.pn, e.flags.path);
+                    if (space == .application) r.gone.add(e.pn, e.flags.path, e.time_sent);
                     if (e.flags.ect0) p.ecn.onLost();
                     const sampled = p.rtt.first_sample;
                     if (e.flags.ack_eliciting and sampled != null and e.time_sent > sampled.?) {
@@ -755,8 +762,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 }
                 const period = (p.rtt.probeTimeout() +| r.peer_ack_delay) *| persistent_threshold;
                 if (run.longest > period) {
-                    p.persistentCongestion();
-                    if (in_use) r.undo = null;
+                    // The reduction just made or added to is for these packets: it stays remembered, and with
+                    // it the window from before, for the case that all of them come through after all.
+                    p.persistentCongestion(if (in_use) if (r.undo) |*u| u else null else null);
                     is.* = true;
                 }
                 p.repace(now);
