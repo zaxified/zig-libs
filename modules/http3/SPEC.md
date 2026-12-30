@@ -1210,7 +1210,9 @@ over a kernel's QUIC sockets has to answer these.
 
 - **Mutation 2026-12-23, the server** (`server.zig`, `wipe.zig`, `Session.holdHeads`): 372 mutants, 346 killed, 25
   equivalent, 1 open. The first run left 83 of 387 alive: statements that changed nothing are gone, and the calls of
-  `http.mux` have tests of their own. Open: a lock left out in `loseJob`, which only a race would show. Equivalent: calls
+  `http.mux` have tests of their own. The one that was open, a lock left out in `loseJob`, is killed since 2026-12-30:
+  `http.mux.dropJob` asserts that the gate is held, and a test holds the handler's thread between the end of its answer
+  and the end of its job, the only window in which a reset finds a job behind an answer that stays. Equivalent: calls
   on a session that is closed (2); a net for requests `http.mux` would drop without a word, which it never does today
   (3); a second look, wake, stop or empty hand-over (7); bounds `http` keeps before us (2); the end of reading, told to a
   stream that has none (2); an arm behind clocks the server turns off (1); sizes of blocks and reads (3); a release of
