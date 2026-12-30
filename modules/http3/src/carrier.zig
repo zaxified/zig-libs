@@ -33,6 +33,7 @@ pub const Carrier = struct {
                 .local => |y| if (y.space == .application) .local else .{ .transport = y.code },
                 .peer => |y| if (y.space == .application) .{ .application = y.code } else .{ .transport = y.code },
                 .idle_timeout, .handshake_timeout, .path_lost, .stateless_reset, .version_mismatch => .lost,
+                .peer_unreachable => .refused,
             } },
         };
     }

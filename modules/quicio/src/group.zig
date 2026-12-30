@@ -37,6 +37,17 @@ pub const Options = struct {
     send_buffer: ?u31 = null,
     /// `IPV6_V6ONLY`; null keeps the system's default. Null with `initSockets`: it cannot be changed after `bind`.
     ip6_only: ?bool = null,
+    /// Hear what the network says about datagrams that were sent (`IP_RECVERR`, `IPV6_RECVERR`): a connection this
+    /// group began ends at once, with `Closed.peer_unreachable`, when an ICMP message says that its server's address
+    /// cannot be reached and nothing of the server has come yet (`quic.Connection.peerUnreachable`, which says why
+    /// only then). Without it such a connection waits for its handshake timeout. For groups that connect, to try
+    /// the next address early. Each such message costs a look at every place for a connection (`max_connections`
+    /// of them), eight looks for each time the queue is read, so a group that takes many clients leaves it off:
+    /// ICMP about a client's address ends nothing. Several workers on one port (`shared_port`) are `InvalidConfig`
+    /// with it: the kernel gives a report to any socket of the port. How soon a report comes is the network's
+    /// matter: a closed port of a host that is up answers in a round trip, a host that is down on the same
+    /// network after the neighbour lookup has failed (seconds), a firewall that drops never.
+    icmp: bool = false,
     /// Batches of datagrams for one system call. `gso` off: one call for each datagram that is sent, which costs a server
     /// under load much of its speed, for drivers that split batches badly.
     gro: bool = true,
@@ -145,8 +156,8 @@ pub fn Group(comptime App: type) type {
         /// closes them after `deinit`, also after an error here.
         ///
         /// What QUIC needs is set on each (`udpio.Socket.adopt`: local address and ECN of each datagram, no
-        /// fragments, GRO and GSO as `o` says, its buffer sizes, the drop counter; the error queue, timestamps
-        /// and `UDP_SEGMENT` off). Other options stay. `o.address` and `o.ip6_only` are to be null.
+        /// fragments, GRO and GSO as `o` says, its buffer sizes, the drop counter, the error queue as `o.icmp` says;
+        /// timestamps and `UDP_SEGMENT` off). Other options stay. `o.address` and `o.ip6_only` are to be null.
         ///
         /// Each is UDP, bound and not connected, and no socket twice. Several with `shared_port` have one
         /// address and `SO_REUSEPORT`; without it, ports of their own.
@@ -167,7 +178,9 @@ pub fn Group(comptime App: type) type {
             if (n == 0 or n > 256 or o.receive_slots == 0 or o.receive_slots > udpio.batch_max or
                 o.share_ns == 0 or o.share_ns > 100 * std.time.ns_per_ms or
                 (sockets == null and n > 1 and !o.shared_port and o.address.?.getPort() != 0) or
-                (n > 1 and o.shared_port and o.handed == 0)) return error.InvalidConfig;
+                (n > 1 and o.shared_port and o.handed == 0) or
+                // The kernel gives a report to any socket of the port, and only its own worker knows the connection.
+                (n > 1 and o.shared_port and o.icmp)) return error.InvalidConfig;
             if (o.endpoint.address_check != null) return error.InvalidConfig;
             if (o.endpoint.ceiling) |x| if (x.shared != null) return error.InvalidConfig;
             if (@hasDecl(App, "nonQuic") and o.endpoint.connection.grease) return error.InvalidConfig;
@@ -276,6 +289,7 @@ pub fn Group(comptime App: type) type {
                 .dont_fragment = .probe,
                 .recv_buffer = o.recv_buffer,
                 .send_buffer = o.send_buffer,
+                .recv_errors = o.icmp,
             };
         }
 

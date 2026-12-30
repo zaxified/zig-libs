@@ -83,7 +83,10 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **Trust for tests:** `.tls = .{ .trust = .self_signed }`.
 - The addresses of a name are tried 250 ms apart, IPv6 and IPv4 in turn. The one that answered last goes first at the next connections, for ten
   minutes, unless it fails, turns out to be of no use, or the machine sends from another address (it is in another network). So a server whose
-  IPv6 address is dead costs those 250 ms once in ten minutes, and 0-RTT works there, too.
+  IPv6 address is dead costs those 250 ms once in ten minutes, and 0-RTT works there, too. An address where the network says that
+  nobody is there (ICMP "unreachable": a closed port of a live host, no route) costs a round trip: the next one is tried when the
+  report comes, and with no other the request fails with `ConnectFailed` then. A firewall that drops says nothing, and a host that is
+  down on your own network is reported after seconds. `connections.attempt_delay_ms` changes the 250 ms.
 - `RequestOptions.addresses` holds over HTTP/3 and over TCP, and an offer of the server that leads elsewhere is not followed. Requests with the same
   list share a connection; give the same one again rather than a new one each time. Whether HTTP/3 works is remembered for each list
   apart: one where nobody answers over UDP costs its first request `fallback_ms`, goes over TCP for `broken_ms`, and takes HTTP/3

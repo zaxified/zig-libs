@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED:** `Options.icmp` (off by default): the sockets hear what the network reports about datagrams
+  they sent (`IP_RECVERR`), and a connection this group began ends at once, with `quic`'s new `Closed.peer_unreachable`,
+  when ICMP says that its server's address cannot be reached and nothing of the server has come yet. Before, it waited
+  for its handshake timeout. For groups that connect: the next address can be tried at once. A connection that has
+  heard its server is never ended so (`quic.Connection.peerUnreachable`). `Stats.icmp_reports` and `Stats.icmp_ended`
+  count; SPEC "What the network reports". With the option, `initSockets` leaves `IP_RECVERR` on. Several workers on
+  one port (`shared_port`) with it are `InvalidConfig`: the kernel gives a report to any socket of the port. A closed
+  port of a live host and a route a router lacks are reported in a round trip; a host that is down on the machine's
+  own network only after the lookup of its hardware address fails (seconds), a firewall that drops never.
+
 - **2026-12-29** — **BEHAVIOURAL:** a stop with a grace returns earlier. It no longer waits for connections whose handshake is not
   done: it waited for every connection, so a server under a flood of first packets took the whole grace to stop. It waits for those
   whose handshake is done and that have not ended, also those that finish it while the worker drains; the others get the close when

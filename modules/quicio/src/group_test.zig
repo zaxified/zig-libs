@@ -473,6 +473,20 @@ test "address check: a value of the caller's own is refused, as the group has on
     try testing.expectError(error.InvalidConfig, g.init(testing.allocator, app.io, &apps, o));
 }
 
+test "icmp: refused where several workers share a port, as the kernel gives a report to any of them" {
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var g: Group = undefined;
+    var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true), .icmp = true };
+    try testing.expectError(error.InvalidConfig, g.init(testing.allocator, app.io, &apps, o));
+    // One worker has the port to itself, and so has each with a port of its own.
+    try app.make(&g, testing.allocator, apps[0..1], o);
+    g.deinit();
+    o.shared_port = false;
+    try app.make(&g, testing.allocator, &apps, o);
+    g.deinit();
+}
+
 test "ports of their own: each worker has one, nothing is steered, and a fixed port is refused" {
     var apps: [3]Peer = undefined;
     for (&apps) |*x| try x.init();

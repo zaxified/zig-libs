@@ -236,7 +236,11 @@ that thread call `stop`: then there is only that thread to wait for.
   also a client, say): what a server answers during the handshake is steered by
   addresses and mostly comes to the wrong worker. It is handed over, at most
   2,000 such datagrams a second. A program that connects a lot has a group of
-  its own for that with `shared_port = false`, a port for each worker.
+  its own for that with `shared_port = false`, a port for each worker. Such a
+  group sets `icmp = true`: a connection to an address where nobody is
+  (a closed port, no route) then ends at once with `Closed.peer_unreachable`
+  and the next address can be tried, where it waited for its handshake
+  timeout.
 - **Clients behind an address that changes** arrive at another worker until they
   use a connection ID that is steered; the hand-over carries them.
 - **`recv_buffer`** asks for 4 MiB, and the kernel gives what

@@ -523,6 +523,8 @@ const Run = struct {
             // The last is rare: only where no address was ever proved.
             .peer, .stateless_reset, .path_lost => {},
             .version_mismatch => return error.VersionMismatch,
+            // Nobody calls `peerUnreachable` here.
+            .peer_unreachable => return error.Unreachable,
         }
     }
 

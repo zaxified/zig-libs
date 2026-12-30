@@ -108,6 +108,10 @@ pub const Options = struct {
         keep_alive_ms: u32 = 10_000,
         /// Until the server has shown who it is.
         handshake_ms: u32 = 10_000,
+        /// A name with several addresses: how long one of them has to answer before the next is tried beside it
+        /// (RFC 8305 section 5, which recommends 250 ms and no less than 10). An address the network reports as
+        /// unreachable (ICMP) does not use up its time: the next one is tried at once.
+        attempt_delay_ms: u32 = 250,
         /// How many octets a server may be ahead of who reads them: of one answer, and of a whole connection.
         max_stream_window: u32 = 6 << 20,
         max_connection_window: u64 = 16 << 20,
@@ -308,7 +312,7 @@ pub const Client = struct {
         if (o.datagrams) |d| if (d.queue == 0) return error.InvalidOptions;
         const n = &o.connections;
         if (o.workers == 0 or o.workers > 256 or o.buffer == 0 or n.max == 0 or n.max_stream_window == 0 or
-            n.max_connection_window == 0) return error.InvalidOptions;
+            n.max_connection_window == 0 or n.attempt_delay_ms < 10) return error.InvalidOptions;
         if (o.mode == .discover) {
             const tcp = &o.mode.discover.options;
             if (tcp.round_tripper != null or tcp.cookie_jar != null) return error.InvalidOptions;

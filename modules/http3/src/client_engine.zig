@@ -182,6 +182,7 @@ pub const Engine = struct {
             a.pool = .init(gpa, io, &a.driver, .{
                 .connections = n.max,
                 .idle = @as(u64, n.idle_ms) * std.time.ns_per_ms,
+                .stagger = @as(u64, n.attempt_delay_ms) * std.time.ns_per_ms,
                 .limits = setup.limits,
             }, App.nudge, a, setup.sign, setup.sign_ctx);
         }
@@ -207,6 +208,8 @@ pub const Engine = struct {
             .send_buffer = o.engine.user.send_buffer,
             .ip6_only = ip6_only,
             .close_code = code.no_error,
+            // An address where nobody is says so, and the next one need not wait for `attempt_delay_ms`.
+            .icmp = true,
         });
     }
 

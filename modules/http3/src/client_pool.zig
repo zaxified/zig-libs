@@ -24,8 +24,6 @@ const Error = exchange.Error;
 const Address = exchange.Address;
 const ms = std.time.ns_per_ms;
 
-/// Between two addresses of one name (RFC 8305 section 5).
-const stagger = 250 * ms;
 /// Connections in a row that took no request before the requests that wait are given up.
 const max_fruitless = 3;
 /// Interim responses to one request, as `http.Client` takes them.
@@ -40,6 +38,9 @@ pub const Settings = struct {
     connections: u32,
     /// How long one stays that has nothing to do.
     idle: u64,
+    /// Between two addresses of one name (RFC 8305 section 5). An address that fails before that makes room for
+    /// the next at once.
+    stagger: u64 = 250 * ms,
     limits: session.Limits,
 };
 
@@ -316,7 +317,7 @@ pub fn Pool(comptime E: type) type {
                     error.EntropyUnavailable => return p.giveUp(o, error.EntropyUnavailable),
                 };
                 o.at += 1;
-                if (o.at < o.count) o.next_dial = p.engine.now() + stagger;
+                if (o.at < o.count) o.next_dial = p.engine.now() +| p.settings.stagger;
                 tell(o, .dialing);
                 return;
             }
@@ -520,7 +521,8 @@ pub fn Pool(comptime E: type) type {
                 // An alert of TLS (RFC 9001 section 4.8).
                 .transport => |c| if (c >= 0x100 and c <= 0x1ff) error.TlsFailed else if (pl.up) error.ConnectionClosed else error.ConnectFailed,
                 .lost => if (pl.up) error.ConnectionClosed else error.Timeout,
-                .local, .application, .unknown => if (pl.up) error.ConnectionClosed else error.ConnectFailed,
+                // Nobody waited for anything: the network said that nobody is there.
+                .local, .application, .unknown, .refused => if (pl.up) error.ConnectionClosed else error.ConnectFailed,
             };
         }
 

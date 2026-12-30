@@ -58,7 +58,8 @@ the project's public reputation, not read or measured.
 | signing off the worker's thread (`quic` offers `signatureRequest`, not used) | missing, nobody would with ECDSA; RSA stalls the worker |
 | event "room again" for a detached response (`DetachedEvent.room`) | done |
 | client: migration to another network | done: `Client.move` |
-| client: race with TCP, repeats of idempotent requests, ICMP | missing, nobody would |
+| client: race with TCP, repeats of idempotent requests | missing, nobody would |
+| client: ICMP "unreachable" ends an attempt that has heard nothing (msquic; Linux for TCP) | done |
 
 **Where we are ahead:** nothing claimed. **Where we are behind:** the rows above marked *a user would notice*.
 
@@ -700,8 +701,9 @@ any more; and else an own attempt at an address that does not answer. After a GO
 **Several addresses** (RFC 8305; `client_addresses.zig` has the order). The lookup's result is freed of what is there twice,
 sorted by RFC 6724, and then the families take turns, beginning with that of the best address: `std`'s lookup gives all of
 IPv4 and then all of IPv6, so before, a server of many IPv4 addresses that did not answer kept its IPv6 out. At most 16, and
-never those of one family alone when there are others. One is tried after another, the next after 250 ms, or at once when one
-has failed or this machine has no route to it; those before it go on. The first whose handshake is done has the requests, and the others are
+never those of one family alone when there are others. One is tried after another, the next after 250 ms
+(`connections.attempt_delay_ms`), or at once when one
+has failed, the network reports that nobody is there (ICMP, below), or this machine has no route to it; those before it go on. The first whose handshake is done has the requests, and the others are
 closed in the same moment: they would hold a place of `connections` for up to `handshake_ms`. A request that has gone over TCP
 meanwhile, or was canceled, does not end this: every address has its turn, or a server behind two silent ones would never lose its mark
 `late`. Only when `connections` is reached the rest is given up, for nobody, and an attempt under way ends there for a request that
@@ -710,10 +712,22 @@ answer is held against nobody, and what happened to it is not the reason of a fa
 
 *The one that answered last goes first* (`client_history.zig`), the others behind it in their order. Without that, a name with a dead
 IPv6 address cost every new connection 250 ms, and its ticket as well: that goes with the first attempt and serves once, so
-0-RTT never came about there (found with quic-go, 2026-12-25). Now it is one connection in ten minutes; a port where nobody
-listens is no different, since the engine does not hear of ICMP (→ Backlog). It is kept for each origin and place, 256 of them, the one used
+0-RTT never came about there (found with quic-go, 2026-12-25). Now it is one connection in ten minutes, and where the address
+says that it is dead not even that (next paragraph). It is kept for each origin and place, 256 of them, the one used
 longest ago goes; not beside the ticket, whose store is `tlsclient`'s and may be the caller's own. A list the caller gives keeps
 his order, which `http` promises.
+
+*An address where nobody is says so* (2026-12-30). The client's sockets hear ICMP (`quicio` `Options.icmp`, always on
+here): when the network reports "destination unreachable" for an address that has sent nothing yet, that attempt is over
+at once and the next address begins without waiting for `attempt_delay_ms`; with no other address the request fails with
+`ConnectFailed`, not with `Timeout` after `connect_timeout_ms`, and under discovery it goes over TCP. How soon depends
+on who reports. A host that is up and has nobody at the port (a server with HTTP/3 switched off that still announces
+it), or a router that has no route: one round trip. A host that is down on this machine's own network: when the lookup
+of its hardware address has failed, some three seconds on Linux, so `attempt_delay_ms` is over first and the report
+only ends the attempt. An address that is only silent (a firewall that drops) is as before. Once a server has answered,
+no ICMP message ends its connection (`quic` SPEC, "The size of datagrams"): what somebody gains who forges one, and he
+needs no more than the addresses and the client's port, is an attempt that goes to the next address, or over TCP,
+sooner; with one address and `http3_only` it is a request that fails and is the caller's to repeat.
 
 - *It ends ten minutes after the address first came to the front*, however often it was used since. Else one bad moment of the first address,
   or one slow handshake over IPv6, would keep a client from it for good. RFC 6555 section 4.2 has this figure for the same thing
@@ -1191,8 +1205,6 @@ over a kernel's QUIC sockets has to answer these.
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are
   tried one after another, where a lookup's race. What it needs is a hint in `http`, used as a lookup's result is. Size: S, in `http`.
-- **Client: hear of ICMP errors** (2026-12-25; `IP_RECVERR`, in `quicio`). The first connection to a name whose first address has nobody who
-  listens would not be 250 ms late. Size: M.
 - **Client: a race with TCP.** HTTP/3 has `fallback_ms`, then TCP begins; both at once would cost less time when UDP is
   blocked.
 - **Client: falling back from a full connection** (2026-12-25). Under discovery a request behind a connection whose streams are

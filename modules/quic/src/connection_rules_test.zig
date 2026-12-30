@@ -1655,6 +1655,55 @@ test "conn: no Retry once the server has spoken, no Version Negotiation after a 
     }
 }
 
+test "conn: a word of the network that nobody is there ends a client that has heard nothing, and nobody else" {
+    var buf: [1000]u8 = undefined;
+    // Its first flight is out and nothing came back: over at once, nothing more to send, and told once.
+    {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        const c = b.d.client();
+        _ = try b.d.send(0);
+        b.d.lose(1);
+        try testing.expect(c.peerUnreachable());
+        try testing.expect(c.isOver() and c.closed == .peer_unreachable);
+        try testing.expectEqual(@as(usize, 0), try b.d.send(0));
+        var told: usize = 0;
+        while (c.event()) |ev| told += @intFromBool(ev == .closed and ev.closed == .peer_unreachable);
+        try testing.expectEqual(@as(usize, 1), told);
+        try testing.expect(!c.peerUnreachable());
+    }
+    // The server has spoken, if only with an ACK; or a Retry came, so somebody is at that address.
+    for ([_]bool{ false, true }) |after_retry| {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        const c = b.d.client();
+        _ = try b.d.send(0);
+        if (after_retry) {
+            b.d.lose(1);
+            b.d.hit(0, try unit.retryFor(c, &buf, "retrycid", "the token"));
+            try testing.expect(c.retry_scid != null and !c.heard);
+        } else {
+            try b.d.attack(1, &.{.ping}, .{ .level = .initial });
+            try testing.expect(c.heard);
+        }
+        try testing.expect(!c.peerUnreachable());
+        try testing.expect(!c.isOver());
+    }
+    // A server, before its client has said more, and both ends of a connection that is up.
+    {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        _ = try b.d.send(0);
+        try b.d.deliver(1);
+        try testing.expect(!b.d.server().peerUnreachable() and !b.d.server().isOver());
+    }
+    {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        for ([_]*Connection{ b.d.client(), b.d.server() }) |c| try testing.expect(!c.peerUnreachable() and !c.isOver());
+    }
+}
+
 test "conn: whoever has seen the first Initial can end a handshake, at either end" {
     // Why a copier who is always faster gets nothing new out of it that a server follows him: the keys
     // of Initial packets are made of a connection ID that everybody on the way can read (RFC 9001 §5.2).
