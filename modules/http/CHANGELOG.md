@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **FIXED** (client, HTTP/1.1 without TLS): a streamed upload of a declared length on a pooled
+  connection whose first write is a file (`Upload.writer().sendFileAll`) and fails with nothing gone no longer takes a
+  response that lay on the connection for its answer. A chunked upload and one over TLS never hand a file to the
+  connection, and were not affected. The server's 408 to an idle connection is the usual one; `finish` now fails with `error.WriteFailed`, as
+  it does when the first write is of octets. A file counted as sent the moment it was handed to the transport, and
+  std's sockets refuse files before they write (`netWriteFile` is unimplemented in 0.17.1); it now counts when the
+  transport took it or failed in the middle. Found by a mutation survivor of 2026-12-28 that was right where the line
+  was not. Tests for the other three open survivors (the size of a DATA piece beside a send, a new HTTP/2 connection
+  that ends before its SETTINGS, an upgrade made again over TLS): no change of behaviour.
+
 - **2026-12-30** — **ADDITIVE** (HTTP/2 server, and the multiplexer HTTP/3 shares): the limits of a request's body for one
   route. `h2_server.Options.body_limits` (`Server.Options.h2_body_limits`) is asked once for a request that may bring a
   body, with the decoded fields, and answers `BodyLimits{ timeout, rate, max_bytes }`: values for that request in place

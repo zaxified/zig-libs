@@ -11388,7 +11388,44 @@ const SendOwed = struct {
     fn reset(s: *Session, id: u31) void {
         _ = s.abort(id, .canceled);
     }
+
+    /// More than `staged_data_max`, and less than both windows allow.
+    const much: [60_000]u8 = @splat('m');
+    var took: Taken = .none;
+    fn large(s: *Session, id: u31) void {
+        took = s.sendData(id, &much, false);
+    }
 };
+
+test "beside a send: a body offered while another task sends is taken 16 KiB at a time, whatever the windows allow" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    var o: SendOwed = .{ .act = SendOwed.large, .id = try stageGet(&peer, "/") };
+    var in: Reader = .failing;
+    const opts: Options = .{ .handler = undefined };
+    o.s = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &o.out, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+    defer o.s.deinit();
+    try o.s.conn.recv(peer.wire.items, &o.s.wire, &o.s.events);
+    o.s.processEvents();
+    // The windows are not what holds it back, nor what could be lent to a task that is alone.
+    try testing.expect(o.s.conn.conn_send_window >= SendOwed.much.len);
+    try testing.expect(o.s.conn.stream(o.id).?.send_window >= SendOwed.much.len);
+    try testing.expect(Session.lent_data_max >= SendOwed.much.len);
+    o.s.gate.threaded = true;
+    o.s.gate.leave = Session.leaveHandler;
+    SendOwed.took = .none;
+    o.s.gate.lock();
+    o.s.owes = true;
+    o.s.gate.unlock();
+    o.thread.?.join();
+    // One piece for each task that waits is what a send may find staged: a
+    // handler with 60,000 octets leaves 16 KiB of them and waits with the rest.
+    try testing.expect(o.waited);
+    try testing.expectEqual(Taken{ .some = Session.staged_data_max }, SendOwed.took);
+    try testing.expectEqual(@as(usize, 0), o.s.wire.items.len);
+}
 
 test "beside a send: whoever staged a part of a response waits until it is sent, so that no more than one for each is held" {
     const gpa = testing.allocator;
