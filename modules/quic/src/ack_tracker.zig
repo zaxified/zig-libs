@@ -47,6 +47,9 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
     return struct {
         const Self = @This();
         const words: u62 = @divExact(span, 64);
+        /// A range that was not whole when a frame left is whole in the next two. The second of them is
+        /// twice this many ranges on, and one place of a frame can go to a straggler.
+        const fresh_most = (reported - 2) / 2;
 
         /// Bit `n % span` of the whole stands for number `n`, from `bottom` to the end of the word of
         /// `largest`.
@@ -78,8 +81,13 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
         /// One above the largest number a frame of ours has named, 0 before the first frame. Set when the frame
         /// is written: one that never leaves makes a gap wait for the delay, no longer.
         reported_end: u62 = 0,
-        /// The packet before this one was marked CE.
-        last_ce: bool = false,
+        /// Packets since the last frame left that did not follow directly on the largest number: each may have
+        /// begun a range of its own. A frame names `reported` ranges, so where gaps do not hurry an ACK,
+        /// `fresh_most` of them do: every range is then whole in two frames before newer ones push it out.
+        fresh: u16 = 0,
+        /// The CE marks that come in a row have had their ACK at once: an ack-eliciting packet with a mark has
+        /// come since the last packet without one.
+        ce_told: bool = false,
         at_once: bool = false,
         /// Something arrived that no ACK frame has reported.
         pending: bool = false,
@@ -209,6 +217,8 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             } else if (t.straggler == null or t.straggler.? < t.bottom() or pn < t.straggler.?) {
                 t.straggler = pn;
             }
+            // The first packet of all begins a range too.
+            if (t.largest == null or pn != t.largest.? +| 1) t.fresh +|= 1;
             t.mark(pn);
             switch (ecn) {
                 .not_ect => {},
@@ -222,14 +232,15 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             }
             t.pending = true;
             t.unwritten = true;
-            const after_ce = t.last_ce;
-            t.last_ce = ecn == .ce;
+            if (ecn != .ce) t.ce_told = false;
             if (!ack_eliciting) return .new;
 
             t.eliciting +|= 1;
             // RFC 9000 §13.2.1: a CE mark is reported at once. Where the peer asked for fewer acknowledgements than
-            // RFC 9000 sends, only the first mark of a row is (draft-ietf-quic-ack-frequency-14 §6.3).
-            const marked = ecn == .ce and (t.eliciting_most <= eliciting_threshold or !after_ce);
+            // RFC 9000 sends, only the first mark of a row is (draft-ietf-quic-ack-frequency-14 §6.3): the first
+            // on a packet that can have an ACK at once, so a mark on an ACK of the peer does not use the row up.
+            const marked = ecn == .ce and (t.eliciting_most <= eliciting_threshold or !t.ce_told);
+            if (ecn == .ce) t.ce_told = true;
             if (t.eliciting > t.eliciting_most or t.max_delay == 0 or marked) t.at_once = true;
             const l = t.largest_eliciting orelse 0;
             switch (t.reordering) {
@@ -242,6 +253,9 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
                     t.at_once = true;
                 },
             }
+            // RFC 9000 §13.2.1: every packet is acknowledged once. Where the peer asked that gaps wait, they
+            // must not wait until a frame has no room for them.
+            if (t.reordering != reordering_threshold and t.fresh >= fresh_most) t.at_once = true;
             t.largest_eliciting = @max(pn, l);
             // The delay runs from the first packet that waits.
             if (t.at_once) t.due = null else if (t.due == null) t.due = now +| t.max_delay;
@@ -299,6 +313,7 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             if (t.unwritten) return;
             t.straggler = null;
             t.eliciting = 0;
+            t.fresh = 0;
             t.at_once = false;
             t.pending = false;
             t.due = null;

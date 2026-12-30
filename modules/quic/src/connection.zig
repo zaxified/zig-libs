@@ -145,11 +145,12 @@ pub const Config = struct {
         /// changes. Null: the parameter is not sent, and either frame closes the connection as one nobody knows.
         min_ack_delay_us: ?u32 = 1000,
         /// The most ack-eliciting packets a peer that takes ACK_FREQUENCY is asked to receive before it
-        /// acknowledges; RFC 9000 has it acknowledge every second one. 0, the default: it is asked nothing. Else
-        /// it is asked for an eighth of what the congestion window holds, from 1 to this number, as the window
-        /// moves, and to acknowledge a gap only when a packet is as far behind as loss detection here waits for;
-        /// its delay stays what it said at the handshake. Probes then carry IMMEDIATE_ACK. With 1 only the gap
-        /// is asked for.
+        /// acknowledges; RFC 9000 has it acknowledge every second one. 0, the default, and 1: it is asked
+        /// nothing. Else it is asked for a sixteenth of what the congestion window holds, up to this number, as
+        /// the window moves, and to acknowledge a gap only when a packet is as far behind as loss detection here
+        /// waits for; its delay stays what it said at the handshake. While the window holds under 32 packets
+        /// nothing is asked, or what RFC 9000 does is asked back. Probes carry IMMEDIATE_ACK from the first
+        /// frame on.
         ask_packets: u16 = 0,
     };
 
@@ -560,8 +561,9 @@ pub const Connection = struct {
     idle_timeout: u64,
     /// What we ask of the peer's acknowledgements (ACK_FREQUENCY).
     ack_ask: ack_frequency.State = .{},
-    /// One above the largest sequence number of the peer's ACK_FREQUENCY frames; 0: none came.
-    ack_asked_end: u62 = 0,
+    /// One above the largest sequence number of the peer's ACK_FREQUENCY frames; 0: none came. Wider than a
+    /// sequence number, so that the largest one there is counts as seen too.
+    ack_asked_end: u64 = 0,
 
     own_rows: std.ArrayList(Own) = .empty,
     own_free: u32 = no_row,

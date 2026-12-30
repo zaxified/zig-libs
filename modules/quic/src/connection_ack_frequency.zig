@@ -15,10 +15,14 @@ const Instant = types.Instant;
 
 /// The peer is asked for an acknowledgement at least so many times while a window of packets arrives
 /// (§8.1 of the draft wants one a round trip at the least). Each acknowledgement lets as many packets leave
-/// at once as it names, and a short queue on the path overflows the sooner: measured on a simulated link
+/// at once as it names, and a short queue on the path overflows the sooner: measured on a model of a link
 /// whose queue holds a quarter of its window, 8 cost 5 % of the link, 16 cost 1 %, 32 nothing, and saved
-/// 68, 39 and 1 % of the acknowledgements (`recovery_net_test.zig`).
+/// 68, 39 and 1 % of the acknowledgements (`recovery_net_test.zig`: `Recovery` at both ends, no frames;
+/// what two connections do is in SPEC, *How often packets are acknowledged*).
 pub const acks_per_window = 16;
+
+/// The count RFC 9000 works by: one packet may go without an acknowledgement, the second brings it.
+const eliciting_as_rfc9000 = 1;
 
 /// What one frame asks.
 pub const Ask = struct {
@@ -41,6 +45,8 @@ pub const State = struct {
     next: u32 = 0,
     /// What the newest frame asked; before the first one, what RFC 9000 does.
     last: Ask = .{},
+    /// Ack-eliciting 1-RTT packets written since an ACK came or a packet said IMMEDIATE_ACK.
+    unasked: u8 = 0,
     sent_at: Instant = 0,
 
     /// We asked for something: a probe says IMMEDIATE_ACK, or its acknowledgement could wait.
@@ -50,10 +56,12 @@ pub const State = struct {
 };
 
 /// What to ask of the peer for a window of `window` octets in datagrams of `datagram`, with a loss threshold of
-/// `reorder` packets, when no more than `most` packets may go unacknowledged.
+/// `reorder` packets, when no more than `most` packets may go unacknowledged. A window too small for more than
+/// RFC 9000's count keeps RFC 9000's rule for gaps too: the last packets of a short flight have nothing behind
+/// them that would bring the acknowledgement of a gap, and it would wait for the peer's delay.
 pub fn wanted(most: u16, window: u64, datagram: u16, reorder: u16) Ask {
-    const packets = window / datagram / acks_per_window;
-    return .{ .packets = @intCast(std.math.clamp(packets, 1, @max(most, 1))), .reordering = reorder };
+    const packets = @min(window / datagram / acks_per_window, most);
+    return if (packets <= 1) .{} else .{ .packets = @intCast(packets), .reordering = reorder };
 }
 
 /// Is `now` worth a frame after `last`? Another distance is, and a count of packets that differs by a quarter
@@ -79,6 +87,7 @@ pub fn onParameters(c: *Connection, p: *const transport_params.Parameters) void 
 /// no more than one a round trip.
 pub fn review(c: *Connection) void {
     const a = &c.ack_ask;
+    a.unasked = 0;
     if (!a.peer_takes or c.config.ack_frequency.ask_packets == 0 or a.owed or a.in_flight or c.state != .confirmed) return;
     if (a.next != 0 and c.now -| a.sent_at < c.recovery.current.rtt.smoothed) return;
     if (differs(want(c), a.last)) a.owed = true;
@@ -116,6 +125,27 @@ pub fn lost(c: *Connection, mark: u32) void {
     c.ack_ask.owed = true;
 }
 
+/// An ack-eliciting 1-RTT packet is being written, with nothing left to send behind it if `last`. Should it say
+/// IMMEDIATE_ACK? A peer that was asked to wait for more packets than RFC 9000's two would let the end of what
+/// was sent wait for its delay: a short answer, the tail of a long one, a loss among the last packets (§8.1.1
+/// of the draft). The last packet says it where RFC 9000 would have had an ACK by then, the second packet
+/// since the last one: so what is sent a packet at a time is acknowledged no more often than before.
+pub fn atFlightEnd(c: *Connection, last: bool) bool {
+    const a = &c.ack_ask;
+    if (a.last.packets <= eliciting_as_rfc9000) return false;
+    if (last and a.unasked != 0) {
+        a.unasked = 0;
+        return true;
+    }
+    a.unasked +|= 1;
+    return false;
+}
+
+/// A packet said IMMEDIATE_ACK for another reason.
+pub fn told(c: *Connection) void {
+    c.ack_ask.unasked = 0;
+}
+
 /// What our `min_ack_delay` says, in microseconds: never more than our `max_ack_delay`. Null: not sent.
 pub fn least(c: *const Connection) ?u32 {
     const us = c.config.ack_frequency.min_ack_delay_us orelse return null;
@@ -130,7 +160,7 @@ pub fn onFrame(c: *Connection, f: *const frame.AckFrequency, frame_type: u62) vo
     if (f.max_ack_delay_us < min or f.max_ack_delay_us / 1000 > transport_params.max_max_ack_delay_ms) return c.fail(.protocol_violation, frame_type);
     // An older one that was overtaken, or sent twice.
     if (f.sequence < c.ack_asked_end) return c.glitches(1);
-    c.ack_asked_end = f.sequence +| 1;
+    c.ack_asked_end = @as(u64, f.sequence) + 1;
     const most = std.math.maxInt(u16);
     c.recovery.ackFrequency(@intCast(@min(f.eliciting_threshold, most)), f.max_ack_delay_us * std.time.ns_per_us, @intCast(@min(f.reordering_threshold, most)));
 }

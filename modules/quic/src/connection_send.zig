@@ -302,9 +302,16 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         payload[o.payload] = if (at_once) immediate_ack else @intCast(comptime frame.Kind.wireType(.ping));
         o.payload += 1;
         o.eliciting = true;
-    } else if (probe and at_once and o.payload < payload.len) {
-        payload[o.payload] = immediate_ack;
-        o.payload += 1;
+        if (at_once) ack_frequency.told(c);
+    } else if (at_once and o.eliciting) {
+        // So does the last packet of what there was to send (§8.1.1), if RFC 9000 would have had an ACK by now.
+        const fits = o.payload < payload.len;
+        const last = ack_frequency.atFlightEnd(c, fits and !hasData(c, level));
+        if (last or (probe and fits)) {
+            payload[o.payload] = immediate_ack;
+            o.payload += 1;
+            ack_frequency.told(c);
+        }
     }
     if (o.eliciting) c.ping_owed = false;
     if (o.payload == 0) return;

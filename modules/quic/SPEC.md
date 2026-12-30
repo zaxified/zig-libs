@@ -733,12 +733,19 @@ hurry an ACK). IMMEDIATE_ACK makes the ACK for its packet leave at once. The rul
   25 ms after the first, with the default delay.
 - A frame that comes while an ACK waits moves its time by the difference of the two delays, and ends the wait if
   more packets wait already than the frame allows.
-- With a distance above 1, an ACK leaves at once when a packet arrives whose number is so far below the largest one
-  an ACK of ours has named, or when the lowest number still missing above that is so far below the largest received
-  (§6.2 of the draft, its tables 1 and 2 are a test). The lowest missing number is looked for in the bitmap of received
-  numbers, a word at a time.
+- With a distance above 1, an ACK leaves at once when an ack-eliciting packet arrives whose number is so far below
+  the largest one an ACK of ours has named, or when the lowest number still missing above that is so far below the
+  largest ack-eliciting packet received (§6.2 of the draft, its tables 1 and 2 are a test). The lowest missing number
+  is looked for in the bitmap of received numbers, a word at a time, 128 words at the most.
+- Every packet is still acknowledged (RFC 9000 §13.2.1; §6 of the draft asks for care). An ACK frame names 32
+  ranges, and where the peer asked that gaps wait (a distance of 0, or above 1) more than that could become new
+  before an ACK is due, and the oldest would never be named. So an ACK leaves as well once 15 packets have come
+  since the last one that did not follow directly on the largest number: each may have begun a range, and every
+  range is then whole in two frames before newer ones push it out (a test counts it, for packets that come in
+  order). With RFC 9000's distance of 1 each gap has its ACK
+  anyway, and nothing changes.
 - A CE mark is acknowledged at once, as before; where the peer asked for fewer acknowledgements, of marks in a row
-  only the first (§6.3).
+  only the first on an ack-eliciting packet (§6.3; a mark on an ACK of the peer does not use the row up).
 - With `null` the parameter is not sent, and either frame is one we never said we know: FRAME_ENCODING_ERROR
   (RFC 9000 §12.4).
 
@@ -747,16 +754,21 @@ next `transmit`. It is for a caller that has what it came for and is about to pu
 that keeps a connection between two queries): the peer need not send a probe for what did arrive, and no timer has
 to be served for an ACK alone. Where nothing waits nothing is sent, so it can be called without asking.
 
-**What we ask of the peer** (`ask_packets`, 0 by default: nothing is asked). With a number there, and a peer that sent
-`min_ack_delay`, the peer is asked to let as many packets go unacknowledged as a sixteenth of the congestion window
-holds, between 1 and `ask_packets`, and to hurry for a gap only when a packet is as far behind as loss detection
-here waits for (the packet threshold of the path, 3 until a loss proved spurious). The delay asked is the
-`max_ack_delay` the peer said at the handshake, unchanged, so the probe timeout is computed as before and §7 of the
-draft needs nothing. A window under 32 packets is acknowledged as before.
+**What we ask of the peer** (`ask_packets`, 0 by default: nothing is asked; 1 asks nothing either). With a number
+there, and a peer that sent `min_ack_delay`, the peer is asked to let as many packets go unacknowledged as a
+sixteenth of the congestion window holds, up to `ask_packets`, and to hurry for a gap only when a packet is as far
+behind as loss detection here waits for (the packet threshold of the path, 3 until a loss proved spurious). The delay
+asked is the `max_ack_delay` the peer said at the handshake, unchanged, so the probe timeout is computed as before
+and §7 of the draft needs nothing. While the window holds under 32 packets nothing is asked, and a window that
+falls below that asks back what RFC 9000 does, the rule for gaps included: the last packets of a short flight have
+nothing behind them that would bring the acknowledgement of a gap.
 
 Why a sixteenth: an acknowledgement that names more packets lets as many leave at once (the pacer allows a burst
-of 10 datagrams), and a short queue on the path overflows at a smaller window. Measured on the simulated bottleneck
-(`recovery_net_test.zig`, CUBIC, 10 Mbit/s and 40 ms, so a window of 42 to 84 packets; sums of three runs of 30 s):
+of 10 datagrams), and a short queue on the path overflows at a smaller window. Measured on a model of the bottleneck
+(`recovery_net_test.zig`: `Recovery` at both ends and no connection, so no frames; the receiver is given what
+`wanted` says for the sender's window at every moment, without the step of a quarter, the limit of one frame a
+round trip, the way of the frame, or IMMEDIATE_ACK. CUBIC, 10 Mbit/s and 40 ms, so a window of 42 to 84 packets;
+sums of three runs of 30 s; the rows were measured before windows under 32 packets asked for RFC 9000's distance):
 
 | Acknowledgements while a window arrives, at least | Link used, queue of a quarter of the window | The same, queue of a whole window and 0.1 % loss | Acknowledgements left |
 |---|---|---|---|
@@ -772,19 +784,34 @@ of the link, which is why the rows are sums. The cause is taken from the pattern
 of the burst against the queue, and is gone where the queue is long), not shown by a run with the pacer's burst
 changed.
 
-- A frame goes after the handshake is confirmed, when the distance differs from the last one asked or the count
-  differs by a quarter of the last one or more; at most one a smoothed round trip, and none while the last one is
-  neither acknowledged nor lost.
-- A frame that is lost is not sent again: the next one says what is wanted by then, with the next sequence number.
-  Each probe of a probe timeout that repeats the packet carries one.
+**The code that ships, through the same bottleneck** (`connection_ack_frequency_test.zig`: two connections over the
+simulated network, 10 Mbit/s towards the client and 40 ms, 8 MiB from a server with `ask_packets = 10`, one run
+each):
+
+| Queue of the bottleneck | Without | With `ask_packets = 10` |
+|---|---|---|
+| 42 packets (a whole window) | 7,109 ms, 3,637 datagrams of the client | 7,079 ms, 1,532 datagrams |
+| 10 packets (a quarter) | 7,445 ms, 3,627 datagrams | 7,717 ms, 2,321 datagrams |
+
+So 42 % and 64 % of the client's datagrams, for the same time with the long queue and 3.7 % more with the short
+one; the test holds the time within a twentieth. Not measured: the processor time this saves at either end, a real
+network, a path with reordering.
+
+- A frame goes after the handshake is confirmed, when an ACK has come and the distance differs from the last one
+  asked or the count differs by a quarter of the last one or more. A change of what is wanted makes at most one
+  frame a smoothed round trip, and none while the last one is neither acknowledged nor lost.
+- A frame that is lost is not sent again: the next one goes at once, says what is wanted by then, and has the next
+  sequence number. Each probe of a probe timeout that repeats the packet carries one, so two leave together there.
 - Once a frame was sent, what asks for an acknowledgement and carries nothing else says IMMEDIATE_ACK instead of
   PING: a probe after a probe timeout, a keep-alive, a probe for the size of datagrams. A probe that repeats data
   gets an IMMEDIATE_ACK added. Otherwise the answer to a probe could wait for packets that do not come.
+- **The end of what there is to send says IMMEDIATE_ACK** (§8.1.1 of the draft), while more than RFC 9000's count
+  is asked: a peer that waits for ten packets would let a short answer, the tail of a long one and a loss among the
+  last packets wait for its delay. The last packet says it if it is at least the second ack-eliciting one since
+  an ACK came or a packet said so, which is where RFC 9000 would have had an ACK: a flow of single packets (a
+  tunnel's datagrams) is acknowledged every second packet, no more often than without the extension. What the
+  window or the pacer holds back is not an end.
 - Nothing is remembered with a session ticket: 0-RTT packets are acknowledged as RFC 9000 says.
-
-Measured in a test (`connection_ack_frequency_test.zig`, two connections, no loss, 2 MiB from a server with
-`ask_packets = 10`): 1,799 datagrams of the server were answered by 905 of the client without it and by 205 with it,
-in four frames. Not measured: the processor time this saves at either end.
 
 ### Bounds
 
@@ -1843,12 +1870,14 @@ not change.
   it begun: (a) a shorter delay is never asked, though on a path of a few milliseconds the peer's 25 ms are many
   round trips; it needs §7 of the draft (the probe timeout takes the larger of the delay in use and the one in
   flight); (b) §6.1: after more than a round trip without an acknowledgement the next ack-eliciting packet is not
-  acknowledged sooner than the count or the delay say; a sender here does not say IMMEDIATE_ACK after an idle
-  period either; (c) an ACK frame names 32 ranges, and with a large count and distance asked more of them can be
-  new in one frame than with RFC 9000's rules: nothing waits for an ACK of the ACK before the oldest are dropped
-  (the draft's §6 asks for more care there); (d) the codepoints are the draft's; when it becomes an RFC they
-  change, and a peer that speaks another version of the draft with other codepoints is not spoken to; (e) §8.4:
-  a client that moves to another address does not add IMMEDIATE_ACK to the first packet it sends from there.
+  acknowledged sooner than the count or the delay say (a sender here covers its own side of it: the end of what it
+  sends says IMMEDIATE_ACK); (c) what an ACK frame's 32 ranges cannot name is guarded for packets that come in
+  order (an ACK after 15 that began a range); with reordering on top of gaps a range can still be named once only,
+  and nothing waits for an ACK of the ACK before the oldest are dropped; (d) the codepoints are the draft's; when
+  it becomes an RFC they change, and a peer that speaks another version of the draft with other codepoints is not
+  spoken to; (e) §8.4: a client that moves to another address does not add IMMEDIATE_ACK to the first packet it
+  sends from there; (f) a gap that waits is not looked at again when a new ACK_FREQUENCY frame asks for a smaller
+  distance: the next ack-eliciting packet does that.
 - **RTT from an ACK whose largest number is ACK-only** (§5.1) — a small ring per space of number and send time of the
   last such packets, sampled when `ack.largest` matches one and something ack-eliciting is newly acknowledged.
 - **Spurious loss: take the data out of the retransmission queue.** An acknowledgement for a record already
