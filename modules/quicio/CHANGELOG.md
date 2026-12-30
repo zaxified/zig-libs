@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — NO CONSUMER-VISIBLE CHANGE. Tests for `Options.icmp` from its mutation run (`icmp_test.zig`): which
+  ICMP and ICMPv6 types count as "nobody is there", the bound of eight looks when many reports wait at once, a report
+  about a server that has answered (counted, ends nothing), the App hearing in the turn of the report, and reports at
+  the socket before a move and at the new one. `saysUnreachable` moved out of the worker's type for the first of them.
+
 - **2026-12-30** — **ADDED:** `Options.icmp` (off by default): the sockets hear what the network reports about datagrams
   they sent (`IP_RECVERR`), and a connection this group began ends at once, with `quic`'s new `Closed.peer_unreachable`,
   when ICMP says that its server's address cannot be reached and nothing of the server has come yet. Before, it waited

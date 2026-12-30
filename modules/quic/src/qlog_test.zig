@@ -139,8 +139,22 @@ test "qlog: every end of a connection is told, with whose code it was" {
         if (by_application) {
             try testing.expectEqual(.application, seen.space.space);
             try testing.expectEqual(@as(u64, 7), seen.space.code);
+            try testing.expect(seen.space.initiator.? == .local);
+        } else {
+            try testing.expectEqual(.idle_timeout, seen.space.trigger);
+            try testing.expect(seen.space.initiator == null);
         }
     }
+    // What the network said about a client that has heard nothing: no code, and neither end chose it.
+    var seen: Closes = .{};
+    var client: Setup = .{ .world = w };
+    client.config.qlog = .{ .ctx = &seen, .event = Closes.take };
+    try d.init(gpa, .{ .client = client, .server = .{ .world = w } });
+    defer d.deinit();
+    try testing.expect(d.client().peerUnreachable());
+    try testing.expectEqual(@as(usize, 1), seen.n);
+    try testing.expectEqual(.peer_unreachable, seen.space.trigger);
+    try testing.expect(seen.space.initiator == null);
 }
 
 test "qlog: a sink that cannot write stops, and the connection goes on" {

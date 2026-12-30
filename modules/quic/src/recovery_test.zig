@@ -1756,6 +1756,102 @@ test "spurious loss: an ECN mark in the recovery period makes its reduction fina
     try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
 }
 
+test "spurious loss: a Handshake acknowledgement says nothing of the 1-RTT packets given up" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    try s.sendMany(.handshake, 4);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 9)).lost);
+    const reduced = s.r.path().congestion.window();
+    const threshold = s.r.path().reorder;
+    s.now += 5 * ms;
+    // The numbers 0 to 2 once more, in the other space: its own packets, which arrived.
+    const other = try s.ackOne(.handshake, 0, 3);
+    try testing.expectEqual(@as(usize, 4), other.acked);
+    try testing.expectEqual(@as(usize, 0), other.spurious);
+    try testing.expect(!other.undone);
+    try testing.expectEqual(reduced, s.r.path().congestion.window());
+    try testing.expectEqual(threshold, s.r.path().reorder);
+    try testing.expect(s.r.undo != null);
+    // The 1-RTT packets are still remembered, and take the reduction back when they come.
+    const late = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    try testing.expect(late.undone);
+}
+
+test "spurious loss: the packet threshold grows by how far behind the late packet came, not by what its frame acknowledges besides" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    // 3 to 6 overtook 0 to 2, and 7 to 9 are on their way.
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 6)).lost);
+    s.now += 5 * ms;
+    // One frame brings the late three and the last three.
+    const late = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(usize, 3), late.acked);
+    try testing.expectEqual(@as(usize, 3), late.spurious);
+    // Six numbers lay between packet 0 and the largest acknowledged when it came: seven are waited for.
+    try testing.expectEqual(@as(u16, 7), s.r.path().reorder);
+}
+
+test "spurious loss: the pacer follows the window that comes back" {
+    var s = afterHandshake(.new_reno, true, false);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 9)).lost);
+    const slow = s.r.path().pacer.rate;
+    s.now += 5 * ms;
+    // Nothing new is acknowledged here, so nothing but the reduction taken back sets the pace.
+    const late = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(usize, 0), late.acked);
+    try testing.expect(late.undone);
+    // Twice the window, and slow start again: 2 of it in a round trip instead of 1.25.
+    try testing.expect(s.r.path().pacer.rate > 3 * slow);
+}
+
+test "spurious loss: a Retry forgets the packets given up before it" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    s.r.spaces[2].skips = null;
+    s.r.current.ecn.state = .failed;
+    for (0..10) |_| _ = try s.send(.application, .{ .zero_rtt = true });
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 3, 9)).lost);
+    try s.r.retryReceived(s.now, &s.l);
+    const threshold = s.r.path().reorder;
+    // The numbers go on. What a frame says of 0 to 2 now is about packets that are void.
+    for (0..4) |_| _ = try s.send(.application, .{ .zero_rtt = true });
+    s.now += 100 * ms;
+    const after = try s.ack(.application, &.{ .{ .smallest = 10, .largest = 13 }, .{ .smallest = 0, .largest = 2 } }, .{});
+    try testing.expectEqual(@as(usize, 4), after.acked);
+    try testing.expectEqual(@as(usize, 0), after.spurious);
+    try testing.expect(!after.undone);
+    try testing.expectEqual(threshold, s.r.path().reorder);
+}
+
+test "spurious loss: what a path has learned to wait for is its own, and the path after it waits for three" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    // The first path learns to wait for ten: its late packets came nine behind.
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 3, 9);
+    s.now += 5 * ms;
+    _ = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(u16, 10), s.r.path().reorder);
+    var kept: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &kept);
+    try testing.expectEqual(@as(u16, 10), kept.reorder);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+    // Five on the new path, and the last two arrive: the first two are three and more behind.
+    try s.sendMany(.application, 5);
+    s.now += 1 * ms;
+    try testing.expectEqual(@as(usize, 2), (try s.ackOne(.application, 13, 14)).lost);
+}
+
 test "spurious loss: persistent congestion is not taken back, and a loss of Handshake packets neither" {
     var s = afterHandshake(.new_reno, true, true);
     defer s.deinit();
