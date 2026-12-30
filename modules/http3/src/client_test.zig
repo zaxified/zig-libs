@@ -482,12 +482,70 @@ test "moveIfChanged: a connection that may not move is retired, and one begun si
     try r.expect("/hello", "Hello over HTTP/3\n");
     Net.at.store(2, .monotonic);
     try testing.expectEqual(client.Moved{ .stayed = 1 }, try r.h3.moveIfChanged());
+    // The client moved, though no connection came along.
+    try testing.expectEqual(1, r.h3.stats().network_moves);
     try r.expect("/hello", "Hello over HTTP/3\n");
     try testing.expectEqual(2, r.h3.stats().connections_opened);
     // The new one began in this network: nothing to do, and the old one is not asked about twice.
     try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
     try r.expect("/hello", "Hello over HTTP/3\n");
     try testing.expectEqual(2, r.h3.stats().connections_opened);
+    try testing.expectEqual(1, r.h3.stats().network_moves);
+}
+
+test "moveIfChanged: a move while the machine has no way keeps what was known of each connection, and the way that comes is seen" {
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    // The program moves the client between two networks: nobody can say where the machine sends from.
+    Net.at.store(0, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
+    try testing.expectEqual(client.Moved{}, try r.h3.moveIfChanged());
+    Net.at.store(2, .monotonic);
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "moveIfChanged: a worker that cannot have a socket says so, and the next change is asked about as if nothing had been" {
+    Net.at.store(1, .monotonic);
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    r.h3.engine.user.source = Net.from;
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    Net.at.store(2, .monotonic);
+    {
+        // No descriptor is to be had, and those that are open go on. The limit is the lowest number that is free, not
+        // zero: a wait on more descriptors than the limit is refused (poll(2), EINVAL), which would end the worker.
+        const free = std.os.linux.dup(0);
+        try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(free));
+        _ = std.os.linux.close(@intCast(free));
+        const old = try std.posix.getrlimit(.NOFILE);
+        try std.posix.setrlimit(.NOFILE, .{ .cur = free, .max = old.max });
+        defer std.posix.setrlimit(.NOFILE, old) catch {};
+        try testing.expectError(error.ProcessFdQuotaExceeded, r.h3.moveIfChanged());
+    }
+    // Where the connection began from is as it was: the same change is seen again.
+    try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.moveIfChanged());
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    const s = r.h3.stats();
+    try testing.expectEqual(1, s.connections_opened);
+    try testing.expectEqual(2, s.network_checks);
+    try testing.expectEqual(1, s.network_moves);
+}
+
+test "move: an address this machine does not have is an error, and the client goes on where it was" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectError(error.AddressUnavailable, r.h3.move(.{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0 } }));
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
 }
 
 test "moveIfChanged: a client on an address that `move` was given stays there until `move(null)`, which is known from then on" {
@@ -558,16 +616,31 @@ test "watch_network: an address that comes to the machine makes the client ask, 
         try nl.addressAdd(.{ .ifindex = lo.index, .local = &.{ 127, 0, 0, n }, .prefixlen = 32, .scope = netlink.RT_SCOPE.HOST }, .{});
         n_added += 1;
     }
+    const last = std.Io.Clock.awake.now(io);
     try h.wait(@as(struct { *Rig, u64 }, .{ &r, before }), struct {
         fn f(x: struct { *Rig, u64 }) bool {
             return x[0].h3.stats().network_checks > x[1];
         }
     }.f);
+    // `settle_ms` of quiet after the last message, not the whole second a burst may take.
+    try testing.expect(last.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 700);
     try io.sleep(.fromMilliseconds(300), .awake);
     const s = r.h3.stats();
     // Three addresses and their routes, one question; and to 127.0.0.1 the machine sends from where it did.
     try testing.expectEqual(before + 1, s.network_checks);
     try testing.expectEqual(0, s.network_moves);
+
+    // Changes that do not stop, closer than `settle_ms` for longer than `settle_max_ms`: the client asks a second after
+    // the first of them, and does not wait for a quiet moment that may never come.
+    const flap: netlink.AddressSpec = .{ .ifindex = lo.index, .local = &.{ 127, 0, 0, 80 }, .prefixlen = 32, .scope = netlink.RT_SCOPE.HOST };
+    var there = false;
+    defer if (there) nl.addressDel(flap) catch {};
+    for (0..70) |_| {
+        if (there) try nl.addressDel(flap) else try nl.addressAdd(flap, .{});
+        there = !there;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    try testing.expect(r.h3.stats().network_checks > s.network_checks);
     try r.expect("/hello", "Hello over HTTP/3\n");
     try testing.expectEqual(1, r.h3.stats().connections_opened);
 }

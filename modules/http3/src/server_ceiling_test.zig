@@ -782,6 +782,22 @@ test "ceiling: a connection within a quarter of the allowance is not looked thro
     }
 }
 
+test "what a connection holds is the sum of its two parts, and never below nothing" {
+    var x: server.Own = .init(100);
+    try testing.expectEqual(100, x.load());
+    // Another thread frees what the owner took, and takes what the owner frees.
+    x.addOthers(0 -% @as(usize, 30));
+    try testing.expectEqual(70, x.load());
+    x.addOthers(50);
+    x.addMine(0 -% @as(usize, 120));
+    try testing.expectEqual(0, x.load());
+    // A free that is seen before its allocation: the sum is below zero for that moment, and reads as nothing.
+    x.addOthers(0 -% @as(usize, 5));
+    try testing.expectEqual(0, x.load());
+    x.addMine(7);
+    try testing.expectEqual(2, x.load());
+}
+
 /// Counts what is allocated through it, and the most there ever was.
 const Counting = struct {
     all: *server.Own,
