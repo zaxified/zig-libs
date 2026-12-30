@@ -29,6 +29,8 @@ const Peer = struct {
     /// Connections whose step was done.
     served: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(u32) = .init(0),
+    /// Half of a record is with the client, the other half held back.
+    halved: std.atomic.Value(u32) = .init(0),
 
     const Step = enum {
         /// HTTP/1.1: a request answered and the connection kept, then the next
@@ -40,11 +42,14 @@ const Peer = struct {
         plain_settings,
         /// HTTP/1.1: a 101 to whatever is asked.
         switch_protocols,
+        /// HTTP/2: a request answered, then a PING of whose record half
+        /// arrives; the other half comes with the answer to the next request.
+        half_record,
 
         fn config(step: Step, p: *const Peer) *const tlsserver.Config {
             return switch (step) {
                 .answer_then_end, .switch_protocols => &p.old,
-                .end_before_settings, .plain_settings => &p.new,
+                .end_before_settings, .plain_settings, .half_record => &p.new,
             };
         }
     };
@@ -57,8 +62,51 @@ const Peer = struct {
         out: net.Stream.Writer,
         read_buf: [4096]u8,
         write_buf: [1024]u8,
+        sock_buf: [1024]u8,
+        half: Halving,
         ended: bool,
     };
+
+    /// Between a session and its socket: while `hold` is set, half of what
+    /// the session writes next stays here, until something follows it.
+    const Halving = struct {
+        w: std.Io.Writer,
+        to: *std.Io.Writer,
+        rest: std.ArrayList(u8) = .empty,
+        hold: bool = false,
+        halved: bool = false,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const h: *Halving = @alignCast(@fieldParentPtr("w", w));
+            const gpa = testing.allocator;
+            var n: usize = 0;
+            h.rest.appendSlice(gpa, w.buffered()) catch return error.WriteFailed;
+            w.end = 0;
+            for (data, 1..) |bytes, i| for (0..if (i == data.len) splat else 1) |_| {
+                h.rest.appendSlice(gpa, bytes) catch return error.WriteFailed;
+                n += bytes.len;
+            };
+            const send = if (!h.hold) h.rest.items.len else if (h.halved) 0 else h.rest.items.len / 2;
+            if (h.hold and send != 0) h.halved = true;
+            try h.to.writeAll(h.rest.items[0..send]);
+            try h.to.flush();
+            const left = h.rest.items.len - send;
+            std.mem.copyForwards(u8, h.rest.items[0..left], h.rest.items[send..]);
+            h.rest.shrinkRetainingCapacity(left);
+            return n;
+        }
+    };
+
+    /// Frames of the client, up to the head of its next request.
+    fn untilHead(in: *std.Io.Reader) !void {
+        while (true) {
+            const frame = try in.takeArray(9);
+            const len = std.mem.readInt(u24, frame[0..3], .big);
+            const kind = frame[3];
+            try in.discardAll(len);
+            if (kind == 1) return;
+        }
+    }
 
     fn run(p: *Peer) void {
         p.serve() catch {};
@@ -70,6 +118,7 @@ const Peer = struct {
         defer for (held[0..n]) |*h| {
             if (!h.ended) h.session.close();
             h.session.destroy();
+            h.half.rest.deinit(testing.allocator);
             h.stream.close(p.io);
         };
         for (p.script) |step| {
@@ -86,10 +135,16 @@ const Peer = struct {
                 stream.close(p.io);
                 return err;
             };
+            h.half = .{ .w = .{ .vtable = &.{ .drain = Halving.drain }, .buffer = h.session.out_buf }, .to = &h.out.interface };
             n += 1;
             h.in = stream.reader(p.io, h.session.in_buf);
-            h.out = stream.writer(p.io, h.session.out_buf);
-            _ = try h.session.handshake(&h.in.interface, &h.out.interface, &h.read_buf, &h.write_buf);
+            if (step == .half_record) {
+                h.out = stream.writer(p.io, &h.sock_buf);
+                _ = try h.session.handshake(&h.in.interface, &h.half.w, &h.read_buf, &h.write_buf);
+            } else {
+                h.out = stream.writer(p.io, h.session.out_buf);
+                _ = try h.session.handshake(&h.in.interface, &h.out.interface, &h.read_buf, &h.write_buf);
+            }
             h.ended = false;
             const in = &h.session.app_in.reader;
             const out = &h.session.app_out.writer;
@@ -111,6 +166,24 @@ const Peer = struct {
                 .switch_protocols => {
                     _ = try h1.readHead(in, &head_buf);
                     try out.writeAll("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+                    try out.flush();
+                },
+                .half_record => {
+                    try out.writeAll("\x00\x00\x00\x04\x00\x00\x00\x00\x00");
+                    try out.flush();
+                    try in.discardAll("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len);
+                    try untilHead(in);
+                    // 200 and the end of stream 1.
+                    try out.writeAll("\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88");
+                    try out.flush();
+                    h.half.hold = true;
+                    try out.writeAll("\x00\x00\x08\x06\x00\x00\x00\x00\x00" ++ "12345678");
+                    try out.flush();
+                    h.half.hold = false;
+                    p.halved.store(1, .release);
+                    try untilHead(in);
+                    // The rest of that record, then 200 and the end of stream 3.
+                    try out.writeAll("\x00\x00\x01\x01\x05\x00\x00\x00\x03\x88");
                     try out.flush();
                 },
             }
@@ -206,6 +279,36 @@ test "upgrade over TLS: a new HTTP/2 connection that ends before its SETTINGS is
         got.deinit();
         return error.TestUnexpectedResult;
     } else |err| try testing.expectEqual(error.ConnectionClosed, err);
+    try testing.expectEqual(@as(usize, 1), r.client.dialCount());
+    try testing.expect(r.served(1));
+}
+
+test "https and HTTP/2: the look at a pooled connection that holds half a record ends by its clock, and the request goes out on it" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Rig = undefined;
+    try r.start(&.{.half_record});
+    defer r.stop();
+    const io = r.threaded.io();
+    {
+        var res = try r.client.request(.get, r.url, .{});
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        try testing.expectEqual(Client.Proto.http2, res.proto());
+    }
+    var waited: u32 = 0;
+    while (r.peer.halved.load(.acquire) == 0) : (waited += 1) {
+        try testing.expect(waited < 10_000);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Half of the PING's record is in the socket by now; its other half comes
+    // only behind the answer to the request that this look stands before.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    const t0 = std.Io.Clock.awake.now(io);
+    var res = try r.client.request(.get, r.url, .{});
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+    try testing.expectEqual(Client.Proto.http2, res.proto());
+    try testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
     try testing.expectEqual(@as(usize, 1), r.client.dialCount());
     try testing.expect(r.served(1));
 }

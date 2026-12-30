@@ -1072,6 +1072,12 @@ test "FDB: tables under different keys, a given one and the AES hash, learn, fin
     // Two tables with no key given do not share one.
     try testing.expect(!std.mem.eql(u8, &tables[0].hash_key.bytes, &tables[1].hash_key.bytes));
     try testing.expectEqualSlices(u8, &given.bytes, &tables[2].hash_key.bytes);
+    // And the FDB hashes under the table's key (mutation 2026-12-30: with a
+    // fixed key in its place every address was still found).
+    const probe = macSeq(1);
+    const fixed: FdbContext = .{ .key = .{ .bytes = @splat(0) } };
+    try testing.expectEqual((FdbContext{ .key = given }).hash(probe), tables[2].fdbContext().hash(probe));
+    try testing.expect(tables[2].fdbContext().hash(probe) != fixed.hash(probe));
 
     for (&tables) |*t| {
         var x: u64 = 0;

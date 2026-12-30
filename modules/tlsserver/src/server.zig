@@ -10273,6 +10273,18 @@ test "a ticket's limit is the earliest notAfter of the chain the client sent, wh
     try testing.expectEqual(end_2046, notAfterSeconds(&chain_certs.inter_cert));
     try testing.expectEqual(expiring.inter_not_after, notAfterSeconds(&expiring.inter_cert));
     const cut = expiring.inter_cert[0 .. expiring.inter_cert.len - 1];
+    // A certificate whose date the walk still reads, and which is not one:
+    // the SET inside its issuer ends an octet before its content does. The
+    // walk takes a name whole; only the check before it looks inside
+    // (mutation 2026-12-30: without that check the date was believed).
+    var bent: [expiring.inter_cert.len]u8 = expiring.inter_cert;
+    const ecdsa_with_sha256 = [_]u8{ 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
+    const issuer = std.mem.find(u8, &bent, &ecdsa_with_sha256).? + ecdsa_with_sha256.len;
+    try testing.expectEqual(@as(u8, 0x30), bent[issuer]); // Name
+    try testing.expectEqual(@as(u8, 0x31), bent[issuer + 2]); // its first SET
+    bent[issuer + 3] -= 1;
+    try testing.expectEqual(expiring.inter_not_after, notAfterSeconds(&bent));
+    if (x509.safe.validateForStdParse(&bent)) |_| return error.TestUnexpectedResult else |_| {}
     const Case = struct { certs: []const []const u8, want: i64 };
     for ([_]Case{
         .{ .certs = &.{&chain_certs.leaf_cert}, .want = end_2046 },
@@ -10285,6 +10297,7 @@ test "a ticket's limit is the earliest notAfter of the chain the client sent, wh
         // empty SEQUENCE, a certificate short of its last octet.
         .{ .certs = &.{ &chain_certs.leaf_cert, &.{ 0x30, 0x00 } }, .want = 0 },
         .{ .certs = &.{ &chain_certs.leaf_cert, &chain_certs.inter_cert, cut }, .want = 0 },
+        .{ .certs = &.{ &chain_certs.leaf_cert, &bent }, .want = 0 },
     }) |case| {
         var msg: [4096]u8 = undefined;
         var at: usize = 8;
