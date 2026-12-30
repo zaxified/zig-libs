@@ -45,6 +45,7 @@ test {
     _ = group;
     _ = worker;
     _ = @import("arrive_test.zig");
+    _ = @import("icmp_test.zig");
     _ = @import("echo_test.zig");
     _ = @import("group_test.zig");
     _ = @import("stop_test.zig");

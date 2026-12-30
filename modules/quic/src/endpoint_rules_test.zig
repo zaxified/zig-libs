@@ -681,7 +681,11 @@ test "endpoint: a client that shows its token for the first time connects, and i
     try testing.expect(e.incoming(id) != null);
     try testing.expectEqual(before.unproved_octets_sent, e.stats().unproved_octets_sent);
     try testing.expectEqual(before.retries, e.stats().retries);
-    e.ignore(id);
+    // Refused, it is told so, and that answer goes to an address that is proved as well.
+    try testing.expect(e.refuse(r.t.now, id, &r.reply) != null);
+    try testing.expectEqual(before.refusals + 1, e.stats().refusals);
+    try testing.expectEqual(before.unproved_octets_sent, e.stats().unproved_octets_sent);
+    try testing.expect(e.incoming(id) == null);
 }
 
 test "endpoint: a token that was used stays used for its day, whatever comes after it" {

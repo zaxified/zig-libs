@@ -1832,6 +1832,26 @@ test "spurious loss: a Retry forgets the packets given up before it" {
     try testing.expectEqual(threshold, s.r.path().reorder);
 }
 
+test "spurious loss: what a path has learned to wait for is its own, and the path after it waits for three" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    // The first path learns to wait for ten: its late packets came nine behind.
+    try s.sendMany(.application, 10);
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 3, 9);
+    s.now += 5 * ms;
+    _ = try s.ackOne(.application, 0, 9);
+    try testing.expectEqual(@as(u16, 10), s.r.path().reorder);
+    var kept: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &kept);
+    try testing.expectEqual(@as(u16, 10), kept.reorder);
+    try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+    // Five on the new path, and the last two arrive: the first two are three and more behind.
+    try s.sendMany(.application, 5);
+    s.now += 1 * ms;
+    try testing.expectEqual(@as(usize, 2), (try s.ackOne(.application, 13, 14)).lost);
+}
+
 test "spurious loss: persistent congestion is not taken back, and a loss of Handshake packets neither" {
     var s = afterHandshake(.new_reno, true, true);
     defer s.deinit();
