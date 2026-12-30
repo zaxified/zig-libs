@@ -762,6 +762,7 @@ pub const ClientAuth = struct {
         /// Certificate (as from an Ed25519 or ML-DSA key).
         external: *const Signer,
 
+        /// secret-api-ok: reads only the union's tag and a signer's scheme list (public), never key bytes.
         /// The TLS 1.3 scheme a key signs with by default (`external`: the
         /// first of the signer's list that counts; a list with none gives
         /// the value 0, which is no scheme).
