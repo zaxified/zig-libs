@@ -626,7 +626,11 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 - **A departure from RFC 9000 §10.2:** the closing and the draining period SHOULD last three PTO at least, and here they last no longer than 10 s (`closing_most`). The peer has a say in the PTO, by its `max_ack_delay` (up to 16.4 s) and by
   how late it acknowledges, and all that time it has 7.6 KB of state and a place in `max_connections` of an owner it no longer needs. Three PTO are longer than 10 s only with a PTO above 3.3 s. What comes later than that gets a stateless reset.
 - Idle: the smaller of both ends' timeouts, at least three PTO, from the last packet received or the first
-  ack-eliciting one sent after it. `keep_alive_ms` sends a PING.
+  ack-eliciting one sent after it. `keep_alive_ms` sends a PING. `Connection.expectAnswer(now, within)` (2026-12-30)
+  is for an owner that has reason to doubt the path, as a client whose machine changed network under a connection
+  that may not move: a PING goes out, and without a packet of the peer within `within`, three PTO at the least, the
+  connection is over as `Closed.idle_timeout`. Any packet answers, and the idle timeout alone holds again. It is the
+  owner's doubt and not a rule of RFC 9000, which has no timer for a path in use.
 - TLS objects are freed when the handshake is confirmed, or with the first `transmit` after the connection is over, unless a signature is still asked for. What comes in CRYPTO frames of 1-RTT packets afterwards is
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read

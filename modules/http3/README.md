@@ -78,7 +78,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   them, to another socket. With `connections.watch_network = true` the client hears of the change from the system and does it by
   itself (Linux, no privilege needed); without it, word has to come from the application, which calls `move`, or
   `moveIfChanged` when it knows only that something may have changed. A connection that cannot move (its server forbids it) ends
-  what it has and takes no more requests: the next one has a new connection. A second move before it has ended closes it,
+  what it has and takes no more requests: the next one has a new connection. If the network it was on is gone, what it had
+  fails after `connections.left_behind_ms` (3 s) and not after `silence_ms`. A second move before it has ended closes it,
   and what it still had fails. After `move(address)` the client stays on that address until `move(null)`.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.

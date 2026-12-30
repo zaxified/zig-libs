@@ -121,8 +121,11 @@ const App = struct {
     }
 
     /// `Worker.move` could not take it along, whatever the reason.
-    pub fn stayed(a: *App, conn: *Conn, _: *quic.Connection, _: quicio.StayError) void {
+    pub fn stayed(a: *App, conn: *Conn, c: *quic.Connection, _: quicio.StayError) void {
         a.pool.stayed(conn.*);
+        // What it has under way waits on a network that may be gone: the server is asked, and has `left_behind_ms`.
+        const within = a.driver.engine.left_behind;
+        if (within != 0) c.expectAnswer(a.driver.now(), within);
     }
 
     /// The worker leaves, also because of an error, and nobody looks into the mailbox any more: so it takes nothing from
@@ -151,6 +154,8 @@ pub const Engine = struct {
     io: Io,
     apps: []App,
     config: quic.connection.Config,
+    /// `Connections.left_behind_ms`, in nanoseconds.
+    left_behind: u64,
     /// What every connection starts with, but for the name.
     tls: tlsclient.quic.Options,
     /// Where this machine would send from to an address. Tests put a network of their own here.
@@ -170,6 +175,7 @@ pub const Engine = struct {
                 .handshake_timeout_ms = n.handshake_ms,
                 .keep_alive_ms = n.keep_alive_ms,
             },
+            .left_behind = @as(u64, n.left_behind_ms) * std.time.ns_per_ms,
             .tls = .{
                 .host = undefined,
                 .ca = setup.ca,

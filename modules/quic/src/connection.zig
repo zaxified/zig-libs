@@ -561,6 +561,8 @@ pub const Connection = struct {
     asked: bool = false,
     /// When the peer was last heard or pinged.
     alive_at: Instant,
+    /// `expectAnswer`: the peer has to be heard by then.
+    answer_by: ?Instant = null,
     /// Server: when the 0-RTT read keys go.
     early_until: ?Instant = null,
     update_wanted: bool = false,
@@ -981,9 +983,24 @@ pub const Connection = struct {
     }
 
     fn idleDeadline(c: *const Connection) ?Instant {
-        if (c.idle_timeout == 0) return null;
         // §10.1: never less than three probe timeouts, or one lost packet could end it.
-        return c.idle_from +| @max(c.idle_timeout, 3 * c.recovery.probeTimeout());
+        const idle: ?Instant = if (c.idle_timeout == 0) null else c.idle_from +| @max(c.idle_timeout, 3 * c.recovery.probeTimeout());
+        const asked = c.answer_by orelse return idle;
+        return @min(asked, idle orelse asked);
+    }
+
+    /// Asks the peer for a sign of life now (a PING, as soon as there are keys for one) and gives it `within` nanoseconds:
+    /// if no packet of the peer has come by then, the connection is over as by its idle timeout (`Closed.idle_timeout`),
+    /// however long that is, also if it has none. Never less than three probe timeouts from now, in which a packet that
+    /// was lost is sent twice more. For a way that may be gone (the machine has left a network) while something is under
+    /// way that should not wait for the idle timeout. Any packet of the peer is the answer, and the idle timeout is all
+    /// that holds again. Asked once more before the answer, the earlier end stays.
+    pub fn expectAnswer(c: *Connection, now: Instant, within: u64) void {
+        if (c.isOver()) return;
+        c.advance(now);
+        c.ping_owed = true;
+        const by = c.now +| @max(within, 3 * c.recovery.probeTimeout());
+        c.answer_by = @min(by, c.answer_by orelse by);
     }
 
     fn aliveDeadline(c: *const Connection) ?Instant {

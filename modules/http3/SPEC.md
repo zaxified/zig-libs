@@ -806,8 +806,12 @@ where it was, on a network that may be gone, and a request sent there would wait
 what it has, and is closed; who waits gets a new connection from the new socket, with the addresses looked up anew. An attempt that was
 not up ends at once and its address is tried again from the new socket, with those behind it on the list; what went early there waits
 again. Nothing is said against the address, when it is retired or when it ends (also lost, with a request out: the network under it
-went away), and it does not count as a connection that was of no use. Not done: requests under way on one that stayed still wait for
-`silence_ms` when that network is gone (they cannot be sent again by the client: backlog, repeats). *Two limits.* `quicio` keeps the
+went away), and it does not count as a connection that was of no use. *What it has under way* would wait for `silence_ms` if that
+network is gone, so its server is asked (`connections.left_behind_ms`, 2026-12-30; `quic` `Connection.expectAnswer`, from the engine's
+`stayed`): a PING goes out from the socket it is on, and without any packet of the server within that time (3 s by default; three
+probe timeouts of the connection at the least, so that one lost datagram does not end it) the connection is lost and its requests
+fail, as `ConnectionClosed` or a failed read. A server that answers keeps it, and nothing is asked again. The client does not send
+those requests again (backlog, repeats). *Two limits.* `quicio` keeps the
 socket a worker left for one move only: a second move before a retired connection has ended closes it, and what it still had fails
 with `ConnectionClosed` (backlog). And until it has ended it is one of `connections.max`: with a limit of one, a tunnel that stayed
 holds every new request until it ends, where before the move they shared its connection.
@@ -1310,9 +1314,6 @@ over a kernel's QUIC sockets has to answer these.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
-- **Client: requests under way on a connection that stayed at a move** wait for `silence_ms` when its network is gone
-  (2026-12-30; the connection itself is retired since then). A probe of the old way, with a short time for its answer,
-  would end them sooner. Size: S, most of it in `quic` (a PING whose loss is told).
 - **Client: a second move closes a connection that stayed at the first**, with the requests it still had (2026-12-30):
   `quicio` keeps one socket behind the current one. A worker that kept every socket with a connection on it would let
   them end; so would a client that puts off a move by itself while a retired connection has requests, for a bounded

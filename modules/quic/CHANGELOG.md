@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED** (connection): `Connection.expectAnswer(now, within)`, for an owner that has reason to
+  doubt that the peer is still reached (a client whose machine changed network under a connection that may not
+  move). A PING goes out with the next `transmit`, and if no packet of the peer comes within `within` nanoseconds,
+  three probe timeouts at the least, the connection is over as `Closed.idle_timeout`; any packet answers, and the idle
+  timeout alone holds again. Asked again before an answer, the earlier end stays. Nothing changes for who does not call it.
+
 - **2026-12-30** — **CHANGED** (endpoint): `AddressCheck` has a third member, `retries_per_second` (`u24`, 100,000 by
   default, in the bits that were spare), so the rate of Retry packets can change while endpoints run. **With
   `Config.address_check` the rate is the value's and no longer `Config.retries_per_second`**: who set that beside a shared

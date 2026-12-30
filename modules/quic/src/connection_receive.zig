@@ -182,6 +182,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     c.idle_from = c.now;
     c.asked = false;
     c.alive_at = c.now;
+    c.answer_by = null;
     switch (level) {
         .application => {
             const phase = c.keys.write_phase;

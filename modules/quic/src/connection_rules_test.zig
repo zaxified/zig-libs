@@ -242,6 +242,59 @@ test "conn: the idle timeout is three probe timeouts at least" {
     try testing.expect(c.finished() and c.closed == .idle_timeout);
 }
 
+test "conn: a peer that is asked for an answer and sends none ends the connection at the time given, three probe timeouts at the least" {
+    // Longer than three probe timeouts; shorter; and with no idle timeout at all.
+    const Case = struct { within: u64, idle: bool = true };
+    for ([_]Case{ .{ .within = 5_000 * ms }, .{ .within = 1 }, .{ .within = 5_000 * ms, .idle = false } }) |case| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        if (!case.idle) c.idle_timeout = 0;
+        try testing.expect(c.answer_by == null and !c.ping_owed);
+        c.expectAnswer(d.now, case.within);
+        try testing.expect(c.ping_owed);
+        const until = d.now + @max(case.within, 3 * c.recovery.probeTimeout());
+        try testing.expect(until < c.idle_from + 30_000 * ms and (case.within == 1) == (until < d.now + 5_000 * ms));
+        try testing.expect(c.nextTimeout().? <= until);
+        // The PING leaves and nothing comes back, whatever recovery sends after it.
+        try testing.expectEqual(@as(usize, 1), try d.send(0));
+        d.lose(1);
+        c.handleTimeout(until - 1);
+        try testing.expect(!c.finished());
+        c.handleTimeout(until);
+        try testing.expect(c.finished() and c.closed == .idle_timeout);
+    }
+}
+
+test "conn: a peer that is asked for an answer and sends one keeps the connection, and the idle timeout is all that holds again" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    c.expectAnswer(d.now, 2_000 * ms);
+    const first = c.answer_by.?;
+    try testing.expectEqual(d.now + @max(2_000 * ms, 3 * c.recovery.probeTimeout()), first);
+    // Asked once more for longer: the earlier end stays. For shorter: that one.
+    c.expectAnswer(d.now, 60_000 * ms);
+    try testing.expectEqual(first, c.answer_by.?);
+    c.expectAnswer(d.now, 1);
+    const second = @min(first, d.now + 3 * c.recovery.probeTimeout());
+    try testing.expectEqual(second, c.answer_by.?);
+    // The PING goes, and its acknowledgement comes when the peer's delay for one is over.
+    // That delay is in every probe timeout, so three of them are not over by then.
+    try d.wait(60 * ms);
+    try testing.expect(d.now < second);
+    try testing.expect(c.answer_by == null and !c.ping_owed);
+    c.handleTimeout(first + 1);
+    try testing.expect(!c.isOver());
+    try testing.expectEqual(c.idle_from + 30_000 * ms, c.nextTimeout().?);
+    // Of a connection that is over nothing is asked.
+    c.close(0, "");
+    c.expectAnswer(d.now, 1);
+    try testing.expect(c.answer_by == null);
+}
+
 test "conn: the smaller idle timeout counts, whoever has it" {
     for ([_][2]u32{ .{ 4000, 9000 }, .{ 9000, 4000 }, .{ 0, 4000 }, .{ 4000, 0 } }) |x| {
         var one_ms = plain;

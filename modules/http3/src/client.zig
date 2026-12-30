@@ -107,6 +107,12 @@ pub const Options = struct {
         /// A sign of life after so much silence of the server, also while an answer is under way. It keeps the way open
         /// through a NAT, and tells a server whose octets no longer arrive where the client is now. 0: none.
         keep_alive_ms: u32 = 10_000,
+        /// A connection that could not come along when the client moved (`Moved.stayed`) is where it was, on a network
+        /// that may be gone, with the requests it has under way. Its server is asked for a sign of life at once and has
+        /// so long to give one, or three probe timeouts of the connection if that is more; without one the connection
+        /// counts as lost, and those requests fail then and not after `silence_ms`. A server that answers keeps it,
+        /// and `silence_ms` is all that holds again. 0: nothing is asked.
+        left_behind_ms: u32 = 3_000,
         /// Until the server has shown who it is.
         handshake_ms: u32 = 10_000,
         /// A name with several addresses: how long one of them has to answer before the next is tried beside it
