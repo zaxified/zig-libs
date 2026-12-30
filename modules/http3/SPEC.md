@@ -1309,8 +1309,10 @@ over a kernel's QUIC sockets has to answer these.
   profile: a server of 16 connections with 2 streams each, answers of 64 KiB, 124.5 us of CPU a request). `memcpy`
   is 13 % of a worker's cycles in three places: `mux.Framer.emit` -> `sendData` -> `stage` into the stream's staged
   octets (3.4 %), then `drive` -> `Carrier.write` into `quic`'s send buffer (4.3 %), then `quic`'s copy into the
-  packet (4.4 %; its entry is in `quic`'s backlog). With `inline_handlers` the handler runs on the connection's own
-  thread, so `sendData` could write to the transport at once when nothing is staged before it and leave the first
+  packet (4.4 %; its entry is in `quic`'s backlog, measured alone on 2026-12-30 at 0.9 to 1.4 % and left). Where
+  the caller's dispatcher runs a handler on the connection's own thread (a server for loops with fibers, as that
+  consumer's; never with `serve`'s threads, and `inline_handlers` is false here either way, so the server would have
+  to be told), `sendData` could write to the transport at once when nothing is staged before it and leave the first
   copy out. The shares are a profile's, so upper bounds. No defect and no gap against a reference: speed alone
   decides. Size: M (the order of what is staged and what is written at once, backpressure when the transport takes
   only part).

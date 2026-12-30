@@ -1687,6 +1687,15 @@ not change.
   their sources), so this goes beyond the field; the share is a profile's, so an upper bound. Size: M (a seal that
   takes its plaintext in pieces, for both ciphers and the soft path). Measured with it and NOT asked for: a larger
   chunk pool (the endpoint keeps 64 chunks of 2 KiB; keeping 2,048 gave -1.1 % instructions, inside the noise).
+  **Measured alone 2026-12-30, before any of it was written** (a probe over `aesgcm`'s keyed context, ReleaseFast,
+  one run on a machine that was not quiet, best of 21 rounds of 400,000 packets): 1,300 octets copied into the
+  packet and sealed there against sealed straight from where they lie, which is the cut's best case (one piece, no
+  bookkeeping). AES-128: 303 against 282 ns a packet with the source in a ring of 64 KiB, 310 against 287 with 2 MiB,
+  350 against 326 with 256 MiB; AES-256: 390 against 372, 398 against 377, 439 against 405. So 18 to 34 ns a packet,
+  5 to 8 % of the seal, about 1 to 1.8 us of the 124.5 us an answer of 64 KiB cost in that profile (51 packets):
+  0.9 to 1.4 %. Most of the profile's 4.4 % was the first read of the octets, which the seal would pay instead. On
+  this figure the change is not worth a seal in pieces in three implementations; it stays here in case answers of
+  megabytes become the common case and the figure is measured again there.
 - **A time threshold that adapts** (RFC 9002 §6.1.2 permits it; Google's quiche has one) — the packet threshold
   that rises (2026-12-29) cures overtaking by packets, not by time: with 5 % of the packets up to 60 ms late on a
   100 ms path, 4.1 % of what is sent is still given up though it arrived (4.3 % with the threshold fixed at 3),
