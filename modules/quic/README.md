@@ -147,7 +147,7 @@ c.receive(now, .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = d
 // then always the same four:
 while (c.transmit(now, &buf, 16)) |t| send(t.remote, buf[0..t.len], t.segment_size, t.ecn); // GSO: one size, last shorter
 const deadline = c.nextTimeout(); // call `handleTimeout` then
-while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed, migrated
+while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed, migrated, probed
 while (c.event()) |e| ...         // streams, then `closed`, the last one
 ```
 
@@ -178,6 +178,18 @@ c.migrate(now, new_local_address) catch |err| switch (err) {
 ```
 
 With an `Endpoint`: `e.get(h).?.migrate(now, address)`, then `e.wake(h)`. → [`SPEC.md`](SPEC.md) § Moving by our own will.
+
+A client with two ways at once (a second interface) can ask at the other one first, while everything goes on where it is:
+
+```zig
+try c.probe(now, other_local_address);   // `error.SamePath`: one socket for both, nothing to look at
+// `transmit` gives a datagram with `Transmit.local == other_local_address`: send it from that socket, and give
+// what comes to that socket to `receive` with that local address.
+// `Notice.probed`: `proved`, or nobody answered in three probe timeouts.
+try c.migrate(now, other_local_address); // after `proved`: done in this call, `Notice.migrated` says `proved`
+```
+
+The proof is as old as the answer: before a move long after it, call `probe` again.
 
 ## Datagrams
 

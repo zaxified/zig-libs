@@ -306,6 +306,9 @@ pub const Notice = union(enum) {
     /// connection is back on the path it had before, or, when the server has left it no connection ID
     /// for that one, over (`Closed.path_lost` follows). `local` is the label of that path.
     migrated: struct { local: Address, proved: bool },
+    /// Client: what became of the latest `probe`. `proved`: the server answered at the path labelled `local`, and a
+    /// `migrate` there is done at once. Else nobody answered in three probe timeouts, and nothing is kept of it.
+    probed: struct { local: Address, proved: bool },
 };
 
 pub const Stats = struct {
@@ -489,6 +492,8 @@ pub const Connection = struct {
     /// The others, while there are any.
     side_paths: ?*paths.Side = null,
     validation: paths.Validation = .{},
+    /// Client: `probe`.
+    probing: paths.Probing = .{},
     challenge_key: [16]u8,
     challenges: u32 = 0,
     /// New addresses followed since `moves_from`.
@@ -570,7 +575,7 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, _: u1 = 0 } = .{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, probed: bool = false } = .{},
     /// DATAGRAM payloads that wait to be sent and to be taken.
     datagram_out: datagram.Queue = .{},
     datagram_in: datagram.Queue = .{},
@@ -1192,6 +1197,10 @@ pub const Connection = struct {
             c.notices.migrated = false;
             return .{ .migrated = .{ .local = c.path.local, .proved = c.migration_proved } };
         }
+        if (c.notices.probed) {
+            c.notices.probed = false;
+            return .{ .probed = .{ .local = c.probing.local, .proved = c.probing.proved } };
+        }
         // The next address may be there before the last one was told, and is not proved yet.
         if (c.notices.path_changed and c.path.validated) {
             c.notices.path_changed = false;
@@ -1372,6 +1381,28 @@ pub const Connection = struct {
         // The proof is timed from now, not from the last datagram of a connection that was waiting.
         c.advance(now);
         return paths.migrate(c, local);
+    }
+
+    pub const ProbeError = paths.ProbeError;
+
+    /// Client: asks the server from another local address while everything goes on by the path in use (RFC 9000
+    /// §9.1), for an owner that has the choice between two ways and wants to know that the other one carries before
+    /// it takes it. `local` is a label as for `migrate`, another one than that of the path in use
+    /// (`error.SamePath`). A PATH_CHALLENGE leaves from there in a datagram of its own, of 1200 octets, with a
+    /// connection ID of the server's that no packet went to yet, three times at the most; what the server asks
+    /// there is answered from there. Call `transmit` after it. `Notice.probed` says what came of it: an answer, or
+    /// none within three probe timeouts (3 s at the least). After an error nothing has changed.
+    ///
+    /// One look at a time. The same label while it is asked changes nothing; another label gives up the look before,
+    /// of which nothing more is told; a `migrate` to another label ends it when that move is proved, and one that
+    /// was still asked is told as not proved then. A `migrate` to a label that was proved so is proved at once
+    /// (`Notice.migrated` in the same turn), keeps nothing to go back to, and begins with congestion and round trip
+    /// anew as any move (§9.4); one to a label that is asked and not answered yet is a move like any other, with
+    /// the connection ID of the look and no `Notice.probed`. What was proved is kept until then, with its connection
+    /// ID: it says that the way carried when it was asked, not that it still does.
+    pub fn probe(c: *Connection, now: Instant, local: Address) ProbeError!void {
+        c.advance(now);
+        return paths.probe(c, local);
     }
 
     /// Gives up a `migrate` that is not proved yet: the path before is in use again, at once and without a

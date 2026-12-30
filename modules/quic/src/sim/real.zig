@@ -339,7 +339,7 @@ pub const Subject = struct {
             .new_token => |t| return .{ .new_token = t },
             .path_changed => |a| return .{ .path_changed = a },
             // The simulation's story does not send datagrams, and its clients are moved by a NAT only.
-            .datagram_room, .migrated => {},
+            .datagram_room, .migrated, .probed => {},
         };
         return switch (s.c.event() orelse return null) {
             .early_data_rejected => .early_data_rejected,

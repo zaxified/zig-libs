@@ -244,7 +244,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
         acked = acked or f == .ack;
         // §8.2.2: the answer goes where the question came, which for a client on the move may be the path it left.
         // Looked up for this frame: one before it may have ended that path.
-        if (f == .path_challenge) if (local) |l| if (paths.older(c, l, used)) |old| {
+        if (f == .path_challenge) if (local) |l| if (paths.beside(c, l, used)) |old| {
             old.answer = f.path_challenge;
             continue;
         };
@@ -266,7 +266,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
         paths.elsewhere(c, d, moves, used, question);
     } else if (used) |seq| if (largest == null or o.pn > largest.?) {
         // What still comes on a path a client has left says nothing about the one it is on.
-        if (local == null or paths.older(c, local.?, used) == null) c.path.ours = seq;
+        if (local == null or paths.beside(c, local.?, used) == null) c.path.ours = seq;
     };
     c.glitches(c.streams.takeTinyFragments());
     // RFC 9001 §4.1.2: for a server the end of the handshake is the confirmation as well.

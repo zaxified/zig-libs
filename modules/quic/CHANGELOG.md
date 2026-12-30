@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **ADDED** (connection): `Connection.probe(now, local)`, for a client that has two ways at once and
+  wants to know that the other one carries before it moves there (RFC 9000 §9.1). A PATH_CHALLENGE leaves from `local`
+  in a datagram of its own, under a connection ID of the server's that no packet went to, three times at the most,
+  while the path in use goes on untouched; the new `Notice.probed` says whether the server answered (`proved`) or
+  nobody did in three probe timeouts. A `migrate` to a label that was proved so is proved in the call and keeps no path
+  to go back to; one to a label that is still asked is a move as before, with the look's connection ID. New
+  `Connection.ProbeError` (`MigrateError` and `SamePath`). **A `switch` over `Notice` needs an arm for `probed`**; it
+  comes only to who calls `probe`. `migrate` without `probe` is unchanged.
+
 - **2026-12-30** — **ADDED** (connection): `Connection.expectAnswer(now, within)`, for an owner that has reason to
   doubt that the peer is still reached (a client whose machine changed network under a connection that may not
   move). A PING goes out with the next `transmit`, and if no packet of the peer comes within `within` nanoseconds,

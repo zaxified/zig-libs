@@ -43,7 +43,7 @@ the project's public reputation, not read or measured.
 | server follows a client's new address, probes and validates it (`connection.zig:271`) | done |
 | DATAGRAM (RFC 9221) — off by default in ngtcp2, quiche, quic-go; on in quinn *(verified)* | done, off by default (`datagram.zig`; section "Datagrams") |
 | qlog — off unless a sink is given: ngtcp2 `qlog_write`, quinn `qlog_sink`, quiche feature, quic-go `Tracer`; curl reads `QLOGDIR` *(verified)* | done, off unless a sink is given (`qlog.zig`); not recorded: Retry, Version Negotiation, dropped packets, key updates, path events |
-| the client moves by its own will: ngtcp2 `initiate_migration`, quinn `Endpoint::rebind`, quic-go `AddPath` | done: `Connection.migrate`, at once and back if the proof fails (section "Moving by our own will"). Not: probing a path before taking it |
+| the client moves by its own will: ngtcp2 `initiate_migration`, quinn `Endpoint::rebind`, quic-go `AddPath` | done: `Connection.migrate`, at once and back if the proof fails (section "Moving by our own will"); `Connection.probe` asks at another local address first, as quic-go's `Probe` does, and a `migrate` there is proved at once |
 | statistics of a live connection: ngtcp2 `get_conn_info` (`ngtcp2_conn_info`), quinn `PathStats`, quic-go `ConnectionStats` | done: `Connection.info` — latest, minimum and smoothed RTT and variance in ns (null before the first sample), window, octets in flight, slow-start threshold, datagram size, the counters of `Stats`. Not counted: octets lost, congestion events |
 | key log (`SSLKEYLOGFILE`, RFC 9850), so that a capture can be decrypted: quinn (rustls `KeyLog`) and quic-go (`KeyLogWriter`) have it on both sides *(inferred from their TLS libraries)* | done, off unless set. Server: `tlsserver.Config.key_log`, reached through `Config.tls`. Client: `Config.client_key_log`, the same type: early, handshake and first application secrets, each once, as its keys are installed. A client does not log `EXPORTER_SECRET` (`tlsclient.QuicClient` has no call that gives it); packets are decrypted without it |
 | connection IDs of the caller's format, for a load balancer that routes by them (QUIC-LB): ngtcp2 `get_new_connection_id`, quinn `ConnectionIdGenerator`, quic-go `ConnectionIDGenerator` | done: `endpoint.Config.cid_generator` (section "Connection IDs of the caller"); the layout and its encryption are the caller's |
@@ -882,8 +882,7 @@ not be: a wrong guess costs a glitch and says nothing.
 
 **A stateless reset** counts from the address in use and from the one before.
 
-Not here: `preferred_address` (its connection ID is kept as number 1), probing a path before taking it, and using two
-paths at once.
+Not here: `preferred_address` (its connection ID is kept as number 1), and using two paths at once.
 
 ### Moving by our own will
 
@@ -911,6 +910,32 @@ it follows as it follows a NAT, sees its new connection ID in use and answers wi
 **What a driver with sockets has to do** (none does it yet): open the new socket, call `migrate` on each connection, `wake`,
 send from the new socket, and keep the old one until `.migrated`: back to it when not proved, else close it. An endpoint finds
 its connections by their connection IDs, so nothing else changes there.
+
+**Looking first:** `Connection.probe(local)`, client only (RFC 9000 §9.1), for an owner that has two ways at once (a second
+interface, a tunnel beside the direct way) and wants to know that the other one carries before anything depends on it. The
+path in use is not touched: no window, round trip or connection ID of it changes, and the server stays where it is, because
+what it gets from the other address holds probing frames only (§9.3).
+
+| | |
+|---|---|
+| Refused | As `migrate`, and `error.SamePath` for the label of the path in use: a socket on a wildcard has one way, and nothing to look at |
+| What goes out | PATH_CHALLENGE alone in a datagram of 1200 octets from `local` (`Transmit.local`), under a connection ID of the server's that no packet went to (§9.5); again after one probe timeout and after two more, three in all |
+| Answered | `Notice.probed`, `proved` true, on the first answer to a datagram of full size (§8.2.1), by whichever path it comes. The label keeps its connection ID and its proof; no timer runs for it |
+| No answer in 3 probe timeouts (3 s at least) | `Notice.probed`, `proved` false; the connection ID is given up (RETIRE_CONNECTION_ID), nothing else changes |
+| `migrate` to a label that was proved | Proved in the call: `Notice.migrated` with `proved` true, no question, no path to go back to. Window, round trip and datagram size begin anew as in any move (§9.4) |
+| `migrate` to a label that is still asked | A move like any other, with the connection ID of the look (the same ID never leaves from two addresses); no `Notice.probed` |
+| `probe` again | The same label while it is asked: nothing changes. The same label after its proof: asked anew, same connection ID. Another label: the look before is given up, and only the new one has an outcome |
+| A `migrate` to another label that is proved | Ends the look, as it ends everything about other addresses; one that was still asked is told as not proved |
+| The server retires the look's connection ID | It gets the next unused one, at once or when the `migrate` there is called; until there is one, that `migrate` is `error.NoConnectionId`. The proof stays: it is of the way, not of the ID |
+| A question of the server at that label | Answered from there (§8.2.2), and it says nothing about the path in use |
+| Late answers | Those to the two looks that were over last are no noise; an answer to anything older costs a glitch, as any answer nobody asked for |
+
+**What the proof is worth.** It says that the server answered there when it was asked. A `migrate` much later trusts it all
+the same and keeps no way back, so an owner that waits long asks again first (the same label, the same connection ID). quic-go
+has the same rule: `Switch` takes a path whose `Probe` succeeded, whenever that was.
+
+Tested in `connection_paths_test.zig` ("probe: …", over a network that routes by the local address and notes which connection
+ID left from where) and as a step of the fuzz harness, where the question leaves by the one way the harness has.
 
 ### The size of datagrams
 
@@ -1618,7 +1643,7 @@ not change.
 
 - **Never:** a list of ACK ranges or any other allocation in a parser.
 - **Not now:** ACK_FREQUENCY (a draft).
-- **Not now:** `preferred_address`, probing a path before a client takes it, more than one path in use.
+- **Not now:** `preferred_address`, more than one path in use.
 
 ## Open
 
@@ -1659,7 +1684,9 @@ not change.
   is to save is at most 0.5 % of the octets where the threshold helps, and where it does not, recovery does not
   see the packets that would have to be taken out. Not worth its state before the time threshold adapts; over real
   connections `Stats.packets_lost_spurious` against `Stats.packets_lost` says how often it happens.
-- **Paths**: probing a new path before a client takes it (quic-go `AddPath`/`Probe`/`Switch`); `preferred_address`.
+- **Paths**: `preferred_address`. A look (`Connection.probe`) that outlives a move to another label (today that move ends
+  it), and more than one look at a time: both wait for an owner with more than two ways. No driver calls `probe` yet:
+  `quicio`'s `Worker.move` and the `http3` client move at once, because their case is a network that is gone.
 - **A client's probes with Handshake packets, padded to 1200 octets** until an ACK of one or HANDSHAKE_DONE says that its server believes its address. Tried on the 7 KB handshakes with two hosts
   (→ *Paths*): 0 instead of 1 of 1400 fail with 10 % loss, 6 instead of 8 with 20 %, and with a change of host after 25 or 40 ms and no loss it takes 248 ms instead of 1010. It cures too little of
   the losses to be worth two large datagrams a probe for every client. What is left was not traced; look at the back-off of both ends first.
