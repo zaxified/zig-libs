@@ -216,13 +216,13 @@ const App = struct {
         a.unsettled = 0;
     }
 
-    /// In a callback of the worker: it is on its one thread. Where it is not, the contract of `serve.attach` and
-    /// `turn` is broken; nothing is unsafe then, and what `max_memory` counts is no longer the worker's whole sum
-    /// at every look.
+    /// In a callback of the worker, before its first connection counts: this thread is the one that counts for
+    /// itself, for life. A later callback on another thread is against the contract of `serve.attach` and `turn`.
+    /// Nothing is unsafe then: that thread counts as any other and settles nothing, and what `max_memory` counts is
+    /// no longer the worker's whole sum at every look. It is not asserted: in an optimized build an assertion is a
+    /// promise to the compiler, and with it the question `settle` asks of the thread could be taken as answered.
     fn onOwner(a: *App) void {
-        if (!a.counts) return;
-        const here = std.Thread.getCurrentId();
-        if (a.owner) |owner| std.debug.assert(owner == here) else a.owner = here;
+        if (a.counts and a.owner == null) a.owner = std.Thread.getCurrentId();
     }
 
     pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
@@ -305,7 +305,6 @@ const App = struct {
 
     pub fn drive(a: *App, conn: *Conn, c: *Connection, now: quic.Instant) quicio.Turn {
         const h3 = &conn.*.h3;
-        a.onOwner();
         defer a.settle();
         if (conn.*.unproved and !c.isOver()) if (c.provedAddress()) |address| {
             conn.*.unproved = false;
@@ -774,10 +773,11 @@ test "the owner's thread counts for itself: the connection's number at once, the
     try t.expectEqual(@as(usize, 5), a.shared.octets.load(.monotonic));
     try t.expectEqual(@as(usize, 0), x.own.load());
 
-    // A thread that is not the owner settles nothing, whatever calls it.
+    // A thread that is not the owner settles nothing, whatever calls it, and does not become the owner.
     a.unsettled = 7;
     const Stranger = struct {
         fn settle(app: *App) void {
+            app.onOwner();
             app.settle();
         }
     };
@@ -785,6 +785,7 @@ test "the owner's thread counts for itself: the connection's number at once, the
     stranger.join();
     try t.expectEqual(@as(usize, 7), a.unsettled);
     try t.expectEqual(@as(usize, 5), a.shared.octets.load(.monotonic));
+    try t.expectEqual(@as(?std.Thread.Id, std.Thread.getCurrentId()), a.owner);
 }
 
 test "the owner and other threads count through one allocator at once, and nothing is lost or seen below zero" {
