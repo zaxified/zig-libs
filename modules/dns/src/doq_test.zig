@@ -685,19 +685,42 @@ test "DoQ: a connection that idles out under a query is Timeout, long before the
     defer threaded.deinit();
     const io = threaded.io();
 
-    // The second: no deadline at all, so QUIC's own timers are the only bound.
-    for ([_]u32{ 5000, 0 }) |timeout_ms| {
+    // The second: no deadline at all, so QUIC's own timers are the only bound. The third: the query has not left
+    // yet, it waits for a stream the server never grants.
+    const Case = struct { mode: Stub.Mode = .silent, timeout_ms: u32, queries: u32 = 1 };
+    for ([_]Case{ .{ .timeout_ms = 5000 }, .{ .timeout_ms = 0 }, .{ .mode = .no_streams, .timeout_ms = 5000, .queries = 0 } }) |case| {
         var rig: Rig = undefined;
-        try rig.init(io, .{ .mode = .silent, .timeout_ms = timeout_ms });
+        try rig.init(io, .{ .mode = case.mode, .timeout_ms = case.timeout_ms });
         defer rig.deinit(io);
         rig.stub.idle_ms = 150;
         try rig.start(io);
         const t0 = Clock.Timestamp.now(io, .awake);
         try testing.expectError(error.Timeout, rig.r.query("example.com", .a));
         try testing.expect(elapsedMs(io, t0) < 3000);
-        try testing.expectEqual(@as(u32, 1), rig.stub.queries.load(.acquire));
+        try testing.expectEqual(case.queries, rig.stub.queries.load(.acquire));
         try rig.expectServerSound(io);
     }
+
+    // A connection of one's own that idled out before its first query: the query finds that out before it sends
+    // anything, and says which end it was.
+    var rig: Rig = undefined;
+    try rig.init(io, .{});
+    defer rig.deinit(io);
+    rig.stub.idle_ms = 150;
+    try rig.start(io);
+    const c = try doq.Conn.connect(testing.allocator, io, .{
+        .remote = .{ .ip4 = .loopback(rig.stub.sock.address.ip4.port) },
+        .name = "localhost",
+        .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = io, .lock = &rig.r.dot_ca.lock, .bundle = &rig.r.dot_ca.bundle } },
+        .anchors = &rig.anchor,
+    }, null);
+    defer c.close();
+    try io.sleep(.fromMilliseconds(400), .awake);
+    var packet: [64]u8 = undefined;
+    const q = try message.encodeQuery(&packet, "example.com", .a, .{ .id = 0x55 });
+    try testing.expectError(error.Timeout, c.roundTrip(testing.allocator, q, null));
+    try testing.expectEqual(@as(u32, 0), rig.stub.queries.load(.acquire));
+    try rig.expectServerSound(io);
 }
 
 test "DoQ: a server that grants no stream costs the attempt's time, and answers from another port are nobody's" {
@@ -908,6 +931,20 @@ test "DoQ: a cancel is the caller's: at the bind, at the look whether a kept con
     const Bind = testkit.cancel.At("netBindIp");
     try Bind.arrivesAt(0, true, Body.bind, .{Bind.io()});
 
+    // With `doq_resumption` a socket is connected to ask which local address reaches the server. A cancel that
+    // arrives there is not lost with the answer: the handshake that follows ends with it.
+    {
+        const Connect = testkit.cancel.At("netConnectIp");
+        var rig: Rig = undefined;
+        try rig.init(testing.io, .{ .resumption = true });
+        defer rig.deinit(testing.io);
+        try rig.start(testing.io);
+        rig.r.io = Connect.io();
+        defer rig.r.io = testing.io;
+        try Connect.arrivesAt(0, true, Body.alive, .{&rig});
+        try testing.expectEqual(@as(u32, 0), rig.stub.queries.load(.acquire));
+    }
+
     const Receive = testkit.cancel.At("batchAwaitConcurrent");
     const Send = testkit.cancel.At("operate");
     inline for (.{ .{ Receive, Body.alive }, .{ Send, Body.lastWords } }) |case| {
@@ -1064,9 +1101,24 @@ test "DoQ: tls_anchors are all a strict query trusts with tls_system_roots off: 
         .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = io, .lock = &rig.r.dot_ca.lock, .bundle = &rig.r.dot_ca.bundle } },
         .anchors = &many,
     }, null));
+    // Without a name nothing is verified: the anchors are not looked at, however many, and nothing is noted
+    // of the server in sessions that were given all the same.
+    const sessions = try testing.allocator.create(doq.Sessions);
+    defer testing.allocator.destroy(sessions);
+    sessions.init(io);
+    defer sessions.deinit();
+    const unverified = try doq.Conn.connect(testing.allocator, io, .{
+        .remote = .{ .ip4 = .loopback(rig.stub.sock.address.ip4.port) },
+        .name = null,
+        .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = io, .lock = &rig.r.dot_ca.lock, .bundle = &rig.r.dot_ca.bundle } },
+        .anchors = &many,
+        .sessions = sessions,
+    }, null);
+    unverified.close();
+    for (sessions.ways) |way| try testing.expect(way == null);
+    try expectSoon(io, &rig.stub.conns, 3);
 
     try testing.expectEqual(@as(u32, 2), rig.stub.queries.load(.acquire));
-    try testing.expectEqual(@as(u32, 2), rig.stub.conns.load(.acquire));
     try testing.expect(!rig.r.dot_ca.scanned);
     try rig.expectNoPlainDns(io);
     try rig.expectServerSound(io);

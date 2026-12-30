@@ -129,9 +129,16 @@ pub const Sessions = struct {
             s.ways_next = (s.ways_next + 1) % capacity;
             return;
         };
-        const same = if (way.local) |*a| (if (local) |*b| a.eql(b) else false) else false;
-        if (!same) _ = s.cache.dropKind(.quic, name);
+        if (!sameLocal(way.local, local)) _ = s.cache.dropKind(.quic, name);
         way.local = local;
+    }
+
+    /// Two looks at the local address saw the same one. An address that could not be told is like no other,
+    /// itself included.
+    fn sameLocal(was: ?net.IpAddress, now: ?net.IpAddress) bool {
+        const a = was orelse return false;
+        const b = now orelse return false;
+        return a.eql(&b);
     }
 };
 
@@ -603,6 +610,13 @@ test "Sessions: a session stays while its server is reached from the address it 
     // Where no local address can be told (no loopback in a sandbox), nothing here can be either.
     const here = localFor(io, &remotes[0]) orelse return error.SkipZigTest;
     try testing.expectEqual(@as(u16, 0), here.getPort());
+
+    const there: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 0 } };
+    try testing.expect(Sessions.sameLocal(here, here));
+    try testing.expect(!Sessions.sameLocal(here, there));
+    try testing.expect(!Sessions.sameLocal(here, null));
+    try testing.expect(!Sessions.sameLocal(null, here));
+    try testing.expect(!Sessions.sameLocal(null, null));
 
     const Held = struct {
         fn hold(x: *Sessions, name: []const u8) void {
