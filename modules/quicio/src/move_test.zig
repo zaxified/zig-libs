@@ -41,6 +41,9 @@ const Mover = struct {
     close_first: bool = false,
     /// The address of the current socket, after the move.
     here: quic.Address = undefined,
+    /// Descriptors of the process, counted on the worker's thread before it does anything more: a socket that goes
+    /// when a proof arrives is still there then, however fast the proof is.
+    open: usize = 0,
     done: std.atomic.Value(u32) = .init(0),
 
     fn run(t: *Group.Task, w: *Group.Worker) void {
@@ -56,6 +59,7 @@ const Mover = struct {
             if (c.peer_no_migration) c.close(0, "");
         };
         if (m.to) |to| m.moved = w.move(to);
+        m.open = app.descriptors();
         m.two = w.prior != null;
         m.left = w.left_n;
         const here = w.socket.address();
@@ -279,7 +283,7 @@ test "a server that said disable_active_migration: the connection stays, and its
     try testing.expect(m.two);
     try testing.expectEqual(@as(u32, 1), m.bound);
     // The new socket and the epoll instance.
-    try testing.expectEqual(open + 2, app.descriptors());
+    try testing.expectEqual(open + 2, m.open);
     try end(p, &job);
     try app.quiet(&p.client);
     // The connection is closing for a while yet, and the socket stays as long.
@@ -510,7 +514,7 @@ test "kept sockets: a connection that may not move goes on at its socket through
     try testing.expectEqual(@as(?root.StayError, error.Disabled), job.stayed);
     try testing.expectEqual(@as(u8, 1), m.left);
     // Three sockets and the epoll instance, where there was one socket.
-    try testing.expectEqual(open + 3, app.descriptors());
+    try testing.expectEqual(open + 3, m.open);
     try p.wait(&second, proofSeen);
     job.stayed = null;
     m = .{ .to = .{ .address = ip4(4) } };
