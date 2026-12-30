@@ -1372,3 +1372,103 @@ test "sweep: options of a loop-driven server with any values, and its calls in a
     try testing.expect(started > 20);
     try testing.expect(refused > 20);
 }
+
+/// A loop of one worker whose handlers run on the loop's own thread, as its fibers would: a task that was handed over
+/// runs when the worker's turn is over. A handler stands still by calling `inside`, where the loop goes on for a turn
+/// while the handler has not returned.
+const OwnThread = struct {
+    s: *serve.Server,
+    queued: [4]mux.Task = undefined,
+    n: usize = 0,
+    /// What `inside` found: what the thread had counted for itself, what was left of that after a turn, and by how
+    /// much the worker's figure grew.
+    pending: isize = 0,
+    left: usize = 1,
+    grew: i64 = 0,
+    stood: u32 = 0,
+
+    fn dispatcher(x: *OwnThread) mux.Dispatcher {
+        return .{ .ctx = x, .spawn = spawn };
+    }
+
+    fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
+        const x: *OwnThread = @ptrCast(@alignCast(ctx.?));
+        if (x.n == x.queued.len) return false;
+        x.queued[x.n] = task;
+        x.n += 1;
+        return true;
+    }
+
+    /// One turn of the worker, then the handlers it handed over. False: the worker has left.
+    fn round(x: *OwnThread) bool {
+        const turn = x.s.turn(0);
+        while (x.n != 0) {
+            x.n -= 1;
+            const task = x.queued[x.n];
+            task.func(task.ctx);
+        }
+        switch (turn) {
+            .left => return false,
+            .again => {},
+            .wait => io.sleep(.fromMilliseconds(1), .awake) catch {},
+        }
+        return true;
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const x: *OwnThread = @ptrCast(@alignCast(req.context.?));
+        if (std.mem.eql(u8, req.path, "/hold")) x.inside();
+        try rw.writeAll("held");
+    }
+
+    fn inside(x: *OwnThread) void {
+        // This is the worker's thread, so what is the worker's alone may be read here.
+        const a = &x.s.engine.user.apps[0];
+        x.pending = @bitCast(a.unsettled);
+        const before = x.s.stats().transport.memory_held;
+        // Nothing has woken the connection: the handler has staged nothing yet.
+        _ = x.s.turn(0);
+        x.left = a.unsettled;
+        x.grew = @as(i64, @intCast(x.s.stats().transport.memory_held)) - @as(i64, @intCast(before));
+        x.stood += 1;
+    }
+};
+
+test "max_memory with a loop: what a handler on the loop's own thread took since the last turn is in the worker's sum at the next" {
+    var s: serve.Server = undefined;
+    var x: OwnThread = .{ .s = &s };
+    var o = h.plain(OwnThread.handler, &x);
+    o.driver = .loops;
+    o.workers = 1;
+    o.connections.max_memory = 64 << 20;
+    s.init(testing.allocator, io, o) catch |err| return switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
+        else => err,
+    };
+    // Where the engine asserts that every octet it counted was counted back: the stop below finds the connection open.
+    defer s.deinit();
+    try s.attach(0, .{ .dispatcher = x.dispatcher() });
+    var client: Client = undefined;
+    try client.init(o.address);
+    defer client.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hold") }};
+    var v: Visit = .{ .client = &client, .remote = s.address(), .calls = &calls };
+    defer v.deinit();
+    try client.send(&v);
+    const began = s.now();
+    while (!v.over()) {
+        try testing.expect(x.round());
+        if (s.now() - began > 20 * seconds) return error.Stuck;
+    }
+    try testing.expectEqualStrings("held", calls[0].body.items);
+    try testing.expectEqual(@as(u32, 1), x.stood);
+    // The writer and the buffers of a request, taken when its handler began: outside every turn.
+    try testing.expect(x.pending > 4096);
+    // The turn inside the handler added them before the endpoint weighed, and no callback of the connection did it:
+    // the figure of that turn has them, but for what the connection itself gave back meanwhile.
+    try testing.expectEqual(@as(usize, 0), x.left);
+    try testing.expect(x.grew + 4096 >= x.pending);
+
+    s.stop(.{ .grace_ns = 0 });
+    while (x.round()) if (s.now() - began > 40 * seconds) return error.Stuck;
+}
