@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-11-01 (160,000 runs clean, CT25519_FUZZ, 8 jobs × 20,000, every reach label hit) · ct 2026-09-29 (ctgrind) · panic 2026-10-30 (sweep + blind review: nothing to fix (fixed-size inputs, mulMulti already a checked panic); stack minimum in Backlog)
 
-**Performance:** ref 0.33–0.63× libsodium 1.0.18 · fastest 0.71× OpenSSL 3.5.5 (measured 2026-12-04)
+**Performance:** ref 0.29–0.63× libsodium 1.0.18 · fastest 0.71× OpenSSL 3.5.5 (measured 2026-12-30)
 
 **Known defects:** none recorded
 
@@ -843,7 +843,11 @@ the 4×64 comb is compiled (an LLVM x86-64 build with BMI2 and the comb, `ct2551
 `bench-tls13` against aws-lc-rs 1.18.0: `gen_x25519` 0.607 in one run (was 0.685); the `srv_x25519` runs were too
 noisy to quote. The host was busy with another session's test runs during the after-measurements (per-side spread up to 8 %
 on the `x25519_pub` runs and far over the tool's 5 % bound on the `bench-tls13` runs), so the card's Performance line
-is not changed: it waits for a run in the shield (Backlog).
+was left as it was that day.
+
+**In the shield, 2026-12-30** (`bench-ct25519` alone on a fenced core, two sittings, three rounds each, spread at most
+1.7 %): `x25519_pub` **0.294–0.295× libsodium**, `x25519` 0.630–0.631 (0.706× OpenSSL 3.5.5), `ed_base` 0.612–0.613,
+`rist_base` 0.611–0.612. The card's Performance line carries these. `bench-tls13` was not run again.
 
 ## Performance — `bench-ct25519`
 
@@ -899,8 +903,6 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 - **The stack probes on arm64 in ReleaseSmall**: owed to a native arm64 runner. The probe leaves the caller's frame out
   by its measured length since 2026-12-29 (before, a fixed 160 octets were tried and arm64 needed 276); not run there
   since. Size: S.
-- **The card's Performance line after § P15**: `x25519_pub` moved from 0.33 to about 0.30× libsodium; the line keeps the
-  2026-12-04 figures until `bench-ct25519` runs in the shield on a quiet host. Size: S.
 - **A divstep inversion in place of the Fermat chain on the 4×64 field** (2026-12-30, § P15's measurements): s2n-bignum's
   `bignum_inv_p25519` (MIT-0, verified, the inverse inside § P12's ladder) took 1.95 µs in a scratch harness, where the
   265-operation chain here is about 2.7 µs (derived from § P10's 36 cycles an operation, not timed alone). It would save
