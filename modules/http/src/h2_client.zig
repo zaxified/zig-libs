@@ -466,6 +466,9 @@ pub const Session = struct {
     /// moves (`away_ms`): a peer that takes an octet now and then would hold a
     /// canceled task for ever.
     away_max_ms: u32 = 10_000,
+    /// How long `readRest` takes at the most, in ms, the wait for another
+    /// task that reads included.
+    rest_ms: u32 = 100,
     /// The write that failed last was one of `writeAway`: a cancelation in it is
     /// the one of its clock, not of a caller.
     clock_ended: bool = false,
@@ -731,7 +734,7 @@ pub const Session = struct {
         if (body.len != 0) s.sendData(sid, body, true) catch |err| {
             // The answer came ahead of the body's end, and that is why no more
             // of it is taken: it counts, not the send.
-            if ((err == error.StreamReset or err == error.ConnectionClosed or err == error.WriteFailed) and s.isAnswered(sid)) return sid;
+            if (s.answeredAhead(sid, err)) return sid;
             if (options.written) |w| w.* = !s.unseen(sid, err);
             // It may let others go on, with a reset of their own.
             const code = s.last_reset_code;
@@ -746,6 +749,13 @@ pub const Session = struct {
     pub fn isAnswered(s: *const Session, sid: u31) bool {
         const p = s.streams.getPtr(sid) orelse return false;
         return p.headers != null and !p.malformed;
+    }
+
+    /// Whether a send for `sid` that failed with `err` is no loss: the server
+    /// answered before it had all of the request, and stopped taking it (a
+    /// reset, or the connection closed). `awaitHead` has that answer.
+    fn answeredAhead(s: *const Session, sid: u31, err: Error) bool {
+        return (err == error.StreamReset or err == error.ConnectionClosed or err == error.WriteFailed) and s.isAnswered(sid);
     }
 
     /// Whether the server did nothing with the request on `sid`, which failed
@@ -908,6 +918,10 @@ pub const Session = struct {
         });
         s.own += s.wire.items.len - staged;
         (if (options.wait_sent and s.sync != null) s.awaitSent(sid) else s.flushWire()) catch |err| {
+            // The head left on an earlier turn, and the task went on to send
+            // what others staged: that write failed because the server has
+            // answered and closed. The answer counts, as after a body.
+            if (s.answeredAhead(sid, err)) return sid;
             if (options.written) |w| w.* = !s.unseen(sid, err);
             return s.giveUp(sid, err); // nobody has its id
         };
@@ -1072,8 +1086,6 @@ pub const Session = struct {
     /// that it sees something also where `Sync.unsent` knows nothing.
     const away_look_ms = 100;
     const away_piece = 16 * 1024;
-    /// How long `readRest` takes at the most.
-    const rest_ms = 100;
 
     /// How much may be staged for a send before those who have DATA, or a new
     /// stream, wait for the sender.
@@ -1318,16 +1330,25 @@ pub const Session = struct {
 
     /// After a write that failed, before the session does: a server that answers
     /// before it has the whole request and closes makes the write fail, and its
-    /// answer is in the transport still, which nobody reads after this. Not when
-    /// another task reads: that one has it. Not without `read_canceled`: a read
+    /// answer is in the transport still, which nobody reads after this. When
+    /// another task reads, that one has it and is waited for (`awaitReader`).
+    /// Not without `read_canceled`: a read
     /// that no cancelation ends would hold this task. Not for long, since what is
     /// not here yet will not come, and no place to be canceled in, as `writeAway`.
     fn readRest(s: *Session) void {
         const sy = s.sync.?;
-        if (s.broken != null or sy.reading or sy.own_reader or sy.read_canceled == null) return;
+        if (s.broken != null) return;
+        // One clock for the wait and for the read after it.
+        const until: std.Io.Clock.Timestamp = .fromNow(sy.io, .{ .raw = .fromMilliseconds(s.rest_ms), .clock = .awake });
+        if (sy.reading or sy.own_reader) {
+            s.awaitReader(until);
+            // A reader that left without the end of the transport: the rest
+            // is read here, as with no reader.
+            if (s.broken != null or sy.reading or sy.own_reader) return;
+        }
+        if (sy.read_canceled == null) return;
         const was = sy.io.swapCancelProtection(.blocked);
         defer _ = sy.io.swapCancelProtection(was);
-        const until: std.Io.Clock.Timestamp = .fromNow(sy.io, .{ .raw = .fromMilliseconds(rest_ms), .clock = .awake });
         sy.reading = true;
         defer sy.reading = false;
         while (until.durationFromNow(sy.io).raw.nanoseconds > 0) {
@@ -1340,6 +1361,38 @@ pub const Session = struct {
         // If it was canceled, then by the clock.
         const h = sy.read_canceled.?;
         _ = h.func(h.ctx);
+    }
+
+    /// `readRest` when another task reads: the answer that made the write fail
+    /// is with that task, or on its way to it, and the call that wrote would
+    /// be told of a loss before it is folded (a PUT went out again then, a
+    /// POST was `error.RequestLost`). So the writer waits until the reader has
+    /// come to the end of the transport, which breaks the session, and
+    /// until `until` at the most (`rest_ms`): a reader that stands in a read
+    /// with nothing to come is then ended by the caller (`endSending`).
+    ///
+    /// Who waits for whom: this task still has the turn (`Sync.sending`), so a
+    /// reader that has answers or credit leaves them staged and reads on; one
+    /// that waits for the turn's end first (`flushMore`) does so for
+    /// `relief_ms`, less than this wait. Nobody waits for this task without a
+    /// clock. It counts among those at `progress` (`Sync.following`), where
+    /// nobody relies on it: only the task that has the turn asks who follows,
+    /// and that is this one.
+    fn awaitReader(s: *Session, until: std.Io.Clock.Timestamp) void {
+        const sy = s.sync.?;
+        const was = sy.io.swapCancelProtection(.blocked);
+        defer _ = sy.io.swapCancelProtection(was);
+        sy.following += 1;
+        defer sy.following -= 1;
+        while (s.broken == null and (sy.reading or sy.own_reader)) {
+            sy.progress.waitTimeout(sy.io, &sy.mutex, .{ .deadline = until }) catch {};
+            if (until.durationFromNow(sy.io).raw.nanoseconds <= 0) {
+                // A wait whose time is over may have taken a wake-up along
+                // that was meant for another one (`flushMore`).
+                sy.progress.broadcast(sy.io);
+                return;
+            }
+        }
     }
 
     fn readBy(s: *Session, until: std.Io.Clock.Timestamp) bool {
@@ -1596,6 +1649,37 @@ pub const Session = struct {
             // Nobody else reads: who waits would wait for ever.
             if (own and s.broken == null) s.latch(error.ConnectionClosed);
             return err;
+        };
+    }
+
+    /// Whether a shared session carries nothing and nobody reads or writes it:
+    /// its owner may look at the transport itself then (`lost`, `pollFor`),
+    /// before the next request goes to it. **Caller holds the lock.**
+    pub fn isQuiet(s: *const Session) bool {
+        const sy = s.sync orelse return false;
+        return s.broken == null and s.goaway == null and s.streams.count() == 0 and
+            !sy.reading and !sy.own_reader and !sy.sending and sy.waiting == 0 and sy.following == 0;
+    }
+
+    /// The owner of the transport found it closed while the session was quiet
+    /// (`isQuiet`): no request is sent to it any more. Without it the next
+    /// request would be the one to find out, and one that may not be repeated
+    /// would be lost. **Caller holds the lock.**
+    pub fn lost(s: *Session) void {
+        s.latch(error.ConnectionClosed);
+    }
+
+    /// `poll` that gives up after `ms` when nothing whole has arrived: for an
+    /// owner that saw octets on the transport of a quiet session (`isQuiet`).
+    /// A GOAWAY among them is known when this returns, and so is the end of
+    /// the connection. A shared session whose reads have a clock
+    /// (`Sync.read_arm`); another one waits as `poll` does. **Caller holds the
+    /// lock.**
+    pub fn pollFor(s: *Session, ms: u32) error{Canceled}!void {
+        const sy = s.sync orelse return;
+        // Whatever else it failed with is latched, for whoever asks next.
+        s.pumpUntil(.fromNow(sy.io, .{ .raw = .fromMilliseconds(ms), .clock = .awake })) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
         };
     }
 
@@ -5689,6 +5773,116 @@ test "h2 client: a stream whose head will not come is forgotten" {
         try testing.expectError(want, d.s.awaitHead(sid));
         try testing.expect(!d.s.streams.contains(sid));
     }
+}
+
+test "h2 client: a request without a body that was answered while its task sent for others is answered, not lost" {
+    // Whether the call sees its head off itself, or waits for the turn that
+    // carries it (`wait_sent`).
+    for ([_]bool{ false, true }) |waits| {
+        errdefer std.debug.print("wait_sent {}\n", .{waits});
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        d.tap.writes = 0;
+        d.tap.hook = struct {
+            fn hook(t: *Tap) void {
+                switch (t.writes) {
+                    // The head is on its way. Something of another call is
+                    // staged meanwhile, and this task is the one to send it.
+                    0 => t.s.credit += 1,
+                    // The server took the head, answered and closed: this write
+                    // fails, and another call has read the answer by then.
+                    1 => {
+                        answer(t) catch @panic("the scripted answer");
+                        t.broken = true;
+                    },
+                    else => {},
+                }
+            }
+
+            fn answer(t: *Tap) !void {
+                var srv: ScriptedServer = try .init(t.bytes.items);
+                defer srv.deinit();
+                try srv.conn.sendHeaders(&srv.wire, 1, &ok_fields, true);
+                t.sync.lock();
+                defer t.sync.unlock();
+                t.s.in.* = .fixed(srv.wire.items);
+                defer t.s.in.* = .fixed("");
+                try t.s.poll();
+            }
+        }.hook;
+        const sid = try d.s.request(.post, "/", .{ .authority = "t", .wait_sent = waits });
+        try testing.expectEqual(2, d.tap.writes);
+        try testing.expect(d.s.broken != null);
+        try testing.expectEqual(@as(u16, 200), (try d.s.awaitHead(sid)).status);
+    }
+}
+
+test "h2 client: a write that fails while another task reads waits for that task, which has the answer" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    // The other task comes when the machine lets it: the writer's wait must
+    // not be over before that on a loaded one.
+    d.s.rest_ms = 10_000;
+    d.tap.writes = 0;
+    d.tap.hook = struct {
+        fn hook(t: *Tap) void {
+            // The body's write fails: the server answered the head and closed.
+            // Another call is in its read at that time.
+            if (t.writes != 1) return;
+            t.sync.lock();
+            t.sync.reading = true;
+            t.sync.unlock();
+            t.broken = true;
+        }
+    }.hook;
+    // The other call: it folds the answer only once the writer has failed,
+    // and comes to the end of the transport behind it.
+    const Reads = struct {
+        d: *Desk,
+        err: ?anyerror = null,
+
+        fn run(r: *@This()) void {
+            r.go() catch |err| {
+                r.err = err;
+            };
+        }
+
+        fn go(r: *@This()) !void {
+            const desk = r.d;
+            var rounds: usize = 0;
+            while (true) : (rounds += 1) {
+                desk.sync.lock();
+                if (desk.sync.following == 1) break;
+                desk.sync.unlock();
+                if (rounds == 2000) return error.WriterNeverWaited;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            defer desk.sync.unlock();
+            var srv: ScriptedServer = try .init(desk.tap.bytes.items);
+            defer srv.deinit();
+            try srv.conn.sendHeaders(&srv.wire, 1, &ok_fields, true);
+            desk.in = .fixed(srv.wire.items);
+            defer desk.in = .fixed("");
+            try desk.s.feed();
+            desk.s.latch(error.ConnectionClosed);
+            desk.sync.reading = false;
+            desk.sync.progress.broadcast(testing.io);
+        }
+    };
+    var reads: Reads = .{ .d = &d };
+    var task = try testing.io.concurrent(Reads.run, .{&reads});
+    defer {
+        // It may be waiting for the lock this test holds.
+        d.sync.unlock();
+        task.cancel(testing.io);
+        d.sync.lock();
+    }
+    const sid = try d.s.request(.post, "/", .{ .authority = "t", .body = "x" });
+    task.await(testing.io);
+    try testing.expectEqual(@as(?anyerror, null), reads.err);
+    try testing.expectEqual(@as(u16, 200), (try d.s.awaitHead(sid)).status);
 }
 
 test "h2 client: a sent frame does not count when the stream was refused or the session lost meanwhile" {

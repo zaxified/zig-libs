@@ -343,6 +343,52 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   first write was a file and failed. The end of the file (`error.EndOfStream`) counts as left too: what a transport that
   takes files did with the buffered head then is not known, and none exists to try it with.
   Whether the octets are still there is for the kernel to say: Linux hands them out after a reset.
+- *Early answers that were lost, four places (2026-12-30):*
+  1. *Server, HTTP/1.1, a connection that ends with a request unread.* A close with octets of the client unread, or more
+     of them on their way, makes the kernel send a reset: what of the answer was not sent yet is dropped, and on some
+     systems what the client has not read yet. So such a connection ends as an HTTP/2 one does: our FIN (after the
+     close_notify under TLS), then the client's octets are read and dropped until it closes, for `unread_linger_ms`
+     (1 s) and `max_unread_linger` (1 MiB) at the most (`lingerUnread`). nginx reads for up to 30 s, Go sleeps half a
+     second. "Unread" (`ConnControl.unread`) is a request whose head was refused before it was understood (431, 400,
+     414, 505), one that was answered 503 because no buffers could be lent, or one with a body unless the connection
+     is kept, which means the body was read to its end; a request without a body never waits, so a
+     `Connection: close` GET costs nothing (what a client pipelined behind such a request still meets a reset:
+     backlog). Not when the connection is lost or timed out, and not without the `Reaper` (no timeout configured at
+     all), whose clock ends the wait. Not while the server stops either: the connection counts as idle while it
+     waits (`ConnControl.enterIdle`, which refuses on a draining server), so `shutdownGraceful` ends the wait as it
+     ends a keep-alive one and does not miss its deadline for it. The `.closed` connection state is reported
+     before the wait; the summary (`on_conn_closed`) after it, with the wait in its duration, and `active_conns`
+     counts the connection until then.
+     Test: four cases over a socket (a handler that reads nothing with 300 000 of 400 000 octets sent, a 413, a client
+     that neither sends nor closes, and such a client while the server is told to stop within half a second); the
+     client writes the rest after the answer and reads the answer and a clean end, where a reset fails the read; the
+     silent one is let go after about a second.
+  2. *Client, HTTP/2, a request without a body.* `Session.open` asks `isAnswered` when the send of the head fails, as
+     `request` did only after `sendData`: the task that sent its head and went on to write for others (a reset another
+     call left) fails when the server has answered and closed, and that answer was read meanwhile. It is the result
+     now; before, a POST was `error.RequestLost` though its 200 was here.
+  3. *Client, HTTP/2, the answer is with another task.* A write that fails while another call reads the connection
+     waits for that reader (`awaitReader`): until it has come to the end of the transport, which breaks the session,
+     100 ms at the most (`Session.rest_ms`, one clock for this wait and the writer's own read after it), and only
+     then is the session ended and the call asked whether it was answered. Before, the
+     writer could be told of the loss before the reader had folded the answer (a PUT went out again, a POST was
+     `error.RequestLost`). The writer still has the turn while it waits, so a reader with answers or credit leaves them
+     staged and reads on; one that waits for the turn's end first (`flushMore`) does so for 5 ms. A reader that leaves
+     without the end hands the rest of the wait to the writer's own read, as with no reader.
+  4. *Client, HTTP/2, a pooled connection that carries nothing.* It gets the look an HTTP/1.1 one has (`stillIdle`)
+     before a request goes to it (`h2glue.lookIdle`): the socket is read without waiting until it has nothing more.
+     Its end marks the session lost and the request takes the next connection or dials; octets (a GOAWAY, SETTINGS, a
+     PING, TLS housekeeping) are taken in by the session, and a GOAWAY among them keeps the request off it. One read
+     takes one TLS record, or what a cleartext socket had at that moment, so the look goes round (`idle_look_rounds`,
+     8 at the most): a GOAWAY in the record behind a PING is found, and so is the end of a connection behind its last
+     octets. All rounds together wait up to 50 ms (`idle_look_ms`) for what makes a TLS record or a frame whole. A
+     cancelation that comes during the read of the socket does not drop what that read took. Before, a GOAWAY that
+     waited there was read with the answer and the request made again, and a connection closed without one cost a
+     POST its `error.RequestLost`. Only when the session is quiet (`Session.isQuiet`: no stream, no reader, no
+     writer): with requests on it one of them reads. Cost when nothing came: the same one `poll` as on HTTP/1.1, not
+     measured anew. What arrives between the look and the request still meets the request. Test: a GOAWAY, an end
+     without one, and both behind a PING, on a cleartext connection (the second record of TLS is not tested).
+  Still open: an answer over HTTP/1.1 is looked for only when the write failed (backlog).
 - *h2 upstream (`h2_upstream.Pool`):* every `Call` drives its connection's session the same way, so tasks collect
   their streams in parallel; `beginStream`/`sendBody`/`awaitHead`/`readBody`/`finish` stream both bodies, and the
   reverse proxy's h2 path relays them so.
@@ -1439,25 +1485,27 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **A canceled upload waits for the rest of its batch** (2026-12-25), up to 200 KiB, while the server takes it slowly:
   seconds, ten at the most. It could leave the rest, and the reset behind it, to another call that waits, and return at
   once; that one must not be the reader, which never waits for a write. Size: M.
-- **An idle HTTP/2 connection is not looked at when it leaves the pool** (2026-12-25), as an HTTP/1.1 one is
-  (`stillIdle`). A GOAWAY that waits there is read with the answer and the request made again; a connection that was
-  closed without one costs a POST its `error.RequestLost`. One read without waiting, through the session, would find
-  both. Size: S.
 - **`ProxyHandler` over HTTP/2 without a dispatcher sends the whole request body first** (2026-12-25), so a request in both
   directions at once stands still there until a timeout. Body and response both read the client's connection on its one
   task; two tasks would need the session's lock, which is what a dispatcher brings. An `h2_dispatcher` is the answer for a
   proxy; this would be a loop in `mux` that waits for either. Size: L.
-- **An early answer over HTTP/1.1 to a client that still has more than 256 KiB to send may be lost** (2026-12-25): the server
-  closes the connection with octets unread, and the reset that causes can overtake the answer. True for every handler that
-  answers without reading. HTTP/2 connections end with `lingerClose`; HTTP/1.1 ones could too, as in nginx and Go. Size: S.
-- **An early answer over HTTP/2 may be lost when another call reads the connection** (2026-12-25): the server answers a
-  request, closes with its body unread, and the write fails while a call beside is the reader. That one may get the
-  answer only after the call that wrote has failed. A PUT goes out again then, a POST is `error.RequestLost`. The cure: the
-  writer waits until the reader has come to the end of the stream, 100 ms at the most, and only then ends the session;
-  a rule for who waits for whom that has to be thought through beside `flushMore` and `poll`. Size: S-M.
-- **An early answer over HTTP/2 to a request without a body may be lost** (2026-12-25): `Session.request` asks `isAnswered` only
-  after `sendData`. A task that sent its head and goes on to write what another call left (a reset) fails when the server has
-  answered and closed: a POST is `error.RequestLost`, though its 200 was read. Rare. The cure: ask in `open`, too. Size: S.
+- **The lingering close of HTTP/1.1 has fixed bounds** (2026-12-30): 1 s and 1 MiB (`unread_linger_ms`,
+  `max_unread_linger`), no option. A client that still sends after that gets its reset, as before; nginx has
+  `lingering_time` and `lingering_timeout` for it. A server without any timeout (no `Reaper`) does not wait at all. An
+  option when somebody needs another bound. Size: S.
+- **Requests pipelined behind one that ends the connection still meet a reset** (2026-12-30): the lingering close is
+  for a request the client may still be sending (`ConnControl.unread`). A `Connection: close` request without a body,
+  with further requests already sent behind it, is closed at once with those unread, and the reset can take the end
+  of its answer with it. nginx lingers there too. To do: `unread` also when the reader holds octets behind the
+  request that ended the connection. Size: S.
+- **A refused extended CONNECT that was answered ahead still fails in the client's tunnel** (2026-12-30): the write of
+  a tunnel's first octets that fails because the server answered and closed ends in `endTunnel` with the write's
+  error, not with the answer (`h2_client`, review of the early answers). Not one of the four places fixed that day,
+  and no regression. Size: S.
+- **The look at a pooled HTTP/2 connection is not measured** (2026-12-30): one `poll` for each request that finds the
+  connection quiet, as HTTP/1.1 has had (1 to 2.6 µs there), and one more for each round in which something had come.
+  The h2 path also takes the session's lock once more. To be measured with the next client benchmark run. Its second
+  round over TLS (a GOAWAY in the record behind another one) has no test: the test's server speaks cleartext. Size: S.
 - **An early answer over HTTP/1.1 is looked for only when the write failed** (2026-12-25): a server that answers 413 and then
   neither reads nor closes holds `request` in its write until `total_timeout_ms`. Go and hyper read while they write. A
   caller can do so with `Upload.beside`; for `request` it takes a second task for each request with a long body, or a wait

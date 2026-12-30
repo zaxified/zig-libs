@@ -413,7 +413,9 @@ pub const Http2 = struct {
 
     const VTable = struct {
         start: *const fn (conn: *Conn) Error!void,
-        open_stream: *const fn (phys: *Conn) Error!?*Conn,
+        /// `pooled`: the connection comes out of the pool, and is looked at
+        /// first if nothing runs on it (`h2glue.lookIdle`).
+        open_stream: *const fn (phys: *Conn, pooled: bool) Error!?*Conn,
         exchange: *const fn (conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, body: ?[]const u8, strip_sensitive: bool, ask_gzip: bool) Error!h1.ResponseHead,
         /// Whether the server takes an extended CONNECT; waits for its first
         /// SETTINGS until `until`.
@@ -3749,11 +3751,56 @@ const h2glue = struct {
         h.sync.unlock();
     }
 
+    /// How long the look at a pooled connection takes at the most, all its
+    /// rounds together: the wait for the rest of what has begun to arrive
+    /// (a frame, a TLS record).
+    const idle_look_ms = 50;
+    /// How many times the look reads: a server that ends a connection says
+    /// little before that (SETTINGS, a PING, the GOAWAY, the alert of TLS).
+    const idle_look_rounds = 8;
+
+    /// A pooled connection that carries nothing is looked at before a
+    /// request goes to it, as an HTTP/1.1 one is (`stillIdle`): its socket is
+    /// read without waiting until it has nothing more. A server that closed
+    /// it meanwhile, with a GOAWAY or without one, is found here and not by
+    /// the request, which would be made again if it may be and lost if not
+    /// (`error.RequestLost`). What arrives after the look still meets the
+    /// request, as on HTTP/1.1. A connection with requests on it is left to
+    /// them: one of them reads.
+    ///
+    /// More than one read, because one takes one TLS record, or what the
+    /// socket had at that moment: a GOAWAY behind a PING is in the next
+    /// record, and the end of a cleartext connection is behind its last
+    /// octets. A round may also do nothing but send what was left staged.
+    fn lookIdle(phys: *Conn) std.Io.Cancelable!void {
+        const h = phys.h2.?;
+        const io = phys.sr.io;
+        h.sync.lock();
+        defer unlock(h);
+        const until: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromMilliseconds(idle_look_ms), .clock = .awake });
+        var rounds: usize = 0;
+        while (rounds < idle_look_rounds and h.session.isQuiet()) : (rounds += 1) {
+            // Nothing in the socket's reader: over TLS a record may have come
+            // behind the last one that was opened, and waits there.
+            if (phys.sr.interface.bufferedLen() == 0) switch (try lookAtSocket(phys)) {
+                .unknown, .nothing => return,
+                .ended => return h.session.lost(),
+                .octets => {},
+            };
+            const left_ms = @divTrunc(until.durationFromNow(io).raw.nanoseconds, std.time.ns_per_ms);
+            if (left_ms <= 0) return;
+            // SETTINGS, a PING, a GOAWAY, or housekeeping of TLS: the session
+            // takes it.
+            try h.session.pollFor(@intCast(left_ms));
+        }
+    }
+
     /// A new exchange `Conn` on the h2 connection `phys`, or null when the
     /// session takes no new stream (dead, GOAWAY, at its limit).
-    fn openStream(phys: *Conn) Error!?*Conn {
+    fn openStream(phys: *Conn, pooled: bool) Error!?*Conn {
         const c = phys.client;
         const h = phys.h2.?;
+        if (pooled) try lookIdle(phys);
         if (!takesStream(h)) return null;
         const o = &c.options;
         const gpa = c.mem();
@@ -4712,7 +4759,7 @@ fn checkoutConn(
                     // for us: an exchange of its own on it, then the pin
                     // goes (the exchange holds its own reference).
                     defer conn.destroy();
-                    const ex = (try c.options.http2.?.vt.open_stream(conn)) orelse continue;
+                    const ex = (try c.options.http2.?.vt.open_stream(conn, true)) orelse continue;
                     reused.* = true;
                     return ex;
                 }
@@ -4778,7 +4825,7 @@ fn h2Accepts(h: *const H2Conn) bool {
 /// (`h2glue.openStream`), `phys` handed to the pool (or let go of, without
 /// one); null when the session takes no new stream.
 fn h2Exchange(c: *Client, phys: *Conn) Error!?*Conn {
-    const ex = (try c.options.http2.?.vt.open_stream(phys)) orelse return null;
+    const ex = (try c.options.http2.?.vt.open_stream(phys, false)) orelse return null;
     if (c.options.pool.enabled) c.pool.release(phys, c.nowMs()) else phys.destroy();
     return ex;
 }
@@ -5697,10 +5744,21 @@ fn hasUnsolicited(conn: *Conn) bool {
 /// it can with them. An `Io` that cannot bound a read answers true: a
 /// closed connection is then found by the request, and `judgeRetry` decides.
 fn stillIdle(conn: *Conn) std.Io.Cancelable!bool {
+    // `hasUnsolicited` lets no connection with unread bytes into the pool.
+    if (conn.sr.interface.bufferedLen() != 0) return false;
+    return switch (try lookAtSocket(conn)) {
+        .unknown, .nothing => true,
+        .ended => false,
+        .octets => !hasUnsolicited(conn),
+    };
+}
+
+/// What one read of the socket without waiting found, for a pooled connection
+/// whose socket reader holds nothing (the caller's to see to). `octets`: they
+/// are in that reader's buffer now. `unknown`: this `Io` cannot bound a read.
+fn lookAtSocket(conn: *Conn) std.Io.Cancelable!enum { unknown, nothing, ended, octets } {
     const io = conn.sr.io;
     const r = &conn.sr.interface;
-    // `hasUnsolicited` lets no connection with unread bytes into the pool.
-    if (r.bufferedLen() != 0) return false;
     r.seek = 0;
     r.end = 0;
     var dest: [1][]u8 = .{r.buffer};
@@ -5712,17 +5770,25 @@ fn stillIdle(conn: *Conn) std.Io.Cancelable!bool {
         .data = &dest,
         .control = &.{},
     } });
+    var canceled = false;
     batch.awaitConcurrent(io, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => return true,
-        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return .unknown,
         // The read may have completed all the same: `next` finds it then.
+        error.Canceled => {
+            canceled = true;
+            batch.cancel(io);
+        },
         error.Timeout => batch.cancel(io),
     };
-    const done = batch.next() orelse return true;
-    const got = done.result.net_read catch return false;
-    if (got.data_len == 0) return false;
+    const done = batch.next() orelse return if (canceled) error.Canceled else .nothing;
+    // What a completed read took has left the socket: dropped, a shared
+    // HTTP/2 connection would be corrupt (`timedReadVec`). It is kept, and
+    // the cancelation is there again at the next place that can be canceled.
+    if (canceled) io.recancel();
+    const got = done.result.net_read catch return .ended;
+    if (got.data_len == 0) return .ended;
     r.end = got.data_len;
-    return !hasUnsolicited(conn);
+    return .octets;
 }
 
 // ── tests (offline) ─────────────────────────────────────────────────────────
@@ -10638,7 +10704,7 @@ test "http2: a session that saw GOAWAY or broke is not reused" {
         }
         try testing.expectEqual(case == 0, h2glue.usable(conn));
         // A checkout passes a dead one by: no exchange opens on it.
-        if (case != 0) try testing.expectEqual(@as(?*Conn, null), try h2glue.openStream(conn));
+        if (case != 0) try testing.expectEqual(@as(?*Conn, null), try h2glue.openStream(conn, false));
     }
 }
 
@@ -12580,6 +12646,60 @@ test "http2: a request that a pooled connection's server refuses is made again, 
         try testing.expectEqual(case.status, try post.await(io));
         try testing.expectEqual(case.later, server.later.load(.acquire));
         try testing.expectEqual(1, server.first.load(.acquire));
+    }
+}
+
+test "http2: a pooled connection that the server ended while nothing ran on it is not given a request, with a GOAWAY or without" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // 200 to stream 1; GOAWAY, no error, the last stream it took is 1.
+    const ok = [_]u8{ 0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88 };
+    const goaway = [_]u8{ 0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+    const ping = [_]u8{ 0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    const How = enum { goaway, closed, ping_goaway, ping_closed };
+    for ([_]How{ .goaway, .closed, .ping_goaway, .ping_closed }) |how| {
+        errdefer std.debug.print("ended by: {t}\n", .{how});
+        var server: @import("h2_turns_test.zig").Deaf = undefined;
+        try server.startAs(io, true);
+        defer server.stop();
+        var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 0 });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try wave4Url(&url_buf, server.port());
+        try primeH2c(&client, url);
+        // One request there, answered: the connection is back in the pool
+        // with nothing on it.
+        var get = try io.concurrent(wholeRequest, .{ &client, .get, url, null });
+        defer _ = get.cancel(io) catch {};
+        try server.waitFirst();
+        try server.say(&ok);
+        try testing.expectEqual(200, try get.await(io));
+        try testing.expectEqual(1, client.pool.idleCount());
+
+        switch (how) {
+            .goaway => try server.say(&goaway),
+            // Its end and no word: the server still reads, so a request sent
+            // there would be taken and never answered.
+            .closed => try server.narrow_stream.shutdown(io, .send),
+            // The same behind a PING. On this cleartext connection one read
+            // takes the PING and the GOAWAY, and the end only a second one.
+            .ping_goaway => {
+                try server.say(&ping);
+                try server.say(&goaway);
+            },
+            .ping_closed => {
+                try server.say(&ping);
+                try server.narrow_stream.shutdown(io, .send);
+            },
+        }
+        try io.sleep(.fromMilliseconds(50), .awake); // until it is here
+        // A POST may not be made twice: sent to the first connection it is
+        // lost (`error.RequestLost`), or made again only because the GOAWAY
+        // left it out. Looked at first, the connection never gets it.
+        try testing.expectEqual(200, try wholeRequest(&client, .post, url, null));
+        try testing.expectEqual(1, server.first.load(.acquire));
+        try testing.expectEqual(1, server.later.load(.acquire));
     }
 }
 
@@ -15448,11 +15568,15 @@ test "upgrade: the wait for a server's SETTINGS ends at the nearer deadline, wit
 }
 
 /// Three connections in turn: a kept-alive HTTP/1.1 one, one that is closed
-/// at once, and one that switches protocols.
+/// when the test says so, and one that switches protocols.
 const MdThree = struct {
     io: std.Io,
     listener: *net.Server,
     stop: std.atomic.Value(u32) = .init(0),
+    /// The second connection is closed once this is set: after the client
+    /// has looked at it in its pool (`h2glue.lookIdle`), where a closed one
+    /// is dropped before any request finds it dead.
+    close_second: std.atomic.Value(u32) = .init(0),
 
     fn run(p: *MdThree) void {
         p.serve() catch {};
@@ -15471,6 +15595,7 @@ const MdThree = struct {
         try sw.interface.flush();
 
         const second = try p.listener.accept(p.io);
+        while (p.close_second.load(.acquire) == 0 and p.stop.load(.acquire) == 0) try p.io.sleep(.fromMilliseconds(1), .awake);
         second.close(p.io);
 
         const third = try p.listener.accept(p.io);
@@ -15511,9 +15636,29 @@ test "upgrade: after a pooled HTTP/2 connection found dead, a new one is dialed,
         res.deinit();
     }
     try primeH2c(&client, url);
-    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    const sync = for (client.pool.idle.items) |it| {
+        if (it.conn.h2) |h| break &h.sync;
+    } else return error.TestUnexpectedResult;
+    var asked = try io.concurrent(upgradeStatus, .{ &client, url });
+    defer _ = asked.cancel(io) catch {};
+    // The request has the connection and waits for the server's SETTINGS:
+    // only now does it end.
+    var rounds: usize = 0;
+    while (true) : (try io.sleep(.fromMilliseconds(1), .awake)) {
+        sync.lock();
+        defer sync.unlock();
+        if (sync.reading) break;
+        rounds += 1;
+        if (rounds == 5000) return error.RequestNeverRead;
+    }
+    peer.close_second.store(1, .release);
+    try testing.expectEqual(101, try asked.await(io));
+}
+
+fn upgradeStatus(c: *Client, url: []const u8) anyerror!u16 {
+    var res = try c.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
     defer res.deinit();
-    try testing.expectEqual(101, res.status);
+    return res.status;
 }
 
 fn addr_connect(io: std.Io, port: u16) ?net.Stream {
