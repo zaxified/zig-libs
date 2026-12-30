@@ -1300,6 +1300,13 @@ over a kernel's QUIC sockets has to answer these.
 - **`Server.peerOf` over a transport of the caller's own** (2026-12-29): it casts whatever `connectionOf` gives
   (`user_engine.zig`), so a request that did not come over this server's connections is undefined; only a doc comment says
   so. The check needs `http.mux` to publish its mark of a session. Size: S.
+- **Test `serve_memory_crowd_test` "max_memory: 40 clients that were idle ask for 99 pages each at once …" closes two of
+  its three honest uploads on a loaded machine** (2026-12-30, twice, with two other test lanes of four processes each
+  beside it, load 8 to 12: above the ceiling 379 ms at a stretch, most 7,170,856 held, 2 closed for memory). Alone it
+  passed at once (155 ms, most 5,862,950), and in the full lane after the other lanes had ended (358 ms, nobody closed).
+  Closing waits while what is held goes down by an eighth in 10 ms of the worker's time (`quic` SPEC, "The ceiling"),
+  which a worker without a processor does not manage; whether the test should allow for that or the rule should was
+  not looked at. Size: S.
 - **The ceiling against the free space when a client arrives** (2026-12-29; a design question of the ceiling's report):
   smaller first windows for a client that arrives while little is free, instead of closing the largest later. Not decided.
 - **Seen once, cause unknown** (2026-12-29, all on a loaded machine): a page visit stood still for 20 s (on a repeat record
