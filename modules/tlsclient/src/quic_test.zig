@@ -795,6 +795,214 @@ test "quic: the client certificate callback sees the request; a mandatory certif
     }
 }
 
+/// A `ClientAuth.Signer` over a key the test holds, as a token or an agent
+/// would be: what it was asked, and the ways it can go wrong.
+const SoftSigner = struct {
+    key: *const Client.ClientAuth.PrivateKey,
+    mode: enum { sign, fail, empty, too_long } = .sign,
+    calls: usize = 0,
+    scheme: tls.SignatureScheme = @fromBackingInt(0),
+    message: [tls13.certverify.max_signed_content_len]u8 = undefined,
+    message_len: usize = 0,
+
+    fn sign(ctx: ?*anyopaque, scheme: tls.SignatureScheme, message: []const u8, out: []u8) error{SigningFailed}![]const u8 {
+        const s: *SoftSigner = @ptrCast(@alignCast(ctx.?));
+        s.calls += 1;
+        s.scheme = scheme;
+        s.message_len = message.len;
+        @memcpy(s.message[0..message.len], message);
+        switch (s.mode) {
+            .fail => return error.SigningFailed,
+            .empty => return out[0..0],
+            .sign, .too_long => {},
+        }
+        var rng = std.Random.DefaultCsprng.init(@splat(9));
+        const sig = Client.signCertificateVerify(out[0..Client.max_signature_len], s.key, scheme, .{ .message = message }, rng.random()) catch return error.SigningFailed;
+        // A genuine signature with one octet more than its scheme ever has.
+        if (s.mode == .too_long) return out[0 .. tls13.certverify.maxSignatureLen(@fromBackingInt(@backingInt(scheme))) + 1];
+        return sig;
+    }
+};
+
+test "quic: a client key held elsewhere (ClientAuth.Signer) -- P-256, P-384, Ed25519, RSA-PSS: asked once, for the RFC 8446 §4.4.3 content, in the server's first scheme it has" {
+    const gpa = testing.allocator;
+    const w: *World = try .create(gpa);
+    defer w.destroy();
+    const p256_key: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = client_p256_der[7..39].* };
+    const p384_key: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp384r1_sha384 = client_p384_der[8..56].* };
+    const ed_key: Client.ClientAuth.PrivateKey = .{ .ed25519 = client_ed_der[16..48].* };
+    var rsa_pair: ClientKeyPair = undefined;
+    try rsa_pair.fromPem(gpa, @embedFile("testdata/client-rsa.pem"), @embedFile("testdata/client-rsa.key.pem"), null);
+    defer rsa_pair.deinit(gpa);
+    const rsa_auth = rsa_pair.clientAuth();
+    const Case = struct {
+        leaf: []const u8,
+        key: *const Client.ClientAuth.PrivateKey,
+        /// What the signer says it can make.
+        schemes: []const tls.SignatureScheme,
+        /// What the server asks for (null: its default list).
+        server: ?[]const u16 = null,
+        want: tls.SignatureScheme,
+        self_signed: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .leaf = derFromPem(@embedFile("testdata/client-p256.pem")), .key = &p256_key, .schemes = &.{.ecdsa_secp256r1_sha256}, .want = .ecdsa_secp256r1_sha256 },
+        .{ .leaf = derFromPem(@embedFile("testdata/client-p384.pem")), .key = &p384_key, .schemes = &.{.ecdsa_secp384r1_sha384}, .want = .ecdsa_secp384r1_sha384 },
+        .{ .leaf = derFromPem(@embedFile("testdata/client-ed25519.pem")), .key = &ed_key, .schemes = &.{.ed25519}, .want = .ed25519 },
+        // The server's order decides (SHA-512 before SHA-256), not the
+        // signer's; SHA-384 the signer does not have, PKCS#1 v1.5 does not count.
+        .{
+            .leaf = rsa_auth.certificate_chain[0],
+            .key = rsa_auth.key,
+            .schemes = &.{ .rsa_pkcs1_sha256, .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha512 },
+            .server = &.{ 0x0403, 0x0805, 0x0806, 0x0804 },
+            .want = .rsa_pss_rsae_sha512,
+            .self_signed = true,
+        },
+    };
+    for (cases, 0..) |case, i| {
+        // Both hashes: the content ends with the transcript's.
+        for ([_][]const Suite{ &.{.aes_128_gcm_sha256}, &.{.aes_256_gcm_sha384} }, [_]usize{ 32, 48 }) |suites, hash_len| {
+            errdefer std.debug.print("signer case {d}, hash of {d}\n", .{ i, hash_len });
+            const p: *Peer = try .create(w, .{ .suites = suites, .client_auth = .mandatory, .accept_any_client = case.self_signed, .client_schemes = case.server });
+            defer p.destroy();
+            var soft: SoftSigner = .{ .key = case.key };
+            const signer: Client.ClientAuth.Signer = .{ .context = &soft, .schemes = case.schemes, .sign = SoftSigner.sign };
+            const key: Client.ClientAuth.PrivateKey = .{ .external = &signer };
+            const entropy = entropyOf(160 + i);
+            var o = w.options(&entropy);
+            o.client_auth = .{ .certificate_chain = &.{case.leaf}, .key = &key };
+            var c: QuicClient = undefined;
+            _ = try connect(&c, p, &o, .whole);
+            defer c.deinit();
+            try testing.expectEqualSlices(u8, case.leaf, p.server.peerCertificate().?);
+            try testing.expectEqual(@as(usize, 1), soft.calls);
+            try testing.expectEqual(case.want, soft.scheme);
+            const head = @as([64]u8, @splat(' ')) ++ "TLS 1.3, client CertificateVerify\x00";
+            try testing.expectEqual(head.len + hash_len, soft.message_len);
+            try testing.expectEqualStrings(head, soft.message[0..head.len]);
+        }
+    }
+}
+
+test "quic: a signer that fails, returns nothing or too much, or signs with another key is ClientSignerFailed and internal_error; unchecked, another key's signature is the server's refusal" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const leaf = derFromPem(@embedFile("testdata/client-p256.pem"));
+    const right: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = client_p256_der[7..39].* };
+    const other: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = @splat(0x11) };
+    const Mode = @FieldType(SoftSigner, "mode");
+    const Case = struct { mode: Mode, key: *const Client.ClientAuth.PrivateKey, verify: bool, refused_by: enum { client, server } };
+    const cases = [_]Case{
+        .{ .mode = .fail, .key = &right, .verify = true, .refused_by = .client },
+        .{ .mode = .fail, .key = &right, .verify = false, .refused_by = .client },
+        // The length is checked with or without `verify`.
+        .{ .mode = .empty, .key = &right, .verify = true, .refused_by = .client },
+        .{ .mode = .empty, .key = &right, .verify = false, .refused_by = .client },
+        .{ .mode = .too_long, .key = &right, .verify = true, .refused_by = .client },
+        .{ .mode = .too_long, .key = &right, .verify = false, .refused_by = .client },
+        .{ .mode = .sign, .key = &other, .verify = true, .refused_by = .client },
+        .{ .mode = .sign, .key = &other, .verify = false, .refused_by = .server },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("signer case {d}\n", .{i});
+        const p: *Peer = try .create(w, .{ .client_auth = .mandatory });
+        defer p.destroy();
+        var soft: SoftSigner = .{ .key = case.key, .mode = case.mode };
+        const signer: Client.ClientAuth.Signer = .{ .context = &soft, .schemes = &.{.ecdsa_secp256r1_sha256}, .sign = SoftSigner.sign, .verify = case.verify };
+        const key: Client.ClientAuth.PrivateKey = .{ .external = &signer };
+        const entropy = entropyOf(170 + i);
+        var o = w.options(&entropy);
+        o.client_auth = .{ .certificate_chain = &.{leaf}, .key = &key };
+        var c: QuicClient = undefined;
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        var seen: Seen = .{};
+        const got = drive(&c, &p.server, .whole, &seen);
+        try testing.expectEqual(@as(usize, 1), soft.calls);
+        try testing.expect(p.server.peerCertificate() == null);
+        switch (case.refused_by) {
+            .client => {
+                try testing.expectError(error.ClientSignerFailed, got);
+                try testing.expectEqual(@as(?tls.Alert.Description, .internal_error), c.alert());
+                // Nothing of the client's last flight is left to send, the
+                // Certificate included.
+                try testing.expect(c.output() == null);
+                try testing.expect(!p.server.isConnected());
+            },
+            .server => {
+                try testing.expectError(error.DecryptError, got);
+                try testing.expect(p.server.quicAlert() != null);
+            },
+        }
+    }
+}
+
+/// A signer on `tls13.certverify`, not on the client's own signing code: a
+/// second implementation, and the keys the client cannot hold (P-521).
+const CertverifySigner = struct {
+    key: tls13.certverify.SecretKey,
+    calls: usize = 0,
+    /// The signature stays here; `out` is not used.
+    kept: [Client.max_signature_len]u8 = undefined,
+
+    fn sign(ctx: ?*anyopaque, scheme: tls.SignatureScheme, message: []const u8, _: []u8) error{SigningFailed}![]const u8 {
+        const s: *CertverifySigner = @ptrCast(@alignCast(ctx.?));
+        s.calls += 1;
+        var rng = std.Random.DefaultCsprng.init(@splat(8));
+        return tls13.certverify.signContent(@fromBackingInt(@backingInt(scheme)), s.key, message, rng.random(), &s.kept) catch error.SigningFailed;
+    }
+};
+
+test "quic: P-521 and ML-DSA-65 keys behind a signer that is not the client's code, handed out by client_auth_select, the signature in the signer's own memory" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const cases = .{
+        .{ "p521-pkcs8", 0, tls.SignatureScheme.ecdsa_secp521r1_sha512 },
+        .{ "mldsa65-both", 1, hello.mldsa65 },
+    };
+    inline for (cases, 0..) |case, i| {
+        errdefer std.debug.print("signer for {s}\n", .{case[0]});
+        // A server pair of the fixtures, used as a client's (self-signed).
+        const pair = try w.pair(case[0], case[1]);
+        const ck = pair.certifiedKey();
+        var soft: CertverifySigner = .{ .key = ck.key.? };
+        const signer: Client.ClientAuth.Signer = .{ .context = &soft, .schemes = &.{case[2]}, .sign = CertverifySigner.sign };
+        const key: Client.ClientAuth.PrivateKey = .{ .external = &signer };
+        var sel: Selected = .{ .auth = .{ .certificate_chain = ck.chain[0..1], .key = &key } };
+        const p: *Peer = try .create(w, .{ .client_auth = .mandatory, .accept_any_client = true, .client_schemes = &.{@backingInt(case[2])} });
+        defer p.destroy();
+        const entropy = entropyOf(190 + i);
+        var o = w.options(&entropy);
+        o.client_auth_select = .{ .context = &sel, .select = Selected.select };
+        var c: QuicClient = undefined;
+        _ = try connect(&c, p, &o, .whole);
+        defer c.deinit();
+        try testing.expectEqualSlices(u8, ck.chain[0], p.server.peerCertificate().?);
+        try testing.expectEqual(@as(usize, 1), sel.calls);
+        try testing.expectEqual(@as(usize, 1), soft.calls);
+    }
+}
+
+test "quic: a server that asks for no scheme of the signer's gets an empty Certificate, and the signer is not asked" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const held: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = client_p256_der[7..39].* };
+    var soft: SoftSigner = .{ .key = &held };
+    const signer: Client.ClientAuth.Signer = .{ .context = &soft, .schemes = &.{.ecdsa_secp256r1_sha256}, .sign = SoftSigner.sign };
+    const key: Client.ClientAuth.PrivateKey = .{ .external = &signer };
+    const p: *Peer = try .create(w, .{ .client_auth = .optional, .client_schemes = &.{ 0x0807, 0x0503 } });
+    defer p.destroy();
+    const entropy = entropyOf(180);
+    var o = w.options(&entropy);
+    o.client_auth = .{ .certificate_chain = &.{derFromPem(@embedFile("testdata/client-p256.pem"))}, .key = &key };
+    var c: QuicClient = undefined;
+    _ = try connect(&c, p, &o, .whole);
+    defer c.deinit();
+    try testing.expect(p.server.peerCertificate() == null);
+    try testing.expectEqual(@as(usize, 0), soft.calls);
+}
+
 // ── resumption and 0-RTT ────────────────────────────────────────────────────
 
 test "quic: resumption, its ticket renewed, and 0-RTT accepted; the replay of the same ticket's 0-RTT refused" {

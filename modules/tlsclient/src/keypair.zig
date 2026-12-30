@@ -295,6 +295,8 @@ fn matches(kp: *const ClientKeyPair, spki: x509.Spki) Error!void {
                 },
             }
         },
+        // A pair loaded from PEM holds its key; a signer's key is elsewhere.
+        .external => unreachable,
     }
 }
 

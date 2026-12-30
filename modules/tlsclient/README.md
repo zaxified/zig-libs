@@ -106,6 +106,13 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
   only) and RSA (PSS in 1.3; PKCS#1 v1.5 or PSS in 1.2), the scheme picked
   from the server's list. With no acceptable key an empty Certificate is sent
   (RFC 8446 §4.4.2.3) and the server decides.
+- **A client key held elsewhere** (a TPM, a PKCS#11 token, an agent, a KMS),
+  TLS 1.3 and QUIC: `.key = &.{ .external = &signer }`, where
+  `ClientAuth.Signer` names the schemes the key can make and a `sign`
+  function that gets the content to sign and returns the signature. The
+  handshake call waits for it. The signature is checked under the leaf's key
+  before it is sent (`Signer.verify`, on by default); a signer that fails is
+  `error.ClientSignerFailed`. A TLS 1.2 server gets an empty Certificate.
 - **Resumption:** TLS 1.3 tickets, psk_dhe_ke (a fresh ECDHE still runs), no
   0-RTT; and TLS 1.2 tickets (RFC 5077), as Go's client does them: the same
   `session_cache` (one entry per server name) offers the cached ticket in the
