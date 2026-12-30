@@ -128,9 +128,17 @@ pub const Path = struct {
     /// The packet threshold of this path (RFC 9002 §6.1.1): so many packets sent later must be acknowledged
     /// before one counts as lost by its number. `Recovery` raises it when a loss proves spurious.
     reorder: u16 = packet_threshold,
+    /// The time threshold of this path (§6.1.2), in eighths of the round trip: so long after its sending a
+    /// packet that was overtaken counts as lost. `Recovery` raises it when a loss by the clock proves spurious.
+    reorder_time: u8 = time_threshold,
 
     /// RFC 9002 §6.1.1, kPacketThreshold: where every path begins, and never less.
     pub const packet_threshold = 3;
+    /// RFC 9002 §6.1.2, kTimeThreshold, in eighths: where every path begins, and never less.
+    pub const time_threshold = 9;
+    /// Where `reorder_time` stops growing: two round trips. A packet that is lost and has too few behind it for
+    /// the packet threshold is found so much later, and the timer of a probe waits as long.
+    pub const max_time_threshold = 16;
     /// Where `reorder` stops growing. The time threshold gives up a packet 1/8 of a round trip after its
     /// acknowledgement was due whatever this says, so a high value delays a retransmission by that much at
     /// most; what it bounds is the work of an ACK, which walks over this many entries.
@@ -138,7 +146,9 @@ pub const Path = struct {
 
     /// A reduction for loss, and what it would take to know that it was for nothing: every packet given up
     /// in its recovery period acknowledged after all (RFC 9438 §4.9.2, "all of them"). Whoever holds one for
-    /// a path drops it when anything else reduces that path's window or ends the period.
+    /// a path drops it when anything else reduces that path's window or ends the period. Persistent congestion
+    /// declared over those packets does neither: it is the same loss, and when all of it proves spurious the
+    /// window from before comes back as well (RFC 9438 §4.9.1).
     pub const Undo = struct {
         saved: congestion.Saved,
         /// `recovery_start` before it.
@@ -147,6 +157,9 @@ pub const Path = struct {
         first: u64,
         lost: u32,
         spurious: u32 = 0,
+        /// Persistent congestion followed: the path has no recovery period now, and the window is the minimum
+        /// or what slow start has made of it since.
+        collapsed: bool = false,
     };
 
     pub fn init(algorithm: congestion.Algorithm, max_datagram: u16, initial_rtt: u64) Path {
@@ -238,11 +251,31 @@ pub const Path = struct {
         p.reorder = @intCast(@max(p.reorder, @min(distance +| 1, max_packet_threshold)));
     }
 
-    pub fn persistentCongestion(p: *Path) void {
+    /// How long a packet may be overtaken before it counts as lost (§6.1.2): `reorder_time` eighths of the
+    /// round trip, 9/8 where no loss has proved spurious.
+    pub fn lossDelay(p: *const Path) u64 {
+        const base = @max(p.rtt.latest, p.rtt.smoothed);
+        const eighths: u64 = p.reorder_time;
+        return @max(base / 8 *| eighths +| base % 8 * eighths / 8, granularity);
+    }
+
+    /// A packet given up came through after all, acknowledged `after` its sending: one so late is waited for
+    /// from now on. Later than `max_time_threshold` allows changes nothing: waiting longer would not have kept
+    /// that packet, and every true loss would pay for it.
+    pub fn late(p: *Path, after: u64) void {
+        if (after < p.lossDelay()) return;
+        const eighths = (after *| 8) / @max(1, @max(p.rtt.latest, p.rtt.smoothed)) +| 1;
+        if (eighths <= max_time_threshold) p.reorder_time = @intCast(@max(p.reorder_time, eighths));
+    }
+
+    /// `undo`: the reduction for the loss that amounts to it, if one is remembered; it stays so.
+    pub fn persistentCongestion(p: *Path, undo: ?*Undo) void {
+        if (undo) |u| u.collapsed = true;
         p.congestion.onPersistentCongestion(p.max_datagram);
         p.recovery_start = null;
         // §5.2: the path is another one now.
         p.rtt.min = p.rtt.latest;
         p.reorder = packet_threshold;
+        p.reorder_time = time_threshold;
     }
 };

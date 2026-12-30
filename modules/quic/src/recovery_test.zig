@@ -940,7 +940,7 @@ test "datagrams under 1200 octets do not exist" {
 test "sizes" {
     try testing.expectEqual(@as(usize, 32), @sizeOf(@import("sent_packets.zig").SentPackets(check.Record).Entry));
     // The state of a connection beside its tables.
-    try testing.expect(@sizeOf(check.Recovery) <= 2800);
+    try testing.expect(@sizeOf(check.Recovery) <= 2900);
 }
 
 test "probe timeouts of two spaces that are both overdue come in one call, each with its own" {
@@ -1852,9 +1852,11 @@ test "spurious loss: what a path has learned to wait for is its own, and the pat
     try testing.expectEqual(@as(usize, 2), (try s.ackOne(.application, 13, 14)).lost);
 }
 
-test "spurious loss: persistent congestion is not taken back, and a loss of Handshake packets neither" {
-    var s = afterHandshake(.new_reno, true, true);
-    defer s.deinit();
+/// One packet acknowledged, then three sent over more than three probe timeouts and a fourth, which alone is
+/// acknowledged: 1 to 3 are given up and the window is the minimum.
+fn collapsed(undo: bool) !Subject {
+    var s = afterHandshake(.new_reno, undo, true);
+    errdefer s.deinit();
     _ = try s.send(.application, .{});
     s.now += 100 * ms;
     _ = try s.ackOne(.application, 0, 0);
@@ -1867,15 +1869,139 @@ test "spurious loss: persistent congestion is not taken back, and a loss of Hand
     s.now += 200 * ms;
     _ = try s.send(.application, .{});
     s.now += 100 * ms;
-    // 1 to 3 are given up, over more than three probe timeouts.
+    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
     try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 4, 4)).lost);
     try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
-    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
-    const late = try s.ackOne(.application, 1, 4);
-    try testing.expectEqual(@as(usize, 3), late.spurious);
-    try testing.expect(!late.undone);
-    try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
+    try testing.expectEqual(@as(?u64, null), s.r.path().recovery_start);
+    return s;
+}
 
+test "spurious loss: persistent congestion over packets that all arrived is taken back; with one missing, or a loss since, it stays" {
+    var s = try collapsed(true);
+    defer s.deinit();
+    try testing.expect(s.r.undo.?.collapsed);
+    try testing.expectEqual(@as(u32, 3), s.r.undo.?.lost);
+    // Two of the three say nothing yet.
+    const part = try s.ack(.application, &.{ .{ .smallest = 4, .largest = 4 }, .{ .smallest = 1, .largest = 2 } }, .{});
+    try testing.expectEqual(@as(usize, 2), part.spurious);
+    try testing.expect(!part.undone);
+    try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
+    // The third: the window from before the silence, and no recovery period, as before it.
+    const late = try s.ackOne(.application, 1, 4);
+    try testing.expectEqual(@as(usize, 1), late.spurious);
+    try testing.expect(late.undone);
+    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
+    try testing.expectEqual(@as(?u64, null), s.r.path().recovery_start);
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), s.r.undo);
+    try check.invariants(&s.r, &s.l);
+
+    // A packet lost after the collapse is a reduction of its own, and the one before is final.
+    var f = try collapsed(true);
+    defer f.deinit();
+    try f.sendMany(.application, 5);
+    f.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 2), (try f.ackOne(.application, 8, 9)).lost);
+    try testing.expect(!f.r.undo.?.collapsed);
+    try testing.expectEqual(@as(u64, 5), f.r.undo.?.first);
+    const window = f.r.path().congestion.window();
+    const old = try f.ack(.application, &.{ .{ .smallest = 8, .largest = 9 }, .{ .smallest = 1, .largest = 4 } }, .{});
+    try testing.expectEqual(@as(usize, 3), old.spurious);
+    try testing.expect(!old.undone);
+    try testing.expectEqual(window, f.r.path().congestion.window());
+    try check.invariants(&f.r, &f.l);
+
+    // Turned off, nothing is remembered and nothing comes back.
+    var off = try collapsed(false);
+    defer off.deinit();
+    try testing.expectEqual(@as(?recovery_path.Path.Undo, null), off.r.undo);
+    const nothing = try off.ackOne(.application, 1, 4);
+    try testing.expectEqual(@as(usize, 3), nothing.spurious);
+    try testing.expect(!nothing.undone);
+    try testing.expectEqual(@as(u64, 2400), off.r.path().congestion.window());
+}
+
+test "reordering: a packet the clock gave up that came after all makes the clock of its path wait that long" {
+    for ([_]bool{ true, false }) |adapt| {
+        var s = afterHandshake(.new_reno, true, adapt);
+        defer s.deinit();
+        // A round trip of 100 ms.
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        _ = try s.ackOne(.application, 0, 0);
+        try testing.expectEqual(@as(u64, 112_500_000), s.r.path().lossDelay());
+
+        // Three packets 10 ms apart; the last two are acknowledged 120 ms after the first left: two behind is
+        // within the packet threshold, 120 ms is past 9/8 of the round trip.
+        const first = s.now;
+        _ = try s.send(.application, .{});
+        s.now += 10 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 10 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        try testing.expectEqual(@as(usize, 1), (try s.ackOne(.application, 2, 3)).lost);
+        // It comes 140 ms after it left: 11.2 eighths of the round trip, so 12 are waited from now on.
+        s.now = first + 140 * ms;
+        const late = try s.ackOne(.application, 1, 3);
+        try testing.expectEqual(@as(usize, 1), late.spurious);
+        try testing.expect(late.undone);
+        try testing.expectEqual(@as(u16, 3), s.r.path().reorder);
+        try testing.expectEqual(@as(u8, if (adapt) 12 else 9), s.r.path().reorder_time);
+        try testing.expectEqual(@as(u64, if (adapt) 150 * ms else 112_500_000), s.r.path().lossDelay());
+
+        // The same again: this time the packet is waited for, and acknowledged like any other.
+        s.now += 1000 * ms;
+        const second = s.now;
+        _ = try s.send(.application, .{});
+        s.now += 10 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 10 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        try testing.expectEqual(@as(usize, if (adapt) 0 else 1), (try s.ackOne(.application, 5, 6)).lost);
+        if (!adapt) continue;
+        s.now = second + 140 * ms;
+        const kept = try s.ackOne(.application, 4, 6);
+        try testing.expectEqual(@as(usize, 1), kept.acked);
+        try testing.expectEqual(@as(usize, 0), kept.spurious);
+
+        // One that is lost is found when the longer wait is over, by the timer.
+        s.now += 1000 * ms;
+        const third = s.now;
+        _ = try s.send(.application, .{});
+        s.now += 10 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        try testing.expectEqual(@as(usize, 0), (try s.ackOne(.application, 8, 8)).lost);
+        const due = try s.fire();
+        try testing.expectEqual(@as(usize, 1), due.lost);
+        try testing.expectEqual(third + 150 * ms, s.now);
+        try check.invariants(&s.r, &s.l);
+    }
+}
+
+test "reordering: a late packet further behind than the packet threshold ever waits teaches the clock nothing" {
+    var s = afterHandshake(.new_reno, true, true);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 0, 0);
+    // Packet 1, then 130 more within 20 ms, all of them acknowledged 120 ms after the first left.
+    const first = s.now;
+    _ = try s.send(.application, .{});
+    s.now += 20 * ms;
+    try s.sendMany(.application, 130);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 1), (try s.ackOne(.application, 2, 131)).lost);
+    s.now = first + 140 * ms;
+    const late = try s.ackOne(.application, 1, 131);
+    try testing.expectEqual(@as(usize, 1), late.spurious);
+    // The count waits for as many as it may; the clock would be of no use beside it.
+    try testing.expectEqual(@as(u16, 128), s.r.path().reorder);
+    try testing.expectEqual(@as(u8, 9), s.r.path().reorder_time);
+}
+
+test "spurious loss: a loss of Handshake packets in the period keeps its reduction" {
     // Handshake packets are not remembered, so a period that one of them is lost in stays.
     var h = afterHandshake(.new_reno, true, true);
     defer h.deinit();

@@ -386,12 +386,17 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 - **Work of an ACK:** two binary searches per range (over as many places as numbers are missing) plus what is
   newly settled. Everything more than the packet threshold below the largest acknowledged is settled by that ACK
   and gone, so no later frame walks over it.
-- **Packets given up: four runs of numbers** (`lost_runs.LostRuns`, 72 octets), for the acknowledgement that comes
-  after all. 0-RTT and 1-RTT packets only: Initial and Handshake packets are a handful and their spaces soon gone.
-  Packets overtaken together are one run however many they are; a fifth run pushes the oldest out, and its late
-  acknowledgement then goes unnoticed, as every one did before 2026-12-29. Keeping the lost entries in the ring
-  instead was written and dropped: one lost packet held everything sent after it in the ring for two round trips,
-  and every ACK walked over it.
+- **Packets given up: a bit for each of the last 512 numbers, and four runs of numbers** (`lost_runs.LostRuns`,
+  208 octets), for the acknowledgement that comes after all. 0-RTT and 1-RTT packets only: Initial and Handshake
+  packets are a handful and their spaces soon gone. The bits are a window that ends at the highest number given
+  up, of one path, so single packets far apart are all remembered; for every 64 of them the time the newest was
+  sent is kept, which says how late an acknowledgement came (never later than it was). What the window leaves
+  behind, and what does not fit it (the other path, a number below it), is kept as runs: packets overtaken together
+  are one run however many they are; a fifth run pushes the oldest out, and its late acknowledgement then goes
+  unnoticed, as every one did before 2026-12-29. Until 2026-12-30 there were the four runs alone (72 octets), and
+  of single packets far apart only the last four were recognised. Keeping the lost entries in the ring instead was
+  written and dropped: one lost packet held everything sent after it in the ring for two round trips, and every
+  ACK walked over it.
 - **Packets received: a bitmap** of the last 8192 numbers (1 KiB; 256 for Initial and Handshake). The ranges of an
   ACK frame are read off the bits. A list of ranges was tried first: at 5 % loss and 5 % of the packets up to 60 ms
   late, on a 6 MiB window at 500 Mbit/s, 32 ranges threw away 4 % of the packets that were new, 128 ranges 2 %, the
@@ -404,7 +409,7 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 - **An ACK is refused before it is used.** All ranges are checked first, so a `ProtocolViolation` changed nothing.
   An `OutOfMemory` of the handler is reported after everything was done and told.
 
-`@sizeOf(Recovery(u64))` is about 2.6 KiB (2,680 octets), 1 KiB of it the bitmap, 192 what recognising a spurious
+`@sizeOf(Recovery(u64))` is about 2.8 KiB (2,824 octets), 1 KiB of it the bitmap, 336 what recognising a spurious
 loss takes. The ring comes on top, 32 octets per packet in
 flight, 256 octets at least.
 
@@ -414,6 +419,7 @@ flight, 256 octets at least.
 |---|---|---|
 | packet threshold, time threshold, granularity | 3, 9/8, 1 ms | RFC 9002 §6.1 |
 | packet threshold of a path that saw a spurious loss | up to 128 | ours; §6.1.1 permits a higher one |
+| time threshold of a path that saw a loss by the clock prove spurious | up to 16/8 | ours; §6.1.2 permits it; RACK bounds its reordering window by one round trip as well (RFC 8985) |
 | initial RTT | 333 ms | RFC 9002 §6.2.2 |
 | persistent congestion | 3 probe timeouts | RFC 9002 §7.6.1 |
 | initial and minimum window | min(10 m, max(2 m, 14 720)), 2 m | RFC 9002 §7.2 |
@@ -461,21 +467,37 @@ ahead, the number that is left out, one of another space) and changes nothing.
   first). Then window, threshold and for CUBIC `cwnd_prior`, W_max, K, W_est and the epoch are what they were, and
   the recovery period is the one before it, unless the window has grown past the saved one meanwhile. With nothing
   in flight at that moment the epoch of CUBIC comes back paused (§5.8): the reduction had ended it, so no
-  acknowledgment marked the path idle, and the silence that follows must not count as time on the curve. Not taken
-  back: after an ECN mark in that period (also one that the frame with the last late packet reports), after
-  persistent congestion, after the next reduction, when an Initial
+  acknowledgment marked the path idle, and the silence that follows must not count as time on the curve.
+  **Persistent congestion declared over those packets is taken back with them** (§4.9.1, since 2026-12-30): it is
+  the same loss seen for longer, so when every packet of it arrived, the window from before the first reduction
+  comes back in place of the minimum, unless slow start has passed it meanwhile; the round trip's minimum and the
+  two thresholds, which the collapse put back, begin anew. It needs packets held back for more than three probe
+  timeouts while a later one gets through, so it is rare: a delay that keeps the order (what F-RTO is for in TCP)
+  never gets that far here, because a probe timeout reduces nothing. Not taken back: after an ECN mark in that
+  period (also one that the frame with the last late packet reports), after the next reduction (also one for a
+  packet sent before the collapse and given up after it), when an Initial
   or Handshake packet was lost in that period, on a path that is not the one in use (one kept during a change of
-  address, one given up), for a packet that fell out of the four runs. `Outcome.spurious` counts the packets,
-  `Outcome.undone` says that a window came back. The handler is not told: it has sent the data again, and that is
-  not undone (backlog). The state for it is 120 octets of `Recovery`, once, not per path.
+  address, one given up), for a packet that fell out of the bits and the four runs. `Outcome.spurious` counts the
+  packets, `Outcome.undone` says that a window came back. The handler is not told: it has sent the data again,
+  and that is not undone (backlog). The state for it is 336 octets of `Recovery`, once, not per path.
 - **The packet threshold of a path rises with what the path shows** (§6.1.1; `Options.adapt_reordering`, on by
   default): a packet given up and then acknowledged, `d` sent packets below the largest acknowledged before that
   frame, makes it `d + 1`, up to 128. It never falls while the path lasts, except with persistent congestion, which
   puts it back to 3. Only the path in use learns: for a path kept during a change of address the numbers between
-  are packets of the other path. The time threshold is not changed, so a packet is still given up 1/8 of a round trip after
-  its acknowledgement was due: a raised threshold delays a retransmission by that much at most, and what the cap
-  bounds is the work of an ACK, which walks over as many entries. A peer that acknowledges a gap it never filled, to
-  get a window back or a threshold raised, takes the risk of every such ACK: the gap may be a number left out.
+  are packets of the other path. What the cap bounds is the work of an ACK, which walks over as many entries. A
+  peer that acknowledges a gap it never filled, to get a window back or a threshold raised, takes the risk of
+  every such ACK: the gap may be a number left out.
+- **The time threshold of a path rises likewise** (§6.1.2; the same option; since 2026-12-30): a packet given up
+  and then acknowledged `t` after it was sent, with `t` past what the clock waits now, makes the threshold the
+  eighths of the round trip (the larger of the latest and the smoothed, as for the delay itself) that exceed
+  `t`, from 9/8 up to 16/8. `t` is counted from the newest packet given up among the 64 numbers that one is
+  of, so never too long. A packet later than two round trips changes nothing: no threshold allowed here
+  would have kept it, and every true loss would pay for the attempt. Nor does one that came 128 or more packets
+  behind: the packet threshold gives such a packet up at its cap whatever the clock waits. It never falls while
+  the path lasts, except with persistent congestion. **The price:** a packet that is truly lost and has fewer
+  packets behind it than the packet threshold (the end of a burst) is found by the clock, so up to 7/8 of a
+  round trip later than before on a path that taught the clock to wait; the probe timer does not run while
+  that one does (§6.2.1).
 - A lost packet with only PADDING in flight counts for the window, not for persistent congestion.
 - The peer's `max_ack_delay` caps the reported delay once the handshake is confirmed (§5.3); in Initial and
   Handshake it is ignored.
@@ -525,9 +547,13 @@ did arrive is sent again.
 
 **Against an honest peer.** 6 MiB window, 100 ms, 5 % loss in both directions: in order, no packet is given up
 that had arrived, and none that is new is refused; with 5 % of the packets late by up to 60 ms still none is refused,
-while 4.1 % are retransmitted needlessly (4.3 % with the RFC's packet threshold of 3: packets that late are given
-up by the clock). With 2 % of the packets late by up to 3 ms, 0.5 % are retransmitted needlessly where the fixed
-threshold gave 1.7 %; what is left is later than the 128 packets the threshold rises to.
+while 4.1 % are retransmitted needlessly (4.3 % with the RFC's packet threshold of 3): at 500 Mbit/s 60 ms are
+3,100 packets, so both thresholds give such a packet up, and the packet threshold does at its cap of 128 whatever
+the clock would wait. The sender itself recognises 713 of those 4,117 when their acknowledgement comes (75 with
+the four runs alone): those whose number is still among the last 512 given up. With 2 % of the packets late by
+up to 3 ms, 0.5 % are retransmitted needlessly where the fixed threshold gave 1.7 %, and the sender recognises
+every one of them (522 of 522; 442 of 531 before); what is left is later than the 128 packets the threshold
+rises to.
 
 **On a simulated bottleneck** (10 Mbit/s, 40 ms, `src/sim/net.zig`):
 
@@ -537,6 +563,14 @@ threshold gave 1.7 %; what is left is later than the 128 packets the threshold r
 | a quarter of it | 85 % | 95 % |
 | one product, 0.1 % random loss | 81 % | 92 % |
 | CE marks from 20 packets on, endless queue: use, mean queue | 93 %, 8 packets | 99 %, 11 packets |
+| one product, 1 % of the packets up to 8 ms late | 99 % | 100 % |
+| one product, 1 % of the packets up to 30 ms late | 99 % | 99 % |
+
+With the RFC's constants the last two rows are 35 and 37 %, and 26 and 29 %: each late packet is a reduction. Of
+some 31,000 packets sent in 30 s, those given up though they arrived are 4 and 4 in the first of them (62 and 71
+with the constants, 19 and 13 while only the packet threshold rose), and 10 and 6 in the second (78 and 90 of a
+third as many sent with the constants; 213 for NewReno while the clock stayed at 9/8, each of them sent again and
+its reduction taken back): the clock of that path waits 14/8 and 12/8 of the round trip in the end.
 
 Two flows of one kind share within a factor of 1.4, also when one comes 10 s later; CUBIC beside NewReno takes
 about 57 %.
@@ -726,10 +760,10 @@ connections of an endpoint and are not in the numbers.
 
 | | Octets | Of these |
 |---|--:|---|
-| idle, client | 8,331 | the object 7,776; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
-| idle, server | 8,180 | the same without a certificate |
-| **bound held by a test** | **8,448** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
-| server, half open | 33,884 | TLS: joiner 9,220, flight 3,848, object 3,360; the object 7,776; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
+| idle, client | 8,587 | the object 8,032; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
+| idle, server | 8,436 | the same without a certificate |
+| **bound held by a test** | **8,704** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
+| server, half open | 34,140 | TLS: joiner 9,220, flight 3,848, object 3,360; the object 8,032; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
 | server, before the first octet | 28 KB | |
@@ -1696,15 +1730,18 @@ not change.
   0.9 to 1.4 %. Most of the profile's 4.4 % was the first read of the octets, which the seal would pay instead. On
   this figure the change is not worth a seal in pieces in three implementations; it stays here in case answers of
   megabytes become the common case and the figure is measured again there.
-- **A time threshold that adapts** (RFC 9002 §6.1.2 permits it; Google's quiche has one) — the packet threshold
-  that rises (2026-12-29) cures overtaking by packets, not by time: with 5 % of the packets up to 60 ms late on a
-  100 ms path, 4.1 % of what is sent is still given up though it arrived (4.3 % with the threshold fixed at 3),
-  and the sender recognises 75 of those 4,127, because they are single packets far apart and four runs are
-  remembered. Needs first: a memory that holds scattered packets (a bitmap over the last numbers beside the runs),
-  then 9/8 raised by what a late acknowledgement shows. Costs detection time of true losses.
-- **Undo after persistent congestion, and for Initial and Handshake packets** — today neither is taken back. The
-  first is the long silence that ends with everything acknowledged (what F-RTO is for in TCP); the second would
-  need the runs per space.
+- **Packets later than 128 packets behind** — done 2026-12-30: the memory of scattered packets and the time
+  threshold that adapts (see *Rules chosen where the RFCs leave one*). What is left: on a fast path a late packet is more than 128 numbers
+  behind (at 500 Mbit/s that is 2.5 ms), the packet threshold gives it up at its cap, and no clock helps: with
+  5 % of the packets up to 60 ms late on a 100 ms path, 4.1 % of what is sent is still given up though it
+  arrived. The cap bounds the work of an ACK, which walks over as many entries; raising it for such a path means
+  a walk that does not grow with it (the first packet not yet given up, kept between ACKs, instead of a scan from
+  the oldest). Not begun: no owner has such a path, and a real controller does not hold 500 Mbit/s at 5 % loss.
+- **Undo for Initial and Handshake packets** — a reduction is not taken back when one of them was lost in its
+  period; it would need the memory of packets given up per space. (After persistent congestion it is taken back
+  since 2026-12-30.) Also not taken back: a collapse after which a packet sent before it is given up, which is a
+  reduction of its own by RFC 9002 B.8 and ends the slow start that had just begun; treating such a packet as
+  part of the collapse would cure both.
 - **BBR** — see *What BBR would need*.
 - **ACK_FREQUENCY** (draft) — `AckTrackerOf.eliciting_threshold` and `max_delay` become fields the frame sets, and
   a call asks the peer for a rate.
@@ -1717,9 +1754,11 @@ not change.
   peer"): with 2 % of the packets up to 3 ms late, 10 % of the packets reported lost had arrived (531 of 5,294;
   27 % with the packet threshold fixed at 3), which is 0.5 % of all that was sent, and recovery itself saw 442 of
   them; with 5 % up to 60 ms late, 46 % had arrived and recovery saw 2 % of those. In order: none. So what there
-  is to save is at most 0.5 % of the octets where the threshold helps, and where it does not, recovery does not
-  see the packets that would have to be taken out. Not worth its state before the time threshold adapts; over real
-  connections `Stats.packets_lost_spurious` against `Stats.packets_lost` says how often it happens.
+  is to save is at most 0.5 % of the octets where the threshold helps, and where it does not, recovery did not
+  see the packets that would have to be taken out. Since 2026-12-30 it sees all of the first case and 17 % of the
+  second, and the thresholds leave less to save: on the 10 Mbit/s path with 1 % of the packets up to 30 ms late,
+  10 packets in 31,000. Still not worth its state; over real connections `Stats.packets_lost_spurious` against
+  `Stats.packets_lost` says how often it happens.
 - **Paths**: `preferred_address`. A look (`Connection.probe`) that outlives a move to another label (today that move ends
   it), and more than one look at a time: both wait for an owner with more than two ways. No driver calls `probe` yet:
   `quicio`'s `Worker.move` and the `http3` client move at once, because their case is a network that is gone. A

@@ -27,6 +27,10 @@ const Label = enum {
     congested,
     paced,
     persistent,
+    spurious,
+    undone,
+    collapse_undone,
+    clock_raised,
     never_sent,
     skipped,
     refused_frame,
@@ -199,6 +203,8 @@ const World = struct {
         const state = p.ecn.state;
         const recovering = p.recovery_start;
         const first_sample = p.rtt.first_sample;
+        const collapsed = if (w.r.undo) |u| u.collapsed else false;
+        const clock = p.reorder_time;
         const lost = w.l.count(.lost);
         const acked = w.l.count(.acked);
         const out = w.r.ackReceived(w.failing.allocator(), w.now, s, &parsed.frame.ack, &w.l) catch |err| switch (err) {
@@ -218,6 +224,15 @@ const World = struct {
         if (out.lost > 0) mark(.lost);
         if (out.lost != w.l.count(.lost) - lost) return error.LossesMiscounted;
         if (out.lost > 0 and first_sample != null and p.recovery_start == null and recovering != null) mark(.persistent);
+        if (out.spurious > 0) mark(.spurious);
+        if (out.undone) {
+            if (collapsed) mark(.collapse_undone) else mark(.undone);
+        }
+        if (out.undone and out.spurious == 0) return error.UndoneWithoutLatePacket;
+        if (p.reorder_time > clock) {
+            if (out.spurious == 0) return error.ClockRaisedWithoutLatePacket;
+            mark(.clock_raised);
+        }
         if (p.ecn.state != state) switch (p.ecn.state) {
             .capable => mark(.ecn_capable),
             .failed => mark(.ecn_failed),

@@ -60,7 +60,7 @@ fn compare(gpa: std.mem.Allocator, c: *const vectors.Curve) !u64 {
                 .pause => resume_at = now + e.span,
                 .loss, .persistent => {
                     try testing.expect(p.congestionEvent(now, last.sent));
-                    if (e.kind == .persistent) p.persistentCongestion();
+                    if (e.kind == .persistent) p.persistentCongestion(null);
                 },
             }
         }
