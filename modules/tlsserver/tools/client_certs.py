@@ -29,6 +29,17 @@ leaves `client_certs.zig` (and the interop recordings made with it) as they are:
   anchor.
 - `leaf_cert` (P-256): CN=client-chain-leaf, extendedKeyUsage clientAuth,
   issued by the intermediate; `leaf_pkcs8`, `leaf_scalar`.
+
+A chain whose intermediate ends before its leaf (a ticket's limit must follow
+the earliest end in the chain, not the leaf's), again in a file of its own:
+
+    python3 -I tools/client_certs.py --expiring-chain > src/client_expiring_chain_certs.zig
+
+- `anchor_cert`: CN=tlsserver-test-expiring-chain-anchor, as above.
+- `inter_cert`: CN=tlsserver-test-expiring-chain-intermediate, CA:true, valid
+  2026-01-01 .. 2036-01-01; `inter_not_after` is that end in seconds.
+- `leaf_cert` (P-256): CN=client-expiring-chain-leaf, clientAuth, issued by the
+  intermediate, valid to 2046; `leaf_scalar`.
 """
 
 import datetime
@@ -101,6 +112,13 @@ def postlude():
     print("}")
 
 
+def postlude_testkit():
+    """The chain files decode their hex with `testkit` (as committed since the
+    testkit.hex adoption); `client_certs.zig` keeps its own `hx`."""
+    print("")
+    print('const hx = @import("testkit").hex.bytes;')
+
+
 def chain():
     anchor_key = ec.generate_private_key(ec.SECP256R1())
     anchor_name = name("tlsserver-test-chain-anchor")
@@ -118,7 +136,32 @@ def chain():
     print(zig("leaf_pkcs8", pkcs8(leaf_key)))
     print("/// The private scalar, big-endian.")
     print(zig("leaf_scalar", leaf_key.private_numbers().private_value.to_bytes(32, "big")))
-    postlude()
+    postlude_testkit()
+
+
+def expiring_chain():
+    end_2036 = datetime.datetime(2036, 1, 1, tzinfo=UTC)
+    anchor_key = ec.generate_private_key(ec.SECP256R1())
+    anchor_name = name("tlsserver-test-expiring-chain-anchor")
+    anchor = build(anchor_name, anchor_name, anchor_key.public_key(), anchor_key, hashes.SHA256(), ca=True)
+    inter_key = ec.generate_private_key(ec.SECP256R1())
+    inter_name = name("tlsserver-test-expiring-chain-intermediate")
+    inter = build(inter_name, anchor_name, inter_key.public_key(), anchor_key, hashes.SHA256(), ca=True,
+                  not_after=end_2036)
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf = build(name("client-expiring-chain-leaf"), inter_name, leaf_key.public_key(), inter_key, hashes.SHA256(),
+                 eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+    prelude(" --expiring-chain", "a chain whose intermediate CA ends in 2036, ten years before the\n"
+            "//! anchor and the client leaf it issued (see the script).")
+    print(zig("anchor_cert", anchor))
+    print("/// Valid 2026-01-01 .. 2036-01-01.")
+    print(zig("inter_cert", inter))
+    print("/// Seconds since the epoch of the intermediate's `notAfter`.")
+    print("pub const inter_not_after: i64 = %d;" % int(end_2036.timestamp()))
+    print(zig("leaf_cert", leaf))
+    print("/// The private scalar, big-endian.")
+    print(zig("leaf_scalar", leaf_key.private_numbers().private_value.to_bytes(32, "big")))
+    postlude_testkit()
 
 
 def main():
@@ -183,4 +226,9 @@ def main():
 
 if __name__ == "__main__":
     import sys
-    chain() if sys.argv[1:] == ["--chain"] else main()
+    if sys.argv[1:] == ["--chain"]:
+        chain()
+    elif sys.argv[1:] == ["--expiring-chain"]:
+        expiring_chain()
+    else:
+        main()
