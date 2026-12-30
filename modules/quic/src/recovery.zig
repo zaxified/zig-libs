@@ -376,7 +376,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// `handleTimeout`, the events of the connection), which may give memory back.
         pub fn reserve(r: *Self, gpa: Allocator, space: Space, count: usize) error{OutOfMemory}!void {
             if (r.at(space).discarded) return;
-            return r.at(space).sent.reserve(gpa, count);
+            try r.at(space).sent.reserve(gpa, count);
+            // The memory of the model that the first packet of a BBR path begins.
+            if (r.current.congestion == .bbr and r.models[r.active] == null) r.models[r.active] = try gpa.create(congestion.bbr.Model);
         }
 
         pub const Sent = struct {

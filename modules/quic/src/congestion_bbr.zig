@@ -833,6 +833,12 @@ pub const Bbr = struct {
         if (b.model) |m| m.lossBegins();
     }
 
+    /// A recovery period is under way: no packet sent in it was acknowledged yet.
+    pub fn inLossRecovery(b: *const Bbr) bool {
+        const m = b.model orelse return false;
+        return m.in_loss_recovery;
+    }
+
     pub fn onPacketLost(b: *Bbr, now: Instant, snapshot: *const delivery_rate.Snapshot, size: u16) void {
         const m = b.model orelse return;
         m.onPacketLost(now, snapshot, size);

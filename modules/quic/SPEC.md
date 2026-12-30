@@ -586,18 +586,22 @@ written here:
 - **The model is a separate piece of memory**, 512 octets, that only a path running BBR has. The arm itself is a
   window and a pointer (16 octets), so a connection with CUBIC grew by 16 octets (the `models` of `Recovery`). The
   model comes with the first packet sent (`packetSent` returns `OutOfMemory` and has changed nothing if there is
-  none), is begun anew in place when another path takes its index or a Retry starts the connection again, and is
+  none; `reserve` gets its memory with the packet's place, so a packet that had room reserved does not fail), is begun anew in place when another path takes its index or a Retry starts the connection again, and is
   freed with the connection. One model serves all three packet number spaces.
 - **A packet in flight is 72 octets instead of 32**: the 40 octets of its `delivery_rate.Snapshot` (what was
   delivered and when, at the moment it left) lie behind the entries of `SentPackets` in the same allocation, and
   only when the controller samples (`sampled`).
 - **The pacing rate is the controller's** (`Controller.pacingRate` → `Pacer.setRate`) instead of window / round
-  trip. The bucket stays this module's (ten datagrams), not BBR's send quantum.
+  trip. The bucket stays this module's (what a millisecond brings, ten datagrams at least and 64 KiB at most), not
+  BBR's send quantum.
 - **Out of data.** A rate measured while the application had nothing to send says nothing about the path.
   `connection_send.datagram` calls `Recovery.outOfData` when no level has anything left, and the sampler marks the
   samples up to the packets in flight as limited by the application; only when neither the window nor the pacer
   holds the sender back, so a sender that is held back is never taken for an idle one.
-- **Loss** reaches the model per packet (`onPacketLost`), a recovery period begins as for the others, and a loss
+- **Loss** reaches the model per packet (`onPacketLost`). A recovery period begins as for the others but lasts
+  until the model heard of an acknowledged packet that was sent in it (`Path.inRecovery`): losses are found before
+  the acknowledgements of the same frame are told, so a packet sent in the period and given up by the frame that
+  ends it begins no second one (ngtcp2's `in_loss_recovery`). A loss
   that turns out to be none gives back the window and the model's bounds (`undo`). Persistent congestion leaves
   what is in flight and one datagram, no less than four.
 - **CE marks begin no recovery period.** They lower what may be in flight to 70 % of the window before the frame,
@@ -1942,7 +1946,7 @@ not change.
   simulated links only; no run against a real network or beside another stack's BBR. (b) Beside CUBIC at a queue
   of one bandwidth delay product it takes 65 to 70 % of the link, and its Startup drops 219 packets in 30 s at a
   queue of a quarter (CUBIC 41); both are BBR version 3 as ngtcp2 has it, and a change would leave the oracle.
-  (c) The pacer's bucket is ten datagrams whatever the rate; BBR's send quantum (smaller at low rates) is not
+  (c) The pacer's bucket is ten datagrams at least, however low the rate; BBR's send quantum (smaller at low rates) is not
   used. (d) CE marks are a bound of 70 % once per round trip, as in ngtcp2; the reaction to the share of marked
   packets (DCTCP style, for L4S) is not there.
 - **ACK_FREQUENCY** (draft 14) — done 2026-12-30 (→ *How often packets are acknowledged*). What is left, none of

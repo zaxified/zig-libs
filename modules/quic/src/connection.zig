@@ -984,6 +984,9 @@ pub const Connection = struct {
         };
         paths.tick(c);
         if (c.isOver()) return;
+        // The idle timeout is never less than three probe timeouts of the path in use. When that path was
+        // just given up for a faster one, the timeout may be over already, and no later call is owed for it.
+        if (c.idleDeadline()) |t| if (t <= c.now) return c.over(.idle_timeout);
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
         mtu.settle(c, if (due.probes[2] != 0) c.recovery.probe_count else 0);

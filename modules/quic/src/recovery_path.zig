@@ -205,6 +205,13 @@ pub const Path = struct {
     }
 
     pub fn inRecovery(p: *const Path, sent: Instant) bool {
+        // BBR's period lasts until the model heard of an acknowledged packet that was sent in it.
+        // Losses are found before the model hears of the frame's acknowledgements, so a packet sent
+        // in the period and given up by the frame that ends it is still of that period.
+        switch (p.congestion) {
+            .bbr => |*b| if (b.inLossRecovery()) return true,
+            else => {},
+        }
         const start = p.recovery_start orelse return false;
         return sent <= start;
     }

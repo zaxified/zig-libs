@@ -1,7 +1,7 @@
 quic — third-party attribution
 ====================================================================
 
-This module's own code is MIT (see the repository LICENSE). Three of its files
+This module's own code is MIT (see the repository LICENSE). Two of its files
 additionally carry SECOND copyright holders, whose notices MIT requires be
 preserved in any copy or substantial portion. Redistributing this module, alone
 or as part of zig-libs, must keep this file with it.

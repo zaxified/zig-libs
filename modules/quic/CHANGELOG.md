@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — Fix: after `handleTimeout`, `nextTimeout` could name a time that had passed, with the connection
+  still open. The idle timeout is never less than three probe timeouts of the path in use; when a path with a long
+  round trip was given up for want of proof and the path before taken again, the timeout could be over at that
+  moment, and only the next call ended the connection. It ends in the same call now (`Closed.idle_timeout`). A
+  caller that arms its timer from `nextTimeout` was told to fire at once and lost nothing but that call. Found by
+  the connection fuzz driver (seed 30682); the test is in `connection_paths_test`.
+
 - **2026-12-30** — **ADDED**, BBR version 3 (draft-ietf-ccwg-bbr) as a third congestion controller:
   `Config.algorithm = .bbr` (`congestion.Algorithm.bbr`). Off by default; with CUBIC or NewReno nothing changes on
   the wire, and a connection is 16 octets larger. BBR models the path (the highest delivery rate seen and the
@@ -14,7 +21,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   0.1 % (CUBIC 92 %). Two BBR flows share evenly; beside one CUBIC flow at a queue of one round trip it takes 65
   to 70 %, and at a queue of a quarter round trip its Startup drops 219 packets where CUBIC drops 41: the reasons
   it is not the default. Cost: 512 octets a path from the first packet sent, and 72 octets instead of 32 for a
-  packet in flight. New: `congestion.bbr` (`Model`, `Bbr`, `State`, `Pcg32`), `Controller.pacingRate` and
+  packet in flight; `Recovery.reserve` makes room for the model with the packet's place, so its promise that a
+  `packetSent` then does not fail for memory holds with BBR too. New: `congestion.bbr` (`Model`, `Bbr`, `State`, `Pcg32`), `Controller.pacingRate` and
   `deliveryRate`, `Pacer.setRate`, `Recovery.outOfData`, `Path.windowHeldBack` and `markEvent`,
   `SentPackets.sampled` and `snapshot`, and `Info.delivery_rate` (octets per second that the path was seen to
   deliver; null with the other controllers). **Changed signatures** (`quic.congestion`, for callers that drive a

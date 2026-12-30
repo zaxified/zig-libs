@@ -61,6 +61,36 @@ test "bbr: the model comes with the first packet; without memory for it the pack
     try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
 }
 
+test "bbr: room reserved for a packet is room for the model too, so the packet does not fail" {
+    var s = subject(false);
+    defer s.deinit();
+    // The table gets its memory, the model does not: the caller hears it before it builds the packet.
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, s.r.reserve(failing.allocator(), .application, 1));
+    try testing.expect(s.r.models[0] == null);
+
+    try s.r.reserve(testing.allocator, .application, 1);
+    try testing.expect(s.r.models[0] != null);
+    try testing.expect(s.r.path().congestion.bbr.model == null);
+    try check.invariants(&s.r, &s.l);
+    // Asked twice, it is there once.
+    const first = s.r.models[0].?;
+    try s.r.reserve(testing.allocator, .application, 1);
+    try testing.expectEqual(first, s.r.models[0].?);
+
+    var none: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try s.r.packetSent(none.allocator(), s.now, .application, .{ .number = 0, .size = 1200, .ack_eliciting = true, .in_flight = true, .record = try s.l.add() });
+    try testing.expectEqual(first, modelOf(&s));
+    try testing.expectEqual(@as(u64, 12000), modelOf(&s).window);
+    try check.invariants(&s.r, &s.l);
+
+    // CUBIC has no model to make room for.
+    var c: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .cubic });
+    defer c.deinit();
+    try c.r.reserve(testing.allocator, .application, 1);
+    try testing.expect(c.r.models[0] == null and c.r.models[1] == null);
+}
+
 test "bbr: an acknowledgement brings the model what was delivered, the round trip and a rate for the pacer" {
     var s = subject(false);
     defer s.deinit();
@@ -241,6 +271,44 @@ test "bbr: lost packets reach the model with what was in flight when they left; 
     try testing.expectEqual(@as(u32, 0), m.loss_events_in_round);
     try testing.expectEqual(window, s.r.path().congestion.window());
     try testing.expectEqual(m.window, s.r.path().congestion.window());
+}
+
+test "bbr: a recovery period lasts until the model heard of a packet sent in it; a loss found before that begins no second one" {
+    var s = subject(true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    const m = modelOf(&s);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 2), (try s.ackOne(.application, 3, 4)).lost);
+    const began = s.now;
+    try testing.expectEqual(@as(?u64, began), m.recovery_start);
+    const kept = m.prior_window;
+
+    // Five more, sent in the period. The frame that acknowledges two of them gives up two others, and
+    // the losses are found before the model hears of the acknowledgement: they are of the period
+    // under way, which that acknowledgement then ends.
+    s.now += 1 * ms;
+    try s.sendMany(.application, 5);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 8), (try s.ackOne(.application, 13, 14)).lost);
+    try testing.expect(!m.in_loss_recovery);
+    try testing.expectEqual(@as(?u64, began), m.recovery_start);
+    try testing.expectEqual(@as(?u64, began), s.r.path().recovery_start);
+    // What a loss taken back would restore is what there was before the first loss, and all ten have to come.
+    try testing.expectEqual(kept, m.prior_window);
+    try testing.expectEqual(@as(u32, 10), s.r.undo.?.lost);
+    try check.invariants(&s.r, &s.l);
+
+    // The period is over: the next loss of a packet sent after it began is a new one.
+    s.now += 1 * ms;
+    try s.sendMany(.application, 5);
+    s.now += 100 * ms;
+    try testing.expectEqual(@as(usize, 3), (try s.ackOne(.application, 18, 19)).lost);
+    try testing.expect(m.in_loss_recovery);
+    try testing.expectEqual(@as(?u64, s.now), m.recovery_start);
+    try testing.expectEqual(@as(?u64, s.now), s.r.path().recovery_start);
+    try testing.expectEqual(@as(u32, 3), s.r.undo.?.lost);
+    try check.invariants(&s.r, &s.l);
 }
 
 test "bbr: a loss found by the timer is the model's too, and persistent congestion leaves it four datagrams" {
