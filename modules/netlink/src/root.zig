@@ -2758,8 +2758,10 @@ pub const Socket = struct {
     /// `openProtocol` plus a multicast subscription: `groups` is the legacy
     /// 32-bit `sockaddr_nl.nl_groups` **bit set**, so a kernel group numbered
     /// *n* is bit *n-1* (e.g. conntrack's `NFNLGRP_CONNTRACK_NEW` = 1 is
-    /// `1 << 0`). Binding to any group needs `CAP_NET_ADMIN` in the network
-    /// namespace and answers `error.AccessDenied` without it.
+    /// `1 << 0`). Whether a group needs a privilege is the protocol's choice:
+    /// nfnetlink's want `CAP_NET_ADMIN` in the network namespace and answer
+    /// `error.AccessDenied` without it; rtnetlink's (`RTNLGRP`, what `ip
+    /// monitor` hears) are open to every process.
     pub fn openProtocolGroups(gpa: std.mem.Allocator, protocol: u32, groups: u32) OpenError!Socket {
         if (comptime builtin.os.tag != .linux)
             @compileError("netlink.Socket is Linux-only (AF_NETLINK raw syscalls)");

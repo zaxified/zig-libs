@@ -11,6 +11,7 @@
 //! the next one is tried after a quarter of a second, or at once when one has failed. In which order: `client_addresses.zig`.
 
 const std = @import("std");
+const netaddr = @import("netaddr");
 const datagram = @import("datagram.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
@@ -108,6 +109,9 @@ pub fn Pool(comptime E: type) type {
 
             origin: *Origin,
             address: Address,
+            /// If `E` keeps it: the address this machine sent from when the connection began, or after its last move.
+            /// The pool does not look at it.
+            from: ?netaddr.Ip = null,
             /// It neither spends a ticket nor takes one.
             no_ticket: bool = false,
             h3: H3,
@@ -115,6 +119,8 @@ pub fn Pool(comptime E: type) type {
             up: bool = false,
             /// It takes no more requests.
             retired: bool = false,
+            /// Retired by `stayed`: how it ends is no word about its address.
+            left_behind: bool = false,
             /// The server's limit is reached.
             full: bool = false,
             /// The end was our wish.
@@ -154,6 +160,9 @@ pub fn Pool(comptime E: type) type {
             }
             p.origins.deinit(p.gpa);
             p.places.deinit(p.gpa);
+            // Empty, not undefined: a task that was posted before the worker left may still look at them.
+            p.origins = .empty;
+            p.places = .empty;
         }
 
         fn giveBack(x: *Exchange, err: Error) void {
@@ -394,6 +403,11 @@ pub fn Pool(comptime E: type) type {
                 if (o.waiting.items.len != 0) p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
                 p.inVain(o, err);
             }
+            p.handOn(o);
+        }
+
+        /// Those who wait for `o` have no connection that takes requests any more: they get the next one.
+        fn handOn(p: *Self, o: *Origin) void {
             for (o.waiting.items) |x| {
                 x.acquire();
                 defer x.release();
@@ -402,6 +416,31 @@ pub fn Pool(comptime E: type) type {
                 x.ring();
             }
             p.pump(o);
+        }
+
+        /// The client sends from elsewhere now (`Client.move`), and `pl` could not come along: it is where it was, on a
+        /// network that may be gone, where a request would wait until the connection counts as lost. So it takes no
+        /// more requests. Those it has go on, and it ends with the last of them, or when `E` closes it (a second
+        /// move gives up the socket it is on). It still counts as one of `Settings.connections` until then. One that
+        /// was not up yet ends at once, and its address is tried again from where the client sends now, with those
+        /// behind it. It has done nothing wrong: nothing is said against its address, now or when it ends, and
+        /// nobody's patience is used up.
+        pub fn stayed(p: *Self, pl: *Place) void {
+            if (pl.retired or pl.cause != null) return;
+            const o = pl.origin;
+            pl.retired = true;
+            pl.left_behind = true;
+            pl.link.wake();
+            if (pl.up) {
+                if (o.current != pl) return;
+                o.current = null;
+                return p.handOn(o);
+            }
+            // What went early waits again. `gone` dials when the attempt has ended: from this address on.
+            p.takeBack(pl, .cancel);
+            var at: u8 = 0;
+            while (at < o.count and !o.addresses[at].eql(&pl.address)) at += 1;
+            if (at < o.at) o.at = at;
         }
 
         /// One more connection that was of no use to those who wait. The last one in a row ends their wait.
@@ -485,8 +524,9 @@ pub fn Pool(comptime E: type) type {
                 if (o.current == null and o.last_error != error.TlsFailed) o.last_error = err;
             } else {
                 _ = p.counts.open.fetchSub(1, .monotonic);
-                // Whoever waits behind another connection that is up has nothing to do with this one.
-                if (pl.served and !pl.answered) {
+                // Whoever waits behind another connection that is up has nothing to do with this one. Nor is it the
+                // address that failed when the network under a connection went away.
+                if (pl.served and !pl.answered and !pl.left_behind) {
                     p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
                     if (o.current == null or o.current == pl) p.inVain(o, err);
                 }

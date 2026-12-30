@@ -8,6 +8,8 @@ const std = @import("std");
 const quic = @import("quic");
 const quicio = @import("quicio");
 const tlsclient = @import("tlsclient");
+const netaddr = @import("netaddr");
+const addresses = @import("client_addresses.zig");
 const client = @import("client.zig");
 const pool = @import("client_pool.zig");
 const exchange = @import("client_exchange.zig");
@@ -41,6 +43,8 @@ const Driver = struct {
             tls.server_name = name;
         } else tls.host = .{ .explicit = name };
         if (place.no_ticket) tls.session_cache = null;
+        // For `follow`: a later answer to the same question says whether the machine is in another network.
+        place.from = e.source(addresses.ipOf(&address));
         d.worker().connect(.{ .remote = address, .tls = &tls, .config = &e.config }, place) catch |err| return switch (err) {
             error.TooMany => error.TooMany,
             error.Closing => error.Closing,
@@ -77,8 +81,17 @@ const App = struct {
     looker: Group.Task = .{ .func = look },
     /// `looker` is on its way.
     asked: std.atomic.Value(bool) = .init(false),
+    /// The worker's socket is on an address `Client.move` was given, until it is given none. The worker's.
+    pinned: bool = false,
 
     pub const Conn = *Pool.Place;
+
+    /// After a move: every connection is asked about, at the next change, from where the machine sends now. Also
+    /// those that stayed, which end, and what was begun in their place meanwhile.
+    fn sent(a: *App) void {
+        const source = a.driver.engine.source;
+        for (a.pool.places.items) |pl| pl.from = source(addresses.ipOf(&pl.address)) orelse pl.from;
+    }
 
     pub fn incoming(_: *App, _: *const quic.endpoint.Incoming) quicio.Decision {
         return .ignore;
@@ -105,6 +118,11 @@ const App = struct {
 
     pub fn gone(a: *App, conn: *Conn) void {
         a.pool.gone(conn.*);
+    }
+
+    /// `Worker.move` could not take it along, whatever the reason.
+    pub fn stayed(a: *App, conn: *Conn, _: *quic.Connection, _: quicio.StayError) void {
+        a.pool.stayed(conn.*);
     }
 
     /// The worker leaves, also because of an error, and nobody looks into the mailbox any more: so it takes nothing from
@@ -135,6 +153,8 @@ pub const Engine = struct {
     config: quic.connection.Config,
     /// What every connection starts with, but for the name.
     tls: tlsclient.quic.Options,
+    /// Where this machine would send from to an address. Tests put a network of their own here.
+    source: *const fn (netaddr.Ip) ?netaddr.Ip = addresses.sourceOf,
     group: Group,
 
     /// In place.
@@ -239,9 +259,9 @@ pub const Engine = struct {
     pub fn move(e: *Engine, to: ?Address) client.MoveError!client.Moved {
         var result: client.MoveError!void = {};
         var sum: client.Moved = .{};
-        for (0..e.apps.len) |i| {
-            var m: Mover = .{ .io = e.io, .to = to };
-            if (!e.group.post(i, &m.task)) return error.Closing;
+        for (e.apps) |*a| {
+            var m: Mover = .{ .io = e.io, .app = a, .to = to };
+            if (!e.group.post(a.driver.index, &m.task)) return error.Closing;
             // A task that was taken is run.
             m.done.waitUncancelable(e.io);
             sum.moved += m.moved.moved;
@@ -257,9 +277,63 @@ pub const Engine = struct {
         return sum;
     }
 
+    /// `Client.moveIfChanged`: each worker that has a connection whose datagrams would leave from another address now
+    /// than when it began, or last moved, moves as by `move(null)`. A connection the machine has no way to at this
+    /// moment says nothing: where its way leads is seen when there is one again. A worker that `move` put on an
+    /// address the caller chose stays there: the caller knows something the routes do not say.
+    pub fn follow(e: *Engine) client.MoveError!client.Moved {
+        var result: client.MoveError!void = {};
+        var sum: client.Moved = .{};
+        for (e.apps) |*a| {
+            var f: Follower = .{ .io = e.io, .app = a };
+            if (!e.group.post(a.driver.index, &f.task)) return error.Closing;
+            f.done.waitUncancelable(e.io);
+            sum.moved += f.moved.moved;
+            sum.stayed += f.moved.stayed;
+            f.result catch |err| {
+                result = switch (err) {
+                    error.OptionUnsupported, error.NotUdpSocket, error.NotBound, error.Connected, error.InvalidSocket, error.SharedPort => error.Unexpected,
+                    else => |x| x,
+                };
+            };
+        }
+        try result;
+        return sum;
+    }
+
+    const Follower = struct {
+        task: Group.Task = .{ .func = run },
+        io: Io,
+        app: *App,
+        result: quicio.MoveError!void = {},
+        moved: quicio.Moved = .{},
+        done: Io.Event = .unset,
+
+        fn run(task: *Group.Task, w: *Group.Worker) void {
+            const f: *Follower = @fieldParentPtr("task", task);
+            defer f.done.set(f.io);
+            if (f.app.pinned) return;
+            const places = &f.app.pool.places;
+            const source = f.app.driver.engine.source;
+            const elsewhere = for (places.items) |pl| {
+                const was = pl.from orelse continue;
+                const is = source(addresses.ipOf(&pl.address)) orelse continue;
+                if (!is.eql(was)) break true;
+            } else false;
+            if (!elsewhere) return;
+            f.moved = w.move(.{ .address = null }) catch |err| {
+                // Asked again at the next change: what they began from is as it was.
+                f.result = err;
+                return;
+            };
+            f.app.sent();
+        }
+    };
+
     const Mover = struct {
         task: Group.Task = .{ .func = run },
         io: Io,
+        app: *App,
         to: ?Address,
         result: quicio.MoveError!void = {},
         moved: quicio.Moved = .{},
@@ -267,8 +341,13 @@ pub const Engine = struct {
 
         fn run(task: *Group.Task, w: *Group.Worker) void {
             const m: *Mover = @fieldParentPtr("task", task);
-            if (w.move(.{ .address = m.to })) |x| m.moved = x else |err| m.result = err;
-            m.done.set(m.io);
+            defer m.done.set(m.io);
+            m.moved = w.move(.{ .address = m.to }) catch |err| {
+                m.result = err;
+                return;
+            };
+            m.app.pinned = m.to != null;
+            m.app.sent();
         }
     };
 

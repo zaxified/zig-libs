@@ -24,6 +24,7 @@ const https_records = @import("https_records.zig");
 const Desk = @import("client_ask.zig").Desk;
 const Question = @import("client_ask.zig").Question;
 const UserEngine = @import("client_engine.zig").Engine;
+const Watch = @import("client_watch.zig").Watch;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -112,6 +113,12 @@ pub const Options = struct {
         /// (RFC 8305 section 5, which recommends 250 ms and no less than 10). An address the network reports as
         /// unreachable (ICMP) does not use up its time: the next one is tried at once.
         attempt_delay_ms: u32 = 250,
+        /// The client hears when the system's addresses or routes change (Linux: rtnetlink, as `ip monitor`), and
+        /// calls `moveIfChanged` by itself, on a thread it keeps for that: a laptop that changes network, a tunnel
+        /// that comes up. Off: the program calls `move` or `moveIfChanged` when it knows. `init` fails where the
+        /// process may not open a netlink socket (a sandbox that allows no such family: `error.AccessDenied`, or
+        /// `error.Unexpected`). While the client is on an address that `move` was given, the watch does nothing.
+        watch_network: bool = false,
         /// How many octets a server may be ahead of who reads them: of one answer, and of a whole connection.
         max_stream_window: u32 = 6 << 20,
         max_connection_window: u64 = 16 << 20,
@@ -165,7 +172,10 @@ pub const MoveError = error{
 pub const Moved = struct {
     /// Connections that are on their way to the new socket.
     moved: u32 = 0,
-    /// Connections that stayed where they were, or were closed because they could not.
+    /// Connections that could not move. They take no more requests, end what they have where they were, and are
+    /// closed; the next request has a new connection from the new socket. One that was not up yet is begun again.
+    /// The client keeps the socket it left for them until it moves once more: then they are closed with what they
+    /// still had, which fails with `error.ConnectionClosed`.
     stayed: u32 = 0,
 };
 
@@ -212,6 +222,10 @@ pub const Stats = struct {
     fallbacks: u64 = 0,
     /// Sent once more: the server had not begun with it, or wanted it after the handshake (425).
     repeated: u64 = 0,
+    /// `moveIfChanged`, called by the program or by `connections.watch_network`: how often, and how often it
+    /// returned with a connection moved or retired (a call that failed in one worker is not among them).
+    network_checks: u64 = 0,
+    network_moves: u64 = 0,
     transport: Traffic = .{},
 };
 
@@ -246,6 +260,10 @@ pub const Client = struct {
     answered: std.atomic.Value(u64) = .init(0),
     fallbacks: std.atomic.Value(u64) = .init(0),
     repeated: std.atomic.Value(u64) = .init(0),
+    network_checks: std.atomic.Value(u64) = .init(0),
+    network_moves: std.atomic.Value(u64) = .init(0),
+    /// With `connections.watch_network`.
+    watch: ?Watch = null,
     engine: union(enum) { user: UserEngine },
 
     /// In place, and never moved: `c` is used by its threads, which are running when this returns. `gpa` has to be safe for
@@ -294,6 +312,17 @@ pub const Client = struct {
             c.engine.user.deinit();
         }
         try c.engine.user.start();
+        if (options.connections.watch_network) {
+            c.watch = @as(Watch, undefined);
+            try c.watch.?.start(gpa, c, heard);
+        }
+    }
+
+    /// `Watch.changed`.
+    fn heard(ctx: *anyopaque) void {
+        const c: *Client = @ptrCast(@alignCast(ctx));
+        // Nobody is there to hear of an error: the next change asks again.
+        _ = c.moveIfChanged() catch {};
     }
 
     /// The datagrams of the request behind `res`: an upgrade over HTTP/3, with `Options.datagrams`, that the server
@@ -330,6 +359,8 @@ pub const Client = struct {
     /// `HttpsRecords.ask` where one is under way, and waits for it.
     pub fn deinit(c: *Client) void {
         c.closing.store(true, .seq_cst);
+        // Before the workers leave: a check under way waits for them.
+        if (c.watch) |*w| w.stop();
         if (c.desk) |*d| d.close();
         c.engine.user.finish();
         while (true) {
@@ -353,15 +384,37 @@ pub const Client = struct {
 
     /// For a client whose network has changed: its HTTP/3 connections go on from another socket, bound to
     /// `address`, or where the system chooses (null), and requests under way go on with them. Give a port of 0 where
-    /// `workers` is more than one. Nothing calls this by itself. A connection that may not move (handshake not yet
-    /// confirmed, the server has forbidden it, or it has no connection ID left for it) stays where it is, and one
-    /// whose new way does not answer goes back. Connections made from now on use the new socket. Connections over
-    /// TCP are not touched. Any thread but the client's own; it waits until its workers have done it. An error is
-    /// that of the first worker that could not; others may have moved. See `quicio.Worker.move`.
+    /// `workers` is more than one. Nothing calls this by itself but `connections.watch_network`, through
+    /// `moveIfChanged`. A connection that may not move (handshake not yet confirmed, the server has forbidden it, or
+    /// it has no connection ID left for it) stays where it is: it ends what it has, takes no more requests, and is
+    /// closed. The socket it is on is kept for one move: a second move before it has ended closes it, and what it
+    /// still had fails. One whose new way does not answer goes back. Connections made from now on use the new
+    /// socket. With an `address`, the client stays on it: `moveIfChanged` and the watch do nothing until `move(null)`
+    /// gives the choice back to the system. Connections over TCP are not touched. Any thread but the client's own;
+    /// it waits until its workers have done it. An error is that of the first worker that could not; others may
+    /// have moved. See `quicio.Worker.move`.
     pub fn move(c: *Client, address: ?std.Io.net.IpAddress) MoveError!Moved {
         if (!c.enter()) return error.Closing;
         defer c.leave();
         return c.engine.user.move(address);
+    }
+
+    /// For a program that is told that the network may have changed and not how (a message of the system, the wake
+    /// from sleep); `connections.watch_network` calls it too. Each worker asks the system where it would send from now
+    /// to the servers it is connected to, and moves as by `move(null)` if for one of them that is another address than
+    /// when the connection began or last moved. Else nothing happens, so it may be called often: an address that
+    /// was added beside the one in use, or a route elsewhere, costs a question for each connection. Not seen: another
+    /// network in which the machine has the same address as before (a connection there goes on if the server takes
+    /// the new way by itself, and counts as lost after `silence_ms` if not); a server at a link-local IPv6 address,
+    /// whose way depends on an interface the question does not name. Nothing happens either while the client is on
+    /// an address that `move` was given. Any thread but the client's own.
+    pub fn moveIfChanged(c: *Client) MoveError!Moved {
+        if (!c.enter()) return error.Closing;
+        defer c.leave();
+        _ = c.network_checks.fetchAdd(1, .monotonic);
+        const m = try c.engine.user.follow();
+        if (m.moved != 0 or m.stayed != 0) _ = c.network_moves.fetchAdd(1, .monotonic);
+        return m;
     }
 
     /// What an origin says in `alt-svc`, for a caller that knows it from elsewhere, or remembers it from the last time.
@@ -375,6 +428,8 @@ pub const Client = struct {
         s.answered = c.answered.load(.monotonic);
         s.fallbacks = c.fallbacks.load(.monotonic);
         s.repeated = c.repeated.load(.monotonic);
+        s.network_checks = c.network_checks.load(.monotonic);
+        s.network_moves = c.network_moves.load(.monotonic);
         return s;
     }
 

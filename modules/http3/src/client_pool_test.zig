@@ -413,6 +413,99 @@ test "an address on trial has no ticket, and those behind it have" {
     }
 }
 
+test "a connection that stayed at a move takes no more requests: the next one has a new connection, and nothing is said against the address" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const first = try ask(&p, false);
+    defer first.drop();
+    p.look();
+    try located(&p, first, &.{1});
+    e.up(&p, 0);
+    try testing.expectEqual(.sent, first.stage);
+    // One that the connection has not taken yet: it was told that there is a connection, and waits for its turn.
+    const second = try ask(&p, false);
+    defer second.drop();
+    p.look();
+    try testing.expectEqual(.connected, second.stage);
+    try testing.expect(second.place == null);
+
+    p.stayed(e.places[0]);
+    // Twice is once: a second move tells it again.
+    p.stayed(e.places[0]);
+    try testing.expect(e.places[0].retired);
+    // What it has goes on, and it stays for that.
+    try testing.expectEqual(.sent, first.stage);
+    try testing.expectEqual(null, first.failure);
+    try testing.expect(p.drive(e.places[0], e.time) == .wait);
+    try testing.expect(second.place == null);
+
+    // Who waited for it is handed on, and the addresses are asked for anew: the network is another one.
+    try testing.expectEqual(.queued, second.stage);
+    try located(&p, second, &.{1});
+    try testing.expectEqual(2, e.n);
+    e.up(&p, 1);
+    try testing.expectEqual(.sent, second.stage);
+    try testing.expect(second.place == @as(?*anyopaque, e.places[1]));
+    try testing.expectEqual(0, e.fails);
+
+    // One with nothing to do that stays ends in its next turn.
+    const third = try askAt(&p, "b:443>b:443", false);
+    p.look();
+    try located(&p, third, &.{7});
+    third.drop();
+    p.look();
+    e.up(&p, 2);
+    try testing.expect(e.places[2].streams.items.len == 0 and !e.places[2].retired);
+    p.stayed(e.places[2]);
+    try testing.expectEqual(.done, p.drive(e.places[2], e.time));
+    e.gone(&p, 2);
+    try testing.expectEqual(0, e.fails);
+
+    // The network it was left on is gone, or the client moved once more: what it had fails, and that is no word
+    // against the address, which serves the second request from where the client is now.
+    e.places[0].cause = .lost;
+    e.gone(&p, 0);
+    try testing.expect(first.failure.? == error.ConnectionClosed);
+    try testing.expectEqual(0, e.fails);
+    try testing.expectEqual(null, second.failure);
+    try testing.expectEqual(.sent, second.stage);
+}
+
+test "an attempt under way at a move ends, and its address is tried again with those behind it" {
+    for ([_]@FieldType(Engine, "early"){ .none, .accepted }) |early| {
+        errdefer std.debug.print("early data {t}\n", .{early});
+        var e: Engine = .{ .early = early };
+        var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+        defer e.end(&p);
+        const x = try ask(&p, early != .none);
+        defer x.drop();
+        p.look();
+        try located(&p, x, &.{ 1, 2 });
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqual(early != .none, x.place != null);
+        e.time += 250 * std.time.ns_per_ms;
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqualSlices(u16, &.{ 1, 2 }, e.ports[0..e.n]);
+
+        for (0..2) |i| p.stayed(e.places[i]);
+        // What went early waits again, as if nothing had been sent.
+        try testing.expect(x.place == null);
+        try testing.expectEqual(null, x.failure);
+        // Each ends in its next turn, and the first to be gone begins with the first address again.
+        for (0..2) |i| {
+            try testing.expectEqual(.done, p.drive(e.places[i], e.time));
+            e.gone(&p, i);
+        }
+        try testing.expectEqualSlices(u16, &.{ 1, 2, 1, 2 }, e.ports[0..e.n]);
+        try testing.expectEqual(null, x.failure);
+        try testing.expectEqual(0, e.fails);
+        e.up(&p, 2);
+        try testing.expectEqual(.sent, x.stage);
+        try testing.expect(x.place == @as(?*anyopaque, e.places[2]));
+    }
+}
+
 /// One connection over a transport that has datagrams.
 const Lone = struct {
     pair: StreamsTransport.Pair = undefined,
