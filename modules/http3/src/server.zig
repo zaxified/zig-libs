@@ -2024,6 +2024,8 @@ pub fn ServerConnection(comptime T: type) type {
             c.roused = false;
             const holds = c.holdsBack();
             for (c.outs.items) |o| {
+                // One without a rate has no window, so nothing would ever begin its count anew.
+                if (o.look_every == 0) continue;
                 const job = c.bodyDue(o) orelse continue;
                 const waits = !job.streaming or (o.awaits and job.owed == 0);
                 if (o.look_at) |at| {
