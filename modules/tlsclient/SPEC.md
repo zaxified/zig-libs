@@ -151,6 +151,15 @@ marked `zig-libs tlsclient` in `Client.zig`:
   in `ConnectionInfo` (`did_resume`) and still runs `verify_connection`.
   Not offered past the ticket lifetime (≤ 7 days) or the leaf's notAfter.
   PSK derivation, binder and the NewSessionTicket codec are `tlsresume`'s.
+  A ticket stays in its entry until a newer one replaces it, so by default
+  two connections may offer the same one (Go's client does). With
+  `SessionCache.offer_once` (false by default) the connection that puts a
+  TLS 1.3 ticket into its hello marks the entry spent, over TCP and in
+  `QuicClient` (RFC 8446 appendix C.4: an observer cannot link two
+  connections by the ticket; RFC 9250 §5.5.3 asks it of DNS over QUIC). The
+  entry stays, with its chain, for the tickets of the connection that took
+  it; until one comes, the next connection is a full handshake that takes
+  the entry over. TLS 1.2 tickets are not touched.
 - **TLS 1.2 session resumption** (RFC 5077 tickets, as Go's client does them; the rules
   are below). The same `SessionCache` entry (one per
   server name) holds either kind: for TLS 1.2 the master secret

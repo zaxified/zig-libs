@@ -255,6 +255,14 @@ pub const SessionCache = struct {
     entries: []ClientSession,
     next_generation: u64 = 1,
     lock: ?Lock = null,
+    /// A TLS 1.3 ticket is offered by one connection only (RFC 8446 appendix
+    /// C.4: a ticket offered twice lets an observer link the two
+    /// connections). The entry stays, with its chain, for the tickets of the
+    /// connection that took it; until one comes, the next connection makes a
+    /// full handshake and takes the entry over. False, the default: a ticket
+    /// is offered until a newer one replaces it or its time is over, as Go's
+    /// client does. TLS 1.2 tickets are not touched.
+    offer_once: bool = false,
 
     pub const Lock = struct {
         io: std.Io,

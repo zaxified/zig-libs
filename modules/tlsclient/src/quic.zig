@@ -512,6 +512,8 @@ pub const QuicClient = struct {
         if (e.generation != generation or !e.fresh(c.now_ms)) return;
         c.offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(c.now_ms), e.ticket_age_add) };
         @memcpy(c.offer.?.ticket_buf[0..e.ticket_len], e.ticket());
+        // What follows reads the entry, not its ticket, so it may go here.
+        if (cache.offer_once) e.usable = false;
 
         // 0-RTT needs the protocol the ticket was issued under on offer again
         // (RFC 9001 §4.6.3) and its transport parameters (RFC 9000 §7.4.1).
