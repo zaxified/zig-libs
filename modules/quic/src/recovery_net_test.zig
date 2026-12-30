@@ -447,7 +447,7 @@ test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
         // 41.4: 60 ms are 3,100 packets here, so the packet threshold gives such a packet up at its cap of 128
         // whatever the clock would wait, and the clock learns only from the few that came less than 128 behind
         // (10/8 here). The sender itself sees 713 of the 4,117 (75 before 2026-12-30): those that come while
-        // their number is among the last 512 given up.
+        // their number is within the window of bits (the last 449 to 512 numbers).
         .{ .name = "5 % late by up to 60 ms", .up = wild, .spurious_pm = .{ null, 60 }, .seen_percent = 15 },
     }) |c| for ([_]bool{ false, true }, c.spurious_pm) |adapt, bound| {
         const spurious_pm = bound orelse continue;

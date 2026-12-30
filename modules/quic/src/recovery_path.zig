@@ -52,12 +52,6 @@ pub const Rtt = struct {
     pub fn probeTimeout(r: *const Rtt) u64 {
         return r.smoothed +| @max(r.variance *| 4, granularity);
     }
-
-    /// How long a packet may be overtaken before it counts as lost (§6.1.2): 9/8 of the RTT.
-    pub fn lossDelay(r: *const Rtt) u64 {
-        const base = @max(r.latest, r.smoothed);
-        return @max(base +| base / 8, granularity);
-    }
 };
 
 /// ECN validation (RFC 9000 §13.4.2 and appendix A.4).
@@ -139,9 +133,10 @@ pub const Path = struct {
     /// Where `reorder_time` stops growing: two round trips. A packet that is lost and has too few behind it for
     /// the packet threshold is found so much later, and the timer of a probe waits as long.
     pub const max_time_threshold = 16;
-    /// Where `reorder` stops growing. The time threshold gives up a packet 1/8 of a round trip after its
-    /// acknowledgement was due whatever this says, so a high value delays a retransmission by that much at
-    /// most; what it bounds is the work of an ACK, which walks over this many entries.
+    /// Where `reorder` stops growing. The time threshold gives up a packet whatever this says, 1/8 of a round
+    /// trip after its acknowledgement was due and up to a whole one where `reorder_time` has risen, so a high
+    /// value delays a retransmission by that much at most; what it bounds is the work of an ACK, which walks
+    /// over this many entries.
     pub const max_packet_threshold = 128;
 
     /// A reduction for loss, and what it would take to know that it was for nothing: every packet given up
@@ -270,7 +265,13 @@ pub const Path = struct {
 
     /// `undo`: the reduction for the loss that amounts to it, if one is remembered; it stays so.
     pub fn persistentCongestion(p: *Path, undo: ?*Undo) void {
-        if (undo) |u| u.collapsed = true;
+        if (undo) |u| {
+            u.collapsed = true;
+            // Between the reduction and the moment the window comes back, if it does, lie the seconds of the
+            // silence: no time on the curve of CUBIC (RFC 9438 §5.8). The stage that is kept stands still
+            // from the reduction on.
+            if (u.saved.epoch != null and u.saved.paused == null) u.saved.paused = p.recovery_start;
+        }
         p.congestion.onPersistentCongestion(p.max_datagram);
         p.recovery_start = null;
         // §5.2: the path is another one now.

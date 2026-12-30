@@ -386,10 +386,11 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 - **Work of an ACK:** two binary searches per range (over as many places as numbers are missing) plus what is
   newly settled. Everything more than the packet threshold below the largest acknowledged is settled by that ACK
   and gone, so no later frame walks over it.
-- **Packets given up: a bit for each of the last 512 numbers, and four runs of numbers** (`lost_runs.LostRuns`,
-  208 octets), for the acknowledgement that comes after all. 0-RTT and 1-RTT packets only: Initial and Handshake
-  packets are a handful and their spaces soon gone. The bits are a window that ends at the highest number given
-  up, of one path, so single packets far apart are all remembered; for every 64 of them the time the newest was
+- **Packets given up: a bit for each of the last 449 to 512 numbers, and four runs of numbers**
+  (`lost_runs.LostRuns`, 208 octets), for the acknowledgement that comes after all. 0-RTT and 1-RTT packets only:
+  Initial and Handshake packets are a handful and their spaces soon gone. The bits are a window of eight words of
+  64 that ends with the word of the highest number given up, of one path, so single packets far apart are all
+  remembered; for every 64 of them the time the newest was
   sent is kept, which says how late an acknowledgement came (never later than it was). What the window leaves
   behind, and what does not fit it (the other path, a number below it), is kept as runs: packets overtaken together
   are one run however many they are; a fifth run pushes the oldest out, and its late acknowledgement then goes
@@ -471,7 +472,8 @@ ahead, the number that is left out, one of another space) and changes nothing.
   **Persistent congestion declared over those packets is taken back with them** (§4.9.1, since 2026-12-30): it is
   the same loss seen for longer, so when every packet of it arrived, the window from before the first reduction
   comes back in place of the minimum, unless slow start has passed it meanwhile; the round trip's minimum and the
-  two thresholds, which the collapse put back, begin anew. It needs packets held back for more than three probe
+  two thresholds, which the collapse put back, begin anew, and the stage of CUBIC comes back paused from the
+  reduction on, because the seconds of the silence were no time on its curve (§5.8). It needs packets held back for more than three probe
   timeouts while a later one gets through, so it is rare: a delay that keeps the order (what F-RTO is for in TCP)
   never gets that far here, because a probe timeout reduces nothing. Not taken back: after an ECN mark in that
   period (also one that the frame with the last late packet reports), after the next reduction (also one for a
@@ -550,7 +552,7 @@ that had arrived, and none that is new is refused; with 5 % of the packets late 
 while 4.1 % are retransmitted needlessly (4.3 % with the RFC's packet threshold of 3): at 500 Mbit/s 60 ms are
 3,100 packets, so both thresholds give such a packet up, and the packet threshold does at its cap of 128 whatever
 the clock would wait. The sender itself recognises 713 of those 4,117 when their acknowledgement comes (75 with
-the four runs alone): those whose number is still among the last 512 given up. With 2 % of the packets late by
+the four runs alone): those whose number is still within the window of bits. With 2 % of the packets late by
 up to 3 ms, 0.5 % are retransmitted needlessly where the fixed threshold gave 1.7 %, and the sender recognises
 every one of them (522 of 522; 442 of 531 before); what is left is later than the 128 packets the threshold
 rises to.

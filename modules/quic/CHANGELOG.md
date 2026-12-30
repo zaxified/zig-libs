@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-30** — **REMOVED, FIXED**, from the review of the entry below, before any release had it.
+  `recovery_path.Rtt.lossDelay()` is gone: nothing but tests called it once the threshold became the path's, and the
+  9/8 rule stood twice; `Path.lossDelay()` is the one. Persistent congestion that is taken back no longer counts the
+  silence as time on the curve of CUBIC (RFC 9438 §5.8): the stage that comes back stands still from the reduction
+  on, also with packets in flight (before: with some in flight the seconds between counted, and the window that had
+  just come back could grow by half each round trip). The window of bits is the last 449 to 512 numbers, not 512: it
+  goes by whole words of 64 (the texts said 512).
+
 - **2026-12-30** — **BEHAVIOURAL, ADDED**, loss recovery, the second half of the entry of 2026-12-29 (a loss that
   proves spurious): a packet that is late by time is waited for once the path has shown one, single late packets far
   apart are all recognised, and persistent congestion over packets that all arrived is taken back.
@@ -16,7 +24,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   sent again and its reduction taken back; with packets up to 8 ms late, 4 where it was 19 and 13. **The price:** a
   packet truly lost with fewer packets behind it than the packet threshold is found up to 7/8 of a round trip later
   on a path that taught its clock to wait; a path that showed no such packet keeps 9/8.
-  **The memory of packets given up holds a bit for each of the last 512 numbers** beside its four runs, and the time
+  **The memory of packets given up holds a bit for each of the last 449 to 512 numbers** beside its four runs, and the time
   the newest of every 64 was sent. With 2 % of the packets up to 3 ms late at 500 Mbit/s the sender now recognises
   every such packet (522 of 522; 442 of 531 before), so `Stats.packets_lost_spurious` is what happened; with 5 % up
   to 60 ms late 713 of 4,117 (75 before). That last case is not cured: a packet 3,100 numbers behind is given up

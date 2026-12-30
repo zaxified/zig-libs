@@ -2063,7 +2063,7 @@ test "reordering: a raised packet threshold waits for a packet that far behind, 
     const sent = s.now - 100 * ms;
     const due = try s.fire();
     try testing.expectEqual(@as(usize, 2), due.lost);
-    try testing.expectEqual(sent + s.r.path().rtt.lossDelay(), s.now);
+    try testing.expectEqual(sent + s.r.path().lossDelay(), s.now);
 }
 
 test "reordering: a number left out does not count into how far behind a late packet came" {

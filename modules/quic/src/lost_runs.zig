@@ -33,7 +33,8 @@ pub const Kept = struct {
 
 pub const LostRuns = LostRunsOf(512);
 
-/// `window`: how many numbers below the highest given up have a bit; a multiple of 64.
+/// `window`: how many numbers have a bit, a multiple of 64. The window goes by whole words and ends with the word
+/// of the highest number given up, so below that number it reaches `window - 63` to `window` numbers.
 pub fn LostRunsOf(comptime window: u16) type {
     return struct {
         runs: [capacity]Kept = undefined,
