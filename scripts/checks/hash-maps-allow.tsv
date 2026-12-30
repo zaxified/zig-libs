@@ -1,5 +1,4 @@
 # file	maps allowed	reason
-modules/abuseguard/src/root.zig	1	client addresses, chosen by an unauthenticated peer, bounded: max_tracked_ips (default 4096; 4096 colliding keys cost about 10 us a lookup, the cost grows with the square if the operator raises it)
 modules/acme/src/Client.zig	2	challenge tokens and domain names of the orders the application places (CA and configuration); a request only looks up
 modules/acme/src/Manager.zig	1	the configured domain names
 modules/acme/src/storage.zig	2	storage keys acme builds from its account and the configured domain names
@@ -10,7 +9,6 @@ modules/df-elect/src/checks.zig	2	frame ids and segments of the simulation the c
 modules/diskfree/src/table.zig	1	mount points of the kernel's mount table: local users who may mount, bounded by fs.mount-max
 modules/diskusage/src/parallel.zig	2	device and inode of hard-linked files (the filesystem numbers them); the second is a test-support check over the test tree
 modules/diskusage/src/scan.zig	1	device and inode of hard-linked files: the filesystem numbers them
-modules/dns/src/CachingResolver.zig	2	query names, bounded: at most Options.max_entries (4096) entries, and one in-flight entry per calling thread
 modules/doubleratchet/src/ratchet.zig	3	ratchet key and message number of an authenticated peer, bounded: max_skip_store (2000; 4000 colliding keys cost about 10 us a lookup)
 modules/ebpf/src/bpflink.zig	1	symbol names of the listing the program selects from (the running kernel's)
 modules/ebpf/src/kconfig.zig	1	options of the running kernel's configuration
