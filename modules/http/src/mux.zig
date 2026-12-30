@@ -1876,39 +1876,16 @@ pub fn Mux(comptime Session: type) type {
                 if (f.name[0] == ':' or std.mem.eql(u8, f.name, "host")) continue;
                 block_len += f.name.len + ": \r\n".len + f.value.len;
             }
-            var block: Writer.Allocating = Writer.Allocating.initCapacity(arena, block_len) catch
-                return .close;
-            if (authority) |a| block.writer.print("host: {s}\r\n", .{a}) catch return .close;
-            for (req_headers.fields) |f| {
-                if (f.name[0] == ':' or std.mem.eql(u8, f.name, "host")) continue;
-                block.writer.print("{s}: {s}\r\n", .{ f.name, f.value }) catch return .close;
-            }
-            const head: h1.RequestHead = .{
-                .method = rh.method_token,
-                .target = rh.target,
-                .http1_0 = false,
-                .http2 = true,
-                .header_block = block.written(),
-                .host = authority,
-                // Buffered: the exact total, already known. Streaming: whatever
-                // the peer declared (null when it declared nothing — legal in
-                // h2, where DATA framing carries the length instead).
-                .content_length = if (streaming)
-                    content_length
-                else if (buffered_body.len != 0) buffered_body.len else null,
-                .undeclared_body = may_bring_more and content_length == null and !tunnel,
-            };
-            // The body reader mirrors the h1 shape exactly: a ContentLength
-            // decoder (write-through, empty interface buffer) over the collected
-            // bytes — a bare `.fixed` Reader would lose its buffered tail on the
-            // `discard` path (std drops partial counts under EndOfStream).
-            var body_inner: Reader = .fixed(buffered_body);
             // ── one arena block for every request-scoped buffer ──────────────
             // Body scratch, the response buffer and the framer's interface buffer
             // are all fixed sizes known right here, so they are cut from a single
             // allocation. As four separate `arena.alloc` calls they also made the
             // arena take a second chunk from the gpa, so the saving is both the
             // arena's own bookkeeping and one malloc/free pair per request.
+            //
+            // The header block lies at its end, for the same reason: allocated
+            // first and by itself it was the arena's first chunk, and the slab,
+            // a hundred times larger, never fitted beside it.
             //
             // ⭐ The `ResponseWriter` too, at the front of the slab. It is ~6 KB
             // (`header_buf` alone is 4 KiB) of which a small response touches a
@@ -1927,8 +1904,35 @@ pub fn Mux(comptime Session: type) type {
                 u8,
                 .of(RW),
                 @sizeOf(RW) + body_len + @as(usize, if (streaming) scratch_len else 0) +
-                    s.opts.response_buffer_size + framer_buf_len,
+                    s.opts.response_buffer_size + framer_buf_len + block_len,
             ) catch return .close;
+            var block: Writer = .fixed(slab[slab.len - block_len ..]);
+            if (authority) |a| block.print("host: {s}\r\n", .{a}) catch return .close;
+            for (req_headers.fields) |f| {
+                if (f.name[0] == ':' or std.mem.eql(u8, f.name, "host")) continue;
+                block.print("{s}: {s}\r\n", .{ f.name, f.value }) catch return .close;
+            }
+            const head: h1.RequestHead = .{
+                .method = rh.method_token,
+                .target = rh.target,
+                .http1_0 = false,
+                .http2 = true,
+                .header_block = block.buffered(),
+                .host = authority,
+                // Buffered: the exact total, already known. Streaming: whatever
+                // the peer declared (null when it declared nothing — legal in
+                // h2, where DATA framing carries the length instead).
+                .content_length = if (streaming)
+                    content_length
+                else if (buffered_body.len != 0) buffered_body.len else null,
+                .undeclared_body = may_bring_more and content_length == null and !tunnel,
+            };
+            // The body reader mirrors the h1 shape exactly: a ContentLength
+            // decoder (write-through, empty interface buffer) over the collected
+            // bytes — a bare `.fixed` Reader would lose its buffered tail on the
+            // `discard` path (std drops partial counts under EndOfStream).
+            var body_inner: Reader = .fixed(buffered_body);
+            // The slab was taken above, with the header block.
             const rw: *RW = @ptrCast(slab[0..@sizeOf(RW)]);
             const body_scratch = slab[@sizeOf(RW)..][0..body_len];
             var cut: usize = @sizeOf(RW) + body_len;

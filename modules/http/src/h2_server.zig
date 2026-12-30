@@ -2755,6 +2755,32 @@ test "h2c serve: alt_svc rides a handled response and the server's own 500; an e
     }
 }
 
+test "h2c serve: what one more request of a connection takes from the allocator" {
+    // The blocks `serve` asks for with one request and with two; the difference is what a request costs once
+    // the connection has its tables. The request's arena is one of them: the rebuilt header block lies in
+    // the slab of the ResponseWriter and the buffers, where it used to be a block of its own.
+    var blocks: [2]usize = undefined;
+    for (&blocks, [_]usize{ 1, 2 }) |*b, n| {
+        var counted: testing.FailingAllocator = .init(testing.allocator, .{});
+        var peer: TestPeer = .init(testing.allocator, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        var last: u31 = 0;
+        for (0..n) |_| last = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/hello"), true);
+        var in: Reader = .fixed(peer.wire.items);
+        var out_buf: [8192]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        serve(counted.allocator(), .{ .handler = testHandler }, &in, &out);
+        peer.wire.clearRetainingCapacity();
+        try peer.feed(out.buffered());
+        try testing.expectEqual(@as(u16, 200), peer.resp(last).status);
+        try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+        b.* = counted.allocations;
+    }
+    // Six before the header block moved into the slab.
+    try testing.expectEqual(@as(usize, 5), blocks[1] - blocks[0]);
+}
+
 test "h2c serve: handler error → 500; 404 and HEAD framing (offline)" {
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
