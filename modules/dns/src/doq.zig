@@ -357,6 +357,10 @@ pub const Conn = struct {
         if (deadline) |d| if (Clock.Timestamp.now(c.io, .awake).compare(.gte, d)) return error.Timeout;
         c.timers();
         try c.flush();
+        // A timer may have ended the connection (the idle time, the handshake's): then nothing more comes, and
+        // with no timer left the wait would last until the deadline, or without one for ever.
+        c.look();
+        if (c.closed != null) return;
         const timer: ?Clock.Timestamp = if (c.c.nextTimeout()) |t| c.began.addDuration(.{ .raw = .fromNanoseconds(t), .clock = .awake }) else null;
         const until: std.Io.Timeout = if (timer) |t|
             .{ .deadline = if (deadline) |d| (if (d.compare(.lt, t)) d else t) else t }
