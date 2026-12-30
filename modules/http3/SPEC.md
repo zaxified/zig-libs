@@ -640,7 +640,9 @@ amplification for it. So a gate that wants a proof gets a round trip from every 
 is a proof as well (`Incoming.validated` is `.fresh_token`): nobody can have copied it from an earlier packet. The limit against amplification is lifted from the
 first packet on, so a first flight of more than three datagrams does not wait, `admit` has `proved` true, and `Admission.proved` is not called. It proves less than
 a Retry does: the client was at this host within the day, where the host is the IPv4 address or the /64 of the IPv6 address, and the port is what the packet says. A
-gate counts such clients of IPv6 by their /64. The engine makes one table at `init` for all workers (`quic.endpoint.UsedTokens`, 16 to 32 octets for each client
+gate counts such clients of IPv6 by their /64. And it is taken whatever `address_check` says: with `retry_from` 0 and a factor of 1, "no address ever gets more octets than
+came in its name" has one exception then, a client that kept a token unused and writes the address it had on a packet after it has left, once for each token (RFC 9000
+section 8.1.3 accepts that for the lifetime of a token; who does not leaves the option 0). The engine makes one table at `init` for all workers (`quic.endpoint.UsedTokens`, 16 to 32 octets for each client
 that comes back within a day, outside `max_memory`) and draws its 24-bit name anew, so a token of before a restart or of another process is no first use here
 (→ `quic`'s backlog, "at another host"). A second use, on whichever worker, and a token whose bucket is full spare the Retry and prove nothing, as without the table.
 `transport.fresh_tokens` counts the first uses.

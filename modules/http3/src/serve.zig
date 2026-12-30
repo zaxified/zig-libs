@@ -49,9 +49,11 @@ pub const Options = struct {
     /// use of a token proves where its client is, as a return from a Retry does: what goes to it has no limit of
     /// `AddressCheck.unproved_factor`, so a first flight of more than three datagrams (a long chain, post-quantum keys) does
     /// not wait a round trip, and `Admission.Client.proved` is true for it. What a token proves is the host: an IPv4
-    /// address, or the /64 of an IPv6 address, at any port. One table for all workers, made at `init`, 16 to 32 octets for
-    /// each token. A token that is used again, one of before a restart or of another process, and one for which the table
-    /// has no room spare the Retry and prove nothing, as with 0. 0: no token proves anything.
+    /// address, or the /64 of an IPv6 address, at any port, and that its client was there within the day, not that it is
+    /// there now (`AddressCheck`). One table for all workers, made at `init`: 64 octets for every four tokens, rounded up
+    /// to a power of two, so 16 to 32 octets a token. A token that is used again, one of before a restart or of another
+    /// process (taken at all only with `host_key`), and one for which the table has no room do what they do with 0: they
+    /// spare the Retry and prove nothing. 0: no token proves anything.
     remembered_tokens: u32 = 0,
     /// Null: none is taken.
     early_data: ?EarlyData = null,
@@ -174,6 +176,11 @@ pub const Options = struct {
 ///
 /// The defaults are the way of RFC 9000. `.{ .retry_from = 0, .unproved_factor = 1 }`: every new client proves its address
 /// first, and nobody can make the server send more to an address than was sent in its name.
+///
+/// `Options.remembered_tokens` is one more proof, and an older one: the first use of the token of an earlier visit says that
+/// its client was at that host within the day, not that it is there now. It is taken whatever stands here, so with it the
+/// sentence above holds for everybody but a client that was at an address, kept a token unused and writes that address on a
+/// packet after it has left: once for each such token. Leave it 0 where that is too much.
 pub const AddressCheck = struct {
     /// From so many handshakes under way at a worker on a new client is sent a Retry; earlier when they have half of the
     /// places of `Connections.max` that are left, and from 2000 on whatever is said here: from 4000 on new clients are not

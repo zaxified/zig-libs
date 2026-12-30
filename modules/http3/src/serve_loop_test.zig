@@ -1023,15 +1023,19 @@ const Witness = struct {
     }
 };
 
-test "remembered tokens: the first use of a token proves the address in admit, at whichever worker; a later use and a server without the memory prove nothing" {
+test "remembered tokens: the first use of a token proves the address in admit; a later use and a server without the memory prove nothing" {
     for ([_]u32{ 0, 64 }) |remembered| {
         var x: Witness = .{ .remembered = remembered };
         var p: Plain = undefined;
         try p.init(&x);
         defer p.deinit();
         const fresh: u32 = @intFromBool(remembered != 0);
-        // Without a token; with the token of that visit; and with the same one again and again, which the other worker
-        // has to know as well.
+        // One table for both workers, with room for what was asked: four tokens to a bucket.
+        const e = &p.s.engine.user;
+        try testing.expectEqual(@as(usize, if (fresh == 1) 16 else 0), if (e.used) |m| m.buckets.len else 0);
+        for (e.group.workers) |*w| try testing.expectEqual(if (e.used) |*m| @as(?*const quic.endpoint.UsedTokens, m) else null, w.cfg.used_tokens);
+        // Without a token; with the token of that visit; and with the same one again and again, at whichever worker
+        // its packet arrives.
         var token: [128]u8 = undefined;
         var len: usize = 0;
         for (0..8) |visit| {
