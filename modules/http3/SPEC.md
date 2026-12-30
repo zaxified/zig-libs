@@ -1226,10 +1226,12 @@ over a kernel's QUIC sockets has to answer these.
   allocation (the connection's own), the worker's sum brought up to date where the worker already is (its turn of
   that connection), or another form with one locked instruction. The bound is for the idle and the hostile; an
   ordinary request should not pay 5 % for it. Size: M.
-- **The fields of a request are checked twice** (2026-12-29, the same profile): `session.Session.section` checks the
-  decoded fields (`message.check`, 2.2 % of the worker) and `http`'s `mux.checkHead` checks them again on the
-  handler's side (3.3 %). Wanted: one check, or the second told what the first established. Whether HTTP/2 has a
-  second check before `mux.checkHead` was not looked at. Size: M.
+- **A host and an authority are still checked twice** (2026-12-30, what is left of "the fields of a request are
+  checked twice": the server's session now declares `fields_checked`, and `http`'s `mux.checkHead` scans no octet that
+  `message.check` has scanned, 2.0 % fewer instructions for a small GET). `message.validAuthority` lets pass what
+  `http.h1.isValidHost` refuses (`"`, `,`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|`, `}`), so the multiplexer applies its
+  rule to both again. Wanted: `message.check` with the rule of `isValidHost` for a request, then that scan goes too; it
+  changes what a session without the multiplexer refuses. HTTP/2 has no check before `mux.checkHead`. Size: S.
 - **A later `sendPart` piece that meets `OutOfMemory` resets the response** (2026-12-27) instead of returning the
   count of what was taken before it (`server.zig`, `session.zig`). Size: S.
 - **A handler whose `detach` came too late is not told** (2026-12-29, from a consumer's review). When the stream ended

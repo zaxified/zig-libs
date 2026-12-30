@@ -708,6 +708,12 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     /// RFC 9114 §4.3.1: an http(s) request names its authority, and it is not
     /// empty. HTTP/2 serves one without.
     needs_authority: bool,
+    /// The session has held these fields to the rules of octets already (its `fields_checked`), and they are
+    /// not applied again: a regular name is a lowercase token, a value has no control octet and no whitespace
+    /// at its ends, no field is connection-specific, `te` says `trailers`; `:method`, `:scheme` and `:protocol`
+    /// are tokens and `:path` is a request target (`h1.isValidRequestTarget`). What the head is made of, a
+    /// `host`, an authority and a `content-length` are looked at in any case.
+    fields_checked: bool = false,
 }) error{OutOfMemory}!union(enum) { ok: CheckedHead, malformed, status: u16 } {
     // ── §8.3 pseudo-headers + §8.2 header validity ──────────────────
     //
@@ -724,6 +730,8 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     // the check is the whole defence, and it is the same predicate set
     // the h1 parser applies to its own wire (`h1.isToken`,
     // `h1.isValidFieldValue`, `h1.isValidRequestTarget`, `h1.isValidHost`).
+    // With `opts.fields_checked` the session has applied them where it
+    // decoded the fields, and only `h1.isValidHost` is applied here.
     var method_tok: ?[]const u8 = null;
     var path_full: ?[]const u8 = null;
     var scheme: ?[]const u8 = null;
@@ -765,15 +773,17 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
             put.* = f.value;
         } else {
             pseudo_done = true;
-            // §8.2.1: a regular field name is a lowercase token, its
-            // value carries no CR/LF/NUL/control byte and does not
-            // start or end with whitespace.
-            if (!regularFieldIsValid(f)) malformed = true;
-            // §8.2.2: connection-specific headers are malformed;
-            // `te` is allowed only as exactly "trailers".
-            if (isConnectionSpecific(f.name)) malformed = true;
-            if (std.mem.eql(u8, f.name, "te") and
-                !std.mem.eql(u8, f.value, "trailers")) malformed = true;
+            if (!opts.fields_checked) {
+                // §8.2.1: a regular field name is a lowercase token, its
+                // value carries no CR/LF/NUL/control byte and does not
+                // start or end with whitespace.
+                if (!regularFieldIsValid(f)) malformed = true;
+                // §8.2.2: connection-specific headers are malformed;
+                // `te` is allowed only as exactly "trailers".
+                if (isConnectionSpecific(f.name)) malformed = true;
+                if (std.mem.eql(u8, f.name, "te") and
+                    !std.mem.eql(u8, f.value, "trailers")) malformed = true;
+            }
             // §8.3.1: `host` beside `:authority` must name the same
             // thing; alone, it plays `:authority`'s part (it is what an
             // h1→h2 intermediary forwards). Either way it is checked as
@@ -809,19 +819,21 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     // (ASCII, no whitespace, no control byte), the authority is a Host.
     // `:scheme` is checked as a token — a superset of RFC 3986's scheme
     // grammar that still excludes every byte that could split a line.
-    if (method_tok) |m| if (!h1.isToken(m)) {
-        malformed = true;
-    };
-    if (path_full) |p| if (!h1.isValidRequestTarget(p)) {
-        malformed = true;
-    };
-    if (scheme) |sc| if (!h1.isToken(sc)) {
-        malformed = true;
-    };
+    if (!opts.fields_checked) {
+        if (method_tok) |m| if (!h1.isToken(m)) {
+            malformed = true;
+        };
+        if (path_full) |p| if (!h1.isValidRequestTarget(p)) {
+            malformed = true;
+        };
+        if (scheme) |sc| if (!h1.isToken(sc)) {
+            malformed = true;
+        };
+        if (protocol) |p| if (!h1.isToken(p)) {
+            malformed = true;
+        };
+    }
     if (authority) |a| if (!h1.isValidHost(a)) {
-        malformed = true;
-    };
-    if (protocol) |p| if (!h1.isToken(p)) {
         malformed = true;
     };
     if (malformed) return .malformed;
@@ -1188,7 +1200,11 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// `protocol: Server.Request.Protocol`; `inline_handlers: bool`. False: the
 /// session has no `pump`, handlers never run on the owner's task, and
 /// `Options.dispatcher` is not optional. The first `admit` asserts it, so refuse
-/// such options where the connection is made.
+/// such options where the connection is made. Optional `fields_checked: bool`.
+/// True: every head given to `admit` has passed the session's own check of its
+/// octets, which is at least as strict as what `checkHead.fields_checked` leaves
+/// out, so the fields are not scanned a second time. A session that says so
+/// without it lets a CR or LF of a value into the block a handler reads.
 ///
 /// Functions. After the end of a stream or an `abort`, a call for it is
 /// allowed and does nothing (`.gone`, `.keep`); the same for the connection.
@@ -1842,6 +1858,7 @@ pub fn Mux(comptime Session: type) type {
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
                 .body_len = if (streaming) null else buffered_body.len,
                 .needs_authority = Session.protocol == .h3,
+                .fields_checked = comptime @hasDecl(Session, "fields_checked") and Session.fields_checked,
             }) catch return .close) {
                 .ok => |ok| ok,
                 // §8.1.1: a malformed request is a STREAM ERROR of type

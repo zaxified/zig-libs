@@ -317,6 +317,9 @@ pub fn ServerConnection(comptime T: type) type {
         pub const StreamId = u62;
         pub const protocol: http.Server.Request.Protocol = .h3;
         pub const inline_handlers = false;
+        /// Every head that comes to `onHead` has passed `message.check` in the session (`Session.section`), which
+        /// refuses whatever `http.mux.checkHead` leaves out for it. `message_mux_test.zig` holds the two together.
+        pub const fields_checked = true;
 
         /// One request stream, from its head until nothing of it is left.
         const Out = struct {
