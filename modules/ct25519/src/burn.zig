@@ -51,6 +51,18 @@ pub const mul_burn = 16 * 1024;
 /// `mul_burn`'s margin over the comb's own 2.4 KiB.
 pub const sign_burn = 8 * 1024;
 
+/// Signing in a build without the comb (`ct25519-base-comb=false`,
+/// `-Dprofile=small`): the nonce multiplication is the window ladder and the
+/// body reached 9.4 KiB in ReleaseFast, 1.2 KiB below `sign_burn`
+/// (2026-12-31, the probe's residue rule; no needle).
+pub const sign_ladder_burn = 16 * 1024;
+
 /// `mulBase` / `mulRistrettoBase` / `mulBaseEncode` / `mulBaseEncode2` (the
 /// comb): the body dirtied 2.4 KiB in ReleaseFast (2026-11-23).
 pub const base_burn = 4 * 1024;
+
+/// `encodeRistretto`: one 1.5 KiB field state and the frames of the
+/// conversions into it. The body's own depth was not measured apart; the
+/// probe's residue rule finds no frame below this burn in ReleaseFast
+/// (2026-12-31).
+pub const encode_burn = 4 * 1024;
