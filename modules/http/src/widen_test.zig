@@ -20,6 +20,7 @@ fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
     var buf: [64]u8 = undefined;
     try rw.setHeader("X-Protocol", @tagName(req.protocol));
     if (req.stream_id) |id| try rw.setHeader("X-Stream", try std.mem.print(&buf, "{d}", .{id}));
+    if (req.early_data) try rw.setHeader("X-Early", "1");
     if (std.mem.eql(u8, req.path, "/own")) try rw.setHeader("Alt-Svc", "clear");
     if (std.mem.eql(u8, req.path, "/421")) rw.setStatus(421);
     if (std.mem.eql(u8, req.path, "/none")) rw.alt_svc = null;
@@ -138,7 +139,57 @@ fn noTicket(_: ?*anyopaque, _: []const u8, _: i64) bool {
     return false;
 }
 
-test "bind: a TLS config that takes 0-RTT is InvalidOptions" {
+/// A handshake that is open for the first `left` requests asked about.
+const Gate = struct {
+    left: usize,
+    asked: usize = 0,
+
+    fn early(g: *Gate) Server.StreamOptions.Early {
+        return .{ .ctx = g, .pending = pending };
+    }
+
+    fn pending(ctx: ?*anyopaque) bool {
+        const g: *Gate = @ptrCast(@alignCast(ctx.?));
+        g.asked += 1;
+        if (g.left == 0) return false;
+        g.left -= 1;
+        return true;
+    }
+};
+
+test "early: h1 marks the requests read while the handshake is open, one question a request, and none after" {
+    var gate: Gate = .{ .left = 2 };
+    var rec = try record(.{ .handler = handler, .server_name = null, .early = gate.early() }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n" ++
+        "GET /guard HTTP/1.1\r\nHost: t\r\n\r\n" ++
+        "GET /guard HTTP/1.1\r\nHost: t\r\n\r\n" ++
+        "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    defer rec.deinit();
+    try testing.expectEqual(4, rec.responses.len);
+    try testing.expectEqual(4, gate.asked);
+    // Early and unguarded: served, and the handler saw the mark.
+    try testing.expectEqual(200, rec.responses[0].status);
+    try testing.expectEqualStrings("1", rec.responses[0].header("x-early").?);
+    // Early and guarded: 425, the handler's body never written.
+    try testing.expectEqual(425, rec.responses[1].status);
+    try testing.expectEqualStrings("Too Early\n", rec.responses[1].body);
+    // The same request once the handshake is complete: the client's retry passes.
+    try testing.expectEqual(200, rec.responses[2].status);
+    try testing.expectEqual(null, rec.responses[2].header("x-early"));
+    try testing.expectEqual(null, rec.responses[3].header("x-early"));
+}
+
+test "early: without a probe nothing is marked and nothing is asked; the fixed mark still marks every request" {
+    var rec = try record(.{ .handler = handler, .server_name = null }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    defer rec.deinit();
+    try testing.expectEqual(null, rec.responses[0].header("x-early"));
+    // `early_data` set and a probe that says the handshake is complete: marked.
+    var gate: Gate = .{ .left = 0 };
+    var both = try record(.{ .handler = handler, .server_name = null, .early_data = true, .early = gate.early() }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    defer both.deinit();
+    try testing.expectEqualStrings("1", both.responses[0].header("x-early").?);
+}
+
+test "bind: a TLS config that takes 0-RTT binds, and a connection keeps its early data setting" {
     if (!Server.tls_enabled) return error.SkipZigTest;
     var pair: tlsserver.keys.CertKeyPair = undefined;
     try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
@@ -146,27 +197,347 @@ test "bind: a TLS config that takes 0-RTT is InvalidOptions" {
     const ck = pair.certifiedKey();
     var prng = std.Random.DefaultPrng.init(1);
     const early: tlsserver.server.EarlyData = .{ .replay = .{ .admit = noTicket } };
-    var cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .early_data = &early };
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .early_data = &early };
+    const session = try tls_listener.Session.create(testing.allocator, testing.io, .{ .config = &cfg });
+    defer session.destroy();
+    try testing.expectEqual(@as(?*const tlsserver.server.EarlyData, &early), session.cfg.early_data);
     var server = Server.init(testing.io, testing.allocator, .{ .handler = handler, .tls = .{ .config = &cfg } });
     defer server.deinit();
-    try testing.expectError(error.InvalidOptions, server.bind());
-    cfg.early_data = null;
-    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    server.bind() catch |err| switch (err) {
+        error.InvalidOptions => return err,
+        else => return testkit.loopbackSkip("loopback bind failed ({t})", .{err}),
+    };
 }
 
-test "TLS listener: a connection's config takes no 0-RTT, whatever it is given" {
+const tls_listener = @import("tls_listener.zig");
+const tlsresume = @import("tlsresume");
+const vectors = tlsserver.test_interop_vectors;
+
+fn vectorClock(_: ?*anyopaque) i64 {
+    return vectors.clock_ms;
+}
+
+/// The server of `tlsserver`'s recording `name`, as this listener's session:
+/// the recorded certificate, suites, ticket key, clock and randomness, and
+/// the client's recorded octets to read.
+const Recorded = struct {
+    key: std.crypto.sign.ecdsa.EcdsaP256Sha256.SecretKey,
+    chain: [1][]const u8,
+    ck: tlsserver.server.CertifiedKey,
+    suites: [8]tlsserver.record.CipherSuite,
+    ring: tlsresume.stek.DefaultRing,
+    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
+    tickets: tlsserver.server.Tickets,
+    early: tlsserver.server.EarlyData,
+    /// `Config.random` must name one; the session never draws from it.
+    prng: std.Random.DefaultPrng,
+    cfg: tlsserver.Config,
+    in_mem: []u8,
+    raw_in: std.Io.Reader,
+    /// What the recorded server sent.
+    server: []const u8,
+    out_mem: [64 * 1024]u8,
+    /// The transport's writer: a flush moves its buffer to `sent`, as a
+    /// socket's does (the session seals its records into that buffer).
+    raw_out: std.Io.Writer,
+    sent: std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    read_buf: [4096]u8,
+    write_buf: [4096]u8,
+    session: *tls_listener.Session,
+
+    fn case(comptime name: []const u8) vectors.Case {
+        for (vectors.cases) |c| {
+            if (std.mem.eql(u8, c.name, name)) return c;
+        }
+        @compileError("no recording " ++ name);
+    }
+
+    fn create(gpa: std.mem.Allocator, comptime name: []const u8, strikes: *tlsresume.replay.StrikeRegister) !*Recorded {
+        const v = comptime case(name);
+        const r = try gpa.create(Recorded);
+        errdefer gpa.destroy(r);
+        try r.configure(v, strikes);
+        r.in_mem = try gpa.alloc(u8, @max(v.client.len, tlsserver.record.max_record_len));
+        errdefer gpa.free(r.in_mem);
+        @memcpy(r.in_mem[0..v.client.len], v.client);
+        r.raw_in = .fixed(r.in_mem[0..v.client.len]);
+        r.raw_in.buffer = r.in_mem;
+        r.server = v.server;
+        r.gpa = gpa;
+        r.sent = .empty;
+        r.raw_out = .{ .vtable = &.{ .drain = drainSent }, .buffer = &r.out_mem };
+        r.session = try tls_listener.Session.create(gpa, testing.io, .{ .config = &r.cfg });
+        // The recorded server's randomness in place of the one seeded from the OS.
+        r.session.csprng = .init(@splat(v.seed));
+        r.session.cfg.random = r.session.csprng.random();
+        return r;
+    }
+
+    /// The recorded server's TLS configuration alone, in `r.cfg` (it points
+    /// into `r`): what a socket server needs of the recording.
+    fn configure(r: *Recorded, comptime v: vectors.Case, strikes: *tlsresume.replay.StrikeRegister) !void {
+        const fx = tlsserver.test_fixtures;
+        r.key = try .fromBytes(fx.p256_scalar);
+        r.chain = .{&fx.p256_cert};
+        r.ck = .{ .chain = &r.chain, .key = .{ .ecdsa_p256 = &r.key } };
+        for (v.suites, 0..) |s, i| r.suites[i] = @fromBackingInt(s);
+        r.ring = .init();
+        r.ring.rotate(1, &vectors.stek_key, @divFloor(vectors.clock_ms, 1000));
+        r.stek = .{ .ring = &r.ring };
+        r.tickets = .{ .ticketer = r.stek.ticketer(), .clock = .{ .now_ms = vectorClock } };
+        r.early = .{ .max_size = vectors.max_early_data, .replay = tlsserver.server.strikeRegisterGuard(strikes) };
+        r.prng = .init(0);
+        r.cfg = .{
+            .certificate = .{ .fixed = &r.ck },
+            .cipher_suites = r.suites[0..v.suites.len],
+            .groups = v.groups,
+            .alpn_protocols = v.alpn,
+            .random = r.prng.random(),
+            .tickets = &r.tickets,
+            .early_data = &r.early,
+        };
+    }
+
+    fn drainSent(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const r: *Recorded = @fieldParentPtr("raw_out", w);
+        r.sent.appendSlice(r.gpa, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            r.sent.appendSlice(r.gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| r.sent.appendSlice(r.gpa, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+
+    fn destroy(r: *Recorded, gpa: std.mem.Allocator) void {
+        r.session.destroy();
+        r.sent.deinit(gpa);
+        gpa.free(r.in_mem);
+        gpa.destroy(r);
+    }
+};
+
+test "TLS listener over a recorded 0-RTT session: the handshake returns before the client's Finished, the early octets are read and answered, and the mark ends with the Finished" {
     if (!Server.tls_enabled) return error.SkipZigTest;
-    var pair: tlsserver.keys.CertKeyPair = undefined;
-    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
-    defer pair.deinit(testing.allocator);
-    const ck = pair.certifiedKey();
-    var prng = std.Random.DefaultPrng.init(3);
-    const early: tlsserver.server.EarlyData = .{ .replay = .{ .admit = noTicket } };
-    // What a config set or swapped in after `bind` looks like to `accept`.
-    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .early_data = &early };
-    const session = try @import("tls_listener.zig").Session.create(testing.allocator, testing.io, .{ .config = &cfg });
-    defer session.destroy();
-    try testing.expectEqual(null, session.cfg.early_data);
+    const gpa = testing.allocator;
+    var strikes: tlsresume.replay.StrikeRegister = .init(gpa, 4, 3600 * 1000);
+    defer strikes.deinit();
+    const r = try Recorded.create(gpa, "early", &strikes);
+    defer r.destroy(gpa);
+    const s = r.session;
+
+    _ = try s.handshake(&r.raw_in, &r.raw_out, &r.read_buf, &r.write_buf);
+    const probe = s.early();
+    // The replay is the recorded handshake: the first flight is OpenSSL's
+    // peer's, octet for octet.
+    try testing.expect(r.sent.items.len != 0);
+    try testing.expect(std.mem.startsWith(u8, r.server, r.sent.items));
+    try testing.expect(!s.conn.server.isConnected());
+    try testing.expect(s.conn.server.inEarlyData());
+    try testing.expect(probe.pending(probe.ctx));
+
+    // What OpenSSL sent as early data, read while the handshake is open.
+    const in = &s.app_in.reader;
+    try testing.expectEqualStrings("ping\n", try in.takeDelimiterInclusive('\n'));
+    try testing.expect(probe.pending(probe.ctx));
+    // The answer goes out ahead of the client's Finished.
+    const before = r.sent.items.len;
+    try s.app_out.writer.writeAll("pong\n");
+    try s.app_out.writer.flush();
+    try testing.expect(r.sent.items.len > before);
+    try testing.expect(probe.pending(probe.ctx));
+
+    // The next read takes the client's EndOfEarlyData and Finished, then its
+    // close_notify: from the Finished on nothing is early.
+    try testing.expectError(error.EndOfStream, in.takeByte());
+    try testing.expect(s.conn.server.isConnected());
+    try testing.expect(s.conn.server.earlyDataAccepted());
+    try testing.expect(!probe.pending(probe.ctx));
+
+    // The same ClientHello again, as a recording replayed by somebody else:
+    // the ticket has carried early data once, so none is taken now.
+    const again = try Recorded.create(gpa, "early", &strikes);
+    defer again.destroy(gpa);
+    if (again.session.handshake(&again.raw_in, &again.raw_out, &again.read_buf, &again.write_buf)) |_| {
+        try testing.expect(!again.session.conn.server.inEarlyData());
+    } else |_| {}
+    try testing.expect(!again.session.conn.server.earlyDataAccepted());
+}
+
+test "TLS listener over a recorded session without early data: nothing is early once the handshake returned" {
+    if (!Server.tls_enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var strikes: tlsresume.replay.StrikeRegister = .init(gpa, 4, 3600 * 1000);
+    defer strikes.deinit();
+    const r = try Recorded.create(gpa, "early-new", &strikes);
+    defer r.destroy(gpa);
+    _ = try r.session.handshake(&r.raw_in, &r.raw_out, &r.read_buf, &r.write_buf);
+    const probe = r.session.early();
+    try testing.expect(r.session.conn.server.isConnected());
+    try testing.expect(!probe.pending(probe.ctx));
+    try testing.expectEqualStrings("ping\n", try r.session.app_in.reader.takeDelimiterInclusive('\n'));
+}
+
+/// A replay guard without a lock: it counts who is inside, and waits a
+/// little for a second task to walk in.
+const OneAtATime = struct {
+    go: std.atomic.Value(bool) = .init(false),
+    inside: std.atomic.Value(u32) = .init(0),
+    overlaps: std.atomic.Value(u32) = .init(0),
+    asked: std.atomic.Value(u32) = .init(0),
+    /// By the ticket's first octet.
+    seen: [8]bool = @splat(false),
+
+    fn admit(ctx: ?*anyopaque, ticket: []const u8, now_ms: i64) bool {
+        const g: *OneAtATime = @ptrCast(@alignCast(ctx.?));
+        const before = g.inside.fetchAdd(1, .seq_cst);
+        if (before != 0) _ = g.overlaps.fetchAdd(1, .seq_cst);
+        for (0..20_000) |_| {
+            if (g.inside.load(.seq_cst) > 1) break;
+            std.atomic.spinLoopHint();
+        }
+        _ = g.asked.fetchAdd(1, .seq_cst);
+        const first = !g.seen[ticket[0]];
+        g.seen[ticket[0]] = true;
+        _ = g.inside.fetchSub(1, .seq_cst);
+        return first and now_ms == 7;
+    }
+
+    fn task(g: *OneAtATime, guard: tlsserver.server.ReplayGuard, id: u8, admitted: *u32) void {
+        while (!g.go.load(.seq_cst)) std.atomic.spinLoopHint();
+        for (0..25) |_| {
+            if (guard.admit(guard.ctx, &.{id}, 7)) admitted.* += 1;
+        }
+    }
+};
+
+test "ReplayLock: the guard behind it is asked by one task at a time, with the ticket and the time it was given, and its answer comes back" {
+    if (!Server.tls_enabled) return error.SkipZigTest;
+    var one: OneAtATime = .{};
+    var lock: tls_listener.ReplayLock = .{ .io = testing.io, .inner = .{ .ctx = &one, .admit = OneAtATime.admit } };
+    const guard = lock.guard();
+    var admitted: [4]u32 = @splat(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, OneAtATime.task, .{ &one, guard, @as(u8, @intCast(i)), &admitted[i] });
+    one.go.store(true, .seq_cst);
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 100), one.asked.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 0), one.overlaps.load(.seq_cst));
+    // Each task's ticket was new once: its first question, and no other.
+    for (admitted) |n| try testing.expectEqual(@as(u32, 1), n);
+    // The time goes through as given: this guard takes a new ticket at 7 only.
+    try testing.expect(!guard.admit(guard.ctx, &.{5}, 8));
+    try testing.expect(guard.admit(guard.ctx, &.{6}, 7));
+    try testing.expectEqual(@as(u32, 102), one.asked.load(.seq_cst));
+}
+
+/// What the socket server's handler saw, and the client's early traffic
+/// secret the server logged: written on the connection's task, read by the
+/// test.
+const OverSocket = struct {
+    var served: std.atomic.Value(u32) = .init(0);
+    var early_seen: std.atomic.Value(u32) = .init(0);
+    var secret: [48]u8 = undefined;
+    var secret_len: std.atomic.Value(usize) = .init(0);
+
+    fn handle(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        if (req.early_data) _ = early_seen.fetchAdd(1, .seq_cst);
+        _ = served.fetchAdd(1, .seq_cst);
+        try rw.writeAll("ran");
+    }
+
+    fn log(_: ?*anyopaque, label: tlsserver.server.KeyLog.Label, _: *const [32]u8, s: []const u8) void {
+        if (label != .CLIENT_EARLY_TRAFFIC_SECRET or s.len > secret.len) return;
+        @memcpy(secret[0..s.len], s);
+        secret_len.store(s.len, .seq_cst);
+    }
+
+    /// Until `v` is not zero, five seconds at most.
+    fn wait(io: std.Io, v: anytype) !void {
+        for (0..5000) |_| {
+            if (v.load(.seq_cst) != 0) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    /// `data` as the first record a TLS 1.3 client sends under `secret`
+    /// (TLS_AES_256_GCM_SHA384: RFC 8446 sections 5.2, 5.3 and 7.3).
+    fn seal(out: []u8, data: []const u8) []u8 {
+        const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+        const Aead = std.crypto.aead.aes_gcm.Aes256Gcm;
+        const key = std.crypto.tls.hkdfExpandLabel(Hkdf, secret, "key", "", Aead.key_length);
+        const iv = std.crypto.tls.hkdfExpandLabel(Hkdf, secret, "iv", "", Aead.nonce_length);
+        const n = data.len + 1 + Aead.tag_length;
+        out[0..5].* = .{ 0x17, 0x03, 0x03, @intCast(n >> 8), @intCast(n & 0xff) };
+        var inner: [256]u8 = undefined;
+        @memcpy(inner[0..data.len], data);
+        inner[data.len] = 0x17; // the content type, application data
+        var tag: [Aead.tag_length]u8 = undefined;
+        // Sequence number 0: the nonce is the IV itself.
+        Aead.encrypt(out[5..][0 .. data.len + 1], &tag, inner[0 .. data.len + 1], out[0..5], iv, key);
+        @memcpy(out[5 + data.len + 1 ..][0..tag.len], &tag);
+        return out[0 .. 5 + n];
+    }
+};
+
+test "socket server over TLS: a request sent as early data on a real connection reaches the handler marked, with no Finished from the client at all" {
+    if (!Server.tls_enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // The recorded server's ticket key and clock: the ticket in OpenSSL's
+    // recorded ClientHello opens here, and its early data is taken. The
+    // server's own randomness is fresh, which the client's early keys do not
+    // depend on (they come from the ticket's secret and the ClientHello).
+    const v = comptime Recorded.case("early");
+    var strikes: tlsresume.replay.StrikeRegister = .init(gpa, 4, 3600 * 1000);
+    defer strikes.deinit();
+    const r = try gpa.create(Recorded);
+    defer gpa.destroy(r);
+    try r.configure(v, &strikes);
+    var lock: tls_listener.ReplayLock = .{ .io = io, .inner = r.early.replay };
+    r.early.replay = lock.guard();
+    r.cfg.key_log = .{ .log = OverSocket.log };
+
+    var server = Server.init(io, gpa, .{ .handler = OverSocket.handle, .tls = .{ .config = &r.cfg } });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.serve() catch {};
+        }
+    }.run, .{&server});
+    defer t.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer stream.close(io);
+    var wbuf: [2048]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+
+    // The recording up to its first protected record: the ClientHello (and
+    // the ChangeCipherSpec of the compatibility mode).
+    var hello_end: usize = 0;
+    while (v.client[hello_end] != 0x17) hello_end += 5 + std.mem.readInt(u16, v.client[hello_end + 3 ..][0..2], .big);
+    try w.interface.writeAll(v.client[0..hello_end]);
+    try w.interface.flush();
+    try OverSocket.wait(io, &OverSocket.secret_len);
+    try testing.expectEqual(@as(usize, 48), OverSocket.secret_len.load(.seq_cst));
+
+    // A request of our own in place of OpenSSL's early "ping".
+    var rec_buf: [320]u8 = undefined;
+    try w.interface.writeAll(OverSocket.seal(&rec_buf, "GET / HTTP/1.1\r\nHost: t\r\n\r\n"));
+    try w.interface.flush();
+    try OverSocket.wait(io, &OverSocket.served);
+    try testing.expectEqual(@as(u32, 1), OverSocket.served.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 1), OverSocket.early_seen.load(.seq_cst));
 }
 
 fn roundTrips(h2: bool) !void {

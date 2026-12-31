@@ -229,9 +229,15 @@ pub const Options = struct {
     peer: ?std.Io.net.IpAddress = null,
     /// Surfaced as `Request.is_tls` on every request: set when `in`/`out`
     /// are the plaintext side of a TLS connection (h2 over TLS, ALPN `h2`).
-    /// Take no TLS early data (0-RTT) on such a connection: its requests would
-    /// not be marked (`Request.early_data` stays false).
+    /// A TLS stack that takes early data (0-RTT) on such a connection sets
+    /// `early`; without it no request is marked (`Request.early_data` stays
+    /// false), so take none.
     is_tls: bool = false,
+    /// Asked when a request's head (its HEADERS and CONTINUATION frames) is
+    /// in: while it answers true the request is marked `Request.early_data`.
+    /// See `Server.StreamOptions.early`. The connection preface and SETTINGS
+    /// may come as early data too; they are not a request.
+    early: ?Server.StreamOptions.Early = null,
     /// Bounds one decoded request header list — advertised as
     /// SETTINGS_MAX_HEADER_LIST_SIZE and enforced by the HPACK decoder
     /// (an over-limit block is a connection COMPRESSION_ERROR → GOAWAY;
@@ -1502,7 +1508,10 @@ const Session = struct {
                 return;
             }
         }
-        core.admit(s, hd.stream_id, hd.headers, .{ .complete = hd.end_stream }) catch {
+        core.admit(s, hd.stream_id, hd.headers, .{
+            .complete = hd.end_stream,
+            .early_data = Server.StreamOptions.Early.now(s.opts.early),
+        }) catch {
             // Overloaded: shed the stream, keep the connection (same
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
@@ -2678,6 +2687,74 @@ test "h2 DoS limits: the shipped defaults are the values that actually reach the
     try testing.expectEqual(@as(u32, 32), via_server.h2_limits.max_continuation_frames);
     try testing.expectEqual(@as(?usize, null), via_server.h2_limits.max_header_block);
     try testing.expectEqual(@as(u32, 1024), via_server.h2_limits.max_unproductive_frames);
+}
+
+/// A handshake that is open for the first `left` requests asked about.
+const EarlyGate = struct {
+    left: usize,
+    asked: usize = 0,
+
+    fn early(g: *EarlyGate) Server.StreamOptions.Early {
+        return .{ .ctx = g, .pending = pending };
+    }
+
+    fn pending(ctx: ?*anyopaque) bool {
+        const g: *EarlyGate = @ptrCast(@alignCast(ctx.?));
+        g.asked += 1;
+        if (g.left == 0) return false;
+        g.left -= 1;
+        return true;
+    }
+};
+
+fn earlyHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("X-Early", if (req.early_data) "1" else "0");
+    if (std.mem.eql(u8, req.path, "/guard")) {
+        if (!try req.requireNoEarlyData(rw)) return;
+    }
+    _ = try req.reader().discardRemaining();
+    try rw.writeAll("ran");
+}
+
+test "h2 early data: the requests whose head came while the handshake was open are marked, one question a request, and none after (offline)" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+
+    try peer.conn.sendPreface(&peer.wire);
+    const early_get = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/hello"), true);
+    // Its head is early, its body is not looked at for the mark.
+    const early_post = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/guard"), false);
+    try peer.conn.sendData(&peer.wire, early_post, "body", true);
+    const late_post = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/guard"), false);
+    try peer.conn.sendData(&peer.wire, late_post, "body", true);
+    const late_get = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/hello"), true);
+
+    var gate: EarlyGate = .{ .left = 2 };
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = earlyHandler, .early = gate.early() }, &out_buf);
+    try testing.expectEqual(@as(usize, 4), gate.asked);
+
+    try testing.expectEqual(@as(u16, 200), peer.resp(early_get).status);
+    try testing.expectEqualStrings("1", peer.resp(early_get).header("x-early").?);
+    try testing.expectEqual(@as(u16, 425), peer.resp(early_post).status);
+    try testing.expectEqualStrings("Too Early\n", peer.resp(early_post).body.items);
+    try testing.expectEqual(@as(u16, 200), peer.resp(late_post).status);
+    try testing.expectEqualStrings("0", peer.resp(late_post).header("x-early").?);
+    try testing.expectEqualStrings("ran", peer.resp(late_post).body.items);
+    try testing.expectEqualStrings("0", peer.resp(late_get).header("x-early").?);
+}
+
+test "h2 early data: without a probe no request is marked (offline)" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/guard"), true);
+    var out_buf: [4096]u8 = undefined;
+    try runOffline(&peer, .{ .handler = earlyHandler }, &out_buf);
+    try testing.expectEqual(@as(u16, 200), peer.resp(sid).status);
+    try testing.expectEqualStrings("0", peer.resp(sid).header("x-early").?);
 }
 
 test "h2c serve: GET and POST round-trip through the shared handler (offline)" {

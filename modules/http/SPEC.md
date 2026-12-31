@@ -688,6 +688,21 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   buffers (about 16 KiB in; out: the first handshake flight, `tlsserver.server.minOutputLen` of a fixed
   certificate, 48 KiB for a selector unless `output_buffer_len`) are separate from `read_buffer_size` /
   `write_buffer_size`. h2c is not offered on a TLS listener. `on_connect` runs before the handshake.
+- *0-RTT on the TLS listener* (2026-12-31; reference: RFC 8470, Go has no server 0-RTT over TCP, nginx
+  `ssl_early_data` with `$ssl_early_data`, H2O). With `early_data` in the `tlsserver.Config` (and tickets),
+  `tlsserver`'s handshake returns as soon as the server's flight is out, and the first reads deliver the client's
+  early data; the read that finds no more of it takes the client's EndOfEarlyData and Finished. The rule for the
+  mark is one question, `!server.isConnected()`, asked when a request's head has been read (HTTP/1.1: where the
+  `Request` is made; HTTP/2: at `mux` admission, `Admission.early_data`): true marks the request
+  (`Request.early_data`), and `requireNoEarlyData` then answers 425. A request read after the Finished is not marked
+  even when its octets came as early data, which is the first of the three ways of RFC 8470 section 3: the handshake
+  that completed covers the server's random, so the ClientHello was not a recording. The mark is taken once per
+  request and never changes afterwards, so a handler that started on an early request stays guarded while the
+  handshake completes under it. Nothing else is opt-in: the TLS configuration is the switch. The answer to an early
+  request goes out before the client's Finished (half-RTT data). `tlsserver`'s replay guard (single use of a ticket for early data) is
+  asked on every connection's task: `tls_listener.ReplayLock` puts a lock in front of a guard that has none. Over a
+  caller's TLS stack the same question is `StreamOptions.early` / `h2_server.Options.early`; `early_data: bool`
+  stays and marks every request of the stream.
 - *PROXY protocol:* `Options.proxy_protocol` (`ProxyProtocol{trusted, required = true}`; sibling `proxyproto`;
   reference: HAProxy's spec, go-proxyproto, nginx `proxy_protocol`). The header is read from the raw socket first
   (before a TLS handshake), only from `trusted` peers (empty trusts nobody); an untrusted peer, a missing header
@@ -1050,6 +1065,25 @@ under *Anchoring*.
   the delta runs after it; the grade line names what still caps it.
 - **Delta mutation 2026-12-31 of the hinted connects' own tasks** (`connectHintedBlocking` after its change from `Group.async` to `Group.concurrent`: the task asked for, the count of those started, the wait for their results, the rest on the caller's thread), ReleaseSafe, schemata, the tests of the hint and of `warm` for each: 5 mutants, 3 killed (one by the time limit: it waited for results of connects never started), 2 unobservable (`ConnectFailed` in place of the kernel's own `Timeout` after two minutes of SYN retries; an address that failed in its task tried once more before the rest), 0 open.
 - **Delta mutation 2026-12-31 of the client's address hint and of a connection made ahead** (`RequestOptions.address_hint`, `Client.warm`, the connect to all hinted addresses at once and its twin for a client that blocks), ReleaseSafe, schemata, the tests of addresses, of the hint and of `warm` for each: 21 mutants, 20 killed, 1 unobservable (the close of a connection whose task is canceled between the end of its connect and its put into the queue, which has room for every result), 0 open. The first run left 3 survivors, 2 of them gaps in the tests: `warm` through an HTTPS proxy was never asked with a hint, and an `inline_blocking` client with a hint was not seen to try its addresses one after another. Both are tested now.
+- **0-RTT on the TLS listener** (2026-12-31). The rule under a stand-in for the handshake's state: HTTP/1.1
+  (`src/widen_test.zig`, "early:": four requests on one connection, the handshake completing between the second
+  and the third, one question a request, the guarded one 425 before and 200 after; no probe, no mark) and HTTP/2
+  (`src/h2_server.zig`, "h2 early data", the same over four streams, the mark taken at the head and not at the
+  body). Real TLS, in process: `tlsserver`'s recording of OpenSSL's 0-RTT session
+  (`tlsserver.test_interop_vectors`, case `early`) replayed through `tls_listener.Session` with the recorded
+  randomness: the first flight equals OpenSSL's peer's octet for octet, the handshake returns with the client's
+  Finished outstanding, the early octets are read and answered while the mark is up, the next read takes the
+  Finished and drops it; the same ClientHello on a second session with the same strike register gets no early data;
+  case `early-new` (no early data) is never marked. The socket server, HTTP/1.1: the recorded ClientHello sent over
+  a loopback connection to `Server` with the recorded ticket key and clock, then a request sealed by the test under
+  the client's early traffic secret (taken from `tlsserver`'s `key_log`): the handler runs with the mark, and the
+  client never sends a Finished. `ReplayLock`: four threads through a guard that counts overlaps.
+  Live, a foreign client (`tools/early.zig`, `zig build interop-http -- --phase early`, OpenSSL 3.5.5 `s_client
+  -early_data`, run 2026-12-31): over HTTP/1.1 and over HTTP/2, five connections each: a full handshake (not
+  early), the ticket with one request as early data and one after the handshake on the same connection (early, then
+  not), the same ticket again (rejected by the guard, not early), a guarded route after a full handshake (runs) and
+  as early data (425, does not run): 10 of 10. With the probe made to answer false, the four early connections
+  fail and the other six pass.
 - **Delta mutation 2026-12-31 of the client's trust anchors** (`Client.TlsOptions.anchors` and `system_roots`: the check of the options, the load of the system's roots and the roots a handshake is given), ReleaseSafe, schemata, the client's TLS tests for each: 4 mutants, 4 killed, 0 open.
 - **Delta mutation 2026-12-31** (`mux.Gate.deadlineIn` and `Gate.waitUntil`), ReleaseSafe, schemata, the tests of `mux` for each: 11 mutants, 11 killed, 0 open. The first run left 3 survivors, all on the path that parks on a futex and all gaps in the test: the look at a session that is gone before parking (the call still said `Closed`, a minute late), the same look after the wake (the next call would have said it), and the park itself left out (a loop of empty returns until the deadline). The test now ends the session while the caller is parked, bounds the call for a session already gone, and counts the returns of a wait of 30 ms.
 - **Delta mutation 2026-12-30, second** (`mux.Gate.held` and the assertion of it in `dropJob`), ReleaseSafe, schemata, the whole suite for each: 4 mutants, 3 killed (each answer of `held` turned over: the sequential path, a gate with an `Io`, one without; all by the assertion, in the tests that drop a job), 1 equivalent (the assertion left out: it states what every caller has to hold and changes nothing for one that does; `http3`'s mutant of a lock left out is what it stops), 0 open.
@@ -1608,10 +1642,13 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
   used again. To wipe them costs every request; measure first, and only what was written.
-- **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
-  the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
-  the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the
-  TLS stream.
+- **No client of the collection sends early data over TCP** (2026-12-31): `tlsclient` offers 0-RTT for QUIC only, so
+  the module's own tests of the listener's 0-RTT rest on `tlsserver`'s recorded OpenSSL session: replayed at the TLS
+  level, and its ClientHello sent to the socket server with one early record the test seals itself (HTTP/1.1; the
+  recording has no ALPN, so HTTP/2 over the socket server is not reached). A whole round trip with early data, the
+  answer read and the handshake completed, and HTTP/2 as early data over real TLS run only in `tools/early.zig`
+  (OpenSSL's `s_client`, the interop lane). With a client that sends it (`tlsclient` backlog), `Client` could offer
+  early data for safe methods (RFC 8470 section 4) and both could move into the test lane.
 - **`requestStreaming*` over a round tripper** (2026-12-23): its body is pushed by the caller (`Upload.writer`), a round
   tripper pulls one (`RoundTripRequest.stream`), so the call goes to the network even when `round_tripper` is set. For the
   HTTP/3 client to settle: a pushed upload needs a transport interface of its own (open, writer, finish, abort), which is

@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED / BEHAVIOURAL** (`Server`): the TLS listener takes 0-RTT. `bind` refused a TLS
+  configuration with `early_data`; it binds now, and a returning client's requests that arrive as early data are read
+  and answered before its handshake is complete, over HTTP/1.1 and HTTP/2. A request whose head was read before the
+  client's Finished was verified carries `Request.early_data`, so `requireNoEarlyData` answers it 425; a request read
+  after the Finished is not marked, on the same connection too (RFC 8470 section 3: the completed handshake shows
+  that the ClientHello was not a replay). Nothing changes for a configuration without `early_data` (the default).
+  New, all optional: `StreamOptions.early` and `h2_server.Options.early` (`StreamOptions.Early`, a question asked once
+  per request head, for a TLS stack of the caller's; `early_data: bool` still marks every request),
+  `tls_listener.Session.early`, and `tls_listener.ReplayLock`: the server runs each connection's handshake on that
+  connection's task, so a replay guard without a lock (`tlsserver.server.strikeRegisterGuard`) goes behind it. A
+  consumer whose configuration already had `early_data` and relied on the refusal now takes early data.
+  Tests: `src/widen_test.zig` (HTTP/1.1 socket-free, `tlsserver`'s recorded OpenSSL 0-RTT session through the
+  listener's session and its ClientHello against the socket server, the lock), `src/h2_server.zig` ("h2 early
+  data"); live against OpenSSL's `s_client`:
+  `zig build interop-http -- --phase early` (`tools/early.zig`).
 - **2026-12-31** — **FIXED** (`Client`, not released): the addresses of `RequestOptions.address_hint` and of
   `Client.warm` were tried one after another, not at once, where the `Io` had no thread to spare for `async` (a
   `std.Io.Threaded` on a machine with two processors, under one task of the caller's): an address that never answers
