@@ -4942,6 +4942,38 @@ test "an evicted session takes its server-side handshake state with it" {
     }
 }
 
+/// A lock that only counts: every take is given back before the next one.
+const BalanceLock = struct {
+    held: u32 = 0,
+    takes: u32 = 0,
+    nested: bool = false,
+    unbalanced: bool = false,
+
+    fn lock(ctx: ?*anyopaque) void {
+        const self: *BalanceLock = @ptrCast(@alignCast(ctx.?));
+        if (self.held != 0) self.nested = true;
+        self.held += 1;
+        self.takes += 1;
+    }
+    fn unlock(ctx: ?*anyopaque) void {
+        const self: *BalanceLock = @ptrCast(@alignCast(ctx.?));
+        if (self.held == 0) {
+            self.unbalanced = true;
+            return;
+        }
+        self.held -= 1;
+    }
+    fn iface(self: *BalanceLock) Lock {
+        return .{ .ctx = self, .lockFn = lock, .unlockFn = unlock };
+    }
+    /// Between two requests: nothing held, never taken twice, never given back untaken.
+    fn expectIdle(self: *const BalanceLock) !void {
+        try testing.expectEqual(@as(u32, 0), self.held);
+        try testing.expect(!self.nested);
+        try testing.expect(!self.unbalanced);
+    }
+};
+
 test "a full peer table of the server evicts an idle session, as a full session table does" {
     // `max_peers` (4096) is below `max_sessions` (10,000) by default: that
     // many abandoned sessions filled the server's table and never this one,
@@ -4955,12 +4987,16 @@ test "a full peer table of the server evicts an idle session, as a full session 
     defer sessions.deinit();
     sessions.max_sessions = 10;
     sessions.max_idle_ns = 0;
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    // The question to the server is asked under the transport's lock, which
+    // is taken and given back around it: the dispatch that follows takes it again.
+    var balance: BalanceLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions, .lock = balance.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
     var rbuf: [1024]u8 = undefined;
     for (0..5) |_| {
+        const before = balance.takes;
         var out: [4096]u8 = undefined;
         const res = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
         try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200"));
@@ -4968,6 +5004,8 @@ test "a full peer table of the server evicts an idle session, as a full session 
         try testing.expect(std.ascii.findIgnoreCase(res, "mcp-session-id:") != null);
         try testing.expect(server.peers.items.len <= 2);
         try testing.expect(sessions.map.count() <= 2);
+        try balance.expectIdle();
+        try testing.expect(balance.takes >= before + 2); // the question, then the dispatch
     }
     try testing.expectEqual(@as(usize, 2), sessions.map.count());
 
@@ -4979,6 +5017,7 @@ test "a full peer table of the server evicts an idle session, as a full session 
     try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 429"));
     try testing.expectEqual(@as(usize, 2), sessions.map.count());
     try testing.expectEqual(@as(usize, 2), server.peers.items.len);
+    try balance.expectIdle();
 }
 
 test "correlatableResponse: the last id wins, as the parser reads it" {

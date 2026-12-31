@@ -10134,6 +10134,11 @@ test "max_peers bounds the state a transport that never forgets can accumulate" 
     try testing.expect(!s.peersFull());
     try handshakePeer(&s, 4, "{\"sampling\":{}}");
     try testing.expect(s.clientCapabilities(4).sampling);
+
+    // The cap is a field the application may lower: below what is already
+    // held, the table is still full.
+    s.max_peers = 2;
+    try testing.expect(s.peersFull());
 }
 
 test "notifications/initialized carrying an id is answered, not silently absorbed (re-audit F14)" {

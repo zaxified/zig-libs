@@ -725,12 +725,20 @@ test "Registry.tryRegister: two sources with the same token are two subscription
     // another source's entry with the same key is not its own.
     try testing.expect(reg.tryRegister(1, "", 7, 11, t0).? == a);
     try testing.expectEqual(@as(?*Registry.Entry, null), reg.tryRegister(1, "x", 7, 0, t0));
+    // Nor is a key that only another source holds a refresh: source 1, at its
+    // cap, is refused it, and source 3's entry stays source 3's.
+    const z = reg.tryRegister(3, "z", 8, 30, t0).?;
+    try testing.expectEqual(@as(?*Registry.Entry, null), reg.tryRegister(1, "z", 8, 31, t0));
+    try testing.expectEqual(@as(usize, 3), reg.count());
+    try testing.expectEqual(@as(u24, 30), z.last_seq);
+    try testing.expect(reg.cancelFrom(3, "z", 8));
 
     // Each source's notification budget and outstanding Message ID are its own.
     reg.max_non_between_acks = 0;
     try testing.expectEqual(coap.Type.confirmable, reg.notificationTypeFrom(2, "", 7, t0).?);
     try testing.expect(reg.confirmableSentFrom(2, "", 7, 0x1234));
     try testing.expect(!reg.acknowledgedFrom(1, "", 7, 0x1234, t0 + 1)); // source 1 has none outstanding
+    try testing.expect(!reg.acknowledgedFrom(3, "", 7, 0x1234, t0 + 1)); // source 3 has no subscription
     try testing.expectEqual(@as(?u16, 0x1234), b.con_mid);
     try testing.expect(reg.acknowledgedFrom(2, "", 7, 0x1234, t0 + 5));
     try testing.expectEqual(t0 + 5, b.last_ack_ms);
