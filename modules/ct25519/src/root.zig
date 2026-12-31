@@ -2452,7 +2452,8 @@ pub const Ed25519SignError = std.crypto.errors.IdentityElementError ||
 /// copy embedded in `secret_key` (`error.KeyMismatch`), not re-derived from
 /// the seed. `noise = null` is the deterministic RFC 8032 signature.
 /// Secret intermediates are wiped, and the body runs one frame down with its
-/// dead stack burned after it (`burn.sign_burn`): SHA-512's frames, the
+/// dead stack burned after it (`burn.sign_burn`, or `burn.sign_ladder_burn`
+/// in a build without the comb): SHA-512's frames, the
 /// by-value scalar copies of `mulBaseEncode`/`reduce64`/`mulAdd` are below
 /// the reach of any local wipe.
 pub fn signEd25519(
@@ -2492,7 +2493,7 @@ noinline fn signEd25519Unburned(
 /// `error.KeyMismatch` when they differ. A public half corrupted in memory (a
 /// fault, a bit flip) is caught before two signatures of one message under two
 /// public keys could leak the scalar. One SHA-512 expansion per call; a key
-/// that signs many times wants `Ed25519Signer`. Burned (`burn.sign_burn`).
+/// that signs many times wants `Ed25519Signer`. Burned as `signEd25519` is.
 pub fn signEd25519Checked(
     secret_key: *const std.crypto.sign.Ed25519.SecretKey,
     msg: []const u8,
@@ -2572,7 +2573,7 @@ pub const Ed25519Signer = struct {
     }
 
     /// RFC 8032 §5.1.6 over the prepared key; `noise = null` is the
-    /// deterministic signature. Burned (`burn.sign_burn`).
+    /// deterministic signature. Burned as `signEd25519` is.
     pub fn sign(self: *const Ed25519Signer, msg: []const u8, noise: ?[std.crypto.sign.Ed25519.noise_length]u8) Ed25519SignError!std.crypto.sign.Ed25519.Signature {
         const sig = signUnburned(self, msg, noise);
         burn.stack(signing_burn);
@@ -4320,6 +4321,84 @@ test "encodeRistretto is std's toBytes: elements in any projective form, shifted
                     try testing.expectEqualSlices(u8, &want, &ristrettoEncodeOn(adx, q.p, false));
                     try testing.expectEqualSlices(u8, &want, &ristrettoEncodeOn(adx, q.p, true));
                 }
+            }
+        }
+    }
+}
+
+test "encodeRistretto is std's toBytes for four coordinates that are no point: every outcome of the inverse square root" {
+    var prng = std.Random.DefaultPrng.init(0x9496_0003);
+    const rnd = prng.random();
+    var seen: [4]usize = @splat(0);
+    var n: usize = 0;
+    while (n < 400) : (n += 1) {
+        var c: [4]Fe = undefined;
+        for (&c) |*f| {
+            var b: [32]u8 = undefined;
+            rnd.bytes(&b);
+            b[31] &= 0x7f;
+            f.* = Fe.fromBytes(b);
+        }
+        const q: Ristretto255 = .{ .p = .{ .x = c[0], .y = c[1], .z = c[2], .t = c[3] } };
+        // The outcome std's `sqrtRatioM1(1, v)` meets: v·r² is 1, −1, −√−1
+        // or √−1 (the last two for a v that is no square, which no element of
+        // the group gives).
+        const v = c[2].add(c[1]).mul(c[2].sub(c[1])).mul(c[0].mul(c[1]).sq());
+        const v3 = v.sq().mul(v);
+        const r = v3.sq().mul(v).pow2523().mul(v3);
+        const check = v.mul(r.sq());
+        const outcomes = [4]Fe{ Fe.one, Fe.one.neg(), Fe.sqrtm1.neg(), Fe.sqrtm1 };
+        for (outcomes, &seen) |o, *k| {
+            if (check.sub(o).isZero()) k.* += 1;
+        }
+        const want = q.toBytes();
+        try testing.expectEqualSlices(u8, &want, &encodeRistretto(&q));
+        inline for (.{ false, true }) |adx| {
+            if (comptime (if (adx) fe64.adx else fast_ed)) {
+                try testing.expectEqualSlices(u8, &want, &ristrettoEncodeOn(adx, q.p, false));
+                try testing.expectEqualSlices(u8, &want, &ristrettoEncodeOn(adx, q.p, true));
+            }
+        }
+    }
+    for (seen) |k| try testing.expect(k >= 50);
+    try testing.expectEqual(@as(usize, 400), seen[0] + seen[1] + seen[2] + seen[3]);
+}
+
+test "the encoding's masks and moves: zeroMask, negMask, absSlot and cmov on the canonical value of reduced and unreduced limbs, every backend" {
+    const p: u256 = @intCast(p25519);
+    var vals: [48]u256 = undefined;
+    var nv: usize = 0;
+    for ([_]u256{ 0, p, 2 * p, 1, p + 1, 2 * p + 1, 2, p + 2, p - 1, 2 * p - 1, 19, 1 << 255, (1 << 256) - 1 }) |v| {
+        vals[nv] = v;
+        nv += 1;
+    }
+    // One octet set at a time: a zero test that skips an octet reads zero here.
+    for (0..32) |k| {
+        vals[nv] = @as(u256, 1) << @intCast(8 * k);
+        nv += 1;
+    }
+    inline for (.{ false, true }) |adx| {
+        if (comptime (if (adx) fe64.adx else fast_ed)) {
+            const E = EdOps(adx);
+            var st: fe64.State = undefined;
+            E.init(&st);
+            const ones = ~@as(u64, 0);
+            for (vals[0..nv]) |v| {
+                const c: u256 = v % p;
+                E.slot(&st, .ta).* = limbsOf(v);
+                try testing.expectEqual(if (c == 0) ones else 0, E.zeroMask(&st, .ta));
+                try testing.expectEqual(if (c & 1 == 1) ones else 0, E.negMask(&st, .ta));
+                // |v| is the even one of c and p − c.
+                E.absSlot(&st, .ta, .tb);
+                const want: u256 = if (c & 1 == 1) p - c else c;
+                try testing.expectEqual(@as(u512, want), canonical(E.slot(&st, .ta).*));
+                // A move takes all four limbs or none.
+                E.slot(&st, .tc).* = limbsOf(v);
+                E.slot(&st, .td).* = .{ 1, 2, 3, 4 };
+                E.cmov(&st, .td, .tc, 0);
+                try testing.expectEqual(fe64.Limbs{ 1, 2, 3, 4 }, E.slot(&st, .td).*);
+                E.cmov(&st, .td, .tc, ones);
+                try testing.expectEqual(limbsOf(v), E.slot(&st, .td).*);
             }
         }
     }

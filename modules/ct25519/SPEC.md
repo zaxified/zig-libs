@@ -878,8 +878,14 @@ Appendix A.1's sixteen multiples of the generator through both entry points. `en
 4-torsion shifts must keep the encoding), with limbs reduced and unreduced, on every compiled backend.
 `mulRistrettoBaseEncode` against `mulRistrettoBase(s).toBytes()` for edge, random and full-width scalars (400), the
 scalar unchanged afterwards. `voprf`'s RFC 9497 vectors and `opaque`'s tests run through `encodeRistretto`
-(`voprf`'s `Ristretto255Sha512.encode`). Stack probes: both entry points clean under the needle and the residue
-rule in ReleaseFast (dirty depth 4159 B, the burn's own) and in ReleaseSmall.
+(`voprf`'s `Ristretto255Sha512.encode`). Stack probes: both entry points clean in ReleaseFast (dirty depth 4159 B,
+the burn's own) and in ReleaseSmall; `mulRistrettoBaseEncode` under the needle (its scalar) and the residue rule,
+`encodeRistretto` under the residue rule alone (its secret is the element, which the needles do not hold). The
+build without the fast field (`-Dcpu=x86_64`, std's `toBytes` under the same burns) is clean in ReleaseFast too;
+there the three differential tests compare std with std and say nothing. The helpers have a test of their own
+(`zeroMask`, `negMask`, `absSlot`, `cmov` over limbs up to `2^256 − 1` and every single-octet value), and one more
+differential takes four random coordinates that are no point, which reaches all four outcomes of the root's
+correction (each at least 50 times in 400).
 
 **Constant time.** ctgrind target `encode`: the tainted scalar through `mulRistrettoBaseEncode`, then the scalar's
 multiple of a point decoded at run time (a tainted element) through `encodeRistretto`. 0 contexts in `root.zig`, 4
@@ -899,7 +905,7 @@ as well. The gain is 1.3 µs for each encoded element: a few per cent of a `vopr
 variable-base multiplications.
 
 **Not done.** A variable-base form that encodes in the ladder's state (`mulRistretto` then `encodeRistretto` converts
-through std's struct once: about 0.5 % of the pair, not worth an entry point). `bulletproofs` still calls std's
+through std's struct once: estimated at about 0.5 % of the pair, not measured, not worth an entry point). `bulletproofs` still calls std's
 `toBytes` on its commitments (public values; its own choice). The decoding (`fromBytes`, a public input in every
 caller here) stays std's.
 

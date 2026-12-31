@@ -79,6 +79,11 @@ test "stack use: Straus tables, burn sizes, and the entry points run in a 64 KiB
     try std.testing.expectEqual(@as(usize, 32 * 1024), burn.msm_burn);
     try std.testing.expectEqual(@as(usize, 16 * 1024), burn.x25519_base_burn);
     try std.testing.expectEqual(@as(usize, 4 * 1024), burn.x25519_burn);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), burn.mul_burn);
+    try std.testing.expectEqual(@as(usize, 4 * 1024), burn.base_burn);
+    try std.testing.expectEqual(@as(usize, 4 * 1024), burn.encode_burn);
+    try std.testing.expectEqual(@as(usize, 8 * 1024), burn.sign_burn);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), burn.sign_ladder_burn);
     const Job = struct {
         ok: bool = false,
         fn run(j: *@This()) void {
