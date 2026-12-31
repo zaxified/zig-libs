@@ -131,11 +131,53 @@ asks for it, and then the worker empties it), timestamps and
 `UDP_SEGMENT`, which would keep the worker awake, truncate its control messages or cut its sends. quic-go does the same
 with `Transport.Conn`; everything else stays the caller's, as does the descriptor: it is never closed here. Checked: UDP
 over IPv4 or IPv6, bound, not connected, no socket twice (`SO_COOKIE`), and for several workers one address with
-`SO_REUSEPORT`, or with `shared_port = false` a port each. One socket is one worker: whoever of two read a datagram of one
-first flight would begin a handshake of its own. The filter indexes all sockets of the port's `SO_REUSEPORT` group by the
+`SO_REUSEPORT`, or with `shared_port = false` a port each. **One socket for several workers** (2026-12-31; one descriptor
+and several Apps, for socket activation that hands over one socket, or a port another process bound without
+`SO_REUSEPORT`): two workers that read one socket would each begin a handshake with a datagram of one first flight, so
+one reads for all. The first worker is the receiver (`worker.Role`), the others never read or poll the socket and send on
+it themselves. What the receiver reads it places before any endpoint sees it where the packet has a long header: by the
+worker its connection ID names (`quic.Endpoint.workerOf`), and for an ID that names none, a new client's, by SipHash of
+the ID under a key drawn for the group (`spreadWorker`), so a handshake stays at one worker whatever address its
+datagrams come from, and a client cannot aim at one. Such a datagram goes over as the socket's (`Handover.pushPlaced`):
+an endpoint begins a connection only where the first packet arrives, and takes nothing new from what another endpoint
+handed over. What has a short header goes to the receiver's endpoint, which hands it to the worker of its connection
+as between sockets of a shared port. The cost: one thread reads everything, each datagram for another worker is copied
+once and a GRO run with a long header in it is split, and the hand-over queue (`Options.handed`, 256) drops what
+does not fit (`Stats.handed_lost`). The receiver goes on reading while the others drain after `stop` (no worker leaves
+before all have arrived at the end). `Worker.move` says `SharedPort` as for every shared port, and the error queue
+(`icmp`) is `InvalidConfig`. Not measured against sockets with `SO_REUSEPORT`, which stay the way where the port can
+have them. The filter indexes all sockets of the port's `SO_REUSEPORT` group by the
 order they were bound. It is attached only for several workers that share the port, and then the sockets given must be that
 whole group (else `.off`): another order costs a hand-over and nothing else, but a socket that was not given gets the
 packets of connections that are not its own.
+
+## Used tokens that outlive the process
+
+`TokenFile.open(io, dir, name, tokens)` (2026-12-31, `src/token_file.zig`) is the memory of used address tokens
+(`quic.UsedTokens`, → `quic` SPEC, *Tokens*) in a file that every server process maps, shared: a header of one cache
+line (a magic number, the number of buckets, the boot it was written in, the table's 24-bit ID) and the buckets, in
+the machine's own layout. `TokenFile.used` goes into `Options.endpoint.used_tokens`. An entry is one atomic word
+taken with a compare-and-swap, so processes need no lock between them, as threads need none. With the same token key
+(`Options.endpoint.keys.token`) a token given before a restart proves its client's address at its first use after
+it, once, whichever process sees it.
+
+- **One boot.** What a process wrote is in the kernel's page cache whatever becomes of the process, so a table of this
+  boot is whole. After a reboot the last writes may be missing, and a lost entry would make a used token new: the
+  header names the boot (`/proc/sys/kernel/random/boot_id`), and a file of another boot is emptied and gets a new ID.
+  Without a boot ID to read `open` says `BootUnknown`.
+- **Made once.** `open` holds `flock` on the file while it looks and writes the header, so of processes that start
+  together one makes the table and the others take it up; a header of zeros (a maker that died) is made again. The
+  lock is given back before the descriptor is closed: the mapping keeps the open file, and with it a lock that was
+  only left to `close`, alive.
+- **The size it has.** A table of this boot is taken up with its size, whatever `tokens` says: those that have it
+  mapped could not follow a change.
+- **Refused:** a file that is no such table (`NotATokenFile`, left as it was), a symbolic link, a directory that
+  does not let the process in. The file has mode 0600. Whoever can write it can make a used token new again.
+
+Tests: two "processes" (two openings) of which the second sees the first's tokens as used and a new one as new;
+another boot ID empties it and changes the ID; somebody's file, a directory, a link, and a table whose header or
+length was changed (ten ways) are refused, the first untouched; eight threads that open a missing file at once all
+get one table.
 
 ## A client that moves
 
@@ -488,6 +530,14 @@ a system call, and eight of them a call a look at the places for connections.
   then all slabs are counted), IPv4 peers of a dual-stack socket on both ways, 200 connections at once (`QUICIO_CONNECTIONS`), 5 MB each way (`QUICIO_OCTETS`), 20,000 wakes
   between which the worker sleeps (`QUICIO_WAKES`), deadlines of the App on silent connections. Every wait of a test ends by state, or after 20 s with the state of all
   workers.
+- **One socket for several workers** (`socket_test`, 2026-12-31): 40 clients, two of them with 300,000 octets each way, over
+  one socket without `SO_REUSEPORT` and four workers: every transfer whole, the clients at three workers at least, only the
+  first worker with a receive, the others with what it handed them and sends of their own. Without threads, datagram by
+  datagram: a run of five long headers goes to the workers their IDs name or the key gives (also an ID of the group's
+  length whose octet names no worker), each is answered by the worker that got it and in the order it came, a run that is
+  all the receiver's is not split, a datagram that waits in the socket is read by the receiver only and a mute worker's
+  wait names no socket, a full queue loses and counts, and beside what is not QUIC in one run the long header still goes to
+  its worker.
 - **What arrives**: the shares of a turn, in number and in time; receives that fail, a hundred in a row and fewer; what the
   kernel dropped; clients that are ignored, sent a Retry, junk, or not to be accepted, after each of which the endpoint is
   asked whether a place is still taken; a full socket, also when what it had not taken is lost.
@@ -641,6 +691,7 @@ changed, so no mutant was run.
 - **Deciding about a client later**: `incoming` answers at once. For an App that has to ask somebody else first.
 - **Room for `sendNonQuic` again**: after `WouldBlock` the App tries by its own clock; a hook would need `POLLOUT` asked
   for while QUIC is not blocked.
-- **One socket of the caller's for several workers** (socket activation hands over one): refused, the datagrams of one
-  handshake would reach two workers. It would need one worker to receive for all.
+- **One socket for several workers, measured** (the mode itself done 2026-12-31): what one receiving worker costs against
+  a socket for each worker was not measured, nor a receiver that only reads (a thread of its own without connections),
+  which is what a server with one hot socket would want next. Measure first.
 - **Hand-over in batches**: a GRO run that belongs to another worker is copied and announced datagram by datagram.

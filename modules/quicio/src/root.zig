@@ -27,6 +27,8 @@ pub const Next = worker.Next;
 pub const Wait = worker.Wait;
 pub const Link = worker.Link;
 pub const Stats = worker.Stats;
+/// The memory of used address tokens in a file: `Options.endpoint.used_tokens` that outlives a restart.
+pub const TokenFile = @import("token_file.zig").TokenFile;
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -44,6 +46,7 @@ pub const meta = .{
 test {
     _ = @import("signal.zig");
     _ = @import("handover.zig");
+    _ = @import("token_file.zig");
     _ = group;
     _ = worker;
     _ = @import("arrive_test.zig");

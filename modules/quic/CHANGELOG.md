@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED:** `UsedTokens.adopt(buckets, id)` takes up a table of used address tokens as it is,
+  under the ID its tokens carry, where `init` empties one and draws a new ID: for a table that outlives the process
+  (a file mapped into every server process of a host), so that a token given before a restart proves its client's
+  address once after it, whichever process sees it. Nothing is checked or emptied; memory that may have lost
+  writes must not be taken up, because a lost entry makes a used token new again. And `Endpoint.workerOf(dcid)`:
+  the worker of the group that a destination connection ID names, this one included, for whoever reads one socket
+  for several endpoints and places a datagram before any of them sees it. No behaviour changes.
+
 - **2026-12-31** — Fix: a burst of loss at a full queue was taken for a path that carries less, and the datagram size
   went back to 1200 octets for a minute. The rule counted six large packets lost with no later large one
   acknowledged, and gave its verdict when a short datagram behind a dropped batch was acknowledged, before the large

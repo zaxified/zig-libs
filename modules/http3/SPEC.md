@@ -678,6 +678,15 @@ that comes back within a day, outside `max_memory`) and draws its 24-bit name an
 (→ `quic`'s backlog, "at another host"). A second use, on whichever worker, and a token whose bucket is full spare the Retry and prove nothing, as without the table.
 `transport.fresh_tokens` counts the first uses.
 
+**Over a restart, and between the processes of a host** (`Options.remembered_tokens_file`, 2026-12-31). With it the table is a file that the engine maps
+(`quicio.TokenFile`: 64 octets and the buckets, mode 0600, made where it is missing) and takes up as it is, under the name its tokens carry. With `host_key`, which
+keeps the key of the tokens the same, a token of before a restart is then a first use after it, and the processes of one host that name the same file and key have
+one table: a token is new once among all of them (the entry is taken with a compare-and-swap in the shared mapping, as between threads). The table holds for one
+boot, told by the kernel's boot ID: a crash of the process loses nothing, because the pages are the kernel's, but after a reboot the last writes may be missing, and a
+lost entry would make a used token new, so the file is emptied then and gets a new name. Whoever can write the file can do the same; it belongs in a directory of the
+server's own. `InvalidOptions`: no `host_key` or `remembered_tokens` 0, a file that is something else (it is left as it was), or no boot ID to read. Hosts do not
+share it (→ `quic`'s backlog, "at another host"). Test: three servers in a row over one file, of which the second sees the first use and the third the second use.
+
 **One client may be asked about several times.** What waits for a verdict is found again by its next datagram; what was refused,
 sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
 of X25519MLKEM768 does not fit into one, so `.prove` and `.refuse` come to two questions and two answers, of which the
@@ -1390,6 +1399,10 @@ over a kernel's QUIC sockets has to answer these.
   that does not end and not a slow machine: either the test's slow clients hold what the page waits for, or the
   server keeps refusing after what was held is free. Wanted: find which, with the server's figures printed at the
   failure; the waits ask those figures instead of the clock. Size: S to M.
+- **Test `client_test` "moveIfChanged: the same address through another router or interface is a move …" failed
+  once beside two other suites** (2026-12-31): at the move to another address right after a move, `moved` was 0 where
+  1 is expected; the eight `moveIfChanged` tests alone passed right after it. Not looked into. A guess to check
+  first: the move before it had not finished when the next one was asked for. Size: S.
 - **Tests of `client_find_test` that put the HTTP/3 server on the TCP origin's port number can find it taken**
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another
@@ -1468,8 +1481,11 @@ over a kernel's QUIC sockets has to answer these.
 - **Blocked sections of a connection that is over:** with a QPACK table (`qpack_max_table_capacity`, off by default) the decoder keeps
   the sections that wait for it until the session is freed, which a handler that stands can delay. Bounded by the limits of the table;
   found by reading (2026-12-28), not measured. Size: S.
-- **Several hosts behind one address:** stateless reset and address tokens have keys of one process; `quicio` would have
-  to take them from outside.
+- **Several hosts behind one address:** the keys come from outside (`Options.host_key`), and the processes of one host
+  share the memory of used tokens (`remembered_tokens_file`). What hosts do not share: that memory (→ `quic`'s backlog,
+  "at another host"), and a connection ID says nothing about its host unless the caller's own `quic` `cid_generator`
+  puts it there, so a load balancer keeps a client at one host by its address (QUIC-LB, draft-ietf-quic-load-balancers,
+  is not implemented here).
 - **Signatures of the handshake off the worker.** An RSA signature stands in the way of the worker's other connections.
 - **A server over QUIC sockets of the kernel**, a second `Options.Engine`, when a kernel has them.
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it

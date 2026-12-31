@@ -1073,6 +1073,29 @@ test "endpoint: a Handshake packet for nobody gets a reset, also when it was han
     try testing.expectEqual(@as(u64, 2), w.e.stats().resets);
 }
 
+test "endpoint: the worker a connection ID names is the same at every worker, itself included, and none for an ID of another length or octet" {
+    var r: Rig = try .init(.{ .workers = 3 });
+    defer r.deinit();
+    const workers = r.t.hosts[0].workers;
+    const mask = workers[0].cfg.cid_mask;
+    for (workers) |*w| {
+        for (0..3) |named| {
+            const id: [8]u8 = .{ mask ^ @as(u8, @intCast(named)), 2, 3, 4, 5, 6, 7, 8 };
+            try testing.expectEqual(@as(?u8, @intCast(named)), w.e.workerOf(&id));
+            try testing.expectEqual(@as(?u8, null), w.e.workerOf(id[0..7]));
+        }
+        // The first octet that names nobody, and the last.
+        try testing.expectEqual(@as(?u8, null), w.e.workerOf(&.{ mask ^ 3, 2, 3, 4, 5, 6, 7, 8 }));
+        try testing.expectEqual(@as(?u8, null), w.e.workerOf(&.{ mask ^ 255, 2, 3, 4, 5, 6, 7, 8 }));
+        try testing.expectEqual(@as(?u8, null), w.e.workerOf(""));
+    }
+    // One worker has nobody to tell apart.
+    var alone: Rig = try .init(.{});
+    defer alone.deinit();
+    const e = alone.t.hosts[0].workers[0].e;
+    try testing.expectEqual(@as(?u8, null), e.workerOf(&.{ e.cfg.cid_mask, 2, 3, 4, 5, 6, 7, 8 }));
+}
+
 test "endpoint: the reset of a peer finds its connection by token and address, before anything else" {
     var r: Rig = try .init(.{});
     defer r.deinit();

@@ -1669,6 +1669,71 @@ test "server: with the same host key a restarted server takes the token of befor
     }
 }
 
+test "server: with a token file the first use of a token of before a restart proves its client's address, once, whichever server sees it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var site: Site = .{};
+    const key: [32]u8 = @splat(0x4b);
+    var options = h.plain(Site.handler, &site);
+    options.host_key = &key;
+    options.remembered_tokens = 64;
+    options.remembered_tokens_file = .{ .dir = tmp.dir, .name = "tokens" };
+    var token: [128]u8 = undefined;
+    var token_len: usize = 0;
+    var address = options.address;
+    var c: Client = undefined;
+    var began = false;
+    defer if (began) c.deinit();
+    // The first gives the token out, the second sees it for the first time, the third for the second time.
+    for ([_]enum { gives, first_use, used }{ .gives, .first_use, .used }) |run| {
+        options.address = address;
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, options);
+        defer s.deinit();
+        address = s.address();
+        if (!began) {
+            try c.init(address);
+            began = true;
+        }
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = &c, .remote = address, .calls = &calls, .token = token[0..token_len], .stay = run == .gives };
+        defer v.deinit();
+        try c.send(&v);
+        if (run == .gives) {
+            try c.until(&v, &c, struct {
+                fn f(x: *Client, _: *Visit) bool {
+                    return x.token_len.load(.acquire) != 0;
+                }
+            }.f);
+            token_len = c.token_len.load(.acquire);
+            @memcpy(token[0..token_len], c.token[0..token_len]);
+            c.leave(&v);
+        }
+        try c.join(&v);
+        try testing.expectEqual(.whole, calls[0].end);
+        try testing.expectEqual(@as(u64, @intFromBool(run != .gives)), s.stats().transport.token_handshakes);
+        try testing.expectEqual(@as(u64, @intFromBool(run == .first_use)), s.stats().transport.fresh_tokens);
+        s.stop(.{ .grace_ns = 0 });
+        try s.wait();
+    }
+
+    // Without the key that makes a token of before good, or without a size for a table that is made, the file is a mistake.
+    var s: serve.Server = undefined;
+    options.address = address;
+    options.host_key = null;
+    try testing.expectError(error.InvalidOptions, h.begin(&s, testing.allocator, options));
+    options.host_key = &key;
+    options.remembered_tokens = 0;
+    try testing.expectError(error.InvalidOptions, h.begin(&s, testing.allocator, options));
+    // And a file that is something else is left alone.
+    options.remembered_tokens = 64;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes", .data = "not a table" });
+    options.remembered_tokens_file = .{ .dir = tmp.dir, .name = "notes" };
+    try testing.expectError(error.InvalidOptions, h.begin(&s, testing.allocator, options));
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("not a table", try tmp.dir.readFile(testing.io, "notes", &buf));
+}
+
 test "server: a client that finds no place shows in the figures" {
     var site: Site = .{};
     var options = h.plain(Site.handler, &site);

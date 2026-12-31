@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED**, two things for a server that is restarted or handed its socket.
+  `TokenFile.open(io, dir, name, tokens)`: the table of used address tokens (`quic.UsedTokens`) in a file that
+  every server process of the host maps, so that a token is used once whichever process sees it, also one given
+  before a restart; the table holds for the current boot (a file of another boot is emptied and gets a new ID, a
+  file that is no table is refused untouched). And **one socket of the caller's for several workers**:
+  `Group.initSockets` with one descriptor and several Apps, which was `InvalidConfig`. The first worker reads the
+  socket for all: a packet with a long header goes to the worker its connection ID names, a new client's to one a
+  keyed hash of the ID picks, the rest to the worker whose connection it is, and every worker sends by itself.
+  Reading is one thread's and each datagram for another worker is copied once, so sockets with `SO_REUSEPORT`, one
+  for each worker, stay the faster way where the port can have them. Nothing changes for groups as they were set
+  up before; `Handover.pushPlaced` and `Role` are the new pieces inside.
+
 - **2026-12-31** — **NO CONSUMER-VISIBLE CHANGE:** `tools/link.zig`, files over links that have a rate, a delay, a
   queue and loss (`zig build interop-quicio -- -link [link…]`): three network namespaces and netem for each transfer,
   without root, ours with CUBIC and with BBR and quic-go as senders, ours and quic-go as receivers. Seven links; what

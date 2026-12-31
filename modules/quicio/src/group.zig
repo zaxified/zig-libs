@@ -159,8 +159,21 @@ pub fn Group(comptime App: type) type {
 
         /// As `init`, over sockets the caller has made and bound (socket activation, another network namespace,
         /// `SO_MARK` or `SO_BINDTODEVICE`, a port bound before a privilege was given up), one for each worker:
-        /// `sockets[i]` is that of `apps[i]`. One socket cannot serve several workers. The caller keeps them and
+        /// `sockets[i]` is that of `apps[i]`, or one socket for all of them (below). The caller keeps them and
         /// closes them after `deinit`, also after an error here.
+        ///
+        /// **One socket for several workers** (`sockets.len` 1, several `apps`, `shared_port`): for a caller that is
+        /// given one descriptor and cannot make more of the port (socket activation with one socket, a port bound by
+        /// another process without `SO_REUSEPORT`, a network namespace it cannot enter). The first worker reads the
+        /// socket for all: it gives a packet with a long header to the worker its connection ID
+        /// names, a new client's to one that a keyed hash of the ID picks, and what has a short header to the worker
+        /// whose connection it is; every worker sends on the socket itself, and in a loop of the caller's (`turn`)
+        /// the `Wait` of the others names the socket only while they have something to send that it would not
+        /// take. So new clients and their work are spread
+        /// over all workers, and reading is one thread's: each datagram for another worker is copied once
+        /// (`Options.handed` of them wait, the next are dropped and counted in `Stats.handed_lost`), and what the
+        /// group takes in is bounded by what the first worker reads. Where the port can have a socket for each
+        /// worker, give those: the kernel spreads there. `steering` says nothing here, and nothing is attached.
         ///
         /// What QUIC needs is set on each (`udpio.Socket.adopt`: local address and ECN of each datagram, no
         /// fragments, GRO and GSO as `o` says, its buffer sizes, the drop counter, the error queue as `o.icmp` says;
@@ -176,7 +189,8 @@ pub fn Group(comptime App: type) type {
         /// costs a hand-over. Where others share the port, or the caller has a filter of its own, say `.off`.
         /// One worker, or `shared_port` off: nothing is attached.
         pub fn initSockets(g: *Self, gpa: Allocator, io: Io, apps: []App, sockets: []const std.posix.fd_t, o: Options) InitSocketsError!void {
-            if (o.address != null or o.ip6_only != null or sockets.len != apps.len) return error.InvalidConfig;
+            const one = sockets.len == 1 and o.shared_port;
+            if (o.address != null or o.ip6_only != null or (sockets.len != apps.len and !one)) return error.InvalidConfig;
             return g.setUp(gpa, io, apps, sockets, o);
         }
 
@@ -223,8 +237,10 @@ pub fn Group(comptime App: type) type {
             errdefer gpa.free(g.workers);
 
             const together = n > 1 and o.shared_port;
+            // One socket of the caller's for all of them: the first worker reads it.
+            const one = n > 1 and sockets != null and sockets.?.len == 1;
             var adopted: [256]udpio.Socket = undefined;
-            if (sockets) |fds| try adopt(adopted[0..n], fds, o);
+            if (sockets) |fds| try adopt(adopted[0..fds.len], fds, o);
             var setup: worker_mod.Setup = .{
                 .index = 0,
                 .address = o.address orelse adopted[0].address(),
@@ -243,12 +259,14 @@ pub fn Group(comptime App: type) type {
             e.workers = if (together) @intCast(n) else 1;
             e.cid_mask = mask[0];
             e.address_check = &g.address_check;
+            if (one) io.randomSecure(&setup.spread_key) catch return error.EntropyUnavailable;
 
             var made: usize = 0;
             errdefer for (g.workers[0..made]) |*w| w.deinit();
             for (g.workers, apps, 0..) |*w, *app, i| {
                 setup.index = @intCast(i);
-                if (sockets != null) setup.adopted = adopted[i];
+                if (sockets != null) setup.adopted = adopted[if (one) 0 else i];
+                if (one) setup.role = if (i == 0) .receiver else .mute;
                 e.worker = if (together) @intCast(i) else 0;
                 try w.init(gpa, &g.shared, g.workers, app, &setup);
                 made += 1;
@@ -264,7 +282,7 @@ pub fn Group(comptime App: type) type {
                 setup.socket.reuse_port = true;
             }
             // The kernel takes it from two sockets on. Refused: the hand-over does it alone.
-            if (o.steering == .auto and together) if (g.workers[0].socket.attachCidSteering(.{ .xor = mask[0] })) |_| {
+            if (o.steering == .auto and together and !one) if (g.workers[0].socket.attachCidSteering(.{ .xor = mask[0] })) |_| {
                 g.steers = true;
             } else |_| {};
         }

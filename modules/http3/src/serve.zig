@@ -55,6 +55,15 @@ pub const Options = struct {
     /// process (taken at all only with `host_key`), and one for which the table has no room do what they do with 0: they
     /// spare the Retry and prove nothing. 0: no token proves anything.
     remembered_tokens: u32 = 0,
+    /// Where the table of `remembered_tokens` is kept, in place of memory of this process: a file that the server maps
+    /// (`quicio.TokenFile`), so that the first use of a token of before a restart proves its client's address too, and
+    /// the processes of one machine that serve one address and name the same file have one table. Needs `host_key`,
+    /// without which no token of another process is taken at all, and `remembered_tokens`, which is the size of a
+    /// table that is made; one that is there, of this boot of the machine, is taken up with the size it has. After a
+    /// restart of the machine the table is empty again. Keep the file where only the server's user writes: whoever
+    /// can write it makes a used token new. `InvalidOptions`: no `host_key` or no `remembered_tokens`, a file that
+    /// is no such table (it is left as it is), or a machine that cannot say which boot this is (no `/proc`).
+    remembered_tokens_file: ?TokensFile = null,
     /// Null: none is taken.
     early_data: ?EarlyData = null,
     engine: Engine = .{ .user = .{} },
@@ -174,6 +183,13 @@ pub const Options = struct {
 /// that it receives there: by coming back from a Retry, which costs it a round trip, or by the end of the handshake, or, when
 /// its address changes, by answering a question there. Until then a server bounds what it sends to it.
 ///
+/// `Options.remembered_tokens_file`: the file `name` in `dir`, made if it is not there.
+pub const TokensFile = struct {
+    dir: Io.Dir = .cwd(),
+    /// Borrowed until `init` has returned.
+    name: [:0]const u8,
+};
+
 /// The defaults are the way of RFC 9000. `.{ .retry_from = 0, .unproved_factor = 1 }`: every new client proves its address
 /// first, and nobody can make the server send more to an address than was sent in its name.
 ///

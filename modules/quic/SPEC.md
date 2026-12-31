@@ -1544,7 +1544,11 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   pick eight for one bucket, or fill the table with its own. Others then wait the round trip, which is how it is without a table. **Hosts do not share the table,**
   so a token names the table its use is remembered in: three octets of its sealed body are `UsedTokens.id` (drawn for each process, never 0), five the time it ends at. Only at the
   process that gave it out does the first use count (two tables that drew the same 24 bits: once at each); at another host with the same key, after a restart, or from a server
-  without a table (the three octets are 0, which is what the eight octets of time were before) it spares the Retry as ever. The memory is looked up when the Initial arrives, so a
+  without a table (the three octets are 0, which is what the eight octets of time were before) it spares the Retry as ever. **A table that outlives its process**
+  (2026-12-31): `UsedTokens.adopt(buckets, id)` takes one up as it is, under the ID its tokens carry, where `init` empties it and draws a new ID. Memory that every server process of a
+  host maps, with the ID beside it, is then one table for all of them and for those that come after: a token of before a restart proves its client's address at its first use, once,
+  whichever process sees it (`quicio.TokenFile` is such a table in a file, valid for one boot). Nothing is checked: octets that are no table only say "used" more often, but memory that
+  may have lost writes must not be taken up, because a lost entry makes a used token new again. The memory is looked up when the Initial arrives, so a
   client whose first Initial is refused or forgotten has used its token up. `Stats.fresh_tokens` counts the first uses, `Incoming.validated` says `fresh_token`, and `retry` gives
   such a client none. **What is proved is what the token names:** the IPv4 address or the /64 of the IPv6 address, at any port, where a Retry proves address and port. So whoever
   holds a token it never used (its own, of one handshake each, good for a day) can have one first flight, with its repeats until the handshake times out, sent to another port of its
@@ -2074,9 +2078,9 @@ not change.
 - **A client's probes with Handshake packets, padded to 1200 octets** until an ACK of one or HANDSHAKE_DONE says that its server believes its address. Tried on the 7 KB handshakes with two hosts
   (→ *Paths*): 0 instead of 1 of 1400 fail with 10 % loss, 6 instead of 8 with 20 %, and with a change of host after 25 or 40 ms and no loss it takes 248 ms instead of 1010. It cures too little of
   the losses to be worth two large datagrams a probe for every client. What is left was not traced; look at the back-off of both ends first.
-- **The first use of a NEW_TOKEN token at another host** (2026-12-29): `Config.used_tokens` is a memory of one process, so a client that comes back to another host of the service, or
-  after a restart, waits the round trip as before. A memory that hosts share needs a store between them; one that outlives a restart needs the table and its `id` kept in a file or in shared memory
-  and a way to take them up again (`init` empties the table and takes a new `id`). Size: M. Also not done: how much the first use saves was not measured with a real chain.
+- **The first use of a NEW_TOKEN token at another host** (2026-12-29; the restart and the processes of one host done 2026-12-31 with `UsedTokens.adopt` and `quicio.TokenFile`):
+  a client that comes back to another host of the service waits the round trip as before. A memory that hosts share needs a store between them, asked once for each returning client
+  and before its handshake goes on. Size: M. Also not done: how much the first use saves was not measured with a real chain.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.
 - **Half-open server in 24 KiB** instead of 32.8: once the ClientHello is answered the joiner of TLS (9,220 octets) waits

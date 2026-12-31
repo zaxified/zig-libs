@@ -49,6 +49,20 @@ pub const UsedTokens = struct {
         return .{ .buckets = buckets, .id = if (id == 0) 1 else id };
     }
 
+    /// A table that was written before, taken up as it is: `buckets` are the ones an earlier `init` got (a mapping
+    /// that several processes share, or one that outlived the process which made it), and `id` is what that
+    /// `init` returned, so the tokens given out then are remembered here. Nothing is emptied. Null: `id` is 0,
+    /// which no table has, or the count is no power of two.
+    ///
+    /// What the buckets hold is not checked, and need not be: an entry that nobody wrote says at worst that a
+    /// token was used, and its client waits a round trip. **Octets that were lost are another matter**: a token
+    /// whose entry is gone counts as new once more, so memory that may have lost writes (a file after a crash of
+    /// the machine) is not to be taken up; `init` it.
+    pub fn adopt(buckets: []Bucket, id: u24) ?UsedTokens {
+        if (id == 0 or buckets.len == 0 or !std.math.isPowerOfTwo(buckets.len)) return null;
+        return .{ .buckets = buckets, .id = id };
+    }
+
     /// True once for each token: nobody has shown it here before, and now it is remembered until
     /// `expiry`. `nonce` is the token's own, which nobody but its server can choose; `unix` is now.
     /// False as well when the table has no room for it.
@@ -175,6 +189,33 @@ test "used tokens: how many buckets" {
     try testing.expectEqual(@as(usize, 2), UsedTokens.bucketsFor(8));
     try testing.expectEqual(@as(usize, 262_144), UsedTokens.bucketsFor(1_000_000));
     try testing.expectEqual(@as(usize, 64), @sizeOf(UsedTokens.Bucket));
+}
+
+test "used tokens: a table taken up again remembers what was used, under the id its tokens carry; one made anew does not" {
+    var memory: [4]UsedTokens.Bucket = undefined;
+    const first: UsedTokens = .init(&memory, 0x00c0ffee);
+    const day = token.new_token_seconds;
+    const noon: i64 = 1_800_000_000;
+    try testing.expect(first.firstUse(&nonceOf(1, 77), noon + day, noon));
+
+    // The process that made it is gone; the memory stayed.
+    const second = UsedTokens.adopt(&memory, first.id).?;
+    try testing.expectEqual(first.id, second.id);
+    try testing.expectEqual(@as(usize, 4), second.buckets.len);
+    try testing.expect(!second.firstUse(&nonceOf(1, 77), noon + day, noon));
+    try testing.expect(second.firstUse(&nonceOf(1, 78), noon + day, noon));
+    // And what the second one remembers the first one sees: two processes over one mapping.
+    try testing.expect(!first.firstUse(&nonceOf(1, 78), noon + day, noon));
+
+    // No table has the id 0, and a count that is no power of two is not one that `init` took.
+    try testing.expect(UsedTokens.adopt(&memory, 0) == null);
+    try testing.expect(UsedTokens.adopt(memory[0..3], first.id) == null);
+    try testing.expect(UsedTokens.adopt(memory[0..0], first.id) == null);
+    try testing.expect(UsedTokens.adopt(memory[0..1], first.id) != null);
+
+    // `init` forgets.
+    const third: UsedTokens = .init(&memory, 0x00c0ffee);
+    try testing.expect(third.firstUse(&nonceOf(1, 77), noon + day, noon));
 }
 
 test "used tokens: of threads that show the same tokens at once, one hears that a token is new" {

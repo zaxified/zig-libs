@@ -18,7 +18,7 @@ pub const Handover = struct {
     bytes: []u8,
     each: u32,
 
-    const Item = struct { local: quic.Address, remote: quic.Address, ecn: quic.Ecn, len: u32, slab: u32 };
+    const Item = struct { local: quic.Address, remote: quic.Address, ecn: quic.Ecn, len: u32, slab: u32, placed: bool = false };
     const Full = lockfree.ArrayQueue(Item, .{ .consumers = .single });
 
     /// `n` datagrams of at most `each` octets.
@@ -40,19 +40,30 @@ pub const Handover = struct {
 
     /// Any thread: copies the one datagram of `b`. False: no room, or it is too large.
     pub fn push(h: *Handover, b: *const Batch) bool {
+        return h.put(b, false);
+    }
+
+    /// As `push`, for a datagram that the one reader of a socket all workers share has placed here before any
+    /// endpoint saw it: the worker takes it as its socket's, so a new client may begin with it.
+    pub fn pushPlaced(h: *Handover, b: *const Batch) bool {
+        return h.put(b, true);
+    }
+
+    fn put(h: *Handover, b: *const Batch, placed: bool) bool {
         if (b.bytes.len > h.each) return false;
         const slab = h.free.pop() orelse return false;
         @memcpy(h.slot(slab)[0..b.bytes.len], b.bytes);
         // There is a place for every slab: `done` empties the place before it gives the slab back.
-        if (h.full.push(.{ .local = b.local, .remote = b.remote, .ecn = b.ecn, .len = @intCast(b.bytes.len), .slab = slab })) return true;
+        if (h.full.push(.{ .local = b.local, .remote = b.remote, .ecn = b.ecn, .len = @intCast(b.bytes.len), .slab = slab, .placed = placed })) return true;
         h.free.push(slab);
         return false;
     }
 
-    /// The worker: the oldest, to be read in place until `done`.
+    /// The worker: the oldest, to be read in place until `done`. What an endpoint handed over says so (`handed`):
+    /// it is for a connection that is here, or for nobody.
     pub fn front(h: *Handover) ?Batch {
         const x = h.full.front() orelse return null;
-        return .{ .local = x.local, .remote = x.remote, .ecn = x.ecn, .bytes = h.slot(x.slab)[0..x.len], .handed = true };
+        return .{ .local = x.local, .remote = x.remote, .ecn = x.ecn, .bytes = h.slot(x.slab)[0..x.len], .handed = !x.placed };
     }
 
     /// The worker has done with what `front` gave.
