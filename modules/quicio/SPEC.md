@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (734/775, 41 eq) · src a79c45660c2d0f7b
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (797/844, 47 eq) · src 1682a808ec02c007
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -38,6 +38,8 @@ for randomness and to close sockets. `Group.run` lets the caller bring the threa
 | `Tasks`: a list with a last, closed state | the group | `push`, by `Group.post` |
 | `Handover`: a ring of filled slabs, a stack of free ones | the group | `push` (the other workers) |
 | `stop_at`, two counts of workers, the first error | the group | read and set by atomics |
+| the signers (`Options.signers`): a list of jobs, the threads, each thread's randomness | the group | `submit` (a worker); a signer has a job from the list until it hands it back |
+| a signature that is out: one block with what is signed and the room for the signature | the worker that asked, until `submit`; then the signers; then the worker again, as a task | nothing: the connection is named in it by its handle |
 | `Stats` | the worker writes | read, each number for itself |
 
 Marks lie in an array by place, not in the connection: a late `wake` through the `Link` of a connection that is no more
@@ -267,6 +269,91 @@ ones in the same read are counted and dropped, which loses nothing but the hurry
 Off by default, and then `initSockets` clears the option on a socket that had it: an unread queue would keep the worker
 awake.
 
+## Signatures on other threads
+
+A worker drives all of its connections on one thread, and a server's handshake signs once with the certificate's key (the
+CertificateVerify). While the key signs, every other connection of that worker waits: 0.7 ms for RSA-2048 here (below), more
+for a longer key, and anybody can ask for a handshake. With `Options.signers.threads` the worker does not sign.
+
+**The way of a signature.** `quic` says `Notice.signature_needed` in the connection's turn. If the group has signers and the
+request names a key (`tlsserver.Config.sign_elsewhere`: the configuration holds the key and says that its kind signs
+elsewhere), the worker allocates one block, copies into it the scheme, what is to be signed and the connection's
+`quic.endpoint.Handle`, and pushes it on the signers' list: no lock, and a system call only if a signer sleeps. The App is not
+told. A signer takes the oldest job, signs (`tlsserver.certverify.signContent`), and posts the block to the worker as a task.
+The task looks the connection up by the handle, gives it the signature (`provideSignature`) and a turn, in which the rest
+of the server's flight goes out, and frees the block. A request that names no key (`CertifiedKey.offload`: the key is with
+somebody else) goes to `App.notice`, as without signers, and so does every request of a group without signers.
+
+**By the handle, never by a pointer.** While its signature is out a connection may be closed by either end, time out
+(`handshake_timeout_ms` holds for it as for any other), be finished with by its App, and be freed; its place may be taken
+by another connection, which may wait for a signature of its own. The block has no pointer to the connection. The task
+takes the signature only to a connection that has the same place **and** generation, that the App has not finished with,
+that is not over and that still awaits a signature; everything else is dropped and counted (`Stats.signatures_late`). The
+signers read a copy of what is to be signed, so nothing of the connection is read by another thread.
+
+**Bounds.** The threads are made at `init`, `threads` of them, and nothing a peer does makes another. Each worker may have
+`waiting` signatures out (1024), waiting or being computed; the count is the worker's own and is looked at before the block
+is allocated. The handshake that would be one more is **refused** (CONNECTION_REFUSED, `Stats.signatures_refused`). It is
+not signed on the worker instead: that would bring back the wait the signers take away, at the moment of a wave, which is
+when the bound is reached. The size of a block is known before it is allocated ("Limits"), and it is counted in the App's
+`ceiling` from the allocation to the free, on whatever thread that is, so that `Options.endpoint.ceiling` bounds it with
+the rest; an App without a `ceiling` has it uncounted, as it has everything else it holds. Handshakes themselves are
+bounded before this by `max_connections` and `retry_from`.
+
+**What a wave does.** The signers sign as fast as they can, in the order the handshakes came. If handshakes come faster,
+`Stats.signatures_out` rises to `waiting`, from there on new handshakes are refused and counted, and connections that are
+open go on: their worker has done nothing but push a block and take one back. A client that is refused hears so at once and
+may come again. `waiting` is how long a handshake may stand in the line: with one thread and 0.7 ms a signature, 1024 are
+0.7 s.
+
+**Which keys.** Those whose kind the connection's configuration names; quicio has no opinion. One signature took 816.8 µs
+with RSA-2048 (PSS, SHA-256), 25.0 µs with ECDSA P-256 and 20.8 µs with Ed25519 (`http3`'s `serve_signers_test`,
+`HTTP3_SIGNERS_BENCH=400 zig build test-http3 -Doptimize=ReleaseFast -Dtest-filter=measure: --summary all`, x86-64,
+2026-12-31, one run beside other jobs; two earlier runs of the same loop gave 695.7, 22.9, 21.4 and 634.0, 21.6, 21.8). What the hand-over costs the worker in place
+of a signature (an allocation, a push, a task, one more turn of the connection, and up to two wakes of threads) is **not
+measured**, so for the two short ones nothing here says that it pays.
+
+**The key.** Several threads read it at once, where the `CertifiedKey` keeps it: the block carries the pointer of
+`tlsserver.SignatureRequest.key` and no key. So the key lives until `Group.deinit`, longer than the connection it signed
+for. What a signature leaves on a signer's stack `certverify` clears before it returns, as it does in a handshake. Each
+signer has a CSPRNG of its own, seeded from `Io.randomSecure` at `init`, for the salt of RSA-PSS and the blinding; it is
+wiped when the signers stop. `CertifiedKey.rsa_blinding`, a cache of one thread, is not used by the signers.
+
+**A signature that fails.** A key that cannot sign what is asked, or no memory for the block: that handshake ends with the
+alert internal_error (`Connection.signatureFailed`), is counted (`Stats.signatures_failed`), and no other is touched.
+
+**The end.** `Group.end`, and `deinit` through it: the workers stop and their threads are joined, so nobody asks for a
+signature any more. Then the signers are ended and joined: a signature that is being computed is finished (it cannot be
+interrupted, so the end waits for at most one signature of each thread), those that wait are taken off the list unsigned,
+and every block is handed back: to its worker as a task if that worker has not left, or else freed where it stands. Then
+each worker that has not left is ended, which runs its tasks, and they free the blocks. Only after that is the first worker
+destroyed. So no signer outlives the group, and none touches a worker's memory after it is gone. A worker that leaves by
+itself does not wait for its signatures: its connections are gone, and the blocks free themselves when they come back.
+
+**Measured** (the same run): 400 handshakes with an RSA-2048 key against one worker of an `http3` server, in bursts of 32
+every 60 ms, and meanwhile one request after the other on a connection that was open before. Each case twice:
+
+| | the key signs on the worker | two signers |
+|---|---|---|
+| requests made in the 0.78 s | 790, 692 | 1489, 1546 |
+| a request took: median | 356 µs, 340 µs | 359 µs, 352 µs |
+| 99th percentile | 22.5 ms, 24.6 ms | 5.5 ms, 5.2 ms |
+| longest | 32.7 ms, 44.9 ms | 9.8 ms, 8.7 ms |
+| of them over 10 ms | 20, 21 | 0, 0 |
+| over 2 ms | 26, 28 | 30, 27 |
+
+This is the run after the signers' wait was repaired (2026-12-31: it gave the kernel no time limit of its own, and a
+signer that had signed could turn in place where it should sleep). The run before the repair gave the same picture
+(99th percentile 23.7 and 32.0 ms against 5.9 and 4.4 ms).
+
+The median is the same: between two bursts nothing stands in the way. The tail is what a burst costs, and it falls by a
+factor of four to five; it does not go away, and the requests over 2 ms are not fewer, because the rest of a handshake (the
+key exchange, the packets) stays on the worker. One machine, one run, clients and server on the same processors, other jobs
+beside: the figures say which way it goes and roughly how far, not what a server gets.
+
+**Not tested:** a signer that never returns (a key that hangs) holds its thread for ever and `deinit` waits for it; several
+workers that share signers under load; the signers on a machine with fewer processors than threads.
+
 ## Start and stop
 
 `init` draws the keys, binds in the order of the workers (the first one resolves port 0, and shares the port when it has
@@ -330,6 +417,9 @@ A connection that is finished holds its place until the App says `.done`, or for
 | a failed receive | counted; unless it is about something sent, the socket is not listened to for 10 ms |
 | `accept`: junk, gone, too many, no memory, an invalid configuration | that client is forgotten, each reason has a count, the worker goes on |
 | `App.open` fails | the connection is closed with INTERNAL_ERROR; `gone` is not called |
+| with signers: `signers.waiting` signatures of the worker are out | that handshake is refused with CONNECTION_REFUSED and counted (`signatures_refused`); the others go on |
+| with signers: the key refuses, or there is no memory for the block | that handshake ends with the alert internal_error (0x150) and is counted (`signatures_failed`); the others go on |
+| with signers: the signature comes back and its connection has ended, or is gone | dropped and counted (`signatures_late`) |
 | a client the App accepted gets no connection | `App.unopened`, with the `arg` of its `Accept`: so for each `accept` there is one `open` or one `unopened` |
 | `connect` to an address of a family the socket never reaches | `AddressFamilyUnsupported`, at once |
 | another socket has the port, that of another group too | `init`: `AddressInUse`, see "One group for a port" |
@@ -344,6 +434,8 @@ A connection that is finished holds its place until the App says `.done`, or for
 | connections | `max_connections` for each worker; a connection counts until its App is done with it |
 | memory of all connections | `endpoint.ceiling` for each worker, none by default (`quic` SPEC, "The ceiling"). What the App holds for them is in it if the App has a `ceiling`; not in it are the worker's record of a connection, receive slots, the unsent batch and the kernel's socket buffers |
 | datagrams waiting for another worker | `handed` (256), the next one is dropped and counted: nobody waits for a slow worker |
+| signer threads | `signers.threads` (0), made at `init` and never more: nothing a peer does makes a thread |
+| signatures that are out | `signers.waiting` (1024) for each worker; the handshake that would be one more is refused before anything is allocated. One block each, of a size that is known before it is allocated: the worker's record, a copy of what is signed (RFC 8446 section 4.4.3, at most `certverify.max_signed_content_len`, 162 octets), and room for the longest signature of the scheme (`certverify.maxSignatureLen`: for RSA the largest modulus the build allows, for ML-DSA-87 4627 octets), counted in the App's `ceiling` |
 | receive slots | `receive_slots` (8) of 64 KiB, a GRO run each |
 | unsent | one batch of 64 KiB for each worker |
 
@@ -521,6 +613,28 @@ a system call, and eight of them a call a look at the places for connections.
 
 ## Verification
 
+- **Signatures on other threads** (`signers_test`, 2026-12-31). The pool by itself, with threads: one signer signs in the
+  order of the jobs and every signature verifies; four threads that submit at once to three signers lose none and get none
+  twice; a key that cannot sign what is asked is refused and the next job is signed; `stop` finishes the signature that is
+  being computed, hands the waiting ones back unsigned and takes nothing afterwards; a thread or memory that cannot be had
+  at `init` leaves nothing behind (failing allocator at every allocation). With a group over the loopback address: the
+  handshake completes with a signature made on a signer's thread and the App is not asked; without threads, and with
+  threads for a key that does not sign elsewhere, the App is asked as before; a signature held back until its connection
+  timed out and another one took its place is dropped (`signatures_late`) and the other connection is untouched; with as
+  many signatures out as `waiting` says the next handshake is refused (`signatures_refused`) and the held ones complete; a
+  key that refuses ends that handshake (`signatures_failed`) and the next one is served; a group that ends with signatures
+  out, its workers having left and not having left, frees every block (leak-checking allocator, the App's `ceiling` back
+  at zero). The signer is held at a seam of the test build (`Pool.hold`), so none of these waits on a clock to be in the
+  state it tests. Added after the delta mutation of 2026-12-31: the signers' lock under four threads (a count that two
+  inside together would lose); a pool stopped right after it was made, 2000 times (a stop must reach a signer that is on
+  its way to sleep); a job handed in where a signer has found nothing and has not yet counted itself asleep (a seam of
+  the test build, `Pool.idle`, puts it exactly there) is signed; a stop that comes at that same place, its wake gone
+  before the signer sleeps, still ends the signer (the 2000 quick stops did not meet that moment in the mutation run);
+  signers with nothing to do use no processor time (the process's own, over 300 ms); a key that the configuration does
+  not hold is the App's to sign with also where there are signers; no memory for the block (a seam of the test build,
+  `Shared.signing_fails`) and signers that have stopped each end that handshake with internal_error, are counted and
+  leave nothing allocated or counted; and, with the server's worker driven by the test, the signer's hand-back sets the
+  worker's signal and the turn that takes the task sends the handshake's next flight.
 - **Units without sockets**: signal, marks, tasks and the hand-over, with threads against each other. Three and sixteen
   producers at one ring, preempted anywhere: afterwards each slab is there once.
 - **Loopback**, IPv4 and IPv6, by an App that sends a pattern and compares the echo: one worker, several, with and without
@@ -665,6 +779,23 @@ in the tests: a batch that was handed over was never given an ID of another work
 from being handed on could go; and two sockets with `shared_port = false` were only seen to serve, not that each
 worker stands alone on its own. Each has its lines in `socket_test.zig` now.
 
+**Mutation 2026-12-31, delta of the signers** (69 mutants, ReleaseSafe, schemata, four rounds: 24 of `signers.zig`,
+the lock, the pool's start and stop, the hand-in and the signer's sleep; 38 of `worker.zig`, which key goes out, the
+block and its ways back, the counts; 7 of `group.zig`): 63 killed, five of them by the time limit, 5 equivalent, 1 unobservable, 0 open.
+The first run left 20, and the tests written for them found a defect the run could not: **the signers' wait called the
+futex with three arguments**, so the kernel read its time limit from a register nobody had set and answered EINVAL, and
+a signer that had signed once went round its loop instead of sleeping. The test of a job handed in at the seam
+`Pool.idle` could not pass until the signer slept; the call has four arguments now, and a test holds the idle signers
+to no processor time. The other survivors were gaps in the tests, each closed (→ *Verification*, "Added after the
+delta mutation"); the stop without its word for a signer on its way to sleep survived 2000 quick stops and is killed
+by a stop placed at the seam.
+- *Equivalent (5):* a job that no signer took given back with the result it began with (unsigned either way); the wake
+  of `submit` without the look at who sleeps (a system call that wakes nobody); in the hand-back, the generation of
+  the place compared again (`Endpoint.get` on the line before refuses a handle whose place changed hands), the entry
+  that is done (its connection is over, which the next line asks), and a request that is still open (one job a
+  request, and `provideSignature` ignores a signature nobody asked for).
+- *Unobservable (1):* the wipe of a signer's seed on the stack of `init`.
+
 **Source re-pin 2026-12-31 (no run, `b3693de328f0afa7` → `6109d251b235d038`):** tests only. `test_world.zig` and
 `walk_test.zig` say where a job has no entry or an entry no connection (`@panic` in place of `.?`, which is undefined
 in ReleaseFast), and `World.carries` asks for its connection by the handle in each round. No code of the module
@@ -680,6 +811,14 @@ changed, so no mutant was run.
 
 ## Backlog / deferred
 
+- **A key that is replaced while the group runs** (2026-12-31). A block of the signers carries a pointer to the key, so
+  every key a configuration ever named has to live until `Group.deinit`: a caller that changes certificates (a
+  `tlsserver` selection that answers with a new `CertifiedKey` after a renewal) cannot free the old key, and nothing tells
+  it when the last signature with it has come back. A count of the uses of a key, or a word from the group that none is
+  out, would. Size: S. Until then: keep replaced keys for the life of the group (they are 1 to 12 KiB each).
+- **The signers check a client's chain too** (2026-12-31, a design, not built): a second kind of job for
+  `Options.signers`, with the worker's side as for a signature. It waits for the hook in `tlsclient` and the notice in
+  `quic` (`tlsclient`'s SPEC, Backlog, "Chain check off the caller's thread"). Size: S to M.
 - **`walk_test` "a walk of random moves …" ended with SIGSEGV once** (2026-12-31), in the ReleaseFast lane of the full
   CI on x86-64 (`-Dcpu=x86_64_v3+aes+pclmul+adx`, in the network namespace of `scripts/lib/netns-run`, beside the
   tests of seven other modules; the runner's seed 0x79c7dd8e, the walks' seeds 0 to 7 as always). No trace: a

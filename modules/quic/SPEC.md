@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3837/3995, 158 eq) · src 7d2cefe71e33e477
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3840/3999, 159 eq) · src 59120cbb13dddaa8
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -687,7 +687,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 |---|---|---|
 | `init`, `deinit` | endpoint | once; in place, the object is never moved; `deinit` in every state |
 | `receive`, `transmit`, `handleTimeout`, `nextTimeout` | endpoint | any time; `now` may repeat, an earlier one counts as the latest |
-| `notice`, `signatureRequest`, `provideSignature` | endpoint | any time; before the session sees `event` |
+| `notice`, `signatureRequest`, `provideSignature`, `signatureFailed` | endpoint | any time; before the session sees `event` |
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
 | `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does. A `close` after `closed` was taken frees what is left |
 
@@ -696,6 +696,16 @@ each: a newer one replaces an older one that nobody took. `event` gives `early_d
 `streams_available`, then the events of the streams, then `closed`, once and last. Whoever drives the connection
 takes the notices before it runs the session: then `connected` (with the ALPN, whether a session was resumed, and whether 0-RTT was accepted) comes
 before `early_data_rejected` and before the first stream of the peer; `signature_needed` before anything.
+**A signature that is made elsewhere.** `signature_needed` comes when the certificate's key is not in the
+configuration (`tlsserver.CertifiedKey.offload`), and also for a key that is there when the configuration says
+`sign_elsewhere`: then `signatureRequest().key` names it, for a caller that signs on another thread. The connection
+goes on meanwhile (it sends what it has, answers, and times out by `handshake_timeout_ms` if no answer comes), and the
+request may be read until `provideSignature`, also after the connection has closed. The answer is one of
+`provideSignature` and `signatureFailed` (2026-12-31), on the thread that drives the connection; both do nothing when
+nothing is awaited or the connection is over, so an answer that comes late is harmless **for this connection**. Whoever
+carries the answer across threads names the connection by `endpoint.Handle` and not by its address: the place may be
+another connection's by then, which waits for a signature of its own (`quicio` does so). Checked by `connection_unit_test`
+"a key the server holds is signed with on another thread".
 **One exception: a server that accepts 0-RTT** gives `streams_available` and the streams of the peer, which can be read
 and answered, while the handshake goes on. Then `earlyData()` is true and `alpn()` is known; `connected` with `early`
 follows, or `closed` without it. So a server makes its session at `connected` or at the first event, whichever comes
@@ -1886,6 +1896,10 @@ holds already (the test of the peer's credit wrote all of it in one call); the t
   credit that is left and what may be ahead of it; after such a write no credit is left, `streamCap` is the cap or
   what the stream holds, and the two conditions say the same.
 
+**Mutation 2026-12-31, delta of a signature that cannot be had (4 mutants, ReleaseSafe: `Connection.signatureFailed`):**
+3 killed, 1 equivalent, 0 open. Equivalent: the look at a connection that is over, left out; `fail`, which follows,
+asks the same first and returns.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -2065,6 +2079,9 @@ not change.
 
 ## Backlog / deferred
 
+- **A client's chain check made elsewhere** (2026-12-31, a design, not built): `Notice.chain_needed` with
+  `Connection.chainRequest`, `provideChain` and `chainFailed`, as `signature_needed` is for a server. It waits for the hook
+  in `tlsclient` (its SPEC, Backlog, "Chain check off the caller's thread"). Size: S.
 - **The first congestion window as an option** (2026-12-31, from the links of `quicio`'s `tools/link.zig`). It is
   the 10 datagrams of RFC 9002 §7.2 (12,000 octets), and nothing sets another. quic-go begins with 32 packets, and
   over a round trip of 300 ms its 4 MB arrived half a second before ours (5.0 to 5.3 s against 5.6 to 5.7 s), which

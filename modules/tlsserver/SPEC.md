@@ -8,7 +8,7 @@
 
 **Ahead:** feature — Encrypted Client Hello server, RFC 9849: 45 BoGo ECH-Server tests, Go 1.26's ECH client live and replayed (measured 2026-10-22) · feature — offloaded asynchronous CertificateVerify signing for HSM/KMS or a signing thread: BoGo's 49 Async tests through it (measured 2026-10-22) · feature — delegated credentials, RFC 9345: BoGo's DelegatedCredentials server tests (measured 2026-10-22) · feature — sealed connection migration to another process, serialize and deserialize (measured 2026-10-22) · feature — 0-RTT on stateless tickets with a replay guard (measured 2026-10-22) · feature — RFC 8449 record_size_limit: tlsfuzzer test-record-size-limit, every TLS 1.3 case (measured 2026-10-22) · feature — dynamic record sizing with an idle reset (measured 2026-10-22) · feature — the JA4 client fingerprint (measured 2026-10-22)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-31 (1956/2080, 124 eq) · src f4779d23210c367a
+**Audit:** review 2026-11-12 · mutation 2026-12-31 (1972/2097, 125 eq) · src 19b618f777e5a5ae
 
 **Hardening:** fuzz 2026-10-22 (after the grade-1 features, ReleaseSafe driver, 4 jobs: `tlsserver-ech` 1,000,000 runs clean, new — the inner hello rebuilt from a model, every fault refused with its error; `tlsserver-hello` 4,000,000, `tlsserver-server` 160,000 (ECH recordings included), `tlsserver-keyupdate` 400,000 (its model fixed: an empty record no longer refills the budget), `tlsserver-quic` 800,000, `tlsserver-record` 8,000,000, `tlsserver-inbound` 1,200,000, `tlsserver-keys` 400,000, `tlsserver-clientauth` 1,200,000, all clean; earlier: `tlsserver-quic`, 800,000 runs, clean, TLSSERVER_FUZZ: recorded Go QUICClient sessions whole, in pieces, flipped, at a wrong level, cut short; reach 8/8 in 400 seeds; `tlsserver-record`, 12,000,000-run budget, clean, TLSSERVER_FUZZ; 5 planted mutants all caught; `tlsserver-inbound`, 1,200,000 runs, clean, 5 planted mutants caught; `tlsserver-hello`, 4,000,000 runs, clean, 6 planted mutants caught; `tlsserver-server`, 160,000 runs, clean, 5 planted mutants caught) · ct 2026-12-13 (ctgrind, target `load` added: ECDSA key files with the scalar tainted, 13 in-file, all public verdicts and scans; 2026-10-22 target `ech` added: the recorded Go ECH sessions with the ECH private key tainted, 456 in-file contexts all on the decrypted inner hello, none on the key; hs/app/ticket unchanged 28/8/77; earlier the ClientHello to the first flight with the randomness and certificate key tainted, record seal/open per suite with the traffic secret tainted, ticket issue + resumption with the STEK tainted; `hs` 28 / `app` 8 / `ticket` 77 in-file, none a branch on a key — signing/kex verdicts below `tls13`/`p256`/std, AEAD/binder/Finished verdicts, the padding scan and the parse of decrypted tickets and records) · panic 2026-10-28 (independent sweep of every pub entry point: ECH retry-config buffer, `findShare` linear, caller-contract asserts made total or errors; hello 300,000 + server 30,000 driver runs clean after it)
 
@@ -419,6 +419,37 @@ signing for a signer that holds the key (re-exported as `tlsserver.certverify`).
 every key kind × suite through `tlsclient`, after a HelloRetryRequest and with a client
 certificate; and BoGo's 49 `*-Async` tests, which the shim runs with the key offloaded and
 `Connection.signer`.
+
+**A key the server holds, signed with elsewhere** (2026-12-31). `Config.sign_elsewhere` names kinds
+of key (`rsa`, `ecdsa`, `ed25519`, `mldsa`; none by default). A `CertifiedKey` whose `key` is of
+such a kind does not sign inside `feed`: the flight stops as for an offloaded key, with
+`signature_needed`, and `SignatureRequest.key` is that key, so that a caller who drives many
+connections on one thread can compute the signature on another (`certverify.signContent`) and
+answer with `provideSignature`, or with `signatureFailed`. What the contract is:
+
+- **Nothing copies the key.** `SignatureRequest.key` is the union of `CertifiedKey.key`, which holds
+  a pointer: the signer reads the key where its owner keeps it. It is good for as long as that
+  `CertifiedKey` is, which is the life of the `Config` that names it, and so longer than the
+  connection: a caller who hands the request to another thread keeps the key until that thread has
+  answered, also when the connection has ended meanwhile. What `signContent` leaves on the signer's
+  stack it clears itself, as it does inside `feed`.
+- **The signature is not verified here.** `Offload.verify` is for a key somebody else holds; this one
+  signed as it would have inside `feed`, where nothing verifies either.
+- **`rsa_blinding` is not used**: the cache is one thread's. The signer passes its own, or none.
+- **The randomness is the signer's.** RSA-PSS needs it (`error.RandomRequired` without); `Config.random`
+  belongs to the thread of the connection.
+- **The default changes nothing.** With no kind named, a key that is here signs in `feed` and
+  `signature_needed` comes for offloaded keys only. A kind that is named and a key of another kind:
+  the same.
+- **The blocking `Connection`** has no other thread: with `sign_elsewhere` and no `signer` it signs
+  where it stands, after the flight so far went out; with a `signer` that one is asked, as for an
+  offloaded key.
+
+Checked by: `server.zig` "sign_elsewhere: …" (the default and the other kinds never ask; the request
+names the key by its address, the handshake goes on, a signature of the caller's goes out unverified,
+`signatureFailed` ends it; each of the nine kinds of key is taken by its own member and no other),
+`connection.zig` "sign_elsewhere over a Connection" (a `tlsclient` checks the CertificateVerify), and
+through QUIC in `quic` and `quicio`, where signer threads use it.
 
 **Client certificates** (RFC 8446 §4.3.2, §4.4.2, §4.4.3; rustls 0.23 rules,
 `Config.client_auth`). A full handshake sends a CertificateRequest after the
@@ -1113,6 +1144,13 @@ Test classes, by area:
   limit set for a raw public key, which only `serialize` reads and writes for an X.509 leaf alone.
 - **Delta mutation 2026-12-31** (a protected record with no octets costs one octet of the early-data budget and does
   not open without one, `inbound.zig`): 10 mutants, ReleaseSafe, schemata: 10 killed, 0 open, by the suite as it was.
+- **Delta mutation 2026-12-31, a key that is here and signs elsewhere** (`Config.sign_elsewhere`, `SignatureRequest.key`:
+  17 mutants of `server.zig` and `connection.zig`, ReleaseSafe, schemata): 16 killed, 1 equivalent, 0 open. The first
+  run left four. Three were gaps in the tests of `Connection`, closed since: nothing showed that the flight so far has
+  left before a key that found no signer signs here (the test counts the draws of randomness with the output at rest),
+  nor that with a signer the signature sent is the signer's. Equivalent: the error of the signing in place, passed on or
+  not. The scheme was chosen from what the key can make, the room is the longest signature's and the randomness is not
+  optional, so that call has no error left to return.
 
 ## What is deliberately not done
 

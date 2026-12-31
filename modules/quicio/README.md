@@ -193,6 +193,38 @@ address may not have the port of another one here (`InvalidSocket`).
 After the first move `Wait.fds[0]` is another descriptor (an `epoll` instance that holds the sockets): a loop of your
 own takes it from each turn's answer.
 
+## Signatures on other threads
+
+A worker drives all of its connections on one thread. A server's handshake signs once with the certificate's key
+(the CertificateVerify), and while an RSA key signs, every other connection of that worker waits. With signers the
+worker hands that signature to another thread and goes on:
+
+```zig
+var tls: tlsserver.Config = .{ .certificate = .{ .fixed = &certified_key }, … };
+tls.sign_elsewhere = .{ .rsa = true };          // which kinds of key; the others sign in the handshake
+try group.init(gpa, io, &apps, .{
+    .address = address,
+    .endpoint = endpoint,
+    .signers = .{ .threads = 2, .waiting = 1024 },
+});
+```
+
+Nothing else changes for the App: it is not told, and the handshake goes on when the signature is back. What to know:
+
+- **The key lives until `Group.deinit`.** A signer reads it where the `CertifiedKey` keeps it, without a copy, and
+  may do so after the connection has gone. A configuration that an App makes for one client and frees with it
+  must not name `sign_elsewhere`.
+- **`waiting` is for each worker**: so many of its signatures may be out. The handshake that would be one more is
+  refused (CONNECTION_REFUSED), not signed on the worker. `Stats.signatures_refused` counts them: when it grows,
+  handshakes come faster than the threads sign.
+- **A signature that comes back for a connection that has ended is dropped** (`Stats.signatures_late`), and one for
+  a key that refused ends that handshake alone (`Stats.signatures_failed`). `Stats.signatures_out` is how many are
+  out now.
+- Without `threads` (the default) nothing is taken: `Notice.signature_needed` goes to `App.notice`, as for a key
+  that is not in the configuration at all (an HSM), which stays the App's to answer with or without signers.
+
+SPEC.md, "Signatures on other threads", has the order of the end and what is measured.
+
 ## The end
 
 `stop`, `post` and `Link.wake` still touch the group after what they do can be

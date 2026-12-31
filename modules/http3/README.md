@@ -381,6 +381,13 @@ else it reads. Two things a client has to know: credit in pieces larger than the
 directions whose client may be quiet (gRPC streams) answers `.{ .timeout = 0 }` from `http.body_limits`, which is asked for each request with its fields and may also give a route its own rate or its own
 `max_body_bytes`; the rest of the server keeps its clock. Tunnels have no such limit.
 
+**A key that is slow to sign.** Each handshake signs once with the certificate's key, on the worker, and the worker's other connections wait: 0.7 ms with RSA-2048 here, 0.02 ms
+with ECDSA P-256 or Ed25519 (SPEC, "Signatures on other threads", with the run). `signers = .{ .threads = 2 }` has two more threads sign for all workers. By default they take RSA keys
+only (`signers.keys`); the others stay on the worker, where they cost little. At most `signers.waiting` signatures of a worker (1024) are out at a time, and the handshake beyond that is
+refused, so a wave of handshakes fills the line and is turned away while open connections are served. `stats().transport` shows `signatures`, `signatures_out` (now),
+`signatures_refused`, `signatures_late` (the connection had gone meanwhile) and `signatures_failed`. The key is not copied and has to hold until `deinit` returns, which ends and joins
+the threads. A connection whose configuration came from `admission` signs on the worker.
+
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
 the start. Whoever has it can end every connection. Give each address and port a secret of its own: with one for two servers, whoever sees a connection ID can end that connection by

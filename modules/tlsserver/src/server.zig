@@ -614,6 +614,35 @@ pub const Config = struct {
     /// Null (the default): no secret leaves the module this way. Only the
     /// caller sets it; the module reads no environment variable.
     key_log: ?KeyLog = null,
+    /// Keys of these kinds that a `CertifiedKey` holds (`key`) sign as an
+    /// offloaded key does: the flight stops with `signature_needed`, and
+    /// `SignatureRequest.key` names the key, for a caller that computes the
+    /// signature on another thread (`certverify.signContent`) and answers
+    /// with `provideSignature`. Nothing is copied: the key is read where it
+    /// lies, so it outlives every signature that is on its way, also one
+    /// whose connection has gone. Such a signature is not verified here
+    /// (`Offload.verify` is for a key somebody else holds). The default
+    /// takes none: every key the server holds signs inside `feed`.
+    sign_elsewhere: SignElsewhere = .{},
+
+    pub const SignElsewhere = struct {
+        rsa: bool = false,
+        ecdsa: bool = false,
+        ed25519: bool = false,
+        mldsa: bool = false,
+
+        pub const all: SignElsewhere = .{ .rsa = true, .ecdsa = true, .ed25519 = true, .mldsa = true };
+
+        // secret-api-ok: reads the union's tag, never the key it points to.
+        pub fn takes(self: SignElsewhere, key: certverify.SecretKey) bool {
+            return switch (key) {
+                .rsa => self.rsa,
+                .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => self.ecdsa,
+                .ed25519, .ed25519_prepared => self.ed25519,
+                .mldsa44, .mldsa65, .mldsa87 => self.mldsa,
+            };
+        }
+    };
 
     pub const CheckError = CertifiedKey.CheckError || ech.Ech.CheckError || error{
         /// `cipher_suites` is empty (rustls's provider check: "no usable
@@ -1582,6 +1611,10 @@ pub const SignatureRequest = struct {
     /// signer hashes it: it is not a digest). Valid until
     /// `provideSignature` or `deinit`.
     message: []const u8,
+    /// With `Config.sign_elsewhere`: the key the server holds and did not
+    /// sign with, borrowed as `CertifiedKey.key` is. Null: the key is
+    /// offloaded (`CertifiedKey.offload`), and the signer has it.
+    key: ?certverify.SecretKey = null,
 };
 
 /// A signer for an offloaded key that answers at once (`Connection`'s):
@@ -1991,7 +2024,7 @@ pub const Server = struct {
     /// The signature an offloaded key owes (`signature_needed`), or null.
     pub fn signatureRequest(self: *const Server) ?SignatureRequest {
         if (self.state != .server_signature) return null;
-        return .{ .scheme = self.sign_scheme, .message = self.sign_content[0..self.sign_len] };
+        return .{ .scheme = self.sign_scheme, .message = self.sign_content[0..self.sign_len], .key = if (self.sign_cert) |ck| ck.key else null };
     }
 
     /// The `CertifiedKey` the handshake chose is read again here: it must
@@ -2020,7 +2053,8 @@ pub const Server = struct {
         const ck = self.sign_cert.?;
         const scheme: certverify.SignatureScheme = @fromBackingInt(self.sign_scheme);
         if (signature.len == 0 or signature.len > certverify.maxSignatureLen(scheme)) return error.InternalError;
-        if (ck.offload.?.verify) {
+        // A key held here (`Config.sign_elsewhere`) signed as it does inside `feed`: not verified.
+        if (if (ck.offload) |o| o.verify else false) {
             const leaf = ck.chain[0];
             // A delegated credential's key signs, not the leaf's.
             const public = (if (ck.delegated_credential) |dc|
@@ -3785,8 +3819,9 @@ pub const Server = struct {
 
             // CertificateVerify over the transcript through Certificate.
             th = t.currentHash();
-            const key = ck.key orelse {
-                // Offloaded: the rest waits for `provideSignature`.
+            const here: ?certverify.SecretKey = if (ck.key) |k| (if (cfg.sign_elsewhere.takes(k)) null else k) else null;
+            const key = here orelse {
+                // Offloaded, or signed elsewhere: the rest waits for `provideSignature`.
                 const content = certverify.buildSignedContent(.server, &th, &self.sign_content) catch unreachable;
                 self.sign_len = @intCast(content.len);
                 self.sign_scheme = @backingInt(scheme);
@@ -4448,6 +4483,102 @@ test "offloaded key: a signature that does not verify, an empty one, or the sign
     defer r.s.deinit();
     try r.s.provideSignature("not a signature");
     try testing.expectEqual(State.client_finished, r.s.state);
+}
+
+test "sign_elsewhere: off by default, a key the server holds signs inside feed and never asks for a signature" {
+    var prng: std.Random.DefaultPrng = .init(1);
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var out: [32 * 1024]u8 = undefined;
+    const rec = try buildRecord(testing.allocator, .{});
+    defer testing.allocator.free(rec);
+    const default: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
+    try testing.expectEqual(Config.SignElsewhere{}, default.sign_elsewhere);
+    // The test key is ECDSA P-256: the default, and every other kind taken, sign in `feed`.
+    for ([_]Config.SignElsewhere{ .{}, .{ .rsa = true, .ed25519 = true, .mldsa = true } }) |elsewhere| {
+        var cfg = default;
+        cfg.sign_elsewhere = elsewhere;
+        var s: Server = .init(&cfg, &joiner, &out);
+        defer s.deinit();
+        const res = try s.feed(rec);
+        try testing.expect(res.event != .signature_needed);
+        try testing.expectEqual(State.client_finished, s.state);
+        try testing.expectEqual(null, s.signatureRequest());
+        try testing.expectError(error.NoSignatureRequested, s.provideSignature("x"));
+    }
+}
+
+test "sign_elsewhere: a key the server holds waits for its signature and names itself" {
+    var prng: std.Random.DefaultPrng = .init(1);
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var out: [32 * 1024]u8 = undefined;
+    const rec = try buildRecord(testing.allocator, .{});
+    defer testing.allocator.free(rec);
+    var cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .sign_elsewhere = .{ .ecdsa = true } };
+    {
+        var s: Server = .init(&cfg, &joiner, &out);
+        defer s.deinit();
+        const res = try s.feed(rec);
+        try testing.expect(res.event == .signature_needed);
+        try testing.expectEqual(rec.len, res.consumed);
+        const before = s.pendingOutput().len;
+        const req = s.signatureRequest().?;
+        try testing.expectEqual(@as(u16, 0x0403), req.scheme);
+        // The key of the `CertifiedKey`, where it lies.
+        try testing.expect(req.key.?.ecdsa_p256 == testKey().key.?.ecdsa_p256);
+        var buf: [certverify.max_signature_len]u8 = undefined;
+        try s.provideSignature(try certverify.signContent(@fromBackingInt(req.scheme), req.key.?, req.message, null, &buf));
+        try testing.expect(s.pendingOutput().len > before);
+        try testing.expectEqual(State.client_finished, s.state);
+        try testing.expectEqualSlices(u8, &@as([48]u8, @splat(0)), &s.sign_server_hs);
+    }
+    // Not verified here: what the caller's signer made goes out, as with `Offload.verify` off.
+    {
+        var s: Server = .init(&cfg, &joiner, &out);
+        defer s.deinit();
+        try testing.expect((try s.feed(rec)).event == .signature_needed);
+        try s.provideSignature("not a signature");
+        try testing.expectEqual(State.client_finished, s.state);
+    }
+    // The signer's failure ends this handshake.
+    {
+        var s: Server = .init(&cfg, &joiner, &out);
+        defer s.deinit();
+        try testing.expect((try s.feed(rec)).event == .signature_needed);
+        s.signatureFailed();
+        try testing.expectEqual(State.failed, s.state);
+    }
+    // An offloaded key has nothing to name.
+    var r: OffloadRun = undefined;
+    try r.start(true);
+    defer r.s.deinit();
+    try testing.expect(r.s.signatureRequest().?.key == null);
+}
+
+test "sign_elsewhere: each kind of key is taken by its own member and by no other" {
+    const E = Config.SignElsewhere;
+    const families = [_][]const u8{ "rsa", "ecdsa", "ed25519", "mldsa" };
+    const kinds = .{
+        .{ "rsa", "rsa" },
+        .{ "ecdsa_p256", "ecdsa" },
+        .{ "ecdsa_p384", "ecdsa" },
+        .{ "ecdsa_p521", "ecdsa" },
+        .{ "ed25519", "ed25519" },
+        .{ "ed25519_prepared", "ed25519" },
+        .{ "mldsa44", "mldsa" },
+        .{ "mldsa65", "mldsa" },
+        .{ "mldsa87", "mldsa" },
+    };
+    inline for (kinds) |kind| {
+        // Only the tag is read.
+        const key = @unionInit(certverify.SecretKey, kind[0], undefined);
+        inline for (families) |family| {
+            var only: E = .{};
+            @field(only, family) = true;
+            try testing.expectEqual(comptime std.mem.eql(u8, family, kind[1]), only.takes(key));
+        }
+        try testing.expect(E.all.takes(key));
+        try testing.expect(!(E{}).takes(key));
+    }
 }
 
 test "offloaded key: check, scheme choice and the output it needs" {

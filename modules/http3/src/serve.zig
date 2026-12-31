@@ -29,7 +29,8 @@ pub const Options = struct {
     /// not block.
     http: server.Options,
     /// Certificate, tickets and the rest, as `http.Server` takes them, borrowed until `deinit`. One
-    /// configuration serves both: `random`, `alpn_protocols`, `quic` and `early_data` are not read here.
+    /// configuration serves both: `random`, `alpn_protocols`, `quic`, `early_data` and `sign_elsewhere` are not
+    /// read here.
     tls: *const tlsserver.Config,
     /// Port 0: a free one, see `Server.address`. A port somebody has is `AddressInUse`.
     address: Io.net.IpAddress,
@@ -41,6 +42,7 @@ pub const Options = struct {
     driver: Driver = .threads,
     handlers: Handlers = .{},
     connections: Connections = .{},
+    signers: Signers = .{},
     /// Who gets a connection. Null: everybody there is room for.
     admission: ?Admission = null,
     /// How clients prove their address, and how much goes there before. `Server.setAddressCheck` changes it.
@@ -275,7 +277,9 @@ pub const Admission = struct {
     };
 
     pub const Accept = struct {
-        /// For this connection in place of `Options.tls`; the same fields are not read. Borrowed until `gone`.
+        /// For this connection in place of `Options.tls`; the same fields are not read. Borrowed until `gone`. Its
+        /// key signs on the worker, whatever `Options.signers` says: a signer thread could still read the key after
+        /// `gone`.
         /// One that cannot be served with ends the connection (`tlsserver.Config.check` finds it). **Configurations
         /// with different `client_auth` need different ticket keys** (`tickets`): a client that comes back with a ticket is not
         /// checked again, whichever configuration it was given by.
@@ -439,6 +443,34 @@ pub const Traffic = struct {
     memory_held: u64 = 0,
     memory_refused: u64 = 0,
     memory_closed: u64 = 0,
+    /// With `Options.signers`: signatures of handshakes that a signer thread computed and that went into their
+    /// handshake; those that came back for a connection that had ended or gone meanwhile and were dropped;
+    /// handshakes refused because `Signers.waiting` signatures of their worker were out; handshakes that ended
+    /// because the key refused or there was no memory for the job; and, not a sum over time, the signatures that
+    /// are out now. `signatures_refused` that grows says that handshakes come faster than the signers sign.
+    signatures: u64 = 0,
+    signatures_late: u64 = 0,
+    signatures_refused: u64 = 0,
+    signatures_failed: u64 = 0,
+    signatures_out: u64 = 0,
+};
+
+/// Threads that compute the signature of a handshake (the CertificateVerify) in place of the workers. A worker
+/// drives all of its connections on one thread, so while a key signs there every other connection of that worker
+/// waits; with signers the worker hands the signature out, goes on, and takes it back between two turns.
+pub const Signers = struct {
+    /// 0: none, and every key signs on the worker, in the handshake. Otherwise so many threads for all workers
+    /// together, made at `init` and ended by `deinit`; each signs one signature at a time.
+    threads: u16 = 0,
+    /// For each worker: how many of its signatures may be out at once, waiting or being computed. The handshake
+    /// that would be one more is refused (CONNECTION_REFUSED) before anything is kept for it; it is not signed on
+    /// the worker, which would bring back the wait that the signers are there to take away, at the moment of a
+    /// wave. A signature that is out holds one block, a copy of what is signed and room for the longest signature
+    /// of its scheme, counted in `Connections.max_memory`. 0 with `threads` is `InvalidOptions`.
+    waiting: u32 = 1024,
+    /// Which kinds of key sign there; the others sign on the worker. RSA by default: SPEC.md has the figures.
+    /// Keys of `Options.tls` only, also those its `select` callback names, which therefore live until `deinit`.
+    keys: tlsserver.Config.SignElsewhere = .{ .rsa = true },
 };
 
 /// What an engine is given. Everything in it outlives the engine.
