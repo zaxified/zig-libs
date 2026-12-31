@@ -712,6 +712,7 @@ test {
     _ = @import("priority_test.zig");
     _ = @import("h2_gate_test.zig");
     _ = @import("addresses_test.zig");
+    _ = @import("anchors_test.zig");
     _ = @import("h1_once_test.zig");
     _ = @import("cut_read_test.zig");
     _ = @import("shared_upload_test.zig");

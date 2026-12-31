@@ -1105,7 +1105,9 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   response head, redirect hops included; a caller's own `Cookie` header comes
   first in the one `Cookie` field, the jar's cookies after it.
 - **TLS:** `tlsclient.Client` (std's `std.crypto.tls.Client` with the server chain verified by RFC 5280 — std checks no basicConstraints, ziglang/zig #35877), system CA bundle loaded lazily once per
-  Client; `tls.verify = .insecure_no_verify` opt-out for testing.
+  Client; `tls.verify = .insecure_no_verify` opt-out for testing. A server behind a private CA:
+  `tls.anchors = &.{ca_der}` adds DER certificates (at most sixteen) to the trusted ones, and
+  `tls.system_roots = false` leaves the system store (and a `shared_ca`) out, so the anchors are all that is trusted.
 - **Plaintext-only entry points:** `requestPlain`/`requestStreamingPlain`/
   `putFilePlain` never reference the TLS client at all (see "Plaintext-only
   client" above) — use them when every target is `http://` and binary size

@@ -291,10 +291,11 @@ test "over HTTP/3 with datagrams on both sides a payload is a QUIC datagram each
 
 test "over HTTP/3 where a side has no datagrams the same payloads go in capsules on the stream" {
     for ([_][2]bool{ .{ false, true }, .{ true, false }, .{ false, false } }) |sides| {
-        errdefer std.debug.print("  server {}, client {}\n", .{ sides[0], sides[1] });
         var rig: Rig = undefined;
         try rig.start(.{ .server_datagrams = sides[0], .client_datagrams = sides[1] });
         defer rig.stop();
+        // After the start: a build without TLS skips there, and a skipped test says nothing.
+        errdefer std.debug.print("  server {}, client {}\n", .{ sides[0], sides[1] });
         const peer: Peer = try .init();
         defer peer.deinit();
         var t = try rig.open("127.0.0.1", peer.port, .{});
@@ -349,10 +350,10 @@ test "over HTTP/1.1 the request is an Upgrade, the answer a 101, and the payload
 
 test "a request that is not one for a tunnel, or names no target, is refused with its reason" {
     for ([_]@FieldType(Rig.How, "over"){ .h3, .h1 }) |over| {
-        errdefer std.debug.print("  over {t}\n", .{over});
         var rig: Rig = undefined;
         try rig.start(.{ .over = over });
         defer rig.stop();
+        errdefer std.debug.print("  over {t}\n", .{over});
         const cases = [_]struct { path: []const u8, upgrade: bool = true, status: u16 }{
             // A port that is none, a host a resolver could read as an address, a host that is no name.
             .{ .path = "/.well-known/masque/udp/127.0.0.1/0/", .status = 400 },
@@ -640,10 +641,10 @@ test "a name with more addresses than a queue holds: the lookup is not left wait
 test "a tunnel nothing passes through is ended after the idle time, and one in use is not" {
     // In QUIC datagrams and in capsules: each way of carrying a payload counts it by itself.
     for ([_]@FieldType(Rig.How, "over"){ .h3, .h1 }) |over| {
-        errdefer std.debug.print("  over {t}\n", .{over});
         var rig: Rig = undefined;
         try rig.start(.{ .over = over, .proxy = .{ .policy = loopback_policy, .idle_ms = 300 } });
         defer rig.stop();
+        errdefer std.debug.print("  over {t}\n", .{over});
         const peer: Peer = try .init();
         defer peer.deinit();
         var t = try rig.open("127.0.0.1", peer.port, .{});
@@ -793,10 +794,10 @@ test "a payload of the target that no QUIC datagram of the path takes is dropped
 
 test "a target that is not there ends the tunnel, over datagrams and over capsules" {
     for ([_]@FieldType(Rig.How, "over"){ .h3, .h1 }) |over| {
-        errdefer std.debug.print("  over {t}\n", .{over});
         var rig: Rig = undefined;
         try rig.start(.{ .over = over });
         defer rig.stop();
+        errdefer std.debug.print("  over {t}\n", .{over});
         // A port that was bound a moment ago: the loopback answers with ICMP port unreachable.
         const gone: Peer = try .init();
         gone.deinit();
@@ -1014,10 +1015,10 @@ test "a proxy that carries the longest payloads reads such a capsule whole, and 
 
 test "a stream that ends inside a capsule ends the tunnel, and a client that leaves without a word too" {
     for ([_]@FieldType(Rig.How, "over"){ .h3, .h1 }) |over| {
-        errdefer std.debug.print("  over {t}\n", .{over});
         var rig: Rig = undefined;
         try rig.start(.{ .over = over });
         defer rig.stop();
+        errdefer std.debug.print("  over {t}\n", .{over});
         const peer: Peer = try .init();
         defer peer.deinit();
         {
