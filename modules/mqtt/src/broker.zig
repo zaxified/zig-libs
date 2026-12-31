@@ -6634,7 +6634,7 @@ test "the retained copies of all subscribers together are bounded (max_retained_
     var pbuf: [128]u8 = undefined;
     try b0.feed(p0, try packet.encodePublish(&pbuf, .{ .topic = "zl/0", .payload = "0123456789", .qos = .at_most_once, .retain = true }));
     _ = try b0.process(p0, 1);
-    b0.retained_in_flight.store(1 << 40, .monotonic);
+    b0.retained_in_flight.store(std.math.maxInt(usize) / 2, .monotonic);
     before = tp0.packets;
     try feedSubscribe(&b0, p0, 1, &.{.{ .filter = "#", .qos = .at_most_once }});
     try testing.expectEqual(@as(usize, 2), tp0.packets - before);
