@@ -775,23 +775,30 @@ fn long() !?u32 {
     return try std.fmt.parseInt(u32, testkit.getEnv("QUIC_CEILING_FIRST") orelse return null, 10);
 }
 
+/// The download beside slow ones takes no more than half as long again as alone. In the short run no more than twice as
+/// long: there the slow ones leave 6 MiB of 16, the allowance is an eighth of that, and two congestion windows of that
+/// path are more (the download alone holds them: `Streams.streamCap`).
+fn notHeldUp(x: Beside, whole_run: bool) bool {
+    return if (whole_run) x.times[3] * 2 <= x.times[0] * 3 else x.times[1] <= x.times[0] * 2;
+}
+
 test "ceiling: slow ones that give no credit" {
     const whole_run = try long() != null;
     const x = if (whole_run) try beside(64 * mib, .no_credit, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(16 * mib, .no_credit, 0, &.{ 0, 25, 2500 });
-    try testing.expect(x.times[if (whole_run) 3 else 1] * 2 <= x.times[0] * 3);
+    try testing.expect(notHeldUp(x, whole_run));
     try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 75));
 }
 
 test "ceiling: slow ones that acknowledge nothing" {
     const whole_run = try long() != null;
     const x = if (whole_run) try beside(64 * mib, .no_acks, 0, &.{ 0, 9, 36, 100, 300, 2500 }) else try beside(16 * mib, .no_acks, 0, &.{ 0, 25, 2500 });
-    try testing.expect(x.times[if (whole_run) 3 else 1] * 2 <= x.times[0] * 3);
+    try testing.expect(notHeldUp(x, whole_run));
     try testing.expect(x.refused_from > @as(usize, if (whole_run) 300 else 75));
 }
 
 test "ceiling: slow ones that take much, and then give no credit any more" {
     const x = if (try long()) |first| try beside(64 * mib, .stops_credit, first, &.{ 0, 9, 36, 100 }) else try beside(16 * mib, .stops_credit, 100_000, &.{ 0, 25 });
-    try testing.expect(x.times[if (try long() != null) 3 else 1] * 2 <= x.times[0] * 3);
+    try testing.expect(notHeldUp(x, try long() != null));
 }
 
 test "ceiling: gone deaf after they took much, clients keep what was in flight" {

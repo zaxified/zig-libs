@@ -1493,6 +1493,70 @@ test "send caps: the stream's cap counts what it holds, borrowed octets go out, 
     try testing.expectEqualStrings("abc", p.frames[1].stream.data);
 }
 
+test "send caps: a stream holds two congestion windows where that is more than its cap, as far as its credit and the connection's cap go" {
+    const x: [40_000]u8 = @splat('x');
+    {
+        var o: One = undefined;
+        o.init(testing.allocator, .client, .{ .send_stream_cap = 3000 });
+        defer o.deinit();
+        const s = &o.s;
+        const a = try s.openStream(.uni);
+        // A window whose double is below the cap changes nothing.
+        s.windowIs(1000);
+        try testing.expectEqual(@as(usize, 3000), try s.write(a, &x));
+        // A larger one: 2 * 5000 in all. The writer is told by the acknowledgement that made the window grow.
+        s.windowIs(5000);
+        try testing.expectEqual(@as(usize, 7000), try s.write(a, &x));
+        try testing.expectEqual(@as(usize, 0), try s.write(a, &x));
+        // It shrank: nothing more, and nothing is taken back.
+        s.windowIs(2000);
+        try testing.expectEqual(@as(usize, 0), try s.write(a, &x));
+        try testing.expectEqual(@as(u64, 10_000), s.held);
+        // What is acknowledged makes room up to the bound of the moment only (a chunk is freed whole, so three packets).
+        for (0..3) |_| {
+            const sent = try take(s, 1200);
+            try s.onAcked(sent.record);
+        }
+        try testing.expectEqual(@as(usize, 0), try s.write(a, &x));
+        s.windowIs(5000);
+        try testing.expect(try s.write(a, &x) > 1000);
+        try testing.expectEqual(@as(u64, 10_000), s.held);
+    }
+    {
+        // The peer's credit for the stream: 6000 octets. Past the cap only what that lets go.
+        var o: One = undefined;
+        o.pool = Pool.init(testing.allocator, .{});
+        o.s = Streams.init(&o.pool, .client, .{ .send_stream_cap = 3000 });
+        defer o.deinit();
+        var peer = big_peer;
+        peer.initial_max_stream_data_uni = 6000;
+        o.s.setPeerLimits(&peer);
+        o.s.windowIs(50_000);
+        const a = try o.s.openStream(.uni);
+        try testing.expectEqual(@as(usize, 6000), try o.s.write(a, &x));
+        try testing.expectEqual(@as(usize, 0), try o.s.write(a, &x));
+        // A peer that gives no credit at all gets the cap to hold, as ever.
+        peer.initial_max_stream_data_uni = 0;
+        var n: One = undefined;
+        n.pool = Pool.init(testing.allocator, .{});
+        n.s = Streams.init(&n.pool, .client, .{ .send_stream_cap = 3000 });
+        defer n.deinit();
+        n.s.setPeerLimits(&peer);
+        n.s.windowIs(50_000);
+        const b = try n.s.openStream(.uni);
+        try testing.expectEqual(@as(usize, 3000), try n.s.write(b, &x));
+    }
+    {
+        // All streams together: `send_conn_cap`, whatever the window.
+        var o: One = undefined;
+        o.init(testing.allocator, .client, .{ .send_stream_cap = 3000, .send_conn_cap = 8000, .send_stream_share = 0 });
+        defer o.deinit();
+        o.s.windowIs(50_000);
+        const a = try o.s.openStream(.uni);
+        try testing.expectEqual(@as(usize, 8000), try o.s.write(a, &x));
+    }
+}
+
 test "writable: once, and only when there is room" {
     var o: One = undefined;
     o.init(testing.allocator, .client, .{ .send_stream_cap = 3000 });

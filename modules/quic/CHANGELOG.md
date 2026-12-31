@@ -5,6 +5,24 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — Fix: a burst of loss at a full queue was taken for a path that carries less, and the datagram size
+  went back to 1200 octets for a minute. The rule counted six large packets lost with no later large one
+  acknowledged, and gave its verdict when a short datagram behind a dropped batch was acknowledged, before the large
+  ones under way had the time to arrive. Now one of the six has to have been sent when the first was known to be
+  lost. Found over a link of 100 Mbit/s with a queue of 200 packets (`quicio`'s `tools/link.zig`): 5 of 43 downloads
+  with CUBIC ended slow start that way, and sent 34,600 packets instead of 28,600 for 40 MB.
+
+- **2026-12-31** — **BEHAVIOURAL:** a stream holds up to two congestion windows of unacknowledged and unsent octets
+  where that is more than `streams.Config.send_stream_cap`, as far as the peer's credit for the stream lets them go;
+  `send_conn_cap` and the endpoint's allowance bound the connection as before, and a stream whose peer gives no credit
+  holds the cap and no more. Found on a link with netem between network namespaces (`quicio`'s `tools/link.zig`):
+  with the cap alone one stream sent 256 KiB in a round trip whatever the link carried (4 MB over 10 Mbit/s and a
+  round trip of 300 ms: 6.6 to 6.7 s, quic-go 5.0 to 5.3 s; now 5.5 to 6.1 s), and what each acknowledgement freed went out
+  as it came, in datagrams that were not full (40 MB over 100 Mbit/s: 37,600 packets of 1,090 to 1,313 octets, now
+  28,300 of 1,451). In the simulation 10 MiB over a round trip of 100 ms take 1.26 s instead of 4.56 s. What it
+  costs: a megabyte asks the allocator 316 times instead of 149 (the pool keeps 128 KiB free), and one answer of a
+  client that took fast and then acknowledges little can hold what before took sixteen.
+
 - **2026-12-31** — **NO CONSUMER-VISIBLE CHANGE:** tests for the rules of the BBR model that the links held against
   ngtcp2 do not come by one at a time (in `congestion_bbr.zig` and `delivery_rate.zig`, beside the code they call),
   after a mutation run; two statements without effect removed (`Bbr.onPacketLost` copied a window that a lost packet

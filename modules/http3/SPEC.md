@@ -597,9 +597,9 @@ is passed, all send at once. So what is above it are octets on streams that nobo
  *Handlers that begin to write after their first second* pass the allowance by what each may leave: with `per_connection` 8 that is 8 times 16 KiB with an allowance of 64 KiB or more under pressure, 128 KiB for one connection, and 32 KiB with nothing left (a test holds it to
 both). An upload whose handler is slow is closed if it is the largest when the whole is passed. What
 the handlers of a closed connection have for themselves, some 36 KB each with the record of the connection, comes back when they return: 24 uploads of 90,000 octets that nobody reads against 1.5 MiB, 11 closed, 1,869,916 held until then, and 404,000 of it was theirs. **Clients that earned a large window
-and then acknowledge nothing hold it for one `write_timeout`**, 60 s: some 41 to 59 of them for each 64 MiB (`quic` SPEC, measured), and meanwhile new clients are refused and others are slower (a download beside 36 took 11.1 s instead of 4.6 s). Then each is closed as a whole. Before 2026-12-27 one answer
+and then acknowledge nothing hold it for one `write_timeout`**, 60 s: some 41 to 59 of them for each 64 MiB (`quic` SPEC, measured), and meanwhile new clients are refused and others are slower (a download beside 36 took 3.9 to 11.3 s instead of 1.3 s). Then each is closed as a whole. Before 2026-12-27 one answer
 after the other was reset, and each reset let the next begin: 14 such clients with 20 answers of 4 MB each held 3 of 4 MiB for 25 s with a `write_timeout` of 3 s; now all they hold, 3.7 MB, is free after 3.0 s, also when the transport has their answers whole (a test). One that acknowledges a little now and
-then holds on longer. `write_rate` ends its answers one by one, and no sooner than each had its window: at 240 octets a second a window of 60 s asks for 14,400 octets of an answer, at most 256 KiB of one lie there, so by reckoning (nothing shows it) it can keep what it has for some 17 windows. So the same 41 to 59 clients
+then holds on longer. `write_rate` ends its answers one by one, and no sooner than each had its window: at 240 octets a second a window of 60 s asks for 14,400 octets of an answer, and 256 KiB of one lie there, so by reckoning (nothing shows it) it can keep what it has for some 17 windows. Since 2026-12-31 one answer of a client that took fast first may hold two congestion windows of its connection where that is more (`quic`, "What one stream holds"), up to the 4 MiB of a connection that sixteen answers held before: the memory a client can hold is the same, one answer keeps it for as many windows as there are 14,400 octets in it. So the same 41 to 59 clients
 can hold 64 MiB for about a quarter of an hour, and no rule here ends that. What helps besides: a larger `max_memory`, a shorter `write_timeout`, and a limit of connections for each address in front of the server.
 Idle connections: 12,125 octets each and the 16 KiB laid aside, so about 2,300 for each 64 MiB before new ones are refused (203 in 6 MiB, measured; without AES of the CPU 31,165 octets each, for std's portable AES keeps some 3 KiB for each key); for the 10,000 of `connections.max` on a worker that is some 280 MiB. **An answer longer than what may be ready holds its handler until
 its client takes it:** from half of `max_memory` on that begins some 32 KiB past what the client gives credit for, below half some 320 KiB past it, so slow clients have all threads of a small pool sooner. Give it threads for them, or fibers.
@@ -1385,7 +1385,11 @@ over a kernel's QUIC sockets has to answer these.
   visits, 767 of them refused, in 60 s (15 handlers running, 18 connections); the 25 `max_memory` tests alone passed
   right after it. "max_memory: what handlers hold for clients that have gone …" in the ReleaseSafe lane on arm64 of
   the full CI, without a figure printed. Both tests wait fixed times (300 and 700 ms) for a state of the server.
-  Wanted: the waits ask the server's figures instead of the clock, and the failure prints them. Size: S.
+  The first one failed a second time the same day with nothing else running, and with the same figure: 96 of 100
+  left after 756 visits, 755 of them refused, in 60 s. Four answers and then refusals for a minute, twice, is a state
+  that does not end and not a slow machine: either the test's slow clients hold what the page waits for, or the
+  server keeps refusing after what was held is free. Wanted: find which, with the server's figures printed at the
+  failure; the waits ask those figures instead of the clock. Size: S to M.
 - **Tests of `client_find_test` that put the HTTP/3 server on the TCP origin's port number can find it taken**
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another

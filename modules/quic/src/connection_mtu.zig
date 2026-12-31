@@ -20,8 +20,8 @@ const steps = [_]u16{ 1200, 1232, 1392, 1420, 1444, 1452, 1472, 4096, 8952 };
 
 /// A size that was lost so often in a row is too large.
 const max_tries = 3;
-/// So many datagrams of more than 1200 octets lost, and none acknowledged that was sent after the
-/// first of them: the path carries less now.
+/// So many datagrams of more than 1200 octets lost, none acknowledged that was sent after the first of
+/// them, and one of them sent when the first was known to be lost: the path carries less now.
 const black_hole = 6;
 const second = std.time.ns_per_s;
 /// Until the next search: after a black hole, and to see whether a path has become wider.
@@ -38,6 +38,9 @@ pub const Search = struct {
     /// Large packets lost in a row, and the first number that would count: after the last acknowledged.
     missing: u8 = 0,
     from: u62 = 0,
+    /// The next packet number when the first of `missing` was given up: what has that number or a later one was sent
+    /// when the loss was known.
+    known: u62 = 0,
     /// No probe before that.
     rest_until: Instant = 0,
     /// What came of a probe, or that the path is a black hole. `settle` draws the conclusion, once recovery is done.
@@ -91,8 +94,11 @@ pub fn onLost(c: *Connection, p: recovery_mod.Packet) void {
     if (s.asked != 0 and p.pn == s.number) {
         s.verdict = .lost;
     } else if (p.size > least and p.pn >= s.from and c.max_datagram > least) {
+        if (s.missing == 0) s.known = c.recovery.numbers()[@backingInt(recovery_mod.Space.application)];
         s.missing +|= 1;
-        if (s.missing >= black_hole) s.verdict = .narrow;
+        // A queue that is full drops a whole batch, and a short datagram behind it arrives and tells: the large ones
+        // under way by then say within a round trip that it was the queue. Only one sent after that speaks for the path.
+        if (s.missing >= black_hole and p.pn >= s.known) s.verdict = .narrow;
     }
 }
 

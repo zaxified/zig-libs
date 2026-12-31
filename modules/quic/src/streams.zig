@@ -74,7 +74,9 @@ pub const Config = struct {
     /// Streams the peer may have open at once.
     max_streams_bidi: u32 = 100,
     max_streams_uni: u32 = 3,
-    /// Copied octets one stream holds at most, and all streams together.
+    /// Copied octets one stream holds at most, and all streams together. A stream holds up to two congestion windows where
+    /// that is more than its cap and the peer's credit lets them go, so that a path with a large window can be filled;
+    /// `send_conn_cap` bounds that too.
     send_stream_cap: u32 = 256 << 10,
     send_conn_cap: u64 = 4 << 20,
     /// What each stream may hold even when the others have filled `send_conn_cap` (less, and not every one, past
@@ -841,7 +843,20 @@ pub const Streams = struct {
             s.past == past_most) 0 else
             // Only for what its credit lets go, so a stream that nobody reads takes none of the few places.
             @min(past_share, st.send.held + (st.send_max -| st.send.end));
-        return @min(s.config.send_stream_cap -| st.send.held, @max(s.plainRoom(st), share -| st.send.held));
+        return @min(s.streamCap(st) -| st.send.held, @max(s.plainRoom(st), share -| st.send.held));
+    }
+
+    /// What one stream holds at most: `Config.send_stream_cap`, or two congestion windows where that is more, as far as
+    /// the peer's credit for the stream lets the octets go. With the fixed cap alone a stream on a path with a large
+    /// window was its own bound (the cap in a round trip: 256 KiB at 300 ms are 7 Mbit/s whatever the link carries),
+    /// and what an acknowledgement freed went out a piece at a time, in datagrams that were not full.
+    /// `Config.send_conn_cap` and the pool's allowance hold for it as before: `room`.
+    fn streamCap(s: *const Streams, st: *const Stream) u64 {
+        const cap: u64 = s.config.send_stream_cap;
+        // Nobody has said what the window is.
+        if (s.congestion_window == std.math.maxInt(u64)) return cap;
+        // A peer that does not read gets no more to hold than the cap.
+        return @max(cap, @min(2 *| s.congestion_window, st.send.held +| (st.send_max -| st.send.end)));
     }
 
     /// The congestion window, whenever it may have changed.
@@ -917,7 +932,7 @@ pub const Streams = struct {
         // Short: at a cap, or out of memory part of the way. Either way `writable` follows.
         if (n < bytes.len) {
             st.flags.want_write = true;
-            if (s.connCap() <= s.held or (tight and n == fits and st.send.held < s.config.send_stream_cap)) s.wait(st);
+            if (s.connCap() <= s.held or (tight and n == fits and st.send.held < s.streamCap(st))) s.wait(st);
         }
         s.updateSched(st);
         return n;
