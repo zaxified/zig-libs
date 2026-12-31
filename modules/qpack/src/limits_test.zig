@@ -1547,6 +1547,39 @@ test "decoder: storage that outgrows its first size ends at a size the decoder k
     try testing.expectEqual(before + 2, counting.allocations);
 }
 
+test "decoder: a new decoder's first blocks are of a size it keeps, however long the section" {
+    // One value of 2000 octets: four times the section is more than the storage the decoder keeps, and an eighth
+    // of it more than the fields it keeps a list for. Both begin at what is kept, since the content fits there.
+    var e: Encoder = .init(gpa, .{ .policy = .static_only });
+    defer e.deinit();
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    const long: [2000]u8 = @splat('x');
+    const fields = [_]qpack.Field{.{ .name = "x-a", .value = &long }};
+    try e.encodeSection(0, &fields, &section, &ins);
+    const body = section.items.len - 2;
+    try testing.expect(body * 4 > 4096 and body / 8 + 8 > 128);
+
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    var got = try d.decodeSection(0, section.items);
+    try expectSame(&fields, got.fields);
+    got.fields.deinit(gpa);
+    try testing.expectEqual(@as(usize, 4096), d.field_storage.capacity);
+    try testing.expectEqual(@as(usize, 128), d.spans.capacity);
+}
+
+test "decoder: a new decoder's storage begins at 256 octets for the shortest section" {
+    // Four times a section of one octet would be a block that the second field of a request outgrows.
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    var l = (try d.decodeSection(1, &.{ 0x00, 0x00, 0xd1 })).fields;
+    l.deinit(gpa);
+    try testing.expectEqual(@as(usize, 256), d.field_storage.capacity);
+}
+
 fn expectSame(want: []const qpack.Field, got: qpack.HeaderList) !void {
     try testing.expectEqual(want.len, got.fields.len);
     for (want, got.fields) |w, g| {
