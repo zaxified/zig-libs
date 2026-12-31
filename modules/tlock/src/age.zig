@@ -412,7 +412,9 @@ pub const PayloadStream = struct {
         if (out.len != plaintext.len + tag_bytes) return error.MalformedPayload;
         if (!chunkShapeOk(plaintext.len, last, self.counter)) return error.MalformedPayload;
         const n = plaintext.len;
-        Aead.encrypt(out[0..n], out[n..][0..tag_bytes], plaintext, "", chunkNonce(self.counter, last), self.key);
+        // By pointer: a key handed over by value is copied into this frame whenever the AEAD is not inlined
+        // here, and nothing wipes that copy (the full CI of 2026-12-31 found it, in ReleaseFast).
+        Aead.encryptInto(out[0..n], out[n..][0..tag_bytes], plaintext, "", chunkNonce(self.counter, last), &self.key);
         self.counter += 1;
         self.finished = last;
     }
@@ -426,7 +428,7 @@ pub const PayloadStream = struct {
         const n = sealed.len - tag_bytes;
         if (!chunkShapeOk(n, last, self.counter)) return error.MalformedPayload;
         if (out.len != n) return error.MalformedPayload;
-        Aead.decrypt(out, sealed[0..n], sealed[n..][0..tag_bytes].*, "", chunkNonce(self.counter, last), self.key) catch
+        Aead.decryptInto(out, sealed[0..n], sealed[n..][0..tag_bytes].*, "", chunkNonce(self.counter, last), &self.key) catch
             return error.PayloadAuthenticationFailed;
         self.counter += 1;
         self.finished = last;
