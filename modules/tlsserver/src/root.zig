@@ -109,6 +109,14 @@ pub const test_client_fixtures = @import("client_certs.zig");
 /// certificates of the interop program. The keys are public.
 pub const test_key_vectors = @import("key_vectors.zig");
 
+/// TEST recordings of OpenSSL and Go clients against this server (every octet
+/// each side sent, with the server's configuration, seed, ticket key and
+/// clock), for a consumer's test that puts its own layer over a real
+/// handshake it cannot produce in process, such as a resumption with early
+/// data over TCP. Replayed here by `interop_replay_test.zig`; the
+/// certificates and keys are `test_fixtures`.
+pub const test_interop_vectors = @import("interop_vectors.zig");
+
 /// The `test_key_vectors` case called `name` (comptime: a typo is a compile error).
 pub fn testKeyVector(comptime name: []const u8) test_key_vectors.Case {
     return comptime for (test_key_vectors.cases) |c| {

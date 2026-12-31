@@ -561,9 +561,10 @@ pub const AlpnServe = struct {
 /// on either protocol. Returns when the connection is done; closing the
 /// transport stays the caller's.
 ///
-/// Keep TLS 0-RTT off in the TLS layer you bring, or, on HTTP/1.1 only, set
-/// `h1.early_data` (`Request.early_data`): this module cannot see how the
-/// octets of `in` arrived, and HTTP/2 has no mark for it.
+/// Keep TLS 0-RTT off in the TLS layer you bring, or tell both loops when its
+/// handshake is still open (`h1.early` and `h2.early`, which mark
+/// `Request.early_data` request by request): this module cannot see how the
+/// octets of `in` arrived.
 pub fn serveByAlpn(
     negotiated: []const u8,
     in: *std.Io.Reader,

@@ -29,7 +29,9 @@ union std's rejection would force on the caller, not raw speed.
 **API.** `mul(p, s)` / `mulBase(s)` on `Edwards25519`, `mulRistretto(p, s)` /
 `mulRistrettoBase(s)` on `Ristretto255` (for a secret scalar: `mulInto(out, p, s)` /
 `mulRistrettoInto(out, p, s)` / `mulBaseInto(out, s)` / `mulRistrettoBaseInto(out, s)`,
-which take the scalar by pointer and leave no copy of it in the caller's frame), and `mulMultiRistretto(scalars,
+which take the scalar by pointer and leave no copy of it in the caller's frame), `encodeRistretto(p)` /
+`mulRistrettoBaseEncode(s)` for the 32 octets of a ristretto255 element (the bytes of std's `toBytes`,
+constant-time, with the inverse square root on the fast field where the build has one; SPEC.md § P16), and `mulMultiRistretto(scalars,
 points)` — `Σ s_i·P_i` for secret scalars by Straus's interleaving: one shared
 chain of doublings instead of one ladder per term, constant-time in every
 scalar, the same group element as summing `mulRistretto` (SPEC.md § B9).
@@ -46,7 +48,7 @@ you pass (more terms run in further passes); afterwards they burn 32 KiB of dead
 stack (`msm_burn`; the body dirtied 28.5 KiB in ReleaseFast). `X25519.recoverPublicKey`
 /`recoverPublicKeyInto` burn 16 KiB, `X25519.scalarmult` 4 KiB, `mul`/`mulRistretto`
 16 KiB (`mul_burn`; the body dirtied 8.2 KiB), `mulBase`/`mulRistrettoBase`/`mulBaseEncode`/
-`mulBaseEncode2` 4 KiB (`base_burn`; 2.4 KiB), `signEd25519`, `signEd25519Checked`, `Ed25519Signer.initInto`/`sign` 8 KiB (`sign_burn`; 5.5 KiB). **Give a thread that calls them at least 64 KiB of free stack**, which
+`mulBaseEncode2`/`mulRistrettoBaseEncode` 4 KiB (`base_burn`; 2.4 KiB), `encodeRistretto` 4 KiB (`encode_burn`), `signEd25519`, `signEd25519Checked`, `Ed25519Signer.initInto`/`sign` 8 KiB (`sign_burn`; 5.5 KiB); in a build without the comb (`-Dprofile=small`) the fixed-base calls and signing run the ladder and burn 16 KiB. **Give a thread that calls them at least 64 KiB of free stack**, which
 covers the 32 KiB burn plus the body's frames in the build `scripts/modtest` runs; a test
 (`stack use: ...` in `src/stackprobe2_test.zig`) pins every figure above and runs the four
 entry points in a 64 KiB thread. Embedded or coroutine stacks smaller than that need a

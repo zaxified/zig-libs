@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **PERFORMANCE:** the ristretto255 group encodes an element with `ct25519.encodeRistretto` instead of std's `toBytes`: the same 32 octets, with the inverse square root on `ct25519`'s 4×64 field on x86-64 with BMI2 (3.5 µs against 4.8 µs for an element, measured in `ct25519`; a few per cent of an evaluation) and constant-time in the element. `opaque` gains the same through this group. RFC 9497's vectors unchanged.
 - **2026-12-30** — **NO CONSUMER-VISIBLE CHANGE** (secrets): the ristretto255 group multiplies by a secret scalar through `ct25519.mulRistrettoInto` and `mulRistrettoBaseInto` (by pointer), so the by-value argument, which a build for size kept as a copy of the scalar in the group's frame, is gone. Same elements.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** hash-to-curve's `sqrt_ratio` exponentiation (`powC1`, P-256/P-384/P-521) uses a comptime sliding-window schedule instead of square-and-multiply; same results (differential test against the old one), P-521 OPRF/VOPRF/POPRF rows 2-7 % faster.
 

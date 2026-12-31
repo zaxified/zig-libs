@@ -151,6 +151,9 @@ const NoTlsSession = struct {
     fn close(_: *NoTlsSession) void {
         unreachable;
     }
+    fn early(_: *NoTlsSession) StreamOptions.Early {
+        unreachable;
+    }
     fn destroy(_: *NoTlsSession) void {
         unreachable;
     }
@@ -629,10 +632,19 @@ pub const Options = struct {
     /// handshake flight out). See `tls_listener.Options`. `?void` in a build
     /// with `-Dhttp-tls=false` (`tls_enabled`).
     ///
-    /// No 0-RTT: `bind` refuses a config with `early_data` set, with
-    /// `error.InvalidOptions`. This listener cannot tell a handler which
-    /// requests arrived as early data, so a replayed one would pass as an
-    /// ordinary one (RFC 8470 sections 3 and 5).
+    /// 0-RTT: with `early_data` set in the TLS configuration (and tickets),
+    /// a returning client's first requests are read and answered before its
+    /// handshake is complete, over HTTP/1.1 and HTTP/2. Such a request can be
+    /// a replay of a recorded one (RFC 8446 section 8): it carries
+    /// `Request.early_data`, and a route that must not run twice calls
+    /// `Request.requireNoEarlyData` (425 Too Early, RFC 8470 section 5.2).
+    /// Requests read after the client's Finished are not marked. Leave
+    /// `early_data` null (the default) to take none. The configuration's
+    /// replay guard bounds how often one ClientHello is taken; it does not
+    /// make an early request safe to repeat. That guard is asked on every
+    /// connection's task: one without a lock of its own
+    /// (`tlsserver.server.strikeRegisterGuard`) goes behind
+    /// `tls_listener.ReplayLock`.
     tls: ?TlsOptions = null,
     /// Lend a connection its working memory one request at a time instead of
     /// taking the caller's for the whole connection. Null keeps the buffers
@@ -1197,7 +1209,6 @@ pub fn bind(s: *Server) BindError!void {
     if (s.listener != null) return error.AlreadyBound;
     if (s.options.read_buffer_size == 0 or slabSize(&s.options) == null) return error.InvalidOptions;
     if (!tls_enabled and s.options.tls != null) return error.InvalidOptions;
-    if (tls_enabled) if (s.options.tls) |t| if (t.config.early_data != null) return error.InvalidOptions;
     if (s.options.alt_svc) |v| if (v.len == 0 or !h1.isValidFieldValue(v)) return error.InvalidOptions;
     s.last_bind_error = null;
     const n = @max(1, s.options.accept_threads);
@@ -2029,6 +2040,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .now = if (o.emit_date) .{ .ctx = @ptrCast(&s.io), .epochSeconds = ioEpochSeconds } else null,
                 .peer = peer,
                 .is_tls = tls_sess != null,
+                .early = if (tls_sess) |t| t.early() else null,
                 .max_header_bytes = o.max_header_bytes,
                 .max_body_bytes = o.max_body_bytes,
                 .response_buffer_size = o.response_buffer_size,
@@ -2073,6 +2085,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         .now = if (o.emit_date) .{ .ctx = @ptrCast(&s.io), .epochSeconds = ioEpochSeconds } else null,
         .peer = peer,
         .is_tls = tls_sess != null,
+        .early = if (tls_sess) |t| t.early() else null,
         .max_request_line_bytes = o.max_request_line_bytes,
         .max_body_bytes = o.max_body_bytes,
         .on_conn_state = o.on_conn_state,
@@ -2833,14 +2846,23 @@ pub const StreamOptions = struct {
     /// Surfaced as `Request.early_data`: set it when `in` carries TLS 0-RTT
     /// data (RFC 8470) -- with a TLS stack of your own, for as long as its
     /// handshake is not complete. It marks every request this stream or
-    /// `serveStep` call reads. `h2_server.Options` has no such mark: take no
-    /// early data on an HTTP/2 connection.
+    /// `serveStep` call reads.
     ///
     /// With `serveStream` or `serveByAlpn` that includes the requests sent
     /// after the handshake, so a route guarded by `requireNoEarlyData` answers
     /// 425 to the client's retry on the same connection too. Only a `serveStep`
     /// caller can drop the mark, once the early octets it buffered are read.
+    /// `early` marks request by request instead.
     early_data: bool = false,
+    /// Asked when a request's head has been read: while it answers true, the
+    /// request is marked (`Request.early_data`). For a TLS stack that takes
+    /// 0-RTT and hands the early octets to `in` before its handshake is
+    /// complete. A request read after the client's Finished was verified is
+    /// not marked, even when its octets came as early data: the completed
+    /// handshake shows that the ClientHello was not replayed (RFC 8470
+    /// section 3, the first of its three ways). The socket server sets it for
+    /// `Options.tls` with `early_data` in the TLS configuration.
+    early: ?Early = null,
     /// Request line longer than this → 414 (see `Options`). null = no
     /// extra bound (the head buffer still applies).
     max_request_line_bytes: ?usize = null,
@@ -2897,6 +2919,21 @@ pub const StreamOptions = struct {
     pub const Now = struct {
         ctx: ?*anyopaque = null,
         epochSeconds: *const fn (?*anyopaque) i64,
+    };
+
+    /// `StreamOptions.early` and `h2_server.Options.early`: whether the TLS
+    /// handshake under the stream is still open.
+    pub const Early = struct {
+        ctx: ?*anyopaque = null,
+        /// True until the client's Finished has been verified. Called on the
+        /// task that reads the stream, each time a request's head is in.
+        pending: *const fn (?*anyopaque) bool,
+
+        /// What `e` answers now; false without one.
+        pub fn now(e: ?Early) bool {
+            const p = e orelse return false;
+            return p.pending(p.ctx);
+        }
     };
 };
 
@@ -3352,7 +3389,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .context = opts.context,
         .peer = opts.peer,
         .is_tls = opts.is_tls,
-        .early_data = opts.early_data,
+        .early_data = opts.early_data or StreamOptions.Early.now(opts.early),
         .conn_request_index = req_index,
         .control = opts.control,
         .io = if (opts.control) |c| c.server.io else null,
@@ -3700,9 +3737,12 @@ pub const Request = struct {
     /// TLS / QUIC early data (0-RTT), which an attacker can replay (RFC 8470).
     /// It is about that transport only: an `Early-Data` header, set by a
     /// gateway in front, is not folded in here -- `requireNoEarlyData` reads
-    /// both. The socket server never sets it: `bind` refuses a TLS listener
-    /// that would take 0-RTT (`Options.tls`). Over your own TLS stream, set
-    /// `StreamOptions.early_data` (HTTP/1.1) or keep 0-RTT off.
+    /// both. The socket server sets it on a TLS listener that takes 0-RTT
+    /// (`Options.tls`), for the requests it reads before the client's
+    /// Finished; over your own TLS stream, set `StreamOptions.early` (and
+    /// `h2_server.Options.early`) or keep 0-RTT off. On such a request the
+    /// client is whoever holds a recording of the ClientHello: what a resumed
+    /// session says of the client (its certificate) is not proved yet.
     /// `ProxyHandler` forwards such a request with `Early-Data: 1`.
     early_data: bool = false,
     /// HTTP/2 under `Options.h2_dispatcher`: how `PeerWatch` and `Hold` learn

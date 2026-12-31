@@ -17,8 +17,8 @@
 //!               `EVP_PKEY_derive`, peer set once)
 //!   x25519_pub  `X25519.recoverPublicKeyInto` vs `crypto_scalarmult_base` (and
 //!               OpenSSL's raw-key import + `get_raw_public_key`)
-//!   ed_base     `mulBase(s).toBytes()` vs `crypto_scalarmult_ed25519_base_noclamp`
-//!   rist_base   `mulRistrettoBase(s).toBytes()` vs `crypto_scalarmult_ristretto255_base`
+//!   ed_base     `mulBaseEncode(s)` vs `crypto_scalarmult_ed25519_base_noclamp`
+//!   rist_base   `mulRistrettoBaseEncode(&s)` vs `crypto_scalarmult_ristretto255_base`
 //! Not compared: the variable-base Edwards/Ristretto `mul` -- libsodium's
 //! `crypto_scalarmult_ed25519_noclamp` adds a prime-order-subgroup check (a
 //! second scalar multiplication) that `mul` does not do, so the ratio would
@@ -58,8 +58,8 @@ fn compute(x: *const Ctx, op: Op) [32]u8 {
     switch (op) {
         .x25519 => ct25519.X25519.scalarmultInto(&out, &x.sk, x.peer) catch unreachable,
         .x25519_pub => ct25519.X25519.recoverPublicKeyInto(&out, &x.sk) catch unreachable,
-        .ed_base => out = ct25519.mulBase(x.s).toBytes(),
-        .rist_base => out = ct25519.mulRistrettoBase(x.s).toBytes(),
+        .ed_base => out = ct25519.mulBaseEncode(x.s),
+        .rist_base => out = ct25519.mulRistrettoBaseEncode(&x.s),
     }
     return out;
 }
