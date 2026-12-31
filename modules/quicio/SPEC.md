@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (689/730, 41 eq) · src 6109d251b235d038
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (734/775, 41 eq) · src a79c45660c2d0f7b
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -654,6 +654,16 @@ the network is down (the same arm as want of memory).
 `worker.zig` that copies the endpoint's counters, once for each name; 2 mutants, ReleaseSafe): 2 killed. This
 module's suite does not read them; `http3`'s test that sends junk from one address to a running server does, and
 its binary ran them.
+
+**Mutation 2026-12-31, delta of the token file and of one socket for several workers** (45 mutants, ReleaseSafe,
+schemata, the whole suite for each: 20 of `worker.zig`, the reading of a long header, the worker a keyed hash picks,
+`place` and what it counts, a mute worker's turn; 3 of `handover.zig`; 10 of `group.zig`, which sockets make the
+mode and each worker's role, socket and key; 12 of `token_file.zig`, the lock, each refusal of a file that is no
+table, the boot it holds for, the mapping and what a new file is filled with): 45 killed, one of them by the time
+limit (without the unlock the next open of the file waits on the lock), 0 open. The first run left two, both gaps
+in the tests: a batch that was handed over was never given an ID of another worker, so the guard that keeps it
+from being handed on could go; and two sockets with `shared_port = false` were only seen to serve, not that each
+worker stands alone on its own. Each has its lines in `socket_test.zig` now.
 
 **Source re-pin 2026-12-31 (no run, `b3693de328f0afa7` → `6109d251b235d038`):** tests only. `test_world.zig` and
 `walk_test.zig` say where a job has no entry or an entry no connection (`@panic` in place of `.?`, which is undefined

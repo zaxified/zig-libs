@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (1931/2039, 108 eq) · src a38c30dfcdf1fbda
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1935/2043, 108 eq) · src 0d4a57348f2668d4
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1325,6 +1325,10 @@ over a kernel's QUIC sockets has to answer these.
   comes one callback later (two places), the second look of `Own.load` without a writer in between, the wipe of a stack
   copy. Lines of the change without a mutant: the mapping of errors, defaults, field declarations, comptime constants.
   Not in this run: `http`'s `mux.zig` (the fields scanned once), which is that module's.
+- **Mutation 2026-12-31, delta of the table of used tokens in a file (4 mutants, all of `user_engine.zig`: the two
+  refusals of `Options.remembered_tokens_file` without a key or a size, the table of the file taken as the
+  engine's, the table in memory where no file is named),** ReleaseSafe, schemata, the tests of tokens, of the
+  server and of memory for each: 4 killed, 0 open. Lines without a mutant: the option and its type in `serve.zig`, which hold no logic.
 - **Mutation 2026-12-31, delta of the datagram work (71 mutants: the wait ahead of a head in `session`, the options'
   way into it, the waits with a time, the word a waiting sender leaves and the listener in `server`,
   `client_exchange` and `client_pool`, the handle in `datagram`),** ReleaseSafe, schemata, the tests of datagrams, of
