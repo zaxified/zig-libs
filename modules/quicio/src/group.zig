@@ -452,6 +452,7 @@ pub fn Group(comptime App: type) type {
         /// Any thread: `task.func` runs on that worker's thread, in the order of the calls of one thread.
         /// False: the worker has left, and `task` was not taken. One that was taken is run, whatever
         /// happens; when its worker never ran, by `deinit`. Not the same `task` again before it has run.
+        /// secret-api-ok: queues the pointer to the caller's task and reads nothing behind it; a task that stands in a signature's block (which names a key by a pointer) is not looked into here.
         pub fn post(g: *Self, worker: usize, task: *Task) bool {
             const w = g.at(worker);
             if (!w.tasks.push(task)) return false;

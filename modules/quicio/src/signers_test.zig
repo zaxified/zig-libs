@@ -244,7 +244,7 @@ const Late = struct {
     var unit: Unit = undefined;
     var armed: Value(bool) = .init(false);
 
-    fn idle(p: *signers.Pool) void {
+    fn atIdle(p: *signers.Pool) void {
         if (!armed.swap(false, .acq_rel)) return;
         unit.init(7, ed25519);
         std.debug.assert(p.submit(&unit.job));
@@ -254,7 +254,7 @@ const Late = struct {
 test "pool: a job that comes when the signer has looked and has not yet said that it sleeps is signed" {
     Gate.reset();
     Late.armed.store(false, .release);
-    signers.Pool.idle = Late.idle;
+    signers.Pool.idle = Late.atIdle;
     defer signers.Pool.idle = null;
     var pool: signers.Pool = undefined;
     try pool.init(testing.allocator, app.io, 1);
@@ -283,7 +283,7 @@ const Halt = struct {
     var there: Value(bool) = .init(false);
     var go: Value(bool) = .init(false);
 
-    fn idle(_: *signers.Pool) void {
+    fn atIdle(_: *signers.Pool) void {
         there.store(true, .release);
         while (!go.load(.acquire)) std.atomic.spinLoopHint();
     }
@@ -297,7 +297,7 @@ const Halt = struct {
 test "pool: stopped when its signer has looked and has not yet said that it sleeps, the signer does not sleep through it" {
     Halt.there.store(false, .release);
     Halt.go.store(false, .release);
-    signers.Pool.idle = Halt.idle;
+    signers.Pool.idle = Halt.atIdle;
     defer signers.Pool.idle = null;
     var pool: signers.Pool = undefined;
     try pool.init(testing.allocator, app.io, 1);

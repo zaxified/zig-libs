@@ -2022,6 +2022,7 @@ pub const Server = struct {
     }
 
     /// The signature an offloaded key owes (`signature_needed`), or null.
+    /// secret-api-ok: the request names the key by a pointer (`certverify.SecretKey` is a union of pointers to the key the configuration holds); no octet of a key is copied into the result or this frame.
     pub fn signatureRequest(self: *const Server) ?SignatureRequest {
         if (self.state != .server_signature) return null;
         return .{ .scheme = self.sign_scheme, .message = self.sign_content[0..self.sign_len], .key = if (self.sign_cert) |ck| ck.key else null };
