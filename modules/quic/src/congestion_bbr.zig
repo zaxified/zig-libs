@@ -1394,6 +1394,26 @@ test "marks by their share are looked at when a round trip begins, in place of t
     try expectEqual(@as(?Instant, 10 * test_ms), c.mark_at);
 }
 
+test "Drain ends after its third round trip even when what is in flight has not come down, also where the 32 bits of the count wrap" {
+    for ([_]u64{ 10, (1 << 32) - 2 }) |from| {
+        var m = fresh();
+        m.state = .drain;
+        m.window = 90_000;
+        m.drain_from_round = @truncate(from);
+        // No round trip begins with these: the count is what the test sets.
+        var a = rateless(10 * test_ms, 1200, 50_000);
+        m.next_round_delivered = 5000;
+        m.round_count = from + max_drain_rounds;
+        m.onAcked(&a);
+        try expect(!m.round_start);
+        try expectEqual(State.drain, m.state);
+        m.round_count = from + max_drain_rounds + 1;
+        a.now = 11 * test_ms;
+        m.onAcked(&a);
+        try expectEqual(State.probe_bw_down, m.state);
+    }
+}
+
 test "what leaves at once is a millisecond of the pacing rate, two datagrams at least and 64 KiB at most" {
     for ([_][2]u64{ .{ 1_000_000, 2400 }, .{ 10_000_000, 9900 }, .{ 100_000_000, 65536 } }) |c| {
         var m = fresh();
