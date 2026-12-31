@@ -23,10 +23,12 @@ fn entry(pn: u62) Table.Entry {
     return .{ .pn = pn, .time_sent = pn, .record = pn, .size = 1, .flags = .{ .ack_eliciting = true, .in_flight = true } };
 }
 
-fn tableTrace(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
+/// `sampled`: each entry has a snapshot behind it, which says here whose it is.
+fn tableTrace(gpa: std.mem.Allocator, seed: u64, steps: usize, sampled: bool) !void {
     var prng: std.Random.DefaultPrng = .init(seed);
     const rand = prng.random();
     var t: Table = .empty;
+    t.sampled = sampled;
     defer t.deinit(gpa);
     var model: std.ArrayList(Table.Entry) = .empty;
     defer model.deinit(testing.allocator);
@@ -38,6 +40,7 @@ fn tableTrace(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
         if (rand.uintLessThan(u8, 10) < @as(u8, if (growing) 8 else 2)) {
             try t.reserve(gpa, 1);
             t.push(entry(next));
+            if (sampled) t.snapshot(t.len - 1).* = .{ .delivered = next, .delivered_at = next + 1, .first_sent = next + 2, .lost = next + 3, .in_flight = @truncate(next), .app_limited = next % 2 == 0 };
             try model.append(testing.allocator, entry(next));
             next += 1 + if (rand.uintLessThan(u8, 8) == 0) rand.uintLessThan(u62, 1 << 20) else 0;
         } else if (model.items.len > 0) {
@@ -52,7 +55,12 @@ fn tableTrace(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
         try testing.expectEqual(model.items.len, t.len);
         try testing.expect(t.ring.len == 0 or std.math.isPowerOfTwo(t.ring.len));
         if (step % 16 == 0) {
-            for (model.items, 0..) |e, i| try testing.expectEqualDeep(e, t.at(i).*);
+            for (model.items, 0..) |e, i| {
+                try testing.expectEqualDeep(e, t.at(i).*);
+                if (!sampled) continue;
+                const pn: u64 = e.pn;
+                try testing.expectEqual(@import("delivery_rate.zig").Snapshot{ .delivered = pn, .delivered_at = pn + 1, .first_sent = pn + 2, .lost = pn + 3, .in_flight = @truncate(pn), .app_limited = pn % 2 == 0 }, t.snapshot(i).*);
+            }
         }
         const probe: u62 = if (model.items.len > 0 and rand.boolean())
             model.items[rand.uintLessThan(usize, model.items.len)].pn +| rand.uintLessThan(u62, 3) -| 1
@@ -72,7 +80,43 @@ fn tableTrace(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
 }
 
 test "sent-packet table against a list" {
-    for (0..20) |seed| try tableTrace(testing.allocator, seed, 1500);
+    for (0..20) |seed| try tableTrace(testing.allocator, seed, 1500, false);
+}
+
+test "sent-packet table with snapshots: each stays with its entry while the ring wraps, grows and shrinks" {
+    for (0..20) |seed| try tableTrace(testing.allocator, seed, 1500, true);
+}
+
+test "sent-packet table: 32 octets a packet, 72 with a snapshot, in one piece of memory" {
+    for ([_]bool{ false, true }) |sampled| {
+        var counting: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        const gpa = counting.allocator();
+        var t: Table = .empty;
+        t.sampled = sampled;
+        defer t.deinit(gpa);
+        for (0..100) |i| {
+            try t.reserve(gpa, 1);
+            t.push(entry(@intCast(i)));
+        }
+        try testing.expectEqual(@as(usize, 128), t.ring.len);
+        try testing.expectEqual(@as(usize, 128 * @as(usize, if (sampled) 72 else 32)), counting.allocated_bytes - counting.freed_bytes);
+        try testing.expectEqual(counting.allocations, counting.deallocations + 1);
+        // `deinit` keeps what kind of table it is.
+        t.deinit(gpa);
+        try testing.expectEqual(sampled, t.sampled);
+        try testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    }
+}
+
+test "sent-packet table: more places than its positions can count are refused before any memory is asked for" {
+    // The allocator refuses its first request and remembers that it was asked: a count of the
+    // allocations that succeeded would be 0 either way.
+    var refusing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var t: Table = .empty;
+    defer t.deinit(refusing.allocator());
+    try testing.expectError(error.OutOfMemory, t.reserve(refusing.allocator(), (1 << 31) + 1));
+    try testing.expect(!refusing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), t.ring.len);
 }
 
 test "sent-packet table: every allocation failing in turn" {
@@ -860,6 +904,55 @@ test "pacer: the rate is kept, in bursts of at most 10 datagrams or 64 KiB" {
     }
 }
 
+test "pacer: the rate of a controller that has one, in octets per second" {
+    const Case = struct { rate: u64, burst: u64 };
+    for ([_]Case{
+        .{ .rate = 1_500_000, .burst = 12_000 },
+        .{ .rate = 3_000, .burst = 12_000 },
+        // 1 Gbit/s: a millisecond is 125 kB, a burst one GSO send.
+        .{ .rate = 125_000_000, .burst = 65_536 },
+        // A millisecond's worth between the two bounds.
+        .{ .rate = 30_000_000, .burst = 30_000 },
+    }) |c| {
+        var p: Pacer = .init(1200);
+        p.setRate(0, c.rate, 1200);
+        // To an octet of rounding.
+        try testing.expect(p.burst() <= c.burst and p.burst() + 1 >= c.burst);
+        var waits: usize = 0;
+        var longest: u64 = 0;
+        const sent = paced(&p, 0, 10 * std.time.ns_per_s, 1200, &waits, &longest);
+        const want = c.rate * 10 + c.burst;
+        try testing.expect(sent + want / 200 + 2400 >= want and sent <= want + 1200);
+        try testing.expect(longest <= c.burst + 1200);
+    }
+
+    // The same rate as window over round trip gives it: 120,000 octets in 100 ms, a quarter faster.
+    var a: Pacer = .init(1200);
+    var b: Pacer = .init(1200);
+    a.update(0, 120_000, 100 * ms, false, 1200);
+    b.setRate(0, 1_500_000, 1200);
+    try testing.expectEqual(a.rate, b.rate);
+    try testing.expectEqual(a.capacity, b.capacity);
+
+    // No rate is none, and none is past what the bucket can count.
+    var p: Pacer = .init(1200);
+    p.setRate(0, 0, 1200);
+    try testing.expectEqual(@as(u64, 1), p.rate);
+    p.setRate(0, std.math.maxInt(u64), 1200);
+    try testing.expectEqual(@as(u64, 1 << 63), p.rate);
+    p.spend(0, 65_536);
+    try testing.expect(p.check(1, 1200) == .octets);
+
+    // What the bucket holds beyond the new size is gone, and a larger datagram makes it larger.
+    var q: Pacer = .init(1200);
+    q.setRate(0, 125_000_000, 1200);
+    q.setRate(1000 * ms, 3_000, 1200);
+    try testing.expectEqual(@as(u64, 12_000), q.burst());
+    try testing.expect(q.tokens <= q.capacity);
+    q.setRate(1000 * ms, 3_000, 1452);
+    try testing.expectEqual(@as(u64, 14_520), q.burst());
+}
+
 test "pacer: time standing still or going back gives nothing, a long pause one bucket" {
     var p: Pacer = .init(1200);
     p.update(1000, 120_000, 100 * ms, false, 1200);
@@ -926,18 +1019,18 @@ test "NewReno: slow start by octets, then one datagram per window, half at a los
     var c: congestion.Controller = .init(.new_reno, 1200);
     c.onAcked(&acked(0, 5000));
     try testing.expectEqual(@as(u64, 17_000), c.window());
-    c.onCongestion(1200);
+    c.onCongestion(0, 1200);
     try testing.expectEqual(@as(u64, 8500), c.window());
     try testing.expect(!c.inSlowStart());
     // A window's worth in small pieces adds one datagram, nothing lost to rounding.
     for (0..85) |_| c.onAcked(&acked(0, 100));
     try testing.expect(c.window() >= 8500 + 1100 and c.window() <= 8500 + 1200);
-    c.onPersistentCongestion(1200);
+    c.onPersistentCongestion(1200, 0);
     try testing.expectEqual(@as(u64, 2400), c.window());
     // Slow start up to the threshold and the rest beyond it.
     c.onAcked(&acked(0, 6100 + 8500));
     try testing.expectEqual(@as(u64, 8500 + 1200), c.window());
-    for (0..10) |_| c.onCongestion(1200);
+    for (0..10) |_| c.onCongestion(0, 1200);
     try testing.expectEqual(@as(u64, 2400), c.window());
 }
 
@@ -1086,8 +1179,8 @@ test "windows stop at 4 GiB, with every argument at its end" {
                 c.onAcked(&a);
                 try testing.expect(c.window() <= congestion.max_window);
                 peak = @max(peak, c.window());
-                if (i % 50 == 20) c.onCongestion(size);
-                if (i % 50 == 40) c.onPersistentCongestion(size);
+                if (i % 50 == 20) c.onCongestion(now, size);
+                if (i % 50 == 40) c.onPersistentCongestion(size, 0);
                 now +|= @as(u64, 1) << @intCast(i % 64);
             }
             try testing.expectEqual(congestion.max_window, peak);
@@ -1175,7 +1268,8 @@ fn expectWindowAs(want: congestion.Controller, got: congestion.Controller) !void
     try testing.expectEqual(want.window(), got.window());
     try testing.expectEqual(want.threshold(), got.threshold());
     switch (want) {
-        .new_reno => {},
+        // BBR has its tests in `congestion_bbr_test`.
+        .new_reno, .bbr => {},
         .cubic => |w| {
             const g = got.cubic;
             try testing.expectEqual(w.prior, g.prior);
@@ -1330,6 +1424,7 @@ test "undo: persistent congestion over packets that all came through is taken ba
         try testing.expectEqual(start, p.recovery_start);
         try testing.expectEqual(@as(?recovery_path.Path.Undo, null), undo);
         switch (algorithm) {
+            .bbr => unreachable,
             .new_reno => try expectWindowAs(before, p.congestion),
             .cubic => {
                 // The seconds between were no time on the curve (RFC 9438 §5.8): the stage that comes back

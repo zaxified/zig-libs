@@ -267,6 +267,48 @@ test "paths: who does not answer is asked again, and then the path before is tak
     }
 }
 
+test "paths: an idle timeout that only the slow path given up held off ends the connection with that path" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    s.idle_timeout = 1000 * ms;
+    // The client speaks from another host: three probe timeouts of a path nobody has measured to prove it.
+    try say(d, host(0), &.{.ping}, 1200);
+    const began = d.now;
+    const first = s.recovery.spaces[2].next;
+    _ = try d.send(1);
+    const last = s.recovery.spaces[2].next - 1;
+    d.lose(0);
+    try testing.expectEqual(@as(?u64, began + 3 * (999 + 25) * ms), s.validation.ends_at);
+    while (s.nextTimeout().? < began + 2000 * ms) {
+        d.now = s.nextTimeout().?;
+        s.handleTimeout(d.now);
+        _ = try d.send(1);
+        d.lose(0);
+    }
+    // Two seconds later the questions are acknowledged from there, and not answered: a round trip of two
+    // seconds, so three probe timeouts of that path are 18 s and the idle timeout of one second waits for them.
+    d.now = began + 2000 * ms;
+    try say(d, host(0), &.{.{ .ack = .{ .largest = @intCast(last), .delay = 0, .first_range = @intCast(last - first) } }}, 0);
+    try testing.expect(s.recovery.probeTimeout() > 6000 * ms);
+    try testing.expect(s.state == .confirmed and s.nextTimeout().? <= s.validation.ends_at.?);
+
+    // The proof fails and the path before is taken again, where three probe timeouts are short: the second
+    // of silence is over by then, and the connection with it, in the same call.
+    for (0..20) |_| {
+        if (s.validation.ends_at == null) break;
+        d.now = @max(d.now, s.nextTimeout().?);
+        s.handleTimeout(d.now);
+        _ = try d.send(1);
+        d.lose(0);
+    }
+    try testing.expectEqual(began + 3 * (999 + 25) * ms, d.now);
+    try testing.expectEqual(@as(u64, 1), s.stats.paths_failed);
+    try testing.expect(s.isOver() and s.closed == .idle_timeout);
+    if (s.nextTimeout()) |t| try testing.expect(t > d.now);
+}
+
 test "paths: what went to an address that is given up goes to the one before at once" {
     for ([_]Address{ port(1), host(0) }) |a| {
         var b: Bench = try .connected(plain, null);

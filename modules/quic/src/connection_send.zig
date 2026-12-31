@@ -223,6 +223,8 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
     if (c.path.asked != asked) paths.challenged(c, b.pos);
     // RFC 9001 §4.9.1.
     if (handshake_sent and c.side == .client) c.discard(.initial);
+    // BBR measures how fast data is delivered, and has to know when that was all there was.
+    if (c.config.algorithm == .bbr and !hasData(c, .initial) and !hasData(c, .handshake) and !hasData(c, .application)) c.recovery.outOfData(c.now);
     return b.pos;
 }
 

@@ -98,9 +98,12 @@ test {
     _ = @import("recovery_path.zig");
     _ = @import("sent_packets.zig");
     _ = @import("congestion_cubic.zig");
+    _ = @import("congestion_bbr.zig");
+    _ = @import("delivery_rate.zig");
     _ = @import("pacer.zig");
     _ = @import("recovery_parts_test.zig");
     _ = @import("recovery_test.zig");
+    _ = @import("recovery_bbr_test.zig");
     _ = @import("recovery_oracle_test.zig");
     _ = @import("congestion_vectors_test.zig");
     _ = @import("recovery_net_test.zig");

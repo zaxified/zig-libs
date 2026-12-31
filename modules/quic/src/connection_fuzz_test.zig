@@ -207,7 +207,7 @@ const Run = struct {
             while (at < t.len) : (at += t.segment_size) {
                 const bytes = try d.gpa.dupe(u8, d.out[at..@min(t.len, at + t.segment_size)]);
                 errdefer d.gpa.free(bytes);
-                trace("{d} ms: {d} sends {d} octets, first {x}", .{ d.now / ms, from, bytes.len, bytes[0] });
+                trace("{d} ms: {d} sends {d} octets, first {x}, to {f}", .{ d.now / ms, from, bytes.len, bytes[0], t.remote });
                 try d.queue[from ^ 1].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn, .outside = if (from == 0) d.outside else t.remote });
             }
             if (from == 1) {
@@ -215,7 +215,7 @@ const Run = struct {
                 r.settled = r.settled or c.state == .confirmed;
                 if (!a.read) a.out += t.len + r.headers(&t.remote) * (std.math.divCeil(usize, t.len, t.segment_size) catch unreachable);
                 if (a.out > r.factor * a.in) {
-                    std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
+                    std.debug.print("{f}: {d} octets in, {d} out; the server is at {f} ({s}) and counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.remote, if (c.path.validated) "proved" else "not proved", c.path.received, c.path.sent, c.state });
                     return error.Amplification;
                 }
             }
@@ -227,7 +227,7 @@ const Run = struct {
     /// `outside`: the address of the client on it.
     fn arrive(r: *Run, to: u1, bytes: []u8, outside: Address, ecn: quic.Ecn) !void {
         if (to == 1) (try r.account(&outside)).in += bytes.len + r.headers(&outside);
-        trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
+        trace("{d} ms: {d} gets {d} octets, first {x}, with the client at {f}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0], outside });
         const e = &r.d.ends[to];
         // What was sent to the address of the path to return to comes in there.
         const own = if (to == 0 and r.former(&outside)) outside else e.c.path.local;
@@ -258,7 +258,7 @@ const Run = struct {
         defer d.gpa.free(x.bytes);
         if (to == 0 and !x.outside.eql(&d.outside) and !r.former(&x.outside)) return mark(.stray);
         const c = r.end(0);
-        const question = c.path.answer;
+        const question = r.questions();
         const packets = c.stats.packets_received;
         defer if (to == 0) r.hears(&x.outside, question, packets);
         if (x.bytes.len > r.width) return mark(.too_wide);
@@ -298,12 +298,25 @@ const Run = struct {
     }
 
     /// The client got a datagram that the server had sent to `there`. Before it owed an answer to `question`.
-    fn hears(r: *Run, there: *const Address, question: ?[8]u8, packets: u64) void {
+    fn hears(r: *Run, there: *const Address, question: [2]?[8]u8, packets: u64) void {
         const a = r.account(there) catch return;
         const c = r.end(0);
         if (c.stats.packets_received != packets and !r.settled) a.read = true;
-        const new = c.path.answer orelse return;
-        if (question == null or !std.mem.eql(u8, &new, &question.?)) a.read = true;
+        for (r.questions(), question) |now, before| {
+            const new = now orelse continue;
+            if (before == null or !std.mem.eql(u8, &new, &before.?)) a.read = true;
+        }
+    }
+
+    /// The questions that the client owes an answer to: on the path in use, and on the one it would return
+    /// to, where a datagram sent to that path's address comes in (`arrive`).
+    fn questions(r: *Run) [2]?[8]u8 {
+        const c = r.end(0);
+        var out: [2]?[8]u8 = .{ c.path.answer, null };
+        if (c.side_paths) |s| if (s.fallback) |i| if (s.slots[i]) |*p| {
+            out[1] = p.answer;
+        };
+        return out;
     }
 
     fn anywhere(r: *Run, src: anytype) Address {
@@ -788,7 +801,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             .handshake_timeout_ms = 10_000,
             .key_update_after = if (src.index(4) == 0) 1 + src.index(20) else 1 << 20,
             .glitch_burst = if (src.index(4) == 0) 5 else 10_000,
-            .algorithm = if (src.value(bool)) .cubic else .new_reno,
+            .algorithm = ([_]@import("congestion.zig").Algorithm{ .new_reno, .cubic, .bbr })[src.index(3)],
             .max_datagram = ([_]u16{ 1200, 1452, 1472, 1900 })[src.index(4)],
             .datagrams = .{
                 .max_frame_size = ([_]u16{ 0, 100, 1300, 65535 })[src.index(4)],

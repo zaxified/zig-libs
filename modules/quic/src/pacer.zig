@@ -41,6 +41,20 @@ pub const Pacer = struct {
         // window <= 4 GiB (congestion.max_window), so this stays under 2^63.
         const gained = if (slow_start) window * 2 else window + window / 4;
         p.rate = @max(1, (gained << rate_bits) / @max(1, smoothed_rtt));
+        p.resize(max_datagram);
+    }
+
+    /// The rate of a controller that has one of its own, in octets per second; the bucket as with
+    /// `update`.
+    pub fn setRate(p: *Pacer, now: Instant, octets_per_second: u64, max_datagram: u16) void {
+        p.fill(now);
+        const scaled = std.math.mulWide(u64, octets_per_second, 1 << rate_bits) / std.time.ns_per_s;
+        // No more than `update` can make: 8 GiB per nanosecond.
+        p.rate = @intCast(@max(1, @min(scaled, 1 << 63)));
+        p.resize(max_datagram);
+    }
+
+    fn resize(p: *Pacer, max_datagram: u16) void {
         const least = @as(u64, burst_datagrams) * max_datagram;
         const octets: u64 = @max(least, @min(p.batch(), max_burst));
         p.capacity = octets << token_bits;
