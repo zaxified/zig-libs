@@ -101,6 +101,18 @@ test "bbr: an acknowledgement brings the model what was delivered, the round tri
     _ = try s.send(.application, .{});
     try testing.expect(m.window_limited);
     try testing.expect(s.r.mayTransmit(s.now) == .congested);
+    // Nothing acknowledged: no rate, and no quantum to go with one (nor without a model, nor for CUBIC).
+    try testing.expectEqual(@as(?u64, null), s.r.path().congestion.pacingRate());
+    try testing.expectEqual(@as(?u64, null), s.r.path().congestion.sendQuantum());
+    var fresh = subject(false);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(?u64, null), fresh.r.path().congestion.sendQuantum());
+    var cubic: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .cubic });
+    defer cubic.deinit();
+    try cubic.sendMany(.application, 2);
+    cubic.now += 50 * ms;
+    _ = try cubic.ackOne(.application, 0, 1);
+    try testing.expectEqual(@as(?u64, null), cubic.r.path().congestion.sendQuantum());
 
     s.now += 50 * ms;
     const out = try s.ackOne(.application, 0, 9);
@@ -118,8 +130,13 @@ test "bbr: an acknowledgement brings the model what was delivered, the round tri
     // found full the rate only rises.
     try testing.expectEqual(@as(?u64, 664_800), s.r.path().congestion.pacingRate());
     var want: Pacer = .init(1200);
-    want.setRate(s.now, 664_800, 1200);
+    want.setRate(s.now, 664_800, 2400, 1200);
     try testing.expectEqual(want.rate, s.r.path().pacer.rate);
+    // The model's send quantum goes to the pacer with the rate: a millisecond of that rate is less
+    // than two datagrams, so two. 20 ms of it are more than ten datagrams: the bucket stays at ten.
+    try testing.expectEqual(@as(u64, 2400), m.send_quantum);
+    try testing.expectEqual(@as(?u64, 2400), s.r.path().congestion.sendQuantum());
+    try testing.expectEqual(@as(u64, 12_000), s.r.path().pacer.burst());
 }
 
 test "bbr: a sender out of data is told to the model only when neither window nor pacer holds it" {
@@ -169,18 +186,22 @@ test "bbr: the first packet after a pause of a sender that had run out of data i
     const m = modelOf(&s);
     m.state = .probe_bw_down;
     m.full_bw_reached = true;
-    m.bw = 1_000_000;
-    m.pacing_rate = 891_000;
+    m.bw = 100_000;
+    m.pacing_rate = 89_100;
     s.r.outOfData(s.now);
     try testing.expect(m.sampler.app_limited != 0);
 
     s.now += 500 * ms;
     _ = try s.send(.application, .{});
     try testing.expect(m.idle_restart);
-    try testing.expectEqual(@as(?u64, 990_000), s.r.path().congestion.pacingRate());
+    try testing.expectEqual(@as(?u64, 99_000), s.r.path().congestion.pacingRate());
     var want: Pacer = .init(1200);
-    want.setRate(s.now, 990_000, 1200);
+    want.setRate(s.now, 99_000, 2400, 1200);
     try testing.expectEqual(want.rate, s.r.path().pacer.rate);
+    // 20 ms of 0.8 Mbit/s are less than the model's send quantum of two datagrams: the pause filled a
+    // bucket of those two, not of ten.
+    try testing.expectEqual(@as(?u64, 2400), s.r.path().congestion.sendQuantum());
+    try testing.expectEqual(@as(u64, 2400), s.r.path().pacer.burst());
 }
 
 test "bbr: of the packets one frame acknowledges, the one sent last gives the round trip and the sample" {

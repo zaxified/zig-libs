@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3854/4014, 160 eq) · src 9e297ded3cf24bbb
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3872/4032, 160 eq) · src e4a09947a5fb77c6
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -438,7 +438,7 @@ flight, 256 octets at least; with BBR 72 octets per packet and the model of 512.
 | CUBIC C, beta | 0.4, 0.7 | RFC 9438 §5 |
 | HyStart++ | 4 to 16 ms, 8 samples, growth / 4, 5 rounds | RFC 9406 §4.3 |
 | pacing gain | 2 in slow start, 1.25 after | ngtcp2, Linux; RFC 9002 §7.7 asks for "small" |
-| pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB | our choice: one GSO batch |
+| pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB; under BBR the 10 only as far as 20 ms of the rate | our choice: one GSO batch; the 20 ms measured (→ *BBR*, at low rates) |
 | ECN test | 10 packets or 3 probe timeouts | RFC 9000 appendix A.4 |
 | largest window | 4 GiB | ours: every product fits 64 bits |
 
@@ -598,8 +598,10 @@ written here:
   delivered and when, at the moment it left) lie behind the entries of `SentPackets` in the same allocation, and
   only when the controller samples (`sampled`).
 - **The pacing rate is the controller's** (`Controller.pacingRate` → `Pacer.setRate`) instead of window / round
-  trip. The bucket stays this module's (what a millisecond brings, ten datagrams at least and 64 KiB at most), not
-  BBR's send quantum.
+  trip. The bucket is this module's ten datagrams as far as they are no more than 20 ms of that rate
+  (`pacer.burst_ms`), and BBR's send quantum (`Controller.sendQuantum`: a millisecond of the rate, two datagrams at
+  least, 64 KiB at most) where that is more: from 4.8 Mbit/s up what the other controllers have, 20 ms of the link
+  below, two datagrams from 1 Mbit/s down (→ *At low rates* below).
 - **Out of data.** A rate measured while the application had nothing to send says nothing about the path.
   `connection_send.datagram` calls `Recovery.outOfData` when no level has anything left, and the sampler marks the
   samples up to the packets in flight as limited by the application; only when neither the window nor the pacer
@@ -628,12 +630,41 @@ On the simulated bottleneck (10 Mbit/s, 40 ms, 30 s; share of the link, mean que
 | one product, 0.1 % random loss | 96 % | 92 % |
 | one product, 1 % random loss | 82 % | 27 % |
 | one product, 2 % random loss | 54 % | 19 % |
-| one product, 5 % random loss | 30 % | 10 % |
+| one product, 5 % random loss | 33 % | 10 % |
 
-Two BBR flows share 49 to 50 % each, also when one comes 10 s later (48 to 50 %). Beside CUBIC at a queue of one
-product BBR takes 65 to 70 %, whichever came first; at ten products 52 to 56 %; at a quarter 53 to 63 %. That
+Two BBR flows share 46 to 53 % each, 43 to 55 % when one comes 10 s later (within a point of each other until
+2026-12-31: each has about 5 Mbit/s, where the bucket is now just under ten datagrams). Beside CUBIC at a queue of
+one product BBR takes 69 to 71 %, whichever came first; at ten products 43 to 56 %; at a quarter 52 to 63 %. That
 and the drops at a short queue (Startup overflows it before the model knows the rate) are why it is not the
 default.
+
+**At low rates** (2026-12-31). Ten datagrams at once are a tenth of a second of a link of 1 Mbit/s, and the bucket
+is full whenever the application paused: each of its bursts then arrives at the bottleneck as ten packets back to
+back. On the simulated link at 1 Mbit/s and 40 ms (a bandwidth delay product of four packets), after ten seconds of
+bulk data in which the model finds the rate, 20 packets a second for 20 seconds; of those 400 packets, mean of six
+seeds, and beside it what the same bucket does at 10 Mbit/s (the table above, six seeds):
+
+| Bucket under BBR | 1 Mbit/s: dropped at a queue of 4 | longest queue of 42 | 10 Mbit/s: dropped at a queue of one product, of a quarter | share of the link at 1, 2, 5 % loss |
+|---|--:|--:|--:|--:|
+| ten datagrams (until 2026-12-31) | 78 | 13 | 15, 218 | 85, 59, 28 % |
+| BBR's send quantum alone | 7 | 6 | 47, 261 | 79, 50, 24 % |
+| ten datagrams, 10 ms of the rate at most | 7 | 6 | 37, 231 | 83, 56, 25 % |
+| **ten datagrams, 20 ms of the rate at most** | 6 | 6 | 15, 218 | 85, 60, 28 % |
+
+The quantum alone is what the BBR draft lets leave at once, and here it costs where loss is not congestion (our
+reading, not measured apart: a sender that the window held back sends what it missed only at the pacing rate, the
+samples of the delivery rate fall, and the model with them). Beside CUBIC it also took 70 to 74 % at a queue of one
+product (65 to 70 % with ten datagrams) and 64 to 77 % at a quarter (53 to 63 %): with CUBIC's bucket made as small
+for the measurement the shares were 69 to 71 % and 55 to 59 %, so it is CUBIC's own bursts of ten that overflow the
+queue. The bound of 20 ms leaves every figure at 10 Mbit/s where it was and keeps the gain at 1 Mbit/s. CUBIC on
+the slow link, with its ten datagrams: 23 of the 400 dropped, and the queue of 42 full (→ backlog).
+
+Over netem's links (`quicio`'s SPEC, *Over a link*; BBR to our receiver, one or two transfers each) the bound costs
+nothing and, in one bulk transfer, gains nothing either: 1 Mbit/s 5.44 and 5.45 s (5.44 and 5.45 with ten
+datagrams), 10 Mbit/s 4.44 and 4.45 s (4.44), a queue of 30 4.46 s with 103 drops (4.46, 113 to 114), 100 Mbit/s
+3.50 s (3.49 to 3.50). The smoothed round trip at the end of the slow transfer was 202 and 212 ms (192 and 173;
+with the send quantum alone 158 and 144), two transfers each, so no more than a hint. A sender with data all the
+time seldom lets the bucket fill; what the bound is for is the one that pauses.
 
 `congestion_bbr_vectors_test` holds the model against ngtcp2 on seven scripted links (steady, a short queue, a
 rate that falls, one that rises, a pause of the application, drops, marks; `tools/ngtcp2-bbr` writes
@@ -1919,6 +1950,11 @@ is allocated; without a cache `initInto` says no as well, after an allocation th
 3 killed, 1 equivalent, 0 open. Equivalent: the look at a connection that is over, left out; `fail`, which follows,
 asks the same first and returns.
 
+**Mutation 2026-12-31, delta of the pacer's bucket under a controller with a rate (18 mutants, ReleaseSafe: 13 of
+`pacer.zig`, 3 of `congestion_bbr.zig`, 1 each of `congestion.zig` and `recovery_path.zig`; the tests named pacer,
+bbr and bottleneck for each):** 18 killed, 0 open, by the tests as they were written with the change (three of them
+by a panic: the bucket of `update` under one datagram, and a quantum that is null beside a rate).
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -2127,12 +2163,20 @@ not change.
   reduction of its own by RFC 9002 B.8 and ends the slow start that had just begun; treating such a packet as
   part of the collapse would cure both.
 - **BBR** — done 2026-12-30 (→ *BBR*), not the default. What is left, none of it begun: (a) it was measured on
-  simulated links only; no run against a real network or beside another stack's BBR. (b) Beside CUBIC at a queue
-  of one bandwidth delay product it takes 65 to 70 % of the link, and its Startup drops 219 packets in 30 s at a
+  simulated links and on netem's (`quicio`'s SPEC, *Over a link*); no run over a real network or beside another
+  stack's BBR. (b) Beside CUBIC at a queue
+  of one bandwidth delay product it takes 69 to 71 % of the link, and its Startup drops 219 packets in 30 s at a
   queue of a quarter (CUBIC 41); both are BBR version 3 as ngtcp2 has it, and a change would leave the oracle.
-  (c) The pacer's bucket is ten datagrams at least, however low the rate; BBR's send quantum (smaller at low rates) is not
-  used. (d) CE marks are a bound of 70 % once per round trip, as in ngtcp2; the reaction to the share of marked
+  (c) CE marks are a bound of 70 % once per round trip, as in ngtcp2; the reaction to the share of marked
   packets (DCTCP style, for L4S) is not there.
+- **The bucket of CUBIC and NewReno on a slow path** — still ten datagrams at least, however low the rate (BBR's is
+  bound to 20 ms of it since 2026-12-31, → *BBR*, at low rates): on the simulated link of 1 Mbit/s the bursts of an
+  application lose 23 of 400 packets at a queue of one bandwidth delay product and fill a queue of ten. Tried
+  2026-12-31 and taken back: two datagrams once the path has a round trip (`update` told so). Nine tests of the
+  suite went red, which is the work: the window's growth against the RFC 9002 oracle, three of the MTU search, the
+  endpoint's ceiling and its fuzz reach, CUBIC's times and two of the bottleneck. A window-based sender has no
+  rate of the link, only window over round trip, which in slow start is twice what the path carries; the bound
+  wants that settled first (20 ms of window / round trip without the gain is the candidate). Size M.
 - **ACK_FREQUENCY** (draft 14) — done 2026-12-30, and the delay, §6.1, §7 and §8.4 on 2026-12-31 (→ *How often
   packets are acknowledged*). What is left, none of it begun: (a) what an ACK frame's 32 ranges cannot name is
   guarded for packets that come in order (an ACK after 15 that began a range); with reordering on top of gaps a

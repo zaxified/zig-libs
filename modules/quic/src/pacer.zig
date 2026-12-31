@@ -4,9 +4,10 @@
 //! octets. It fills at a multiple of window / smoothed RTT and holds what one batch may take.
 //!
 //! The bucket holds one millisecond's worth, at least 10 datagrams (the initial window of §7.2) and
-//! at most 64 KiB (one GSO send). A sender that found it empty is told to come back when a
-//! millisecond's worth is there, at least one datagram: at speed it sends in batches, not packet by
-//! packet.
+//! at most 64 KiB (one GSO send). Under a controller with a rate of its own the ten datagrams shrink
+//! on a slow path (`setRate`): at once they are a tenth of a second of a link of 1 Mbit/s. A sender that
+//! found the bucket empty is told to come back when a millisecond's worth is there, at least one
+//! datagram: at speed it sends in batches, not packet by packet.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -14,6 +15,9 @@ const Instant = types.Instant;
 
 pub const burst_datagrams = 10;
 pub const max_burst = 64 * 1024;
+/// With a controller's own rate: the ten datagrams only as far as they are no more than so many
+/// milliseconds of that rate.
+pub const burst_ms = 20;
 /// How much is sent in one go when there is enough speed for it.
 const batch_ns = std.time.ns_per_ms;
 
@@ -41,22 +45,25 @@ pub const Pacer = struct {
         // window <= 4 GiB (congestion.max_window), so this stays under 2^63.
         const gained = if (slow_start) window * 2 else window + window / 4;
         p.rate = @max(1, (gained << rate_bits) / @max(1, smoothed_rtt));
-        p.resize(max_datagram);
+        const least = @as(u64, burst_datagrams) * max_datagram;
+        const octets: u64 = @max(least, @min(p.batch(), max_burst));
+        p.capacity = octets << token_bits;
+        p.tokens = @min(p.tokens, p.capacity);
     }
 
-    /// The rate of a controller that has one of its own, in octets per second; the bucket as with
-    /// `update`.
-    pub fn setRate(p: *Pacer, now: Instant, octets_per_second: u64, max_datagram: u16) void {
+    /// The rate of a controller that has one of its own, in octets per second, and what that
+    /// controller lets leave at once (`quantum`, octets). The bucket holds `update`'s ten datagrams
+    /// as far as they are no more than `burst_ms` of the rate, the quantum where that is less, one
+    /// datagram at least and 64 KiB at most. From 4.8 Mbit/s up (datagrams of 1200) that is what
+    /// `update` gives; below it a burst stays a short piece of the link's time.
+    pub fn setRate(p: *Pacer, now: Instant, octets_per_second: u64, quantum: u64, max_datagram: u16) void {
         p.fill(now);
         const scaled = std.math.mulWide(u64, octets_per_second, 1 << rate_bits) / std.time.ns_per_s;
         // No more than `update` can make: 8 GiB per nanosecond.
         p.rate = @intCast(@max(1, @min(scaled, 1 << 63)));
-        p.resize(max_datagram);
-    }
-
-    fn resize(p: *Pacer, max_datagram: u16) void {
-        const least = @as(u64, burst_datagrams) * max_datagram;
-        const octets: u64 = @max(least, @min(p.batch(), max_burst));
+        const ten = @as(u64, burst_datagrams) * max_datagram;
+        const spell = @min(ten, octets_per_second / (std.time.ms_per_s / burst_ms));
+        const octets: u64 = @max(max_datagram, @min(@max(quantum, spell), max_burst));
         p.capacity = octets << token_bits;
         p.tokens = @min(p.tokens, p.capacity);
     }

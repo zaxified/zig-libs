@@ -157,6 +157,15 @@ pub const Controller = union(Algorithm) {
         };
     }
 
+    /// What a controller with a rate of its own lets leave at once, in octets (BBR's send quantum).
+    /// Null exactly where `pacingRate` is.
+    pub fn sendQuantum(c: *const Controller) ?u64 {
+        return switch (c.*) {
+            .bbr => |*x| x.sendQuantum(),
+            else => null,
+        };
+    }
+
     /// Octets per second that the path was seen to deliver, from a controller that measures it; null
     /// from the others, and before anything was acknowledged.
     pub fn deliveryRate(c: *const Controller) ?u64 {
