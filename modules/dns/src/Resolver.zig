@@ -70,10 +70,18 @@ const tlsclient = if (dot_enabled) @import("tlsclient") else void;
 /// under `-Dprofile=small`. Without it the `quic` module is not in the binary
 /// at all and a `Resolver` with `Options.transport = .quic` refuses every
 /// query with `error.NoDoqSupport` rather than fall back to plain DNS.
-pub const doq_enabled: bool = zl_options.dns_doq orelse switch (zl_options.profile) {
+///
+/// `quic` is a 64-bit module (`meta.targets` of `quic`): on a 32-bit target
+/// DoQ is off whatever the profile says, and `-Ddns-doq=true` there is a
+/// compile error and not a silent no.
+pub const doq_enabled: bool = if (zl_options.dns_doq) |asked| blk: {
+    if (asked and !quic_fits) @compileError("-Ddns-doq=true: DNS over QUIC needs the quic module, which is 64-bit only");
+    break :blk asked;
+} else quic_fits and switch (zl_options.profile) {
     .default => true,
     .small => false,
 };
+const quic_fits = @bitSizeOf(usize) >= 64;
 const doq = if (doq_enabled) @import("doq.zig") else void;
 /// Either transport that verifies a certificate chain by itself.
 const ca_enabled = dot_enabled or doq_enabled;
@@ -6618,7 +6626,8 @@ test "doq_resumption: sessions are kept only for strict transport .quic without 
     try testing.expectEqual(doq_enabled, r.resumesDoq());
     try testing.expectEqual(doq_enabled, r.needsState());
     try r.ensureState();
-    try testing.expectEqual(doq_enabled, r.state != null and r.state.?.doq_sessions != null);
+    // `doq_sessions` is `void` in a build without DoQ: the comparison must not be analyzed there.
+    try testing.expectEqual(doq_enabled, doq_enabled and r.state != null and r.state.?.doq_sessions != null);
 
     for ([_]Transport{ .auto, .tcp, .tls }) |transport| {
         r.options.transport = transport;
@@ -6639,7 +6648,8 @@ test "doq_resumption: sessions are kept only for strict transport .quic without 
     var other = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .transport = .quic, .dot_reuse = true });
     defer other.deinit();
     try other.ensureState();
-    try testing.expect(other.state != null);
+    // Without DoQ in the build `.quic` verifies no chain, so nothing asks for state at all.
+    try testing.expectEqual(doq_enabled, other.state != null);
     if (doq_enabled) try testing.expect(other.state.?.doq_sessions == null);
 }
 
