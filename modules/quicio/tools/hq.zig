@@ -17,6 +17,16 @@ const Connection = quic.Connection;
 pub const alpn = "hq-interop";
 pub const File = struct { name: []const u8, bytes: []const u8 };
 
+/// The octets of a file, from its name: `size` or `size-k`, where k tells files of the same size apart.
+pub fn content(arena: Allocator, name: []const u8) ![]u8 {
+    const cut = std.mem.findScalar(u8, name, '-') orelse name.len;
+    const size = try std.fmt.parseInt(usize, name[0..cut], 10);
+    const k: usize = if (cut == name.len) 0 else try std.fmt.parseInt(usize, name[cut + 1 ..], 10);
+    const b = try arena.alloc(u8, size);
+    for (b, 0..) |*x, i| x.* = @truncate((i +% k) *% 31 +% (i >> 8) *% 7);
+    return b;
+}
+
 /// Whether a key update has happened that can only be ours: quic-go begins one by itself, but after 100
 /// packets, ngtcp2 none unless it is asked. So who is to show an update sends little until it is there.
 fn ownUpdate(c: *const Connection) bool {
@@ -81,6 +91,7 @@ pub const Server = struct {
     /// Change our key once in every connection, before much is sent.
     update: bool,
     retry: bool,
+    closed: ?*const fn (c: *const Connection) void,
     csprng: std.Random.DefaultCsprng,
     stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
     tickets: tlsserver.Tickets,
@@ -98,6 +109,8 @@ pub const Server = struct {
         update: bool = false,
         retry: bool = false,
         chacha20: bool = false,
+        /// Called on the worker's thread with each connection that has ended.
+        closed: ?*const fn (c: *const Connection) void = null,
     };
 
     /// In place.
@@ -110,6 +123,7 @@ pub const Server = struct {
             .tally = s.tally,
             .update = s.update,
             .retry = s.retry,
+            .closed = s.closed,
             .csprng = .init(seed),
             .stek = .{ .ring = &s.shared.ring },
             .tickets = undefined,
@@ -186,6 +200,7 @@ pub const Server = struct {
             .stop_sending => |x| a.forget(s, x.id),
             .closed => {
                 _ = a.tally.updates.fetchAdd(c.stats.key_updates, .monotonic);
+                if (a.closed) |f| f(c);
                 return .done;
             },
             else => {},

@@ -2,11 +2,13 @@
 
 // quic-go as the other end of `tools/interop.zig`: HTTP/0.9 over QUIC, on loopback addresses.
 //
-//	hqgo -listen 127.0.0.1:0 -www DIR -key FILE -cert FILE [-retry] [-v2]
+//	hqgo -listen 127.0.0.1:0 -www DIR -key FILE -cert FILE [-retry] [-v2] [-any]
 //	hqgo -connect 127.0.0.1:PORT -out DIR [-connections N] [-resume] [-early] [-v2] NAME...
 //
 // A server prints "port N" and ends when its input does. A client prints a line for each connection:
-// "resumed B early B version N". With -connections the names are divided among them.
+// "resumed B early B version N". With -connections the names are divided among them. With -any the
+// server's address need not be a loopback address: whoever says so has made a network namespace for
+// it (`tools/link.zig`).
 package main
 
 import (
@@ -79,6 +81,7 @@ func main() {
 	resume := flag.Bool("resume", false, "")
 	early := flag.Bool("early", false, "")
 	connections := flag.Int("connections", 1, "")
+	anyAddress := flag.Bool("any", false, "")
 	flag.Parse()
 
 	conf := &quic.Config{Allow0RTT: true, MaxIdleTimeout: 10 * time.Second, Versions: []quic.Version{quic.Version1}}
@@ -93,7 +96,7 @@ func main() {
 		t.Certificates = []tls.Certificate{pair}
 		a, err := net.ResolveUDPAddr("udp", *listen)
 		must(err)
-		if !a.IP.IsLoopback() {
+		if !a.IP.IsLoopback() && !*anyAddress {
 			must(fmt.Errorf("%s is not a loopback address", *listen))
 		}
 		u, err := net.ListenUDP("udp", a)
