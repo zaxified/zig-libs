@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **NO CONSUMER-VISIBLE CHANGE:** the constant-time table's `transport` row counts 1 in-file context,
+  not 6: `chachapoly` compares the tag in one function of its own since 2026-12-30, so memcheck reports that one
+  verdict (the AEAD tag outcome) once. Found by the full CI; re-measured with `scripts/checks/ctgrind.sh --check noise`.
+  That holds for a CPU with AVX2. At `-Dcpu=x86_64` the scalar opening still reports the verdict in 6 contexts, and
+  the table has a row of its own for that CPU (the next full CI found it; `CTGRIND_CPU=x86_64 … --check noise`).
 - **2026-12-25** — Fix: the stack sizes that the clearings of a handshake are made of were too small for std's
   X25519 and ChaCha20-Poly1305 in ReleaseSmall (2616 and 1968 octets reached, 2048 and 1024 assumed). The
   clearing as a whole still covered them; no key was found on the stack. Other builds are unchanged.

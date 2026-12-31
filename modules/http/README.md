@@ -653,7 +653,9 @@ hook.
   over HTTP/1.1 (`Server.Upgraded`) with `Options.tls`, read by one thread and written by another, is safe, but its reads
   do wait for a write that waits, unless the handler calls `Upgraded.share()` before it starts the second thread:
   `const up = req.upgraded(rw).?; try up.share();`. It costs a copy of what is written, so a tunnel of one thread
-  leaves it out.
+  leaves it out. An upgraded connection has no timeouts left, the write stall included: a handler that only carries
+  octets and has no ping of its own calls `up.setWriteTimeout(ms)`, or a client that stops reading holds it for as
+  long as it keeps the connection.
 - **Concurrent handlers on OS threads (`h2_dispatcher` without `io`) park
   while they wait** for credit or for request body, and give up after
   `Dispatcher.stall_timeout_ms` (60 s, nginx's `send_timeout` /

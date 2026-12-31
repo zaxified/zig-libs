@@ -1478,7 +1478,13 @@ mqtt	ReleaseFast	pwverify	1	0	07f32497895975e3	bcc95d04fa79c847
 # hs reads 7 (6 ladder + 1 verdict), not 8 -- the same attribution, not a new or lost class.
 noise	ReleaseFast	hs	1	7	a53ccf14aa6b2247	95912b58e70d0846
 noise	ReleaseFast	hfs	1	12	a53ccf14aa6b2247	ef725c1b0cd5a7fc
-noise	ReleaseFast	transport	1	6	6bd40b54d088583f	b4443cf65f6c3849
+noise	ReleaseFast	transport	1	1	6bd40b54d088583f	b4443cf65f6c3849
+# cpu=x86_64 (S, 2026-12-31): 6, as before chachapoly's opening became one function. Without AVX2 the opening is
+# the scalar `openImpl`, and all six are its one verdict on the tag (chachapoly root.zig:1256, `timing_safe.eql`'s
+# outcome): the compiler keeps three copies of that branch, and the harness opens at two places
+# (ctgrind_harness.zig:203 and :205). Read by `CTGRIND_CPU=x86_64 ctgrind.sh --stacks noise`; hs 7 and hfs 12 are
+# the same on both CPUs.
+noise	ReleaseFast	transport	1	6	6bd40b54d088583f	b4443cf65f6c3849	cpu=x86_64
 # tlsclient (2026-10-10) — kex: Client.initInto on a canned ServerHello with
 # the key-share secrets (entropy[64..240]) tainted; cv: signCertificateVerify
 # with the client key tainted (P-256, P-384, Ed25519). No context is a branch
