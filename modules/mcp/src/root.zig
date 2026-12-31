@@ -4319,6 +4319,13 @@ pub const Server = struct {
         }
     }
 
+    /// Whether `max_peers` peers are remembered, so that an `initialize` from
+    /// one more would be refused. A transport that owns sessions asks before
+    /// it makes one, and ends an idle session (`forgetPeer`) to make room.
+    pub fn peersFull(self: *const Server) bool {
+        return self.peers.items.len >= self.max_peers;
+    }
+
     /// This peer's mutable slot, created on demand. The returned pointer is
     /// invalidated by the next `peerSlot`, so write through it immediately.
     fn peerSlot(self: *Server, peer: u64) error{ OutOfMemory, TooManyPeers }!*PeerState {

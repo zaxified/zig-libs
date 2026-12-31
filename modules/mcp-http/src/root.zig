@@ -321,11 +321,22 @@ pub const Sessions = struct {
 
     /// Create a session; returns its id and peer handle (see `Created`).
     fn create(self: *Sessions) error{ OutOfMemory, TooManySessions }!Created {
+        return self.createFor(false);
+    }
+
+    /// `create`, with `make_room` set when the `mcp.Server` has no place for
+    /// another peer (`mcp.Server.peersFull`): the new session then needs an
+    /// idle one to go, as it does when this table is full. Without it a
+    /// server whose `max_peers` (4096) is below `max_sessions` (10,000)
+    /// refused every `initialize` for good once that many sessions had been
+    /// abandoned: this table never filled, so nothing was ever evicted.
+    fn createFor(self: *Sessions, make_room: bool) error{ OutOfMemory, TooManySessions }!Created {
         lockSpin(&self.lock);
         defer self.lock.unlock();
+        const full = make_room or self.map.count() >= self.max_sessions;
         // A full table refuses before any work (no id, no allocation); the
         // eviction itself happens only after every allocation below succeeded.
-        if (self.map.count() >= self.max_sessions and !self.canEvictIdle())
+        if (full and !self.canEvictIdle())
             return error.TooManySessions;
         self.seq += 1;
         // ⚠ 128 bits from the CSPRNG, and it has to be: possession of this id
@@ -369,7 +380,7 @@ pub const Sessions = struct {
         // freeing a session whose peer handle nobody would then see, so
         // `forgetPeer` would never run for it (2026-11-25 no-panic sweep).
         var evicted: ?u64 = null;
-        if (self.map.count() >= self.max_sessions) {
+        if (full) {
             // A full table used to be permanent: nothing but an explicit
             // DELETE ever freed a session, so `max_sessions` abandoned
             // `initialize`s locked every later client out forever. The cap
@@ -1420,7 +1431,13 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
     var minted_stream = false; // the same on the SSE path (the id is already announced)
     if (t.sessions) |sessions| {
         if (isInitialize(t.gpa, body)) {
-            const created = sessions.create() catch |err| switch (err) {
+            // The server's peer table is the second bound on sessions: when
+            // it is full, an idle session has to go, or this one is refused
+            // here with a 429 and not later with a JSON-RPC error.
+            t.lock.acquire();
+            const peers_full = t.server.peersFull();
+            t.lock.release();
+            const created = sessions.createFor(peers_full) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.TooManySessions => {
                     ctx.res.setStatus(429);
@@ -4923,6 +4940,45 @@ test "an evicted session takes its server-side handshake state with it" {
         try testing.expect(std.mem.find(u8, res, "\"error\"") == null);
         try testing.expectEqual(@as(usize, 1), server.peers.items.len);
     }
+}
+
+test "a full peer table of the server evicts an idle session, as a full session table does" {
+    // `max_peers` (4096) is below `max_sessions` (10,000) by default: that
+    // many abandoned sessions filled the server's table and never this one,
+    // so no session was ever evicted and every later `initialize`, from
+    // anyone, was answered "too many peers" until the process restarted.
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.max_peers = 2;
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    sessions.max_sessions = 10;
+    sessions.max_idle_ns = 0;
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var rbuf: [1024]u8 = undefined;
+    for (0..5) |_| {
+        var out: [4096]u8 = undefined;
+        const res = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
+        try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200"));
+        try testing.expect(std.mem.find(u8, res, "\"error\"") == null);
+        try testing.expect(std.ascii.findIgnoreCase(res, "mcp-session-id:") != null);
+        try testing.expect(server.peers.items.len <= 2);
+        try testing.expect(sessions.map.count() <= 2);
+    }
+    try testing.expectEqual(@as(usize, 2), sessions.map.count());
+
+    // No idle session to give up (they are all inside their idle time): refused
+    // with a 429, and nothing is taken from a client that is still there.
+    sessions.max_idle_ns = std.time.ns_per_hour;
+    var out: [4096]u8 = undefined;
+    const res = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
+    try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 429"));
+    try testing.expectEqual(@as(usize, 2), sessions.map.count());
+    try testing.expectEqual(@as(usize, 2), server.peers.items.len);
 }
 
 test "correlatableResponse: the last id wins, as the parser reads it" {

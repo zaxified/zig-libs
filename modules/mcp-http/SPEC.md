@@ -202,7 +202,11 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   `max_idle_ns`** (30 min), and the transport then calls `mcp.Server.forgetPeer` for it;
   otherwise the new `initialize` is refused with **429**. Deliberately not a plain LRU: evicting
   a live session to admit a new one would turn a flood into a cross-client denial, which is worse
-  than the outage an abandoned flood causes and then heals. The idle test is separate from the order: sessions
+  than the outage an abandoned flood causes and then heals. The server's peer table is the second bound
+  (`mcp.Server.max_peers`, 4096, below `max_sessions`): when it is full (`peersFull`) the same reclaim runs, and
+  the same 429 when no session is idle. Until 2026-12-31 it did not: 4096 abandoned sessions filled the peer table,
+  this table never filled, nothing was evicted, and every later `initialize` was answered "too many peers" until a
+  restart (exposure audit). The idle test is separate from the order: sessions
   sit on a touch-ordered list, so the candidate is the list head (O(1), no scan of the table).
   A session minted for an `initialize` that fails is released at once: on the JSON path it announces no id;
   on the SSE path (headers committed before the answer) the announced id is unknown from then on (404, the
