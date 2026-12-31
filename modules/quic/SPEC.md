@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3777/3933, 156 eq) · src 3dcf7c8efef83b3e
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3787/3944, 157 eq) · src 712bfb1109c494f0
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1816,6 +1816,16 @@ went (the window copied after a loss that assigns none; an early return of `pace
   or a gain, the one-line forwarders of `Bbr`, three `Controller` arms for BBR (`init`, `pacingRate`, `deliveryRate`), and the
   `head` arithmetic of the sent-packet table with snapshots. What holds those is the oracle (693 samples compared with
   ngtcp2's state) and the bottleneck runs, not a mutant.
+
+**Mutation 2026-12-31, delta of what one stream holds and of the narrow-path verdict (11 mutants, ReleaseSafe: 8 of
+`streamCap` and its two uses in `streams.zig`, 3 of `known` in `connection_mtu.zig`):** 10 killed, 1 equivalent, 0
+open. One survived the suite as it stood with the change: the credit that is left counted without what the stream
+holds already (the test of the peer's credit wrote all of it in one call); the test writes in two pieces now.
+- *Equivalent (1):* `streamCap` against the plain cap in the condition of `write` that puts a writer in line. That
+  half decides only where the connection's cap is not reached and the write took all that fitted. What fitted is
+  then either what `streamCap` left (the stream holds at least the cap: false both ways) or, in a pressed pool, the
+  credit that is left and what may be ahead of it; after such a write no credit is left, `streamCap` is the cap or
+  what the stream holds, and the two conditions say the same.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 

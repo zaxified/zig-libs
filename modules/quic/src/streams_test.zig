@@ -1533,7 +1533,9 @@ test "send caps: a stream holds two congestion windows where that is more than i
         o.s.setPeerLimits(&peer);
         o.s.windowIs(50_000);
         const a = try o.s.openStream(.uni);
-        try testing.expectEqual(@as(usize, 6000), try o.s.write(a, &x));
+        // In two pieces: what it holds already counts with the credit that is left.
+        try testing.expectEqual(@as(usize, 4000), try o.s.write(a, x[0..4000]));
+        try testing.expectEqual(@as(usize, 2000), try o.s.write(a, &x));
         try testing.expectEqual(@as(usize, 0), try o.s.write(a, &x));
         // A peer that gives no credit at all gets the cap to hold, as ever.
         peer.initial_max_stream_data_uni = 0;
