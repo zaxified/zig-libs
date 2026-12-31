@@ -62,7 +62,10 @@ registry mutations and the fan-out *snapshot* — never a socket write. The reta
 de-duplicated per packet (a filter repeated in one packet is walked once) and bounded by
 `max_retained_deliveries` / `max_retained_bytes`: otherwise a few hundred bytes of SUBSCRIBE could
 snapshot the whole retained store once per filter under the lock, and `Broker.mutex` is a pure spinlock
-with no yield, so every other handler thread would burn a core waiting. Each connection has its own
+with no yield, so every other handler thread would burn a core waiting. The copies of all SUBSCRIBEs together
+are bounded by `max_retained_in_flight_bytes` (64 MiB): each is held until its client has taken it, and until
+2026-12-31 `max_connections` slow subscribers held as many envelopes (exposure audit; the bound itself is tested,
+the thousand slow clients were not run). Each connection has its own
 `tx_lock`, and fan-out readers reference-count targets so a mid-fan-out disconnect never writes to
 freed memory; a per-subscriber delivery failure is contained to that subscriber. Same caller-driven
 socket-free seam as the client, reversed; `TcpServer` is an optional `std.Io.net` accept loop

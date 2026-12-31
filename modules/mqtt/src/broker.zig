@@ -1546,6 +1546,17 @@ pub const Config = struct {
     /// Byte envelope on the same walk — the count above does not bound
     /// payload size, and `max_retained` never did either. 16 MiB.
     max_retained_bytes: usize = 16 << 20,
+    /// Bound on the retained octets that all SUBSCRIBEs together hold copied
+    /// at one time. A SUBSCRIBE copies what it will send (up to
+    /// `max_retained_bytes`) and keeps the copy until the last of it is
+    /// written to its client, so a client that reads slowly keeps it for as
+    /// long as each write still ends inside `write_timeout_ms`. Without this
+    /// bound `max_connections` such clients held `max_connections` envelopes:
+    /// about 16 GiB at the defaults, with no authentication. A walk that
+    /// would pass the bound is truncated like one that passes its own
+    /// envelope (`Broker.retainedTruncations()`); the client gets the rest by
+    /// subscribing again. 64 MiB: four full envelopes at once. 0 = no bound.
+    max_retained_in_flight_bytes: usize = 64 << 20,
 
     /// The highest QoS the broker takes and grants. A SUBSCRIBE asking for
     /// more is granted this; a PUBLISH above it is a protocol violation that
@@ -1896,6 +1907,9 @@ pub const Broker = struct {
     /// Count of SUBSCRIBEs whose retained walk was truncated at
     /// `Config.max_retained_deliveries` / `max_retained_bytes`.
     retained_truncations: std.atomic.Value(usize) = .init(0),
+    /// Octets of retained messages copied for SUBSCRIBEs that have not
+    /// finished writing them (`Config.max_retained_in_flight_bytes`).
+    retained_in_flight: std.atomic.Value(usize) = .init(0),
     /// Count of retained values the store refused or dropped at
     /// `Config.max_retained` / `max_retained_store_bytes`.
     retained_refusals: std.atomic.Value(usize) = .init(0),
@@ -2019,9 +2033,17 @@ pub const Broker = struct {
     }
 
     /// How many SUBSCRIBE retained walks have been truncated at the
-    /// `Config.max_retained_deliveries` / `max_retained_bytes` envelope so far.
+    /// `Config.max_retained_deliveries` / `max_retained_bytes` /
+    /// `max_retained_in_flight_bytes` envelope so far.
     pub fn retainedTruncations(b: *const Broker) u64 {
         return b.retained_truncations.load(.monotonic);
+    }
+
+    /// Octets of retained messages that SUBSCRIBEs hold copied right now,
+    /// each until its client has taken them
+    /// (`Config.max_retained_in_flight_bytes`).
+    pub fn retainedInFlightBytes(b: *const Broker) usize {
+        return b.retained_in_flight.load(.monotonic);
     }
 
     /// How many retained values the store refused (a new topic past
@@ -4358,6 +4380,9 @@ pub const Broker = struct {
         // Retained messages matching a newly-granted filter, snapshotted (owned
         // dups) under the lock so their delivery writes happen off it.
         var retsnap: std.ArrayListUnmanaged(RetSnap) = .empty;
+        // What this SUBSCRIBE added to `retained_in_flight`: given back when
+        // the copies are freed, which is after the last of them was written.
+        var held: usize = 0;
         defer {
             for (retsnap.items) |r| {
                 b.allocator.free(r.topic);
@@ -4365,6 +4390,7 @@ pub const Broker = struct {
                 b.allocator.free(r.props);
             }
             retsnap.deinit(b.allocator);
+            _ = b.retained_in_flight.fetchSub(held, .monotonic);
         }
 
         {
@@ -4438,8 +4464,13 @@ pub const Broker = struct {
                         // The envelope is checked BEFORE the dup, so a
                         // truncated walk costs nothing rather than one more
                         // copy of the largest payload in the store.
+                        // And the copies of ALL subscribers together: each is
+                        // held until its client has taken it, so without this
+                        // a thousand slow subscribers held a thousand envelopes.
+                        const in_flight_max = b.config.max_retained_in_flight_bytes;
                         if (retsnap.items.len >= b.config.max_retained_deliveries or
-                            snap_bytes + r.bytes() > b.config.max_retained_bytes)
+                            snap_bytes + r.bytes() > b.config.max_retained_bytes or
+                            (in_flight_max != 0 and b.retained_in_flight.load(.monotonic) + r.bytes() > in_flight_max))
                         {
                             truncated = true;
                             break;
@@ -4468,6 +4499,8 @@ pub const Broker = struct {
                             return e;
                         };
                         snap_bytes += r.bytes();
+                        held += r.bytes();
+                        _ = b.retained_in_flight.fetchAdd(r.bytes(), .monotonic);
                     }
                 }
             }
@@ -6539,6 +6572,73 @@ test "the retained walk is bounded even for a single filter (re-audit F1)" {
     // Each entry is ~6 topic + 10 payload bytes, so 40 bytes admits 2.
     try testing.expect(ts2.packets - before2 < 6);
     try testing.expectEqual(@as(u64, 1), b2.retainedTruncations());
+}
+
+test "the retained copies of all subscribers together are bounded (max_retained_in_flight_bytes)" {
+    // One SUBSCRIBE's envelope bounds one copy; every subscriber whose client
+    // reads slowly holds its own until its writes end. `max_connections`
+    // (1024) of them held 1024 envelopes of 16 MiB.
+    var b = Broker.init(testing.allocator, .{ .max_retained_in_flight_bytes = 100 });
+    defer b.deinit();
+    var tp = CountingTransport{};
+    const p = try b.accept(tp.transport());
+    var c1: [128]u8 = undefined;
+    try b.feed(p, try packet.encodeConnect(&c1, .{ .client_id = "p", .keep_alive_s = 0 }));
+    _ = try b.process(p, 1);
+    for (0..20) |i| {
+        var tbuf: [32]u8 = undefined;
+        const t = try std.mem.print(&tbuf, "zl/{d}", .{i});
+        var pbuf: [128]u8 = undefined;
+        try b.feed(p, try packet.encodePublish(&pbuf, .{ .topic = t, .payload = "0123456789", .qos = .at_most_once, .retain = true }));
+        _ = try b.process(p, 1);
+    }
+    var ts = CountingTransport{};
+    const s = try b.accept(ts.transport());
+    var c2: [128]u8 = undefined;
+    try b.feed(s, try packet.encodeConnect(&c2, .{ .client_id = "s", .keep_alive_s = 0 }));
+    _ = try b.process(s, 1);
+
+    // Nobody else holds anything: 100 octets admit some of the twenty (about
+    // 16 octets each), not all, and what was held is given back at the end.
+    var before = ts.packets;
+    try feedSubscribe(&b, s, 1, &.{.{ .filter = "#", .qos = .at_most_once }});
+    const alone = ts.packets - before - 1; // without the SUBACK
+    try testing.expect(alone >= 4 and alone <= 7);
+    try testing.expectEqual(@as(u64, 1), b.retainedTruncations());
+    try testing.expectEqual(@as(usize, 0), b.retainedInFlightBytes());
+
+    // Other subscribers hold 80 of the 100 (their writes have not ended):
+    // this one gets what the rest admits, and gives back only its own.
+    b.retained_in_flight.store(80, .monotonic);
+    before = ts.packets;
+    try feedSubscribe(&b, s, 2, &.{.{ .filter = "#", .qos = .at_most_once }});
+    try testing.expectEqual(@as(usize, 1), ts.packets - before - 1);
+    try testing.expectEqual(@as(u64, 2), b.retainedTruncations());
+    try testing.expectEqual(@as(usize, 80), b.retainedInFlightBytes());
+
+    // The budget is used up: the SUBACK alone.
+    b.retained_in_flight.store(100, .monotonic);
+    before = ts.packets;
+    try feedSubscribe(&b, s, 3, &.{.{ .filter = "#", .qos = .at_most_once }});
+    try testing.expectEqual(@as(usize, 1), ts.packets - before);
+    try testing.expectEqual(@as(usize, 100), b.retainedInFlightBytes());
+
+    // 0 switches the bound off.
+    var b0 = Broker.init(testing.allocator, .{ .max_retained_in_flight_bytes = 0 });
+    defer b0.deinit();
+    var tp0 = CountingTransport{};
+    const p0 = try b0.accept(tp0.transport());
+    var c3: [128]u8 = undefined;
+    try b0.feed(p0, try packet.encodeConnect(&c3, .{ .client_id = "p0", .keep_alive_s = 0 }));
+    _ = try b0.process(p0, 1);
+    var pbuf: [128]u8 = undefined;
+    try b0.feed(p0, try packet.encodePublish(&pbuf, .{ .topic = "zl/0", .payload = "0123456789", .qos = .at_most_once, .retain = true }));
+    _ = try b0.process(p0, 1);
+    b0.retained_in_flight.store(1 << 40, .monotonic);
+    before = tp0.packets;
+    try feedSubscribe(&b0, p0, 1, &.{.{ .filter = "#", .qos = .at_most_once }});
+    try testing.expectEqual(@as(usize, 2), tp0.packets - before);
+    try testing.expectEqual(@as(u64, 0), b0.retainedTruncations());
 }
 
 test "connect A + B → both receive an accepted CONNACK" {
