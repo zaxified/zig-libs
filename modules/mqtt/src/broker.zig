@@ -6641,6 +6641,53 @@ test "the retained copies of all subscribers together are bounded (max_retained_
     try testing.expectEqual(@as(u64, 0), b0.retainedTruncations());
 }
 
+/// A transport that looks at the broker's count of held retained octets
+/// while it is being written to.
+const PeekTransport = struct {
+    b: *Broker,
+    packets: usize = 0,
+    held_max: usize = 0,
+
+    fn transport(m: *PeekTransport) Transport {
+        return .{ .ctx = m, .writeFn = writeFn, .closeFn = closeFn };
+    }
+    fn writeFn(ctx: *anyopaque, _: []const u8) TransportError!void {
+        const m: *PeekTransport = @ptrCast(@alignCast(ctx));
+        m.packets += 1;
+        m.held_max = @max(m.held_max, m.b.retainedInFlightBytes());
+    }
+    fn closeFn(_: *anyopaque) void {}
+};
+
+test "max_retained_in_flight_bytes: a copy that fits exactly is sent, one octet less is not, and the octets are held while the client is written to" {
+    // One retained message of 14 octets ("zl/0" and ten of payload).
+    for ([_]struct { max: usize, publishes: usize, truncations: u64 }{
+        .{ .max = 14, .publishes = 1, .truncations = 0 },
+        .{ .max = 13, .publishes = 0, .truncations = 1 },
+    }) |case| {
+        var b = Broker.init(testing.allocator, .{ .max_retained_in_flight_bytes = case.max });
+        defer b.deinit();
+        var tp = PeekTransport{ .b = &b };
+        const c = try b.accept(tp.transport());
+        var cbuf: [128]u8 = undefined;
+        try b.feed(c, try packet.encodeConnect(&cbuf, .{ .client_id = "c", .keep_alive_s = 0 }));
+        _ = try b.process(c, 1);
+        var pbuf: [128]u8 = undefined;
+        try b.feed(c, try packet.encodePublish(&pbuf, .{ .topic = "zl/0", .payload = "0123456789", .qos = .at_most_once, .retain = true }));
+        _ = try b.process(c, 1);
+
+        const before = tp.packets;
+        tp.held_max = 0;
+        try feedSubscribe(&b, c, 1, &.{.{ .filter = "#", .qos = .at_most_once }});
+        try testing.expectEqual(1 + case.publishes, tp.packets - before); // the SUBACK, then the copy
+        try testing.expectEqual(case.truncations, b.retainedTruncations());
+        // Counted from the copy until its write has ended, and not a moment less:
+        // that is what makes the sum over slow subscribers a bound.
+        try testing.expectEqual(14 * case.publishes, tp.held_max);
+        try testing.expectEqual(@as(usize, 0), b.retainedInFlightBytes());
+    }
+}
+
 test "connect A + B → both receive an accepted CONNACK" {
     var b = Broker.init(testing.allocator, .{});
     defer b.deinit();

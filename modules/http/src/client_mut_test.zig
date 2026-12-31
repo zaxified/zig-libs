@@ -507,6 +507,15 @@ test "mutation 2026-11-28: Server.Options.tls: a failed handshake is reported as
 }
 
 test "Server.Options.tls: a handshake fed one octet at a time ends at the whole-request deadline, though no single wait is long" {
+    try handshakeDripEnds(300, 0);
+}
+
+test "Server.Options.tls: a handshake fed one octet at a time ends at read_header_timeout_ms when that is the shorter one" {
+    // The idle timeout is not the bound of this phase, and a long one must not stretch it.
+    try handshakeDripEnds(60_000, 300);
+}
+
+fn handshakeDripEnds(request_timeout_ms: u32, read_header_timeout_ms: u32) !void {
     if (comptime !Server.tls_enabled) return error.SkipZigTest;
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
@@ -526,7 +535,9 @@ test "Server.Options.tls: a handshake fed one octet at a time ends at the whole-
         .handler = tlsListenerHandler,
         .tls = .{ .config = &cfg },
         .read_timeout_ms = 20_000,
-        .request_timeout_ms = 300,
+        .request_timeout_ms = request_timeout_ms,
+        .read_header_timeout_ms = read_header_timeout_ms,
+        .idle_timeout_ms = 20_000,
         .on_error = ErrLog.record,
         .on_error_ctx = &log,
     });
@@ -611,13 +622,16 @@ test "Server.Options.tls: after the handshake, a record that never ends is cut b
     });
     try sw.interface.flush();
 
-    // The header of an application-data record of 16,384 octets, then its body an octet at a
-    // time: nothing of a request ever reaches the HTTP loop, and no single wait is long.
-    try sw.interface.writeAll(&.{ 0x17, 0x03, 0x03, 0x40, 0x00 });
-    try sw.interface.flush();
+    // The header of an application-data record of 16,384 octets, then its body, all of it an
+    // octet at a time: nothing of a request ever reaches the HTTP loop, no single wait is
+    // long, and no read brings more than one octet (the budget starts with the first).
+    const record_head = [_]u8{ 0x17, 0x03, 0x03, 0x40, 0x00 };
+    var sent: usize = 0;
     var waited: u32 = 0;
     while (waited < 4000 and log.n.load(.acquire) == 0) : (waited += 50) {
-        sw.interface.writeAll(&.{0}) catch break;
+        const octet: u8 = if (sent < record_head.len) record_head[sent] else 0;
+        sent += 1;
+        sw.interface.writeAll(&.{octet}) catch break;
         sw.interface.flush() catch break;
         io.sleep(.fromMilliseconds(50), .awake) catch {};
     }
@@ -625,6 +639,99 @@ test "Server.Options.tls: after the handshake, a record that never ends is cut b
     try testing.expectEqual(Server.ErrorKind.timed_out, log.kind);
     try testing.expectEqual(@as(?anyerror, error.NoRequestTimeout), log.err);
     try testing.expect(waited < 3000);
+}
+
+fn h2cPingHandler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writeAll("here");
+}
+
+test "Server: an h2c connection outlives request_timeout_ms and read_header_timeout_ms; the deadlines of the accept phase end with it" {
+    // The budget that bounds the protocol peek (and a TLS handshake) is a
+    // request's; an HTTP/2 connection has its own clock (`max_h2c_connection_ms`)
+    // and must not inherit one that would cut it a moment after accept.
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{
+        .handler = h2cPingHandler,
+        .enable_h2c = true,
+        .read_timeout_ms = 20_000,
+        .request_timeout_ms = 200,
+        .read_header_timeout_ms = 150,
+    });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, tlsEdgeServe, .{&server});
+    defer t.join();
+    defer server.shutdown();
+
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    const hs = try client.connectH2c("127.0.0.1", server.boundAddress().getPort(), .{});
+    defer hs.close();
+    // Once at once, once long after both deadlines counted from accept, and
+    // once more long after the second request's first octet.
+    for (0..3) |i| {
+        if (i != 0) io.sleep(.fromMilliseconds(450), .awake) catch {};
+        const sid = try hs.request(.get, "/", .{});
+        var res = try hs.awaitResponse(sid);
+        defer res.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), res.status);
+        try testing.expectEqualStrings("here", res.body);
+    }
+}
+
+/// A sink that takes nothing: what a handler streams a body into when its own
+/// destination (a file, an upstream) has failed.
+const FailingSink = struct {
+    var seen: ?anyerror = null;
+    var done: std.atomic.Value(bool) = .init(false);
+
+    fn drain(_: *std.Io.Writer, _: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+        return error.WriteFailed;
+    }
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        var sink: std.Io.Writer = .{ .vtable = &vtable, .buffer = &.{} };
+        seen = null;
+        _ = req.reader().stream(&sink, .unlimited) catch |err| {
+            seen = err;
+        };
+        done.store(true, .release);
+        try rw.writeAll("ok");
+    }
+};
+
+test "Server: a body streamed into a sink that fails is the sink's failure (WriteFailed), not a read error of the peer" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = FailingSink.handler, .read_timeout_ms = 5000 });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, tlsEdgeServe, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    FailingSink.done.store(false, .release);
+
+    const s = try server.boundAddress().connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    var wbuf: [128]u8 = undefined;
+    var sw = s.writer(io, &wbuf);
+    // The head alone first: the handler asks for the body while none of it is
+    // here, so the read goes to the socket with the handler's sink.
+    try sw.interface.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+    try sw.interface.flush();
+    io.sleep(.fromMilliseconds(100), .awake) catch {};
+    sw.interface.writeAll("hello") catch {};
+    sw.interface.flush() catch {};
+    var waited: u32 = 0;
+    while (!FailingSink.done.load(.acquire) and waited < 3000) : (waited += 5) io.sleep(.fromMilliseconds(5), .awake) catch {};
+    try testing.expect(FailingSink.done.load(.acquire));
+    try testing.expectEqual(@as(?anyerror, error.WriteFailed), FailingSink.seen);
 }
 
 fn zeroFill(_: *anyopaque, buf: []u8) void {
