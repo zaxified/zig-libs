@@ -687,7 +687,7 @@ test "ECN: packets with nothing but an ACK are counted, and a peer that acknowle
     const ack_only: Subject.Kind = .{ .eliciting = false, .in_flight = false, .size = 40, .ecn = .ect0 };
     _ = try s.send(.application, .{});
     for (0..5) |_| _ = try s.send(.application, ack_only);
-    try testing.expectEqual(@as(u64, 6), s.r.spaces[2].ect0_sent);
+    try testing.expectEqual(@as(u64, 6), s.r.spaces[2].ect_sent);
     try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
     // The honest count of what arrived. Packet 0 stays open, so nothing is proven yet.
     s.now += 1 * ms;

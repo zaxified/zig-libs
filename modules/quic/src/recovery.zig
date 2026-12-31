@@ -79,6 +79,8 @@ pub const Options = struct {
     /// packet up, the time threshold likewise (§6.1.2), up to `Path.max_time_threshold` eighths of the
     /// round trip.
     adapt_reordering: bool = true,
+    /// `l4s` holds with BBR only.
+    marks: congestion.Marks = .classic,
 };
 
 /// Which packet numbers are left out, so that an ACK for something never received shows (RFC 9000
@@ -173,6 +175,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// `Options.undo_spurious`, `Options.adapt_reordering`.
         undoes: bool,
         adapts: bool,
+        /// What packets leave with while their path takes marks: ECT(0), or ECT(1) with `Options.marks`
+        /// `l4s` and BBR, which then answers marks by their share.
+        ect: Ecn,
         handshake_keys: bool = false,
         amplification_blocked: bool = false,
         probe_count: u6 = 0,
@@ -211,16 +216,17 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             held: bool = false,
             /// Ack-eliciting packets in the table.
             eliciting: usize = 0,
-            /// Packets sent with ECT(0), those with nothing but an ACK included: the peer counts them too.
-            ect0_sent: u64 = 0,
+            /// Packets sent with the codepoint of the recovery (`ect`), those with nothing but an ACK included:
+            /// the peer counts them too.
+            ect_sent: u64 = 0,
             /// The peer's counts in the ACK with the largest number so far.
-            ect0_seen: u64 = 0,
+            ect_seen: u64 = 0,
             ce_seen: u64 = 0,
 
             /// The peer's counts go on, and nothing is concluded from them.
-            fn passEcn(s: *PacketSpace, ack: *const frame.Ack) void {
+            fn passEcn(s: *PacketSpace, ack: *const frame.Ack, ect: Ecn) void {
                 const c = ack.ecn orelse return;
-                s.ect0_seen = @max(s.ect0_seen, c.ect0);
+                s.ect_seen = @max(s.ect_seen, if (ect == .ect1) c.ect1 else c.ect0);
                 s.ce_seen = @max(s.ce_seen, c.ce);
             }
         };
@@ -238,6 +244,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 .patient = o.patient and o.side == .client,
                 .undoes = o.undo_spurious,
                 .adapts = o.adapt_reordering,
+                .ect = if (o.marks == .l4s and o.algorithm == .bbr) .ect1 else .ect0,
             };
             r.at(.application).skips = .init(o.seed);
             if (o.algorithm == .bbr) for (&r.spaces) |*s| {
@@ -270,6 +277,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             std.mem.writeInt(u64, input[1..], now, .little);
             const key: [16]u8 = if (r.at(.application).skips) |k| k.key else @splat(0);
             m.* = .init(now, b.window, r.current.max_datagram, std.crypto.auth.siphash.SipHash64(2, 4).toInt(&input, &key));
+            m.by_share = r.ect == .ect1;
             b.attach(m);
         }
 
@@ -372,7 +380,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         /// How to mark the next packet, whatever is in it.
         pub fn ecnToSend(r: *Self) Ecn {
-            return r.path().ecn.mark();
+            return if (r.path().ecn.marks()) r.ect else .not_ect;
         }
 
         /// Room for `count` packets: that many `packetSent` of this space then do not fail for lack
@@ -425,8 +433,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             };
 
             const where = &r.current;
-            if (p.ecn == .ect0) {
-                s.ect0_sent += 1;
+            if (p.ecn == r.ect) {
+                s.ect_sent += 1;
                 where.ecn.onSent(now, where.rtt.probeTimeout(), tracked and !p.mtu_probe);
             }
             if (!tracked) return;
@@ -443,7 +451,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 .flags = .{
                     .ack_eliciting = p.ack_eliciting,
                     .in_flight = true,
-                    .ect0 = p.ecn == .ect0,
+                    .ect = p.ecn == r.ect,
                     .zero_rtt = p.zero_rtt,
                     .has_ack = p.acked != null,
                     .path = r.active,
@@ -636,7 +644,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                                 t.growing_sent = @max(t.growing_sent, e.time_sent);
                             }
                         }
-                        marked += @intFromBool(e.flags.ect0);
+                        marked += @intFromBool(e.flags.ect);
                         if (s.sent.sampled) {
                             t.delivered += e.size;
                             const n: delivery_rate.Newest = .{ .snapshot = s.sent.snapshot(i).*, .sent = e.time_sent };
@@ -719,7 +727,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const both = r.pair();
             var starts: [2]?Instant = undefined;
             for (both, &starts) |p, *t| t.* = if (p) |x| x.recovery_start else null;
-            if (advanced) if (foreign) s.passEcn(ack) else r.checkEcn(now, s, ack, newest, marked);
+            if (advanced) if (foreign) s.passEcn(ack, r.ect) else r.checkEcn(now, s, ack, newest, marked);
             const persistent = r.detectLost(now, space, handler, &out.lost, &failed);
 
             for (both, &tally, 0..) |maybe, *t, i| {
@@ -771,15 +779,16 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         fn checkEcn(r: *Self, now: Instant, s: *PacketSpace, ack: *const frame.Ack, newest: ?Table.Entry, marked: u64) void {
             const p = if (newest) |n| r.pathOf(n.flags.path) else r.path();
             // For the next path.
-            if (p.ecn.state == .failed) return s.passEcn(ack);
+            if (p.ecn.state == .failed) return s.passEcn(ack, r.ect);
             const c = ack.ecn orelse {
                 if (marked > 0) p.ecn.state = .failed;
                 return;
             };
-            // Nothing leaves with ECT(1), and each packet is counted once under one of the two.
-            const total = @as(u64, c.ect0) + c.ce;
-            if (c.ect1 != 0 or c.ect0 < s.ect0_seen or c.ce < s.ce_seen or
-                total > s.ect0_sent or total - s.ect0_seen - s.ce_seen < marked)
+            // Nothing leaves with the other of the two, and each packet is counted once: under ours or as CE.
+            const ours: u64, const other: u64 = if (r.ect == .ect1) .{ c.ect1, c.ect0 } else .{ c.ect0, c.ect1 };
+            const total = ours + c.ce;
+            if (other != 0 or ours < s.ect_seen or c.ce < s.ce_seen or
+                total > s.ect_sent or total - s.ect_seen - s.ce_seen < marked)
             {
                 p.ecn.state = .failed;
                 return;
@@ -788,7 +797,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const n = newest orelse return;
             if (marked > 0) p.ecn.state = .capable;
             const congested = c.ce > s.ce_seen;
-            s.ect0_seen = c.ect0;
+            p.marksCounted(marked, c.ce - s.ce_seen);
+            s.ect_seen = ours;
             s.ce_seen = c.ce;
             if (!congested) return;
             // A mark cannot prove wrong: whatever reduction is in force on this path stays.
@@ -846,7 +856,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     if (run.count == 0) run.lowest = e.pn;
                     run.count += 1;
                     if (space == .application) r.gone.add(e.pn, e.flags.path, e.time_sent);
-                    if (e.flags.ect0) p.ecn.onLost();
+                    if (e.flags.ect) p.ecn.onLost();
                     const sampled = p.rtt.first_sample;
                     if (e.flags.ack_eliciting and sampled != null and e.time_sent > sampled.?) {
                         if (run.first == null) run.first = e.time_sent;

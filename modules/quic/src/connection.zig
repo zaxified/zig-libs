@@ -102,6 +102,9 @@ pub const Config = struct {
     /// (`udpio`: `dont_fragment`), or every size seems to pass. The default is Ethernet with IPv6.
     max_datagram: u16 = 1452,
     algorithm: congestion.Algorithm = .cubic,
+    /// `l4s`, with `algorithm` `bbr` only: packets leave as ECT(1) and marks are answered by their share,
+    /// for a network known to mark the L4S way (RFC 9331).
+    marks: congestion.Marks = .classic,
     max_ack_delay_ms: u14 = 25,
     /// How often packets are acknowledged, where the two ends agree on it.
     ack_frequency: AckFrequency = .{},
@@ -732,6 +735,7 @@ pub const Connection = struct {
                 .side = side,
                 .seed = o.seed[0..16].*,
                 .algorithm = cfg.algorithm,
+                .marks = cfg.marks,
                 .max_datagram = mtu.least,
                 .max_ack_delay = max_ack_delay,
                 .patient = true,

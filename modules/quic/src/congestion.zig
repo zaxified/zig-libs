@@ -76,6 +76,19 @@ pub const Saved = struct {
 /// with the first packet; see `congestion_bbr`.
 pub const Algorithm = enum { new_reno, cubic, bbr };
 
+/// What packets say of ECN and how CE marks are answered.
+pub const Marks = enum {
+    /// Packets leave as ECT(0), and a mark is answered as RFC 9002 §7.1 has it: as a loss by NewReno and
+    /// CUBIC, by BBR with a bound of 70 % once per round trip.
+    classic,
+    /// With BBR only (another controller goes on as `classic`): packets leave as ECT(1), the L4S
+    /// identifier of RFC 9331, the reduction follows the share of packets that came marked, and the pacer
+    /// lets no more than a millisecond of the rate leave at once. For networks known to mark the L4S
+    /// way: what RFC 9331 §4.3 asks of a sender on the open Internet, to notice a classic ECN queue
+    /// and answer its marks as `classic` does, is not here.
+    l4s,
+};
+
 pub const Controller = union(Algorithm) {
     new_reno: NewReno,
     cubic: Cubic,
@@ -158,7 +171,7 @@ pub const Controller = union(Algorithm) {
     }
 
     /// What a controller with a rate of its own lets leave at once, in octets (BBR's send quantum).
-    /// Null exactly where `pacingRate` is.
+    /// Null where `pacingRate` is, and from a BBR that answers marks by their share (`Marks.l4s`).
     pub fn sendQuantum(c: *const Controller) ?u64 {
         return switch (c.*) {
             .bbr => |*x| x.sendQuantum(),

@@ -776,7 +776,10 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     const d = try gpa.create(duo.Duo);
     defer gpa.destroy(d);
     // The whole range first: a ranged draw gives its minimum for nearly every input of `--fuzz`.
-    const window: u32 = @as(u32, 1024) << @intCast(src.value(u64) % 6);
+    const first = src.value(u64);
+    const window: u32 = @as(u32, 1024) << @intCast(first % 6);
+    // From a bit the window does not use, so that the choices of an input stay where they were.
+    const marks: @import("congestion.zig").Marks = if (first >> 40 & 1 == 0) .classic else .l4s;
     var client: real.Setup = .{
         .world = w,
         .version = if (src.index(4) == 0) .v2 else .v1,
@@ -802,6 +805,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             .key_update_after = if (src.index(4) == 0) 1 + src.index(20) else 1 << 20,
             .glitch_burst = if (src.index(4) == 0) 5 else 10_000,
             .algorithm = ([_]@import("congestion.zig").Algorithm{ .new_reno, .cubic, .bbr })[src.index(3)],
+            .marks = marks,
             .max_datagram = ([_]u16{ 1200, 1452, 1472, 1900 })[src.index(4)],
             .datagrams = .{
                 .max_frame_size = ([_]u16{ 0, 100, 1300, 65535 })[src.index(4)],

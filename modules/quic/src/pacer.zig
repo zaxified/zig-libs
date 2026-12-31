@@ -56,14 +56,19 @@ pub const Pacer = struct {
     /// as far as they are no more than `burst_ms` of the rate, the quantum where that is less, one
     /// datagram at least and 64 KiB at most. From 4.8 Mbit/s up (datagrams of 1200) that is what
     /// `update` gives; below it a burst stays a short piece of the link's time.
-    pub fn setRate(p: *Pacer, now: Instant, octets_per_second: u64, quantum: u64, max_datagram: u16) void {
+    ///
+    /// Without a quantum the bucket is a millisecond of the rate and no more, one datagram at least:
+    /// for a path whose queue marks whatever waits (`congestion.Marks.l4s`), where each datagram
+    /// behind the first of a burst is one mark.
+    pub fn setRate(p: *Pacer, now: Instant, octets_per_second: u64, quantum: ?u64, max_datagram: u16) void {
         p.fill(now);
         const scaled = std.math.mulWide(u64, octets_per_second, 1 << rate_bits) / std.time.ns_per_s;
         // No more than `update` can make: 8 GiB per nanosecond.
         p.rate = @intCast(@max(1, @min(scaled, 1 << 63)));
         const ten = @as(u64, burst_datagrams) * max_datagram;
         const spell = @min(ten, octets_per_second / (std.time.ms_per_s / burst_ms));
-        const octets: u64 = @max(max_datagram, @min(@max(quantum, spell), max_burst));
+        const most = if (quantum) |q| @max(q, spell) else octets_per_second / std.time.ms_per_s;
+        const octets: u64 = @max(max_datagram, @min(most, max_burst));
         p.capacity = octets << token_bits;
         p.tokens = @min(p.tokens, p.capacity);
     }
