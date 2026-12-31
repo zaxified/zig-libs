@@ -774,6 +774,13 @@ for image in docker.io/alpine/curl-http3@sha256:49bb1ade77c0ed9eb21e1b59fabc1676
     podman pull -q "$image" >/dev/null 2>&1 && echo "${image%%@*}: OK" || echo "${image%%@*}: pull failed"
 done
 else not_needed http3; fi
+# connectudp: masque-go's CONNECT-UDP proxy and client on quic-go (tools/masquego, versions and hashes in
+# its go.sum), at the path tools/interop.zig starts it from. The program makes its certificate with openssl.
+if needs connectudp; then
+mkdir -p .zig-cache/interop-connectudp
+(cd modules/connectudp/tools/masquego && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-connectudp/masquego" .) >/tmp/masquego.log 2>&1 \
+    && echo "connectudp's masque-go peer: OK" || { echo "connectudp's masque-go peer: build failed"; tail -20 /tmp/masquego.log; }
+else not_needed connectudp; fi
 # jwt: jose under Node, for the client's program (tools/dpop_oracle).
 if needs jwt; then
 podman pull -q docker.io/library/node@sha256:1e2a191da7ef812346099744c3eabe9206ad21fdde53e9c2f5d2eaa76aeb60e0 >/dev/null 2>&1 \

@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3787/3944, 157 eq) · src 712bfb1109c494f0
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3795/3952, 157 eq) · src 30d59ed73eb9eb9d
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1832,6 +1832,11 @@ with the tests of `endpoint_hosts_test.zig` as they were written with the change
   and its result is used for the endpoint's own places only, never for the table of routes: any constant behaves the
   same.
 - *Without a mutant:* `hosts_len` (comptime; its use as the mask is mutated).
+
+**Mutation 2026-12-31, delta of the table that outlives a process and the worker an ID names (8 mutants,
+ReleaseSafe, schemata):** 8 killed, 0 open. Four of `UsedTokens.adopt` (each of the three
+refusals and the ID it keeps) and four of `Endpoint.workerOf` (this worker's own index, a group of one, an ID of
+another length, an index beyond the group).
 
 **Mutation 2026-12-31, delta of BBR (182 mutants, ReleaseSafe: 139 of `congestion_bbr.zig`, 12 of
 `delivery_rate.zig`, 31 of the lines changed in `recovery`, `recovery_path`, `congestion`, `sent_packets`, `pacer`

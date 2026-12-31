@@ -28,7 +28,8 @@ derivation was a bookkeeping error.
 | `src/message.zig` | Pure wire codec: encode query / decode response — header, question, RR sections, **name-compression pointers** (strictly-backwards rule + jump budget: loops impossible), A/AAAA/PTR/CNAME/NS/MX/TXT/SOA/SRV/CAA, EDNS(0) OPT. No I/O; golden-byte tested; fuzzed. |
 | `src/config.zig` | `/etc/resolv.conf` + `/etc/hosts` parsing, Go-`nameList` search expansion. Pure string logic, checked against glibc's own behaviour on the same files (`tools/config_oracle.py`). |
 | `src/Resolver.zig` | Blocking client: UDP (TC bit → TCP retry), TCP (2-byte length prefix), DoH POST/GET (`application/dns-message`), DoH-JSON (`application/dns-json`). |
-| `src/doq.zig` | DNS over QUIC (RFC 9250), the connection behind `transport = .quic`: one `quic.Connection` over a UDP socket of its own, driven by the calling thread; a stream per query, Message ID 0 on the wire. |
+| `src/doq.zig` | DNS over QUIC (RFC 9250), the connection behind `transport = .quic`: one `quic.Connection` over a UDP socket of its own, driven by the calling thread (between two queries by a task, with `doq_drive`); a stream per query, Message ID 0 on the wire. |
+| `src/sessions.zig` | The session tickets of DoT and DoQ servers (`dot_resumption`, `doq_resumption`): four names per transport, a ticket offered once and only from the local address it came to. |
 | `src/CachingResolver.zig` | Answer cache over the high-level lookups: key (kind, lowercased name), positive/negative TTL clamps, no-SOA and partial rules, serve-stale + failure recheck, per-key backoff, optional network budget, bounded LRU table, `std.Io.Mutex`. Loopback-stub tests with an injected clock. |
 | `src/update.zig` | RFC 2136 UPDATE: `Builder` (every prerequisite and update form of §2.4/§2.5, uncompressed, sections in order) + `send` (fresh id, optional TSIG, signed reply required). |
 | `src/tsig.zig` | RFC 8945 TSIG: `sign` / `verify` with HMAC-SHA1/224/256/384/512, request→response MAC chaining, BIND-style peer errors; secret handled under a dead-stack burn. |
@@ -184,7 +185,10 @@ everything it returns lives in `arena`.
 - Per-server memory, all off by default: `server_failover = .{}` (a server that failed is asked last for 5 s, then
   retried with a 10 % chance per query, as c-ares), `cookies = true` (RFC 7873: client cookie per server, server cookie
   learned, BADCOOKIE retried), `edns_padding_block = 128` (RFC 8467 query padding over DoT, DoQ and DoH) and
-  `dot_reuse = true` (one idle DoT session or DoQ connection kept for the next query, RFC 7858 §3.4).
+  `dot_reuse = true` (one idle DoT session or DoQ connection kept for the next query, RFC 7858 §3.4),
+  `dot_resumption = true` (DoT: a new connection is made with the session ticket of the last one, so without the
+  certificate and its checks; a ticket is offered once and only from the local address it came to; one the server
+  no longer takes costs a full handshake and nothing else).
 - Routing and observation, off by default: `routes` (split DNS: names under a domain go to their own servers, longest domain
   wins), `parallel_servers = 2` (ask that many servers at once, first usable reply wins; needs a thread-tolerant allocator),
   `filter_addresses = &dns.Resolver.private_ranges` (drop private addresses from `lookupIp`, Unbound `private-address`) and
@@ -257,12 +261,19 @@ defer r.deinit();
   query sent in 0-RTT can be replayed by whoever recorded it (RFC 9250 §7). With them a ticket is offered once and
   only from the local address it came to, and only a QUERY or a NOTIFY goes early; an UPDATE given to `exchange`
   waits for the handshake. The server's next ticket comes behind the reply to an early query, so without `dot_reuse`
-  at best every second connection resumes; with it every connection after the first begins in 0-RTT.
+  at best every second connection resumes; with it, or with `doq_drive`, every connection after the first begins in
+  0-RTT.
+- `doq_drive = true` gives an idle connection a task of the Resolver's (`io.concurrent`) between two queries: what
+  the server sends is read and acknowledged, a connection the server closed or whose idle time passed is freed
+  then, and without `dot_reuse` the connection of an early query stays (at most a second) until its ticket came.
+  It is off by default because of what it asks: the task allocates between the Resolver's calls, so the allocator
+  given to `init` has to be thread-safe, and the `Io` needs a task to spare (without one nothing is driven, as
+  without the option). `deinit` ends the task.
 - A failed handshake (certificate, name, a server without ALPN `doq`) is `error.TlsFailed`; a connection or stream
   the server ends is `NetworkFailed`; a reply that breaks the framing or carries an edns-tcp-keepalive option, and a
   STOP_SENDING from the server, are `MalformedResponse`. Never plain DNS instead.
-- A resolver of one's own CA (DoT and DoQ): `.tls_anchors = &.{ca_der}` adds DER certificates to the trusted ones,
-  and `.tls_system_roots = false` makes them the only ones.
+- A resolver of one's own CA (DoT, DoQ and DoH): `.tls_anchors = &.{ca_der}` adds DER certificates to the trusted
+  ones, and `.tls_system_roots = false` makes them the only ones. DoH reads both when the Resolver is made.
 - `-Ddns-doq=false` (default off under `-Dprofile=small`) leaves the module `quic` out of the binary;
   `transport = .quic` is then refused with `error.NoDoqSupport`.
 
@@ -293,6 +304,5 @@ network; with `-- --doq-server` against a quic-go DoQ server, see `tools/README.
 ## Not provided
 
 DNSSEC validation (the sibling `dnssec` module; `authenticated` is a trusted
-upstream's AD bit), per-record TTLs on each address (`Lookup.detail` has the two families'), session resumption
-over DoT, trust anchors of one's own for DoH, zone transfers. See
+upstream's AD bit), per-record TTLs on each address (`Lookup.detail` has the two families'), zone transfers. See
 `SPEC.md` *What is deliberately not done* and *Backlog / deferred*.

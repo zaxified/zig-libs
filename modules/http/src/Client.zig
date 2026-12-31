@@ -537,10 +537,22 @@ pub const PoolOptions = struct {
 
 pub const TlsOptions = struct {
     verify: Verify = .strict,
+    /// Trust anchors of the caller's, for `strict`: DER certificates trusted
+    /// beside the CA bundle, for a server behind a private CA. A chain that
+    /// ends at one of them, or a server certificate that is one of them,
+    /// verifies; the name is checked as always. At most sixteen
+    /// (`tlsclient`'s bound): with more every dial is `error.TlsFailed`.
+    /// Borrowed for as long as the Client lives.
+    anchors: []const []const u8 = &.{},
+    /// False: this Client reads no system CA store and looks at no
+    /// `Options.shared_ca`, so `anchors` are all it trusts (none: every
+    /// strict dial fails). `loadCaBundle` then loads nothing.
+    system_roots: bool = true,
 
     pub const Verify = enum {
-        /// Verify the certificate chain against the system CA bundle and the
-        /// request host (loaded lazily, once per Client).
+        /// Verify the certificate chain against the system CA bundle (loaded
+        /// lazily, once per Client; not with `system_roots` off) and
+        /// `anchors`, and the certificate against the request host.
         strict,
         /// No certificate or host verification. Testing/diagnostics only.
         insecure_no_verify,
@@ -5241,7 +5253,10 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) 
             .insecure_no_verify => .no_verification,
         },
         .ca = switch (o.tls.verify) {
-            .strict => .{ .bundle = if (c.options.shared_ca) |ca| .{
+            // Without the system's roots the bundle is the client's own,
+            // which `ensureCaBundle` then never fills: a shared one may
+            // have been loaded by somebody else.
+            .strict => .{ .bundle = if (c.sharedCa()) |ca| .{
                 .gpa = c.gpa,
                 .io = io,
                 .lock = &ca.lock,
@@ -5254,6 +5269,7 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) 
             } },
             .insecure_no_verify => .no_verification,
         },
+        .anchors = if (o.tls.verify == .strict) o.tls.anchors else &.{},
         .read_buffer = tls_r,
         .write_buffer = tls_w,
         .entropy = &entropy,
@@ -5391,13 +5407,21 @@ fn mapConnectError(err: anyerror) Error {
 /// Load the system CA bundle once (lazily, like std.http.Client): the
 /// shared one when `Options.shared_ca` is set, else the client's own.
 fn ensureCaBundle(c: *Client) Error!void {
+    if (!c.options.tls.system_roots) return;
     if (c.options.shared_ca) |ca| return ca.load(c.gpa, c.io);
     return loadCa(c.gpa, c.io, &c.ca_lock, &c.ca_bundle, &c.ca_scanned);
 }
 
+/// `Options.shared_ca`, for a client that trusts the system's roots at all
+/// (`TlsOptions.system_roots`).
+fn sharedCa(c: *const Client) ?*CaBundle {
+    return if (c.options.tls.system_roots) c.options.shared_ca else null;
+}
+
 /// Load the CA bundle now instead of on the first HTTPS request — for a
 /// process that confines itself after startup and would then be unable to
-/// read the system store. Idempotent. With `Options.shared_ca`, loads that.
+/// read the system store. Idempotent. With `Options.shared_ca`, loads that;
+/// with `TlsOptions.system_roots` off, nothing.
 pub fn loadCaBundle(c: *Client) Error!void {
     return c.ensureCaBundle();
 }

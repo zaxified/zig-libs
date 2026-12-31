@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-31 · mutation 2026-12-31 (335/346, 11 eq) · src cf9186df86e65440
+**Audit:** review 2026-12-31 · mutation 2026-12-31 (335/346, 11 eq) · src 150438c3c7d5577d
 
 **Hardening:** fuzz 2026-12-31 (CONNECTUDP_FUZZ, ReleaseSafe: targets through templates and back, requests with one octet changed, templates of drawn pieces, any octets as a datagram, the default policy on drawn addresses; 400,000 seeds, every label reached; the proxy's and the client's reading of a stream is not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and already encrypted by whoever cares
 
@@ -273,6 +273,10 @@ of the run: 6 equivalent (a shutdown as the handler leaves, a write that fails o
 the empty name), 5 that nothing here can show (a request with `Connection` over HTTP/2 or HTTP/3, which the
 servers refuse first; an answer of 204, 205 or 206 to an extended CONNECT, which no server of this repository
 gives; the listener taken away at the end, which matters only to a datagram that comes while the handler leaves).
+
+**Source re-pin 2026-12-31 (no run, `cf9186df86e65440` → `150438c3c7d5577d`):** tests only. Five tests of
+`tunnel_test.zig` name their loop's case after the rig has started, not before: a build without TLS skips in the
+start, and the skip wrote the case to stderr, which a lane counts as a failure. No code of the module changed.
 
 ## What is deliberately not done
 
