@@ -109,11 +109,13 @@ test "sent-packet table: 32 octets a packet, 72 with a snapshot, in one piece of
 }
 
 test "sent-packet table: more places than its positions can count are refused before any memory is asked for" {
-    var counting: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    // The allocator refuses its first request and remembers that it was asked: a count of the
+    // allocations that succeeded would be 0 either way.
+    var refusing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     var t: Table = .empty;
-    defer t.deinit(counting.allocator());
-    try testing.expectError(error.OutOfMemory, t.reserve(counting.allocator(), (1 << 31) + 1));
-    try testing.expectEqual(@as(usize, 0), counting.allocations);
+    defer t.deinit(refusing.allocator());
+    try testing.expectError(error.OutOfMemory, t.reserve(refusing.allocator(), (1 << 31) + 1));
+    try testing.expect(!refusing.has_induced_failure);
     try testing.expectEqual(@as(usize, 0), t.ring.len);
 }
 

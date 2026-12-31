@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (3602/3751, 149 eq) · src e455c399ceed4049
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3777/3933, 156 eq) · src 3dcf7c8efef83b3e
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1775,6 +1775,33 @@ with the tests of `endpoint_hosts_test.zig` as they were written with the change
   and its result is used for the endpoint's own places only, never for the table of routes: any constant behaves the
   same.
 - *Without a mutant:* `hosts_len` (comptime; its use as the mask is mutated).
+
+**Mutation 2026-12-31, delta of BBR (182 mutants, ReleaseSafe: 139 of `congestion_bbr.zig`, 12 of
+`delivery_rate.zig`, 31 of the lines changed in `recovery`, `recovery_path`, `congestion`, `sent_packets`, `pacer`
+and the connection):** 175 killed, 7 equivalent, 0 open. 63 survived the suite as it stood with the change: the scripted links of
+the oracle and the bottleneck runs do not come by most rules of the model that take a pause, a mark, a loss taken
+back or a probe that went too high. 56 got a test, most of them of the model alone with its state set by hand: the
+three places of the windowed maximum; the restart after a pause and its pacing rate; what a loss taken back
+restores, once per recovery period; the bound after a probe that lost too much, and no bound from a sample of a
+sender out of data; a mark counted once per round trip and its 70 % bound applied by the next acknowledgement; the
+send quantum's two limits; the cap of the extra acknowledged; the full pipe not judged on rounds out of data;
+Startup left on high loss; the age of the least round trip; the headroom; the waits after a probe that went too
+high; the growth of the bound; ProbeRTT; the end of the recovery period; the least window in the datagram size of
+the moment; which of two packets left later; the first packet after a pause paced at the rate of the path at once;
+the newest packet of a frame gives the sample; a full window with an open pacer is not out of data; a table of sent
+packets refuses a count beyond its positions before it asks for memory. Two were statements with no effect, which
+went (the window copied after a loss that assigns none; an early return of `pacerHeldBack` for BBR).
+- *Equivalent (7):* the initial `send_quantum` (written again in Startup before `quantized` reads it);
+  `extra_acked_since` at a restart (the same branch sets what makes the next update write it first);
+  `state != .startup` beside `undo_state == .startup` (the second implies the first); `probe_up_acked_per_step` in
+  `startProbeBwDown` (read only in ProbeBW_UP, whose every entry writes it); the guard of the phase step before the
+  pipe is full (it changes only what every later probe sets again); the two statements that went.
+- *Without a mutant:* the run took one mutant per guard or key statement, not every operator of every line. Not
+  covered by this score: file-level constants and field defaults at their declaration (comptime; mutated at some of
+  their uses only), a second operator class on a line that already had a mutant, most plain assignments of a state
+  or a gain, the one-line forwarders of `Bbr`, three `Controller` arms for BBR (`init`, `pacingRate`, `deliveryRate`), and the
+  `head` arithmetic of the sent-packet table with snapshots. What holds those is the oracle (693 samples compared with
+  ngtcp2's state) and the bottleneck runs, not a mutant.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
