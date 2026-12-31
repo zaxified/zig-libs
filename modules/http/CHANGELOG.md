@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED** (`Client`): `RequestOptions.address_hint` and `Client.warm`. A caller that had looked a
+  name up could hand the addresses on only as `addresses`, which pins: the connection made served no later request
+  without the same list, and the list was tried one address after another. `address_hint` is used only where a
+  connection has to be made, as a lookup's result is (all at once, the first that answers; at most 16; port 0 is the
+  URL's), and the connection is the origin's like any other; it is ignored beside `addresses`, with a proxy, with a
+  round tripper and after a redirect to another origin. `warm(url, address_hint)` has a connection to the URL's
+  origin stand in the pool without sending a request (`.stood` or `.made`; `error.InvalidOptions` without a pool or
+  with a round tripper; canceled, it leaves nothing behind). Nothing that exists changes. Tests:
+  `src/addresses_test.zig`, `src/Client.zig`.
 - **2026-12-31** — **ADDED** (`Client`): `TlsOptions.anchors` and `TlsOptions.system_roots`. A server behind a
   private CA could be verified only with its certificate in the system store. `anchors` are DER certificates (at
   most sixteen, `tlsclient`'s bound; with more every dial is `error.TlsFailed`) trusted beside the CA bundle for

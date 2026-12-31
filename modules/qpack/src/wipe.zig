@@ -64,3 +64,20 @@ test "zero clears every offset and length" {
         }
     };
 }
+
+test "ensureUnusedKeeping: growth ends at keep when keep is exactly enough, and steps over it when it is not" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer release(gpa, &list);
+    try ensureUnusedKeeping(gpa, &list, 10, 100);
+    try std.testing.expectEqual(@as(usize, 64), list.capacity);
+    list.appendSliceAssumeCapacity("0123456789");
+    // 10 held and 90 more are the 100 kept: the doubling to 128 is cut there.
+    try ensureUnusedKeeping(gpa, &list, 90, 100);
+    try std.testing.expectEqual(@as(usize, 100), list.capacity);
+    try std.testing.expectEqualStrings("0123456789", list.items);
+    // One more than is kept: the step is taken whole.
+    try ensureUnusedKeeping(gpa, &list, 91, 100);
+    try std.testing.expectEqual(@as(usize, 200), list.capacity);
+    try std.testing.expectEqualStrings("0123456789", list.items);
+}

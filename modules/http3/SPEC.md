@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (1935/2043, 108 eq) · src 87a0698884405f07
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1963/2072, 109 eq) · src 3f8d49df96dc444c
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -58,7 +58,8 @@ the project's public reputation, not read or measured.
 | signing off the worker's thread (BoringSSL: `SSL_PRIVATE_KEY_METHOD`; what the three surveyed do with it was not looked at) | done, opt-in: `Options.signers`, RSA by default. Not for a configuration of one client (`Admission.Accept.tls`), and a key that is with somebody else (`CertifiedKey.offload`) is not answered |
 | event "room again" for a detached response (`DetachedEvent.room`) | done |
 | client: migration to another network | done: `Client.move`; by itself with `connections.watch_network` (rtnetlink, which Chromium's address tracker on Linux reads too; not compared with what the three surveyed do); what cannot migrate is retired |
-| client: race with TCP, repeats of idempotent requests | missing, nobody would |
+| client: race with TCP | done: `discovery.race_ms` (TCP made ready beside a new connection after a head start of fixed length; Chromium takes the delay of its TCP job from the path's round trip; not compared with what the three surveyed do) |
+| client: repeats of idempotent requests | missing, nobody would |
 | client: ICMP "unreachable" ends an attempt that has heard nothing (msquic; Linux for TCP) | done |
 
 **Where we are ahead:** nothing claimed. **Where we are behind:** the rows above marked *a user would notice*.
@@ -1009,6 +1010,43 @@ the time is over AND the origin has made it anew. Without the mark the origin's 
 once, and every second request that cannot be repeated would end in a 421. An `Alt-Svc` in the 421 itself is not read, over
 either protocol.
 
+**Two ways at once** (2026-12-31; `Trip.toBeSent`, `Race`). Three clocks run while a request waits for a connection
+that is being made: `race_ms`, `fallback_ms`, and the outer client's `connect_timeout_ms`.
+
+- *The race.* When a connection has been in the making for `race_ms` (the stages `dialing` and `held`; after one that
+  stood and went, the next one has the time anew), a task runs `http.Client.warm` of the client for TCP: a connection to the
+  origin, made ready and put into that client's pool, nothing sent. The task says what became of it under the lock of
+  the request's exchange and rings it. If TCP stands while HTTP/3 has no connection, the request leaves exactly as it
+  does when `fallback_ms` has passed: it quits its place, the alternative gets the mark `late` (not when the wait was
+  for the limit of connections), and the answer comes over TCP, from the connection made ready unless another request
+  took it. If HTTP/3 stands first, what the task says is not looked at any more, and the task is canceled when the
+  wait ends (the request has its stream, or has left); a connection it had finished by then stays in the pool. A way
+  over TCP that cannot be made says nothing, and the request waits for HTTP/3 as before.
+- *Why a head start and not both at once:* an HTTP/3 handshake takes one round trip and TCP with TLS two, so on a path
+  where UDP works HTTP/3 stands first even when TCP begins at the same moment, and every new HTTP/3 connection would
+  cost the server a TCP handshake that is thrown away. With 100 ms only connections slower than that pay it. Chromium
+  delays its TCP job by a time taken from the path's measured round trip; here the time is fixed.
+- *The task's end.* `Race` lives in the frame of `toBeSent`, and its `defer` is declared before the exchange is
+  locked, so the task is canceled and joined after the lock is given up (it takes that lock to report) and before the
+  frame is gone. A wait runs one race at most.
+- *No race.* Three cases are tested for (`mayRace`): `http3_only`; a request with `RequestOptions.addresses` (`warm`
+  has no pin, and the request would not take the connection); `inline_blocking` in the outer client or in the one for
+  TCP (nothing may run beside the caller's thread). Four need no test: `race_ms` 0 sets no time; `race_ms` not below
+  `fallback_ms` never comes to its time, the fallback being first; a client for TCP without a pool or with a round
+  tripper has `warm` refuse, which is a way that cannot be made; an `Io` without a task to spare starts none. Then
+  TCP begins when HTTP/3 is given up.
+- *A connection without a free stream.* A request in the stage `connected` waits `full_ms` and then leaves for TCP
+  without a mark: the alternative works, it is only full. RFC 9114 section 3.3 asks for one connection to a server, so
+  the way out is TCP and not a second connection of HTTP/3. With `http3_only` and with `full_ms = 0` it waits for
+  `total_timeout_ms`, as before. A tunnel that waits for the server's SETTINGS is in that stage too, and leaves with it.
+- *Addresses.* `Trip.seen` keeps what this request saw looked up for the origin's own name (not for an alternative
+  under another name: those are another host's), with the port taken off, and `overTcp` passes it as
+  `RequestOptions.address_hint`; the race's `warm` gets it too. A first request that asked the DNS for an HTTPS record
+  takes the addresses from its question (`Question.found`). When the record came before them, it waits for them for
+  `HttpsRecords.wait_ms` at most, as the record is waited for behind the addresses: the lookup beside the question
+  began earlier than any that TCP would begin now, but a connection may stand in the pool for TCP that needs none, and
+  for that one the wait is lost time. Who brings `addresses` gets no hint beside them.
+
 **Discovery by DNS** (RFC 9460; `https_records.zig` reads the records, `client_ask.zig` asks). Off unless
 `discovery.https_records` names a function that asks the DNS: a resolver is a choice of its own, and `dns` would be a
 dependency of every client (its few lines are in the README, compiled by `client_dns_test`). The function hands over each
@@ -1129,7 +1167,23 @@ over TCP, as if it had not been early ("Sent or not").
   one question, one lookup and one connection; an answer that does not come, or comes later; a caller that is canceled, and `deinit`,
   while the question is open; the filter; an answer that leads to a server with another certificate; 421; names that are none of
   hosts, with a whole request; a lookup that does not end, its count and its clock; the README's hook
-  with `dns` against a stub. The rules of the records are in `https_records.zig`, the table above in `alt_svc.zig`.
+  with `dns` against a stub; with the lookups of the client for TCP counted too, a request for whose origin the DNS
+  has no HTTP/3 goes over TCP after one lookup (the record first and the addresses behind it, with patience and
+  without; a record that never comes; a record whose place the filter refuses). The rules of the records are in
+  `https_records.zig`, the table above in `alt_svc.zig`.
+- `client_race_test`: the race with TCP over loopback. A UDP port where nobody answers, an hour to fall back and
+  five seconds for the request, fewer than a handshake that nobody answers lasts: the answer comes over TCP, on the
+  connection that was made ready, after one lookup, the alternative is marked as late, and the next requests do not
+  try HTTP/3. A TCP port that takes the connection and never speaks, and an HTTP/3 server that stands still until the
+  test has that connection in its hand: TCP was begun no sooner than `race_ms`, the answer comes over HTTP/3 and the
+  connection ends. A TCP port where nobody listens: the request waits for HTTP/3. Six cases without a race (the six
+  of the design), each of which takes no less than `fallback_ms`. A connection that stands without a stream for the
+  request: nothing is made over TCP. A server that stands still, comes up, and falls silent until its connection is
+  gone: TCP was begun once. A connection with one stream, held: the next request is over TCP after `full_ms` with the
+  alternative unmarked, over HTTP/3 again when the stream is free, and with `full_ms = 0` it waits. A connection
+  without a stream that goes, and a second one: the request is still there when `full_ms` of the first has passed.
+  The addresses HTTP/3 looked up are TCP's at the URL's port, and those of an alternative with another name are not.
+  The one bound from above here is the request's own `total_timeout_ms`; three of the tests wait for it, 1.5 to 2.5 s.
 - `client_pool_test`: the client's pool without threads or sockets, for orders of events that a real engine brings about only
   now and then: attempts at several addresses, step by step, a connection that is up in the moment of its end, and what is said of
   each address. `client_history` has the rules of what is remembered; `client_life_test` a server whose name has a dead address in
@@ -1387,6 +1441,18 @@ over a kernel's QUIC sockets has to answer these.
   comes one callback later (two places), the second look of `Own.load` without a writer in between, the wipe of a stack
   copy. Lines of the change without a mutant: the mapping of errors, defaults, field declarations, comptime constants.
   Not in this run: `http`'s `mux.zig` (the fields scanned once), which is that module's.
+- **Mutation 2026-12-31, delta of the client's race with TCP (29 mutants, all of `client.zig`: the clocks `race_ms`
+  and `full_ms` in the wait for a stream, when TCP is begun and what ends the wait, the task that makes TCP ready,
+  the addresses handed on to TCP),** ReleaseSafe, schemata, the client's tests (`client_race_test`,
+  `client_find_test`, `client_dns_test`, `client_test`, `client_life_test`) for each: 28 killed, 1 unobservable (TCP
+  made ready and the connection standing within one wake of the waiter: a tie of two threads, in which the request is
+  answered either way), 0 open. The first run left 9 survivors. Besides the tie they showed one fault of the change
+  (TCP was also begun while a connection stood that had no stream for the request, and again after a connection had
+  gone: it is begun only while one is in the making now) and gaps in the tests: the first race test passed without
+  the race, because the unanswered handshake ended by itself inside the request's time (the request has less time
+  than the handshake now, and the mark is read); the head start of HTTP/3 was not bounded from below; nothing showed
+  that TCP is begun once, that a connection that goes takes `full_ms` with it, that after the filter's refusal TCP
+  goes where the question found the origin, or that `full_ms` is not read without a way over TCP.
 - **Mutation 2026-12-31, delta of the table of used tokens in a file (4 mutants, all of `user_engine.zig`: the two
   refusals of `Options.remembered_tokens_file` without a key or a size, the table of the file taken as the
   engine's, the table in memory where no file is named),** ReleaseSafe, schemata, the tests of tokens, of the
@@ -1520,16 +1586,17 @@ over a kernel's QUIC sockets has to answer these.
   just before the crowd, a slow machine let the crowd in first, and the ceiling refused the honest ones at the door,
   which the test counted as closed (sending the crowd first fails it the same way every time). `attack` waits for the
   honest connections now, and a failure prints its figures. The burn of 2026-12-29 may have been the same; not run again.
-- **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
-  (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
-  later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are
-  tried one after another, where a lookup's race. What it needs is a hint in `http`, used as a lookup's result is. Size: S, in `http`.
-- **Client: a race with TCP.** HTTP/3 has `fallback_ms`, then TCP begins; both at once would cost less time when UDP is
-  blocked.
-- **Client: falling back from a full connection** (2026-12-25). Under discovery a request behind a connection whose streams are
-  all in use (long answers, WebSockets) could go over TCP after a while, or get a second connection; today it waits for
-  `total_timeout_ms`. Needs a decision: RFC 9114 section 3.3 asks for one connection to a server, and a clock that is too short
-  would move requests to TCP that a free stream serves a moment later. Size: S.
+- **Client: what the race with TCP leaves** (2026-12-31). `race_ms` is a fixed time; one taken from the round trip the
+  path was last seen to have (as Chromium does) would begin TCP sooner on a fast path and spare a slow one the TCP
+  handshake that is thrown away. A request with `RequestOptions.addresses` has no race (`http.Client.warm` takes no
+  pin). Size: S each.
+- **Client: the addresses are still looked up twice in two cases** (2026-12-31): when the HTTPS record came before the
+  addresses and they take longer than `HttpsRecords.wait_ms` behind it (waiting longer would hold up a request for
+  which a connection stands over TCP; `http.Client` would have to say whether one does), and when the alternative has
+  another name than the origin. Size: S.
+- **Client: a connection without a free stream sends requests over TCP after `full_ms`, never to a second connection
+  of HTTP/3** (2026-12-31; RFC 9114 section 3.3 asks for one). A client with many long answers to one server and no
+  TCP there (`http3_only`) waits. Not asked for.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.

@@ -116,6 +116,27 @@ judges destinations needs `redirect_filter` too (or `follow_redirects = false`).
 With a proxy for the URL, or a `round_tripper` without `takes_addresses`, the
 request fails with `error.InvalidOptions`. `http3.Client` takes them.
 
+`RequestOptions.address_hint` is for a caller that only wants to save the
+lookup: addresses it has looked up itself a moment ago. They pin nothing. A
+connection that stands for the origin is taken as always and the hint is not
+looked at; where one has to be made, it is made to the hint (at most 16, port 0
+the URL's) as it would be to a lookup's result, all at once and the first that
+answers, and it serves later requests like any other. Beside `addresses`, with a
+proxy for the URL and with a `round_tripper` the hint is ignored, and a redirect
+to another origin is looked up.
+
+### A connection made ahead
+
+`Client.warm(url, address_hint)` has a connection to the URL's origin stand in
+the pool: TCP, for `https://` the TLS handshake, and what HTTP/2 says first;
+nothing else is sent. It answers `.stood` when the pool had one that a request
+would take, `.made` when it made one. It blocks; run it as a task to have it
+beside other work, and cancel the task to end it (`error.Canceled`, no
+connection left behind). For a caller that knows a request is coming, or that
+has two ways to a server and takes the one that stands first: `http3.Client`
+makes TCP ready so while a connection of HTTP/3 takes its time. Without a pool
+or with a `round_tripper` it is `error.InvalidOptions`.
+
 ### Interceptors (auth, retry, tracing)
 
 `Client.Options.interceptors` wraps every `request`/`requestPlain` the way a
