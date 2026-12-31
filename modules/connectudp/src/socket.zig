@@ -289,6 +289,12 @@ test "a datagram over the MTU of the path is dropped, not fragmented, and the so
     try testing.expectEqual(Sent.dropped, s.send(big));
     try testing.expectEqual(Sent.sent, s.send(big[0..65507]));
     try testing.expectEqual(Sent.sent, s.send("small"));
+    // The loopback cannot show the rest, no datagram being longer than its MTU and short enough for IPv4: on a
+    // path with a smaller MTU the same holds because Don't Fragment is set.
+    var how: u32 = 0;
+    var how_len: linux.socklen_t = @sizeOf(u32);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.getsockopt(s.fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, std.mem.asBytes(&how), &how_len)));
+    try testing.expectEqual(linux.IP.PMTUDISC_DO, how);
 }
 
 test "an address is this host's own when a socket may have it: the loopback's whole range, and not a stranger's" {
@@ -336,4 +342,9 @@ test "IPv6: a socket to the loopback reaches it" {
     try testing.expectEqual(1, linux.poll(&fds, 1, 1000));
     const got = linux.recvfrom(fd, &buf, buf.len, 0, null, null);
     try testing.expectEqualStrings("six", buf[0..got]);
+    // Never fragmented here either.
+    var how: u32 = 0;
+    var how_len: linux.socklen_t = @sizeOf(u32);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.getsockopt(s.fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, std.mem.asBytes(&how), &how_len)));
+    try testing.expectEqual(linux.IPV6.PMTUDISC_DO, how);
 }

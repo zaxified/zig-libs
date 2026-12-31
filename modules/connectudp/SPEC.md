@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-31 · mutation 2026-12-31 (335/346, 11 eq) · src cf9186df86e65440
 
 **Hardening:** fuzz 2026-12-31 (CONNECTUDP_FUZZ, ReleaseSafe: targets through templates and back, requests with one octet changed, templates of drawn pieces, any octets as a datagram, the default policy on drawn addresses; 400,000 seeds, every label reached; the proxy's and the client's reading of a stream is not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and already encrypted by whoever cares
 
@@ -230,15 +230,20 @@ was understood and will not be served for this client, and a 502 reads as a faul
 - `frame.zig`, `policy.zig`: the Context ID in its four lengths and the limit of a payload; the address table, row
   by row, both families, mapped and NAT64;
 - `socket.zig`: the connected socket on the loopback of both families: only the target is heard, a payload over the
-  limit, the wake, a target that is not there, a payload over the MTU; which addresses are the host's own;
+  limit, the wake, a target that is not there, a payload over the MTU and the socket's Don't Fragment option (the
+  loopback's MTU is above what UDP carries, so sending cannot show it); which addresses are the host's own;
 - `tunnel_test.zig`: whole tunnels over HTTP/3 with datagrams, HTTP/3 with capsules (either side without
-  datagrams), and HTTP/1.1; every refusal with its status and `Proxy-Status`, the host's own address and an
-  unroutable one among them; names through a resolver of the test and through the system's, and a lookup that
-  gives a hundred addresses (an `Io` of the test); idle, also under datagrams that are all dropped; a client that
-  takes nothing, over HTTP/1.1 and over HTTP/3; a target that is gone; drops; raw capsules at the edges of the
-  payload's limit, at a proxy with a small buffer and at one with the largest; requests and answers that say they
-  have content, and answers of a server of the test that are no switch to `connect-udp`; the client's reading of
-  capsules that do not fit and of a stream cut inside one; the bound on tunnels; bad options;
+  datagrams), HTTP/1.1, and HTTP/1.1 under TLS, where a write to a client that takes nothing must not hold the
+  read; every refusal with its status and `Proxy-Status`, the host's own address and an unroutable one among
+  them; names through a resolver of the test and through the system's, and a lookup that gives a hundred
+  addresses (an `Io` of the test); idle in each direction, also under datagrams that are all dropped; a client
+  that takes nothing, over HTTP/1.1 and over HTTP/3, and one that goes away under a write; a target that is gone,
+  found by the thread that listens and by the one that sends; drops; raw capsules at the edges of the payload's
+  limit, at a proxy with a small buffer and at one with the largest; what `serve` returns for each way a stream
+  ends (in order, cut at each place of a capsule, a payload longer than UDP has, ended by the proxy itself);
+  requests and answers that say they have content, and answers of a server of the test that are no switch to
+  `connect-udp`, a redirect among them; the client's reading of capsules that do not fit and of a stream cut
+  inside one; the bound on tunnels; bad options;
 - `fuzz_test.zig`, driver prefix `CONNECTUDP_FUZZ`: a drawn target through a template and back; the same request
   with one octet changed (a target that is read is sound and reads back as itself); templates of drawn pieces
   (refused, or readable exactly when their expansion is read back); any octets as a datagram against the integer
@@ -256,6 +261,18 @@ target were gone (read from the kernel's behaviour, not run: it needs a path wit
 hop's). The MEDIUM ones are the fourth rule of *Who may be reached*, 168.63.129.16, the exact limit of a capsule's
 payload, what the client asks of a 101, the idle time under dropped datagrams, the wording of what a client in a
 tunnel of QUIC datagrams does not hear, the skipped test of the system's resolver, and branches no test reached.
+
+**Mutation 2026-12-31** (the whole module, schemata, ReleaseSafe: 346 mutants in `proxy`, `target`, `frame`,
+`policy`, `socket` and `client`): 284 were killed by the tests the review left, 62 survived. 51 of those are killed
+by tests written for them, and they found what had never run: HTTP/1.1 under TLS (the only place where
+`Upgraded.share` does anything), a target found gone by the thread that sends, what `serve` returns for a stream
+cut inside a capsule, the idle time counted from payloads of the target alone, the socket's Don't Fragment
+option, the client's reading of a redirect and of a capsule at each edge of its buffer. One check in the proxy's
+reading of capsules was a second copy of `toTarget`'s and is gone. 11 are left, each with its reason in the table
+of the run: 6 equivalent (a shutdown as the handler leaves, a write that fails only where the read is over too,
+the empty name), 5 that nothing here can show (a request with `Connection` over HTTP/2 or HTTP/3, which the
+servers refuse first; an answer of 204, 205 or 206 to an extended CONNECT, which no server of this repository
+gives; the listener taken away at the end, which matters only to a datagram that comes while the handler leaves).
 
 ## What is deliberately not done
 
@@ -279,6 +296,9 @@ tunnel of QUIC datagrams does not hear, the skipped test of the system's resolve
   and is lost to such a client. UDP may lose a payload, and this one is lost rarely and early; a proxy of another
   make that falls back to capsules for large payloads is not heard at all.
 - `http.Client`'s extended CONNECT over HTTP/2 was not run with this protocol: no proxy here speaks it.
+- The client's refusal of a 204, 205 or 206 to an extended CONNECT was not run: no server here gives such an
+  answer (`http`'s and `http3`'s answer 200 or refuse). It needs a server of the test that speaks HTTP/2 or
+  HTTP/3 by hand, or a foreign one.
 - The system resolver's result is used in its order; no preference of family and no second address when the first
   allowed one turns out unreachable after the answer, or is the host's own.
 - What a router's "fragmentation needed" does to a tunnel was not run: no test here has a path with a smaller MTU

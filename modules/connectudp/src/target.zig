@@ -421,6 +421,9 @@ test "a host is an address of either family or a name of the DNS, and a mapped a
         // What a resolver may take for an address.
                 "127.1",     "1.2.3",       "2130706433",
         "0x7f.1",       "0x7f000001",     "0X7F000001", "a.0x",    "999.1.1.1", "1.2.3.4.5", "01.2.3.4",
+        // A last label of one digit.
+           "a.0",
+        "a.7",
     }) |bad| {
         errdefer std.debug.print("  taken: \"{s}\"\n", .{bad});
         try testing.expectError(error.InvalidHost, Target.parse(bad, "443"));
@@ -439,6 +442,11 @@ test "a host is an address of either family or a name of the DNS, and a mapped a
     _ = try parseHost("1e100.net");
     _ = try parseHost("0x.example");
     _ = try parseHost("4.example");
+    // Only "0x" in front makes a label hexadecimal, and only digits of that base behind it keep it a number.
+    _ = try parseHost("node.axe");
+    _ = try parseHost("exec");
+    _ = try parseHost("a.0abc");
+    _ = try parseHost("a.0xg");
 }
 
 test "a port is a number from 1 to 65535" {
@@ -531,6 +539,11 @@ test "a template that breaks the rules of section 2 is refused" {
         "https://example.org",
         "https://example.org?h={target_host}&p={target_port}",
         "https://{target_host}/udp/{target_port}/",
+        // What no authority holds, each by itself.
+        "https://exa{mple.org/udp/{target_host}/{target_port}/",
+        "https://exa}mple.org/udp/{target_host}/{target_port}/",
+        "https://example.org?x/udp/{target_host}/{target_port}/",
+        "https://example.org#x/udp/{target_host}/{target_port}/",
         // One of the two is missing, or there twice.
         "https://example.org/udp/{target_host}/",
         "https://example.org/udp/{target_port}/",
@@ -579,6 +592,8 @@ test "a template is readable when nothing a value could hold follows a variable,
         // A variable without a value writes nothing: what counts is the text after it.
         .{ .text = "/{target_host}{foo}/{target_port}", .readable = true },
         .{ .text = "/{target_port}{foo}{target_host}", .readable = false },
+        // Text that a value could hold is in the way only directly behind a value.
+        .{ .text = "/{target_host}/{target_port}/{foo}x", .readable = true },
         .{ .text = "/{target_host}{target_port}", .readable = false },
         .{ .text = "/{target_host}x/{target_port}", .readable = false },
         .{ .text = "/{target_port}-{target_host}", .readable = false },
@@ -588,6 +603,9 @@ test "a template is readable when nothing a value could hold follows a variable,
         // A "?" at the end is lost on the way unless a query began before it.
         .{ .text = "/{target_host}/{target_port}?", .readable = false },
         .{ .text = "/{target_host}/{target_port}?{foo}", .readable = false },
+        // It is not at the end when text follows it, directly or behind a variable without a value.
+        .{ .text = "/{target_host}/{target_port}?x", .readable = true },
+        .{ .text = "/{target_host}/{target_port}?{foo}y", .readable = true },
         .{ .text = "/a?x={target_host}&y={target_port}?", .readable = true },
         .{ .text = "/{?target_host,target_port}?", .readable = true },
         .{ .text = "/?{target_host}/{target_port}", .readable = true },
@@ -656,6 +674,9 @@ test "a request is matched to the octet: another path, a missing part and a bad 
     try testing.expectError(error.NoMatch, q.match("/masque", "target_host=192.0.2.6&target_port=443&x=1", &name));
     try testing.expectError(error.NoMatch, q.match("/masque", "target_host=192.0.2.6", &name));
     try testing.expectError(error.NoMatch, q.match("/masque", "", &name));
+    // A value without its name, and one without the "=" behind its name.
+    try testing.expectError(error.NoMatch, q.match("/masque", "=192.0.2.6&=443", &name));
+    try testing.expectError(error.NoMatch, q.match("/masque", "target_host192.0.2.6&target_port443", &name));
     // A value ends where its part of the request ends, and one of nothing is none.
     const two: Template = try .parsePath("/u/{target_host}{?target_port}");
     try expectTarget("a.example:9", try two.match("/u/a.example", "target_port=9", &name));

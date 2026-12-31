@@ -420,8 +420,8 @@ const Tunnel = struct {
                 error.EndOfStream => return error.Truncated,
                 error.ReadFailed => return,
             };
+            // One that is longer than UDP has ends the tunnel there (`toTarget`), and this read with it.
             t.toTarget(value);
-            if (t.end.load(.acquire) == .violation) return error.PayloadTooLong;
         }
     }
 

@@ -51,9 +51,13 @@ const Rig = struct {
     authorization: [32]u8,
     authorization_len: usize,
     said_capsules: bool,
+    /// How many requests `Proxy.serve` has come back from, and with which error the last one did (0: with none).
+    returned: std.atomic.Value(u32),
+    failure: std.atomic.Value(u16),
 
     const How = struct {
-        over: enum { h3, h1 } = .h3,
+        /// `h1s`: HTTP/1.1 under TLS.
+        over: enum { h3, h1, h1s } = .h3,
         server_datagrams: bool = true,
         client_datagrams: bool = true,
         /// `http3.Server`: for how long a client may take nothing of an answer, in nanoseconds.
@@ -66,34 +70,45 @@ const Rig = struct {
         rig.judge = null;
         rig.authorization_len = 0;
         rig.said_capsules = false;
+        rig.returned = .init(0);
+        rig.failure = .init(0);
         rig.threaded = .init(gpa, .{});
         errdefer rig.threaded.deinit();
         const io = rig.threaded.io();
         rig.proxy = try .init(gpa, io, how.proxy);
-        if (how.over == .h1) {
-            rig.server1 = http.Server.init(io, gpa, .{ .handler = handler, .context = rig });
+        if (how.over != .h1) {
+            if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
+            const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+            try tlsserver.keys.CertKeyPair.fromPem(&rig.pair, gpa, kv.cert_pem, kv.key_pem);
+            rig.identity = rig.pair.certifiedKey();
+            rig.tls = .{
+                .certificate = .{ .fixed = &rig.identity },
+                .random = undefined, // replaced per connection by the server
+                .alpn_protocols = &.{ "h2", "http/1.1" },
+            };
+        }
+        errdefer if (how.over != .h1) rig.pair.deinit(gpa);
+        if (how.over != .h3) {
+            rig.server1 = http.Server.init(io, gpa, .{
+                .handler = handler,
+                .context = rig,
+                // Without TLS in the build `TlsOptions` is void, so that arm must not be analysed.
+                .tls = if (comptime !http.Server.tls_enabled) null else if (how.over == .h1s) .{ .config = &rig.tls } else null,
+            });
             errdefer rig.server1.deinit();
             rig.server1.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
-            rig.client = http.Client.init(io, gpa, .{});
+            // It asks for no HTTP/2, so the server's "http/1.1" is what the two agree on.
+            rig.client = http.Client.init(io, gpa, .{ .tls = .{ .verify = .insecure_no_verify } });
             errdefer rig.client.deinit();
             rig.thread1 = try std.Thread.spawn(.{}, serve1, .{&rig.server1});
-            return rig.names("http", rig.server1.boundAddress().getPort());
+            return rig.names(if (how.over == .h1s) "https" else "http", rig.server1.boundAddress().getPort());
         }
-        if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
-        const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
-        try tlsserver.keys.CertKeyPair.fromPem(&rig.pair, gpa, kv.cert_pem, kv.key_pem);
-        errdefer rig.pair.deinit(gpa);
-        rig.identity = rig.pair.certifiedKey();
-        rig.tls = .{
-            .certificate = .{ .fixed = &rig.identity },
-            .random = undefined, // replaced per connection by the server
-            .alpn_protocols = &.{ "h2", "http/1.1" },
-        };
         rig.server3.init(gpa, io, .{
             .http = .{
                 .handler = handler,
                 .context = rig,
-                .connect_protocols = &.{root.token},
+                // The second so that a request for it reaches the handler, and the proxy has to refuse it.
+                .connect_protocols = &.{ root.token, "websocket" },
                 .datagrams = if (how.server_datagrams) .{} else null,
                 .write_timeout = how.write_timeout orelse 60 * std.time.ns_per_s,
             },
@@ -126,12 +141,12 @@ const Rig = struct {
         if (rig.how.over == .h3) {
             rig.client3.deinit();
             rig.server3.deinit();
-            rig.pair.deinit(gpa);
         } else {
             rig.server1.shutdown();
             rig.thread1.join();
             rig.server1.deinit();
         }
+        if (rig.how.over != .h1) rig.pair.deinit(gpa);
         rig.threaded.deinit();
     }
 
@@ -141,10 +156,26 @@ const Rig = struct {
         rig.authorization_len = @min(authorization.len, rig.authorization.len);
         @memcpy(rig.authorization[0..rig.authorization_len], authorization[0..rig.authorization_len]);
         rig.said_capsules = if (req.header(capsule.header_name)) |v| std.mem.eql(u8, v, "?1") else false;
-        return rig.proxy.serve(req, rw, .{
+        const result = rig.proxy.serve(req, rw, .{
             .datagrams = if (rig.how.over == .h3) rig.server3.datagrams(req) else null,
             .policy = rig.judge,
         });
+        rig.failure.store(if (result) |_| 0 else |err| @intFromError(err), .release);
+        _ = rig.returned.fetchAdd(1, .acq_rel);
+        return result;
+    }
+
+    /// Waits until `Proxy.serve` has come back from `n` requests, and gives the error of the last one.
+    fn served(rig: *Rig, n: u32) !?anyerror {
+        const io = rig.threaded.io();
+        const began = Io.Clock.awake.now(io);
+        while (rig.returned.load(.acquire) < n) {
+            if (rig.elapsedMs(began) > 10_000) return error.NeverReturned;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        const code = rig.failure.load(.acquire);
+        const last: ?anyerror = if (code == 0) null else @errorFromInt(code);
+        return last;
     }
 
     /// A tunnel to `host` and `port` through the rig's client.
@@ -281,12 +312,15 @@ test "over HTTP/3 where a side has no datagrams the same payloads go in capsules
 
 test "over HTTP/1.1 the request is an Upgrade, the answer a 101, and the payloads go in capsules" {
     var rig: Rig = undefined;
-    try rig.start(.{ .over = .h1 });
+    // Without an idle time, which is then no reason to end.
+    try rig.start(.{ .over = .h1, .proxy = .{ .policy = loopback_policy, .idle_ms = 0 } });
     defer rig.stop();
     const peer: Peer = try .init();
     defer peer.deinit();
     var status: u16 = 0;
-    var t = try rig.open("127.0.0.1", peer.port, .{ .status = &status });
+    // As many fields of its own as a request may have.
+    const fields: [root.client.max_headers]http.Header = @splat(.{ .name = "X-A", .value = "b" });
+    var t = try rig.open("127.0.0.1", peer.port, .{ .status = &status, .headers = &fields });
     defer t.deinit();
     try testing.expectEqual(101, status);
     try testing.expectEqual(.http1_1, t.res.proto());
@@ -300,6 +334,8 @@ test "over HTTP/1.1 the request is an Upgrade, the answer a 101, and the payload
     defer gpa.free(too_long);
     @memset(too_long, 0);
     try testing.expectError(error.TooLarge, t.send(too_long));
+    // The longest UDP has is sent, and is the proxy's to drop: it carries 1500 octets.
+    try t.send(too_long[0..65527]);
     try t.send("still here");
     var buf: [64]u8 = undefined;
     var from: u16 = 0;
@@ -307,6 +343,8 @@ test "over HTTP/1.1 the request is an Upgrade, the answer a 101, and the payload
     try testing.expect(t.finish(10_000));
     try rig.settles("open", 0);
     try testing.expectEqual(4, rig.proxy.stats().to_target);
+    try testing.expectEqual(1, rig.proxy.stats().dropped_to_target);
+    try testing.expectEqual(0, rig.proxy.stats().ended_idle);
 }
 
 test "a request that is not one for a tunnel, or names no target, is refused with its reason" {
@@ -334,8 +372,9 @@ test "a request that is not one for a tunnel, or names no target, is refused wit
             try testing.expectEqualStrings("", a.proxyStatus());
             try testing.expectEqual(n, rig.proxy.stats().refused);
         }
-        // Over HTTP/1.1 an upgrade to something else is not for this proxy either.
-        if (over == .h1) try testing.expectEqual(400, (try rig.ask("/.well-known/masque/udp/127.0.0.1/53/", "websocket")).status);
+        // An upgrade to something else, or an extended CONNECT of another protocol, is not for this proxy either.
+        try testing.expectEqual(400, (try rig.ask("/.well-known/masque/udp/127.0.0.1/53/", "websocket")).status);
+        try testing.expectEqual(cases.len + 1, rig.proxy.stats().refused);
         try testing.expectEqual(0, rig.proxy.stats().opened);
         try testing.expectEqual(0, rig.proxy.stats().open);
     }
@@ -539,9 +578,11 @@ fn resolvesToV4Loopback(io: Io, name: []const u8) !bool {
 }
 
 /// An `Io` whose lookup gives a hundred addresses for every name, as a hosts file may: more than any queue of the
-/// proxy holds. The sixteenth is the loopback, the others are of a private network.
+/// proxy holds. The sixteenth is the loopback, given as an IPv4-mapped address; the others are of a private network.
 const ManyNames = struct {
     var vtable: Io.VTable = undefined;
+    /// How many addresses a name has.
+    var count: usize = 100;
 
     fn io(under: Io) Io {
         vtable = under.vtable.*;
@@ -552,9 +593,12 @@ const ManyNames = struct {
     fn lookup(userdata: ?*anyopaque, _: Io.net.HostName, resolved: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
         const self: Io = .{ .userdata = userdata, .vtable = &vtable };
         defer resolved.close(self);
-        for (1..101) |n| {
-            const ip: [4]u8 = if (n == 16) .{ 127, 0, 0, 1 } else .{ 10, 0, 0, @intCast(n) };
-            resolved.putOne(self, .{ .address = .{ .ip4 = .{ .bytes = ip, .port = options.port } } }) catch |err| switch (err) {
+        for (1..count + 1) |n| {
+            const address: Io.net.IpAddress = if (n == 16)
+                .{ .ip6 = .{ .bytes = @as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff, 127, 0, 0, 1 }, .port = options.port } }
+            else
+                .{ .ip4 = .{ .bytes = .{ 10, 0, 0, @intCast(n) }, .port = options.port } };
+            resolved.putOne(self, .{ .address = address }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.Closed => unreachable,
             };
@@ -580,36 +624,115 @@ test "a name with more addresses than a queue holds: the lookup is not left wait
     try testing.expectEqual(16, judge.count);
     try testing.expect(judge.seen[0].eql(netaddr.parseIp("10.0.0.1").?));
     try testing.expect(judge.seen[14].eql(netaddr.parseIp("10.0.0.15").?));
+    // Judged, and reached, as the IPv4 address it is.
     try testing.expect(judge.seen[15].eql(netaddr.parseIp("127.0.0.1").?));
+
+    // A lookup that ends without an address and without an error is a name without one.
+    ManyNames.count = 0;
+    defer ManyNames.count = 100;
+    judge.count = 0;
+    const a = try rig.ask("/.well-known/masque/udp/none.test/53/", root.token);
+    try testing.expectEqual(502, a.status);
+    try testing.expectEqualStrings("connectudp; error=dns_error", a.proxyStatus());
+    try testing.expectEqual(0, judge.count);
 }
 
 test "a tunnel nothing passes through is ended after the idle time, and one in use is not" {
+    // In QUIC datagrams and in capsules: each way of carrying a payload counts it by itself.
+    for ([_]@FieldType(Rig.How, "over"){ .h3, .h1 }) |over| {
+        errdefer std.debug.print("  over {t}\n", .{over});
+        var rig: Rig = undefined;
+        try rig.start(.{ .over = over, .proxy = .{ .policy = loopback_policy, .idle_ms = 300 } });
+        defer rig.stop();
+        const peer: Peer = try .init();
+        defer peer.deinit();
+        var t = try rig.open("127.0.0.1", peer.port, .{});
+        defer t.deinit();
+        const io = rig.threaded.io();
+        var buf: [64]u8 = undefined;
+        var from: u16 = 0;
+        // One way only, for longer than twice the limit: the client's payloads count as much as the target's.
+        var began = Io.Clock.awake.now(io);
+        while (rig.elapsedMs(began) < 700) {
+            try t.send("tick");
+            _ = try peer.receive(&buf, &from);
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        try testing.expectEqual(0, rig.proxy.stats().ended_idle);
+        try testing.expectEqual(1, rig.proxy.stats().open);
+        // Then the other way only, for as long.
+        began = Io.Clock.awake.now(io);
+        while (rig.elapsedMs(began) < 700) {
+            try peer.sendTo(from, "tock");
+            try testing.expectEqualStrings("tock", (try t.receive(&buf)).?);
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        try testing.expectEqual(0, rig.proxy.stats().ended_idle);
+        try testing.expectEqual(1, rig.proxy.stats().open);
+        // Then nothing: the proxy ends the stream, which the client reads as the tunnel's end.
+        const quiet = Io.Clock.awake.now(io);
+        try testing.expectEqual(null, try t.receive(&buf));
+        try testing.expect(rig.elapsedMs(quiet) >= 200);
+        try rig.settles("open", 0);
+        try testing.expectEqual(1, rig.proxy.stats().ended_idle);
+        try testing.expectEqual(0, rig.proxy.stats().ended_by_target);
+        try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+    }
+}
+
+test "a tunnel the proxy ends itself is no error, wherever the client's stream was" {
     var rig: Rig = undefined;
-    try rig.start(.{ .proxy = .{ .policy = loopback_policy, .idle_ms = 300 } });
+    try rig.start(.{ .over = .h1, .proxy = .{ .policy = loopback_policy, .idle_ms = 300 } });
     defer rig.stop();
     const peer: Peer = try .init();
     defer peer.deinit();
-    var t = try rig.open("127.0.0.1", peer.port, .{});
-    defer t.deinit();
-    const io = rig.threaded.io();
-    var buf: [64]u8 = undefined;
-    var from: u16 = 0;
-    // One way only, for longer than twice the limit: the client's payloads count as much as the target's.
-    const began = Io.Clock.awake.now(io);
-    while (rig.elapsedMs(began) < 700) {
-        try t.send("tick");
-        _ = try peer.receive(&buf, &from);
-        try io.sleep(.fromMilliseconds(50), .awake);
+    var url_buf: [128]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "{s}/.well-known/masque/udp/127.0.0.1/{d}/", .{ rig.template.origin(), peer.port });
+    var res = try rig.client.request(.get, url, .{ .upgrade = .{ .protocol = root.token } });
+    defer res.deinit();
+    var up = res.upgraded().?;
+    // Three octets of a capsule of five, and then nothing: the idle time ends the tunnel inside it.
+    try up.writer().writeAll("\x00\x05\x00ab");
+    try up.flush();
+    try rig.settles("ended_idle", 1);
+    try testing.expectError(error.EndOfStream, up.reader().takeByte());
+    try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+}
+
+test "wherever in a capsule the client's stream ends, the handler is told that it was cut" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1, .proxy = .{ .policy = loopback_policy, .max_payload = 16 } });
+    defer rig.stop();
+    const peer: Peer = try .init();
+    defer peer.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "{s}/.well-known/masque/udp/127.0.0.1/{d}/", .{ rig.template.origin(), peer.port });
+    const cuts = [_]struct { sent: []const u8, cut: bool = true }{
+        // In the length of a capsule.
+        .{ .sent = "\x00\x80" },
+        // In the value of a capsule of a type nobody knows, which is skipped.
+        .{ .sent = "\x17\x05ab" },
+        // In the first octets of a datagram of 64 that the proxy has no room for, where its Context ID is read;
+        // and behind them, in what is skipped.
+        .{ .sent = "\x00\x40\x40\x00ab" },
+        .{ .sent = "\x00\x40\x40\x00123456789" },
+        // Between two capsules a stream ends in order.
+        .{ .sent = "\x00\x03\x00ok", .cut = false },
+    };
+    for (cuts, 1..) |c, n| {
+        errdefer std.debug.print("  stream {d}\n", .{n});
+        var res = try rig.client.request(.get, url, .{ .upgrade = .{ .protocol = root.token } });
+        defer res.deinit();
+        var up = res.upgraded().?;
+        try up.writer().writeAll(c.sent);
+        _ = up.finish(10_000);
+        try testing.expectEqual(@as(?anyerror, if (c.cut) error.Truncated else null), try rig.served(@intCast(n)));
     }
-    try testing.expectEqual(0, rig.proxy.stats().ended_idle);
-    try testing.expectEqual(1, rig.proxy.stats().open);
-    // Then nothing: the proxy ends the stream, which the client reads as the tunnel's end.
-    const quiet = Io.Clock.awake.now(io);
-    try testing.expectEqual(null, try t.receive(&buf));
-    try testing.expect(rig.elapsedMs(quiet) >= 200);
-    try rig.settles("open", 0);
-    try testing.expectEqual(1, rig.proxy.stats().ended_idle);
-    try testing.expectEqual(0, rig.proxy.stats().ended_by_target);
+    const s = rig.proxy.stats();
+    try testing.expectEqual(5, s.opened);
+    try testing.expectEqual(1, s.to_target);
+    // The one whose Context ID was read before its end.
+    try testing.expectEqual(1, s.dropped_to_target);
 }
 
 test "what is dropped does not keep a tunnel: a target whose every datagram is too long leaves it idle" {
@@ -689,6 +812,37 @@ test "a target that is not there ends the tunnel, over datagrams and over capsul
     }
 }
 
+test "a target that is found gone by the next payload sent to it ends the tunnel too, and once" {
+    // Payloads in one write: the loopback's answer to one is there when the next is sent, and every second one
+    // meets such an answer. Whichever of the proxy's two threads meets the first, the one that sends or the one
+    // that listens, the tunnel ends for it, and what the later ones meet is not counted again.
+    const two = "\x00\x02\x00a\x00\x02\x00b";
+    for ([_][]const u8{ two, two ++ two ++ two }) |capsules| {
+        errdefer std.debug.print("  {d} payloads\n", .{capsules.len / 4});
+        var rig: Rig = undefined;
+        // No idle time: nothing but the target's absence ends this tunnel.
+        try rig.start(.{ .over = .h1, .proxy = .{ .policy = loopback_policy, .idle_ms = 0 } });
+        defer rig.stop();
+        const gone: Peer = try .init();
+        gone.deinit();
+        var url_buf: [128]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "{s}/.well-known/masque/udp/127.0.0.1/{d}/", .{ rig.template.origin(), gone.port });
+        var res = try rig.client.request(.get, url, .{ .upgrade = .{ .protocol = root.token } });
+        defer res.deinit();
+        try testing.expectEqual(101, res.status);
+        var up = res.upgraded().?;
+        try up.writer().writeAll(capsules);
+        try up.flush();
+        try rig.settles("open", 0);
+        try testing.expectEqual(null, try rig.served(1));
+        const s = rig.proxy.stats();
+        try testing.expectEqual(1, s.ended_by_target);
+        // The first always leaves; the one that meets the answer when it is sent does not.
+        try testing.expect(s.to_target >= 1 and s.to_target <= capsules.len / 4);
+        try testing.expectError(error.EndOfStream, up.reader().takeByte());
+    }
+}
+
 test "what is dropped: another Context ID, no Context ID, a payload over the proxy's limit either way" {
     var rig: Rig = undefined;
     try rig.start(.{ .proxy = .{ .policy = loopback_policy, .max_payload = 16 } });
@@ -731,6 +885,11 @@ test "what is dropped: another Context ID, no Context ID, a payload over the pro
     try testing.expectError(error.TooLarge, t.send(&long));
     try t.send(long[0..t.maxPayload()]);
     try rig.settles("dropped_to_target", 4);
+    // A sender faster than its connection fills the queue of the tunnel, and that is what it is told.
+    for (0..10_000) |_| t.send("x") catch |err| {
+        try testing.expectEqual(error.QueueFull, err);
+        break;
+    };
     try testing.expect(t.finish(10_000));
 }
 
@@ -757,6 +916,10 @@ test "capsules on the stream: unknown ones are skipped, a datagram too long for 
     try testing.expectEqualStrings("one", try peer.receive(&buf, &from));
     try testing.expectEqualStrings("two", try peer.receive(&buf, &from));
     try rig.settles("dropped_to_target", 2);
+    // The longest value this proxy keeps: a Context ID in eight octets and a payload of sixteen.
+    try w.writeAll("\x00\x18\xc0\x00\x00\x00\x00\x00\x00\x00sixteen octets!!");
+    try up.flush();
+    try testing.expectEqualStrings("sixteen octets!!", try peer.receive(&buf, &from));
 
     // The proxy's buffer takes a value of 8 + 16 octets: that one is read and is a payload too long, one octet
     // more is skipped; both are dropped, and the stream is where the next capsule begins.
@@ -801,10 +964,12 @@ test "capsules on the stream: unknown ones are skipped, a datagram too long for 
     try testing.expectError(error.EndOfStream, up.reader().takeByte());
     try rig.settles("open", 0);
     const s = rig.proxy.stats();
-    try testing.expectEqual(5, s.to_target);
+    try testing.expectEqual(6, s.to_target);
     try testing.expectEqual(1, s.to_client);
     try testing.expectEqual(7, s.dropped_to_target);
     try testing.expectEqual(0, s.ended_idle + s.ended_by_target + s.ended_stalled);
+    // The handler is told, so that the server resets the stream.
+    try testing.expectEqual(@as(?anyerror, error.PayloadTooLong), try rig.served(1));
 }
 
 test "a proxy that carries the longest payloads reads such a capsule whole, and one octet more than UDP has resets the stream" {
@@ -844,6 +1009,7 @@ test "a proxy that carries the longest payloads reads such a capsule whole, and 
     try rig.settles("open", 0);
     try testing.expectEqual(1, rig.proxy.stats().dropped_to_target);
     try testing.expectEqual(1, rig.proxy.stats().to_target);
+    try testing.expectEqual(@as(?anyerror, error.PayloadTooLong), try rig.served(1));
 }
 
 test "a stream that ends inside a capsule ends the tunnel, and a client that leaves without a word too" {
@@ -864,6 +1030,7 @@ test "a stream that ends inside a capsule ends the tunnel, and a client that lea
             try up.writer().writeAll("\x00\x05\x00ab");
             _ = up.finish(10_000);
             try rig.settles("open", 0);
+            try testing.expectEqual(@as(?anyerror, error.Truncated), try rig.served(1));
         }
         try testing.expect(!peer.waits(20));
         {
@@ -872,6 +1039,8 @@ test "a stream that ends inside a capsule ends the tunnel, and a client that lea
             try testing.expectEqual(1, rig.proxy.stats().open);
             t.deinit();
             try rig.settles("open", 0);
+            // A tunnel that ended is no error, whoever ended it.
+            try testing.expectEqual(@as(?anyerror, null), try rig.served(2));
         }
         try testing.expectEqual(2, rig.proxy.stats().opened);
         try testing.expectEqual(0, rig.proxy.stats().ended_idle + rig.proxy.stats().ended_by_target);
@@ -909,6 +1078,51 @@ test "over HTTP/1.1 a client that takes nothing does not hold its tunnel: a writ
     try testing.expectEqual(0, s.ended_idle + s.ended_by_target);
     // What the connection had room for was written before the write stood.
     try testing.expect(s.to_client > 0);
+}
+
+test "over HTTP/1.1 under TLS the tunnel carries both ways, and a write to a client that takes nothing holds no read" {
+    var rig: Rig = undefined;
+    // No bound of the proxy's own: the write to the client stands for as long as the test lasts.
+    try rig.start(.{ .over = .h1s, .proxy = .{ .policy = loopback_policy, .stall_ms = 0 } });
+    defer rig.stop();
+    const peer: Peer = try .init();
+    defer peer.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "{s}/.well-known/masque/udp/127.0.0.1/{d}/", .{ rig.template.origin(), peer.port });
+    var res = try rig.client.request(.get, url, .{ .upgrade = .{ .protocol = root.token } });
+    defer res.deinit();
+    try testing.expectEqual(101, res.status);
+    var up = res.upgraded().?;
+    try up.writer().writeAll("\x00\x03\x00hi");
+    try up.flush();
+    var buf: [64]u8 = undefined;
+    var from: u16 = 0;
+    try testing.expectEqualStrings("hi", try peer.receive(&buf, &from));
+    try peer.sendTo(from, "back");
+    try testing.expectEqualStrings("\x00\x05\x00back", try up.reader().take(7));
+    // From here the client reads nothing, and the target sends until a write to the client stands: payloads keep
+    // coming, and for half a second none more is counted as carried.
+    const io = rig.threaded.io();
+    const began = Io.Clock.awake.now(io);
+    var carried = rig.proxy.stats().to_client;
+    var grew = began;
+    while (rig.elapsedMs(grew) < 500) {
+        if (rig.elapsedMs(began) > 15_000) return error.NeverStood;
+        for (0..64) |_| peer.sendTo(from, long[0..1400]) catch {};
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const now = rig.proxy.stats().to_client;
+        if (now != carried) {
+            carried = now;
+            grew = Io.Clock.awake.now(io);
+        }
+    }
+    try testing.expect(carried > 1);
+    try testing.expectEqual(1, rig.proxy.stats().open);
+    // The other direction is read all the same: the socket's thread and the handler share the connection.
+    try up.writer().writeAll("\x00\x05\x00late");
+    try up.flush();
+    try testing.expectEqualStrings("late", try peer.receive(&buf, &from));
+    try testing.expectEqual(2, rig.proxy.stats().to_target);
 }
 
 test "over HTTP/3 a client that takes nothing of its capsules is ended by the server's bound for an answer nobody takes" {
@@ -954,6 +1168,13 @@ test "a request for a tunnel that says it has content is malformed, whichever fi
     try testing.expectEqual(101, try peers.rawStatus(port, head ++ "\r\n"));
     try rig.settles("opened", 1);
     try rig.settles("open", 0);
+    // And it is a GET of HTTP/1.1 that says `Connection: Upgrade`: nothing else is asked about its target.
+    const rest = " /.well-known/masque/udp/127.0.0.1/53/ HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n";
+    try testing.expectEqual(400, try peers.rawStatus(port, "POST" ++ rest));
+    try testing.expectEqual(400, try peers.rawStatus(port, "GET /.well-known/masque/udp/127.0.0.1/53/ HTTP/1.1\r\nHost: proxy.test\r\nConnection: keep-alive\r\nUpgrade: connect-udp\r\n\r\n"));
+    try testing.expectEqual(400, try peers.rawStatus(port, "GET /.well-known/masque/udp/127.0.0.1/53/ HTTP/1.0\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n"));
+    try testing.expectEqual(6, rig.proxy.stats().refused);
+    try testing.expectEqual(1, rig.proxy.stats().opened);
 }
 
 test "the client takes a 101 only when it switches to connect-udp, and never an answer that says it has content" {
@@ -1000,13 +1221,21 @@ test "the client's reading of capsules: what does not fit its buffer is told by 
     const head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n";
     const Step = union(enum) { payload: []const u8, fails: root.client.ReceiveError, ended };
     const cases = [_]struct { capsules: []const u8, steps: []const Step }{
-        // A payload that fits; one of Context ID 5 and a capsule of a type nobody knows, both too long for the
-        // buffer and both skipped without a word; a UDP payload too long for it, which is lost and said so; the
-        // next one; and the first octets of a payload longer than UDP has.
+        // A payload that fits. Then what is dropped without a word though it fits: a datagram of Context ID 5, one
+        // without any Context ID, a capsule of a type nobody knows whose value looks like a payload; and such a
+        // capsule that does not fit. Then a payload that fills the buffer to its last octet.
+        // Then one of Context ID 5 and a capsule of a type nobody knows, both too long for the buffer and both
+        // skipped without a word; a UDP payload too long for it, which is lost and said so; the next one; and the
+        // first octets of a payload longer than UDP has.
         .{
-            .capsules = "\x00\x05\x00back" ++ "\x00\x0c\x05elevenchars" ++ "\x17\x0csome capsule" ++ "\x00\x0c\x00elevenchars" ++
+            .capsules = "\x00\x05\x00back" ++ "\x00\x03\x05xy" ++ "\x00\x00" ++ "\x17\x03\x00ab" ++ "\x17\x0c\x00elevenchars" ++
+                "\x00\x08\x00sevench" ++
+                "\x00\x0c\x05elevenchars" ++ "\x17\x0csome capsule" ++ "\x00\x0c\x00elevenchars" ++
                 "\x00\x03\x00ok" ++ "\x00\x80\x00\xff\xf9\x00\x00\x00\x00\x00\x00\x00\x00",
-            .steps = &.{ .{ .payload = "back" }, .{ .fails = error.BufferTooSmall }, .{ .payload = "ok" }, .{ .fails = error.Malformed } },
+            .steps = &.{
+                .{ .payload = "back" },        .{ .payload = "sevench" }, .{ .fails = error.BufferTooSmall }, .{ .payload = "ok" },
+                .{ .fails = error.Malformed },
+            },
         },
         // The stream ends where a capsule does: the tunnel's end.
         .{ .capsules = "\x00\x03\x00ok", .steps = &.{ .{ .payload = "ok" }, .ended } },
@@ -1036,6 +1265,89 @@ test "the client's reading of capsules: what does not fit its buffer is told by 
             .fails => |want| try testing.expectError(want, t.receive(&buf)),
             .ended => try testing.expectEqual(null, try t.receive(&buf)),
         };
+    }
+}
+
+test "a client that goes away under a write is not one that took nothing: its tunnel is not counted as stalled" {
+    // Without a bound for a write, and with one that no write of this test reaches.
+    for ([_]u32{ 0, 10_000 }) |stall_ms| {
+        errdefer std.debug.print("  stall_ms {d}\n", .{stall_ms});
+        var rig: Rig = undefined;
+        try rig.start(.{ .over = .h1, .proxy = .{ .policy = loopback_policy, .stall_ms = stall_ms } });
+        defer rig.stop();
+        const peer: Peer = try .init();
+        defer peer.deinit();
+        var url_buf: [128]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "{s}/.well-known/masque/udp/127.0.0.1/{d}/", .{ rig.template.origin(), peer.port });
+        var res = try rig.client.request(.get, url, .{ .upgrade = .{ .protocol = root.token } });
+        var there = true;
+        defer if (there) res.deinit();
+        var up = res.upgraded().?;
+        try up.writer().writeAll("\x00\x03\x00hi");
+        try up.flush();
+        var buf: [64]u8 = undefined;
+        var from: u16 = 0;
+        _ = try peer.receive(&buf, &from);
+        // The target sends and the client reads nothing, so a write to it stands; then the client closes.
+        const io = rig.threaded.io();
+        const began = Io.Clock.awake.now(io);
+        while (rig.proxy.stats().open != 0) {
+            if (rig.elapsedMs(began) > 15_000) return error.TunnelHeld;
+            if (there and rig.elapsedMs(began) >= 150) {
+                res.deinit();
+                there = false;
+            }
+            for (0..64) |_| peer.sendTo(from, long[0..1400]) catch {};
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        const s = rig.proxy.stats();
+        try testing.expectEqual(0, s.ended_stalled);
+        try testing.expectEqual(0, s.ended_idle + s.ended_by_target);
+        try testing.expect(s.to_client > 0);
+        try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+    }
+}
+
+test "the client follows no redirect: a 302 is the proxy's refusal, with its status" {
+    const io = testing.io;
+    var canned: peers.Canned = undefined;
+    try canned.start("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\n\r\n", false);
+    defer canned.stop();
+    var client: http.Client = .init(io, gpa, .{});
+    defer client.deinit();
+    var template_buf: [128]u8 = undefined;
+    const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+    var status: u16 = 0;
+    try testing.expectError(error.UnexpectedStatus, root.connect(&client, template, try .parse("192.0.2.6", "443"), .{ .status = &status }));
+    try testing.expectEqual(302, status);
+}
+
+test "the client is told of a payload longer than UDP has whether or not its buffer holds it, and gives nothing behind it" {
+    const io = testing.io;
+    const head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n";
+    // One capsule of 1 + 65528 octets, whole, and a payload behind it.
+    const first = "\x00\x80\x00\xff\xf9";
+    const behind = "\x00\x03\x00ok";
+    const answer = try gpa.alloc(u8, head.len + first.len + 65529 + behind.len);
+    defer gpa.free(answer);
+    @memset(answer, 0);
+    @memcpy(answer[0..head.len], head);
+    @memcpy(answer[head.len..][0..first.len], first);
+    @memcpy(answer[answer.len - behind.len ..], behind);
+    const room = try gpa.alloc(u8, 70_000);
+    defer gpa.free(room);
+    for ([_]usize{ 8, room.len }) |len| {
+        errdefer std.debug.print("  a buffer of {d}\n", .{len});
+        var canned: peers.Canned = undefined;
+        try canned.start(answer, true);
+        defer canned.stop();
+        var client: http.Client = .init(io, gpa, .{});
+        defer client.deinit();
+        var template_buf: [128]u8 = undefined;
+        const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+        var t = try root.connect(&client, template, try .parse("192.0.2.6", "443"), .{});
+        defer t.deinit();
+        try testing.expectError(error.Malformed, t.receive(room[0..len]));
     }
 }
 
