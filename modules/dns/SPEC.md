@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go net resolver (reference) / c-ares / hickory-resolver / libunbound / dnspython / systemd-resolved / Node `dns` (surveyed 2026-11-15; parity -> core 2026-11-15 for the blocking-only API alone, core -> parity 2026-11-16: many lookups in flight through `std.Io` (`lookupIpMany`, `io.async` on the thread-safe `CachingResolver`), request coalescing and prefetch; what remains behind — in-line DNSSEC, IDNA — is in the Backlog or *What is deliberately not done* with its reason, see "Where we are behind")
 
-**Audit:** review 2026-09-12 · mutation 2026-12-30 (701/740, 39 eq) · src f4d6d7812f70499f
+**Audit:** review 2026-09-12 · mutation 2026-12-31 (733/778, 45 eq) · src 72eb975b4d0aa72a
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DNS_FUZZ); 2026-11-02 `dns-query-roundtrip` (random QueryOptions incl. DO/AD/CD and EDNS options → encode → decode equal, or the documented refusal; 200,000 driver runs clean, ReleaseSafe) · ct n/a — public DNS codec (keyword review, 2026-10-07); TSIG (2026-10-16): std HMAC, MAC compared with `timing_safe.eql`, secret frames burned (stack probe) · panic 2026-10-31 (sweep + blind review: `RequestTooLarge` for > 65535 B, TSIG length guards, spoofed/QR-clear/undecodable UDP replies dropped to the same deadline, DoH body ≤ 65535, owner-name sharing 17.8 → 0.85 MB on a pointer flood; delta audit 28/31 + 3 eq)
 
@@ -665,6 +665,20 @@ the second reply on a kept connection.
 **Source re-pin 2026-12-31 (no run, `d0a054329e8c55f5` → `f4d6d7812f70499f`):** `doq_enabled` is false on a target
 narrower than 64 bits, a compile-time value that is the same as before on every 64-bit target; the rest is one
 test that follows the switch. No mutated line changed.
+
+**Delta mutation 2026-12-31** (the task of an idle DoQ connection, DoT resumption and the trust anchors of DoH: in
+`Resolver.zig` `State.takeDoq`, `keepDoq` and `driveDoq`, the anchors and the roots of the DoH client, `resumesDot`
+and what a kept DoQ connection is used for; in `doq.zig` `owesTicket` and `idle`; `sessions.zig` whole), ReleaseSafe,
+schemata, the DoQ, DoT, DoH and session tests for each: 38 mutants, 32 killed (two of them by a test that never
+ends), 6 equivalent, 0 open. The first run left 12 alive. Six were gaps in the tests, closed by two new tests and
+one bound: a connection that owes no ticket got a task anyway, one whose ticket never comes was not closed by its
+task (`doq_drive` without `dot_reuse` was not tested at all), a task that had ended by itself was not waited for
+before the next connection was put away, and a connection whose ticket had come was let go only after its second
+was over (the 0-RTT test now bounds that at 600 ms). The six equivalent ones: a canceled task that goes on, or says
+`.over`, finds its connection taken by whoever canceled it and does nothing (two); while a task lives the state
+holds its connection or none, so the comparison with its own never fails; a kept connection is spent exactly when
+`dot_reuse` is off, so either half of `reuse and !spent` decides alone (two); a closed connection that is given a
+task is closed by it at its first look.
 
 ## Build options
 
