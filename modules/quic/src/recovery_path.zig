@@ -169,7 +169,7 @@ pub const Path = struct {
     }
 
     pub fn repace(p: *Path, now: Instant) void {
-        if (p.congestion.pacingRate()) |rate| return p.pacer.setRate(now, rate, p.max_datagram);
+        if (p.congestion.pacingRate()) |rate| return p.pacer.setRate(now, rate, p.congestion.sendQuantum().?, p.max_datagram);
         p.pacer.update(now, p.congestion.window(), p.rtt.smoothed, p.congestion.inSlowStart(), p.max_datagram);
     }
 

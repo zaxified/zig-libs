@@ -905,17 +905,31 @@ test "pacer: the rate is kept, in bursts of at most 10 datagrams or 64 KiB" {
 }
 
 test "pacer: the rate of a controller that has one, in octets per second" {
-    const Case = struct { rate: u64, burst: u64 };
+    // The bucket: ten datagrams, as far as they are no more than 20 ms of the rate; what the controller
+    // lets leave at once where that is more.
+    const Case = struct { rate: u64, quantum: u64, burst: u64 };
     for ([_]Case{
-        .{ .rate = 1_500_000, .burst = 12_000 },
-        .{ .rate = 3_000, .burst = 12_000 },
+        // From 4.8 Mbit/s on the ten datagrams of a sender that goes by its window.
+        .{ .rate = 1_500_000, .quantum = 2_400, .burst = 12_000 },
+        .{ .rate = 600_000, .quantum = 2_400, .burst = 12_000 },
+        .{ .rate = 599_950, .quantum = 2_400, .burst = 11_999 },
+        // 2.4 Mbit/s and 1 Mbit/s: 20 ms of them.
+        .{ .rate = 300_000, .quantum = 2_400, .burst = 6_000 },
+        .{ .rate = 125_000, .quantum = 2_400, .burst = 2_500 },
+        // Slower still: the controller's two datagrams.
+        .{ .rate = 120_000, .quantum = 2_400, .burst = 2_400 },
+        .{ .rate = 100_000, .quantum = 2_400, .burst = 2_400 },
+        .{ .rate = 3_000, .quantum = 2_400, .burst = 2_400 },
         // 1 Gbit/s: a millisecond is 125 kB, a burst one GSO send.
-        .{ .rate = 125_000_000, .burst = 65_536 },
-        // A millisecond's worth between the two bounds.
-        .{ .rate = 30_000_000, .burst = 30_000 },
+        .{ .rate = 125_000_000, .quantum = 125_000, .burst = 65_536 },
+        .{ .rate = 30_000_000, .quantum = 30_000, .burst = 30_000 },
+        .{ .rate = 30_000_000, .quantum = 1_199, .burst = 12_000 },
+        // Less than a datagram would let nothing leave: one datagram.
+        .{ .rate = 3_000, .quantum = 0, .burst = 1_200 },
+        .{ .rate = 30_000, .quantum = 1_199, .burst = 1_200 },
     }) |c| {
         var p: Pacer = .init(1200);
-        p.setRate(0, c.rate, 1200);
+        p.setRate(0, c.rate, c.quantum, 1200);
         // To an octet of rounding.
         try testing.expect(p.burst() <= c.burst and p.burst() + 1 >= c.burst);
         var waits: usize = 0;
@@ -926,30 +940,41 @@ test "pacer: the rate of a controller that has one, in octets per second" {
         try testing.expect(longest <= c.burst + 1200);
     }
 
-    // The same rate as window over round trip gives it: 120,000 octets in 100 ms, a quarter faster.
+    // The same rate as window over round trip gives it: 120,000 octets in 100 ms, a quarter faster. At
+    // 12 Mbit/s the bucket is the same too.
     var a: Pacer = .init(1200);
     var b: Pacer = .init(1200);
     a.update(0, 120_000, 100 * ms, false, 1200);
-    b.setRate(0, 1_500_000, 1200);
+    b.setRate(0, 1_500_000, 2_400, 1200);
     try testing.expectEqual(a.rate, b.rate);
-    try testing.expectEqual(a.capacity, b.capacity);
+    try testing.expectEqual(@as(u64, 12_000), a.burst());
+    try testing.expectEqual(@as(u64, 12_000), b.burst());
+    try testing.expectEqual(b.capacity, b.tokens);
+    // A tenth of that rate: 20 ms of it, and what the first bucket held beyond them is gone.
+    b.setRate(0, 150_000, 2_400, 1200);
+    try testing.expectEqual(@as(u64, 3_000), b.burst());
+    try testing.expectEqual(b.capacity, b.tokens);
 
     // No rate is none, and none is past what the bucket can count.
     var p: Pacer = .init(1200);
-    p.setRate(0, 0, 1200);
+    p.setRate(0, 0, 2_400, 1200);
     try testing.expectEqual(@as(u64, 1), p.rate);
-    p.setRate(0, std.math.maxInt(u64), 1200);
+    p.setRate(0, std.math.maxInt(u64), std.math.maxInt(u64), 1200);
     try testing.expectEqual(@as(u64, 1 << 63), p.rate);
+    try testing.expectEqual(@as(u64, 65_536), p.burst());
     p.spend(0, 65_536);
     try testing.expect(p.check(1, 1200) == .octets);
 
-    // What the bucket holds beyond the new size is gone, and a larger datagram makes it larger.
+    // What the bucket holds beyond the new size is gone, and a larger datagram makes the least larger.
     var q: Pacer = .init(1200);
-    q.setRate(0, 125_000_000, 1200);
-    q.setRate(1000 * ms, 3_000, 1200);
-    try testing.expectEqual(@as(u64, 12_000), q.burst());
+    q.setRate(0, 125_000_000, 125_000, 1200);
+    q.setRate(1000 * ms, 3_000, 2_400, 1200);
+    try testing.expectEqual(@as(u64, 2_400), q.burst());
     try testing.expect(q.tokens <= q.capacity);
-    q.setRate(1000 * ms, 3_000, 1452);
+    q.setRate(1000 * ms, 3_000, 1_300, 1452);
+    try testing.expectEqual(@as(u64, 1_452), q.burst());
+    // The ten datagrams are ten of that size.
+    q.setRate(1000 * ms, 30_000_000, 0, 1452);
     try testing.expectEqual(@as(u64, 14_520), q.burst());
 }
 

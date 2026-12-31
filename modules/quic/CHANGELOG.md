@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **CHANGED (BBR on slow paths):** under BBR the pacer's bucket is ten datagrams only as far as they
+  are no more than 20 ms of the pacing rate (`pacer.burst_ms`), and the model's send quantum where that is more
+  (`Controller.sendQuantum`, `Bbr.sendQuantum`; `Pacer.setRate` takes it). Ten datagrams at once are a tenth of a second
+  of a link of 1 Mbit/s, and after every pause of the application they left back to back: on the simulated link of
+  1 Mbit/s the bursts of an application lost 78 of 400 packets at a queue of one bandwidth delay product, now 6, and
+  the longest queue fell from 13 packets to 6. From 4.8 Mbit/s up nothing changes (the figures of the bottleneck at
+  10 Mbit/s are the same, six seeds). The send quantum alone was measured too and not taken: it cost 6 to 9 points of
+  the link at 1 to 2 % random loss (SPEC, *BBR*, at low rates). CUBIC and NewReno keep their ten datagrams (backlog).
+
 - **2026-12-31** — **CHANGED (memory):** a client whose TLS options name a session cache frees its TLS object when the
   handshake is confirmed, as every other connection does, and reads the server's tickets with a reader of 3.4 KB
   (`handshake.Tickets`, on `tlsclient.quic.TicketReader`) in place of the 52 KB object and its 20 KB of buffers that

@@ -35,6 +35,8 @@ const End = struct {
     starts_us: u64 = 0,
     probes: usize = 0,
     gen: u32 = 0,
+    /// With `Setup.burst`: packets the application has handed over and that have not left.
+    backlog: u32 = 0,
     acks_sent: usize = 0,
     /// What arrived, by number; and the record of what was sent, by number.
     got: std.DynamicBitSetUnmanaged = .{},
@@ -81,6 +83,10 @@ const Setup = struct {
     /// `Config.ack_frequency.ask_packets` of the sender, 0 for none. What it would ask reaches the receiver
     /// with no frame and no delay, whenever the sender has something to send.
     ask_packets: u16 = 0,
+    /// Not bulk data: the application of every sender hands over so many packets at once, at the start and
+    /// then again after every such time, and says that it is out of data when they have left. Until
+    /// `after_us` it sends bulk data, so that the controller knows the path when the bursts begin.
+    burst: ?struct { packets: u32, every_us: u64, after_us: u64 = 0 } = null,
 };
 
 const World = struct {
@@ -91,8 +97,11 @@ const World = struct {
     queue_peak: usize = 0,
     queue_sum: u64 = 0,
     queue_seen: u64 = 0,
+    /// With `Setup.burst`: what the queue had dropped when the first burst after the bulk data came.
+    dropped_before_bursts: ?u64 = null,
 
     const timer_end: u64 = 9 << 56;
+    const timer_burst: u64 = 10 << 56;
     const limit = 1 << 18;
 
     fn init(gpa: std.mem.Allocator, profile: *const net.Profile, s: Setup) !*World {
@@ -138,6 +147,10 @@ const World = struct {
     fn onStart(ctx: *anyopaque, sim: *netsim.Sim, node: netsim.NodeId) anyerror!void {
         const w: *World = @ptrCast(@alignCast(ctx));
         if (node == 0) for (w.flows, 0..) |*f, i| {
+            if (w.s.burst) |b| {
+                if (b.after_us == 0) f.ends[0].backlog = b.packets;
+                try sim.setTimer(0, f.ends[0].starts_us + if (b.after_us == 0) b.every_us else b.after_us, timer_burst | @as(u64, i) << 32);
+            }
             if (f.ends[0].starts_us == 0) try w.pump(sim, i, 0) else try sim.setTimer(0, f.ends[0].starts_us, timer_end | @as(u64, i) << 32);
         };
     }
@@ -146,6 +159,19 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         const value = id & 0x00ff_ffff_ffff_ffff;
         if (id >> 56 == net.timer_flight >> 56) return net.Net.land(sim, node, value);
+        if (id >> 56 == timer_burst >> 56) {
+            const b = w.s.burst.?;
+            if (w.dropped_before_bursts == null) {
+                // What the queue is seen to hold counts from the first burst on.
+                w.dropped_before_bursts = w.n.stats.drops(.queue);
+                w.queue_peak = 0;
+                w.queue_sum = 0;
+                w.queue_seen = 0;
+            }
+            w.flows[@intCast(value >> 32)].ends[0].backlog += b.packets;
+            try sim.setTimer(0, b.every_us, id);
+            return w.pump(sim, @intCast(value >> 32), 0);
+        }
         const flow: usize = @intCast(value >> 32);
         const e = &w.flows[flow].ends[@intCast(node)];
         if (@as(u32, @truncate(value)) != e.gen) return;
@@ -201,8 +227,14 @@ const World = struct {
                     e.r.path().congestion.cubic.window = n;
                     e.r.path().congestion.cubic.threshold = n;
                 }
+                const bursts = if (w.s.burst) |b| sim.timeNow() >= e.starts_us + b.after_us else false;
+                if (bursts and e.backlog == 0 and e.probes == 0) {
+                    e.r.outOfData(now);
+                    break;
+                }
                 if (e.probes > 0) e.probes -= 1 else if (e.r.mayTransmit(now) != .octets) break;
                 try w.send(sim, flow, side, true);
+                e.backlog -|= 1;
             }
         }
         while (e.probes > 0) : (e.probes -= 1) try w.send(sim, flow, side, true);
@@ -486,7 +518,7 @@ test "bottleneck: BBR fills the link, keeps the queue short however long it may 
     //   one BDP, 0.1 % lost     96 %             92 %
     //   one BDP, 1 % lost       82 %             27 %
     //   one BDP, 2 % lost       54 %             19 %
-    //   one BDP, 5 % lost       30 %             10 %
+    //   one BDP, 5 % lost       33 %             10 %     (30 % until BBR's bucket was bound on 2026-12-31)
     // From 2 % on loss is what BBR takes for too much in flight, which is where it gives way.
     const Case = struct { name: []const u8, l: net.Link, least: u64, queue: u64 = 10, dropped_pm: u64 = 2 };
     for ([_]Case{
@@ -518,12 +550,56 @@ test "bottleneck: BBR fills the link, keeps the queue short however long it may 
     }
 }
 
+/// 1 Mbit/s and 40 ms: a bandwidth delay product of four packets.
+fn slowLink(l: net.Link) net.Profile {
+    var up = l;
+    up.delay_us = 20_000;
+    up.rate = 125_000 / scale;
+    return .{ .name = "slow bottleneck", .up = up, .down = .{ .delay_us = 20_000 } };
+}
+
+test "bottleneck: on a slow link the bursts of an application leave BBR 20 ms of the link at a time and fit a queue of one product" {
+    // Ten seconds of bulk data, in which the model finds the rate of the link (without them it never leaves
+    // Startup on such bursts and paces at 2.77 times the link, whatever the bucket). Then 20 packets a second for
+    // 20 seconds: they take the link a fifth of each, and the bucket of the pacer is full when the next ones come.
+    // Measured 2026-12-31, the 400 packets of the bursts, six seeds:
+    //                                      this bucket           a bucket of ten datagrams
+    //   queue of one BDP (4 packets)       6 dropped (mean)      78 dropped (mean)
+    //   queue of ten BDP                   6 packets at most     13 packets at most
+    // (CUBIC, whose pacer keeps the ten datagrams, seed 1: 23 dropped, and 42 at most in the long queue.)
+    const Case = struct { name: []const u8, queue_limit: u32, dropped: u64, peak: usize };
+    for ([_]Case{
+        .{ .name = "bbr, 1 Mbit/s, bursts, queue of one BDP", .queue_limit = 4, .dropped = 25, .peak = 4 },
+        .{ .name = "bbr, 1 Mbit/s, bursts, queue of ten BDP", .queue_limit = 42, .dropped = 0, .peak = 7 },
+    }) |c| for ([_]u64{ 1, 2, 3 }) |seed| {
+        const profile = slowLink(.{ .queue_limit = c.queue_limit });
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{.bbr}, .seconds = 30, .seed = seed, .measure_from_us = 10 * sec, .burst = .{ .packets = 20, .every_us = sec, .after_us = 10 * sec } });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        const dropped = w.n.stats.drops(.queue) - w.dropped_before_bursts.?;
+        const arrived = w.flows[0].counted / mss;
+        if (testkit.getEnv("QUIC_RECOVERY_STATS") != null) std.debug.print("  in the bursts: queue peak {d}, dropped {d}, arrived {d}\n", .{ w.queue_peak, dropped, arrived });
+        const m = w.flows[0].ends[0].r.path().congestion.bbr.model.?;
+        try testing.expect(m.full_bw_reached);
+        // 20 ms of 1 Mbit/s are 2500 octets, a quarter more while the model probes for more: two datagrams,
+        // which is BBR's send quantum here too (a millisecond of this link is a tenth of one).
+        const burst = w.flows[0].ends[0].r.path().pacer.burst();
+        try testing.expect(burst >= 2 * mss and burst < 3 * mss);
+        try testing.expect(dropped <= c.dropped);
+        try testing.expect(w.queue_peak <= c.peak);
+        // No burst was held back for it: all 400 packets left (what arrived counts the end of the bulk data too).
+        try testing.expect(arrived + dropped >= 400);
+    };
+}
+
 test "bottleneck: two BBR flows share evenly, also when one comes later; beside CUBIC neither starves" {
-    // Measured 2026-12-30 (two runs each, a queue of one BDP unless said): BBR and BBR 49 and 50 %, 49 and 49 %;
-    // the second one ten seconds late 49 and 49 %, 50 and 48 %; BBR and CUBIC 69 and 30 %, 65 and 33 %; CUBIC and
-    // a BBR ten seconds late 31 and 68 %, 29 and 70 %; with a queue of ten BDP 52 and 47 %, 56 and 43 %; with a
-    // quarter BDP 53 and 44 %, 63 and 35 %. BBR takes the larger share where the queue is about one BDP: CUBIC
-    // backs off at each overflow, BBR at none of them.
+    // Measured 2026-12-31 (two runs each, a queue of one BDP unless said): BBR and BBR 53 and 46 %, 49 and 50 %;
+    // the second one ten seconds late 55 and 43 %, 51 and 47 %; BBR and CUBIC 71 and 27 %, 70 and 29 %; CUBIC and
+    // a BBR ten seconds late 30 and 69 %, 30 and 69 %; with a queue of ten BDP 56 and 43 %, 43 and 56 %; with a
+    // quarter BDP 52 and 45 %, 63 and 35 %. BBR takes the larger share where the queue is about one BDP: CUBIC
+    // backs off at each overflow, BBR at none of them. (Each flow has about 5 Mbit/s, where BBR's bucket is
+    // just under ten datagrams; with ten for all, 2026-12-30, two BBR flows were within a point of each other.)
     const Case = struct { a: congestion.Algorithm, b: congestion.Algorithm, late: u64, queue: u32 = 42, within: u64 };
     for ([_]Case{
         .{ .a = .bbr, .b = .bbr, .late = 0, .within = 125 },
