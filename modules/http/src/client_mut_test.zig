@@ -682,8 +682,8 @@ test "Server: an h2c connection outlives request_timeout_ms and read_header_time
     }
 }
 
-/// A sink that takes nothing: what a handler streams a body into when its own
-/// destination (a file, an upstream) has failed.
+/// A sink that takes nothing: what a handler streams the connection into when
+/// its own destination (a file, an upstream) has failed.
 const FailingSink = struct {
     var seen: ?anyerror = null;
     var done: std.atomic.Value(bool) = .init(false);
@@ -694,17 +694,20 @@ const FailingSink = struct {
     const vtable: std.Io.Writer.VTable = .{ .drain = drain };
 
     fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        var sink: std.Io.Writer = .{ .vtable = &vtable, .buffer = &.{} };
+        defer done.store(true, .release);
         seen = null;
-        _ = req.reader().stream(&sink, .unlimited) catch |err| {
+        try rw.upgrade("foo");
+        const up = req.upgraded(rw).?;
+        var sink: std.Io.Writer = .{ .vtable = &vtable, .buffer = &.{} };
+        _ = up.reader.stream(&sink, .unlimited) catch |err| {
             seen = err;
         };
-        done.store(true, .release);
-        try rw.writeAll("ok");
     }
 };
 
-test "Server: a body streamed into a sink that fails is the sink's failure (WriteFailed), not a read error of the peer" {
+// A request body does not reach the socket with the handler's writer (`h1.streamBuffered`
+// fills the connection's buffer first), an upgraded connection does.
+test "Server: an upgraded connection streamed into a sink that fails is the sink's failure (WriteFailed), not a read error of the peer" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -721,9 +724,7 @@ test "Server: a body streamed into a sink that fails is the sink's failure (Writ
     defer s.close(io);
     var wbuf: [128]u8 = undefined;
     var sw = s.writer(io, &wbuf);
-    // The head alone first: the handler asks for the body while none of it is
-    // here, so the read goes to the socket with the handler's sink.
-    try sw.interface.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+    try sw.interface.writeAll("GET / HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
     try sw.interface.flush();
     io.sleep(.fromMilliseconds(100), .awake) catch {};
     sw.interface.writeAll("hello") catch {};
