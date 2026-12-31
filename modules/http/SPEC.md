@@ -879,7 +879,11 @@ Hardened for direct internet exposure (no reverse proxy required):
 - **Resource/DoS:** slowloris read/request timeouts bound the whole request (`request_timeout_ms`
   covers head + body reads from the request's first byte, dribble included; the keep-alive wait is
   bounded separately by `idle_timeout_ms`, the head alone by `read_header_timeout_ms`; response
-  writing and handler compute time are not counted). The write-side stall timeout (`write_timeout_ms`) is a *per-write* budget that
+  writing and handler compute time are not counted). What comes before the first request (PROXY header, TLS
+  handshake, the look for the HTTP/2 preface) shares one `request_timeout_ms` from `accept`, and on HTTP/1.1 the
+  request's budget starts with the first octet of the wait for it, not with the first octet of plaintext: until
+  2026-12-31 only the stall timeout held in both places, which every octet renews (exposure audit: a ClientHello an
+  octet at a time held a connection for days, a TLS record that never ends for 41 hours). The write-side stall timeout (`write_timeout_ms`) is a *per-write* budget that
   resets on every successful write — it drops a peer that stops reading outright, but not one that
   keeps draining a response a trickle at a time (RUDY-style slow-read); see `TimeoutWriter`'s doc
   comment. Size caps (413/431/414); per-connection request-count cap; inbound gzip is
