@@ -641,7 +641,10 @@ pub const Options = struct {
     /// Requests read after the client's Finished are not marked. Leave
     /// `early_data` null (the default) to take none. The configuration's
     /// replay guard bounds how often one ClientHello is taken; it does not
-    /// make an early request safe to repeat.
+    /// make an early request safe to repeat. That guard is asked on every
+    /// connection's task: one without a lock of its own
+    /// (`tlsserver.server.strikeRegisterGuard`) goes behind
+    /// `tls_listener.ReplayLock`.
     tls: ?TlsOptions = null,
     /// Lend a connection its working memory one request at a time instead of
     /// taking the caller's for the whole connection. Null keeps the buffers

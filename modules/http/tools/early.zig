@@ -7,7 +7,8 @@
 //! that a request which came before the client's Finished is marked
 //! (`Request.early_data`) is a foreign client's. Once over HTTP/1.1 and once
 //! over HTTP/2 (ALPN `h2`; s_client knows no HTTP, so the frames are written
-//! out here by hand), five connections each:
+//! out here by hand), and over HTTP/2 a second time with every handler on a
+//! thread of its own (`Options.h2_dispatcher`), five connections each:
 //!
 //!   1. a full handshake that saves its ticket: the request is not early;
 //!   2. that ticket with a request as early data and a second request after
@@ -37,7 +38,7 @@ const early_file = scratch ++ "/early.bin";
 fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
     if (std.mem.eql(u8, req.path, "/once")) {
         if (!try req.requireNoEarlyData(rw)) return;
-        return rw.writeAll("ran\n");
+        return rw.writeAll("route-ran\n");
     }
     try rw.writeAll(if (req.early_data) "early=1\n" else "early=0\n");
 }
@@ -79,8 +80,8 @@ const h1_steps = [_]Step{
     .{ .what = "full handshake", .session = .save, .after = h1("/", true), .says = new_session, .answers = &.{"early=0"}, .absent = "early=1" },
     .{ .what = "early request, then one after the handshake", .session = .offer, .early = h1("/", false), .after = h1("/", true), .says = accepted, .answers = &.{ "early=1", "early=0" } },
     .{ .what = "the same ticket again", .session = .offer, .early = h1("/", false), .after = h1("/", true), .says = rejected, .answers = &.{"early=0"}, .absent = "early=1" },
-    .{ .what = "full handshake, guarded route", .session = .save, .after = h1("/once", true), .says = new_session, .answers = &.{"ran"} },
-    .{ .what = "guarded route as early data", .session = .offer, .early = h1("/once", true), .after = "", .says = accepted, .answers = &.{"425 Too Early"}, .absent = "ran" },
+    .{ .what = "full handshake, guarded route", .session = .save, .after = h1("/once", true), .says = new_session, .answers = &.{"route-ran"} },
+    .{ .what = "guarded route as early data", .session = .offer, .early = h1("/once", true), .after = "", .says = accepted, .answers = &.{"425 Too Early"}, .absent = "route-ran" },
 };
 
 /// The client's preface and an empty SETTINGS frame.
@@ -102,12 +103,12 @@ const h2_steps = [_]Step{
     .{ .what = "full handshake", .session = .save, .after = h2_open ++ h2Get(1, "/") ++ h2_bye, .says = new_session, .answers = &.{"early=0"}, .absent = "early=1" },
     .{ .what = "early request, then one after the handshake", .session = .offer, .early = h2_open ++ h2Get(1, "/"), .after = h2Get(3, "/") ++ h2_bye, .says = accepted, .answers = &.{ "early=1", "early=0" } },
     .{ .what = "the same ticket again", .session = .offer, .early = h2_open ++ h2Get(1, "/"), .after = h2_open ++ h2Get(1, "/") ++ h2_bye, .says = rejected, .answers = &.{"early=0"}, .absent = "early=1" },
-    .{ .what = "full handshake, guarded route", .session = .save, .after = h2_open ++ h2Get(1, "/once") ++ h2_bye, .says = new_session, .answers = &.{"ran"} },
-    .{ .what = "guarded route as early data", .session = .offer, .early = h2_open ++ h2Get(1, "/once"), .after = h2_bye, .says = accepted, .answers = &.{"Too Early"}, .absent = "ran" },
+    .{ .what = "full handshake, guarded route", .session = .save, .after = h2_open ++ h2Get(1, "/once") ++ h2_bye, .says = new_session, .answers = &.{"route-ran"} },
+    .{ .what = "guarded route as early data", .session = .offer, .early = h2_open ++ h2Get(1, "/once"), .after = h2_bye, .says = accepted, .answers = &.{"Too Early"}, .absent = "route-ran" },
 };
 
 /// One s_client connection; true when it said and got what `step` names.
-fn connect(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, port: u16, h2: bool, step: Step) !bool {
+fn connect(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, port: u16, h2: bool, proto: []const u8, step: Step) !bool {
     const cwd = std.Io.Dir.cwd();
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
@@ -158,7 +159,6 @@ fn connect(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ
     if (step.absent) |a| {
         if (std.mem.find(u8, stdout, a) != null) good = false;
     }
-    const proto = if (h2) "h2" else "h1";
     if (!good) {
         std.debug.print("  early FAIL {s}: {s}: wanted s_client to say \"{s}\" and the answers to hold", .{ proto, step.what, step.says });
         for (step.answers) |a| std.debug.print(" \"{s}\"", .{a});
@@ -200,9 +200,43 @@ pub fn phase(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: 
         .early_data = &early,
     };
 
+    // The handlers on the connection's own task, then HTTP/2 once more with
+    // each handler on a thread of its own (`Options.h2_dispatcher`): the
+    // answers to early requests are then written by other tasks than the one
+    // that completes the handshake.
+    var ok = try against(io, gpa, arena, env, &cfg, null);
+    var threads: Threads = .{};
+    ok = try against(io, gpa, arena, env, &cfg, &threads) and ok;
+    std.debug.print("early: OpenSSL s_client's 0-RTT requests against Server over TLS, HTTP/1.1 and HTTP/2 -- {s}\n", .{if (ok) "OK" else "NOT OK"});
+    return ok;
+}
+
+/// A thread per HTTP/2 handler, joined when its server is down.
+const Threads = struct {
+    all: [32]std.Thread = undefined,
+    n: std.atomic.Value(usize) = .init(0),
+
+    fn spawn(ctx: ?*anyopaque, task: Server.H2Task) bool {
+        const d: *Threads = @ptrCast(@alignCast(ctx.?));
+        const i = d.n.load(.monotonic);
+        if (i == d.all.len) return false;
+        d.all[i] = std.Thread.spawn(.{}, run, .{task}) catch return false;
+        d.n.store(i + 1, .release);
+        return true;
+    }
+
+    fn run(task: Server.H2Task) void {
+        task.func(task.ctx);
+    }
+};
+
+/// A server on `cfg`, and the steps against it: all of them with the handlers
+/// on the connection's task, the HTTP/2 ones alone with `threads`.
+fn against(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, cfg: *const tlsserver.Config, threads: ?*Threads) !bool {
     var server = Server.init(io, gpa, .{
         .handler = handler,
-        .tls = .{ .config = &cfg },
+        .tls = .{ .config = cfg },
+        .h2_dispatcher = if (threads) |t| .{ .ctx = t, .spawn = Threads.spawn, .max_concurrent_handlers = 8 } else null,
         // A client that never ends its connection fails its step in seconds.
         .read_timeout_ms = 5000,
     });
@@ -212,12 +246,14 @@ pub fn phase(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: 
     defer {
         server.shutdown();
         thread.join();
+        if (threads) |t| for (t.all[0..t.n.load(.acquire)]) |h| h.join();
     }
     const port = server.boundAddress().getPort();
 
     var ok = true;
-    for (h1_steps) |s| ok = try connect(io, arena, env, port, false, s) and ok;
-    for (h2_steps) |s| ok = try connect(io, arena, env, port, true, s) and ok;
-    std.debug.print("early: OpenSSL s_client's 0-RTT requests against Server over TLS, HTTP/1.1 and HTTP/2 -- {s}\n", .{if (ok) "OK" else "NOT OK"});
+    if (threads == null) {
+        for (h1_steps) |s| ok = try connect(io, arena, env, port, false, "h1", s) and ok;
+    }
+    for (h2_steps) |s| ok = try connect(io, arena, env, port, true, if (threads == null) "h2" else "h2, handlers on threads", s) and ok;
     return ok;
 }

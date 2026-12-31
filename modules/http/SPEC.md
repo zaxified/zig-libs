@@ -700,7 +700,10 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   request and never changes afterwards, so a handler that started on an early request stays guarded while the
   handshake completes under it. Nothing else is opt-in: the TLS configuration is the switch. The answer to an early
   request goes out before the client's Finished (half-RTT data). `tlsserver`'s replay guard (single use of a ticket for early data) is
-  asked on every connection's task: `tls_listener.ReplayLock` puts a lock in front of a guard that has none. Over a
+  asked on every connection's task: `tls_listener.ReplayLock` puts a lock in front of a guard that has none. The
+  listener's probe reads the handshake's state under the session's guard, because with an `h2_dispatcher` a writer
+  on another task that fails changes that state. A client's Finished that does not verify after accepted early data
+  ends the connection from a read of the serving loop, not from the handshake. Over a
   caller's TLS stack the same question is `StreamOptions.early` / `h2_server.Options.early`; `early_data: bool`
   stays and marks every request of the stream.
 - *PROXY protocol:* `Options.proxy_protocol` (`ProxyProtocol{trusted, required = true}`; sibling `proxyproto`;
@@ -1071,7 +1074,8 @@ under *Anchoring*.
   (`src/h2_server.zig`, "h2 early data", the same over four streams, the mark taken at the head and not at the
   body). Real TLS, in process: `tlsserver`'s recording of OpenSSL's 0-RTT session
   (`tlsserver.test_interop_vectors`, case `early`) replayed through `tls_listener.Session` with the recorded
-  randomness: the first flight equals OpenSSL's peer's octet for octet, the handshake returns with the client's
+  randomness: what the session has sent when `handshake` returns is the start of what OpenSSL's peer sent, octet
+  for octet, in whole records from the ServerHello into the protected flight; the handshake returns with the client's
   Finished outstanding, the early octets are read and answered while the mark is up, the next read takes the
   Finished and drops it; the same ClientHello on a second session with the same strike register gets no early data;
   case `early-new` (no early data) is never marked. The socket server, HTTP/1.1: the recorded ClientHello sent over
@@ -1079,11 +1083,27 @@ under *Anchoring*.
   the client's early traffic secret (taken from `tlsserver`'s `key_log`): the handler runs with the mark, and the
   client never sends a Finished. `ReplayLock`: four threads through a guard that counts overlaps.
   Live, a foreign client (`tools/early.zig`, `zig build interop-http -- --phase early`, OpenSSL 3.5.5 `s_client
-  -early_data`, run 2026-12-31): over HTTP/1.1 and over HTTP/2, five connections each: a full handshake (not
-  early), the ticket with one request as early data and one after the handshake on the same connection (early, then
-  not), the same ticket again (rejected by the guard, not early), a guarded route after a full handshake (runs) and
-  as early data (425, does not run): 10 of 10. With the probe made to answer false, the four early connections
-  fail and the other six pass.
+  -early_data`, run 2027-01-01): over HTTP/1.1, over HTTP/2, and over HTTP/2 with every handler on a thread of its
+  own (`h2_dispatcher`, where `Session.share` is called with the handshake open and the answers to early requests
+  are written by other tasks), five connections each: a full handshake (not early), the ticket with one request as
+  early data and one after the handshake on the same connection (early, then not), the same ticket again (rejected
+  by the guard, not early), a guarded route after a full handshake (runs) and as early data (425, does not run): 15
+  of 15. This phase is the only place where the socket server's HTTP/2 line that hands the probe on is tested: with
+  that line removed the four HTTP/2 early connections fail and the eleven others pass (run by hand, 2027-01-01),
+  and the test lane stays green (the recording has no ALPN). With the listener's probe made to answer false, every
+  early connection fails.
+- **Delta mutation 2027-01-01 of 0-RTT on the TLS listener** (the production lines of that change in `Server.zig`,
+  `h2_server.zig` and `tls_listener.zig`: the probe and its three uses, the listener's answer, `ReplayLock`, the two
+  lines removed from `bind` and from the session put back), ReleaseSafe, schemata, the tests of `widen_test.zig` and
+  "h2 early data" for each: 20 mutants, 19 killed, 1 unobservable, 0 open. The unobservable one is the line of the
+  socket server that hands the probe to HTTP/2: the whole suite passes without it (the test lane has no TLS session
+  with ALPN `h2` and early data), and `tools/early.zig` fails four of its fifteen connections without it. Not among
+  the mutants, because no test can see it without a thread sanitizer: the session's guard around the probe's read
+  of the handshake state (added after the review). A read-only review of the change (2026-12-31) found no request
+  that is read before the Finished and left unmarked; its one MEDIUM finding is the unobservable mutant above and
+  the `h2_dispatcher` path with early data, which the interop phase has run since; the LOW ones (two doc comments,
+  the unguarded read, four tests weaker than their titles) are fixed. With the lock of `ReplayLock` removed its
+  test fails on one processor too (3 of 3 runs under `taskset -c 0`).
 - **Delta mutation 2026-12-31 of the client's trust anchors** (`Client.TlsOptions.anchors` and `system_roots`: the check of the options, the load of the system's roots and the roots a handshake is given), ReleaseSafe, schemata, the client's TLS tests for each: 4 mutants, 4 killed, 0 open.
 - **Delta mutation 2026-12-31** (`mux.Gate.deadlineIn` and `Gate.waitUntil`), ReleaseSafe, schemata, the tests of `mux` for each: 11 mutants, 11 killed, 0 open. The first run left 3 survivors, all on the path that parks on a futex and all gaps in the test: the look at a session that is gone before parking (the call still said `Closed`, a minute late), the same look after the wake (the next call would have said it), and the park itself left out (a loop of empty returns until the deadline). The test now ends the session while the caller is parked, bounds the call for a session already gone, and counts the returns of a wait of 30 ms.
 - **Delta mutation 2026-12-30, second** (`mux.Gate.held` and the assertion of it in `dropJob`), ReleaseSafe, schemata, the whole suite for each: 4 mutants, 3 killed (each answer of `held` turned over: the sequential path, a gate with an `Io`, one without; all by the assertion, in the tests that drop a job), 1 equivalent (the assertion left out: it states what every caller has to hold and changes nothing for one that does; `http3`'s mutant of a lock left out is what it stops), 0 open.

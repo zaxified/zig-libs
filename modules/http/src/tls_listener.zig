@@ -240,13 +240,20 @@ pub const Session = struct {
 
     fn earlyPending(ctx: ?*anyopaque) bool {
         const s: *Session = @ptrCast(@alignCast(ctx.?));
+        // Under the connection's guard: once `share` was called, a writer on
+        // another task that fails changes the state this reads.
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
         return !s.conn.server.isConnected();
     }
 
     /// From here on the connection may be read by one task and written by
     /// another at the same time, and a send that waits does not stop the
-    /// reading. Called when the handshake is over, before there is a second
-    /// task. Writers take turns, as ever, and flush when they are done. Costs a
+    /// reading. Called when `handshake` has returned, before there is a second
+    /// task; with 0-RTT that is before the client's Finished, so what the
+    /// reading task sends when the handshake completes under it (the
+    /// NewSessionTickets) goes this way too. Writers take turns, as ever, and
+    /// flush when they are done. Costs a
     /// copy of the sealed octets and a list for them (up to about 80 KiB, for
     /// flushes that long; it stays), and a second, short one while the reading
     /// task has something to say during a send.

@@ -178,7 +178,7 @@ test "early: h1 marks the requests read while the handshake is open, one questio
     try testing.expectEqual(null, rec.responses[3].header("x-early"));
 }
 
-test "early: without a probe nothing is marked and nothing is asked; the fixed mark still marks every request" {
+test "early: without a probe nothing is marked; the fixed mark still marks every request" {
     var rec = try record(.{ .handler = handler, .server_name = null }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
     defer rec.deinit();
     try testing.expectEqual(null, rec.responses[0].header("x-early"));
@@ -332,10 +332,20 @@ test "TLS listener over a recorded 0-RTT session: the handshake returns before t
 
     _ = try s.handshake(&r.raw_in, &r.raw_out, &r.read_buf, &r.write_buf);
     const probe = s.early();
-    // The replay is the recorded handshake: the first flight is OpenSSL's
-    // peer's, octet for octet.
-    try testing.expect(r.sent.items.len != 0);
+    // The replay is the recorded handshake: what went out so far is what
+    // OpenSSL's peer sent first, octet for octet, in whole records, from the
+    // ServerHello into the protected flight.
     try testing.expect(std.mem.startsWith(u8, r.server, r.sent.items));
+    var at: usize = 0;
+    var protected: usize = 0;
+    while (at != r.sent.items.len) {
+        try testing.expect(at + 5 <= r.sent.items.len);
+        if (at == 0) try testing.expectEqual(@as(u8, 0x16), r.sent.items[0]);
+        if (r.sent.items[at] == 0x17) protected += 1;
+        at += 5 + std.mem.readInt(u16, r.sent.items[at + 3 ..][0..2], .big);
+        try testing.expect(at <= r.sent.items.len);
+    }
+    try testing.expect(protected != 0);
     try testing.expect(!s.conn.server.isConnected());
     try testing.expect(s.conn.server.inEarlyData());
     try testing.expect(probe.pending(probe.ctx));
@@ -396,9 +406,11 @@ const OneAtATime = struct {
         const g: *OneAtATime = @ptrCast(@alignCast(ctx.?));
         const before = g.inside.fetchAdd(1, .seq_cst);
         if (before != 0) _ = g.overlaps.fetchAdd(1, .seq_cst);
-        for (0..20_000) |_| {
+        // Give the processor away, so that a task nothing keeps out gets in
+        // on a machine with one processor too.
+        for (0..200) |_| {
             if (g.inside.load(.seq_cst) > 1) break;
-            std.atomic.spinLoopHint();
+            std.Thread.yield() catch {};
         }
         _ = g.asked.fetchAdd(1, .seq_cst);
         const first = !g.seen[ticket[0]];
@@ -497,6 +509,10 @@ test "socket server over TLS: a request sent as early data on a real connection 
     // server's own randomness is fresh, which the client's early keys do not
     // depend on (they come from the ticket's secret and the ClientHello).
     const v = comptime Recorded.case("early");
+    // A second run in one process starts from nothing.
+    OverSocket.served.store(0, .seq_cst);
+    OverSocket.early_seen.store(0, .seq_cst);
+    OverSocket.secret_len.store(0, .seq_cst);
     var strikes: tlsresume.replay.StrikeRegister = .init(gpa, 4, 3600 * 1000);
     defer strikes.deinit();
     const r = try gpa.create(Recorded);
