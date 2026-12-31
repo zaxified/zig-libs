@@ -6,7 +6,7 @@
 
 **Scope:** parity — Eclipse Mosquitto 2.1.2 broker + client libraries (paho, autopaho, rumqttc, mochi-mqtt): MQTT 3.1.1 and 5.0, QoS 0–2 both ways, sessions, extended AUTH, `$SYS`, bridging, persistence seam, ACL/password files, reconnect + in-flight resume, operator limits (surveyed 2026-09-30, re-surveyed 2026-10-16, gaps closed 2026-10-17)
 
-**Audit:** review 2026-10-01 · mutation 2026-12-28 (290/318, 28 eq) · src 1e483bea671ffd54
+**Audit:** review 2026-10-01 · mutation 2026-12-31 (305/333, 28 eq) · src 18a4ef4f857d6890
 
 **Hardening:** fuzz 2026-10-17 (200,000-run budget per harness clean, MQTT_FUZZ: decode ×4, acl-parse, broker-session) · fuzz 2026-10-19 (100,000 runs, new MQTT_FUZZ harness broker-multi: shared client ids, 3.1.1 + 5.0, persistent sessions, delayed Wills, failing subscriber transports) · ct 2026-10-17 (ctgrind: CONNECT password + auth data tainted, `encode` + `decode`, 0 in-file; `acl.Passwords.verify` password tainted, 0 in acl.zig) · panic 2026-10-29 (sweep of every pub entry point, wire + session, + blind review: clock overflows, per-packet compaction and fanout linear; a non-reading subscriber is cut after `TcpServer.write_timeout_ms` (10 s) instead of blocking publishers; `Config.max_subscription_nodes` 1 Mi)
 
@@ -507,6 +507,12 @@ the drain (they differ only when a connection's write uses up its cancel request
 and the `group.await` after the count is zero. 19 mutants had survived the suite; tests were added for pruning under
 `+` and `#`, the group key left by an allocation failure, serving again after a cancel, a connection for which no
 task starts, refused subscribes and acknowledgements of the wrong kind.
+
+**Delta mutation 2026-12-31** (`max_retained_in_flight_bytes`: the bound on copies of retained messages that
+subscribers are being sent, its count and where the octets are given back), ReleaseSafe, schemata: 15 mutants, 15
+killed, 0 open. Two survived the suite (`>` for `>=` at the bound; the octets given back before the copy is written)
+and are killed by a test added for them: a copy that fits exactly is sent, one octet less is not, and the octets are
+held while the client is written to. The default (64 MiB) is a compile-time value and has no mutant.
 
 ## Performance
 

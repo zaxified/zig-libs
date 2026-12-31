@@ -6,7 +6,7 @@
 
 **Scope:** core — libcoap; resource registry, `.well-known/core` discovery (RFC 6690 link-format + §4.1 filter), RFC 8132/7967/9175/8974 named codes, options and extended tokens (2026-11-13); RFC 8323 TCP/TLS framing and signaling, RFC 9175 Echo/Request-Tag state, combined Block1+Block2, RFC 7252 §8 multicast rules; remaining gaps: no WebSockets (RFC 8323 §4), no RFC 7390 group-management resources (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-23 (735/751, 16 eq) · src dfa22e8c5508865b
+**Audit:** review 2026-10-06 · mutation 2026-12-31 (768/784, 16 eq) · src 1497e0c22500bd3d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, COAP_FUZZ) · ct n/a — plain CoAP codec (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; caller clocks and lifetimes now saturate where reliability deadlines and the dedup expiry used to overflow; 2 LOW noted)
 
@@ -205,6 +205,11 @@ Known limit: `Registry.register`/`tryRegister` truncate a token longer than 8 oc
 **Delta mutation 2026-12-22 (sweep diff, 6 mutants):** the three saturating adds in `reliability.zig` (`Retransmit.init`, `Retransmit.poll`, `Dedup.check`), each as plain `+` (panics on overflow in ReleaseSafe) and as wrapping `+%` (wrong value); 6/6 killed, 0 open, all by the new sweep test. Instruments deleted.
 
 **Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
+
+**Delta mutation 2026-12-31** (observers keyed by source, token and resource, and the share of one source: the
+`...From` functions of `observe.zig`), ReleaseSafe, schemata: 33 mutants, 33 killed, 0 open. Two survived the suite
+and are killed by tests added for them: a source at its cap is refused a key that only another source holds, and an
+acknowledgement from a source with no subscription changes nothing.
 
 ## Backlog / deferred
 
