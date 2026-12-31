@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3872/4032, 160 eq) · src e4a09947a5fb77c6
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (3915/4075, 160 eq) · src 9d54ebe28ea35ad6
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -2024,6 +2024,12 @@ asks the same first and returns.
 `pacer.zig`, 3 of `congestion_bbr.zig`, 1 each of `congestion.zig` and `recovery_path.zig`; the tests named pacer,
 bbr and bottleneck for each):** 18 killed, 0 open, by the tests as they were written with the change (three of them
 by a panic: the bucket of `update` under one datagram, and a quantum that is null beside a rate).
+
+**Mutation 2027-01-01, delta of marks the L4S way (43 mutants, ReleaseSafe: 28 of `congestion_bbr.zig`, 12 of
+`recovery.zig`, 1 each of `pacer.zig`, `recovery_path.zig` and `connection.zig`; the tests named pacer, bbr, BBR,
+bottleneck, marks, ecn, ECN and those of `recovery_test` for each):** 43 killed, 0 open. One survived the first run:
+Drain's bound of three round trips, on a line changed only to narrow its counter to 32 bits; nothing held the bound,
+and a test was added that holds it, also where the 32 bits wrap. No defect behind it.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
