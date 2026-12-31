@@ -72,8 +72,10 @@ const Lock = struct {
     }
 };
 
+/// Until a wake, or at once if the word is not `seen` any more. Four arguments: a wait reads the fourth as its
+/// time limit, and the call with three leaves there whatever the register held.
 fn wait(word: *const Value(u32), seen: u32) void {
-    _ = linux.futex_3arg(&word.raw, .{ .cmd = .WAIT, .private = true }, seen);
+    _ = linux.futex_4arg(&word.raw, .{ .cmd = .WAIT, .private = true }, seen, null);
 }
 
 fn wake(word: *const Value(u32), n: u32) void {
@@ -97,6 +99,8 @@ pub const Pool = struct {
 
     /// Test seam: which thread cannot be made, from 1.
     pub var fail_thread: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+    /// Test seam: on a signer's thread, when it has found nothing and has not yet said that it sleeps. Set before `init`.
+    pub var idle: if (builtin.is_test) ?*const fn (*Pool) void else void = if (builtin.is_test) null else {};
 
     const Signer = struct {
         pool: *Pool,
@@ -187,6 +191,7 @@ pub const Pool = struct {
             const seen = p.seq.load(.seq_cst);
             if (p.stopping.load(.seq_cst)) return null;
             if (p.pop()) |job| return job;
+            if (builtin.is_test) if (idle) |f| f(p);
             _ = p.sleepers.fetchAdd(1, .seq_cst);
             // Not if anything came since `seen` was read.
             wait(&p.seq, seen);
@@ -213,6 +218,38 @@ pub const Pool = struct {
         job.result = .signed;
     }
 };
+
+test "Lock: of threads that want it one is inside at a time, and one that slept for it is woken" {
+    const Turns = struct {
+        lock: Lock = .{},
+        /// Read and written in two steps: two that are inside together lose a count.
+        count: Value(u32) = .init(0),
+
+        const rounds = 50_000;
+
+        fn run(t: *@This()) void {
+            for (0..rounds) |_| {
+                t.lock.lock();
+                const seen = t.count.load(.monotonic);
+                std.atomic.spinLoopHint();
+                t.count.store(seen + 1, .monotonic);
+                t.lock.unlock();
+            }
+        }
+    };
+    var turns: Turns = .{};
+    var threads: [4]std.Thread = undefined;
+    var running: usize = 0;
+    defer for (threads[0..running]) |t| t.join();
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Turns.run, .{&turns});
+        running += 1;
+    }
+    for (threads) |t| t.join();
+    running = 0;
+    try std.testing.expectEqual(@as(u32, threads.len * Turns.rounds), turns.count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), turns.lock.state.load(.acquire));
+}
 
 test {
     _ = @import("signers_test.zig");

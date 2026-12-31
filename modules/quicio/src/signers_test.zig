@@ -16,6 +16,7 @@ const Pair = app.Pair;
 const Job = app.Job;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Value = std.atomic.Value;
+const linux = std.os.linux;
 
 const ed25519: u16 = 0x0807;
 const rsa_pss_sha256: u16 = 0x0804;
@@ -227,6 +228,138 @@ test "pool: memory or a thread that cannot be had: the threads that run are ende
     }
 }
 
+test "pool: stopped right after it was made, again and again: a signer on its way to sleep is reached too" {
+    for (0..2000) |i| {
+        var pool: signers.Pool = undefined;
+        try pool.init(testing.allocator, app.io, 2);
+        // The stop comes at another moment of the signers' first steps each time.
+        for (0..(i % 50) * 40) |_| std.atomic.spinLoopHint();
+        pool.deinit();
+    }
+}
+
+/// What a test makes of `Pool.idle`: once it is armed, the signer that has just found nothing is given a job
+/// there, before it has said that it sleeps.
+const Late = struct {
+    var unit: Unit = undefined;
+    var armed: Value(bool) = .init(false);
+
+    fn idle(p: *signers.Pool) void {
+        if (!armed.swap(false, .acq_rel)) return;
+        unit.init(7, ed25519);
+        std.debug.assert(p.submit(&unit.job));
+    }
+};
+
+test "pool: a job that comes when the signer has looked and has not yet said that it sleeps is signed" {
+    Gate.reset();
+    Late.armed.store(false, .release);
+    signers.Pool.idle = Late.idle;
+    defer signers.Pool.idle = null;
+    var pool: signers.Pool = undefined;
+    try pool.init(testing.allocator, app.io, 1);
+    defer pool.deinit();
+    // The signer has looked once and sleeps, or is about to.
+    for (0..20_000) |_| {
+        if (pool.sleepers.load(.acquire) == 1) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(@as(u32, 1), pool.sleepers.load(.acquire));
+    // After this one the signer looks again, finds nothing, and gets the other one where no sleeper is counted yet:
+    // only what `submit` leaves for it to see keeps it from sleeping beside a job.
+    Late.armed.store(true, .release);
+    var first: Unit = undefined;
+    first.init(1, ed25519);
+    try testing.expect(pool.submit(&first.job));
+    try Unit.all(2);
+    try testing.expect(!Late.armed.load(.acquire));
+    try first.verifies();
+    try Late.unit.verifies();
+}
+
+/// What a test makes of `Pool.idle`: the signer that has found nothing stands there, before it has said that it
+/// sleeps, until the test lets it go.
+const Halt = struct {
+    var there: Value(bool) = .init(false);
+    var go: Value(bool) = .init(false);
+
+    fn idle(_: *signers.Pool) void {
+        there.store(true, .release);
+        while (!go.load(.acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn stop(p: *signers.Pool, done: *Value(bool)) void {
+        p.stop();
+        done.store(true, .release);
+    }
+};
+
+test "pool: stopped when its signer has looked and has not yet said that it sleeps, the signer does not sleep through it" {
+    Halt.there.store(false, .release);
+    Halt.go.store(false, .release);
+    signers.Pool.idle = Halt.idle;
+    defer signers.Pool.idle = null;
+    var pool: signers.Pool = undefined;
+    try pool.init(testing.allocator, app.io, 1);
+    for (0..20_000) |_| {
+        if (Halt.there.load(.acquire)) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(Halt.there.load(.acquire));
+    var done: Value(bool) = .init(false);
+    const stopper = try std.Thread.spawn(.{}, Halt.stop, .{ &pool, &done });
+    // The stop has said its word and woken whoever slept, which is nobody; now it waits for the signer. Only what it
+    // left for the signer to see keeps that one from going to sleep after the wake.
+    for (0..20_000) |_| {
+        if (pool.stopping.load(.acquire)) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try app.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!done.load(.acquire));
+    Halt.go.store(true, .release);
+    for (0..20_000) |_| {
+        if (done.load(.acquire)) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(done.load(.acquire));
+    stopper.join();
+    pool.deinit();
+}
+
+/// What this process has used of its processors, all threads together.
+fn usedMs() i64 {
+    var u: linux.rusage = undefined;
+    std.debug.assert(linux.errno(linux.getrusage(linux.rusage.SELF, &u)) == .SUCCESS);
+    return (@as(i64, u.utime.sec) + u.stime.sec) * 1000 + @divTrunc(u.utime.usec + u.stime.usec, 1000);
+}
+
+test "pool: signers with nothing to do sleep, also after they have signed" {
+    Gate.reset();
+    var pool: signers.Pool = undefined;
+    try pool.init(testing.allocator, app.io, 2);
+    defer pool.deinit();
+    // What a signature leaves in the registers is what a wait without its fourth argument would read as its time
+    // limit: the signers spun after their first job (2026-12-31).
+    var units: [8]Unit = undefined;
+    for (&units, 0..) |*u, i| {
+        u.init(i, ed25519);
+        try testing.expect(pool.submit(&u.job));
+    }
+    try Unit.all(units.len);
+    for (0..20_000) |_| {
+        if (pool.sleepers.load(.acquire) == 2) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const before = usedMs();
+    // Asleep, and they stay so: nothing wakes them, and their wait has no time limit.
+    for (0..300) |_| {
+        try testing.expectEqual(@as(u32, 2), pool.sleepers.load(.acquire));
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Two that turned in place would have used twice the time that passed; this is a quarter of that.
+    try testing.expect(usedMs() - before < 150);
+}
+
 // ── behind a group ──────────────────────────────────────────────────────────
 
 fn sum(s: root.Stats) u64 {
@@ -427,6 +560,121 @@ test "signers: a key that refuses ends that handshake, and the next one is serve
     try testing.expectEqual(@as(u64, 1), s.signatures);
     try testing.expectEqual(@as(u64, 2), sum(s));
     try testing.expectEqual(@as(usize, 0), held(&p));
+}
+
+test "signers: a key that the configuration does not hold is the App's to sign with, also where there are signers" {
+    Tally.calls.store(0, .release);
+    var p: Pair = .{};
+    try p.init(.{ .signers = .{ .threads = 1 }, .server_config = &impatient });
+    defer p.deinit();
+    // The App's certificate with its key somewhere else: whoever answers `Notice.signature_needed` has it.
+    const chain = [_][]const u8{&tlsserver.test_fixtures.ed25519_cert};
+    const away: tlsserver.CertifiedKey = .{ .chain = &chain, .key = null, .offload = .{ .schemes = &.{ed25519} } };
+    p.apps[0].tls.certificate = .{ .fixed = &away };
+    p.apps[0].tls.sign_elsewhere = .all;
+    p.server.signers.hold = Tally.hold;
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 100 }};
+    try p.run(&jobs);
+    try testing.expectEqual(@as(u32, 1), p.apps[0].sign_asked.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), Tally.calls.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), sum(p.server.stats(0)));
+}
+
+test "signers: without memory for its job a handshake ends, and the next one is served" {
+    Gate.reset();
+    var p: Pair = .{};
+    try p.init(.{ .signers = .{ .threads = 1 }, .server_config = &impatient, .ceiling = 64 << 20 });
+    var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 10 }, .{ .remote = p.server.address(), .octets = 10 } };
+    defer p.deinit();
+    p.apps[0].tls.sign_elsewhere = .all;
+    p.server.shared.signing_fails.store(true, .release);
+    try p.start();
+    try p.begin(jobs[0..1]);
+    try p.wait(@as([]Job, jobs[0..1]), app.allOver);
+    try testing.expectEqual(.peer, jobs[0].closed.?);
+    // The alert internal_error (80) as a QUIC error.
+    try testing.expectEqual(@as(u62, 0x100 + 80), jobs[0].code);
+    var s = p.server.stats(0);
+    try testing.expectEqual(@as(u64, 1), s.signatures_failed);
+    try testing.expectEqual(@as(u64, 1), sum(s));
+    try testing.expectEqual(@as(usize, 0), held(&p));
+
+    p.server.shared.signing_fails.store(false, .release);
+    try p.run(jobs[1..2]);
+    s = p.server.stats(0);
+    try testing.expectEqual(@as(u64, 1), s.signatures);
+    try testing.expectEqual(@as(u64, 2), sum(s));
+    try testing.expectEqual(@as(usize, 0), held(&p));
+}
+
+test "signers: when the signers have stopped a handshake that needs one ends, and nothing of its job is left" {
+    var p: Pair = .{};
+    try p.init(.{ .signers = .{ .threads = 1 }, .server_config = &impatient, .ceiling = 64 << 20 });
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10 }};
+    defer p.deinit();
+    p.apps[0].tls.sign_elsewhere = .all;
+    try p.start();
+    // Not what a group does while its workers run: they stop first. A worker that is refused all the same
+    // leaves nothing behind.
+    p.server.signers.stop();
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    try testing.expectEqual(.peer, jobs[0].closed.?);
+    try testing.expectEqual(@as(u62, 0x100 + 80), jobs[0].code);
+    const s = p.server.stats(0);
+    try testing.expectEqual(@as(u64, 1), s.signatures_failed);
+    try testing.expectEqual(@as(u64, 0), s.signatures_out);
+    try testing.expectEqual(@as(u64, 1), sum(s));
+    try testing.expectEqual(@as(usize, 0), held(&p));
+}
+
+test "signers: a signature that is ready is said to its worker, and the flight leaves in the turn that takes it" {
+    Gate.reset();
+    var p: Pair = .{};
+    try p.init(.{ .signers = .{ .threads = 1 }, .ceiling = 64 << 20 });
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10 }};
+    defer p.deinit();
+    p.apps[0].tls.sign_elsewhere = .all;
+    p.server.signers.hold = Gate.hold;
+    Gate.stopping = &p.server.signers.stopping;
+    // The server's worker is driven from here: between two turns nothing moves it.
+    try p.client.start();
+    try p.begin(&jobs);
+    // Left right after a turn, so that what the client sent until then has been taken.
+    for (0..20_000) |_| {
+        _ = try p.server.turn(0);
+        if (outAt(&p, 1) and Gate.inOne({})) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(outAt(&p, 1) and Gate.inOne({}));
+
+    // The signer's word for a worker that may sleep: the mark that something is there for it.
+    const w = &p.server.workers[0];
+    Gate.released.store(1, .release);
+    const began = std.Io.Clock.awake.now(app.io);
+    while (w.signal.word.load(.acquire) & 1 == 0) {
+        if (began.durationTo(std.Io.Clock.awake.now(app.io)).toSeconds() >= 10) return error.Stuck;
+        std.atomic.spinLoopHint();
+    }
+    // One turn: the task hands the signature over and makes the connection ready, and what the handshake had
+    // to say next is sent.
+    const before = p.server.stats(0);
+    _ = try p.server.turn(0);
+    const after = p.server.stats(0);
+    try testing.expectEqual(@as(u64, 1), after.signatures);
+    try testing.expectEqual(@as(u64, 0), after.signatures_out);
+    try testing.expect(after.sends > before.sends);
+
+    for (0..20_000) |_| {
+        if (app.allOver(&jobs)) break;
+        _ = try p.server.turn(0);
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(Job.State.over, jobs[0].state.load(.acquire));
+    try testing.expectEqual(@as(u64, 10), jobs[0].back);
+    try testing.expectEqual(@as(usize, 0), held(&p));
+    p.server.end();
 }
 
 test "signers: the group ends with signatures out, its workers having left: the signers are joined and every job is freed" {

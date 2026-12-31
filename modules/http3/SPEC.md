@@ -721,9 +721,9 @@ request of early data may run before that; it sees `handshake` false.
 ### Signatures on other threads
 
 A worker signs once for each handshake, with the certificate's key, and its other connections wait meanwhile. One
-signature took 695.7 µs with RSA-2048, 22.9 µs with ECDSA P-256 and 21.4 µs with Ed25519 (`serve_signers_test`,
+signature took 816.8 µs with RSA-2048, 25.0 µs with ECDSA P-256 and 20.8 µs with Ed25519 (`serve_signers_test`,
 `HTTP3_SIGNERS_BENCH=400 zig build test-http3 -Doptimize=ReleaseFast -Dtest-filter=measure: --summary all`, x86-64,
-2026-12-31, one run). `Options.signers` (2026-12-31) has other threads sign:
+2026-12-31, one run beside other jobs; an earlier one gave 695.7, 22.9 and 21.4). `Options.signers` (2026-12-31) has other threads sign:
 
 | `signers` | | |
 |---|---|---|
@@ -761,9 +761,9 @@ and `signatures_out` (now).
 
 **Measured** (the same run, one worker, `threads = 2`): 400 handshakes with an RSA-2048 key in bursts of 32 every 60 ms,
 and meanwhile one request after the other on a connection that was open before, each case twice. With the key on the
-worker the 99th percentile of a request was 23.7 and 32.0 ms and the longest 44.2 and 36.4 ms (756 and 542 requests);
-with two signers 5.9 and 4.4 ms, and 12.6 and 10.2 ms (1276 and 1603 requests). The median stayed where it was (344 and
-368 µs; 369 and 341 µs), and requests over 2 ms were not fewer (26 and 29; 39 and 37): the rest of a handshake stays on
+worker the 99th percentile of a request was 22.5 and 24.6 ms and the longest 32.7 and 44.9 ms (790 and 692 requests);
+with two signers 5.5 and 5.2 ms, and 9.8 and 8.7 ms (1489 and 1546 requests). The median stayed where it was (356 and
+340 µs; 359 and 352 µs), and requests over 2 ms were not fewer (26 and 28; 30 and 27): the rest of a handshake stays on
 the worker. All 400 handshakes were served in both cases and none refused. Clients, server and signers shared the
 machine's processors with other jobs, so the figures say which way it goes, not what a server gets; the table is in
 `quicio`'s SPEC. The test stays in the suite and is skipped without its variable.
@@ -1171,8 +1171,10 @@ over TCP, as if it had not been early ("Sent or not").
   configuration of its own signs on the worker; threads with `waiting = 0` are refused at `init`; while a signature is
   held back an open connection is served and the handshake beyond the bound is refused (`signatures_refused`,
   `signatures_out`); a server that ends with a signature out joins its signers and nothing stays counted or allocated
-  (leak-checking allocator). The measurement of "Signatures on other threads" is the last test, skipped without
-  `HTTP3_SIGNERS_BENCH`.
+  (leak-checking allocator); a handshake whose signature cannot be had (no memory for its block, by the transport's
+  test seam) is ended, counted in `signatures_failed`, and the next one is served; a signature held back until the
+  server gave its handshake up (`handshake_timeout_ms`) is counted in `signatures_late`. The measurement of "Signatures
+  on other threads" is the last test, skipped without `HTTP3_SIGNERS_BENCH`.
 - `serve_loop_test`: two workers on one thread that polls four descriptors and runs all handlers itself, through a small scheduler
   with `Dispatcher.io` (`baton`); a stop with a handler at work, and one whose connection went first; every verdict of `admission`,
   and `gone` once for six ends of a client, with loops and with threads (what a verdict points to is freed there); `peerOf` with

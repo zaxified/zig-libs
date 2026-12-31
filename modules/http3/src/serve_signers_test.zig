@@ -315,6 +315,86 @@ test "signers: a server that ends with a signature out joins its signers, and no
     try testing.expectEqual(@as(u32, 1), Gate.entered.load(.acquire));
 }
 
+fn oneFailed(s: *serve.Server) bool {
+    return s.stats().transport.signatures_failed == 1;
+}
+
+test "signers: a handshake whose signature cannot be had is ended, the figures say so, and the next one is served" {
+    var o = h.plain(hello, null);
+    o.signers = .{ .threads = 1, .keys = .all };
+    o.connections.max_memory = 64 << 20;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    // The transport's test seam: no memory for the job.
+    const none = &s.engine.user.group.shared.signing_fails;
+    none.store(true, .release);
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/") }};
+    var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
+    defer v.deinit();
+    try c.send(&v);
+    try h.wait(&s, oneFailed);
+    try c.join(&v);
+    try testing.expect(calls[0].end != .whole);
+    try testing.expectEqual([5]u64{ 0, 0, 0, 1, 0 }, signatureFigures(&s));
+
+    none.store(false, .release);
+    try one(&c, &s);
+    try testing.expectEqual([5]u64{ 1, 0, 0, 1, 0 }, signatureFigures(&s));
+    s.stop(.{});
+    try s.wait();
+}
+
+fn oneOutAndEntered(s: *serve.Server) bool {
+    return s.stats().transport.signatures_out == 1 and Gate.entered.load(.acquire) == 1;
+}
+
+/// Read from another thread than the workers': pointers that are there or not.
+fn noPlaceTaken(s: *serve.Server) bool {
+    for (s.engine.user.group.workers) |*w| for (w.entries) |*e| {
+        if (@atomicLoad(@TypeOf(e.*), e, .acquire) != null) return false;
+    };
+    return true;
+}
+
+fn oneLate(s: *serve.Server) bool {
+    return s.stats().transport.signatures_late == 1;
+}
+
+test "signers: a signature that comes back after its handshake was given up is counted as late" {
+    Gate.reset();
+    defer Gate.open.store(true, .release);
+    var o = h.plain(hello, null);
+    o.signers = .{ .threads = 1, .keys = .all };
+    o.connections.max_memory = 64 << 20;
+    o.connections.handshake_timeout_ms = 300;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    Gate.set(&s);
+    var c: Client = undefined;
+    var calls = [_]Call{.{ .fields = h.request("GET", "/") }};
+    var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
+    // After the client's thread has ended: the visit is not waited for.
+    defer v.deinit();
+    try c.init(s.address());
+    defer c.deinit();
+    Gate.open.store(false, .release);
+    try c.send(&v);
+    try h.wait(&s, oneOutAndEntered);
+    // The server gives the handshake up while the signer stands in its signature.
+    try h.wait(&s, noPlaceTaken);
+    try testing.expectEqual([5]u64{ 0, 0, 0, 0, 1 }, signatureFigures(&s));
+    Gate.open.store(true, .release);
+    try h.wait(&s, oneLate);
+    try testing.expectEqual([5]u64{ 0, 1, 0, 0, 0 }, signatureFigures(&s));
+    s.stop(.{});
+    try s.wait();
+}
+
 // ── the measurement ─────────────────────────────────────────────────────────
 
 fn nanoseconds() u64 {

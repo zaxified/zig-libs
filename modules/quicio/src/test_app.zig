@@ -170,7 +170,9 @@ pub const Peer = struct {
             _ = p.sign_asked.fetchAdd(1, .release);
             const req = c.signatureRequest().?;
             var buf: [tlsserver.certverify.max_signature_len]u8 = undefined;
-            const made = tlsserver.certverify.signContent(@fromBackingInt(req.scheme), req.key.?, req.message, null, &buf) catch return c.signatureFailed();
+            // A key that the configuration does not hold is the App's own.
+            const with = req.key orelse tlsserver.certverify.SecretKey{ .ed25519 = &key };
+            const made = tlsserver.certverify.signContent(@fromBackingInt(req.scheme), with, req.message, null, &buf) catch return c.signatureFailed();
             c.provideSignature(made);
         }
         if (n == .connected) if (s.job) |j| {

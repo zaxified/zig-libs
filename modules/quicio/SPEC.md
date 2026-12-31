@@ -306,10 +306,10 @@ open go on: their worker has done nothing but push a block and take one back. A 
 may come again. `waiting` is how long a handshake may stand in the line: with one thread and 0.7 ms a signature, 1024 are
 0.7 s.
 
-**Which keys.** Those whose kind the connection's configuration names; quicio has no opinion. One signature took 695.7 µs
-with RSA-2048 (PSS, SHA-256), 22.9 µs with ECDSA P-256 and 21.4 µs with Ed25519 (`http3`'s `serve_signers_test`,
+**Which keys.** Those whose kind the connection's configuration names; quicio has no opinion. One signature took 816.8 µs
+with RSA-2048 (PSS, SHA-256), 25.0 µs with ECDSA P-256 and 20.8 µs with Ed25519 (`http3`'s `serve_signers_test`,
 `HTTP3_SIGNERS_BENCH=400 zig build test-http3 -Doptimize=ReleaseFast -Dtest-filter=measure: --summary all`, x86-64,
-2026-12-31, one run; an earlier run of the same loop gave 634.0, 21.6 and 21.8). What the hand-over costs the worker in place
+2026-12-31, one run beside other jobs; two earlier runs of the same loop gave 695.7, 22.9, 21.4 and 634.0, 21.6, 21.8). What the hand-over costs the worker in place
 of a signature (an allocation, a push, a task, one more turn of the connection, and up to two wakes of threads) is **not
 measured**, so for the two short ones nothing here says that it pays.
 
@@ -335,15 +335,19 @@ every 60 ms, and meanwhile one request after the other on a connection that was 
 
 | | the key signs on the worker | two signers |
 |---|---|---|
-| requests made in the 0.78 s | 756, 542 | 1276, 1603 |
-| a request took: median | 344 µs, 368 µs | 369 µs, 341 µs |
-| 99th percentile | 23.7 ms, 32.0 ms | 5.9 ms, 4.4 ms |
-| longest | 44.2 ms, 36.4 ms | 12.6 ms, 10.2 ms |
-| of them over 10 ms | 20, 19 | 3, 1 |
-| over 2 ms | 26, 29 | 39, 37 |
+| requests made in the 0.78 s | 790, 692 | 1489, 1546 |
+| a request took: median | 356 µs, 340 µs | 359 µs, 352 µs |
+| 99th percentile | 22.5 ms, 24.6 ms | 5.5 ms, 5.2 ms |
+| longest | 32.7 ms, 44.9 ms | 9.8 ms, 8.7 ms |
+| of them over 10 ms | 20, 21 | 0, 0 |
+| over 2 ms | 26, 28 | 30, 27 |
+
+This is the run after the signers' wait was repaired (2026-12-31: it gave the kernel no time limit of its own, and a
+signer that had signed could turn in place where it should sleep). The run before the repair gave the same picture
+(99th percentile 23.7 and 32.0 ms against 5.9 and 4.4 ms).
 
 The median is the same: between two bursts nothing stands in the way. The tail is what a burst costs, and it falls by a
-factor of four to seven; it does not go away, and the requests over 2 ms are not fewer, because the rest of a handshake (the
+factor of four to five; it does not go away, and the requests over 2 ms are not fewer, because the rest of a handshake (the
 key exchange, the packets) stays on the worker. One machine, one run, clients and server on the same processors, other jobs
 beside: the figures say which way it goes and roughly how far, not what a server gets.
 
@@ -621,7 +625,16 @@ a system call, and eight of them a call a look at the places for connections.
   key that refuses ends that handshake (`signatures_failed`) and the next one is served; a group that ends with signatures
   out, its workers having left and not having left, frees every block (leak-checking allocator, the App's `ceiling` back
   at zero). The signer is held at a seam of the test build (`Pool.hold`), so none of these waits on a clock to be in the
-  state it tests.
+  state it tests. Added after the delta mutation of 2026-12-31: the signers' lock under four threads (a count that two
+  inside together would lose); a pool stopped right after it was made, 2000 times (a stop must reach a signer that is on
+  its way to sleep); a job handed in where a signer has found nothing and has not yet counted itself asleep (a seam of
+  the test build, `Pool.idle`, puts it exactly there) is signed; a stop that comes at that same place, its wake gone
+  before the signer sleeps, still ends the signer (the 2000 quick stops did not meet that moment in the mutation run);
+  signers with nothing to do use no processor time (the process's own, over 300 ms); a key that the configuration does
+  not hold is the App's to sign with also where there are signers; no memory for the block (a seam of the test build,
+  `Shared.signing_fails`) and signers that have stopped each end that handshake with internal_error, are counted and
+  leave nothing allocated or counted; and, with the server's worker driven by the test, the signer's hand-back sets the
+  worker's signal and the turn that takes the task sends the handshake's next flight.
 - **Units without sockets**: signal, marks, tasks and the hand-over, with threads against each other. Three and sixteen
   producers at one ring, preempted anywhere: afterwards each slab is there once.
 - **Loopback**, IPv4 and IPv6, by an App that sends a pattern and compares the echo: one worker, several, with and without
@@ -781,6 +794,11 @@ changed, so no mutant was run.
 
 ## Backlog / deferred
 
+- **A key that is replaced while the group runs** (2026-12-31). A block of the signers carries a pointer to the key, so
+  every key a configuration ever named has to live until `Group.deinit`: a caller that changes certificates (a
+  `tlsserver` selection that answers with a new `CertifiedKey` after a renewal) cannot free the old key, and nothing tells
+  it when the last signature with it has come back. A count of the uses of a key, or a word from the group that none is
+  out, would. Size: S. Until then: keep replaced keys for the life of the group (they are 1 to 12 KiB each).
 - **The signers check a client's chain too** (2026-12-31, a design, not built): a second kind of job for
   `Options.signers`, with the worker's side as for a signature. It waits for the hook in `tlsclient` and the notice in
   `quic` (`tlsclient`'s SPEC, Backlog, "Chain check off the caller's thread"). Size: S to M.

@@ -277,6 +277,8 @@ pub const Shared = struct {
     /// `Options.signers`: the threads, if there are any, and how many signatures of one worker may be out.
     signers: ?*signers_mod.Pool = null,
     signing_most: u32 = 0,
+    /// Test seam: there is no memory for the block of a signature.
+    signing_fails: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
 
     pub const never = std.math.maxInt(u64);
 
@@ -1356,7 +1358,9 @@ pub fn Worker(comptime App: type) type {
             }
             const room = tlsserver.certverify.maxSignatureLen(@fromBackingInt(req.scheme));
             const size = @sizeOf(Signing) + req.message.len + room;
-            const mem = w.gpa.alignedAlloc(u8, .of(Signing), size) catch {
+            const none = builtin.is_test and w.shared.signing_fails.load(.acquire);
+            const got: Allocator.Error![]align(@alignOf(Signing)) u8 = if (none) error.OutOfMemory else w.gpa.alignedAlloc(u8, .of(Signing), size);
+            const mem = got catch {
                 w.count("signatures_failed", 1);
                 c.signatureFailed();
                 return true;
