@@ -978,6 +978,36 @@ test "pacer: the rate of a controller that has one, in octets per second" {
     try testing.expectEqual(@as(u64, 14_520), q.burst());
 }
 
+test "pacer: without a quantum the bucket is a millisecond of the controller's rate, one datagram at least" {
+    const Case = struct { rate: u64, burst: u64 };
+    for ([_]Case{
+        // 10 Mbit/s: a millisecond is 1250 octets, which is one datagram and not ten.
+        .{ .rate = 1_250_000, .burst = 1_250 },
+        .{ .rate = 1_200_000, .burst = 1_200 },
+        .{ .rate = 1_199_000, .burst = 1_200 },
+        .{ .rate = 125_000, .burst = 1_200 },
+        .{ .rate = 0, .burst = 1_200 },
+        // 100 Mbit/s: ten datagrams and more; 1 Gbit/s: one GSO send.
+        .{ .rate = 12_500_000, .burst = 12_500 },
+        .{ .rate = 125_000_000, .burst = 65_536 },
+    }) |c| {
+        var p: Pacer = .init(1200);
+        p.setRate(0, c.rate, null, 1200);
+        try testing.expectEqual(c.burst, p.burst());
+        // What the first bucket held beyond it is gone; a larger one is not filled for nothing.
+        try testing.expectEqual(@as(u64, @min(c.burst, 12_000)) << 16, p.tokens);
+    }
+    // At 10 Mbit/s the datagrams leave one by one, a millisecond apart, and the rate is kept.
+    var p: Pacer = .init(1200);
+    p.setRate(0, 1_200_000, null, 1200);
+    var waits: usize = 0;
+    var longest: u64 = 0;
+    const sent = paced(&p, 0, 10 * std.time.ns_per_s, 1200, &waits, &longest);
+    try testing.expect(sent >= 12_000_000 - 12_000 and sent <= 12_000_000 + 1200);
+    try testing.expectEqual(@as(u64, 1200), longest);
+    try testing.expect(waits >= 9_900);
+}
+
 test "pacer: time standing still or going back gives nothing, a long pause one bucket" {
     var p: Pacer = .init(1200);
     p.update(1000, 120_000, 100 * ms, false, 1200);

@@ -280,6 +280,17 @@ link, its first second overflows a short queue, and it was measured on simulated
 path from the first packet sent and 72 octets instead of 32 for a packet in flight. `Info.delivery_rate` is the rate
 it measured.
 
+```zig
+var config: quic.connection.Config = .{ .algorithm = .bbr, .marks = .l4s }; // .classic is the default
+```
+
+For a network whose queues mark the L4S way (RFC 9332: a CE mark from about a millisecond of waiting, not a drop
+when the queue is full). Packets then leave as ECT(1), the reduction follows the share of packets that came marked,
+and no more than a millisecond of the rate leaves at once. On the simulated link with a queue that marks whatever
+waits, one flow keeps 95 % of the link with a packet queued on average, where the default's answer to a mark keeps
+16 %. Only with BBR, and **not for the open Internet**: RFC 9331 requires a sender there to notice a queue that marks
+the classic way and to give way to it as to a loss, and that part is not written (SPEC, *Marks the L4S way*).
+
 ## Statistics of a connection
 
 ```zig

@@ -37,6 +37,7 @@ const Label = enum {
     ecn_capable,
     ecn_failed,
     ecn_congestion,
+    share_moved,
     ack_written,
     ack_no_room,
     duplicate,
@@ -181,8 +182,10 @@ const World = struct {
             0 => null,
             1 => .{ .ect0 = number(src, u62), .ect1 = number(src, u2), .ce = number(src, u62) },
             else => blk: {
-                const ce = @min(sp.ce_seen + src.index(2), sp.ect0_sent);
-                break :blk .{ .ect0 = @intCast(sp.ect0_sent - ce), .ect1 = 0, .ce = @intCast(ce) };
+                const ce: u62 = @intCast(@min(sp.ce_seen + src.index(2), sp.ect_sent));
+                const rest: u62 = @intCast(sp.ect_sent - ce);
+                // Under the codepoint the packets left with.
+                break :blk if (w.r.ect == .ect1) frame.EcnCounts{ .ect0 = 0, .ect1 = rest, .ce = ce } else frame.EcnCounts{ .ect0 = rest, .ect1 = 0, .ce = ce };
             },
         };
         var buf: [1024]u8 = undefined;
@@ -205,6 +208,7 @@ const World = struct {
         const first_sample = p.rtt.first_sample;
         const collapsed = if (w.r.undo) |u| u.collapsed else false;
         const clock = p.reorder_time;
+        const share = shareOf(p);
         const lost = w.l.count(.lost);
         const acked = w.l.count(.acked);
         const out = w.r.ackReceived(w.failing.allocator(), w.now, s, &parsed.frame.ack, &w.l) catch |err| switch (err) {
@@ -239,6 +243,19 @@ const World = struct {
             else => {},
         };
         if (out.lost == 0 and p.recovery_start != null and !std.meta.eql(p.recovery_start, recovering)) mark(.ecn_congestion);
+        if (shareOf(p)) |now| {
+            // Only a model that answers marks by their share has one that moves, and only an ACK moves it.
+            if (w.r.ect != .ect1 and now != share) return error.ShareMovedWithoutTheOption;
+            if (share != null and now != share) mark(.share_moved);
+        }
+    }
+
+    /// The smoothed share of marks of a path under BBR that has its model.
+    fn shareOf(p: *const @import("recovery_path.zig").Path) ?u16 {
+        return switch (p.congestion) {
+            .bbr => |*b| if (b.model) |m| m.mark_share else null,
+            else => null,
+        };
     }
 
     fn timePasses(w: *World, src: anytype) !void {
@@ -343,6 +360,8 @@ fn fuzzRecovery(comptime Source: type, src: *Source, gpa: std.mem.Allocator) !vo
             .side = if (src.index(2) == 0) .client else .server,
             .seed = seed,
             .algorithm = ([_]@import("congestion.zig").Algorithm{ .new_reno, .cubic, .bbr })[src.index(3)],
+            // From the seed, so that the choices of an input stay where they were.
+            .marks = if (seed[15] & 1 == 0) .classic else .l4s,
             .max_datagram = if (src.index(4) == 0) src.value(u16) else 1200,
             .initial_rtt = if (src.index(8) == 0) number(src, u64) else 333 * ms,
             .max_ack_delay = if (src.index(8) == 0) number(src, u64) else 25 * ms,

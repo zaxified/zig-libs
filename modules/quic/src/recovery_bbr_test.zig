@@ -467,6 +467,121 @@ test "bbr: a CE mark begins no recovery period; it bounds what may be in flight,
     try testing.expect(m.inflight_shortterm < 12600);
 }
 
+/// As `subject`, with marks the L4S way and a path that takes them.
+fn l4s() Subject {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .bbr, .marks = .l4s, .adapt_reordering = false });
+    s.r.spaces[2].skips = null;
+    s.r.handshakeConfirmed(s.now);
+    return s;
+}
+
+fn counts(ect0: u62, ect1: u62, ce: u62) Subject.AckOptions {
+    return .{ .ecn = .{ .ect0 = ect0, .ect1 = ect1, .ce = ce } };
+}
+
+test "bbr, marks the L4S way: packets leave as ECT(1), and the peer's ECT(1) count is the one held against them" {
+    const State = @import("recovery_path.zig").EcnState.State;
+    const Case = struct { o: Subject.AckOptions, then: ?Subject.AckOptions = null, want: State };
+    for ([_]Case{
+        .{ .o = counts(0, 4, 0), .want = .capable },
+        .{ .o = counts(0, 1, 3), .want = .capable },
+        // Counted under the other codepoint, or under both.
+        .{ .o = counts(4, 0, 0), .want = .failed },
+        .{ .o = counts(1, 4, 0), .want = .failed },
+        // Fewer than were acknowledged, more than were sent.
+        .{ .o = counts(0, 3, 0), .want = .failed },
+        .{ .o = counts(0, 7, 0), .want = .failed },
+        // A count that goes back, and one that goes on.
+        .{ .o = counts(0, 4, 0), .then = counts(0, 3, 3), .want = .failed },
+        .{ .o = counts(0, 4, 0), .then = counts(0, 5, 1), .want = .capable },
+    }) |c| {
+        var s = l4s();
+        defer s.deinit();
+        for (0..6) |_| {
+            try testing.expectEqual(.ect1, s.r.ecnToSend());
+            _ = try s.send(.application, .{});
+        }
+        try testing.expectEqual(@as(u64, 6), s.r.spaces[2].ect_sent);
+        s.now += 10 * ms;
+        _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 3 }}, c.o);
+        if (c.then) |o| _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 5 }}, o);
+        try testing.expectEqual(c.want, s.r.path().ecn.state);
+        const Ecn = @import("types.zig").Ecn;
+        try testing.expectEqual(if (c.want == .capable) Ecn.ect1 else Ecn.not_ect, s.r.ecnToSend());
+    }
+
+    // A packet that left as ECT(0) all the same is none of the marked ones.
+    var s = l4s();
+    defer s.deinit();
+    _ = try s.send(.application, .{ .ecn = .ect0 });
+    try testing.expectEqual(@as(u64, 0), s.r.spaces[2].ect_sent);
+    _ = try s.send(.application, .{});
+    try testing.expectEqual(@as(u64, 1), s.r.spaces[2].ect_sent);
+    // Counts of a path that has given the marks up are passed on, ours under ECT(1).
+    s.r.current.ecn.state = .failed;
+    s.now += 10 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 1 }}, counts(9, 2, 1));
+    try testing.expect(s.r.spaces[2].ect_seen == 2 and s.r.spaces[2].ce_seen == 1);
+    var classic = subject(false);
+    defer classic.deinit();
+    try classic.sendMany(.application, 2);
+    classic.now += 10 * ms;
+    _ = try classic.ack(.application, &.{.{ .smallest = 0, .largest = 1 }}, counts(2, 9, 1));
+    try testing.expect(classic.r.spaces[2].ect_seen == 2 and classic.r.spaces[2].ce_seen == 1);
+
+    // The option holds with BBR only: another controller would answer the marks of an L4S queue as losses.
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        var other: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = algorithm, .marks = .l4s });
+        defer other.deinit();
+        try testing.expectEqual(.ect0, other.r.ecnToSend());
+    }
+    var plain: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .bbr });
+    defer plain.deinit();
+    try testing.expectEqual(.ect0, plain.r.ecnToSend());
+    try testing.expect(!modelOf(&classic).by_share);
+}
+
+test "bbr, marks the L4S way: the counts of each frame reach the model, a mark bounds nothing by itself, and the pacer lets a millisecond of the rate leave" {
+    var s = l4s();
+    defer s.deinit();
+    for (0..10) |_| _ = try s.send(.application, .{});
+    const m = modelOf(&s);
+    try testing.expect(m.by_share);
+    s.now += 50 * ms;
+    // The first frame begins a round trip: five packets, one mark. (15 * 1024 + 204) / 16.
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 4 }}, counts(0, 4, 1));
+    try testing.expectEqual(.capable, s.r.path().ecn.state);
+    try testing.expectEqual(@as(u16, 972), m.mark_share);
+    try testing.expect(m.capable_in_round == 0 and m.ce_in_round == 0);
+    // Startup goes on as if nothing were: no bound, no instant of a reduction, no recovery period.
+    try testing.expect(m.mark_at == null and m.inflight_shortterm == std.math.maxInt(u64));
+    try testing.expect(s.r.path().recovery_start == null and !m.in_loss_recovery);
+    try testing.expectEqual(@as(u64, 18000), m.window);
+    try testing.expectEqual(@as(u64, 18000), s.r.path().congestion.window());
+    // No send quantum: at this rate a millisecond is less than a datagram, so one datagram.
+    try testing.expectEqual(@as(?u64, 664_800), s.r.path().congestion.pacingRate());
+    try testing.expectEqual(@as(?u64, null), s.r.path().congestion.sendQuantum());
+    try testing.expectEqual(@as(u64, 1200), s.r.path().pacer.burst());
+
+    // Within the round trip the counts are kept: three packets, one more mark.
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 7 }}, counts(0, 6, 2));
+    try testing.expect(m.capable_in_round == 3 and m.ce_in_round == 1);
+    try testing.expectEqual(@as(u16, 972), m.mark_share);
+    // A frame without a new mark is counted too: its packets are part of the share.
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 8 }}, counts(0, 7, 2));
+    try testing.expect(m.capable_in_round == 4 and m.ce_in_round == 1);
+
+    // A packet sent after the first frame ends the round trip: six packets, two marks. (15 * 972 + 341) / 16.
+    s.now += 1 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 50 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 10 }}, counts(0, 8, 3));
+    try testing.expectEqual(@as(u16, 932), m.mark_share);
+    try testing.expect(m.capable_in_round == 0 and m.ce_in_round == 0);
+    try testing.expect(m.mark_at == null and s.r.path().recovery_start == null);
+    try check.invariants(&s.r, &s.l);
+}
+
 test "bbr: a larger datagram raises the least window of the model, and the size it counts in" {
     var s = subject(false);
     defer s.deinit();

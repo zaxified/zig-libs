@@ -64,7 +64,7 @@ pub const EcnState = struct {
     first_sent: Instant = 0,
 
     pub const State = enum {
-        /// The first packets carry ECT(0).
+        /// The first packets are marked as capable.
         testing,
         /// They are on their way; nothing is marked until one of them is acknowledged properly.
         unknown,
@@ -76,10 +76,11 @@ pub const EcnState = struct {
     /// §A.4: ten packets, or three probe timeouts.
     pub const test_packets = 10;
 
-    pub fn mark(e: *const EcnState) types.Ecn {
+    /// The next packet leaves marked as capable, with whichever of the two codepoints the recovery uses.
+    pub fn marks(e: *const EcnState) bool {
         return switch (e.state) {
-            .testing, .capable => .ect0,
-            .unknown, .failed => .not_ect,
+            .testing, .capable => true,
+            .unknown, .failed => false,
         };
     }
 
@@ -169,7 +170,7 @@ pub const Path = struct {
     }
 
     pub fn repace(p: *Path, now: Instant) void {
-        if (p.congestion.pacingRate()) |rate| return p.pacer.setRate(now, rate, p.congestion.sendQuantum().?, p.max_datagram);
+        if (p.congestion.pacingRate()) |rate| return p.pacer.setRate(now, rate, p.congestion.sendQuantum(), p.max_datagram);
         p.pacer.update(now, p.congestion.window(), p.rtt.smoothed, p.congestion.inSlowStart(), p.max_datagram);
     }
 
@@ -233,6 +234,15 @@ pub const Path = struct {
     /// A CE mark on a packet sent at `sent`. With BBR it begins no recovery period: the mark lowers
     /// what may be in flight, once per round trip, and loss is counted apart from it. That happens
     /// when the controller hears what else the frame acknowledged.
+    /// A frame with counts the path believes: `capable` packets of it acknowledged that had left marked as
+    /// capable, `ce` more reported as marked CE than before. Only BBR goes by the share.
+    pub fn marksCounted(p: *Path, capable: u64, ce: u64) void {
+        switch (p.congestion) {
+            .bbr => |*b| b.onCounts(std.math.lossyCast(u32, capable), std.math.lossyCast(u32, ce)),
+            else => {},
+        }
+    }
+
     pub fn markEvent(p: *Path, now: Instant, sent: Instant) void {
         switch (p.congestion) {
             .bbr => |*b| b.onMark(sent),

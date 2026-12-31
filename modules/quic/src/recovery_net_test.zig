@@ -80,6 +80,7 @@ const Setup = struct {
     /// `Options.undo_spurious` and `Options.adapt_reordering` of every end.
     undo: bool = true,
     adapt: bool = true,
+    marks: congestion.Marks = .classic,
     /// `Config.ack_frequency.ask_packets` of the sender, 0 for none. What it would ask reaches the receiver
     /// with no frame and no delay, whenever the sender has something to send.
     ask_packets: u16 = 0,
@@ -111,7 +112,7 @@ const World = struct {
             f.* = .{ .ends = undefined, .fixed_window = s.fixed_window };
             for (&f.ends, 0..) |*e, side| {
                 e.* = .{
-                    .r = .init(.{ .side = if (side == 0) .client else .server, .seed = @splat(@intCast(s.seed + i)), .algorithm = algorithm, .undo_spurious = s.undo, .adapt_reordering = s.adapt }),
+                    .r = .init(.{ .side = if (side == 0) .client else .server, .seed = @splat(@intCast(s.seed + i)), .algorithm = algorithm, .undo_spurious = s.undo, .adapt_reordering = s.adapt, .marks = s.marks }),
                     .l = .{ .gpa = gpa },
                     .sender = side == 0,
                     .starts_us = if (i == 0) 0 else s.second_starts_us,
@@ -548,6 +549,52 @@ test "bottleneck: BBR fills the link, keeps the queue short however long it may 
         // And its rate, where loss leaves the samples whole (at 1 % lost it has 92 % of it).
         if (c.l.loss_pm <= 1) try testing.expect(m.max_bw >= 1_250_000 * 95 / 100 and m.max_bw <= 1_250_000 * 102 / 100);
     }
+}
+
+test "bottleneck: where the queue marks whatever waits, BBR with marks the L4S way keeps the link and the queue short" {
+    // A queue without end that marks from so many packets waiting on, as an L4S queue does from a millisecond
+    // of waiting (at 10 Mbit/s a packet is 1.2 ms). Measured 2026-12-31, percent of the link, three seeds; the
+    // two flows are two of the same kind:
+    //   marks from     one flow, classic    one flow, L4S    two flows, classic    two flows, L4S
+    //   1 packet       16 %                 95 %             9 and 9 %             30 to 33 % each
+    //   2 packets      83 %                 97 to 98 %       19 and 19 %           39 to 42 % each
+    //   5 packets      89 %                 98 %             44 and 44 %           43 to 45 % each
+    //   20 packets     98 %                 98 %             52 and 46 %           48 to 50 % each
+    //   1 Mbit/s, 1    63 %                 93 %
+    //   1 Mbit/s, 2    85 %                 96 %
+    // (classic at 10 Mbit/s: one seed.) The mean queue of one L4S flow is 1 to 2 packets up to a threshold of 5,
+    // and 5 at 20. Classic answers each mark with 70 % of the window, and a queue of this kind marks the second
+    // datagram of every two that leave together: what keeps the link is the share and the pacer's bucket of a
+    // millisecond together (the share alone, with the bucket of ten datagrams: 26 % at one packet).
+    // Two flows at a threshold of one or two packets still lose a fifth to two fifths of the link.
+    const Case = struct { name: []const u8, p: net.Profile, flows: u8 = 1, least: u64, queue: u64 };
+    for ([_]Case{
+        .{ .name = "bbr, l4s, marks from 1", .p = link(.{ .queue_limit = 1_000_000, .mark_at = 1 }), .least = 90, .queue = 2 },
+        .{ .name = "bbr, l4s, marks from 2", .p = link(.{ .queue_limit = 1_000_000, .mark_at = 2 }), .least = 94, .queue = 3 },
+        .{ .name = "bbr, l4s, marks from 5", .p = link(.{ .queue_limit = 1_000_000, .mark_at = 5 }), .least = 94, .queue = 3 },
+        .{ .name = "bbr, l4s, 1 Mbit/s, marks from 1", .p = slowLink(.{ .queue_limit = 1_000_000, .mark_at = 1 }), .least = 85, .queue = 3 },
+        .{ .name = "bbr and bbr, l4s, marks from 5", .p = link(.{ .queue_limit = 1_000_000, .mark_at = 5 }), .flows = 2, .least = 38, .queue = 14 },
+        .{ .name = "bbr and bbr, l4s, marks from 20", .p = link(.{ .queue_limit = 1_000_000, .mark_at = 20 }), .flows = 2, .least = 44, .queue = 26 },
+    }) |c| for ([_]u64{ 1, 2 }) |seed| {
+        const algorithms: []const congestion.Algorithm = if (c.flows == 1) &.{.bbr} else &.{ .bbr, .bbr };
+        const w: *World = try .init(testing.allocator, &c.p, .{ .algorithms = algorithms, .seconds = 30, .measure_from_us = 5 * sec, .marks = .l4s, .seed = seed });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        for (w.flows, 0..) |*f, i| {
+            try testing.expect(w.utilization(i) >= c.least);
+            const r = &f.ends[0].r;
+            // The packets left as ECT(1), the path took them, and the model went by the share.
+            try testing.expectEqual(.ect1, r.ecnToSend());
+            const m = r.path().congestion.bbr.model.?;
+            try testing.expect(m.by_share and m.mark_at == null and m.mark_share < 1024);
+            try testing.expect(m.full_bw_reached);
+            try testing.expectEqual(@as(usize, 0), w.spurious(i));
+        }
+        try testing.expect(w.queue_sum / w.queue_seen <= c.queue);
+        try testing.expect(w.n.stats.marked > 0);
+        try testing.expectEqual(@as(u64, 0), w.n.stats.drops(.queue));
+    };
 }
 
 /// 1 Mbit/s and 40 ms: a bandwidth delay product of four packets.
