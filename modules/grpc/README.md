@@ -326,7 +326,10 @@ The four constructors are `M.unary`, `M.serverStreaming`, `M.clientStreaming`,
 `return c.fail(.not_found, "…")` (or `c.failFmt`), reads request metadata with
 `c.metadataValue`, sends its own with `c.addInitialMetadata` /
 `c.declareTrailingMetadata` + `c.setTrailingMetadata`, and sees the client's deadline through
-`c.remaining()` / `c.expired()`.
+`c.remaining()` / `c.expired()`. A handler that waits for an event of its own (it neither reads
+nor writes the stream meanwhile) asks `c.clientGone()` between waits and returns when it says
+yes: a client that reset the stream or closed the connection is not noticed otherwise, and
+under `Router.pool` the call keeps its worker. The health service's `Watch` does so once a second.
 
 ### The response contract
 

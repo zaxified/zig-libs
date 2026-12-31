@@ -6,7 +6,7 @@
 
 **Scope:** core — drand/tlock v1.2.0 (`tle`, Go) (surveyed 2026-09-30; mvp -> core 2026-10-06 after the age layer landed and a whole Go-`tle` file decrypts byte-exactly)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-23 (141/154, 13 eq) · src 6594fdf189ec36d4
+**Audit:** review 2026-09-09 · mutation 2026-12-31 (142/156, 14 eq) · src e0205837906bfd5d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `tlock-age-file` at scale 100 = 2,000 runs, one pairing-heavy encrypt plus up to four decrypts each, TLOCK_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (encryptions consume their randomness; STREAM shape and length errors instead of asserts)
 
@@ -356,6 +356,7 @@ The remaining `unreachable`s follow lengths the module computed itself.
 - **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 24 mutants, 24 killed, 0 open. Two survived the first run
   and got a test: the randomness check of `encryptStream` when only the file key is missing (`encrypt` refuses a missing
   `sigma` by itself), and `Randomness.isUsed` for a missing `sigma`.
+- **Delta mutation 2026-12-31 (the stream key by pointer, `PayloadStream.sealChunk` and `openChunk`):** 2 mutants, 1 killed, 1 equivalent, 0 open. Each is the call with the key by value again, and each was its own ReleaseFast build: what is judged is the layout of a frame, which a schemata build with both arms does not have. `sealChunk`'s leaves the key 127 to 143 octets deep on the dead stack and the dead-stack test fails; `openChunk`'s leaves nothing in this build (the compiler makes no copy for decrypt), and is by pointer so that this does not depend on what is inlined.
 - **Delta mutation 2026-12-23 (the refused beacon key at infinity and the armor streams):** 8 mutants, 8 killed, 0 open.
 - **Delta mutation 2026-11-25:** 74 mutants over the changes since 2026-11-17 (the armored stream); 65 killed, 7 equivalent, 2 unobservable (age-level burns with no spilled secret to observe). `encryptStream` / `decryptStream` got stack probes for both schemes. One mutant is killable only by a ReleaseSafe bounds check and was run in a Safe build.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.

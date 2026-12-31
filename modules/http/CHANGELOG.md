@@ -12,6 +12,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   down, as before the upgrade. 0 is how an upgraded connection begins. HTTP/1.1 only: after an extended CONNECT it
   does nothing, since the stream is on a connection that keeps its own timeouts. Nothing that exists changes.
 
+- **2026-12-31** — **BEHAVIOURAL (security)** (server): what a connection sends before its first request has an
+  absolute deadline. From `accept`, the PROXY header, the TLS handshake (`Options.tls`) and the look for the HTTP/2
+  preface share `request_timeout_ms` (60 s by default), and `read_header_timeout_ms` when it is set; before, only
+  `read_timeout_ms` held there, which every octet renews, so a ClientHello sent one octet every few seconds kept a
+  connection and its 46 KiB and more for days. And on HTTP/1.1 the whole-request deadline starts with the first octet
+  that arrives while the connection waits for a request, not with the first octet of the request: over TLS a record
+  that never ends, or records with nothing in them, held a connection for as long as they kept coming (41 hours for
+  one record). Such a connection ends as `timed_out` with `error.NoRequestTimeout`; the handshake one as
+  `request_refused`. A client that completes its handshake and sends its request within the budget sees no
+  difference; one that needs longer than `request_timeout_ms` for the handshake alone is now cut. HTTP/2 connections
+  keep `max_h2c_connection_ms` after the handshake, as before.
+
 - **2026-12-31** — **ADDED** (`mux`): `Gate.waitUntil(seen, deadline)`, `Gate.wait` that ends with `error.Timeout`
   at a deadline of the awake clock, and `Gate.deadlineIn(ms)`, which makes one. On both paths of a gate (a futex, and
   a condition of an `Io`). For a session whose handler waits a bounded time for something its owner brings: `http3`

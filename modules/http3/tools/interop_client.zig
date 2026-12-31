@@ -78,6 +78,18 @@ const Lab = struct {
         return error.AnswerDiffers;
     }
 
+    /// Asks until somebody answers. A container's server listens a while after `podman run` was started, and until then
+    /// the kernel answers for the port with ICMP "port unreachable", which the client takes at its word.
+    fn listening(l: *Lab) !void {
+        const began = Io.Clock.awake.now(l.io);
+        while (true) {
+            if (l.want("/small", "from a file\n")) |_| return else |err| {
+                if (err != error.ConnectFailed or began.durationTo(Io.Clock.awake.now(l.io)).toMilliseconds() > 15_000) return err;
+            }
+            try l.io.sleep(.fromMilliseconds(100), .awake);
+        }
+    }
+
     fn octets(l: *Lab, path: []const u8, n: usize) !void {
         var res = try l.client.request(.get, try l.url(path), .{});
         defer res.deinit();
@@ -380,6 +392,7 @@ fn run(l: *Lab, c: *const Case) !void {
     defer l.h3.deinit();
     l.client = .init(l.io, l.gpa, .{ .round_tripper = l.h3.roundTripper(), .connect_timeout_ms = 20_000 });
     defer l.client.deinit();
+    if (peer.container != null) try l.listening();
     try c.run(l);
 }
 

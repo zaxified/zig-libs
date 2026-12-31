@@ -621,7 +621,9 @@ pub const Options = struct {
     /// first, then the HTTP/1.1 loop, or the HTTP/2 one when ALPN chose `h2`.
     /// Null (default) serves plain HTTP (and h2c with `enable_h2c`). The PROXY
     /// header, when `proxy_protocol` is set, is read from the raw socket
-    /// before the handshake. Timeouts apply to the handshake as to any read.
+    /// before the handshake. Both have to arrive within `request_timeout_ms`
+    /// of `accept` (and `read_header_timeout_ms`, when set), each read within
+    /// `read_timeout_ms`.
     /// ⚠ `read_buffer_size` and `write_buffer_size` are the HTTP loops'
     /// buffers; the TLS record buffers are separate (about 16 KiB in, the
     /// handshake flight out). See `tls_listener.Options`. `?void` in a build
@@ -673,6 +675,13 @@ pub const Options = struct {
     /// (it was until 2026-10-12; Go never counted it): `idle_timeout_ms` or
     /// `read_timeout_ms` bounds it. Response writing and handler compute time
     /// are not counted. HTTP/1.1 only. 0 = no deadline.
+    ///
+    /// It bounds what comes before the first request as well, on every
+    /// connection: from `accept`, the PROXY header, the TLS handshake and the
+    /// look for the HTTP/2 preface share one such budget (and
+    /// `read_header_timeout_ms`, when set). And the request's own budget
+    /// starts with the first octet that arrives during the wait for it: over
+    /// TLS that octet need not belong to a request at all.
     request_timeout_ms: u32 = 60_000,
     /// Absolute deadline for the request head (Go `ReadHeaderTimeout`): from
     /// the request's first byte to the end of its head. A peer that sends a
@@ -1939,6 +1948,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
     s.register(&control);
     defer s.unregister(&control);
     if (s.closed.load(.seq_cst)) return;
+    tr.beginAccept();
 
     // PROXY protocol: the real client's address replaces the socket peer
     // for everything the handler and the access-side modules see.
@@ -2002,6 +2012,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         };
         if (is_h2) {
             served = true;
+            tr.endAccept();
             tr.armConnection(o.max_h2c_connection_ms);
             // h2 has no per-request deadlines: the control carries only the
             // drain state there.
@@ -2419,6 +2430,27 @@ const TimeoutReader = struct {
         return if (ms == 0) 0 else nowNs(t.io) + @as(u64, ms) * std.time.ns_per_ms;
     }
 
+    /// The connection is accepted and nothing of a request is here yet: what
+    /// is read first (a PROXY header, a TLS handshake, the look for the
+    /// HTTP/2 preface) shares the whole-request budget, and the head deadline
+    /// when one is configured (Go bounds its handshake by the smallest of its
+    /// read and write timeouts). The stall timeout alone does not bound this
+    /// phase: every octet renews it, so a ClientHello sent an octet at a time
+    /// held a connection for days. Ended by `beginIdle` (HTTP/1.1) or
+    /// `endAccept` (HTTP/2).
+    fn beginAccept(t: *TimeoutReader) void {
+        if (t.watch == null) return;
+        t.armRequest();
+        t.phase_deadline_ns = t.afterMs(t.header_timeout_ms);
+    }
+
+    /// HTTP/2 serves the connection from here: its clock is the connection's
+    /// lifetime (`armConnection`), not a request's.
+    fn endAccept(t: *TimeoutReader) void {
+        t.deadline_ns = 0;
+        t.phase_deadline_ns = 0;
+    }
+
     /// Waiting for the next request: no request deadline yet. Between
     /// requests, the idle deadline if one is configured. Before the first
     /// one the stall timeout, and the head deadline from now (Go's
@@ -2499,14 +2531,22 @@ const TimeoutReader = struct {
                 armed = watch;
             }
         };
-        return in.stream(w, limit) catch |err| switch (err) {
-            error.EndOfStream => if (t.expired()) {
+        const n = in.stream(w, limit) catch |err| switch (err) {
+            error.EndOfStream => {
+                if (!t.expired()) return error.EndOfStream;
                 t.timed_out = true;
                 return error.ReadFailed;
-            } else error.EndOfStream,
-            error.WriteFailed => error.WriteFailed,
-            error.ReadFailed => t.readFailure(),
+            },
+            error.WriteFailed => return error.WriteFailed,
+            error.ReadFailed => return t.readFailure(),
         };
+        // Octets arrived while the connection waits for a request. Over TLS
+        // they need not hold a single octet of one (a record that never ends,
+        // records with nothing in them), so the request's first octet may
+        // never be seen by `beginHead`: the request's budget starts here, with
+        // the first octet of the wait, and what follows cannot renew it.
+        if (n != 0 and t.phase == .idle and t.deadline_ns == 0) t.armRequest();
+        return n;
     }
 
     /// One read that gives up after the stall timeout with nothing lost, and

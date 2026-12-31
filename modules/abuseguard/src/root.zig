@@ -601,8 +601,13 @@ pub const Guard = struct {
         defer g.lock.unlock();
         if (g.lookup(g.keyOf(ip))) |e| if (e.active_conns != 0) {
             e.active_conns -= 1;
-            g.settle(e);
             g.total_conns -|= 1;
+            // A key with nothing to remember ends with its last connection.
+            // Left on `idle` as its most recent entry, it sat in front of
+            // every older entry that does hold something: the sweep stops at
+            // the first of those, so a store full of such leftovers dropped
+            // offenders (their greylist and offense count) to make room.
+            if (g.entryIsEmpty(e, g.options.clock.now())) g.removeEntry(e) else g.settle(e);
             return;
         };
         g.releaseUntracked();
@@ -1880,6 +1885,40 @@ test "bounded store: LRU eviction at max_tracked_ips" {
     try testing.expect(!g.isGreylisted(mkIp("10.2.0.2")));
 }
 
+test "bounded store: connections that leave nothing behind do not push an offender out" {
+    // One connection from each of `max_tracked_ips` other keys (addresses, or
+    // /64s of one IPv6 allocation), opened and closed: each left an entry
+    // with nothing in it IN FRONT of the offender's, the tail sweep stopped at
+    // the offender, and the store, full of nothing, dropped the offender.
+    var tc: TestClock = .{};
+    var g = try Guard.init(testing.allocator, .{
+        .max_tracked_ips = 3,
+        .ban_threshold = 1,
+        .clock = tc.clock(),
+    });
+    defer g.deinit();
+
+    const offender = mkIp("10.9.0.1");
+    g.record(offender, 1);
+    try testing.expect(g.isGreylisted(offender));
+    for ([_][]const u8{ "10.9.0.2", "10.9.0.3", "10.9.0.4", "10.9.0.5", "10.9.0.6" }) |other| {
+        try testing.expectEqual(AdmitVerdict.admitted, g.admit(mkIp(other)));
+        g.connClosed(mkIp(other));
+    }
+    try testing.expect(g.isGreylisted(offender));
+    try testing.expectEqual(AdmitVerdict.greylisted, g.admit(offender));
+    // Nothing of the five is kept: the entry of a key with no reputation ends with its last connection.
+    try testing.expectEqual(@as(usize, 1), g.trackedCount());
+
+    // A key that has something to remember keeps its entry over the close.
+    const striker = mkIp("10.9.0.7");
+    try testing.expectEqual(AdmitVerdict.admitted, g.admit(striker));
+    g.record(striker, 1);
+    g.connClosed(striker);
+    try testing.expectEqual(@as(usize, 2), g.trackedCount());
+    try testing.expect(g.isGreylisted(striker));
+}
+
 test "bounded store: live connections are never evicted; store_full rejects; empties are swept" {
     var tc: TestClock = .{};
     var g = try Guard.init(testing.allocator, .{
@@ -2863,8 +2902,9 @@ test "banPrefix: rejects members, unbanPrefix re-admits, bound, idempotent" {
     try testing.expectEqual(AdmitVerdict.banned, g.admit(mkIp("::ffff:198.51.100.5")));
     try testing.expect(g.isBanned(inside));
     try testing.expectEqual(AdmitVerdict.admitted, g.admit(outside));
-    g.connClosed(outside);
     try testing.expectEqual(@as(usize, 1), g.trackedCount()); // rejecting inserted nothing
+    g.connClosed(outside);
+    try testing.expectEqual(@as(usize, 0), g.trackedCount());
 
     try g.banPrefix(mkPrefix("2001:db8::/32"));
     try testing.expectError(error.TooManyPrefixBans, g.banPrefix(mkPrefix("10.0.0.0/8")));
@@ -3230,20 +3270,22 @@ test "persist: two greylists landing on one key keep the longer, in either order
 test "store: eviction picks the oldest idle entry past live and banned ones" {
     // The three-list store (2026-10-23): the victim is the LRU idle entry
     // even when live and banned entries are older, and a closed key's last
-    // connection makes it the most recent idle entry.
+    // connection makes it the most recent idle entry (when it has something
+    // to remember: here a strike).
     var tc: TestClock = .{};
-    var g = try Guard.init(testing.allocator, .{ .max_tracked_ips = 4, .clock = tc.clock() });
+    var g = try Guard.init(testing.allocator, .{ .max_tracked_ips = 4, .strike_decay_ms = 0, .clock = tc.clock() });
     defer g.deinit();
     try testing.expectEqual(AdmitVerdict.admitted, g.admit(mkIp("10.0.0.1"))); // live, oldest
     try g.ban(mkIp("10.0.0.2")); // idle banned
     try g.greylist(mkIp("10.0.0.3"), null); // idle, holds state
     try testing.expectEqual(AdmitVerdict.admitted, g.admit(mkIp("10.0.0.4")));
+    g.record(mkIp("10.0.0.4"), 1);
     g.connClosed(mkIp("10.0.0.4")); // idle now, and newer than .3
     try g.greylist(mkIp("10.0.0.5"), null); // full: evicts .3
     try testing.expect(!g.isGreylisted(mkIp("10.0.0.3")));
     try testing.expectEqual(@as(u32, 1), g.connCount(mkIp("10.0.0.1")));
     try testing.expect(g.isBanned(mkIp("10.0.0.2")));
-    try g.greylist(mkIp("10.0.0.6"), null); // sweeps .4 (empty now), still not the ban
+    try g.greylist(mkIp("10.0.0.6"), null); // evicts .4 (the oldest idle now), still not the ban
     try testing.expect(g.isBanned(mkIp("10.0.0.2")));
     try testing.expect(g.isGreylisted(mkIp("10.0.0.5")));
     try testing.expectEqual(@as(usize, 4), g.trackedCount());
@@ -3682,6 +3724,8 @@ const AgReach = struct {
     evicted: u64 = 0,
     evicted_banned_last_resort: u64 = 0,
     swept_empty: u64 = 0,
+    closed_left_nothing: u64 = 0,
+    closed_kept_state: u64 = 0,
     unban_removed_entry: u64 = 0,
     too_many_prefix_bans: u64 = 0,
     unban_prefix_true: u64 = 0,
@@ -3937,10 +3981,19 @@ const AgModel = struct {
         m.reach.dry_run_reject += 1;
     }
 
-    fn closed(m: *AgModel, ip: netaddr.Ip) void {
+    fn closed(m: *AgModel, ip: netaddr.Ip, now: u64) void {
         if (m.find(m.keyOf(ip))) |i| if (m.ents[i].live != 0) {
             m.ents[i].live -= 1;
-            if (m.ents[i].live == 0) m.toFront(i); // the last close is a touch
+            if (m.ents[i].live != 0) return;
+            // The last close: a key with nothing to remember is forgotten,
+            // any other becomes the most recent idle entry.
+            if (m.isEmpty(&m.ents[i], now)) {
+                m.remove(i);
+                m.reach.closed_left_nothing += 1;
+            } else {
+                m.toFront(i);
+                m.reach.closed_kept_state += 1;
+            }
             return;
         };
         if (m.untracked > 0) {
@@ -4274,7 +4327,7 @@ fn agCase(gpa: Allocator, seed: u64, reach: *AgReach) !void {
                 break;
             };
             if (owed[kk] > 0) owed[kk] -= 1;
-            m.closed(univ[kk]);
+            m.closed(univ[kk], now);
             g.connClosed(univ[kk]);
         } else if (roll < 56) {
             op = "connClosedUntracked";

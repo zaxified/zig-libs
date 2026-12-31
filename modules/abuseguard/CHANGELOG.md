@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **Fix, SECURITY:** the entry of a key with nothing to remember (no ban, no offense, no greylist, no strike left) is dropped when its last connection closes. It stayed, as the most recent idle entry, in front of every older entry that does hold something; the sweep on insert stops at the first such entry, so the leftovers were never swept, and a store full of them evicted the oldest offender: one connection from each of `max_tracked_ips` (4096) other addresses, or /64s of one IPv6 allocation, made the store forget a greylist and its offense count. `trackedCount()` is smaller by those entries; a key that holds a strike or a verdict keeps its entry over the close, as before.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of the keyed peer store: calls in any order, any options,
   allocations that fail.
 - **2026-12-26** — **SECURITY, fix, ADDITIVE:** the peer store hashed addresses with std's Wyhash under seed 0, so a peer with many addresses could make them collide and every new one walk them all, under the spinlock. It is keyed SipHash now (`keyedhash`, new dependency). New `Options.hash_key` (`?keyedhash.Key`): pass `keyedhash.Key.random(io)`; null draws one from addresses.

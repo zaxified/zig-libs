@@ -1883,6 +1883,34 @@ test "health: Watch streams the current status, then each change, then ends on s
     }, got.items);
 }
 
+var gone_asked_before: bool = true;
+
+fn goneBefore(_: ?*anyopaque, c: *server.Call) anyerror!void {
+    // The stream is alive here (its reset is behind it on the wire, or never
+    // comes): the first question starts the watch and answers no.
+    gone_asked_before = c.clientGone();
+}
+
+test "Call.clientGone: false where nothing can watch (HTTP/2 without a pool)" {
+    const gpa = testing.allocator;
+    // Without a pool the connection's task runs the handler itself: nothing
+    // reads the wire meanwhile, the answer is "not known to be gone".
+    {
+        const ics = [_]server.Interceptor{.{ .before = goneBefore }};
+        var router: server.Router = .{ .gpa = gpa, .services = &.{echo_service}, .interceptors = &ics };
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        gone_asked_before = true;
+        const req = try encodeReq(gpa, .{ .text = "x" });
+        defer gpa.free(req);
+        const sid = try startCall(&peer, "/echo.Echo/Unary", &.{req});
+        try runOffline(&peer, &router);
+        try testing.expect(!gone_asked_before);
+        try testing.expectEqualStrings("0", peer.resp(sid).trailer("grpc-status").?);
+    }
+}
+
 test "health: Watch of an unregistered service streams SERVICE_UNKNOWN, not an error" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});

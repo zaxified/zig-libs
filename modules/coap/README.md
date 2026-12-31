@@ -162,6 +162,15 @@ server pushes a notification on each change (C7):
   unauthenticated UDP source address isn't a real mitigation. `register`
   itself is unchanged and still admits unconditionally, for callers that gate
   admission themselves.
+- **A subscription belongs to its source (RFC 7641 §4.1: endpoint and token).**
+  Two clients choose their tokens independently (an empty token is legal and
+  common), so `tryRegister` keeps one entry per `(source_id, token, resource)`,
+  and a server that serves more than one client works on them with
+  `cancelFrom`, `notificationTypeFrom`, `confirmableSentFrom` and
+  `acknowledgedFrom(source_id, ...)`. The plain `cancel`, `notificationType`,
+  `confirmableSent` and `acknowledged` take the first entry for
+  `(token, resource)` whatever its source: right only for a table filled with
+  `register`, or for one client.
 
 ## Resources, link-format and RFC extras
 

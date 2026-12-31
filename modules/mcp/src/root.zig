@@ -4319,6 +4319,13 @@ pub const Server = struct {
         }
     }
 
+    /// Whether `max_peers` peers are remembered, so that an `initialize` from
+    /// one more would be refused. A transport that owns sessions asks before
+    /// it makes one, and ends an idle session (`forgetPeer`) to make room.
+    pub fn peersFull(self: *const Server) bool {
+        return self.peers.items.len >= self.max_peers;
+    }
+
     /// This peer's mutable slot, created on demand. The returned pointer is
     /// invalidated by the next `peerSlot`, so write through it immediately.
     fn peerSlot(self: *Server, peer: u64) error{ OutOfMemory, TooManyPeers }!*PeerState {
@@ -10103,8 +10110,14 @@ test "max_peers bounds the state a transport that never forgets can accumulate" 
     s.max_peers = 3;
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
-    for ([_]u64{ 1, 2, 3 }) |p| try handshakePeer(&s, p, "{\"sampling\":{}}");
+    for ([_]u64{ 1, 2, 3 }) |p| {
+        // `peersFull` answers the question a transport asks before it makes
+        // a session: false while one more peer still fits.
+        try testing.expect(!s.peersFull());
+        try handshakePeer(&s, p, "{\"sampling\":{}}");
+    }
     try testing.expectEqual(@as(usize, 3), s.peers.items.len);
+    try testing.expect(s.peersFull());
 
     // A fourth peer's handshake is refused rather than served — and refused
     // as a JSON-RPC error, so the client learns of it.
@@ -10118,8 +10131,14 @@ test "max_peers bounds the state a transport that never forgets can accumulate" 
 
     // Freeing one slot lets the next session in.
     s.forgetPeer(2);
+    try testing.expect(!s.peersFull());
     try handshakePeer(&s, 4, "{\"sampling\":{}}");
     try testing.expect(s.clientCapabilities(4).sampling);
+
+    // The cap is a field the application may lower: below what is already
+    // held, the table is still full.
+    s.max_peers = 2;
+    try testing.expect(s.peersFull());
 }
 
 test "notifications/initialized carrying an id is answered, not silently absorbed (re-audit F14)" {
