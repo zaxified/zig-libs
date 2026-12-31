@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (1935/2043, 108 eq) · src 0d4a57348f2668d4
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1935/2043, 108 eq) · src 87a0698884405f07
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1344,6 +1344,8 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Source re-pin 2026-12-31, second (no run, `0d4a57348f2668d4` → `87a0698884405f07`):** tests only: `attack` of
+  `serve_memory_crowd_test` waits for its honest connections before the crowd is sent, and prints its figures when it fails.
 - **Source re-pin 2026-12-31 (no run, `45c5f94c84f31e50` → `a38c30dfcdf1fbda`):** tests only: the test of a resolver
   over HTTP/3 is skipped where `dns` is built without DoH.
 - **Source re-pin 2026-12-29 (no run, `a291e9b2dfde6576` → `c09bee7c7304ffe2`):** tests only: a shorter idle timeout in one Debug case that waits it out.
@@ -1451,7 +1453,11 @@ over a kernel's QUIC sockets has to answer these.
   the client's `packets_received`, its next deadline and the server's `Stats.resets`); the test "admission: a token of an
   earlier visit proves nothing" failed (only the crash on its failure was repaired); three honest uploads of three were lost,
   none closed for memory, beside 1,223 clients at `max_memory` 64 MiB (before the repair of a late worker, not run since).
-  Size: S each, when one comes back.
+  Size: S each, when one comes back. The third came back on 2026-12-31 (arm64 lane of the full CI, "max_memory: 60
+  clients whose handlers wait more than a second …": three of three) and was the test's: its honest uploads were sent
+  just before the crowd, a slow machine let the crowd in first, and the ceiling refused the honest ones at the door,
+  which the test counted as closed (sending the crowd first fails it the same way every time). `attack` waits for the
+  honest connections now, and a failure prints its figures. The burn of 2026-12-29 may have been the same; not run again.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are
