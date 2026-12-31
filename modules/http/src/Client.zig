@@ -688,6 +688,17 @@ pub const RequestOptions = struct {
     ///     (`RoundTripRequest.addresses`); one without
     ///     `RoundTripper.takes_addresses` makes this `error.InvalidOptions`.
     addresses: []const net.IpAddress = &.{},
+    /// What a lookup of the URL's host gave, brought by a caller that has
+    /// looked it up already (at most `max_addresses`; the port as in
+    /// `addresses`). No pin: only where a connection has to be made for this
+    /// request, it is made to these in place of a lookup of the name, all
+    /// tried at once and the first that answers taken, as a lookup's are (one
+    /// after another with `Options.inline_blocking`). Everything else is as
+    /// without it: a pooled connection of the origin is taken first, the one
+    /// made here serves later requests like any other, and a redirect to
+    /// another origin is looked up. Ignored beside `addresses`, with a proxy
+    /// for the URL (the proxy does the lookup) and by a round tripper.
+    address_hint: []const net.IpAddress = &.{},
 };
 
 /// How many of `RequestOptions.addresses` are tried.
@@ -1247,7 +1258,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .body_read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
             .upgrade = options.upgrade,
             .interim = options.interim,
-            .addresses = hopAddresses(&options, original_url, url),
+            .addresses = hopWhere(&options, original_url, url).pin,
         });
         errdefer res.deinit();
         if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &res.head);
@@ -1450,6 +1461,46 @@ pub fn request(c: *Client, method: http.Method, url_text: []const u8, options: R
     };
 }
 
+/// What `warm` found.
+pub const Warmed = enum {
+    /// A connection was there: an idle one, or one of HTTP/2 that takes
+    /// another request.
+    stood,
+    /// One was made, and waits in the pool.
+    made,
+};
+
+/// Has a connection to the origin of `url_text` stand ready, so that the next
+/// request to it need not wait for one: nothing is sent to the server but
+/// what making the connection takes (TCP, for `https://` the TLS handshake,
+/// and what HTTP/2 says first). Where the pool has one that a request would
+/// take, that is all; else one is made as a request's would be (the proxy,
+/// `connect_timeout_ms`, `PoolOptions.max_conns_per_host`, for whose slot it
+/// waits no longer than `total_timeout_ms`) and put into the pool, where it
+/// ages like any idle one. `address_hint` as `RequestOptions.address_hint`.
+///
+/// For a caller that knows a request is coming, or that has two ways to a
+/// server and takes the one that stands first. It blocks; a caller that
+/// wants it beside other work runs it as a task, and canceling that task ends
+/// it with `error.Canceled` and without a connection. Nothing says that the
+/// connection is still there when the request comes: another request may
+/// have taken it, and the server may have closed it.
+///
+/// `error.InvalidOptions`: without a pool (`PoolOptions.enabled`), where a
+/// connection made would have nowhere to wait, and with a round tripper.
+pub fn warm(c: *Client, url_text: []const u8, address_hint: []const net.IpAddress) Error!Warmed {
+    try c.checkOptions();
+    if (c.options.round_tripper != null or !c.options.pool.enabled) return error.InvalidOptions;
+    const url = try http.Url.parse(url_text);
+    const to: Where = .{ .hint = address_hint[0..@min(address_hint.len, max_addresses)] };
+    var reused = false;
+    const conn = try c.acquireConn(url, &reused, c.totalDeadline(), false, &to);
+    // An exchange of HTTP/2 on which nothing was sent: its connection is in
+    // the pool already, and only the place in it is given back.
+    if (conn.parent != null) c.retire(conn) else c.pool.release(conn, c.nowMs());
+    return if (reused) .stood else .made;
+}
+
 /// `request`'s body, run either on the caller's thread or on the concurrent
 /// task `request` bounds. The `checkDeadline` calls here are NOT the timeout
 /// mechanism (they cannot interrupt a blocking read — that is what
@@ -1497,7 +1548,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
         const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
-        const to = hopAddresses(&options, original_url, url);
+        const to = &hopWhere(&options, original_url, url);
 
         var reused = false;
         var conn = if (options.upgrade != null)
@@ -1603,10 +1654,28 @@ fn firstAddresses(options: *const RequestOptions) []const net.IpAddress {
     return options.addresses[0..@min(options.addresses.len, max_addresses)];
 }
 
-/// The addresses of the hop to `url`: those of the request while it stays on
-/// the first URL's origin.
-fn hopAddresses(options: *const RequestOptions, first: http.Url, url: http.Url) []const net.IpAddress {
-    return if (crossOrigin(first, url)) &.{} else firstAddresses(options);
+/// Where a connection of a request is made, when one has to be: nowhere but
+/// at `pin` (`RequestOptions.addresses`), else at `hint` in place of a lookup
+/// (`RequestOptions.address_hint`), else where a lookup of the name says.
+/// Only `pin` decides which pooled connection may be taken.
+const Where = struct {
+    pin: []const net.IpAddress = &.{},
+    hint: []const net.IpAddress = &.{},
+};
+
+/// `RequestOptions.addresses` and `address_hint`, each cut to
+/// `max_addresses`: of the first URL's origin.
+fn firstWhere(options: *const RequestOptions) Where {
+    return .{
+        .pin = firstAddresses(options),
+        .hint = options.address_hint[0..@min(options.address_hint.len, max_addresses)],
+    };
+}
+
+/// Where the hop to `url` is made: as the request says while it stays on the
+/// first URL's origin.
+fn hopWhere(options: *const RequestOptions, first: http.Url, url: http.Url) Where {
+    return if (crossOrigin(first, url)) .{} else firstWhere(options);
 }
 
 /// `RequestOptions.addresses` and a proxy exclude each other. The proxy choice
@@ -1699,7 +1768,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
         const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
-        const to = hopAddresses(&options, original_url, url);
+        const to = &hopWhere(&options, original_url, url);
 
         var reused = false;
         var conn = try c.acquireConnPlain(url, &reused, deadline, to);
@@ -2553,7 +2622,8 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     const deadline = c.totalDeadline();
     const h1_only = needsHttp1(options.headers);
     var reused = false;
-    var conn = try c.acquireConn(url, &reused, deadline, h1_only, firstAddresses(&options));
+    const to = &firstWhere(&options);
+    var conn = try c.acquireConn(url, &reused, deadline, h1_only, to);
     // See `requestInner`/`requestInnerPlain`'s `owned` doc comment: a bare
     // `errdefer conn.destroy()` would double-free if the redial below fails
     // (reproduced by the `requestInner` regression test — this site has the
@@ -2585,7 +2655,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         if ((!reused and conn.h2 == null) or !isStaleConnError(mapped)) return mapped;
         conn.destroy();
         owned = false;
-        conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, firstAddresses(&options), dialConn);
+        conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, to, dialConn);
         owned = true;
         conn.interim = options.interim;
         c.writeUploadHead(conn, method, options.method_token, url, options.headers, plan, ask_gzip) catch |e|
@@ -2642,7 +2712,8 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
 
     const deadline = c.totalDeadline();
     var reused = false;
-    var conn = try c.acquireConnPlain(url, &reused, deadline, firstAddresses(&options));
+    const to = &firstWhere(&options);
+    var conn = try c.acquireConnPlain(url, &reused, deadline, to);
     // See `requestInnerPlain`'s `owned` doc comment: a bare
     // `errdefer conn.destroy()` would double-free if the redial below fails.
     var owned = true;
@@ -2657,7 +2728,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
         if (!reused or !isStaleConnError(mapped)) return mapped;
         conn.destroy();
         owned = false;
-        conn = try c.checkoutConn(url, &reused, deadline, false, false, firstAddresses(&options), dialPlain);
+        conn = try c.checkoutConn(url, &reused, deadline, false, false, to, dialPlain);
         owned = true;
         conn.interim = options.interim;
         writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, options.method_token, url, options.headers, c.options.user_agent, plan, false, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
@@ -4714,14 +4785,14 @@ fn lockSpin(m: *std.atomic.Mutex) void {
 /// whether a subsequent write/read failure is eligible for the transparent
 /// one-shot retry (see `request`'s doc comment on that retry's safety
 /// boundary).
-fn acquireConn(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+fn acquireConn(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, h1_only: bool, to: *const Where) Error!*Conn {
     return c.checkoutConn(url, reused, deadline, true, h1_only, to, dialConn);
 }
 
 /// `acquireConn` for a request with `RequestOptions.upgrade`: an h2 connection
 /// (an exchange on it) whose server takes an extended CONNECT, else an HTTP/1.1
 /// one. `take_idle` as `checkoutConn` has it.
-fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, take_idle: bool, to: []const net.IpAddress) Error!*Conn {
+fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, take_idle: bool, to: *const Where) Error!*Conn {
     const until = until: {
         const connecting = c.connectDeadline() orelse break :until deadline;
         const whole = deadline orelse break :until connecting;
@@ -4759,12 +4830,12 @@ fn checkoutConn(
     deadline: ?std.Io.Clock.Timestamp,
     take_idle: bool,
     h1_only: bool,
-    to: []const net.IpAddress,
-    comptime dial: fn (*Client, http.Url, bool, []const net.IpAddress) Error!*Conn,
+    to: *const Where,
+    comptime dial: fn (*Client, http.Url, bool, *const Where) Error!*Conn,
 ) Error!*Conn {
     const p = &c.pool;
     while (true) {
-        switch (try p.checkout(url.scheme, url.host, url.port, c.nowMs(), take_idle, h1_only, to)) {
+        switch (try p.checkout(url.scheme, url.host, url.port, c.nowMs(), take_idle, h1_only, to.pin)) {
             .idle => |conn| {
                 if (conn.h2 != null) {
                     // A shared h2 connection, still in the pool and pinned
@@ -4853,7 +4924,7 @@ fn h2Exchange(c: *Client, phys: *Conn) Error!?*Conn {
 /// `dialPlain` (this path) or by `dialConn`'s dispatch (the TLS-capable
 /// path, which also plaintext-dials `.http` origins) — either way a
 /// plaintext connection, safe to hand back here.
-fn acquireConnPlain(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, to: []const net.IpAddress) Error!*Conn {
+fn acquireConnPlain(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, to: *const Where) Error!*Conn {
     if (url.scheme != .http) return error.UnsupportedScheme;
     return c.checkoutConn(url, reused, deadline, true, false, to, dialPlain);
 }
@@ -5046,7 +5117,7 @@ fn nowMs(c: *Client) i64 {
 /// `requestPlain`/`requestStreamingPlain`/`putFilePlain` do NOT call this —
 /// see `dialPlain`'s doc comment for the reachability argument.
 /// `h1_only` (`needsHttp1`): offer no h2 by ALPN.
-fn dialConn(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+fn dialConn(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Conn {
     if (url.scheme == .https) return c.dialTls(url, h1_only, to);
     return c.dialPlain(url, h1_only, to);
 }
@@ -5069,7 +5140,7 @@ fn dialConn(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress)
 /// TLS-side decl at all drops the reference. Mirrors `dialTls` structurally;
 /// keep the two in sync by hand if the shared parts (buffer accounting,
 /// `Conn` init, dial bookkeeping) change.
-fn dialPlain(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+fn dialPlain(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Conn {
     _ = h1_only; // plaintext is always HTTP/1.1 (h2c is `connectH2c`)
     const o = &c.options;
     const io = c.io;
@@ -5093,7 +5164,12 @@ fn dialPlain(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress
     const proxy = try c.proxyFor(url);
     // A list and a proxy never come together (`checkAddresses`).
     var peer: ?net.IpAddress = null;
-    const stream = if (to.len != 0) try c.connectAddresses(to, url.port, &peer) else try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
+    const stream = if (to.pin.len != 0)
+        try c.connectAddresses(to.pin, url.port, &peer)
+    else if (proxy == null and to.hint.len != 0)
+        try c.connectHinted(to.hint, url.port)
+    else
+        try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
     errdefer stream.close(io);
     _ = c.dial_count.fetchAdd(1, .monotonic);
 
@@ -5177,7 +5253,7 @@ fn writeProxyAuthorization(w: *std.Io.Writer, ep: client_proxy.Endpoint) std.Io.
 /// Never called except through `dialConn`'s dispatch — see that decl and
 /// `dialPlain`'s doc comment for why that indirection matters for the
 /// plaintext-only entry points.
-fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Conn {
     const o = &c.options;
     const io = c.io;
     if (o.tls.verify == .strict) try c.ensureCaBundle();
@@ -5213,7 +5289,12 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) 
     const proxy = try c.proxyFor(url);
     // A list and a proxy never come together (`checkAddresses`).
     var peer: ?net.IpAddress = null;
-    const stream = if (to.len != 0) try c.connectAddresses(to, url.port, &peer) else try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
+    const stream = if (to.pin.len != 0)
+        try c.connectAddresses(to.pin, url.port, &peer)
+    else if (proxy == null and to.hint.len != 0)
+        try c.connectHinted(to.hint, url.port)
+    else
+        try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
     errdefer stream.close(io);
     _ = c.dial_count.fetchAdd(1, .monotonic);
 
@@ -5339,6 +5420,61 @@ fn connectAddressesBlocking(c: *Client, to: []const net.IpAddress, port: u16, pe
         }
     }
     return last;
+}
+
+/// `connectStream` for `RequestOptions.address_hint`: the same bound, and the
+/// addresses tried as a lookup's are.
+fn connectHinted(c: *Client, hint: []const net.IpAddress, port: u16) Error!net.Stream {
+    const deadline = c.connectDeadline() orelse return c.connectHintedBlocking(hint, port);
+    return runBounded(c.io, c.options.inline_blocking, deadline, connectHintedBlocking, .{ c, hint, port }) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => c.connectHintedBlocking(hint, port),
+        else => |e| e,
+    };
+}
+
+const Connected = net.IpAddress.ConnectError!net.Stream;
+
+/// All at once, and the first that answers is taken, as std's
+/// `HostName.connect` does with what its lookup brings. With
+/// `Options.inline_blocking`, or a single address, one after another on this
+/// thread, as `connectHostInline` does.
+fn connectHintedBlocking(c: *Client, hint: []const net.IpAddress, port: u16) Error!net.Stream {
+    const io = c.io;
+    var peer: ?net.IpAddress = null;
+    if (c.options.inline_blocking or hint.len == 1) return c.connectAddressesBlocking(hint, port, &peer);
+    // Room for every result: nobody waits to put one.
+    var buf: [max_addresses]Connected = undefined;
+    var results: std.Io.Queue(Connected) = .init(&buf);
+    var group: std.Io.Group = .init;
+    defer {
+        group.cancel(io);
+        results.close(io);
+        while (results.getOneUncancelable(io)) |loser| {
+            if (loser) |s| s.close(io) else |_| {}
+        } else |_| {}
+    }
+    for (hint) |a| group.async(io, connectInto, .{ dialAddress(a, port), io, &results });
+    var last: Error = error.ConnectFailed;
+    for (hint) |_| {
+        const result = results.getOne(io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => unreachable, // closed only above
+        };
+        if (result) |stream| return stream else |err| last = mapConnectError(err);
+    }
+    return last;
+}
+
+fn connectInto(a: net.IpAddress, io: std.Io, results: *std.Io.Queue(Connected)) std.Io.Cancelable!void {
+    const result = a.connect(io, .{ .mode = .stream, .timeout = .none }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| e,
+    };
+    errdefer if (result) |s| s.close(io) else |_| {};
+    results.putOne(io, result) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => unreachable, // closed after the group has ended
+    };
 }
 
 fn connectStreamBlocking(c: *Client, url: http.Url) Error!net.Stream {
@@ -7565,6 +7701,94 @@ fn fillAcceptQueue(io: std.Io, target: net.IpAddress, held: []net.Stream) !usize
         };
     }
     return error.AcceptQueueNeverFilled;
+}
+
+test "address_hint: an address that never answers does not hold up one that does" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var deaf = try addr.listen(io, .{ .kernel_backlog = 1 });
+    defer deaf.deinit(io);
+    const deaf_at = try net.IpAddress.parse("127.0.0.1", deaf.socket.address.getPort());
+    var held: [16]net.Stream = undefined;
+    const held_n = try fillAcceptQueue(io, deaf_at, &held);
+    defer {
+        for (held[0..held_n]) |*s| s.close(io);
+    }
+    var answering, const url = try capTestListener(io);
+    defer answering.deinit(io);
+    const answers = try net.IpAddress.parse("127.0.0.1", url.port);
+
+    // Without a bound of its own: tried one after the other, the connect to the first would never end, and the
+    // call would be cut off by the watchdog.
+    var client = Client.init(io, gpa, .{ .connect_timeout_ms = 0, .total_timeout_ms = 0 });
+    defer client.deinit();
+    var w: Watchdog = .{ .io = io, .client = &client, .url = "http://hinted.invalid/", .call = watchdogWarmHinted };
+    hinted = &.{ deaf_at, answers };
+    defer hinted = &.{};
+    try w.go(8000);
+    try testing.expect(!w.hung);
+    try testing.expectEqual(@as(?anyerror, null), w.outcome);
+    try testing.expectEqual(1, client.poolIdleCount());
+    // The connection is one to the address that answered: the listener there has it in its queue.
+    var reused = false;
+    const conn = try client.acquireConn(try http.Url.parse("http://hinted.invalid/"), &reused, null, false, &.{});
+    defer conn.destroy();
+    try testing.expect(reused);
+
+    // With `connect_timeout_ms`, addresses that never answer end in it: one on the caller's task, two at once.
+    var bounded = Client.init(io, gpa, .{ .connect_timeout_ms = 200, .total_timeout_ms = 0 });
+    defer bounded.deinit();
+    for ([_][]const net.IpAddress{ &.{deaf_at}, &.{ deaf_at, deaf_at } }) |list| {
+        var late: Watchdog = .{ .io = io, .client = &bounded, .url = "http://hinted.invalid/", .call = watchdogWarmHinted };
+        hinted = list;
+        try late.go(8000);
+        try testing.expect(!late.hung);
+        try testing.expectEqual(@as(?anyerror, error.Timeout), late.outcome);
+        try testing.expectEqual(0, bounded.poolIdleCount());
+    }
+}
+
+/// The hint of `watchdogWarmHinted`: the call of a `Watchdog` takes a client and a URL.
+var hinted: []const net.IpAddress = &.{};
+
+fn watchdogWarmHinted(c: *Client, url_text: []const u8) anyerror!void {
+    _ = try c.warm(url_text, hinted);
+}
+
+test "warm: canceled while its connect waits, it ends without a connection and without a place taken" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var deaf = try addr.listen(io, .{ .kernel_backlog = 1 });
+    defer deaf.deinit(io);
+    const deaf_at = try net.IpAddress.parse("127.0.0.1", deaf.socket.address.getPort());
+    var held: [16]net.Stream = undefined;
+    const held_n = try fillAcceptQueue(io, deaf_at, &held);
+    defer {
+        for (held[0..held_n]) |*s| s.close(io);
+    }
+
+    // With a bound on the connect, which is a task of its own, and without: both end when the caller is canceled.
+    for ([_]u32{ 60_000, 0 }) |connect_ms| {
+        var client = Client.init(io, gpa, .{ .connect_timeout_ms = connect_ms, .total_timeout_ms = 0, .pool = .{ .max_conns_per_host = 1 } });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{deaf_at.getPort()});
+        var w: Watchdog = .{ .io = io, .client = &client, .url = url, .call = watchdogWarmHinted };
+        // The watchdog is who cancels: the call is in its connect until then.
+        try w.go(150);
+        try testing.expect(w.hung);
+        try testing.expectEqual(@as(?anyerror, error.Canceled), w.outcome);
+        try testing.expectEqual(0, client.poolIdleCount());
+        try testing.expectEqual(@as(usize, 0), client.pool.slots.items.len);
+    }
 }
 
 test "timeout: connect_timeout_ms bounds a connect the peer never accepts" {
@@ -13141,7 +13365,7 @@ test "wave6: http2: an Upload aborted before finish resets its stream, leaks not
 }
 
 /// `dialConn`'s h2 half over h2c prior knowledge, for `checkoutConn`.
-fn dialH2cForTest(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+fn dialH2cForTest(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Conn {
     const conn = try dialPlain(c, url, h1_only, to);
     errdefer conn.destroy();
     try h2glue.start(conn);
@@ -13184,7 +13408,7 @@ test "wave6: http2: open_stream failing on a freshly dialed connection tears the
 
 /// `dialH2cForTest`, then the session sees a GOAWAY before the first stream
 /// opens: `open_stream` declines on the fresh connection.
-fn dialH2cGoawayForTest(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+fn dialH2cGoawayForTest(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Conn {
     const conn = try dialH2cForTest(c, url, h1_only, to);
     conn.h2.?.session.goaway = .{ .last_stream_id = 0, .code = .no_error };
     return conn;

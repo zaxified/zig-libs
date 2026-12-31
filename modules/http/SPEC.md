@@ -1319,6 +1319,34 @@ What differs from those, and why:
 - **Round tripper:** `takes_addresses` is off by default, because a transport written before the field would drop the pin.
 - Not covered: `connectH2c` / `connectH2Over` (the caller names the host, or brings the transport).
 
+## A hint of the addresses, and a connection made ahead (2026-12-31)
+
+`RequestOptions.address_hint` and `Client.warm`, for a caller with two ways to an origin (`http3.Client`: HTTP/3, and
+this client for TCP) that has looked the name up for one of them and wants the other ready beside it.
+
+- **A hint is not a pin.** `Where` carries both through the dial path (`pin`, `hint`); the pool is asked with the pin
+  alone, so a hinted request takes any connection of the origin and the one it makes has no `Conn.peer`. That is the
+  reason it is a field of its own: `addresses` for the purpose would make a connection that serves no later request
+  without the same list.
+- **Used only where a connection is made**, in `dialPlain` and `dialTls`, in place of `connectStream`'s lookup:
+  `connectHinted`, under the same `connect_timeout_ms`. More than one address: all at once, the first that answers is
+  taken and the others are closed (`std.Io.Group` and a queue with room for every result), which is what std's
+  `HostName.connect` does with a lookup's result; `addresses` are tried in order, because their order is the caller's
+  word. With `inline_blocking`, one after another on the caller's thread.
+- **Ignored, not refused,** beside `addresses`, with a proxy for the URL (the proxy resolves), with a round tripper, and
+  after a redirect to another origin: a caller that passes a hint for every request need not know which of them can use
+  it. A redirect to the same origin keeps it.
+- **Trust:** the hint decides where the TCP connection goes and nothing else; over TLS the certificate is checked
+  against the URL's host as always. A caller that passes addresses it did not look up for that name has what a lying
+  resolver would give it.
+- **`warm`** runs `acquireConn` as a request does (pool, `max_conns_per_host` and its wait, HTTP/2 sharing, the proxy)
+  and gives the connection straight back: an HTTP/1.1 one is released to the pool, an HTTP/2 exchange on which nothing
+  was sent is retired and its connection stays shared. It is bounded by `connect_timeout_ms` for the connect and by
+  `total_timeout_ms` for a slot; canceled, it ends with `error.Canceled` and leaves neither a connection nor a taken
+  slot. Nothing holds the connection for the caller: another request may take it first.
+- Tests: `src/addresses_test.zig` ("address_hint: …", "warm: …"), and in `src/Client.zig` an address that never answers
+  beside one that does, and `warm` canceled while its connect waits.
+
 ## The seam for multiplexed protocols (`mux.zig`)
 
 `mux.Mux(Session)` is everything between "a field section arrived" and "octets of the response go out" that is not about

@@ -369,3 +369,204 @@ test "addresses: over TLS a shared h2 connection to another address is never tak
         try testing.expectEqual(@as(usize, if (cap == 0) 2 else 3), c.dialCount());
     }
 }
+
+test "address_hint: a connection is made where the hint says, and is the origin's like any other" {
+    var p: Pair = undefined;
+    try p.start();
+    defer p.stop();
+    var c = p.client(.{});
+    defer c.deinit();
+
+    try expectGet(&c, url, .{ .address_hint = &.{p.a.address} }, "a pinned.invalid");
+    // No request after it needs a lookup, which would find nothing: without a hint, and with another one, the
+    // connection in the pool is taken and nothing is made.
+    try expectGet(&c, url, .{}, "a pinned.invalid");
+    try expectGet(&c, url, .{ .address_hint = &.{p.b.address} }, "a pinned.invalid");
+    try testing.expectEqual(1, c.dialCount());
+    // A pin is another matter: it takes no connection it did not make, and beside it the hint counts for nothing.
+    try expectGet(&c, url, .{ .addresses = &.{p.b.address}, .address_hint = &.{p.a.address} }, "b pinned.invalid");
+    try testing.expectEqual(2, c.dialCount());
+    // Port 0 is the URL's, as for a pin.
+    var buf: [64]u8 = undefined;
+    const with_port = try std.mem.print(&buf, "http://other.invalid:{d}/who", .{p.b.port()});
+    var zero = p.b.address;
+    zero.setPort(0);
+    var want: [64]u8 = undefined;
+    try expectGet(&c, with_port, .{ .address_hint = &.{zero} }, try std.mem.print(&want, "b other.invalid:{d}", .{p.b.port()}));
+}
+
+test "address_hint: one that answers among those that refuse, sixteen at most" {
+    var p: Pair = undefined;
+    try p.start();
+    defer p.stop();
+    const io = p.threaded.io();
+
+    var list: [Client.max_addresses + 1]net.IpAddress = @splat(try closedPort(io));
+    list[list.len - 1] = p.b.address;
+    // All at once, and one after another on the caller's thread.
+    for ([_]bool{ false, true }) |inline_blocking| {
+        var c = p.client(.{ .inline_blocking = inline_blocking });
+        defer c.deinit();
+        try testing.expectError(error.ConnectFailed, c.request(.get, url, .{ .address_hint = &list }));
+        try testing.expectError(error.ConnectFailed, c.warm(url, &list));
+        try expectGet(&c, url, .{ .address_hint = list[1..] }, "b pinned.invalid");
+        try testing.expectEqual(1, c.dialCount());
+    }
+}
+
+/// The descriptors this process has open.
+fn openFds(io: std.Io) !usize {
+    var d = try std.Io.Dir.cwd().openDir(io, "/proc/self/fd", .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+test "address_hint: of several that answer one connection is kept, and what the others made is closed" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A listener that accepts nothing: the kernel answers each connect, and no descriptor here is the far end.
+    const any = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try any.listen(io, .{ .kernel_backlog = 128 });
+    defer listener.deinit(io);
+    const list: [8]net.IpAddress = @splat(.{ .ip4 = .loopback(listener.socket.address.getPort()) });
+    // The first round has the threads made, and whatever they keep open; the later ones are counted.
+    for (0..6) |round| {
+        var c: Client = .init(io, testing.allocator, .{ .connect_timeout_ms = 3000, .total_timeout_ms = 10000 });
+        defer c.deinit();
+        const before = try openFds(io);
+        const made = try c.warm(url, &list);
+        const after = try openFds(io);
+        if (round == 0) continue;
+        try testing.expectEqual(.made, made);
+        try testing.expectEqual(before + 1, after);
+    }
+}
+
+test "address_hint: the other ways to send take it, a redirect to another origin and a proxy do not" {
+    var p: Pair = undefined;
+    try p.start();
+    defer p.stop();
+    const o: Client.RequestOptions = .{ .address_hint = &.{p.b.address} };
+    {
+        var c = p.client(.{ .pool = .{ .enabled = false } });
+        defer c.deinit();
+        var res = try c.requestPlain(.get, url, o);
+        {
+            defer res.deinit();
+            try expectBody(&res, "b pinned.invalid");
+        }
+        inline for (.{ Client.requestStreaming, Client.requestStreamingPlain }) |start| {
+            var up = try start(&c, .post, url, o, 3);
+            try up.writer().writeAll("abc");
+            var r = try up.finish();
+            defer r.deinit();
+            try expectBody(&r, "b pinned.invalid");
+        }
+        // The hop to another origin is looked up: it is an address, and "a" answers there.
+        var buf: [64]u8 = undefined;
+        const to_a = try std.mem.print(&buf, "http://127.0.0.1:{d}/who", .{p.a.port()});
+        var want: [64]u8 = undefined;
+        try expectGet(&c, "http://pinned.invalid/away", .{ .address_hint = o.address_hint, .headers = &.{.{ .name = "x-to", .value = to_a }} }, try std.mem.print(&want, "a 127.0.0.1:{d}", .{p.a.port()}));
+    }
+    // The proxy is "a", and it is asked: where the name is, is its business.
+    var buf: [64]u8 = undefined;
+    var c = p.client(.{ .proxy = .{ .http = try std.mem.print(&buf, "http://127.0.0.1:{d}", .{p.a.port()}) } });
+    defer c.deinit();
+    try expectGet(&c, url, o, "a pinned.invalid");
+}
+
+test "warm: a connection stands in the pool, and the next request takes it" {
+    var p: Pair = undefined;
+    try p.start();
+    defer p.stop();
+    var c = p.client(.{});
+    defer c.deinit();
+    const hint: []const net.IpAddress = &.{p.a.address};
+
+    try testing.expectEqual(.made, try c.warm(url, hint));
+    try testing.expectEqual(1, c.dialCount());
+    try testing.expectEqual(1, c.poolIdleCount());
+    // Once more: it is there.
+    try testing.expectEqual(.stood, try c.warm(url, hint));
+    try testing.expectEqual(1, c.poolIdleCount());
+    try expectGet(&c, url, .{}, "a pinned.invalid");
+    try testing.expectEqual(.stood, try c.warm(url, &.{}));
+    try testing.expectEqual(1, c.dialCount());
+    // A server that is not there.
+    var buf: [64]u8 = undefined;
+    const closed = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{(try closedPort(p.threaded.io())).getPort()});
+    try testing.expectError(error.ConnectFailed, c.warm(closed, &.{}));
+    try testing.expectEqual(1, c.poolIdleCount());
+}
+
+test "warm: at max_conns_per_host a connection that was made leaves the place it took" {
+    var p: Pair = undefined;
+    try p.start();
+    defer p.stop();
+    var c = p.client(.{ .pool = .{ .max_conns_per_host = 1 } });
+    defer c.deinit();
+
+    try testing.expectEqual(.made, try c.warm(url, &.{p.a.address}));
+    // The one place of the origin is the idle connection's, and a request has it.
+    var res = try c.request(.get, url, .{});
+    defer res.deinit();
+    try expectBody(&res, "a pinned.invalid");
+    try testing.expectEqual(1, c.dialCount());
+}
+
+test "warm: refused without a pool and with a round tripper" {
+    const Tripper = struct {
+        fn roundTrip(_: ?*anyopaque, hc: *Client, _: Client.RoundTripRequest) Client.Error!Client.Response {
+            return hc.synthetic(.{});
+        }
+    };
+    var tripping: Client = .init(testing.io, testing.allocator, .{ .round_tripper = .{ .ctx = null, .round_trip = Tripper.roundTrip } });
+    defer tripping.deinit();
+    try testing.expectError(error.InvalidOptions, tripping.warm(url, &.{}));
+    var poolless: Client = .init(testing.io, testing.allocator, .{ .pool = .{ .enabled = false } });
+    defer poolless.deinit();
+    try testing.expectError(error.InvalidOptions, poolless.warm(url, &.{.{ .ip4 = .loopback(1) }}));
+    try testing.expectEqual(0, poolless.dialCount());
+}
+
+test "warm: over TLS with HTTP/2 the connection is made once, and requests share it" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(testing.allocator);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(0xadd3);
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .alpn_protocols = &.{ "h2", "http/1.1" } };
+    var a: Origin = undefined;
+    try a.start(io, "a", "127.0.0.1", .{ .config = &cfg });
+    defer a.stop();
+
+    var c: Client = .init(io, testing.allocator, .{
+        .tls = .{ .verify = .insecure_no_verify },
+        .http2 = .alpn(),
+        .connect_timeout_ms = 3000,
+        .total_timeout_ms = 10000,
+    });
+    defer c.deinit();
+    const u = "https://pinned.invalid/who";
+    try testing.expectEqual(.made, try c.warm(u, &.{a.address}));
+    try testing.expectEqual(.stood, try c.warm(u, &.{}));
+    var first = try c.request(.get, u, .{});
+    defer first.deinit();
+    try testing.expectEqual(.http2, first.proto());
+    // While the first answer is open, the connection still takes another request.
+    try testing.expectEqual(.stood, try c.warm(u, &.{}));
+    try expectGet(&c, u, .{}, "a pinned.invalid");
+    try expectBody(&first, "a pinned.invalid");
+    try testing.expectEqual(1, c.dialCount());
+}
