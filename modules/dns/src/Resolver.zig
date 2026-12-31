@@ -180,7 +180,16 @@ const DotConn = struct {
     }
 };
 
-const DoqConn = struct { server: netaddr.Ip, conn: *doq.Conn };
+/// An idle DoQ connection. `spent`: it takes no more queries and is there only until the ticket has come that the
+/// next connection is made with (`Options.doq_drive` without `dot_reuse`).
+const DoqConn = struct { server: netaddr.Ip, conn: *doq.Conn, spent: bool = false };
+
+/// The tickets of DoT or of DoQ servers (`sessions.zig`).
+const Sessions = if (dot_enabled or doq_enabled) @import("sessions.zig").Sessions else void;
+
+/// How long the connection of a query that is answered stays for its ticket (`Options.doq_drive`). The ticket
+/// is one round trip behind the reply to an early query.
+const doq_linger_ms = 1000;
 
 const State = struct {
     mutex: std.Io.Mutex = .init,
@@ -192,8 +201,16 @@ const State = struct {
     stats_len: u8 = 0,
     stats_next: u8 = 0,
     dot: if (dot_enabled) ?*DotConn else void = if (dot_enabled) null else {},
-    /// One idle DoQ connection, owned by whoever took it out.
+    /// `Options.dot_resumption`: the sessions of DoT servers, which outlive
+    /// their connections.
+    dot_sessions: if (dot_enabled) ?*Sessions else void = if (dot_enabled) null else {},
+    /// One idle DoQ connection, owned by whoever took it out (`takeDoq`).
     doq: if (doq_enabled) ?DoqConn else void = if (doq_enabled) null else {},
+    /// `Options.doq_drive`: the task that drives `doq` while it is idle, and
+    /// the only one that touches it then. It is cancelled by whoever takes
+    /// the connection. A task that ended by itself has taken its connection
+    /// out and closed it; the future stays until the next take.
+    doq_driver: if (doq_enabled) ?std.Io.Future(void) else void = if (doq_enabled) null else {},
     /// `Options.doq_resumption`: the sessions of DoQ servers, which outlive
     /// their connections.
     doq_sessions: if (doq_enabled) ?*doq.Sessions else void = if (doq_enabled) null else {},
@@ -203,6 +220,58 @@ const State = struct {
     /// connection keeps its allocator, so one made during a parallel lookup
     /// must not have that call's.
     locked: LockedAllocator,
+
+    /// The idle DoQ connection, out of the state and out of its task's
+    /// hands: the caller's alone from here. The task is cancelled outside
+    /// the lock, and it has returned when this does.
+    pub fn takeDoq(st: *State, io: std.Io) ?DoqConn {
+        st.mutex.lockUncancelable(io);
+        const kept = st.doq;
+        var driver = st.doq_driver;
+        st.doq = null;
+        st.doq_driver = null;
+        st.mutex.unlock(io);
+        if (driver) |*d| d.cancel(io);
+        return kept;
+    }
+
+    /// Puts an idle connection away, with `drive` under a task of its own;
+    /// false when it is not taken and stays the caller's: another one is
+    /// there already, or it is a spent one and no task could be started (it
+    /// would wait for a ticket that nobody reads).
+    fn keepDoq(st: *State, io: std.Io, k: DoqConn, drive: bool) bool {
+        st.mutex.lockUncancelable(io);
+        defer st.mutex.unlock(io);
+        if (st.doq != null) return false;
+        // No connection and a task: one that ended by itself. It is past
+        // its last look at the state, so waiting for it here cannot block.
+        if (st.doq_driver) |*d| d.cancel(io);
+        st.doq_driver = null;
+        if (drive) {
+            const until: ?std.Io.Clock.Timestamp = if (k.spent)
+                std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(doq_linger_ms), .clock = .awake })
+            else
+                null;
+            // An `Io` without a task to spare: nobody drives, as without the option.
+            st.doq_driver = io.concurrent(driveDoq, .{ st, io, k.conn, until, k.spent }) catch null;
+        }
+        if (k.spent and st.doq_driver == null) return false;
+        st.doq = k;
+        return true;
+    }
+
+    /// The task of an idle DoQ connection (`Options.doq_drive`). When the
+    /// connection is over, or a spent one has its ticket or has waited long
+    /// enough, the task takes it out of the state and closes it; when the
+    /// task is cancelled, whoever did that has taken the connection.
+    fn driveDoq(st: *State, io: std.Io, conn: *doq.Conn, until: ?std.Io.Clock.Timestamp, for_ticket: bool) void {
+        if (conn.idle(until, for_ticket) == .canceled) return;
+        st.mutex.lockUncancelable(io);
+        const ours = if (st.doq) |k| k.conn == conn else false;
+        if (ours) st.doq = null;
+        st.mutex.unlock(io);
+        if (ours) conn.close();
+    }
 
     fn statsOf(st: *State, ip: netaddr.Ip) *ServerStats {
         for (st.stats[0..st.stats_len]) |*x| if (x.server.eql(ip)) return x;
@@ -275,7 +344,9 @@ pub const Options = struct {
     /// queries go over HTTPS and `servers`/`transport` are ignored.
     doh_url: ?[]const u8 = null,
     doh_method: DohMethod = .post,
-    /// TLS verification for DoH.
+    /// TLS verification for DoH, read once, at `init`. `tls_anchors` and
+    /// `tls_system_roots` below count for DoH as well; anchors named here
+    /// (`doh_tls.anchors`) take the place of `tls_anchors`.
     doh_tls: http.Client.TlsOptions = .{},
     /// Who carries the DoH requests instead of this module's own connections
     /// over TCP: `http.Client.Options.round_tripper`. An HTTP/3 client's
@@ -303,17 +374,20 @@ pub const Options = struct {
     /// RFC 7858 opportunistic privacy -- encrypted against a passive observer
     /// only.
     dot_tls: http.Client.TlsOptions = .{},
-    /// `transport = .tls` and `.quic` under `.strict`: trust anchors of the
-    /// caller's, DER certificates, beside the system CA store -- a private CA,
-    /// or the certificate of a server that signs its own. At most 16
-    /// (`tlsclient`'s bound; more is `InvalidOptions`). Borrowed for as long as the
-    /// Resolver lives. Not used by DoH, whose connections are `http.Client`'s.
+    /// `transport = .tls` and `.quic` and DoH, under `.strict`: trust anchors
+    /// of the caller's, DER certificates, beside the system CA store -- a
+    /// private CA, or the certificate of a server that signs its own. At most
+    /// 16 (`tlsclient`'s bound; more is `InvalidOptions`). Borrowed for as long
+    /// as the Resolver lives. DoH hands them to its `http.Client` at `init`
+    /// (a later change of the field is not seen there), and not to a
+    /// `doh_round_tripper`, whose trust is its own.
     tls_anchors: []const []const u8 = &.{},
     /// False: the system CA store is not read, and `tls_anchors` are all a
-    /// strict `.tls` or `.quic` trusts (with none, every handshake is
-    /// `TlsFailed`): for a server of a private CA that no public one shall be
-    /// able to stand in for, and for a machine without a store, where reading
-    /// it is `TlsFailed`.
+    /// strict `.tls`, `.quic` or DoH trusts (with none, every handshake
+    /// fails: `TlsFailed`, over DoH `DohFailed`): for a server of a private CA
+    /// that no public one shall be able to stand in for, and for a machine
+    /// without a store, where reading it fails the same way. For DoH read at
+    /// `init`, as `tls_anchors` are.
     tls_system_roots: bool = true,
     /// Which address families `lookupIp` asks for (Go's
     /// "ip4"/"ip6" networks, hickory's `ip_strategy`). `.v4` sends no AAAA
@@ -421,8 +495,22 @@ pub const Options = struct {
     /// open and the next query is a new stream on it. Nobody reads its socket
     /// between two queries, so it answers no keep-alive of the server's and is
     /// over when its idle time (30 s, or the server's shorter one) has passed;
-    /// the next query then makes a new one.
+    /// the next query then makes a new one. `doq_drive` gives it a task that
+    /// reads.
     dot_reuse: bool = false,
+    /// `transport = .tls` under `.strict`: the session tickets of DoT servers
+    /// are kept, and the next connection to a server is made with one: no
+    /// certificate chain is sent or verified again (TLS 1.3 by a PSK with a
+    /// new key exchange, TLS 1.2 by its session ticket). For a caller
+    /// without `dot_reuse`, where every query pays a handshake, and for a
+    /// kept session that the server closed. A TLS 1.3 ticket is offered once
+    /// (RFC 8446 appendix C.4) and only from the local address it came to;
+    /// a ticket the server no longer takes costs nothing but the full
+    /// handshake it would have been. The server can tell that both
+    /// connections are one client's, which is why this is off unless asked
+    /// for. Sessions of up to four server names, about 80 KiB, allocated
+    /// with the first query and wiped by `deinit`.
+    dot_resumption: bool = false,
     /// `transport = .quic` under `.strict`: the session tickets of DoQ servers
     /// are kept (RFC 9250 §4.5), and the next connection to a server is made
     /// with one: no certificate chain is sent or verified again. For a caller
@@ -445,8 +533,30 @@ pub const Options = struct {
     /// the connection after an early one is a full handshake again, so at
     /// best every second query goes early. With `dot_reuse` the kept
     /// connection reads the ticket with its next query, and each connection
-    /// that replaces one which idled out begins with 0-RTT.
+    /// that replaces one which idled out begins with 0-RTT. With `doq_drive`
+    /// the connection stays for its ticket, and every one after the first
+    /// goes early.
     doq_early_data: bool = false,
+    /// `transport = .quic`: an idle DoQ connection has a task of the
+    /// Resolver's (`io.concurrent`) that drives it between two queries: its
+    /// timers are served and its socket is read, so what the server sends is
+    /// acknowledged instead of repeated, a ticket is there when it has come,
+    /// and a connection the server closed or whose idle time passed is closed
+    /// and freed then, not at the next query. With `dot_reuse` that is the
+    /// kept connection. Without it, the connection of a query that was made
+    /// with a ticket (`doq_resumption`) and is answered before the server's
+    /// next ticket came (an early query) is not closed with the reply: the
+    /// task holds it until the ticket is there, at most a second, and closes
+    /// it then; a query that comes sooner closes it and makes a full
+    /// handshake. A query takes the connection by cancelling the task, so
+    /// the two never touch it at once.
+    /// Two things are asked of the caller, which is why this is off unless
+    /// asked for. The task runs between the Resolver's calls and allocates
+    /// and frees there: the allocator given to `init` has to be safe to use
+    /// from another thread. And the `Io` has to have a task to spare; where
+    /// it has none (`error.ConcurrencyUnavailable`), nobody drives and
+    /// everything is as without the option. `deinit` ends the task.
+    doq_drive: bool = false,
     /// DNS 0x20 (draft-vixie-dnsext-dns0x20; c-ares `ARES_FLAG_DNS0X20`,
     /// hickory `case_randomization`): every UDP query spells its name with
     /// randomly mixed ASCII case, and a reply must echo the question in
@@ -629,7 +739,7 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, options: Options) Resolver {
         .options = options,
         .http_client = if (doh_enabled and options.doh_url != null)
             http.Client.init(io, gpa, .{
-                .tls = options.doh_tls,
+                .tls = dohTls(&options),
                 .total_timeout_ms = options.timeout_ms,
                 .round_tripper = options.doh_round_tripper,
             })
@@ -640,11 +750,35 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, options: Options) Resolver {
     };
 }
 
+/// What the DoH client trusts: `doh_tls`, with the anchors of `tls_anchors`
+/// where it names none of its own, and without the system's roots when either
+/// option leaves them out.
+fn dohTls(o: *const Options) http.Client.TlsOptions {
+    var t = o.doh_tls;
+    if (t.anchors.len == 0) t.anchors = o.tls_anchors;
+    t.system_roots = t.system_roots and o.tls_system_roots;
+    return t;
+}
+
+/// The DoH client of a Resolver that has an endpoint. More trust anchors than
+/// `tlsclient` takes are refused here, as over `.tls` and `.quic`: every dial
+/// would fail on them.
+fn dohClient(r: *Resolver) Error!*HttpClient {
+    const client = &(r.http_client.?);
+    if (client.options.round_tripper == null and client.options.tls.anchors.len > max_tls_anchors) return error.InvalidOptions;
+    return client;
+}
+
 pub fn deinit(r: *Resolver) void {
     if (r.state) |st| {
         if (dot_enabled) if (st.dot) |c| c.close(r.io, r.gpa);
-        if (doq_enabled) if (st.doq) |c| c.conn.close();
+        // The task of an idle connection ends here, whatever it waited for.
+        if (doq_enabled) if (st.takeDoq(r.io)) |c| c.conn.close();
         if (doq_enabled) if (st.doq_sessions) |s| {
+            s.deinit();
+            r.gpa.destroy(s);
+        };
+        if (dot_enabled) if (st.dot_sessions) |s| {
             s.deinit();
             r.gpa.destroy(s);
         };
@@ -1959,8 +2093,15 @@ fn needsState(r: *const Resolver) bool {
     const o = r.options;
     if (o.server_failover != null or o.server_metrics) return true;
     if (o.cookies and o.doh_url == null) return true;
-    if (r.resumesDoq()) return true;
+    if (r.resumesDoq() or r.resumesDot()) return true;
     return o.dot_reuse and o.doh_url == null and r.verifiesChain();
+}
+
+/// `Options.dot_resumption` where it means something: DoT is what is spoken,
+/// and its server is verified (a session is kept under the verified name).
+fn resumesDot(r: *const Resolver) bool {
+    const o = r.options;
+    return dot_enabled and o.dot_resumption and o.transport == .tls and o.doh_url == null and o.dot_tls.verify == .strict;
 }
 
 /// `Options.doq_resumption` where it means something: DoQ is what is spoken,
@@ -2033,8 +2174,13 @@ fn ensureState(r: *Resolver) Error!void {
     }
     if (doq_enabled and r.resumesDoq() and r.state.?.doq_sessions == null) {
         const s = try r.gpa.create(doq.Sessions);
-        s.init(r.io);
+        s.init(r.io, .quic);
         r.state.?.doq_sessions = s;
+    }
+    if (dot_enabled and r.resumesDot() and r.state.?.dot_sessions == null) {
+        const s = try r.gpa.create(Sessions);
+        s.init(r.io, .tcp);
+        r.state.?.dot_sessions = s;
     }
 }
 
@@ -2882,26 +3028,21 @@ fn quicExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8
     const deadline = r.attemptTimestamp();
     const reuse = r.options.dot_reuse and r.state != null;
     var conn: ?*doq.Conn = null;
-    if (reuse) {
-        const st = r.state.?;
-        st.mutex.lockUncancelable(r.io);
-        const kept = st.doq;
-        st.doq = null;
-        st.mutex.unlock(r.io);
-        // One whose idle time passed meanwhile, or that the server closed, is not tried at all.
-        if (kept) |k| {
-            const usable = k.server.eql(server) and (k.conn.alive() catch |err| {
-                k.conn.close();
-                return err;
-            });
-            if (usable) conn = k.conn else k.conn.close();
-        }
-    }
+    // The idle connection, taken from its task if it has one. One that only
+    // waited for its ticket has done what it could. One whose idle time
+    // passed meanwhile, or that the server closed, is not tried at all.
+    if (r.state) |st| if (st.takeDoq(r.io)) |k| {
+        const usable = reuse and !k.spent and k.server.eql(server) and (k.conn.alive() catch |err| {
+            k.conn.close();
+            return err;
+        });
+        if (usable) conn = k.conn else k.conn.close();
+    };
     var fresh = conn == null;
-    // A connection keeps its allocator: one that may be kept gets the one
-    // that lives as long as it can, not this call's (`lookupIp` swaps `gpa`
-    // for the time of its two queries).
-    const gpa = if (reuse) r.state.?.locked.allocator() else r.gpa;
+    // A connection keeps its allocator: one that may outlive this call gets
+    // the one that lives as long as it can, not this call's (`lookupIp`
+    // swaps `gpa` for the time of its two queries).
+    const gpa = if (r.state) |st| st.locked.allocator() else r.gpa;
     while (true) {
         const c = conn orelse try r.doqConnect(gpa, server, deadline, replayable(packet));
         conn = null;
@@ -2920,14 +3061,12 @@ fn quicExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8
             } else return err,
             else => |e| return e,
         };
-        if (reuse) {
-            const st = r.state.?;
-            st.mutex.lockUncancelable(r.io);
-            if (st.doq == null) {
-                st.doq = .{ .server = server, .conn = c };
-                keep = true;
-            }
-            st.mutex.unlock(r.io);
+        // Kept for the next query; or, with `doq_drive`, left to a task
+        // until the ticket has come that the next connection is made with.
+        if (r.state) |st| {
+            const drive = r.options.doq_drive;
+            if (reuse or (drive and c.owesTicket()))
+                keep = st.keepDoq(r.io, .{ .server = server, .conn = c, .spent = !reuse }, drive);
         }
         return out;
     }
@@ -3069,6 +3208,11 @@ fn dotConnect(r: *Resolver, server: netaddr.Ip) Error!*DotConn {
         error.Canceled => return error.Canceled,
         else => return error.TlsFailed,
     };
+    // `dot_resumption`: the handshake offers the ticket the last connection
+    // to this name left, unless the server is now reached from elsewhere,
+    // and what this one is given goes to the same place as it is read.
+    const tickets: ?*Sessions = if (r.state) |st| (if (r.resumesDot()) st.dot_sessions else null) else null;
+    if (tickets) |s| s.sameWay(io, &dest, host);
     tlsclient.Client.initInto(&c.tc, &c.sr.interface, &c.sw.interface, .{
         .host = if (strict) .{ .explicit = host } else .no_verification,
         .ca = if (strict) .{ .bundle = .{
@@ -3078,6 +3222,7 @@ fn dotConnect(r: *Resolver, server: netaddr.Ip) Error!*DotConn {
             .bundle = &r.dot_ca.bundle,
         } } else .no_verification,
         .anchors = r.options.tls_anchors,
+        .session_cache = if (tickets) |s| &s.cache else null,
         .read_buffer = tls_r,
         .write_buffer = tls_w,
         .entropy = &entropy,
@@ -3129,7 +3274,7 @@ const max_doh_response = 65535;
 fn dohExchange(r: *Resolver, packet: []const u8) Error![]u8 {
     if (!doh_enabled) return error.NoDohEndpoint;
     const url = r.options.doh_url orelse return error.NoDohEndpoint;
-    const client = &(r.http_client.?);
+    const client = try r.dohClient();
 
     var res = switch (r.options.doh_method) {
         .post => client.request(.post, url, .{
@@ -3200,7 +3345,7 @@ pub fn queryJson(r: *Resolver, name: []const u8, ty: message.Type) Error!JsonAns
     defer r.endCall(owns_call);
     if (!doh_enabled) return error.NoDohEndpoint;
     const url = r.options.doh_url orelse return error.NoDohEndpoint;
-    const client = &(r.http_client.?);
+    const client = try r.dohClient();
 
     const full = try jsonQueryUrl(r.gpa, url, name, ty);
     defer r.gpa.free(full);
@@ -6386,6 +6531,18 @@ const DotStub = struct {
     /// Connections accepted so far; `run` serves up to `max_conns` of them.
     conns: std.atomic.Value(u32) = .init(0),
     max_conns: u32 = 1,
+    /// Session tickets after every handshake, sealed under a key made of
+    /// `ticket_key`, which is read anew for every connection: another octet
+    /// is a server that no longer opens the tickets it gave.
+    tickets: bool = false,
+    ticket_key: std.atomic.Value(u8) = .init(0x33),
+    /// Of `conns`, those made with a ticket.
+    resumed: std.atomic.Value(u32) = .init(0),
+
+    fn nowMs(ctx: ?*anyopaque) i64 {
+        const st: *DotStub = @ptrCast(@alignCast(ctx.?));
+        return @intCast(@divFloor(std.Io.Clock.real.now(st.io).nanoseconds, std.time.ns_per_ms));
+    }
 
     const Mode = enum {
         /// `answer` on every query of a connection until the client closes it.
@@ -6404,10 +6561,19 @@ const DotStub = struct {
         const gpa = testing.allocator;
         const ck = st.ck;
         var prng = std.Random.DefaultPrng.init(0xd07);
-        const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random() };
-
         const stream = try st.server.accept(st.io);
         defer stream.close(st.io);
+        const tlsresume = @import("tlsresume");
+        var ring: tlsresume.stek.DefaultRing = .init();
+        ring.rotate(1, &@as([32]u8, @splat(st.ticket_key.load(.acquire))), @divFloor(nowMs(st), 1000));
+        const stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing) = .{ .ring = &ring };
+        const tickets: tlsserver.Tickets = .{ .ticketer = stek.ticketer(), .clock = .{ .ctx = st, .now_ms = nowMs } };
+        const cfg: tlsserver.Config = .{
+            .certificate = .{ .fixed = &ck },
+            .random = prng.random(),
+            .tickets = if (st.tickets) &tickets else null,
+        };
+
         const in_buf = try gpa.alloc(u8, tlsserver.record.max_record_len);
         defer gpa.free(in_buf);
         const out_buf = try gpa.alloc(u8, tlsserver.server.minOutputLen(&cfg, &ck));
@@ -6420,7 +6586,11 @@ const DotStub = struct {
         defer conn.deinit();
 
         _ = st.conns.fetchAdd(1, .release);
+        var counted = false;
         while (try conn.read()) |data| {
+            // The handshake is behind the first data.
+            if (!counted and conn.server.isResumed()) _ = st.resumed.fetchAdd(1, .release);
+            counted = true;
             if (data.len < 2 + message.header_len) return;
             const len = std.mem.readInt(u16, data[0..2], .big);
             if (data.len != 2 + @as(usize, len)) return;
@@ -6620,6 +6790,177 @@ test "DoT: strict verification against an untrusted certificate is TlsFailed" {
     try rig.expectNoPlainDns(io);
 }
 
+/// A DoH server on a thread: the collection's `http.Server` over TLS with the
+/// certificate of the DoT stub, so one no system store knows. Every request
+/// with a DNS message for a body gets the canned A answer.
+const DohRig = struct {
+    pair: tlsserver.keys.CertKeyPair,
+    identity: tlsserver.CertifiedKey,
+    tls: tlsserver.Config,
+    server: http.Server,
+    thread: std.Thread,
+    queries: std.atomic.Value(u32),
+    /// The server's certificate, as `Options.tls_anchors`.
+    anchor: [1][]const u8,
+    url_buf: [64]u8,
+    url: []const u8,
+
+    fn start(rig: *DohRig, io: std.Io) !void {
+        const gpa = testing.allocator;
+        const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+        try tlsserver.keys.CertKeyPair.fromPem(&rig.pair, gpa, kv.cert_pem, kv.key_pem);
+        errdefer rig.pair.deinit(gpa);
+        rig.identity = rig.pair.certifiedKey();
+        rig.tls = .{
+            .certificate = .{ .fixed = &rig.identity },
+            .random = undefined, // replaced per connection by the server
+        };
+        rig.queries = .init(0);
+        rig.anchor = .{rig.pair.chain[0]};
+        rig.server = http.Server.init(io, gpa, .{ .handler = handle, .context = rig, .tls = .{ .config = &rig.tls } });
+        errdefer rig.server.deinit();
+        rig.server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        // The certificate is for this name.
+        rig.url = try std.mem.print(&rig.url_buf, "https://localhost:{d}/dns-query", .{rig.server.boundAddress().getPort()});
+        rig.thread = try std.Thread.spawn(.{}, serve, .{&rig.server});
+    }
+
+    fn serve(s: *http.Server) void {
+        s.serve() catch {};
+    }
+
+    fn stop(rig: *DohRig) void {
+        rig.server.shutdown();
+        rig.thread.join();
+        rig.server.deinit();
+        rig.pair.deinit(testing.allocator);
+    }
+
+    fn handle(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+        const rig: *DohRig = @ptrCast(@alignCast(req.context.?));
+        var q: [512]u8 = undefined;
+        const n = try req.reader().readSliceShort(&q);
+        if (n <= message.header_len) {
+            rw.status = 400;
+            return rw.writeAll("");
+        }
+        _ = rig.queries.fetchAdd(1, .release);
+        const question = q[message.header_len..n][0..EchoStub.questionLen(q[message.header_len..n])];
+        var out: [512]u8 = undefined;
+        const resp = stubResponse(&out, q[0..n], 0x8180, question, EchoStub.a_honest, 1);
+        try rw.setHeader("Content-Type", "application/dns-message");
+        return rw.writeAll(resp);
+    }
+
+    fn options(rig: *const DohRig) Options {
+        return .{ .doh_url = rig.url, .timeout_ms = 5000, .attempts = 1, .use_hosts = false, .use_search = false };
+    }
+};
+
+test "DoH: a server behind a private CA verifies with the caller's trust anchors and is DohFailed without them" {
+    if (!dot_enabled or !doh_enabled) return error.SkipZigTest;
+    if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: DohRig = undefined;
+    try rig.start(io);
+    defer rig.stop();
+
+    // Where `localhost` does not lead to the loopback address, nothing here can be shown.
+    {
+        var o = rig.options();
+        o.doh_tls = .{ .verify = .insecure_no_verify };
+        var r = Resolver.init(io, testing.allocator, o);
+        defer r.deinit();
+        var msg = r.query("example.com", .a) catch |err| return testkit.loopbackSkip("no DoH server under the name localhost ({t})", .{err});
+        msg.deinit();
+    }
+    // The anchors of the Resolver, given as for DoT or in `doh_tls`, and nothing of the system's.
+    for ([_]bool{ false, true }) |in_doh_tls| {
+        var o = rig.options();
+        if (in_doh_tls) o.doh_tls.anchors = &rig.anchor else o.tls_anchors = &rig.anchor;
+        o.tls_system_roots = false;
+        var r = Resolver.init(io, testing.allocator, o);
+        defer r.deinit();
+        var msg = try r.query("example.com", .a);
+        defer msg.deinit();
+        try testing.expectEqual(@as(usize, 1), msg.answers.len);
+        try testing.expect(!r.http_client.?.ca_scanned);
+    }
+    const asked = rig.queries.load(.acquire);
+    try testing.expectEqual(@as(u32, 3), asked);
+
+    // No anchor, somebody else's, or the system store alone: the server is unknown and gets no query.
+    const other = comptime tlsserver.testKeyVector("p384-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, other.cert_pem, other.key_pem);
+    defer pair.deinit(testing.allocator);
+    const somebody = [1][]const u8{pair.chain[0]};
+    const Case = struct { anchors: []const []const u8, system_roots: bool };
+    for ([_]Case{
+        .{ .anchors = &.{}, .system_roots = false },
+        .{ .anchors = &somebody, .system_roots = false },
+        .{ .anchors = &.{}, .system_roots = true },
+        // The anchors of `doh_tls` take the place of `tls_anchors`: the right one is not looked at.
+        .{ .anchors = &somebody, .system_roots = true },
+    }, 0..) |case, i| {
+        var o = rig.options();
+        o.tls_anchors = case.anchors;
+        o.tls_system_roots = case.system_roots;
+        if (i == 3) {
+            o.tls_anchors = &rig.anchor;
+            o.doh_tls.anchors = case.anchors;
+        }
+        var r = Resolver.init(io, testing.allocator, o);
+        defer r.deinit();
+        try testing.expectError(error.DohFailed, r.query("example.com", .a));
+    }
+    // `doh_tls.system_roots` off is enough to keep the store out.
+    {
+        var o = rig.options();
+        o.doh_tls.system_roots = false;
+        var r = Resolver.init(io, testing.allocator, o);
+        defer r.deinit();
+        try testing.expectError(error.DohFailed, r.query("example.com", .a));
+        try testing.expect(!r.http_client.?.ca_scanned);
+    }
+    try testing.expectEqual(asked, rig.queries.load(.acquire));
+}
+
+test "DoH: more than sixteen trust anchors are InvalidOptions before anything is sent, unless a round tripper carries the requests" {
+    if (!doh_enabled) return error.SkipZigTest;
+    const many: [max_tls_anchors + 1][]const u8 = @splat("");
+    const base: Options = .{ .doh_url = "https://dns.example/dns-query", .use_hosts = false, .use_search = false, .tls_anchors = &many };
+    var r = Resolver.init(testing.io, testing.allocator, base);
+    defer r.deinit();
+    try testing.expectError(error.InvalidOptions, r.query("example.com", .a));
+    try testing.expectError(error.InvalidOptions, r.queryJson("example.com", .a));
+    try testing.expectEqual(@as(usize, 0), r.http_client.?.dialCount());
+
+    var fits = base;
+    fits.tls_anchors = many[0..max_tls_anchors];
+    var ok = Resolver.init(testing.io, testing.allocator, fits);
+    defer ok.deinit();
+    _ = try ok.dohClient();
+
+    // Somebody else's connections, somebody else's trust.
+    const Tripper = struct {
+        fn roundTrip(_: ?*anyopaque, _: *http.Client, _: http.Client.RoundTripRequest) http.Client.Error!http.Client.Response {
+            return error.ConnectFailed;
+        }
+    };
+    var carried = base;
+    carried.doh_round_tripper = .{ .round_trip = Tripper.roundTrip };
+    carried.timeout_ms = 2000;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var c = Resolver.init(threaded.io(), testing.allocator, carried);
+    defer c.deinit();
+    try testing.expectError(error.DohFailed, c.query("example.com", .a));
+}
+
 test "doq_resumption: sessions are kept only for strict transport .quic without a DoH URL, and only when asked for" {
     var r = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .transport = .quic, .doq_resumption = true });
     defer r.deinit();
@@ -6805,6 +7146,116 @@ test "DoT dot_reuse: a failed exchange does not leave a session behind" {
 
     try testing.expectError(error.NetworkFailed, rig.r.query("example.com", .a));
     try testing.expect(rig.r.state.?.dot == null);
+}
+
+test "dot_resumption: sessions are kept only for strict transport .tls without a DoH URL, and only when asked for" {
+    if (!dot_enabled) return error.SkipZigTest;
+    var r = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .transport = .tls, .dot_resumption = true });
+    defer r.deinit();
+    try testing.expect(r.resumesDot() and r.needsState());
+    try r.ensureState();
+    try testing.expect(r.state.?.dot_sessions != null);
+    try testing.expect(r.state.?.dot_sessions.?.kind == .tcp);
+
+    for ([_]Transport{ .auto, .tcp, .quic }) |t| {
+        r.options.transport = t;
+        try testing.expect(!r.resumesDot());
+    }
+    r.options.transport = .tls;
+    r.options.dot_tls.verify = .insecure_no_verify;
+    try testing.expect(!r.resumesDot());
+    r.options.dot_tls.verify = .strict;
+    r.options.doh_url = "https://dns.example/dns-query";
+    try testing.expect(!r.resumesDot());
+    r.options.doh_url = null;
+    try testing.expect(r.resumesDot());
+    r.options.dot_resumption = false;
+    try testing.expect(!r.resumesDot() and !r.needsState());
+
+    // Not asked for: no state, and nothing allocated for sessions.
+    var other = Resolver.init(testing.io, testing.allocator, .{ .servers = &loopback_servers, .use_hosts = false, .use_search = false, .transport = .tls, .dot_reuse = true });
+    defer other.deinit();
+    try other.ensureState();
+    try testing.expect(other.state.?.dot_sessions == null);
+}
+
+test "DoT dot_resumption: every connection after the first is made with the ticket of the one before; none without the option or without verification" {
+    if (!dot_enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Case = struct { resumption: bool, verify: http.Client.TlsOptions.Verify = .strict, reuse: bool = false, resumed: u32 };
+    for ([_]Case{
+        .{ .resumption = true, .resumed = 3 },
+        .{ .resumption = false, .resumed = 0 },
+        .{ .resumption = true, .verify = .insecure_no_verify, .resumed = 0 },
+        // The server closes behind every answer: each kept session is replaced, by a resumed one.
+        .{ .resumption = true, .reuse = true, .resumed = 3 },
+    }) |case| {
+        var rig: DotRig = undefined;
+        try rig.init(io, .answer, "localhost", case.verify);
+        rig.stub.tickets = true;
+        rig.stub.max_conns = 4;
+        rig.r.options.dot_resumption = case.resumption;
+        rig.r.options.dot_reuse = case.reuse;
+        var fut = try io.concurrent(DotStub.run, .{&rig.stub});
+        defer fut.await(io);
+        defer rig.deinit(io);
+
+        for (0..4) |_| {
+            var msg = try rig.r.query("example.com", .a);
+            defer msg.deinit();
+            try testing.expectEqual(@as(usize, 1), msg.answers.len);
+        }
+        try testing.expectEqual(@as(u32, 4), rig.stub.conns.load(.acquire));
+        try testing.expectEqual(@as(u32, 4), rig.stub.queries.load(.acquire));
+        try testing.expectEqual(case.resumed, rig.stub.resumed.load(.acquire));
+        // The sessions are there only where they are used.
+        try testing.expectEqual(case.resumed != 0, rig.r.state != null and rig.r.state.?.dot_sessions != null);
+        try rig.expectNoPlainDns(io);
+    }
+}
+
+test "DoT dot_resumption: a ticket the server no longer opens, and one that came to another local address, cost a full handshake and the query is answered" {
+    if (!dot_enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: DotRig = undefined;
+    try rig.init(io, .answer, "localhost", .strict);
+    rig.stub.tickets = true;
+    rig.stub.max_conns = 6;
+    rig.r.options.dot_resumption = true;
+    var fut = try io.concurrent(DotStub.run, .{&rig.stub});
+    defer fut.await(io);
+    defer rig.deinit(io);
+    const Ask = struct {
+        fn once(x: *DotRig, conns: u32, resumed: u32) !void {
+            var msg = try x.r.query("example.com", .a);
+            defer msg.deinit();
+            try testing.expectEqual(@as(usize, 1), msg.answers.len);
+            try testing.expectEqual(conns, x.stub.conns.load(.acquire));
+            try testing.expectEqual(resumed, x.stub.resumed.load(.acquire));
+        }
+    };
+
+    try Ask.once(&rig, 1, 0);
+    try Ask.once(&rig, 2, 1);
+    // The server has another key from here on, as after a restart: it cannot open the ticket it gave, proves
+    // itself by its certificate again, and what it gives then is good for the connection after.
+    rig.stub.ticket_key.store(0x44, .release);
+    try Ask.once(&rig, 3, 1);
+    try Ask.once(&rig, 4, 2);
+
+    // The server was last reached from another address: the ticket stays at home.
+    const s = rig.r.state.?.dot_sessions.?;
+    try testing.expect(s.ready("localhost"));
+    s.ways[0].?.local = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 0 } };
+    try Ask.once(&rig, 5, 2);
+    try Ask.once(&rig, 6, 3);
+    try rig.expectNoPlainDns(io);
 }
 
 test "encodeFor: RFC 8467 block padding over .tls and DoH only; unpadded when it cannot fit" {

@@ -46,6 +46,8 @@ const Stub = struct {
     early: bool = false,
     /// 0-RTT is refused from now on, whatever a ticket allows.
     refuse_early: std.atomic.Value(bool) = .init(false),
+    /// No ticket is given from now on.
+    no_tickets: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
     /// Handshakes completed.
     conns: std.atomic.Value(u32) = .init(0),
@@ -105,6 +107,8 @@ const Stub = struct {
         silent,
         /// As `answer`, and the connection is then forgotten without a word, as after a restart.
         forget,
+        /// As `answer`, and a tenth of a second later the connection is closed with `close_code`.
+        bye,
         /// A stream window of `stall_window` octets that never grows: the query is not read, so it cannot come whole.
         stall,
         /// The client may open no stream.
@@ -140,6 +144,8 @@ const Stub = struct {
         pending: std.ArrayList(Pending) = .empty,
         drip: ?Drip = null,
         forget: ?struct { h: quic.endpoint.Handle, at: quic.Instant } = null,
+        /// A connection to close then.
+        bye: ?struct { h: quic.endpoint.Handle, at: quic.Instant } = null,
         /// A stream to end then.
         late_fin: ?struct { h: quic.endpoint.Handle, id: quic.StreamId, at: quic.Instant } = null,
         now: quic.Instant = 0,
@@ -173,7 +179,7 @@ const Stub = struct {
         var ring: tlsresume.stek.DefaultRing = .init();
         ring.rotate(1, &@as([32]u8, @splat(0x33)), @divFloor(nowMs(st), 1000));
         const stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing) = .{ .ring = &ring };
-        const tickets: tlsserver.Tickets = .{ .ticketer = stek.ticketer(), .clock = .{ .ctx = st, .now_ms = nowMs } };
+        var tickets: tlsserver.Tickets = .{ .ticketer = stek.ticketer(), .clock = .{ .ctx = st, .now_ms = nowMs } };
         const early: tlsserver.server.EarlyData = .{ .max_size = 0xffffffff, .replay = .{ .ctx = st, .admit = admitEarly } };
         const tls: tlsserver.Config = .{
             .certificate = .{ .fixed = &st.ck },
@@ -198,6 +204,8 @@ const Stub = struct {
         defer gpa.free(out);
         while (!st.stop.load(.acquire)) {
             loop.now = instant(io, began);
+            // A lifetime of 0 issues no tickets.
+            if (st.no_tickets.load(.acquire)) tickets.lifetime_s = 0;
             const step = 5 * std.time.ns_per_ms;
             const wait: u64 = if (e.nextTimeout()) |t| @min(t -| loop.now, step) else step;
             const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(wait), .clock = .awake } };
@@ -228,6 +236,13 @@ const Stub = struct {
                 e.release(f.h);
                 loop.forget = null;
                 _ = st.forgotten.fetchAdd(1, .release);
+            };
+            if (loop.bye) |f| if (loop.now >= f.at) {
+                if (e.get(f.h)) |c| {
+                    c.close(st.close_code, "");
+                    e.wake(f.h);
+                }
+                loop.bye = null;
             };
             if (loop.late_fin) |f| if (loop.now >= f.at) {
                 if (e.get(f.h)) |c| {
@@ -358,11 +373,12 @@ fn answer(loop: *Stub.Loop, c: *quic.Connection, h: quic.endpoint.Handle, id: qu
         else => |m| m,
     };
     switch (mode) {
-        .answer, .nonzero_id, .forget, .keepalive => {
+        .answer, .nonzero_id, .forget, .bye, .keepalive => {
             _ = try c.write(id, reply);
             try c.finish(id);
             // Late enough for the client to have its reply, and for what it says behind it.
             if (st.mode == .forget) loop.forget = .{ .h = h, .at = loop.now + 100 * std.time.ns_per_ms };
+            if (st.mode == .bye) loop.bye = .{ .h = h, .at = loop.now + 100 * std.time.ns_per_ms };
         },
         .no_fin => _ = try c.write(id, reply),
         .dribble => {
@@ -434,6 +450,8 @@ const Rig = struct {
         server_early: bool = false,
         resumption: bool = false,
         early_data: bool = false,
+        /// An idle connection has a task of the Resolver's.
+        drive: bool = false,
     };
 
     fn init(rig: *Rig, io: std.Io, s: Setup) !void {
@@ -459,6 +477,7 @@ const Rig = struct {
                 .dot_reuse = s.reuse,
                 .doq_resumption = s.resumption,
                 .doq_early_data = s.early_data,
+                .doq_drive = s.drive,
                 // The system store stays out, trusted or not.
                 .tls_system_roots = false,
                 .timeout_ms = s.timeout_ms,
@@ -1138,7 +1157,7 @@ test "DoQ: tls_anchors are all a strict query trusts with tls_system_roots off: 
     // of the server in sessions that were given all the same.
     const sessions = try testing.allocator.create(doq.Sessions);
     defer testing.allocator.destroy(sessions);
-    sessions.init(io);
+    sessions.init(io, .quic);
     defer sessions.deinit();
     const unverified = try doq.Conn.connect(testing.allocator, io, .{
         .remote = .{ .ip4 = .loopback(rig.stub.sock.address.ip4.port) },
@@ -1383,6 +1402,222 @@ test "DoQ: a reply with an edns-tcp-keepalive option and a STOP_SENDING of the s
         try rig.expectNoPlainDns(io);
         try rig.expectServerSound(io);
     }
+}
+
+/// Waits until the Resolver holds no idle connection: its task has closed it. Two seconds are twice what a
+/// connection waits for a ticket.
+fn expectLetGo(io: std.Io, r: *Resolver) !void {
+    const st = r.state.?;
+    for (0..400) |_| {
+        st.mutex.lockUncancelable(io);
+        const gone = st.doq == null;
+        st.mutex.unlock(io);
+        if (gone) return;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.ConnectionStillHeld;
+}
+
+test "DoQ: with doq_drive and without dot_reuse the connection of an early query stays for its ticket, so every connection after the first begins in 0-RTT" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true, .drive = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    for (0..5) |i| {
+        const n: u32 = @intCast(i);
+        var msg = try rig.r.query("example.com", .a);
+        try testing.expectEqual(@as(usize, 1), msg.answers.len);
+        msg.deinit();
+        // The reply to an early query comes before the server has the client's Finished, with which it counts.
+        try expectSoon(io, &rig.stub.conns, n + 1);
+        try testing.expectEqual(n, rig.stub.resumed.load(.acquire));
+        try testing.expectEqual(n, rig.stub.took_early.load(.acquire));
+        try testing.expectEqual(n, rig.stub.early_queries.load(.acquire));
+        // The task lets go of the connection when the ticket is there, long before the second it would wait,
+        // and tells the server so: no connection is left open on either side.
+        try expectLetGo(io, &rig.r);
+        try testing.expect(rig.r.state.?.doq_sessions.?.ready("localhost"));
+        if (i > 0) try expectSoon(io, &rig.stub.closed_with, doq.code.no_error + 1);
+    }
+    try testing.expectEqual(@as(u32, 5), rig.stub.queries.load(.acquire));
+    try rig.expectNoPlainDns(io);
+    try rig.expectServerSound(io);
+}
+
+test "DoQ: doq_drive serves the timers of a kept connection, sees the server's close, and acknowledges what the server sends, each without a query" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // The idle time passes: the task closes the connection and frees it, and the next query finds none.
+    {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .reuse = true, .drive = true });
+        defer rig.deinit(io);
+        rig.stub.idle_ms = 150;
+        try rig.start(io);
+        for (0..2) |_| {
+            var msg = try rig.r.query("example.com", .a);
+            msg.deinit();
+            try expectLetGo(io, &rig.r);
+        }
+        try testing.expectEqual(@as(u32, 2), rig.stub.conns.load(.acquire));
+        // Nothing was sent on a connection the server had dropped.
+        try testing.expectEqual(@as(u32, 0), rig.stub.unknown.load(.acquire));
+        try rig.expectServerSound(io);
+    }
+    // The server closes the connection a tenth of a second after its answer: seen then, thirty seconds before
+    // the idle time.
+    {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .mode = .bye, .reuse = true, .drive = true });
+        defer rig.deinit(io);
+        try rig.start(io);
+        const began = Clock.Timestamp.now(io, .awake);
+        var msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try expectLetGo(io, &rig.r);
+        try testing.expect(elapsedMs(io, began) >= 100);
+        // Without the task the connection waits for the next query.
+        rig.r.options.doq_drive = false;
+        msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try io.sleep(.fromMilliseconds(300), .awake);
+        try testing.expect(rig.r.state.?.doq != null);
+        try rig.expectServerSound(io);
+    }
+    // A reply without the end of its stream: the server answers the client's STOP_SENDING, and repeats that
+    // until somebody acknowledges it. The task does; what was on its way has a tenth of a second.
+    {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .mode = .no_fin, .reuse = true, .drive = true });
+        defer rig.deinit(io);
+        try rig.start(io);
+        var msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try io.sleep(.fromMilliseconds(100), .awake);
+        const sent = rig.stub.sent.load(.acquire);
+        try io.sleep(.fromMilliseconds(600), .awake);
+        try testing.expectEqual(sent, rig.stub.sent.load(.acquire));
+        // The connection is still the one, and takes the next query.
+        msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+        try testing.expectEqual(@as(u32, 1), rig.stub.conns.load(.acquire));
+        try rig.expectServerSound(io);
+    }
+}
+
+test "DoQ: a query takes a kept connection from its task at any moment: right after the task began and while it waits for a timer, and no datagram is lost" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .reuse = true, .drive = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    // Back to back: each query cancels a task that has just begun, while the server's acknowledgements and
+    // tickets are still coming in. A task that kept the cancellation to itself would hold the query for ever.
+    for (0..40) |_| {
+        var msg = try rig.r.query("example.com", .a);
+        defer msg.deinit();
+        try testing.expectEqual(@as(usize, 1), msg.answers.len);
+    }
+    // And one that sits in its read of the socket until the next timer.
+    for (0..2) |_| {
+        try io.sleep(.fromMilliseconds(150), .awake);
+        var msg = try rig.r.query("example.com", .a);
+        msg.deinit();
+    }
+    try testing.expectEqual(@as(u32, 1), rig.stub.conns.load(.acquire));
+    try testing.expectEqual(@as(u32, 42), rig.stub.queries.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), rig.stub.unknown.load(.acquire));
+
+    // Every datagram the server sent was handed to the connection, by a query or by a task: one that a cancelled
+    // task had read and dropped would be missing for good, since the server sends its content in another one.
+    const k = rig.r.state.?.takeDoq(io).?;
+    defer k.conn.close();
+    for (0..400) |_| {
+        try testing.expect(try k.conn.alive());
+        if (k.conn.c.stats.datagrams_received == rig.stub.sent.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(rig.stub.sent.load(.acquire), k.conn.c.stats.datagrams_received);
+}
+
+test "DoQ: deinit ends the task of a connection that waits for a ticket the server never sends, and frees the connection" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true, .drive = true });
+    var done = false;
+    defer if (!done) rig.deinit(io);
+    try rig.start(io);
+    var msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    // The connection made with that ticket gets none in its place.
+    rig.stub.no_tickets.store(true, .release);
+    // The server's loop looks at that once a turn, five milliseconds at most.
+    try io.sleep(.fromMilliseconds(20), .awake);
+    msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    try expectSoon(io, &rig.stub.conns, 2);
+    {
+        const st = rig.r.state.?;
+        st.mutex.lockUncancelable(io);
+        defer st.mutex.unlock(io);
+        try testing.expect(st.doq != null and st.doq.?.spent);
+        try testing.expect(st.doq_driver != null);
+    }
+    try testing.expect(!rig.r.state.?.doq_sessions.?.ready("localhost"));
+    // It would wait a second. `deinit` does not: the task is cancelled, the connection closed in order, and the
+    // test's allocator finds nothing left.
+    const began = Clock.Timestamp.now(io, .awake);
+    done = true;
+    rig.deinit(io);
+    try testing.expect(elapsedMs(io, began) < 500);
+}
+
+test "DoQ: doq_drive with an Io that has no task to spare is as without it: a kept connection is not driven, a spent one is closed with its reply" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var alone = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer alone.deinit();
+
+    for ([_]bool{ true, false }) |reuse| {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true, .reuse = reuse, .drive = true });
+        defer rig.deinit(io);
+        // The server has the one with tasks; the Resolver has none.
+        rig.r.io = alone.io();
+        try rig.start(io);
+        for (0..2) |_| {
+            var msg = try rig.r.query("example.com", .a);
+            defer msg.deinit();
+            try testing.expectEqual(@as(usize, 1), msg.answers.len);
+        }
+        const st = rig.r.state.?;
+        try testing.expect(st.doq_driver == null);
+        try testing.expectEqual(reuse, st.doq != null);
+        try expectSoon(io, &rig.stub.conns, if (reuse) 1 else 2);
+    }
+}
+
+// The tests inside `doq.zig`: a file that is imported for its declarations only has none collected.
+test {
+    if (enabled) _ = doq;
 }
 
 test "DoQ: a build without it refuses transport .quic and sends nothing" {

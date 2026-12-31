@@ -169,6 +169,8 @@ test {
     _ = @import("features_test.zig");
     // DNS over QUIC against a loopback server of the collection's own.
     _ = @import("doq_test.zig");
+    // The tickets of DoT and DoQ servers: there with either transport.
+    if (Resolver.dot_enabled or Resolver.doq_enabled) _ = @import("sessions.zig");
 }
 
 test "reverseName: IPv4" {

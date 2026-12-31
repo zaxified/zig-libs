@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! DNS over a dedicated QUIC connection (RFC 9250), the client's side, for a caller that blocks: one
-//! `quic.Connection` over a UDP socket of its own, driven by whoever asks. No thread: between two queries nobody
-//! reads the socket, and the next query first takes what came meanwhile (`catchUp`).
+//! `quic.Connection` over a UDP socket of its own, driven by whoever asks. No thread of its own: between two
+//! queries nobody reads the socket, and the next query first takes what came meanwhile (`catchUp`), unless the
+//! caller has a task that drives the idle connection (`idle`).
 //!
 //! What RFC 9250 asks of a client and where it is done here:
 //! - ALPN `doq` (section 4.1), port 853 by default (the caller's);
@@ -82,79 +83,10 @@ pub const Options = struct {
     early: bool = false,
 };
 
-/// The sessions of DoQ servers (`Options.sessions`), for the connections of one or of several threads. It
-/// holds pointers into itself: it stays where `init` found it, until `deinit`.
-pub const Sessions = struct {
-    lock: std.Io.Mutex,
-    cache: tlsclient.Client.SessionCache,
-    entries: [capacity]tlsclient.Client.ClientSession,
-    /// Where each server was last reached from; the oldest goes first.
-    ways: [capacity]?Way,
-    ways_next: usize,
-
-    /// Names of servers with a session at a time; one more takes the place of the oldest.
-    pub const capacity = 4;
-
-    const Way = struct { remote: net.IpAddress, local: ?net.IpAddress };
-
-    pub fn init(s: *Sessions, io: std.Io) void {
-        s.lock = .init;
-        s.cache = .init(&s.entries, .{ .io = io, .mutex = &s.lock });
-        // RFC 9250 section 5.5.3: a ticket is used once (RFC 8446 appendix C.4).
-        s.cache.offer_once = true;
-        s.ways = @splat(null);
-        s.ways_next = 0;
-    }
-
-    /// Wipes every session.
-    pub fn deinit(s: *Sessions) void {
-        s.cache.deinit();
-    }
-
-    /// RFC 9250 section 5.5.3: no resumption once the client's connectivity has changed, or the server could tell
-    /// that the client in the new network is the one it knew in the old. What can be seen of that from here is
-    /// the local address a datagram to `remote` leaves from: the session of `name` is dropped unless that is
-    /// the one the server was last reached from. A network that hands out the address of the one before is not
-    /// told apart.
-    fn sameWay(s: *Sessions, io: std.Io, remote: *const net.IpAddress, name: []const u8) void {
-        const local = localFor(io, remote);
-        s.cache.acquire();
-        defer s.cache.release();
-        const way = for (&s.ways) |*w| {
-            if (w.*) |*x| if (x.remote.eql(remote)) break x;
-        } else {
-            // Not seen before, or pushed out since: whatever session the name has came over some other way.
-            _ = s.cache.dropKind(.quic, name);
-            s.ways[s.ways_next] = .{ .remote = remote.*, .local = local };
-            s.ways_next = (s.ways_next + 1) % capacity;
-            return;
-        };
-        if (!sameLocal(way.local, local)) _ = s.cache.dropKind(.quic, name);
-        way.local = local;
-    }
-
-    /// Two looks at the local address saw the same one. An address that could not be told is like no other,
-    /// itself included.
-    fn sameLocal(was: ?net.IpAddress, now: ?net.IpAddress) bool {
-        const a = was orelse return false;
-        const b = now orelse return false;
-        return a.eql(&b);
-    }
-};
-
-/// The address this machine would send to `remote` from, without its port; null when it has no way there or
-/// cannot tell. Connecting a socket for datagrams sends nothing.
-fn localFor(io: std.Io, remote: *const net.IpAddress) ?net.IpAddress {
-    const s = remote.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| {
-        // The caller's, at the next place that can be cancelled.
-        if (err == error.Canceled) io.recancel();
-        return null;
-    };
-    defer s.close(io);
-    var local = s.socket.address;
-    local.setPort(0);
-    return local;
-}
+/// The sessions of DoQ servers (`Options.sessions`): `sessions.zig`'s, made with `init(io, .quic)`.
+pub const Sessions = sessions_file.Sessions;
+const sessions_file = @import("sessions.zig");
+const localFor = sessions_file.localFor;
 
 /// The limits of one such connection. The server opens no streams; a reply is read as it comes, so the windows
 /// need not hold a whole one; and datagrams stay at the size every path carries (1200), because the socket is an
@@ -193,6 +125,19 @@ pub const Conn = struct {
     refused_early: bool = false,
     /// The server sent a STOP_SENDING (RFC 9250 section 4.3.3: fatal).
     stopped: bool = false,
+    /// `Options.sessions`, of a server that is verified.
+    sessions: ?*Sessions = null,
+    /// A ticket was there for this connection's ClientHello: the server gives tickets, so one for the next
+    /// connection is to come.
+    offered: bool = false,
+
+    /// How `idle` ended.
+    pub const Idle = enum {
+        /// The task was cancelled: the connection is as good as it was.
+        canceled,
+        /// The connection is over, `until` has come, the ticket has, or the socket failed.
+        over,
+    };
 
     /// A new connection whose server is authenticated (or, without a name, merely there), by `deadline` (null:
     /// by the handshake timeout of QUIC, ten seconds). With `Options.early` and a session that allows 0-RTT it
@@ -242,7 +187,11 @@ pub const Conn = struct {
             else => return error.TlsFailed,
         };
         const sessions = if (o.name != null) o.sessions else null;
-        if (sessions) |s| s.sameWay(io, &o.remote, name);
+        if (sessions) |s| {
+            s.sameWay(io, &o.remote, name);
+            c.sessions = s;
+            c.offered = s.ready(name);
+        }
         c.tls = .{
             .host = if (o.name != null) .{ .explicit = slab[0..name.len] } else .no_verification,
             .ca = if (o.name != null) o.ca else .no_verification,
@@ -307,6 +256,29 @@ pub const Conn = struct {
             else => return false,
         };
         return c.closed == null;
+    }
+
+    /// True: this connection was made with a ticket, and the one the server gives in its place has not come. A
+    /// connection made now would be a full handshake.
+    pub fn owesTicket(c: *const Conn) bool {
+        const s = c.sessions orelse return false;
+        return c.offered and c.closed == null and !s.ready(c.slab[0..c.name_len]);
+    }
+
+    /// Drives a connection that nobody asks anything, for a task that does nothing else: the timers are served,
+    /// and what the server sends is taken and acknowledged (a ticket, a stream it resets, its close). It returns
+    /// when the connection is over, when `until` has come, with `for_ticket` when the ticket this connection owes
+    /// is there, or when the task is cancelled. A cancellation loses nothing: the only places that can be
+    /// cancelled are the read of the socket, which then has taken no datagram out of it, and the sends, before
+    /// which every datagram that was read has been handed to the connection; what a cancelled send did not send
+    /// is repeated like any lost packet. Whoever calls this is the only one to touch the connection meanwhile.
+    pub fn idle(c: *Conn, until: ?Clock.Timestamp, for_ticket: bool) Idle {
+        while (c.closed == null) {
+            if (for_ticket and !c.owesTicket()) break;
+            c.round(until) catch |err| return if (err == error.Canceled) .canceled else .over;
+            c.look();
+        }
+        return .over;
     }
 
     /// One query and its reply, which is the caller's (`gpa`). `message` is a whole DNS message of at most
@@ -604,7 +576,7 @@ test "Sessions: a session stays while its server is reached from the address it 
     const io = testing.io;
     const s = try testing.allocator.create(Sessions);
     defer testing.allocator.destroy(s);
-    s.init(io);
+    s.init(io, .quic);
     defer s.deinit();
     try testing.expect(s.cache.offer_once);
 
