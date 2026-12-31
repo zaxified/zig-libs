@@ -830,6 +830,16 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
 - *CA bundle sharing:* `Client.loadCaBundle()` loads eagerly; `Client.CaBundle` (bundle + its own lock) is shared
   through `Options.shared_ca`, borrowed and never freed by a client — a shared object because `tlsclient` may
   write a platform-verified root into it under its lock.
+- *Trust anchors of the caller's (2026-12-31):* `TlsOptions.anchors` are DER certificates handed to `tlsclient`
+  (`Options.anchors`) with every strict handshake, beside the CA bundle: a server behind a private CA verifies
+  without its certificate in the system store. `TlsOptions.system_roots = false` makes the anchors all that is
+  trusted: `ensureCaBundle` returns before it reads anything, and the handshake gets the client's own bundle, which
+  is then never filled, even when `Options.shared_ca` is set (a shared bundle may have been loaded by another
+  client). The name check is unchanged. `tlsclient` takes sixteen anchors; with more, every dial is
+  `error.TlsFailed` (there is no place before the first dial where a Client reports a bad option). Not verified at
+  all (`insecure_no_verify`), the anchors are not looked at. Tests: `src/anchors_test.zig` (the anchor alone and
+  beside the system store, another name, no anchor, somebody else's, seventeen, a shared bundle that holds the
+  server's certificate). The HTTP/3 client is another module's and has its own trust.
 - *`Options.inline_blocking`* runs every blocking phase on the calling thread (the module doc says the blocking
   phases otherwise run on the `Io`'s pool: make the `Io` after the sandbox). std's `HostName.connect` starts the
   lookup and one connect per address as tasks, so with the option the client calls `HostName.lookup` directly
@@ -1467,11 +1477,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   listed in `Connection`; an upgraded connection (WebSocket) has no time bound of any kind after the 101 unless the
   handler sets one; flood kills and refused streams are not reported through `on_error`; there is one `on_connect`
   slot and no hook between the PROXY header and the TLS handshake.
-- **The client takes no trust anchors of the caller's** (2026-12-30, from `dns`). `TlsOptions` has `verify` only;
-  strict verification trusts the system store (`ensureCaBundle`, or a `shared_ca` loaded from it). A server behind a
-  private CA needs its certificate in the system store, or a caller that appends to `CaBundle.bundle` by hand, which
-  nothing here promises. `tlsclient` has `Options.anchors` (DER, at most sixteen), and `dns` hands it on for DoT and
-  DoQ as `tls_anchors` with `tls_system_roots`; DoH through this client has no equivalent. Size: S.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

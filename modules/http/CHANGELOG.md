@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED** (`Client`): `TlsOptions.anchors` and `TlsOptions.system_roots`. A server behind a
+  private CA could be verified only with its certificate in the system store. `anchors` are DER certificates (at
+  most sixteen, `tlsclient`'s bound; with more every dial is `error.TlsFailed`) trusted beside the CA bundle for
+  `verify = .strict`; `system_roots = false` reads no system store and looks at no `Options.shared_ca`, so the
+  anchors are all the Client trusts, and `loadCaBundle` loads nothing. Defaults (`&.{}`, `true`) are the behaviour
+  before. Tests: `src/anchors_test.zig`.
 - **2026-12-31** — **ADDED** (`Server`): `Upgraded.setWriteTimeout(ms)`. `Request.upgraded` lifts every timeout of
   the connection, the write stall too, so a handler that writes to a client that stopped reading waited for as long
   as the client kept the connection. A handler whose protocol has no liveness of its own (a tunnel that only
