@@ -161,6 +161,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// The peer's transport parameters.
         peer_ack_delay: u64 = 25 * std.time.ns_per_ms,
         peer_ack_delay_exponent: u5 = 3,
+        /// 0 until the peer says with ACK_FREQUENCY how its 1-RTT packets are acknowledged. From then on, since
+        /// when no ACK frame for them has been written: the time of the last one, or of that first frame of the
+        /// peer's while there is none.
+        ack_silent_from: Instant = 0,
         confirmed: bool = false,
         /// The server has seen that this address is ours; always true for a server.
         peer_validated: bool,
@@ -468,10 +472,21 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// them, says `.new`.
         pub fn packetReceived(r: *Self, now: Instant, space: Space, pn: u62, ack_eliciting: bool, ecn: Ecn) ack_tracker.Reception {
             if (r.at(space).discarded) return .discarded;
-            return switch (space) {
-                .application => r.received.received(now, pn, ack_eliciting, ecn),
-                else => r.received_early[@backingInt(space)].received(now, pn, ack_eliciting, ecn),
-            };
+            if (space != .application) return r.received_early[@backingInt(space)].received(now, pn, ack_eliciting, ecn);
+            const verdict = r.received.received(now, pn, ack_eliciting, ecn);
+            if (verdict == .new and ack_eliciting and r.silentLong(now)) r.received.immediate();
+            return verdict;
+        }
+
+        /// draft-ietf-quic-ack-frequency-14 §6.1: the peer asked how its 1-RTT packets are acknowledged, and no
+        /// ACK frame of ours for them has been written for longer than a round trip. What it sends now begins
+        /// anew after a pause, and an acknowledgement that waited for more packets or for the delay would hold
+        /// it up. The draft counts the round trip alone; here the delay the peer asked for counts too where it is
+        /// the longer one, or a peer on a path shorter than that delay would have every packet of a slow flow
+        /// acknowledged at once, which is what it asked not to have.
+        fn silentLong(r: *const Self, now: Instant) bool {
+            const from = r.ack_silent_from;
+            return from != 0 and now -| from > @max(r.current.rtt.smoothed, r.received.max_delay);
         }
 
         /// What `packetReceived` would say of this number now; changes nothing. For a caller that
@@ -510,8 +525,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         }
 
         /// ACK_FREQUENCY of the peer (draft-ietf-quic-ack-frequency-14 §4): its 1-RTT packets are acknowledged as it
-        /// asks from now on. The values are not checked here.
-        pub fn ackFrequency(r: *Self, eliciting_most: u16, max_delay: u64, reordering: u16) void {
+        /// asks from now on, and one that comes after a long silence of ours at once (`silentLong`). The values are
+        /// not checked here.
+        pub fn ackFrequency(r: *Self, now: Instant, eliciting_most: u16, max_delay: u64, reordering: u16) void {
+            if (r.ack_silent_from == 0) r.ack_silent_from = @max(now, 1);
             r.received.ask(eliciting_most, max_delay, reordering);
         }
 
@@ -535,10 +552,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// Give `largest` to `packetSent` as `acked`: only that ends the ACK's being owed, so a frame
         /// that never left (amplification limit, a failed build) is asked for again.
         pub fn writeAck(r: *Self, now: Instant, space: Space, buf: []u8) ?ack_tracker.Written {
-            return switch (space) {
-                .application => r.received.write(now, r.ack_delay_exponent, buf),
-                else => r.received_early[@backingInt(space)].write(now, r.ack_delay_exponent, buf),
-            };
+            if (space != .application) return r.received_early[@backingInt(space)].write(now, r.ack_delay_exponent, buf);
+            const w = r.received.write(now, r.ack_delay_exponent, buf) orelse return null;
+            if (r.ack_silent_from != 0) r.ack_silent_from = @max(now, 1);
+            return w;
         }
 
         // ── Acknowledgments ─────────────────────────────────────────────────
@@ -996,6 +1013,15 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         pub fn setPeerParameters(r: *Self, max_ack_delay: u64, ack_delay_exponent: u5) void {
             r.peer_ack_delay = max_ack_delay;
             r.peer_ack_delay_exponent = ack_delay_exponent;
+        }
+
+        /// The longest the peer lets an acknowledgement of 1-RTT packets wait from now on, in nanoseconds: what
+        /// it was asked with ACK_FREQUENCY, where that is not what its transport parameters said. While such a
+        /// frame is under way, the longer of the delay before and the one it asks
+        /// (draft-ietf-quic-ack-frequency-14 §7). Counts from the next time the timer is set, which a packet
+        /// that leaves and an ACK that comes both do.
+        pub fn setPeerAckDelay(r: *Self, max_ack_delay: u64) void {
+            r.peer_ack_delay = max_ack_delay;
         }
 
         /// Handshake packets can be written.

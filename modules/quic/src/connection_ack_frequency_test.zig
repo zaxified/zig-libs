@@ -38,6 +38,13 @@ fn window(c: *Connection, packets: u64) void {
     c.recovery.path().congestion.cubic.window = packets * c.max_datagram;
 }
 
+/// An ACK of `c` has just left, as far as it can tell: the packet that comes next does not come after a long
+/// silence, which alone would have it acknowledged at once for a peer that asked (§6.1 of the draft, with a test
+/// of its own).
+fn spoke(d: *Duo, c: *Connection) void {
+    if (c.recovery.ack_silent_from != 0) c.recovery.ack_silent_from = d.now;
+}
+
 /// The server's window holds 64 datagrams: it asks for 4 packets and the path's distance, the client has
 /// the frame and the server its acknowledgement.
 fn asked(d: *Duo) !void {
@@ -47,7 +54,7 @@ fn asked(d: *Duo) !void {
     ack_frequency.review(s);
     try testing.expect(s.ack_ask.owed);
     try d.wait(100 * ms);
-    try testing.expectEqual(Ask{ .packets = 4, .reordering = 3 }, s.ack_ask.last);
+    try testing.expectEqual(Ask{ .packets = 4, .reordering = 3, .delay_us = 25_000 }, s.ack_ask.last);
     try testing.expect(s.ack_ask.asked() and !s.ack_ask.in_flight and !s.ack_ask.owed);
     try testing.expectEqual(@as(u16, 4), d.client().recovery.received.eliciting_most);
     try testing.expectEqual(@as(u16, 3), d.client().recovery.received.reordering);
@@ -236,6 +243,7 @@ test "ack frequency: IMMEDIATE_ACK is answered at once by an end that would wait
     var b: Bench = try .connected(unit.plain, null);
     defer b.deinit();
     const d = b.d;
+    spoke(d, d.server());
     try d.attack(0, &.{request(0, 10, 25_000, 0)}, .{});
     try testing.expect(!d.server().recovery.ackDue(.application));
     try d.attack(0, &.{.ping}, .{});
@@ -399,7 +407,7 @@ test "ack frequency: one frame at a time and one a round trip; a lost one goes a
     const a = &s.ack_ask;
     // A window of ten packets: nothing was asked, and nothing is.
     try testing.expectEqual(@as(u32, 0), a.next);
-    try testing.expectEqual(Ask{}, a.last);
+    try testing.expectEqual(Ask{ .delay_us = 25_000 }, a.last);
     s.now = d.now;
     ack_frequency.review(s);
     try testing.expect(!a.in_flight and !a.owed);
@@ -484,6 +492,7 @@ test "ack frequency: once we asked, a probe says IMMEDIATE_ACK and is answered w
             probes = try d.send(1);
         }
         try testing.expect(probes <= 2);
+        spoke(d, d.client());
         try d.deliver(0);
         // Two ack-eliciting packets at the most and a gap of one: the client would wait. IMMEDIATE_ACK in the
         // probe of a server that asked does not let it.
@@ -517,6 +526,7 @@ test "ack frequency: once we asked, the probe for a larger datagram says IMMEDIA
         var t = s.transmit(d.now, &d.out, 4).?;
         try testing.expect(t.segment_size == 1200 and s.stats.mtu_probes == 0);
         try put(d, t);
+        spoke(d, c);
         try d.deliver(0);
         try testing.expect(!c.recovery.ackDue(.application));
         // Then the probe, which nothing follows that would bring its acknowledgement.
@@ -559,6 +569,7 @@ test "ack frequency: once we asked, a PING that goes alone is an IMMEDIATE_ACK" 
         s.expectAnswer(d.now, 1000 * ms);
         try testing.expectEqual(@as(usize, 1), try d.send(1));
         try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
+        spoke(d, d.client());
         try d.deliver(0);
         try testing.expectEqual(asks, d.client().recovery.ackDue(.application));
         try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
@@ -586,6 +597,7 @@ test "ack frequency: the last packet of what there is to send says IMMEDIATE_ACK
         try testing.expectEqual(@as(usize, 3), try d.send(1));
         // Said once, by the last: one that said it earlier would leave a count behind.
         try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
+        spoke(d, c);
         try d.deliver(0);
         try testing.expectEqual(asks, c.recovery.ackDue(.application));
         try d.wait(100 * ms);
@@ -594,6 +606,7 @@ test "ack frequency: the last packet of what there is to send says IMMEDIATE_ACK
         // One packet alone waits, as it does by RFC 9000; the next one alone is the second, and does not.
         _ = try s.write(id, &@as([100]u8, @splat('b')));
         try testing.expectEqual(@as(usize, 1), try d.send(1));
+        spoke(d, c);
         try d.deliver(0);
         try testing.expect(!c.recovery.ackDue(.application));
         try testing.expectEqual(@as(u8, @intFromBool(asks)), s.ack_ask.unasked);
@@ -607,6 +620,7 @@ test "ack frequency: the last packet of what there is to send says IMMEDIATE_ACK
         // An ACK that goes alone is no packet of a flight: it says nothing, and is not counted as one.
         _ = try s.write(id, &@as([100]u8, @splat('d')));
         try testing.expectEqual(@as(usize, 1), try d.send(1));
+        spoke(d, c);
         try d.deliver(0);
         c.expectAnswer(d.now, 1000 * ms);
         try testing.expectEqual(@as(usize, 1), try d.send(0));
@@ -653,7 +667,7 @@ test "ack frequency: a window that became small asks back what RFC 9000 does, an
     ack_frequency.review(s);
     try testing.expect(s.ack_ask.owed);
     try d.wait(100 * ms);
-    try testing.expectEqual(Ask{}, s.ack_ask.last);
+    try testing.expectEqual(Ask{ .delay_us = 25_000 }, s.ack_ask.last);
     try testing.expectEqual(@as(u16, 1), d.client().recovery.received.eliciting_most);
     try testing.expectEqual(@as(u16, 1), d.client().recovery.received.reordering);
     // Asked once is asked: a probe still says IMMEDIATE_ACK. The end of a flight does not count packets any more.
@@ -661,4 +675,254 @@ test "ack frequency: a window that became small asks back what RFC 9000 does, an
     try testing.expect(!ack_frequency.atFlightEnd(s, true));
     try testing.expect(!ack_frequency.atFlightEnd(s, true));
     try testing.expectEqual(@as(u8, 0), s.ack_ask.unasked);
+}
+
+test "ack frequency: the delay asked is a quarter of the round trip within what the peer said, and half of it more or less is worth a frame" {
+    try testing.expectEqual(@as(comptime_int, 4), ack_frequency.delay_divisor);
+    const Case = struct { trip: u64, low: u32, high: u32, want: u32 };
+    for ([_]Case{
+        .{ .trip = 40 * ms, .low = 1000, .high = 25_000, .want = 10_000 },
+        .{ .trip = 8 * ms, .low = 1000, .high = 25_000, .want = 2000 },
+        // Microseconds, rounded down.
+        .{ .trip = 4 * ms + 7999, .low = 1000, .high = 25_000, .want = 1001 },
+        // Never less than the peer can wait, never more than it said it does.
+        .{ .trip = 4 * ms, .low = 1000, .high = 25_000, .want = 1000 },
+        .{ .trip = 1 * ms, .low = 1000, .high = 25_000, .want = 1000 },
+        .{ .trip = 0, .low = 1000, .high = 25_000, .want = 1000 },
+        .{ .trip = 0, .low = 0, .high = 25_000, .want = 0 },
+        .{ .trip = 100 * ms, .low = 1000, .high = 25_000, .want = 25_000 },
+        .{ .trip = 100 * ms + 4000, .low = 1000, .high = 25_000, .want = 25_000 },
+        .{ .trip = std.math.maxInt(u64), .low = 1000, .high = 16_383_000, .want = 16_383_000 },
+        // A peer whose least is its most, and one that said more than its most (`parse` refuses that one).
+        .{ .trip = 8 * ms, .low = 5000, .high = 5000, .want = 5000 },
+        .{ .trip = 8 * ms, .low = 30_000, .high = 25_000, .want = 25_000 },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        try testing.expectEqual(c.want, ack_frequency.delayWanted(c.trip, c.low, c.high));
+    }
+
+    const Step = struct { now: u32, last: u32, differs: bool };
+    for ([_]Step{
+        .{ .now = 25_000, .last = 25_000, .differs = false },
+        // Half of the last one, more or less.
+        .{ .now = 12_500, .last = 25_000, .differs = true },
+        .{ .now = 12_501, .last = 25_000, .differs = false },
+        .{ .now = 37_499, .last = 25_000, .differs = false },
+        .{ .now = 37_500, .last = 25_000, .differs = true },
+        .{ .now = 1499, .last = 1000, .differs = false },
+        .{ .now = 1500, .last = 1000, .differs = true },
+        .{ .now = 500, .last = 1000, .differs = true },
+        .{ .now = 501, .last = 1000, .differs = false },
+        // Every step from next to nothing, and none where nothing moved.
+        .{ .now = 2, .last = 1, .differs = true },
+        .{ .now = 1, .last = 0, .differs = true },
+        .{ .now = 0, .last = 0, .differs = false },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("step {d}\n", .{n});
+        const now: Ask = .{ .packets = 4, .reordering = 3, .delay_us = c.now };
+        const last: Ask = .{ .packets = 4, .reordering = 3, .delay_us = c.last };
+        try testing.expectEqual(c.differs, ack_frequency.differs(now, last));
+    }
+}
+
+/// An end that asks its peer for a delay that fits the path, and for nothing else.
+const hasty: Setup = .{ .world = undefined, .config = .{ .max_datagram = 1200, .ack_frequency = .{ .ask_delay = true } } };
+
+/// The server's probe timeout fires until something has left; returns how many datagrams.
+fn probed(d: *Duo) !usize {
+    const s = d.server();
+    while (true) {
+        d.now = @max(d.now, s.nextTimeout() orelse return error.NoTimer);
+        s.handleTimeout(d.now);
+        const n = try d.send(1);
+        if (n != 0) return n;
+    }
+}
+
+test "ack frequency: an end told to asks for a delay that fits the path, and its probe timeout counts with the longest the peer may use" {
+    var b: Bench = try .connected(unit.plain, hasty);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const c = d.client();
+    const a = &s.ack_ask;
+    const t = &c.recovery.received;
+    try d.wait(100 * ms);
+    // The bench's path takes no time: the least the client said it can wait, a millisecond, and the packets
+    // and the gaps as RFC 9000 has them. The client has the frame and the server its acknowledgement.
+    try testing.expectEqual(Ask{ .delay_us = 1000 }, a.last);
+    try testing.expect(a.asked() and !a.in_flight and !a.owed);
+    try testing.expectEqual(@as(u64, 1 * ms), t.max_delay);
+    try testing.expectEqual(@as(u16, 1), t.eliciting_most);
+    try testing.expectEqual(@as(u16, 1), t.reordering);
+    // The probe timeout is shorter by what the client no longer waits.
+    try testing.expectEqual(@as(u64, 1 * ms), s.recovery.peer_ack_delay);
+    try testing.expectEqual(s.recovery.current.rtt.probeTimeout() + 1 * ms, s.recovery.probeTimeout());
+    // The client was not told to ask: the server acknowledges as it said it would, and the client counts with that.
+    try testing.expect(!c.ack_ask.asked());
+    try testing.expectEqual(@as(u64, 25 * ms), s.recovery.received.max_delay);
+    try testing.expectEqual(@as(u64, 25 * ms), c.recovery.peer_ack_delay);
+
+    // The path becomes a long one: 80 ms there and back are worth 20. From the moment the frame leaves the
+    // probe timeout counts with it (§7 of the draft).
+    s.recovery.current.rtt.smoothed = 80 * ms;
+    s.now = d.now;
+    ack_frequency.review(s);
+    try testing.expect(a.owed);
+    try testing.expectEqual(@as(usize, 1), try d.send(1));
+    try testing.expectEqual(Ask{ .delay_us = 20_000 }, a.last);
+    try testing.expect(a.in_flight and !a.owed);
+    try testing.expectEqual(@as(u64, 20 * ms), s.recovery.peer_ack_delay);
+    try testing.expectEqual(s.recovery.current.rtt.probeTimeout() + 20 * ms, s.recovery.probeTimeout());
+    // The frame is lost, and by the time it goes again the path is half as long: 10 ms are asked. The lost
+    // frame may arrive yet, so the longer delay still counts.
+    d.lose(0);
+    try testing.expectEqual(@as(u64, 1 * ms), t.max_delay);
+    s.recovery.current.rtt.smoothed = 40 * ms;
+    try testing.expect(try probed(d) <= 2);
+    try testing.expectEqual(Ask{ .delay_us = 10_000 }, a.last);
+    try testing.expect(a.in_flight);
+    try testing.expectEqual(@as(u64, 20 * ms), s.recovery.peer_ack_delay);
+    // The client has the newest, which voids the older ones there; its acknowledgement settles the delay.
+    spoke(d, c);
+    try d.deliver(0);
+    try testing.expectEqual(@as(u64, 10 * ms), t.max_delay);
+    try testing.expectEqual(@as(u64, 20 * ms), s.recovery.peer_ack_delay);
+    try d.wait(50 * ms);
+    try testing.expect(!a.in_flight and !a.owed);
+    try testing.expectEqual(@as(u64, 10 * ms), s.recovery.peer_ack_delay);
+
+    // A shorter delay that is under way does not count before the peer has it: the timeout must not fire
+    // while the peer still waits as long as before.
+    s.recovery.current.rtt.smoothed = 8 * ms;
+    d.now += 40 * ms;
+    s.now = d.now;
+    ack_frequency.review(s);
+    try testing.expect(a.owed);
+    try testing.expectEqual(@as(usize, 1), try d.send(1));
+    try testing.expectEqual(Ask{ .delay_us = 2000 }, a.last);
+    try testing.expectEqual(@as(u64, 10 * ms), s.recovery.peer_ack_delay);
+    // The frame comes after a silence of the client's, which answers at once (§6.1).
+    try d.deliver(0);
+    try testing.expectEqual(@as(u64, 2 * ms), t.max_delay);
+    try testing.expect(c.recovery.ackDue(.application));
+    try testing.expectEqual(@as(u64, 10 * ms), s.recovery.peer_ack_delay);
+    try d.settle();
+    try testing.expect(!a.in_flight);
+    try testing.expectEqual(@as(u64, 2 * ms), s.recovery.peer_ack_delay);
+
+    // A path nobody has measured yet, as after a move: what the peer said at the handshake is asked back.
+    s.recovery.current.rtt.first_sample = null;
+    s.recovery.current.rtt.smoothed = 8 * ms;
+    d.now += 40 * ms;
+    s.now = d.now;
+    ack_frequency.review(s);
+    try testing.expect(a.owed);
+    try testing.expectEqual(@as(usize, 1), try d.send(1));
+    try testing.expectEqual(Ask{ .delay_us = 25_000 }, a.last);
+    try testing.expectEqual(@as(u64, 25 * ms), s.recovery.peer_ack_delay);
+    try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
+    try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+}
+
+test "ack frequency: the lost end of an answer comes again sooner from a server that asked for the delay of a short path, by what the client no longer waits" {
+    var took: [2]u64 = undefined;
+    for ([_]bool{ false, true }, 0..) |ask, i| {
+        var b: Bench = try .connected(unit.plain, if (ask) hasty else unit.plain);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const c = d.client();
+        const id = try unit.request(d, 10);
+        try d.wait(100 * ms);
+        try testing.expectEqual(@as(u64, if (ask) 1 else 25) * ms, s.recovery.peer_ack_delay);
+        // An answer of three packets, the last of which is lost. Nothing comes behind it that would show the
+        // gap, so the probe timeout brings it again: the round trip, which the bench's path does not have, its
+        // variance or a millisecond, and the delay the client may let an ACK wait.
+        _ = try s.write(id, &@as([3000]u8, @splat('a')));
+        try testing.expectEqual(@as(usize, 3), try d.send(1));
+        const lost = d.queue[0].pop().?;
+        d.gpa.free(lost.bytes);
+        const from = d.now;
+        try d.deliver(0);
+        var read: usize = 0;
+        while (true) {
+            try d.settle();
+            while (c.peek(id)) |r| {
+                if (r.bytes.len == 0) break;
+                read += r.bytes.len;
+                c.consume(id, r.bytes.len);
+            } else |_| {}
+            if (read == 3000) break;
+            var next: ?u64 = null;
+            for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                next = @min(next orelse t, t);
+            };
+            d.now = @max(d.now, next orelse return error.NoTimer);
+            if (d.now - from > 1000 * ms) return error.NeverCame;
+            for (&d.ends) |*e| if (e.c.nextTimeout()) |t| if (t <= d.now) e.c.handleTimeout(d.now);
+        }
+        took[i] = d.now - from;
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+    }
+    const said = "ack frequency, the last of three packets lost on a path that takes no time: it comes again after {d} us without, after {d} us with a delay asked\n";
+    if (testkit.getEnv("QUIC_RECOVERY_STATS") != null) std.debug.print(said, .{ took[0] / 1000, took[1] / 1000 });
+    errdefer std.debug.print(said, .{ took[0] / 1000, took[1] / 1000 });
+    // Sooner by the 24 ms the client no longer waits, and by what its waiting added to the variance of the
+    // server's round trip (49.6 ms and 22.0 ms measured).
+    try testing.expect(took[0] >= 25 * ms and took[1] >= 1 * ms);
+    try testing.expect(took[1] + 24 * ms <= took[0]);
+}
+
+test "ack frequency: an end told to ask for fewer acknowledgements only leaves the peer's delay as it said it" {
+    var b: Bench = try .connected(unit.plain, asking);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try asked(d);
+    // A path as short as the bench's would be worth the least delay, to an end that asks for one.
+    try testing.expect(s.recovery.current.rtt.first_sample != null);
+    try testing.expect(ack_frequency.delayWanted(s.recovery.current.rtt.smoothed, s.ack_ask.least_us, s.ack_ask.delay_us) < 25_000);
+    try testing.expectEqual(@as(u32, 1000), s.ack_ask.least_us);
+    try testing.expectEqual(@as(u32, 25_000), s.ack_ask.last.delay_us);
+    try testing.expectEqual(@as(u64, 25 * ms), d.client().recovery.received.max_delay);
+    try testing.expectEqual(@as(u64, 25 * ms), s.recovery.peer_ack_delay);
+}
+
+test "ack frequency: a packet that comes after a silence longer than the round trip is acknowledged at once, for a peer that asked" {
+    for ([_]bool{ false, true }) |asks| {
+        errdefer std.debug.print("asks: {}\n", .{asks});
+        var b: Bench = try .connected(unit.plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const t = &s.recovery.received;
+        try testing.expectEqual(@as(u64, 0), s.recovery.ack_silent_from);
+        // The frame that asks is no packet after a silence, however long ago the last ACK left: the silence
+        // counts from it.
+        d.now += 1000 * ms;
+        if (asks) try d.attack(0, &.{request(0, 10, 25_000, 3)}, .{});
+        try testing.expectEqual(@as(u64, if (asks) d.now else 0), s.recovery.ack_silent_from);
+        s.recovery.current.rtt.smoothed = 60 * ms;
+        // One packet more, and the acknowledgement of what waits leaves when the delay is over.
+        try d.attack(0, &.{.ping}, .{});
+        try testing.expect(!s.recovery.ackDue(.application));
+        var left = d.now + 25 * ms;
+        try d.wait(30 * ms);
+        try testing.expect(t.timeout() == null and !s.recovery.ackPending(.application));
+        try testing.expectEqual(@as(u64, if (asks) left else 0), s.recovery.ack_silent_from);
+        // A round trip later, to the nanosecond, is no long silence yet; the acknowledgement waits again.
+        d.now = left + 60 * ms;
+        try d.attack(0, &.{.ping}, .{});
+        try testing.expect(!s.recovery.ackDue(.application));
+        left = d.now + 25 * ms;
+        try d.wait(30 * ms);
+        try testing.expectEqual(@as(u64, if (asks) left else 0), s.recovery.ack_silent_from);
+        // Longer than that is: the client begins anew, and what it sends first is acknowledged at once.
+        d.now = left + 60 * ms + 1;
+        try d.attack(0, &.{.ping}, .{});
+        try testing.expectEqual(asks, s.recovery.ackDue(.application));
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+    }
 }

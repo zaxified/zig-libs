@@ -18,6 +18,7 @@ const types = @import("types.zig");
 const recovery_path = @import("recovery_path.zig");
 const connection = @import("connection.zig");
 const mtu = @import("connection_mtu.zig");
+const ack_frequency = @import("connection_ack_frequency.zig");
 const burn = @import("burn.zig");
 const packet_number = @import("packet_number.zig");
 const Connection = connection.Connection;
@@ -522,6 +523,8 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     }
     // An ACK that went the old way may be lost with it.
     c.recovery.acknowledgeAgain();
+    // draft-ietf-quic-ack-frequency-14 §8.4: the first packet from here asks for its acknowledgement at once.
+    c.immediate_owed = c.ack_ask.peer_takes;
     c.notices.migrated = false;
     c.stats.paths_followed += 1;
     changed(c, false);
@@ -915,6 +918,7 @@ fn succeeded(c: *Connection) void {
         // Where the connection began is no other address, though the proof may have come only now.
         c.notices.path_changed = true;
     }
+    ack_frequency.pathProved(c);
     if (c.side_paths) |s| {
         if (s.fallback) |i| c.token_owed = c.token_owed or !sameHost(&s.slots[i].?.remote, &c.path.remote);
         for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));
