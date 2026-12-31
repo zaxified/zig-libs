@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3854/4014, 160 eq) · src 9e297ded3cf24bbb
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3872/4032, 160 eq) · src e4a09947a5fb77c6
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -658,6 +658,13 @@ product (65 to 70 % with ten datagrams) and 64 to 77 % at a quarter (53 to 63 %)
 for the measurement the shares were 69 to 71 % and 55 to 59 %, so it is CUBIC's own bursts of ten that overflow the
 queue. The bound of 20 ms leaves every figure at 10 Mbit/s where it was and keeps the gain at 1 Mbit/s. CUBIC on
 the slow link, with its ten datagrams: 23 of the 400 dropped, and the queue of 42 full (→ backlog).
+
+Over netem's links (`quicio`'s SPEC, *Over a link*; BBR to our receiver, one or two transfers each) the bound costs
+nothing and, in one bulk transfer, gains nothing either: 1 Mbit/s 5.44 and 5.45 s (5.44 and 5.45 with ten
+datagrams), 10 Mbit/s 4.44 and 4.45 s (4.44), a queue of 30 4.46 s with 103 drops (4.46, 113 to 114), 100 Mbit/s
+3.50 s (3.49 to 3.50). The smoothed round trip at the end of the slow transfer was 202 and 212 ms (192 and 173;
+with the send quantum alone 158 and 144), two transfers each, so no more than a hint. A sender with data all the
+time seldom lets the bucket fill; what the bound is for is the one that pauses.
 
 `congestion_bbr_vectors_test` holds the model against ngtcp2 on seven scripted links (steady, a short queue, a
 rate that falls, one that rises, a pause of the application, drops, marks; `tools/ngtcp2-bbr` writes
@@ -1942,6 +1949,11 @@ is allocated; without a cache `initInto` says no as well, after an allocation th
 **Mutation 2026-12-31, delta of a signature that cannot be had (4 mutants, ReleaseSafe: `Connection.signatureFailed`):**
 3 killed, 1 equivalent, 0 open. Equivalent: the look at a connection that is over, left out; `fail`, which follows,
 asks the same first and returns.
+
+**Mutation 2026-12-31, delta of the pacer's bucket under a controller with a rate (18 mutants, ReleaseSafe: 13 of
+`pacer.zig`, 3 of `congestion_bbr.zig`, 1 each of `congestion.zig` and `recovery_path.zig`; the tests named pacer,
+bbr and bottleneck for each):** 18 killed, 0 open, by the tests as they were written with the change (three of them
+by a panic: the bucket of `update` under one datagram, and a quantum that is null beside a rate).
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
