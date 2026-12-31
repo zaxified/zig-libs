@@ -525,7 +525,10 @@ fn onCrypto(c: *Connection, level: Level, offset: u64, data: []const u8) void {
             const n = r.bytes.len;
             progress(c, p);
             _ = s.in.consume(c.pool, n);
-        } else _ = s.in.consume(c.pool, r.bytes.len);
+        } else {
+            if (c.ticket_reader) |t| if (t.feed(c.now - c.created, r.bytes)) |code| return c.fail(code, crypto_frame);
+            _ = s.in.consume(c.pool, r.bytes.len);
+        }
     }
 }
 

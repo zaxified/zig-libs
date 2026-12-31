@@ -116,6 +116,77 @@ test "conn: memory of an idle connection, and of a server in the middle of a han
     }
 }
 
+test "conn: memory of an idle client that keeps sessions: the reader of tickets on top, and no TLS object" {
+    const budget: Budget = .{};
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    var count: [2]rigmod.Counting = @splat(.{ .child = testing.allocator });
+    defer for (&count) |*c| c.deinit();
+    try d.init(testing.allocator, .{
+        .client = .{ .world = w, .sessions = true },
+        .server = .{ .world = w, .tickets = true },
+        .allocators = .{ count[0].allocator(), count[1].allocator() },
+    });
+    defer d.deinit();
+    try d.connect();
+    try d.wait(5000 * ms);
+    const c = d.client();
+    while (c.notice()) |_| {}
+    while (c.event()) |_| {}
+    try testing.expect(w.sessions[0].usable and c.tls == null and c.ticket_reader != null);
+    const idle = held(&count[0], &d.ends[0]);
+    if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print("client that keeps sessions, idle: {d}, of these the reader of tickets {d}\n", .{ idle, @sizeOf(handshake.Tickets) });
+    try testing.expect(idle <= budget.idle + @sizeOf(handshake.Tickets));
+}
+
+/// Has no memory for the reader of tickets, and for everything else what its child has.
+const NoReader = struct {
+    child: std.mem.Allocator,
+    refused: usize = 0,
+
+    fn allocator(n: *NoReader) std.mem.Allocator {
+        return .{ .ptr = n, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const n: *NoReader = @ptrCast(@alignCast(ctx));
+        if (len == @sizeOf(handshake.Tickets)) {
+            n.refused += 1;
+            return null;
+        }
+        return n.child.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+        const n: *NoReader = @ptrCast(@alignCast(ctx));
+        n.child.rawFree(mem, a, ra);
+    }
+};
+
+test "conn: without memory for the reader of tickets a client goes on, and keeps none of those that come" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    var none: NoReader = .{ .child = testing.allocator };
+    try d.init(testing.allocator, .{ .client = .{ .world = w, .sessions = true }, .server = .{ .world = w }, .allocators = .{ none.allocator(), null } });
+    defer d.deinit();
+    try d.connect();
+    const c = d.client();
+    try testing.expectEqual(@as(usize, 1), none.refused);
+    try testing.expect(c.state == .confirmed and c.tls == null and c.ticket_reader == null);
+    // An hour, the ticket "t", no extension.
+    try d.attack(1, &.{.{ .crypto = .{ .offset = 0, .data = "\x04\x00\x00\x0f\x00\x00\x0e\x10\x00\x00\x00\x00\x01n\x00\x01t\x00\x00" } }}, .{ .pad_to = 50 });
+    try testing.expect(!c.isOver() and !w.sessions[0].usable);
+    try testing.expectEqual(@as(u32, 1), c.tickets);
+}
+
 test "conn: no memory at any step: the connection ends with INTERNAL_ERROR, or never starts" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

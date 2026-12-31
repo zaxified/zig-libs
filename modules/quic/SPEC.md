@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3840/3999, 159 eq) · src 59120cbb13dddaa8
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3854/4014, 160 eq) · src 9e297ded3cf24bbb
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -746,7 +746,19 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 - TLS objects are freed when the handshake is confirmed, or with the first `transmit` after the connection is over, unless a signature is still asked for. What comes in CRYPTO frames of 1-RTT packets afterwards is
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read
-  offset is acknowledged and nothing more. A client **with** a session cache keeps its TLS object to its end.
+  offset is acknowledged and nothing more. A client **with** a session cache frees its TLS object at the same moment and
+  reads the tickets with `handshake.Tickets` from then on (`tlsclient.quic.TicketReader` and the wall clock of the
+  options, 3.4 KB until the first `transmit` after the connection is over): what TLS had read of a ticket that came in
+  part goes over, the tickets land in the cache as before, and one that breaks a rule ends the connection with the same
+  code (a `max_early_data_size` that is not 0xffffffff: 0x0a, RFC 9001 §4.6.1). No reader is made where no ticket would
+  be kept (the cache had no place for the session), and none when there is no memory for it: the connection goes on and
+  its tickets are passed over. A NewSessionTicket of more than 2,560 octets is passed over unread; no session keeps one.
+  Tests (`connection_unit_test.zig`, `connection_memory_test.zig`): tickets written by hand after the confirmation, five
+  octets a packet, are kept, dated by their arrival, with what 0-RTT needs; a wrong early data size ends the connection
+  with 0x0a and the reader goes with the next `transmit`; a ticket half read at the confirmation is kept whole; an idle
+  client holds the reader and no TLS object; an allocator with no memory for the reader leaves a connection that goes on
+  and keeps none. A server of this module sends its tickets in front of HANDSHAKE_DONE, so between two ends of it TLS
+  still reads them: the reader is for a ticket that was lost and comes again, and for other servers.
   A ticket is dated by its arrival: `realtime_now` of the client's TLS options plus the time since `Options.now`. So
   read the wall clock first and `now` after it: a ticket dated later than the next connection is not offered. A clock
   given as `now` that stands still while the machine sleeps makes the ticket look older than it is.
@@ -977,7 +989,9 @@ connections of an endpoint and are not in the numbers.
 |---|--:|---|
 | idle, client | 8,715 | the object 8,160; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
 | idle, server | 8,564 | the same without a certificate |
-| **bound held by a test** | **8,768** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
+| **bound held by a test** | **8,768** | a peer's certificate of over 400 octets comes on top |
+| idle, client that keeps sessions | 11,811 | the reader of tickets 3,392 (until 2026-12-31 the TLS object of 52 KB and its 20 KB of buffers stayed instead) |
+| **bound held by a test** | **the bound above and the reader** | |
 | server, half open | 34,295 | TLS: joiner 9,220, flight 3,859, object 3,360; the object 8,160; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 712; sent packets 512; two CRYPTO streams 272; the peer's parameters 296 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
@@ -1896,6 +1910,11 @@ holds already (the test of the peer's credit wrote all of it in one call); the t
   credit that is left and what may be ahead of it; after such a write no credit is left, `streamCap` is the cap or
   what the stream holds, and the two conditions say the same.
 
+**Mutation 2026-12-31, delta of the reader of tickets (15 mutants, ReleaseSafe: 6 of `handshake.zig`, 6 of
+`connection.zig`, 3 of `connection_receive.zig`; the tests of the connection for each):** 14 killed, 1 equivalent, 0
+open, by the tests as they were written with the change. Equivalent: the look at the session cache before the reader
+is allocated; without a cache `initInto` says no as well, after an allocation that is given back.
+
 **Mutation 2026-12-31, delta of a signature that cannot be had (4 mutants, ReleaseSafe: `Connection.signatureFailed`):**
 3 killed, 1 equivalent, 0 open. Equivalent: the look at a connection that is over, left out; `fail`, which follows,
 asks the same first and returns.
@@ -2152,14 +2171,17 @@ not change.
 - **The first use of a NEW_TOKEN token at another host** (2026-12-29; the restart and the processes of one host done 2026-12-31 with `UsedTokens.adopt` and `quicio.TokenFile`):
   a client that comes back to another host of the service waits the round trip as before. A memory that hosts share needs a store between them, asked once for each returning client
   and before its handshake goes on. Size: M. Also not done: how much the first use saves was not measured with a real chain.
+- **The endpoint fuzz harness does not reach `early_waited` by itself** (0-RTT that a server still keeps for the rest of a
+  ClientHello when a step is over): it takes a hello in two datagrams, 0-RTT behind it and the loss of the second, and of 200
+  seeds one had that until 2026-12-31 and none has since, so the 120-seed test takes the label as reached, as it does
+  `path_failed`. Tests by hand hold the state (`endpoint_load_test.zig`, `connection_rules_test.zig`); the harness's check of
+  every table in that state wants an operation that holds back the end of such a hello. Size: S.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.
 - **Half-open server in 24 KiB** instead of 32.8: once the ClientHello is answered the joiner of TLS (9,220 octets) waits
   for a Finished of at most 52. Exchanging its buffer needs a call in `tlsserver` that is allowed in one state only,
   with nothing borrowed from the old buffer. Not worth it while an endpoint answers with Retry from 1,000
   half-open handshakes on (9 MB at the worst moment).
-- **A client with a session cache keeps its TLS object** (52 KB, and 20 KB of buffers) for its whole life, to read tickets. A smaller input buffer after the
-  handshake, or a ticket reader of its own in `tlsclient`, would give most of it back.
 - **The clearing of the stack behind each packet, measured to the end (2026-12-23):** none at all would save 11.6 % of a full
   packet and 6.8 % of a small request, against 4 KiB a packet; that is the ceiling. One clearing per `transmit` call
   gave 6 %, no more than the 2 KiB `quic-crypto` clears now on x86_64 (5.8 %, small requests 3.4 %), and would need a batch written first and sealed after.

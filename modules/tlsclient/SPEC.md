@@ -7,7 +7,7 @@
 **Scope:** ahead — Go `crypto/tls` client, go1.26.0 (surveyed 2026-09-30; new releases re-read 2026-12-25; re-surveyed 2026-10-13 against `go doc` Config/ConnectionState/Conn; gaps closed 2026-10-13: Go's default ClientHello + HelloRetryRequest, version bounds, group preferences incl. P-521, TLS 1.2 ECDHE_ECDSA, Ed25519 server certificates, session view + verification hook, OCSP/SCT, extended master secret, keying-material exporter, KeyUpdate, RSA client keys, certificate selection, TLS 1.2 client certificates, TLS 1.3 resumption, TLS 1.2 resumption (2026-11-13), IP hosts, ECH (2026-11-21)); live Go oracle `zig build interop-tlsclient` since 2026-10-26 (Go pinned to go1.26.12 since 2026-12-17; its defaults are followed), the lead on the `**Ahead:**` line
 **Ahead:** correctness — two server chains Go 1.26.8's client accepts and this one refuses, each on an RFC 5280 rule `x509` enforces and Go's x509 does not: a leaf subject inside an intermediate's excluded directoryName subtree (§4.2.1.10; Go does not process directoryName constraints) and an empty extendedKeyUsage (§4.2.1.12 `SIZE (1..MAX)`; Go reads it as no restriction); out of 90 cases `zig build interop-tlsclient` runs against Go's server and judges with Go's client, the other 88 agree or are listed gaps (rows `chain-nc-dirname-excluded`, `chain-empty-eku`) (measured 2026-10-26)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-30 (1108/1181, 73 eq) · src f844c3b10d752e53
+**Audit:** review 2026-11-13 · mutation 2026-12-31 (1152/1226, 74 eq) · src 7d1e0afee6613de0
 
 **Hardening:** fuzz 2026-12-23 (`tlsclient-quic`, new: 20,000 runs clean; `tlsclient-chain` 200,000 and `tlsclient-flight` 20,000 again, clean; 2026-10-13: `tlsclient-chain` 200,000-run budget clean; `tlsclient-flight` 200,000 runs clean — genuine TLS 1.3 flights, plain and after a cookie HelloRetryRequest, read to close_notify across a KeyUpdate, and a plaintext TLS 1.2 flight, damaged, with the session view and a certificate selector on; the first runs found five server-triggerable std crashes, fixed; TLSCLIENT_FUZZ) · ct 2026-12-23 (row `quic`, a resumed 0-RTT handshake of `QuicClient`: 4 in-file, the 3 key-generation verdicts of `kex` and whether the server's Finished is right; 5 on x86_64 without BMI2, std's X25519 all-zero check, decided by the server's public share alone; the other rows unchanged; 2026-12-13: key-share secrets through key generation (std's derivation in `keygen.zig`, public points from the `p256`/`p384` combs), ECDHE + key schedule, client-auth key through signCertificateVerify; `kex` 3 / `cv` 22 / `load` 7 in-file (`load`, the client key file, added and `cv` 30 → 22 on 2026-12-13, when the P-256 key load and signature moved to `p256`; `kex` 15 until 2026-11-01: the 12 std ML-KEM `sampleUniformRejection` contexts left with the switch to `mlkem`, full CI 41323098008; `kex` 17 until 2026-10-26: X25519 on `ct25519`, the std ladder's two identity contexts gone; `kex` 18 until 2026-10-13: p256's `rejectIdentity` now one jump; `cv` 32 until Zig 0.17.0, whose std Ed25519 signing path has no context left) (cv incl. the TLS 1.2 prehashed path), all std keygen/ECDSA identity and range verdicts (P-384 via `p384`: 0), none a Client.zig branch; 2026-10-11 positive control: a secret-indexed comb table load adds a context; encrypted flight not measured) · panic 2026-10-28 (independent sweep of every pub entry point: buffer asserts on `input`/`output` and a `read_buffer` under a record now `BufferTooSmall`, `flush` dropped plaintext past `output`'s room, `realtime_now` range, a KeyUpdate ends its record (RFC 8446 §5.1, also bounds per-record work), `fresh` subtraction checked; chain 200,000 + flight 20,000 driver runs clean after it; `QuicClient`, 2026-12-23: random octets and random calls in every state)
 **Performance:** ref 0.60–0.67× Go 1.26.8 crypto/tls client · fastest 1.09× rustls 0.23.43 + aws-lc-rs 1.18.0 (measured 2026-10-26)
@@ -667,6 +667,11 @@ Run `scripts/modtest tlsclient` (Debug; the OpenSSL tests skip when `openssl` is
   check, where no scheme fits it afterwards and the choice ends the same.
 - **Delta mutation 2026-12-30, second** (`SessionCache.offer_once`, the mark in `Client.zig` and `quic.zig`): 4
   mutants, ReleaseSafe, schemata: 4 killed, 0 open, all by the test of both transports with the field on and off.
+- **Delta mutation 2026-12-31** (`quic.TicketReader`, and the check of a ticket that it shares with `QuicClient`): 45
+  mutants of `quic.zig`, ReleaseSafe, schemata, the tests of `quic_test.zig` for each: 44 killed, one of them by the time
+  limit, 1 equivalent, 0 open, by the tests as they were written with the change. Equivalent: the state asked first in
+  `initInto`. A client has an entry only from the feed of the Finished, which leaves it connected or failed, and
+  without an entry the reader is refused two lines on.
 - **Bench:** `zig build bench-tlsclient` (`tools/bench.zig`) measures the client's CPU per handshake
   against the same Go server, beside `tools/go_bench` (Go's client) and `tools/rust_fast_bench` (a rustls +
   aws-lc-rs client); the card's Performance line has the figures.
@@ -770,6 +775,20 @@ released once `feed` reported `handshake_done`, `output` is null with the octets
 it needs from the table, and no ticket is wanted any more. Without it, CRYPTO data at the application level can be ignored
 only if it is a NewSessionTicket; the stack that cannot tell keeps the object for the connection's life.
 
+**Tickets without the `QuicClient`: `quic.TicketReader`.** A client with a session cache wants every ticket, and for them alone
+the object and its two buffers (52 KB and 20 KB at the least in `quic`) stayed for the connection's life. `TicketReader.initInto(&client)`,
+once `handshake_done` was reported, copies what a ticket is kept with (the cache, the entry's pointer and generation, the suite,
+the ALPN name, the server's transport parameters when a session can keep them, the time, and what the client has read of a ticket
+that came in part); then the client can be released. `TicketReader.feed` takes the CRYPTO octets of the application level
+and does what `QuicClient.feed` does at that point through the same function: the same tickets go into the cache and the same errors
+come out (`errorCode` for the CONNECTION_CLOSE), also for a CertificateRequest and a KeyUpdate. It is 3.4 KB, holds no secret (the
+resumption secret has been in the cache's entry since the handshake) and is not wiped. `initInto` says false when no ticket would be
+kept: no session cache, no place in it for this session, a client before `handshake_done` or after an error.
+One difference: a NewSessionTicket over `TicketReader.max_message_len` (2,560 octets: a ticket of `session.max_ticket_len` with the
+longest nonce and 240 octets of extensions) is passed over, neither kept nor checked, where the client refuses one over its `Buffers.in`.
+Such a message is never kept by either, so a wrong `max_early_data_size` in it changes nothing a later connection does.
+The session cache, its entries and its lock are lent until the reader is given up.
+
 | What | Available | Lives in | Before the release |
 |---|---|---|---|
 | Early write secret (`secret(.write, .early)`) | after `initInto`, if `earlyOffer` is not null | the object; wiped at a refusal and at `handshake_done` | take after `initInto` |
@@ -811,6 +830,14 @@ afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML
 **Tested:**
 - `src/quic_test.zig` against `tlsserver`: every feature above, both sides' secrets equal per level, the flights cut at every octet,
   in ones, sevens and at random; each refusal of the table with its number; the README's function.
+- `TicketReader` in the same file: fourteen messages (tickets that are kept, with and without 0-RTT and GREASE; a wrong early data
+  size, a known extension, damage; a lifetime of 0; a ticket of the cache's size and one octet over; a message of
+  `max_message_len` and one octet over; a CertificateRequest, a KeyUpdate), each with the client given up after every octet of it and
+  the rest fed in two pieces: the entry holds what the client alone leaves there, the error and its code are the client's, an error is
+  final, a ticket after a passed-over message is kept, two in one piece count as two, `setTime` dates the next one. Nothing is
+  kept in an entry that another connection has taken. `initInto` is refused without a cache, before `handshake_done` and after an
+  error. A server whose transport parameters are one octet over what a session keeps gives a ticket that resumes without 0-RTT,
+  and at the bound one with it.
 - Recorded connections with Go 1.26.12's `tls.QUICServer` (`src/quic_vectors.zig`) replayed octet for octet: hello, client flight and
   secrets from the same entropy. Written by `zig build interop-tlsclient -- --quic-capture`, which also runs them live
   (`tools/quic_interop.zig`, `tools/go_quic_server`): full, HelloRetryRequest, client certificate, resumption, 0-RTT accepted,

@@ -1160,23 +1160,15 @@ pub const QuicClient = struct {
 
     /// NewSessionTicket (RFC 8446 §4.6.1), checked whether or not it is kept.
     fn onTicket(c: *QuicClient, body: []const u8) Error!bool {
-        var exts: [32]tlsresume.ticket.Extension = undefined;
-        const t = tlsresume.ticket.NewSessionTicket.decode(body, &exts) catch return error.TlsDecodeError;
-        var max_early: u32 = 0;
-        for (t.extensions) |e| if (e.ext_type == @backingInt(tls.ExtensionType.early_data)) {
-            if (e.data.len != 4) return error.TlsDecodeError;
-            max_early = mem.readInt(u32, e.data[0..4], .big);
-            if (max_early != early_data_unlimited) return error.QuicTicketEarlyData;
-        } else if (hello.known(e.ext_type)) return error.TlsIllegalParameter;
-        const cache = c.opts.session_cache orelse return false;
-        const entry = c.entry orelse return false;
-        if (t.ticket_lifetime == 0 or t.ticket.len > session.max_ticket_len) return false;
-        cache.acquire();
-        defer cache.release();
-        if (entry.generation != c.entry_generation) return false; // another connection's now
-        shared.keepTicket(entry, &t, c.now_ms);
-        _ = entry.setQuic(@backingInt(c.suite.?), max_early, c.alpnProtocol().?, c.peerTransportParameters().?);
-        return true;
+        return takeTicket(body, .{
+            .cache = c.opts.session_cache,
+            .entry = c.entry,
+            .generation = c.entry_generation,
+            .now_ms = c.now_ms,
+            .suite = @backingInt(c.suite.?),
+            .protocol = c.alpnProtocol().?,
+            .parameters = c.peerTransportParameters().?,
+        });
     }
 
     // ── what the QUIC stack asks ─────────────────────────────────────────
@@ -1293,10 +1285,203 @@ pub const QuicClient = struct {
     /// a key change (§4.1.3), a CertificateRequest after the handshake
     /// (§4.4), a ticket's `max_early_data_size` (§4.6.1).
     pub fn errorCode(c: *const QuicClient) ?u64 {
-        return switch (c.failed orelse return null) {
-            error.QuicDataAfterKeyChange, error.QuicPostHandshakeAuth, error.QuicTicketEarlyData => 0x0a,
-            else => |e| 0x0100 + @as(u64, @backingInt(alertOf(e))),
+        return codeOf(c.failed orelse return null);
+    }
+};
+
+/// What a ticket is kept with.
+const TicketFor = struct {
+    cache: ?*session.SessionCache,
+    entry: ?*session.ClientSession,
+    generation: u64,
+    now_ms: i64,
+    suite: u16,
+    protocol: []const u8,
+    parameters: []const u8,
+};
+
+/// NewSessionTicket (RFC 8446 §4.6.1), checked whether or not it is kept.
+fn takeTicket(body: []const u8, f: TicketFor) Error!bool {
+    var exts: [32]tlsresume.ticket.Extension = undefined;
+    const t = tlsresume.ticket.NewSessionTicket.decode(body, &exts) catch return error.TlsDecodeError;
+    var max_early: u32 = 0;
+    for (t.extensions) |e| if (e.ext_type == @backingInt(tls.ExtensionType.early_data)) {
+        if (e.data.len != 4) return error.TlsDecodeError;
+        max_early = mem.readInt(u32, e.data[0..4], .big);
+        if (max_early != early_data_unlimited) return error.QuicTicketEarlyData;
+    } else if (hello.known(e.ext_type)) return error.TlsIllegalParameter;
+    const cache = f.cache orelse return false;
+    const entry = f.entry orelse return false;
+    if (t.ticket_lifetime == 0 or t.ticket.len > session.max_ticket_len) return false;
+    cache.acquire();
+    defer cache.release();
+    if (entry.generation != f.generation) return false; // another connection's now
+    shared.keepTicket(entry, &t, f.now_ms);
+    _ = entry.setQuic(f.suite, max_early, f.protocol, f.parameters);
+    return true;
+}
+
+/// The error code for the CONNECTION_CLOSE frame (→ `QuicClient.errorCode`).
+fn codeOf(e: Error) u64 {
+    return switch (e) {
+        error.QuicDataAfterKeyChange, error.QuicPostHandshakeAuth, error.QuicTicketEarlyData => 0x0a,
+        else => 0x0100 + @as(u64, @backingInt(alertOf(e))),
+    };
+}
+
+/// Longer than a session keeps: 0-RTT is then not for its tickets (→ `ClientSession.setQuic`).
+const parameters_too_long: [session.max_transport_parameters_len + 1]u8 = @splat(0);
+
+/// Reads a server's tickets into the session cache after the `QuicClient` of the connection was
+/// given up: 3.4 KB for the rest of a connection's life in place of that object and its two
+/// buffers. It takes what the client would at `.connected`, with the same checks and the same
+/// errors, and holds no secret: the resumption secret is in the cache's entry since the handshake.
+///
+/// ```
+/// var tickets: tlsclient.quic.TicketReader = undefined;    // once `Result.handshake_done` was seen
+/// const reads = tickets.initInto(&c);
+/// c.deinit();
+/// if (reads) _ = tickets.feed(octets) catch { close with tickets.errorCode().? };
+/// ```
+///
+/// One difference: a NewSessionTicket longer than `max_message_len` is passed over, neither kept
+/// nor checked (the client refuses one longer than its `Buffers.in`). Such a message has a ticket
+/// over `session.max_ticket_len`, which is never kept, or more than 240 octets of extensions.
+///
+/// Lent until the reader is given up: the session cache, its entries and its lock.
+pub const TicketReader = struct {
+    cache: *session.SessionCache,
+    entry: *session.ClientSession,
+    generation: u64,
+    now_ms: i64,
+    suite: u16,
+    failed: ?Error,
+    /// Octets of the message in `in`.
+    have: u16,
+    /// Octets of a message too long to keep that are still to come.
+    pass: u32,
+    protocol_len: u8,
+    /// Null: longer than a session keeps.
+    parameters_len: ?u16,
+    protocol: [255]u8,
+    parameters: [session.max_transport_parameters_len]u8,
+    in: [max_message_len]u8,
+
+    /// The longest NewSessionTicket that is read: its header, a ticket of `session.max_ticket_len`
+    /// with a nonce of 255 octets, and 240 octets of extensions.
+    pub const max_message_len = 2560;
+
+    /// From a client that has said `Result.handshake_done` and has not failed; the client is not
+    /// changed and can be given up after this. What it has of a ticket that came in part goes
+    /// over. False, with nothing written: the client keeps no tickets (no session cache, or no
+    /// place in it for this session), is not that far, or has failed.
+    pub fn initInto(r: *TicketReader, c: *const QuicClient) bool {
+        if (c.state != .connected or c.failed != null) return false;
+        const cache = c.opts.session_cache orelse return false;
+        const entry = c.entry orelse return false;
+        r.* = .{
+            .cache = cache,
+            .entry = entry,
+            .generation = c.entry_generation,
+            .now_ms = c.now_ms,
+            .suite = @backingInt(c.suite.?),
+            .failed = null,
+            .have = 0,
+            .pass = 0,
+            .protocol_len = c.alpn_len,
+            .parameters_len = null,
+            .protocol = undefined,
+            .parameters = undefined,
+            .in = undefined,
         };
+        @memcpy(r.protocol[0..c.alpn_len], c.alpn_buf[0..c.alpn_len]);
+        const params = c.peerTransportParameters().?;
+        if (params.len <= r.parameters.len) {
+            @memcpy(r.parameters[0..params.len], params);
+            r.parameters_len = @intCast(params.len);
+        }
+        const part = c.buffers.in[c.kept..][0..c.msg_len];
+        if (part.len >= 4 and messageLen(part[0..4]) > r.in.len) {
+            r.pass = @intCast(messageLen(part[0..4]) - part.len);
+        } else {
+            @memcpy(r.in[0..part.len], part);
+            r.have = @intCast(part.len);
+        }
+        return true;
+    }
+
+    fn messageLen(head: *const [4]u8) usize {
+        return 4 + @as(usize, mem.readInt(u24, head[1..4], .big));
+    }
+
+    /// Octets of the CRYPTO stream of 1-RTT packets, in order, each once, cut anywhere. Returns
+    /// how many tickets went into the session cache. An error is final and comes again from every
+    /// later call; `errorCode` is what the connection is closed with.
+    pub fn feed(r: *TicketReader, data: []const u8) Error!u32 {
+        if (r.failed) |e| return e;
+        return r.read(data) catch |e| {
+            r.failed = e;
+            return e;
+        };
+    }
+
+    fn read(r: *TicketReader, data: []const u8) Error!u32 {
+        var rest = data;
+        var kept: u32 = 0;
+        while (rest.len != 0) {
+            if (r.pass != 0) {
+                const n = @min(r.pass, rest.len);
+                r.pass -= @intCast(n);
+                rest = rest[n..];
+                continue;
+            }
+            if (r.have == 0) switch (@as(tls.HandshakeType, @fromBackingInt(rest[0]))) {
+                .new_session_ticket => {},
+                .certificate_request => return error.QuicPostHandshakeAuth,
+                // KeyUpdate (RFC 9001 §6) is as unexpected as any other.
+                else => return error.TlsUnexpectedMessage,
+            };
+            if (r.have < 4) {
+                const n = @min(4 - r.have, rest.len);
+                @memcpy(r.in[r.have..][0..n], rest[0..n]);
+                r.have += @intCast(n);
+                rest = rest[n..];
+                if (r.have < 4) break;
+            }
+            const total = messageLen(r.in[0..4]);
+            if (total > r.in.len) {
+                r.pass = @intCast(total - 4);
+                r.have = 0;
+                continue;
+            }
+            const n = @min(total - r.have, rest.len);
+            @memcpy(r.in[r.have..][0..n], rest[0..n]);
+            r.have += @intCast(n);
+            rest = rest[n..];
+            if (r.have < total) break;
+            r.have = 0;
+            const stored = try takeTicket(r.in[4..total], .{
+                .cache = r.cache,
+                .entry = r.entry,
+                .generation = r.generation,
+                .now_ms = r.now_ms,
+                .suite = r.suite,
+                .protocol = r.protocol[0..r.protocol_len],
+                .parameters = if (r.parameters_len) |len| r.parameters[0..len] else &parameters_too_long,
+            });
+            if (stored) kept += 1;
+        }
+        return kept;
+    }
+
+    /// As `QuicClient.setTime`: the wall clock now, for the tickets fed after this.
+    pub fn setTime(r: *TicketReader, now: std.Io.Timestamp) void {
+        r.now_ms = std.math.cast(i64, @divFloor(now.nanoseconds, std.time.ns_per_ms)) orelse return;
+    }
+
+    /// As `QuicClient.errorCode`; null without an error.
+    pub fn errorCode(r: *const TicketReader) ?u64 {
+        return codeOf(r.failed orelse return null);
     }
 };
 

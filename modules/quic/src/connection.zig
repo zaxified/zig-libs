@@ -521,6 +521,8 @@ pub const Connection = struct {
     /// CRYPTO of Initial and Handshake packets, until the handshake is confirmed.
     first_crypto: ?*[2]CryptoStream = null,
     after_tls: handshake.AfterHandshake = .{},
+    /// A client with a session cache, from `confirmed` on: reads the tickets in place of `tls`.
+    ticket_reader: ?*handshake.Tickets = null,
     tickets: u32 = 0,
 
     path: Path,
@@ -889,6 +891,7 @@ pub const Connection = struct {
         c.datagram_out.deinit(c.gpa);
         c.datagram_in.deinit(c.gpa);
         c.releaseTls();
+        c.dropTickets();
         if (c.peer_params) |p| c.gpa.destroy(p);
         c.crypto.deinit(c.pool);
         c.dropFirstCrypto();
@@ -920,10 +923,16 @@ pub const Connection = struct {
         c.tls = null;
     }
 
+    fn dropTickets(c: *Connection) void {
+        if (c.ticket_reader) |t| c.gpa.destroy(t);
+        c.ticket_reader = null;
+    }
+
     /// The connection is over, and what its handshake would still need is not wanted for the three probe timeouts that it stays: of a
     /// server with a small certificate 17 KB. Not in the calls that end it, for TLS may be on the stack there. While somebody may
     /// still read what he is to sign (`signatureRequest`) it stays, until `deinit`.
     pub fn tlsOver(c: *Connection) void {
+        c.dropTickets();
         const t = c.tls orelse return;
         if (t.signatureRequest() == null) c.releaseTls();
     }
@@ -1219,7 +1228,11 @@ pub const Connection = struct {
         c.discard(.initial);
         c.discard(.handshake);
         c.dropFirstCrypto();
-        if (c.tls) |t| if (!t.wantsTickets()) c.releaseTls();
+        if (c.tls) |t| {
+            // A client that keeps tickets reads them with 3.4 KB from here on. Without the memory for that it keeps none.
+            c.ticket_reader = t.tickets(c.gpa) catch null;
+            c.releaseTls();
+        }
         if (c.side == .server) paths.handshakeOver(c);
     }
 
