@@ -400,8 +400,11 @@ pub const Info = struct {
     congestion_window: u64,
     /// Octets sent and neither acknowledged nor given up.
     bytes_in_flight: u64,
-    /// In octets; null while there is none, which is before the first congestion.
+    /// In octets; null while there is none, which is before the first congestion, and with BBR always.
     slow_start_threshold: ?u64,
+    /// Octets per second that the path was seen to deliver. Only BBR measures it: null with the other
+    /// controllers, and until something was acknowledged.
+    delivery_rate: ?u64 = null,
     /// The largest UDP payload sent on this path now (RFC 9000 §14).
     max_datagram: u16,
     /// The counters of the whole connection, all paths.
@@ -981,6 +984,9 @@ pub const Connection = struct {
         };
         paths.tick(c);
         if (c.isOver()) return;
+        // The idle timeout is never less than three probe timeouts of the path in use. When that path was
+        // just given up for a faster one, the timeout may be over already, and no later call is owed for it.
+        if (c.idleDeadline()) |t| if (t <= c.now) return c.over(.idle_timeout);
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
         mtu.settle(c, if (due.probes[2] != 0) c.recovery.probe_count else 0);
@@ -1671,6 +1677,7 @@ pub const Connection = struct {
             .congestion_window = p.congestion.window(),
             .bytes_in_flight = p.in_flight,
             .slow_start_threshold = if (threshold == congestion.no_threshold) null else threshold,
+            .delivery_rate = p.congestion.deliveryRate(),
             .max_datagram = c.max_datagram,
             .stats = c.stats,
         };

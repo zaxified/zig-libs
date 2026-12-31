@@ -1,12 +1,85 @@
-quic — provenance note
+quic — third-party attribution
+====================================================================
 
-No third-party source is ported or copied, and this file carries no condition.
+This module's own code is MIT (see the repository LICENSE). Two of its files
+additionally carry SECOND copyright holders, whose notices MIT requires be
+preserved in any copy or substantial portion. Redistributing this module, alone
+or as part of zig-libs, must keep this file with it.
 
-- ngtcp2 (MIT, https://github.com/ngtcp2/ngtcp2) is the reference for behaviour where the RFCs
-  leave a choice.
-- quinn-proto (MIT OR Apache-2.0, https://github.com/quinn-rs/quinn) is the model of the API shape.
-- quic-go (MIT, https://github.com/quic-go/quic-go) was run, through tools/quicgo-vectors, to
-  serialize the frames and transport parameters in src/quicgo_vectors.zig. The octets are its
-  output for values chosen here.
-- ngtcp2 was also run, through tools/ngtcp2-cubic, for the window curves in src/cubic_vectors.zig.
-  The numbers are its output for the links scripted here.
+This adds no condition beyond MIT's own: it is the same "preserve the notice"
+requirement that already applies to zig-libs' own code, owed to other authors.
+
+Everything else in the module is written from RFC 8999, 9000, 9001, 9002, 9221,
+9368, 9369, 9406 and 9438, with no third-party source ported or copied.
+
+## ngtcp2  (the BBR controller and its delivery rate samples)
+
+`src/congestion_bbr.zig` and `src/delivery_rate.zig` are a PORT of ngtcp2
+v1.27.0 (https://github.com/ngtcp2/ngtcp2), done so that the controller goes
+through ngtcp2's states with ngtcp2's window and pacing rate and the two can be
+held against each other (`tools/ngtcp2-bbr`, `src/bbr_vectors.zig`):
+
+- the model of BBR version 3 (draft-ietf-ccwg-bbr): constants, state machine
+  and arithmetic of `lib/ngtcp2_bbr.c`;
+- the delivery rate samples of `lib/ngtcp2_rst.c`;
+- the windowed maximum of `lib/ngtcp2_wf.c` (Kathleen Nichols' algorithm);
+- the generator of `lib/ngtcp2_pcg.c`, see the next section.
+
+The port is in Zig, with its own types, names and comments, and it differs
+where this module differs: the model is a separate allocation that a connection
+has only when it runs BBR, a packet's snapshot lies behind the table of sent
+packets, ECN marks reach the model without a recovery period, and the pacer is
+this module's. `src/congestion_bbr_link.zig`, the tests and `tools/ngtcp2-bbr`
+are written here.
+
+ngtcp2 is under the MIT license, reproduced here as its terms require:
+
+    Copyright (c) 2016 ngtcp2 contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining
+    a copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+    IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+    SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The files named above carry their own years in ngtcp2 (2019 `ngtcp2_rst.c`,
+2021 `ngtcp2_bbr.c`, 2025 `ngtcp2_pcg.c`, 2026 `ngtcp2_wf.c`), all "ngtcp2
+contributors".
+
+## PCG  (the generator for the waits between probes)
+
+`Pcg32` in `src/congestion_bbr.zig` is PCG32 (XSH RR 64/32) with one sequence,
+seeded and stepped as `lib/ngtcp2_pcg.c` does, so that a probe waits here as
+long as it waits there. ngtcp2 states that its generator is from PCG Random
+Number Generation for C (https://github.com/imneme/pcg-c,
+`include/pcg_variants.h`), which is offered under Apache-2.0 OR MIT. It is
+taken here under the MIT license, whose permission notice is the one above,
+with this copyright notice:
+
+    Copyright 2014-2019 Melissa O'Neill <oneill@pcg-random.org>,
+                        and the PCG Project contributors.
+
+## References and test data  (no condition)
+
+- ngtcp2 is also the reference for behaviour where the RFCs leave a choice.
+- quinn-proto (MIT OR Apache-2.0, https://github.com/quinn-rs/quinn) is the
+  model of the API shape.
+- quic-go (MIT, https://github.com/quic-go/quic-go) was run, through
+  tools/quicgo-vectors, to serialize the frames and transport parameters in
+  src/quicgo_vectors.zig. The octets are its output for values chosen here.
+- ngtcp2 was run, through tools/ngtcp2-cubic and tools/ngtcp2-bbr, for the
+  window curves in src/cubic_vectors.zig and the states, windows and rates in
+  src/bbr_vectors.zig. The numbers are its output for the links scripted here.

@@ -530,7 +530,7 @@ test "a Retry voids what was sent and starts window and round trip afresh" {
     _ = try s.send(.initial, .{});
     _ = try s.send(.application, .{ .zero_rtt = true });
     _ = try s.fire();
-    s.r.path().congestion.onCongestion(1200);
+    s.r.path().congestion.onCongestion(0, 1200);
     try s.r.retryReceived(s.now, &s.l);
     try check.invariants(&s.r, &s.l);
     try testing.expectEqual(@as(usize, 2), s.l.count(.dropped));
@@ -715,7 +715,7 @@ test "a path left keeps its round trip, window and packets; the new one has its 
     defer s.deinit();
     var kept: recovery_path.Path = undefined;
     s.r.path().rtt.update(s.now, 100 * ms, 0);
-    s.r.path().congestion.onCongestion(1200);
+    s.r.path().congestion.onCongestion(0, 1200);
     s.r.setMaxDatagram(s.now, 1400);
     try s.sendMany(.application, 3);
     s.r.leavePath(s.now, &kept);
@@ -1250,7 +1250,7 @@ test "CUBIC gets the times it needs: rounds, samples, rests" {
     try testing.expectEqual(@as(u32, 1), c.start.samples);
 
     // Congestion avoidance: an ACK that is about nothing in flight says nothing about the window.
-    s.r.path().congestion.onCongestion(1200);
+    s.r.path().congestion.onCongestion(0, 1200);
     while (s.r.mayTransmit(s.now) == .octets) _ = try s.send(.application, .{});
     s.now += 100 * ms;
     const newest = s.r.spaces[2].next - 1;

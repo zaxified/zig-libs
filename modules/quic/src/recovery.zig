@@ -29,6 +29,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const frame = @import("frame.zig");
 const congestion = @import("congestion.zig");
+const delivery_rate = @import("delivery_rate.zig");
 const sent_packets = @import("sent_packets.zig");
 const ack_tracker = @import("ack_tracker.zig");
 const recovery_path = @import("recovery_path.zig");
@@ -180,6 +181,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// The last reduction of `current`, while it can be taken back: made by loss in the application space
         /// alone, with no mark and no other reduction since.
         undo: ?Path.Undo = null,
+        /// With BBR: the model of each of the two paths, as entries of the tables number them. Got with a
+        /// path's first packet, used again by whatever path takes its place, freed by `deinit`.
+        models: [2]?*congestion.bbr.Model = @splat(null),
 
         const Self = @This();
         const Table = sent_packets.SentPackets(Record);
@@ -232,13 +236,37 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 .adapts = o.adapt_reordering,
             };
             r.at(.application).skips = .init(o.seed);
+            if (o.algorithm == .bbr) for (&r.spaces) |*s| {
+                s.sent.sampled = true;
+            };
             return r;
         }
 
         /// What is still in the tables goes unreported. `other` is the caller's to free.
         pub fn deinit(r: *Self, gpa: Allocator) void {
             for (&r.spaces) |*s| s.sent.deinit(gpa);
+            for (r.models) |maybe| if (maybe) |m| gpa.destroy(m);
             r.* = undefined;
+        }
+
+        /// A BBR path gets its model before its first packet leaves. The memory of a path that was
+        /// here before is used again, begun anew.
+        fn model(r: *Self, gpa: Allocator, now: Instant) error{OutOfMemory}!void {
+            const b = switch (r.current.congestion) {
+                .bbr => |*x| x,
+                else => return,
+            };
+            if (b.model != null) return;
+            const m = r.models[r.active] orelse try gpa.create(congestion.bbr.Model);
+            r.models[r.active] = m;
+            // When its probes come is nobody's secret, but it is not to be read off the skipped numbers
+            // either: another input than theirs, which are 8 octets.
+            var input: [9]u8 = undefined;
+            input[0] = r.active;
+            std.mem.writeInt(u64, input[1..], now, .little);
+            const key: [16]u8 = if (r.at(.application).skips) |k| k.key else @splat(0);
+            m.* = .init(now, b.window, r.current.max_datagram, std.crypto.auth.siphash.SipHash64(2, 4).toInt(&input, &key));
+            b.attach(m);
         }
 
         fn at(r: *Self, space: Space) *PacketSpace {
@@ -279,7 +307,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const p = r.path();
             r.pacer_wake = null;
             if (p.windowFull()) {
-                p.held_back = now;
+                p.windowHeldBack(now);
                 return .congested;
             }
             switch (p.pacer.check(now, p.max_datagram)) {
@@ -302,6 +330,20 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             s.held = true;
             s.last_eliciting = now;
             r.setTimer(now);
+        }
+
+        /// Nothing waits to be sent. A controller that measures the delivery rate has to know: what is
+        /// acknowledged from here on says how much there was to send, not how much the path carries,
+        /// unless window or pacer are what holds the sender now.
+        pub fn outOfData(r: *Self, now: Instant) void {
+            const p = r.path();
+            const m = switch (p.congestion) {
+                .bbr => |*b| b.model orelse return,
+                else => return,
+            };
+            if (p.windowFull()) return;
+            if (p.pacer.check(now, p.max_datagram) != .octets) return;
+            m.appLimited(p.in_flight);
         }
 
         /// The number of the next packet in this space. The same until `packetSent`.
@@ -334,7 +376,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// `handleTimeout`, the events of the connection), which may give memory back.
         pub fn reserve(r: *Self, gpa: Allocator, space: Space, count: usize) error{OutOfMemory}!void {
             if (r.at(space).discarded) return;
-            return r.at(space).sent.reserve(gpa, count);
+            try r.at(space).sent.reserve(gpa, count);
+            // The memory of the model that the first packet of a BBR path begins.
+            if (r.current.congestion == .bbr and r.models[r.active] == null) r.models[r.active] = try gpa.create(congestion.bbr.Model);
         }
 
         pub const Sent = struct {
@@ -365,7 +409,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const pn = try r.nextPacketNumber(space);
             if (p.number != pn) return error.WrongPacketNumber;
             const tracked = p.ack_eliciting or p.in_flight;
-            if (tracked) try s.sent.reserve(gpa, 1);
+            if (tracked) {
+                try s.sent.reserve(gpa, 1);
+                try r.model(gpa, now);
+            }
             if (pn != s.next) s.skips.?.commit();
             s.next = @as(u64, pn) + 1;
             if (p.acked != null) switch (space) {
@@ -382,7 +429,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             where.last_sent = now;
             where.in_flight += p.size;
             where.pacer.spend(now, p.size);
-            if (where.windowFull()) where.held_back = now;
+            if (where.windowFull()) where.windowHeldBack(now);
             s.sent.push(.{
                 .pn = pn,
                 .time_sent = now,
@@ -399,6 +446,14 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     .mtu_probe = p.mtu_probe,
                 },
             });
+            switch (where.congestion) {
+                .bbr => |*b| {
+                    s.sent.snapshot(s.sent.len - 1).* = b.sent(now, where.in_flight, p.size);
+                    // The first packet after a pause of a sender without data may change the rate.
+                    if (where.in_flight == p.size) where.repace(now);
+                },
+                else => {},
+            }
             if (p.ack_eliciting) {
                 s.eliciting += 1;
                 s.last_eliciting = now;
@@ -508,6 +563,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             growing_sent: Instant = 0,
             newest_sent: Instant = 0,
             any: bool = false,
+            /// With BBR: all of it, and the packet among it that was sent last.
+            delivered: u64 = 0,
+            newest: ?delivery_rate.Newest = null,
         };
 
         /// An ACK frame that `frame.parse` accepted. `ProtocolViolation`: it acknowledges a packet
@@ -562,6 +620,11 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                             }
                         }
                         marked += @intFromBool(e.flags.ect0);
+                        if (s.sent.sampled) {
+                            t.delivered += e.size;
+                            const n: delivery_rate.Newest = .{ .snapshot = s.sent.snapshot(i).*, .sent = e.time_sent };
+                            if (t.newest == null or n.after(&t.newest.?)) t.newest = n;
+                        }
                     }
                     if (newest == null or e.pn > newest.?.pn) newest = e.*;
                     eliciting = eliciting or e.flags.ack_eliciting;
@@ -663,6 +726,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     .smoothed_rtt = p.rtt.smoothed,
                     .idle = p.in_flight == 0,
                     .max_datagram = p.max_datagram,
+                    .delivered = t.delivered,
+                    .newest = t.newest,
+                    .in_flight = p.in_flight,
+                    .min_rtt = if (p.rtt.first_sample == null) std.math.maxInt(u64) else p.rtt.min,
                 });
                 p.repace(now);
             }
@@ -709,7 +776,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             if (!congested) return;
             // A mark cannot prove wrong: whatever reduction is in force on this path stays.
             if (p == &r.current) r.undo = null;
-            _ = p.congestionEvent(now, n.time_sent);
+            p.markEvent(now, n.time_sent);
         }
 
         /// RFC 9002 §6.1 and appendix A.10, B.8. Returns for each path whether the loss amounts to
@@ -719,7 +786,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const largest = s.largest_acked orelse return .{ false, false };
             s.loss_time = null;
 
-            const Run = struct { newest: ?Instant = null, first: ?Instant = null, longest: u64 = 0, lowest: u64 = 0, count: u32 = 0 };
+            const Run = struct { newest: ?Instant = null, first: ?Instant = null, longest: u64 = 0, lowest: u64 = 0, count: u32 = 0, begun: bool = false };
             var runs: [2]Run = @splat(.{});
             const both = r.pair();
             var delays: [2]u64 = undefined;
@@ -746,6 +813,18 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 const p = both[e.flags.path].?;
                 // A lost MTU probe was too large, or unlucky (RFC 9000 §14.4).
                 if (e.flags.in_flight and !e.flags.mtu_probe) {
+                    switch (p.congestion) {
+                        .bbr => |*b| {
+                            // A recovery period will begin: what it may have to give back is kept before
+                            // its first loss changes it.
+                            if (!run.begun and !p.inRecovery(e.time_sent)) {
+                                run.begun = true;
+                                b.lossBegins();
+                            }
+                            b.onPacketLost(now, s.sent.snapshot(i), e.size);
+                        },
+                        else => {},
+                    }
                     run.newest = @max(e.time_sent, run.newest orelse 0);
                     if (run.count == 0) run.lowest = e.pn;
                     run.count += 1;

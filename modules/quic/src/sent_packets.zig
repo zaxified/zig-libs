@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The packets of one packet number space that were sent and neither acknowledged nor lost yet
-//! (RFC 9002 appendix A.1), 32 octets each.
+//! (RFC 9002 appendix A.1), 32 octets each, and 72 for a controller that samples the delivery rate
+//! (`sampled`): the snapshot of such a packet lies behind the entries, in the same piece of memory.
 //!
 //! A ring in ascending order of packet number that holds only what counts: a number that was
 //! skipped, or a packet with nothing but an ACK, takes no place. So the memory follows the packets
@@ -11,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Instant = @import("types.zig").Instant;
+const delivery_rate = @import("delivery_rate.zig");
 
 pub const Flags = packed struct(u16) {
     /// Acknowledged, lost or dropped: only its place is left.
@@ -37,10 +39,17 @@ pub fn SentPackets(comptime Record: type) type {
     return struct {
         /// Capacity is a power of two, or zero.
         ring: []Entry = &.{},
-        head: usize = 0,
         len: usize = 0,
+        head: u32 = 0,
+        /// Every entry has a `Snapshot` beside it, in the same block of memory behind the entries:
+        /// 72 octets a packet. For a controller that measures the delivery rate; set before the
+        /// first `reserve` and never changed.
+        sampled: bool = false,
 
         const Self = @This();
+        const Snapshot = delivery_rate.Snapshot;
+        /// What `head` can count.
+        const max_capacity = 1 << 31;
 
         pub const Entry = struct {
             pn: u62,
@@ -54,15 +63,26 @@ pub fn SentPackets(comptime Record: type) type {
 
         comptime {
             if (@sizeOf(Entry) > 32) @compileError("the entry has outgrown 32 octets");
+            if (@alignOf(Snapshot) > @alignOf(Entry)) @compileError("a snapshot does not fit behind the entries");
         }
 
         pub const empty: Self = .{};
         /// The smallest ring, 256 octets. A shrinking ring stops here: an idle connection keeps it.
         pub const min_capacity = 8;
 
+        /// `sampled` stays.
         pub fn deinit(s: *Self, gpa: Allocator) void {
-            gpa.free(s.ring);
-            s.* = .empty;
+            gpa.free(s.block());
+            s.* = .{ .sampled = s.sampled };
+        }
+
+        fn each(s: *const Self) usize {
+            return if (s.sampled) @sizeOf(Entry) + @sizeOf(Snapshot) else @sizeOf(Entry);
+        }
+
+        /// The one allocation: the entries, and behind them the snapshots if there are any.
+        fn block(s: *const Self) []align(@alignOf(Entry)) u8 {
+            return @as([*]align(@alignOf(Entry)) u8, @ptrCast(s.ring.ptr))[0 .. s.ring.len * s.each()];
         }
 
         /// Entry `i` counted from the oldest; `i < len`.
@@ -71,14 +91,23 @@ pub fn SentPackets(comptime Record: type) type {
             return &s.ring[(s.head +% i) & (s.ring.len - 1)];
         }
 
+        /// The snapshot of entry `i`; only with `sampled`.
+        pub fn snapshot(s: *const Self, i: usize) *Snapshot {
+            std.debug.assert(s.sampled and i < s.len);
+            const all: [*]Snapshot = @ptrCast(@alignCast(s.ring.ptr + s.ring.len));
+            return &all[(s.head +% i) & (s.ring.len - 1)];
+        }
+
         /// Makes room for `count` more.
         pub fn reserve(s: *Self, gpa: Allocator, count: usize) error{OutOfMemory}!void {
             const want = s.len +| count;
             if (want <= s.ring.len) return;
+            if (want > max_capacity) return error.OutOfMemory;
             try s.resize(gpa, std.math.ceilPowerOfTwo(usize, @max(min_capacity, want)) catch return error.OutOfMemory);
         }
 
-        /// Appends an entry whose number is higher than all others. `reserve` came first.
+        /// Appends an entry whose number is higher than all others. `reserve` came first. With
+        /// `sampled`, its snapshot is the caller's to fill.
         pub fn push(s: *Self, e: Entry) void {
             std.debug.assert(s.len < s.ring.len);
             std.debug.assert(s.len == 0 or s.at(s.len - 1).pn < e.pn);
@@ -89,7 +118,7 @@ pub fn SentPackets(comptime Record: type) type {
         /// Takes settled entries off the front.
         pub fn popSettled(s: *Self) void {
             while (s.len > 0 and s.at(0).flags.settled) {
-                s.head = (s.head + 1) & (s.ring.len - 1);
+                s.head = @intCast((s.head +% @as(usize, 1)) & (s.ring.len - 1));
                 s.len -= 1;
             }
         }
@@ -103,9 +132,14 @@ pub fn SentPackets(comptime Record: type) type {
         }
 
         fn resize(s: *Self, gpa: Allocator, capacity: usize) error{OutOfMemory}!void {
-            const ring = try gpa.alloc(Entry, capacity);
+            const memory = try gpa.alignedAlloc(u8, .of(Entry), capacity * s.each());
+            const ring: []Entry = @as([*]Entry, @ptrCast(memory.ptr))[0..capacity];
             for (0..s.len) |i| ring[i] = s.at(i).*;
-            gpa.free(s.ring);
+            if (s.sampled) {
+                const snapshots: [*]Snapshot = @ptrCast(@alignCast(ring.ptr + capacity));
+                for (0..s.len) |i| snapshots[i] = s.snapshot(i).*;
+            }
+            gpa.free(s.block());
             s.ring = ring;
             s.head = 0;
         }

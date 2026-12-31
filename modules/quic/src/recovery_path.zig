@@ -169,6 +169,7 @@ pub const Path = struct {
     }
 
     pub fn repace(p: *Path, now: Instant) void {
+        if (p.congestion.pacingRate()) |rate| return p.pacer.setRate(now, rate, p.max_datagram);
         p.pacer.update(now, p.congestion.window(), p.rtt.smoothed, p.congestion.inSlowStart(), p.max_datagram);
     }
 
@@ -178,11 +179,21 @@ pub const Path = struct {
         return p.in_flight > 0 and p.in_flight +| p.max_datagram > p.congestion.window();
     }
 
+    /// The window held a packet back, or the one that just left filled it.
+    pub fn windowHeldBack(p: *Path, now: Instant) void {
+        p.held_back = now;
+        switch (p.congestion) {
+            .bbr => |*b| if (b.model) |m| m.windowLimited(),
+            else => {},
+        }
+    }
+
     /// The pacer held a packet back. A paced sender is not application limited if it would have
     /// filled the window (RFC 9002 §7.8), but what it still has is not known here. So the pause
     /// counts only with the window nearly in use: half of it in slow start, within one burst of the
     /// pacer after it. Otherwise one refusal per burst lets the window of an application that sends
-    /// in bursts grow without end.
+    /// in bursts grow without end. BBR does not go by this: it is paced below its window all the
+    /// time, and hears of the window alone (`windowHeldBack`).
     pub fn pacerHeldBack(p: *Path, now: Instant) void {
         const window = p.congestion.window();
         const nearly = if (p.congestion.inSlowStart())
@@ -193,6 +204,13 @@ pub const Path = struct {
     }
 
     pub fn inRecovery(p: *const Path, sent: Instant) bool {
+        // BBR's period lasts until the model heard of an acknowledged packet that was sent in it.
+        // Losses are found before the model hears of the frame's acknowledgements, so a packet sent
+        // in the period and given up by the frame that ends it is still of that period.
+        switch (p.congestion) {
+            .bbr => |*b| if (b.inLossRecovery()) return true,
+            else => {},
+        }
         const start = p.recovery_start orelse return false;
         return sent <= start;
     }
@@ -208,8 +226,18 @@ pub const Path = struct {
     pub fn congestionEvent(p: *Path, now: Instant, sent: Instant) bool {
         if (p.inRecovery(sent)) return false;
         p.recovery_start = now;
-        p.congestion.onCongestion(p.max_datagram);
+        p.congestion.onCongestion(now, p.max_datagram);
         return true;
+    }
+
+    /// A CE mark on a packet sent at `sent`. With BBR it begins no recovery period: the mark lowers
+    /// what may be in flight, once per round trip, and loss is counted apart from it. That happens
+    /// when the controller hears what else the frame acknowledged.
+    pub fn markEvent(p: *Path, now: Instant, sent: Instant) void {
+        switch (p.congestion) {
+            .bbr => |*b| b.onMark(sent),
+            else => _ = p.congestionEvent(now, sent),
+        }
     }
 
     /// As `congestionEvent`, for `count` packets given up as lost, the newest of them sent at `sent` and
@@ -222,7 +250,7 @@ pub const Path = struct {
         }
         undo.* = .{ .saved = p.congestion.save(), .recovery_start = p.recovery_start, .first = first, .lost = count };
         p.recovery_start = now;
-        p.congestion.onCongestion(p.max_datagram);
+        p.congestion.onCongestion(now, p.max_datagram);
         return true;
     }
 
@@ -272,7 +300,7 @@ pub const Path = struct {
             // from the reduction on.
             if (u.saved.epoch != null and u.saved.paused == null) u.saved.paused = p.recovery_start;
         }
-        p.congestion.onPersistentCongestion(p.max_datagram);
+        p.congestion.onPersistentCongestion(p.max_datagram, p.in_flight);
         p.recovery_start = null;
         // §5.2: the path is another one now.
         p.rtt.min = p.rtt.latest;
