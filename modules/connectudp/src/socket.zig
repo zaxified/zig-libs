@@ -36,6 +36,49 @@ pub const Received = union(enum) {
     failed,
 };
 
+/// `ip` and `port` as the system takes them, in `to`; how many octets of it count.
+fn address(ip: netaddr.Ip, port: u16, to: *linux.sockaddr.in6) linux.socklen_t {
+    switch (ip) {
+        .v4 => |q| {
+            const in: *linux.sockaddr.in = @ptrCast(to);
+            in.* = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.bytesToValue(u32, &q) };
+            return @sizeOf(linux.sockaddr.in);
+        },
+        .v6 => |b| {
+            to.* = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = b, .scope_id = 0 };
+            return @sizeOf(linux.sockaddr.in6);
+        },
+    }
+}
+
+fn descriptor(rc: usize) OpenError!linux.fd_t {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .AFNOSUPPORT, .PROTONOSUPPORT => error.Unroutable,
+        .MFILE, .NFILE, .NOBUFS, .NOMEM => error.SystemResources,
+        else => error.Unexpected,
+    };
+}
+
+/// True when `ip` is an address of this host: one the system lets a socket have as its own, which is how it is
+/// asked. All of 127.0.0.0/8 is, and every address of every interface, the second of an interface too. Where the
+/// system lets a socket have any address at all (`ip_nonlocal_bind`), every address is.
+pub fn isOwn(ip: netaddr.Ip) OpenError!bool {
+    const fd = try descriptor(linux.socket(if (ip == .v6) linux.AF.INET6 else linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, linux.IPPROTO.UDP));
+    defer _ = linux.close(fd);
+    var as: linux.sockaddr.in6 = undefined;
+    const len = address(ip, 0, &as);
+    // Whatever else the system says is no proof that the address is somebody else's.
+    return linux.errno(linux.bind(fd, @ptrCast(&as), len)) != .ADDRNOTAVAIL;
+}
+
+/// Milliseconds of a clock that only goes forward.
+pub fn nowMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
+
 pub const Socket = struct {
     fd: linux.fd_t,
     waker: linux.fd_t,
@@ -51,17 +94,9 @@ pub const Socket = struct {
         else
             linux.setsockopt(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, std.mem.asBytes(&how), @sizeOf(u32));
         if (linux.errno(set) != .SUCCESS) return error.Unexpected;
-        const rc = switch (ip) {
-            .v4 => |q| connect: {
-                const to: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.bytesToValue(u32, &q) };
-                break :connect linux.connect(fd, @ptrCast(&to), @sizeOf(linux.sockaddr.in));
-            },
-            .v6 => |b| connect: {
-                const to: linux.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = b, .scope_id = 0 };
-                break :connect linux.connect(fd, @ptrCast(&to), @sizeOf(linux.sockaddr.in6));
-            },
-        };
-        switch (linux.errno(rc)) {
+        var to: linux.sockaddr.in6 = undefined;
+        const len = address(ip, port, &to);
+        switch (linux.errno(linux.connect(fd, @ptrCast(&to), len))) {
             .SUCCESS => {},
             .NETUNREACH, .HOSTUNREACH, .ADDRNOTAVAIL, .AFNOSUPPORT, .ACCES, .PERM, .INVAL => return error.Unroutable,
             .NOBUFS, .NOMEM, .AGAIN => return error.SystemResources,
@@ -69,15 +104,6 @@ pub const Socket = struct {
         }
         const waker = try descriptor(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
         return .{ .fd = fd, .waker = waker };
-    }
-
-    fn descriptor(rc: usize) OpenError!linux.fd_t {
-        return switch (linux.errno(rc)) {
-            .SUCCESS => @intCast(rc),
-            .AFNOSUPPORT, .PROTONOSUPPORT => error.Unroutable,
-            .MFILE, .NFILE, .NOBUFS, .NOMEM => error.SystemResources,
-            else => error.Unexpected,
-        };
     }
 
     pub fn close(s: *const Socket) void {
@@ -149,7 +175,11 @@ pub const Socket = struct {
             switch (linux.errno(rc)) {
                 .SUCCESS => return if (rc > buf.len) .too_long else .{ .payload = buf[0..rc] },
                 .INTR => continue,
-                .AGAIN => return .none,
+                // A router said that a datagram sent earlier was too long for the path (the kernel now knows the
+                // path's MTU and refuses the next such one in `send`): that one is lost, the socket is not.
+                .MSGSIZE => continue,
+                // No memory for it right now: the datagram stays, or is the system's to drop.
+                .AGAIN, .NOBUFS, .NOMEM => return .none,
                 else => return .failed,
             }
         }
@@ -259,6 +289,34 @@ test "a datagram over the MTU of the path is dropped, not fragmented, and the so
     try testing.expectEqual(Sent.dropped, s.send(big));
     try testing.expectEqual(Sent.sent, s.send(big[0..65507]));
     try testing.expectEqual(Sent.sent, s.send("small"));
+}
+
+test "an address is this host's own when a socket may have it: the loopback's whole range, and not a stranger's" {
+    try testing.expect(try isOwn(loopback));
+    // No interface has this one, and the source of what goes there is 127.0.0.1: it is the host's all the same.
+    try testing.expect(try isOwn(.{ .v4 = .{ 127, 0, 0, 2 } }));
+    try testing.expect(try isOwn(.{ .v4 = .{ 127, 255, 255, 254 } }));
+    // TEST-NET-1 and the documentation prefix of IPv6 are nobody's.
+    try testing.expect(!try isOwn(.{ .v4 = .{ 192, 0, 2, 1 } }));
+    try testing.expect(!try isOwn(.{ .v4 = .{ 8, 8, 8, 8 } }));
+    const one: netaddr.Ip = .{ .v6 = @as([15]u8, @splat(0)) ++ [_]u8{1} };
+    const documentation: netaddr.Ip = .{ .v6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ [_]u8{1} };
+    // A host without IPv6 has no socket of that family to ask with.
+    const own6 = isOwn(one) catch |err| switch (err) {
+        error.Unroutable => return,
+        else => return err,
+    };
+    // With IPv6 switched off on the loopback the system knows the family and has no ::1.
+    if (own6) try testing.expect(!try isOwn(documentation));
+}
+
+test "the clock goes forward, in milliseconds" {
+    const a = nowMs();
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    const b = nowMs();
+    try testing.expect(b >= a + 30);
+    try testing.expect(b < a + 5_000);
 }
 
 test "IPv6: a socket to the loopback reaches it" {

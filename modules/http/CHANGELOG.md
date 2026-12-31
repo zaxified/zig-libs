@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED** (`Server`): `Upgraded.setWriteTimeout(ms)`. `Request.upgraded` lifts every timeout of
+  the connection, the write stall too, so a handler that writes to a client that stopped reading waited for as long
+  as the client kept the connection. A handler whose protocol has no liveness of its own (a tunnel that only
+  carries) now sets the bound itself: a write the client takes nothing of for `ms` fails and the socket is shut
+  down, as before the upgrade. 0 is how an upgraded connection begins. HTTP/1.1 only: after an extended CONNECT it
+  does nothing, since the stream is on a connection that keeps its own timeouts. Nothing that exists changes.
+
 - **2026-12-31** — **ADDED** (`mux`): `Gate.waitUntil(seen, deadline)`, `Gate.wait` that ends with `error.Timeout`
   at a deadline of the awake clock, and `Gate.deadlineIn(ms)`, which makes one. On both paths of a gate (a futex, and
   a condition of an `Io`). For a session whose handler waits a bounded time for something its owner brings: `http3`

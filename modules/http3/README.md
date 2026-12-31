@@ -504,8 +504,9 @@ a session. The rules a transport follows are at the head of [`src/transport.zig`
 
 ## Not provided
 
-Server push, WebTransport and CONNECT-UDP (the datagrams and capsules they are built on are there), several addresses for one `Server` (use
-several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
+Server push and WebTransport (the datagrams and capsules the second is built on are there), several addresses for one `Server` (use
+several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md). CONNECT-UDP (RFC 9298) is the module
+[`connectudp`](../connectudp/README.md), on this module's datagrams and capsules.
 
 ## Verification
 

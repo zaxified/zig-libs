@@ -261,6 +261,24 @@ fn anyFrame(tape: *Tape) !void {
             hit("a datagram of another Context ID");
         }
     }
+    // The first octets alone say the same as the whole.
+    const first = d[0..@min(len, frame.max_prefix_len)];
+    try testing.expectEqual(if (got == .udp) frame.Kind.udp else frame.Kind.other, frame.kind(first, len));
+    // As the beginning of a longer datagram, of a length around the limit: only the length tells the two kinds of
+    // Context ID 0 apart, and it is the payload's length that counts.
+    if (len >= frame.max_prefix_len) {
+        const whole: u64 = 65520 + @as(u64, tape.below(32));
+        const kind = frame.kind(first, whole);
+        if (got != .udp) {
+            try testing.expectEqual(frame.Kind.other, kind);
+        } else if (whole - id_len > 65527) {
+            try testing.expectEqual(frame.Kind.too_long, kind);
+            hit("the beginning of a datagram longer than UDP has");
+        } else {
+            try testing.expectEqual(frame.Kind.udp, kind);
+            hit("the beginning of a long datagram of UDP");
+        }
+    }
     // What `wrap` makes is read as the payload it was given.
     var out: [buf.len + frame.prefix_len]u8 = undefined;
     try testing.expectEqualSlices(u8, d, frame.unwrap(try frame.wrap(&out, d)).udp);

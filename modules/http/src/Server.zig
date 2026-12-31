@@ -3894,6 +3894,22 @@ pub const Upgraded = struct {
         c.stream.shutdown(c.server.io, .both) catch {};
     }
 
+    /// From now on a write of which the client takes nothing for `ms` fails
+    /// (`error.WriteFailed`), and the socket is shut down with it, so a read
+    /// blocked in another task returns too. 0 is how an upgraded connection
+    /// begins: a write waits for as long as the client lets it. For a tunnel
+    /// whose handler has a task that writes and no other way to notice a
+    /// client that stopped reading. Call it before that task exists.
+    ///
+    /// Does nothing after an extended CONNECT (the stream has the bound of
+    /// its connection), when served socket-free, and on a server whose
+    /// options name no timeout at all (it runs no clock).
+    pub fn setWriteTimeout(u: Upgraded, ms: u32) void {
+        if (u.sink != null) return;
+        const c = u.control orelse return;
+        if (c.tw) |w| w.timeout_ms = ms;
+    }
+
     /// The handler says that one task reads while another writes. Call it
     /// before the second task exists; what was written so far is flushed.
     ///
@@ -16563,6 +16579,65 @@ test "integration: an upgraded connection is exempt from the write stall timeout
         total += n;
     }
     try testing.expect(total > 8 * 1024 * 1024);
+}
+
+const UpStall = struct {
+    failed: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const state: *UpStall = @ptrCast(@alignCast(req.context.?));
+        defer state.done.store(true, .release);
+        try rw.upgrade("foo");
+        const conn = req.upgraded(rw) orelse return error.UpgradeLost;
+        conn.setWriteTimeout(150);
+        // More than the two socket buffers of a loopback connection take.
+        const chunk: [64 * 1024]u8 = @splat('w');
+        for (0..512) |_| conn.writer.writeAll(&chunk) catch {
+            state.failed.store(true, .release);
+            return;
+        };
+    }
+};
+
+test "integration: an upgraded connection has a write stall timeout once its handler sets one" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var state: UpStall = .{};
+    // The server's own bound is far away: the one that ends the write is the handler's.
+    var server = init(io, testing.allocator, .{ .handler = UpStall.handler, .context = &state, .read_timeout_ms = 20_000, .write_timeout_ms = 60_000 });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer stream.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [256]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    try sw.interface.writeAll("GET /u HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
+    try sw.interface.flush();
+    // Nothing is read: the handler's write stands, and is given up.
+    var waited_ms: u32 = 0;
+    while (!state.done.load(.acquire)) : (waited_ms += 10) {
+        if (waited_ms > 10_000) return error.WriteNeverGivenUp;
+        try sleepMs(io, 10);
+    }
+    try testing.expect(state.failed.load(.acquire));
+    // What the buffers held is still there to read, and then the connection has ended: less than was to come.
+    var total: usize = 0;
+    var sink_buf: [64 * 1024]u8 = undefined;
+    var sink: Writer = .fixed(&sink_buf);
+    while (true) {
+        sink.end = 0;
+        const n = sr.interface.stream(&sink, .limited(sink_buf.len)) catch break;
+        total += n;
+    }
+    try testing.expect(total < 512 * 64 * 1024);
 }
 
 // ── a response that lost something, and what it keeps (mutation 2026-12-28) ──

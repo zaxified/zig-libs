@@ -26,7 +26,7 @@ const App = struct {
         const app: *App = @ptrCast(@alignCast(req.context.?));
         // A real proxy checks who asks here (`Proxy-Authorization`), before the target is looked at.
         return app.proxy.serve(req, rw, .{
-            .policy = if (app.trust_loopback.load(.acquire)) .{ .allow = loopbackOnly } else null,
+            .policy = if (app.trust_loopback.load(.acquire)) .{ .allow = loopbackOnly, .own_host = true } else null,
         });
     }
 

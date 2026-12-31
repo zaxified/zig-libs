@@ -5,6 +5,22 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — The answers to the first review, before the first merge. **Proxy:** `Options.stall_ms` (10 s):
+  over HTTP/1.1 a client that takes nothing of a capsule for that long loses its tunnel (it held it for as long as
+  it kept its connection), counted in the new `Stats.ended_stalled`; the system's lookup no longer waits for ever
+  on a name with more addresses than its queue holds (the queue is emptied while the lookup runs, which needs an
+  `Io` with concurrency); a router's "fragmentation needed" no longer ends a tunnel; the idle time runs from the
+  last payload that passed, so datagrams that are all dropped no longer keep a tunnel; `Policy.own_host` (false):
+  an address the host has itself is refused whatever the policy allows, with 403; 168.63.129.16 is not public; a
+  request with `Content-Length`, `Content-Type` or `Transfer-Encoding` is answered 400; a DATAGRAM capsule longer
+  than the buffer is judged by its Context ID (`frame.kind`): a UDP payload over 65527 octets resets the stream at
+  65528 exactly, and a long capsule of another Context ID is skipped where it used to reset; a stream the proxy
+  cut itself is no longer reported as `Truncated`; `Options.name` has to begin with a letter or `*`.
+  **Client:** a 101 is taken only with `Upgrade: connect-udp` and `upgrade` in `Connection`, and no answer that
+  says it has content (`error.MalformedResponse`); a capsule too long for the buffer is `BufferTooSmall` only when
+  it is a UDP payload, `Malformed` when that payload is longer than UDP has, and skipped otherwise; `send` in a
+  tunnel of QUIC datagrams no longer puts 64 KiB on the caller's stack for a payload of usual size.
+
 - **2026-12-31** — New module: CONNECT-UDP (RFC 9298), a UDP tunnel through an HTTP server. `Proxy.serve` is one
   call from a handler of `http.Server` (HTTP/1.1) or `http3.Server`: it reads the target out of the request by a URI
   Template, resolves a name before the answer, asks a policy about each address (the default lets a tunnel go to the

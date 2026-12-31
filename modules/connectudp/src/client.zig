@@ -32,6 +32,9 @@ pub const ConnectError = http.Client.Error || error{
     /// The template has no origin (`Template.parsePath`): there is nobody to ask.
     InvalidTemplate,
     /// The proxy did not accept: any answer but a 101 or a 2xx that opens the tunnel. A redirect is not followed.
+    /// An answer with such a status that is no tunnel by the rules is `error.MalformedResponse`: a 101 that
+    /// does not switch to "connect-udp" (RFC 9298 section 3.3), or one that says it has content (RFC 9297
+    /// section 3.2).
     UnexpectedStatus,
 };
 
@@ -78,15 +81,11 @@ pub const Tunnel = struct {
     pub fn send(t: *Tunnel, payload: []const u8) SendError!void {
         if (payload.len > frame.max_payload) return error.TooLarge;
         if (t.datagrams) |d| {
-            var buf: [frame.prefix_len + frame.max_payload]u8 = undefined;
-            const datagram = frame.wrap(&buf, payload) catch unreachable; // it fits, and is not too long
-            return d.send(datagram) catch |err| switch (err) {
-                // The proxy's SETTINGS were there before the request could be sent.
-                error.Unsupported, error.Closed => error.Closed,
-                error.TooLarge => error.TooLarge,
-                error.QueueFull => error.QueueFull,
-                error.OutOfMemory => error.OutOfMemory,
-            };
+            // What a path usually carries goes through a buffer on the stack of whoever sends; the rare longer
+            // one through a function of its own, so that its buffer of 64 KiB is nobody else's.
+            if (payload.len > usual_payload) return sendLong(d, payload);
+            var buf: [frame.prefix_len + usual_payload]u8 = undefined;
+            return sendDatagram(d, frame.wrap(&buf, payload) catch unreachable); // it fits, and is not too long
         }
         const w = t.up.writer();
         var header: [capsule.max_header_len]u8 = undefined;
@@ -94,6 +93,23 @@ pub const Tunnel = struct {
         try w.writeByte(0); // Context ID 0
         try w.writeAll(payload);
         t.up.flush() catch return error.WriteFailed;
+    }
+
+    const usual_payload = 1500;
+
+    noinline fn sendLong(d: http3.Datagrams, payload: []const u8) SendError!void {
+        var buf: [frame.prefix_len + frame.max_payload]u8 = undefined;
+        return sendDatagram(d, frame.wrap(&buf, payload) catch unreachable);
+    }
+
+    fn sendDatagram(d: http3.Datagrams, datagram: []const u8) SendError!void {
+        return d.send(datagram) catch |err| switch (err) {
+            // The proxy's SETTINGS were there before the request could be sent.
+            error.Unsupported, error.Closed => error.Closed,
+            error.TooLarge => error.TooLarge,
+            error.QueueFull => error.QueueFull,
+            error.OutOfMemory => error.OutOfMemory,
+        };
     }
 
     /// The next UDP payload from the target, in `buf`; waits for one. Null: the proxy ended the tunnel (the target
@@ -124,8 +140,24 @@ pub const Tunnel = struct {
         while (true) {
             const h = (capsule.next(r) catch |err| return failure(err)) orelse return null;
             if (h.type != capsule.datagram or h.len > buf.len) {
-                capsule.skip(r, h.len) catch |err| return failure(err);
-                if (h.type == capsule.datagram) return error.BufferTooSmall;
+                // A datagram that does not fit is told by its first octets: a UDP payload the buffer is too
+                // small for, one longer than UDP has (RFC 9298 section 5), or one of another Context ID, which
+                // is dropped like a capsule of another type.
+                var rest = h.len;
+                var what: frame.Kind = .other;
+                if (h.type == capsule.datagram) {
+                    var first: [frame.max_prefix_len]u8 = undefined;
+                    const n: usize = @intCast(@min(h.len, first.len));
+                    r.readSliceAll(first[0..n]) catch |err| return switch (err) {
+                        error.EndOfStream => error.Malformed,
+                        error.ReadFailed => error.ReadFailed,
+                    };
+                    what = frame.kind(first[0..n], h.len);
+                    if (what == .too_long) return error.Malformed;
+                    rest -= @intCast(n);
+                }
+                capsule.skip(r, rest) catch |err| return failure(err);
+                if (what == .udp) return error.BufferTooSmall;
                 continue;
             }
             const value = buf[0..@intCast(h.len)];
@@ -181,6 +213,17 @@ pub fn connect(client: *http.Client, template: target.Template, to: target.Targe
     const up = res.upgraded() orelse return error.UnexpectedStatus;
     // RFC 9297 section 3.2: these three never open a tunnel of capsules.
     if (res.status == 204 or res.status == 205 or res.status == 206) return error.UnexpectedStatus;
+    // The same section: nor does an answer that says it has content.
+    for ([_][]const u8{ "content-length", "content-type", "transfer-encoding" }) |field| {
+        if (res.header(field) != null) return error.MalformedResponse;
+    }
+    // RFC 9298 section 3.3: a 101 switches to this protocol and to no other, or the attempt has failed.
+    if (res.status == 101) {
+        const upgrade = res.header("upgrade") orelse return error.MalformedResponse;
+        const connection = res.header("connection") orelse return error.MalformedResponse;
+        if (!std.ascii.eqlIgnoreCase(upgrade, token)) return error.MalformedResponse;
+        if (!http.h1.tokenListContains(connection, "upgrade")) return error.MalformedResponse;
+    }
     const d: ?http3.Datagrams = if (options.http3) |h| h.datagrams(&res) else null;
     // A handle that can send nothing: the proxy takes no QUIC datagrams.
     const usable = if (d) |handle| handle.maxSize() != null else false;

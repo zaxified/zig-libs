@@ -495,7 +495,8 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   reverse proxy relays the token and answers CONNECT 501. RFC 9112 §3.2.3/§3.2.4 forms Go dispatches anyway
   (`GET x:443`, `PURGE *`, `CONNECT *` …) are refused.
 - *Upgrade and tunnels:* `ResponseWriter.upgrade`; `Request.upgraded` (Go `Hijack`: the connection's
-  reader/writer after a 101 or a 2xx to CONNECT, HTTP timeouts lifted).
+  reader/writer after a 101 or a 2xx to CONNECT, HTTP timeouts lifted; `Upgraded.setWriteTimeout` puts the
+  write stall bound back for a handler whose protocol has no liveness of its own).
 - *Lazy `100 Continue` on h1:* sent by `Request.reader` on the first body read (Go's `expectContinueReader`; RFC
   9110 §10.1.1 allows either); a handler that answers without reading never sends it, and the response closes
   the connection.

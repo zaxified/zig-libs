@@ -36,6 +36,24 @@ pub fn unwrap(datagram: []const u8) Unwrapped {
     return .{ .udp = payload };
 }
 
+/// What a datagram is that is not read whole (a capsule longer than a buffer).
+pub const Kind = enum {
+    /// A UDP payload.
+    udp,
+    /// A UDP payload longer than UDP has: the stream is aborted, as for `Unwrapped.too_long`.
+    too_long,
+    /// Of another Context ID, or without a whole one: dropped.
+    other,
+};
+
+/// `first` is the beginning of the datagram, `max_prefix_len` octets of it or all it has; `len` is the length of
+/// the whole.
+pub fn kind(first: []const u8, len: u64) Kind {
+    const id = quic.varint.read(first) catch return .other;
+    if (id.value != 0) return .other;
+    return if (len - id.len > max_payload) .too_long else .udp;
+}
+
 /// The HTTP Datagram payload for the UDP payload `payload`, in `out`: `prefix_len` octets longer.
 pub fn wrap(out: []u8, payload: []const u8) error{ NoSpaceLeft, PayloadTooLong }![]u8 {
     if (payload.len > max_payload) return error.PayloadTooLong;
@@ -86,4 +104,19 @@ test "a payload longer than UDP has is refused on both ways" {
     long[0] = 0xc0;
     try testing.expectEqual(65527, unwrap(long[0 .. 8 + 65527]).udp.len);
     try testing.expectEqual(Unwrapped.too_long, unwrap(long[0 .. 8 + 65528]));
+}
+
+test "the first octets of a datagram that is not read whole say whether it is too long for UDP or only one to skip" {
+    // Context ID 0 in one octet: the payload is one octet shorter than the whole.
+    try testing.expectEqual(Kind.udp, kind("\x00rest", 1 + 65527));
+    try testing.expectEqual(Kind.too_long, kind("\x00rest", 1 + 65528));
+    try testing.expectEqual(Kind.udp, kind("\x00", 1));
+    // In eight octets.
+    try testing.expectEqual(Kind.udp, kind("\xc0\x00\x00\x00\x00\x00\x00\x00", 8 + 65527));
+    try testing.expectEqual(Kind.too_long, kind("\xc0\x00\x00\x00\x00\x00\x00\x00", 8 + 65528));
+    // Another Context ID is dropped however long it is; so is what has no whole Context ID.
+    try testing.expectEqual(Kind.other, kind("\x05rest", 1 << 40));
+    try testing.expectEqual(Kind.other, kind("\x40\x01rest", 1 << 40));
+    try testing.expectEqual(Kind.other, kind("\xc0\x00\x00", 3));
+    try testing.expectEqual(Kind.other, kind("", 0));
 }

@@ -37,9 +37,9 @@ tunnel lasts:
 | Answer | When | `Proxy-Status` (RFC 9209) |
 |---|---|---|
 | 2xx, or 101 over HTTP/1.1, with `Capsule-Protocol: ?1` | the tunnel is open | |
-| 400 | not a request for a UDP tunnel (`isRequest`), or a host or port that cannot be one | |
+| 400 | not a request for a UDP tunnel (`isRequest`), one that says it has content, or a host or port that cannot be one | |
 | 404 | another path than the template's | |
-| 403 | the policy allows none of the target's addresses | `destination_ip_prohibited` |
+| 403 | the policy allows none of the target's addresses, or the one it allows is this host's own | `destination_ip_prohibited` |
 | 502 | the name has no address; the system has no route | `dns_error`; `destination_ip_unroutable` |
 | 503 | `max_tunnels` are open; no memory or no sockets | `connection_limit_reached`; `proxy_internal_error` |
 
@@ -57,12 +57,23 @@ fn allow(_: ?*anyopaque, asked: connectudp.Target, ip: netaddr.Ip) bool {
 var proxy: connectudp.Proxy = try .init(gpa, io, .{ .policy = .{ .allow = allow } });
 ```
 
+**Not this host.** Whatever `allow` says, an address the host has itself is refused, its public one included
+(the system is asked whether the address is its own). A proxy that is meant to reach its own host, as every test on
+the loopback is, says so: `.policy = .{ .allow = allow, .own_host = true }`. The check does not see a public
+address that a NAT in front of the host holds, and on a host with `ip_nonlocal_bind` it refuses every target
+(`SPEC.md`, *Who may be reached*). The hosts beside the proxy on its network are other hosts: a public address of a
+neighbour is public, and keeping it out is your `allow`.
+
 **What a tunnel costs and when it ends.** A socket connected to the target, the handler's thread and one more, and
 two buffers of `max_payload` (1500 by default; a longer payload is dropped, either way). `max_tunnels` (64) bounds how
 many there are. A tunnel ends when the client ends the request or goes, when the socket reports that the target is
-not there (an ICMP error), and when nothing passed either way for `idle_ms` (two minutes, which RFC 9298 asks for as
-the least; the check is made at that interval, so it may take up to twice as long). `stats()` counts what was opened,
-refused, carried and dropped.
+not there (an ICMP error), when nothing passed either way for `idle_ms` (two minutes, which RFC 9298 asks for as
+the least; it may take up to twice as long, and what was dropped did not pass), and when the client takes nothing
+of what the target sends: over HTTP/1.1 after `stall_ms` (10 s), over HTTP/3 in capsules after the server's own
+`write_timeout`. `stats()` counts what was opened, refused, carried and dropped, and why tunnels were ended.
+
+Names are resolved by the system's resolver through the `Io` the proxy was given, which has to be able to run two
+things at once (`std.Io.Threaded` can), or by `Options.resolver`.
 
 ## The client
 
@@ -85,7 +96,9 @@ while (try tunnel.receive(&buf)) |payload| use(payload); // null: the proxy ende
 
 A plain `http.Client` (no `.http3`) gives a tunnel of capsules over whatever version the proxy speaks; over HTTP/1.1
 that is the upgrade of RFC 9298 section 3.2. A refusal is `error.UnexpectedStatus`, with the status in
-`ConnectOptions.status`; a redirect is not followed. `receive` waits without a time: with QUIC datagrams
+`ConnectOptions.status`; a redirect is not followed. An answer with the status of a tunnel that is none by the rules
+(a 101 that does not switch to `connect-udp`, an answer that says it has content) is `error.MalformedResponse`.
+`receive` waits without a time: with QUIC datagrams
 `tunnel.datagrams.?.receiveBy` and `frame.unwrap` give a wait with one. `tunnel.maxPayload()` says how long a payload
 may be now (with QUIC datagrams it follows the path's MTU; a longer one is `error.TooLarge`, never a capsule).
 

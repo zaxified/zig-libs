@@ -35,7 +35,11 @@ WireGuard through it is the caller's loop.
 `target_port` and asks for the result: over HTTP/1.1 a `GET` with `Connection: Upgrade` and `Upgrade: connect-udp`,
 answered `101`; over HTTP/2 and HTTP/3 an extended CONNECT with `:protocol` `connect-udp`, answered 2xx. Both sides
 send `Capsule-Protocol: ?1` (RFC 9297 section 3.4). The answers 204, 205 and 206 never open a tunnel (RFC 9297
-section 3.2), and the client refuses them.
+section 3.2), and the client refuses them. A message of the capsule protocol has no `Content-Length`, `Content-Type`
+or `Transfer-Encoding` (the same section): the proxy answers such a request 400, and the client takes such an
+answer for malformed. The client takes a 101 only with `Upgrade: connect-udp` as the one value of that field and
+`upgrade` in `Connection` (RFC 9298 section 3.3: otherwise the attempt has failed); the tokens are compared without
+their case.
 
 **The template** (section 2; RFC 6570). Absolute, `http` or `https`, no fragment, of level 3 at the most with the
 operators none, `?` and `&` only; printable ASCII; `target_host` and `target_port` each exactly once, in the path or
@@ -60,15 +64,20 @@ address from the start, so that every judge sees what is reached. `target_port` 
 **A payload** (section 5; `frame`). An HTTP Datagram's payload is a Context ID (a QUIC variable-length integer) and
 the rest. Context ID 0 is a UDP payload, of 65527 octets at the most; a longer one is a violation and the stream is
 reset. Any other Context ID is dropped: nothing here registers one. The proxy and the client write Context ID 0 in
-one octet and read it in any of its four lengths.
+one octet and read it in any of its four lengths. The limit is the payload's, not the capsule's: of a DATAGRAM
+capsule that is longer than the reader's buffer the first eight octets are read, which hold the Context ID in any
+length, and they say which of the three it is (`frame.kind`). A capsule of 65535 octets with the Context ID in eight
+is a UDP payload of 65527 and is only dropped; one of 65529 with it in one is a violation; one of any length with
+another Context ID is skipped.
 
 **Which carrier** (RFC 9297). A QUIC DATAGRAM frame when the request is over HTTP/3 and both sides sent
 `SETTINGS_H3_DATAGRAM`; a DATAGRAM capsule (type 0x00) on the request's stream otherwise. The proxy sends each
 payload as a QUIC datagram when it can and as a capsule when the peer takes none or has not said yet; it reads both
 at all times. A payload too large for a QUIC datagram is dropped, not sent as a capsule (RFC 9298 section 6.1:
 the client would otherwise never learn the path's limit). Unknown capsule types are skipped; a stream that ends inside
-a capsule is `Truncated` and the tunnel is reset. The client reads capsules only in a tunnel of capsules: with QUIC
-datagrams a proxy that mixes the two is not heard on the stream (see *Open*).
+a capsule is `Truncated` and the tunnel is reset, unless the proxy itself ended the tunnel a moment before: its own
+cut falls wherever the client's stream happens to be, and is no error. The client reads capsules only in a tunnel of
+capsules: with QUIC datagrams what a proxy sends on the stream is not heard (see *Open*).
 
 ## Design
 
@@ -94,19 +103,33 @@ and closes the socket, in that order.
 | the client ended its side of the stream, reset it, or its connection went | `serve` returns; the stream ends |
 | the socket reports the target unreachable (ICMP, on a send or a receive) | the stream ends; `ended_by_target` |
 | nothing passed either way for `idle_ms` | the stream ends; `ended_idle` |
+| the client took nothing of a capsule (HTTP/1.1: for `stall_ms`) | the stream ends; `ended_stalled` |
 | a payload longer than UDP has, or a stream cut inside a capsule | `serve` returns an error: the stream is reset |
 | the server stops | as any handler: `stop` cuts the stream |
 
-Idle is told without a clock: the socket's thread waits `idle_ms` for the socket, and when the wait runs out it
-compares a count of payloads passed with what it saw last time. A tunnel is therefore ended between one and two
-`idle_ms` after its last payload. Dropped payloads do not count as use.
+Idle: the socket's thread keeps a count of payloads that passed, either way, and the time at which it last found
+the count grown. Each time round its loop it looks at both, and it waits for the socket no longer than what is left
+of `idle_ms`. A tunnel is therefore ended between one and two `idle_ms` after its last payload. What was dropped did
+not pass: a target whose every datagram is too long keeps the socket busy and the tunnel idle (at first the time was
+told by the socket's silence alone, and such a tunnel never ended; the review of 2026-12-31).
+
+A client that takes nothing: over HTTP/1.1 `http.Server` lifts its timeouts from a connection it hands over, so the
+proxy sets its own on the write (`Upgraded.setWriteTimeout`, `stall_ms`, 10 s by default); a capsule the client
+takes nothing of for that long fails, and the tunnel ends. Over HTTP/3 the stream's writes stay under
+`http3.Server`'s `write_timeout` (60 s by default), which resets an answer nobody takes; `stall_ms` sets no bound
+there. With QUIC datagrams nothing ever waits for the client. `ended_stalled` counts a tunnel whose write to the
+client failed after it had stood for `stall_ms` or longer, whichever bound ended it; a connection that breaks
+under a write fails at once and is the client's leaving. It is counted by the handler once the socket's thread is
+gone, because the bound cuts the stream itself and the handler's read may end before that thread knows why.
 
 **What is dropped, and counted** (`Stats.dropped_to_target`, `dropped_to_client`): a payload longer than
 `max_payload` either way (from the target: the kernel cuts it, and the cut is seen by `MSG_TRUNC`); another Context
 ID or none; a send the socket refuses for now (`EAGAIN`, `ENOBUFS`, `EMSGSIZE`, `EPERM` of a local firewall); a
 payload for the client when the connection has no room (`QueueFull`, `TooLarge`). UDP may lose anything, so nothing
 waits. The exception is a tunnel of capsules to the client: a capsule is written and flushed, and a client that does
-not read stops the socket's thread in that write (see *Limits*).
+not read stops the socket's thread in that write, for the time above. A router's "fragmentation needed" for a
+datagram sent earlier arrives on the socket as `EMSGSIZE` of a receive: that datagram is lost, the kernel has learnt
+the path's MTU, and the tunnel goes on (it is not a report that the target is gone).
 
 **The client** (`client.zig`). `connect` is one request through `http.Client` with `upgrade`; redirects are not
 followed (a 3xx is `UnexpectedStatus`), so the tunnel goes to the proxy that was named. With `ConnectOptions.http3`
@@ -116,7 +139,8 @@ UDP payload of Context ID 0 and returns null when the proxy ended the tunnel.
 ## Who may be reached
 
 RFC 9298 section 7 leaves it to the proxy: it sends with its own address, so whatever trusts that address or lies in
-a network only the proxy sees is open to its clients unless it refuses. Three rules hold here whatever the policy:
+a network only the proxy sees is open to its clients unless it refuses. Three rules hold here whatever the policy,
+and a fourth unless the policy says otherwise:
 
 1. **The address is judged, not the name.** A name is resolved once, before the answer; the policy is asked about
    each address (16 at the most) in the resolver's order; the socket goes to the first address allowed. There is no
@@ -124,18 +148,31 @@ a network only the proxy sees is open to its clients unless it refuses. Three ru
 2. **An address is judged as what it reaches.** IPv4-mapped IPv6 addresses are unmapped before the policy sees them,
    from a literal and from a resolver alike.
 3. **Numbers are not names.** See *The target*.
+4. **Not this host** (`Policy.own_host`, false by default). The address the policy allowed is refused when it is one
+   of the host's own, public or not: a service that listens on every address, or trusts what comes from the host
+   itself, is reached through the host's public address as well as through 127.0.0.1. The system is asked, by
+   whether a socket may have the address as its own (`bind`): that holds for all of 127.0.0.0/8 and for every
+   address of every interface, the second one of an interface too, which a comparison of the socket's two ends
+   misses (the system sends to 127.0.0.2 and to a secondary address from another one). Two things it does not see:
+   a host behind a one-to-one NAT does not have its public address, and a request to it leaves and comes back, or
+   not, as the network decides; and on a host with `net.ipv4.ip_nonlocal_bind` (or the IPv6 one) every address
+   passes for its own, so every target is refused until the policy sets `own_host` and judges by itself. The
+   addresses of the neighbours on the proxy's network are other hosts: keeping those out is the policy's `allow`.
 
 `Policy.public`, the default, allows what `isPublic` says: for IPv4 everything but the special-purpose blocks of the
 IANA registry (0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16,
-198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4); for IPv6 only 2000::/3 without 2001::/23 (Teredo and the
-other protocol assignments), 2001:db8::/32, 2002::/16 (6to4: it reaches an IPv4 address nobody judged) and
-3fff::/20; an address of 64:ff9b::/96 is judged by the IPv4 address in it. The proxy's own public address is public:
-a service that trusts it by address needs a policy of the caller's. So does a limit on ports: the default allows
-every port (QUIC is on 443, DNS on 53, and both are what such a proxy is for).
+198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4) and 168.63.129.16, which no registry lists and every virtual
+network of Azure answers on (its DNS, and the endpoint its agent trusts); for IPv6 only 2000::/3 without 2001::/23
+(Teredo and the other protocol assignments), 2001:db8::/32, 2002::/16 (6to4: it reaches an IPv4 address nobody
+judged) and 3fff::/20; an address of 64:ff9b::/96 is judged by the IPv4 address in it. A limit on ports needs a
+policy of the caller's: the default allows every port (QUIC is on 443, DNS on 53, and both are what such a proxy is
+for).
 
 Who may use the proxy at all is not this module's question: the handler answers it before it calls `serve`.
-A refusal says why (`Proxy-Status`), which tells a client that a name resolves into a private range. That is what RFC
-9209 is for, and what a client that may use the proxy can find out from the DNS itself.
+A refusal says why (`Proxy-Status`), which is what RFC 9209 is for. It also tells a client what the proxy's resolver
+answered: that a name has an address in a private range, or none. Where the proxy resolves in a network of its own
+(a split DNS), that is something the client could not have asked the DNS itself, and the handler should let only
+those use the proxy who may know it.
 
 ## Limits and refusals
 
@@ -144,19 +181,26 @@ A refusal says why (`Proxy-Status`), which tells a client that a name resolves i
 | UDP payload | 65527 octets | RFC 9298 section 5; test `capsules on the stream…` |
 | payload the proxy carries | `max_payload`, 1500 by default | ours: one buffer per direction and tunnel |
 | tunnels at once | `max_tunnels`, 64 by default | ours: each holds a socket and two threads |
-| addresses of a name that are judged | 16 | ours; the system resolver's queue takes 64 results |
+| addresses of a name that are judged | the first 16 | ours; a name may have any number, and the rest are read and dropped |
 | name of a host | 253 octets, labels of 63 | RFC 1035 section 2.3.4 |
 | fields a client adds | 16 | ours |
 | URL a client's template expands to | 4096 octets | ours |
-| the proxy's name in `Proxy-Status` | a token of 64 octets | ours |
+| the proxy's name in `Proxy-Status` | a token of 64 octets that begins with a letter or `*` | RFC 9209 section 2 (an sf-token) |
 | idle time | 120 s by default, 0 for none | RFC 9298 section 3.1 (two minutes at the least) |
+| a capsule the client takes nothing of, HTTP/1.1 | `stall_ms`, 10 s by default, 0 for no limit | ours |
 
 **A tunnel holds a handler.** Over `http3.Server` that is one of the connection's handler threads (8 by default) and
 one of its streams for as long as the tunnel lasts, plus the tunnel's own thread. 64 tunnels are 128 threads.
 
-**A client that does not read a tunnel of capsules** holds the socket's thread in a write until the server's own
-write timeout ends the stream (`http3`: `write_timeout`, 60 s; `http.Server` over HTTP/1.1: `write_timeout_ms`, 10 s).
-Until then payloads of the target wait in the socket's buffer and are dropped by the kernel when it is full.
+**A client that does not read a tunnel of capsules** holds the socket's thread in a write for `stall_ms` over
+HTTP/1.1 and for `http3.Server`'s `write_timeout` over HTTP/3 (see *When a tunnel ends*). Until then payloads of the
+target wait in the socket's buffer and are dropped by the kernel when it is full. With `stall_ms` 0 such a client
+holds its tunnel for as long as it keeps its connection.
+
+**The system's resolver needs an `Io` that runs two things at once.** Its lookup waits for room in its queue once a
+name has more addresses than the queue holds (a hosts file and the C library's resolver give any number), so the
+proxy empties the queue while the lookup runs (`io.concurrent`). Where the `Io` cannot, a name is answered 502
+`dns_error`; an `Options.resolver` of the caller's is not affected.
 
 **The refusal of a target is 403**, where RFC 9209's table suggests 502 for `destination_ip_prohibited`: the request
 was understood and will not be served for this client, and a 502 reads as a fault of the proxy to whoever monitors it.
@@ -186,10 +230,15 @@ was understood and will not be served for this client, and a 502 reads as a faul
 - `frame.zig`, `policy.zig`: the Context ID in its four lengths and the limit of a payload; the address table, row
   by row, both families, mapped and NAT64;
 - `socket.zig`: the connected socket on the loopback of both families: only the target is heard, a payload over the
-  limit, the wake, a target that is not there, a payload over the MTU;
+  limit, the wake, a target that is not there, a payload over the MTU; which addresses are the host's own;
 - `tunnel_test.zig`: whole tunnels over HTTP/3 with datagrams, HTTP/3 with capsules (either side without
-  datagrams), and HTTP/1.1; every refusal with its status and `Proxy-Status`; names through a resolver of the test
-  and through the system's; idle; a target that is gone; drops; raw capsules; the bound on tunnels; bad options;
+  datagrams), and HTTP/1.1; every refusal with its status and `Proxy-Status`, the host's own address and an
+  unroutable one among them; names through a resolver of the test and through the system's, and a lookup that
+  gives a hundred addresses (an `Io` of the test); idle, also under datagrams that are all dropped; a client that
+  takes nothing, over HTTP/1.1 and over HTTP/3; a target that is gone; drops; raw capsules at the edges of the
+  payload's limit, at a proxy with a small buffer and at one with the largest; requests and answers that say they
+  have content, and answers of a server of the test that are no switch to `connect-udp`; the client's reading of
+  capsules that do not fit and of a stream cut inside one; the bound on tunnels; bad options;
 - `fuzz_test.zig`, driver prefix `CONNECTUDP_FUZZ`: a drawn target through a template and back; the same request
   with one octet changed (a target that is read is sound and reads back as itself); templates of drawn pieces
   (refused, or readable exactly when their expansion is read back); any octets as a datagram against the integer
@@ -197,6 +246,16 @@ was understood and will not be served for this client, and a 502 reads as a faul
 
 `zig build interop-connectudp` needs Go and the network once (`tools/README.md`). The card's `**Audit:**` line is the
 current review and mutation score.
+
+**Review 2026-12-31** (read-only, an independent reader, before the first merge): 3 HIGH, 8 MEDIUM, 8 LOW; all
+answered in the same change. The HIGH ones: an HTTP/1.1 client that stops reading held its tunnel for as long as it
+kept the connection (run: the tunnel was still open after 15 s; now `stall_ms`); the system's lookup could wait for
+ever on a name with more addresses than its queue held (run with an `Io` whose lookup gives a hundred: the test
+hung; now the queue is emptied while the lookup runs); a router's "fragmentation needed" ended the tunnel as if the
+target were gone (read from the kernel's behaviour, not run: it needs a path with a smaller MTU than the first
+hop's). The MEDIUM ones are the fourth rule of *Who may be reached*, 168.63.129.16, the exact limit of a capsule's
+payload, what the client asks of a 101, the idle time under dropped datagrams, the wording of what a client in a
+tunnel of QUIC datagrams does not hear, the skipped test of the system's resolver, and branches no test reached.
 
 ## What is deliberately not done
 
@@ -214,12 +273,18 @@ current review and mutation score.
 
 - Nothing was measured: payloads per second, the cost of two threads per tunnel, the copy per payload.
 - No survey of the field (masque-go, Google's quiche, Cloudflare's, h2o), so the scope is not graded.
-- The client in a tunnel of QUIC datagrams does not read the stream: a capsule the proxy sends there (ours sends one
-  only when the client's SETTINGS were not there yet, which cannot happen after the client's request) is not
-  delivered. A proxy of another make that falls back to capsules for large payloads is not heard.
+- The client in a tunnel of QUIC datagrams does not read the stream, so a capsule the proxy sends there is not
+  delivered. Ours sends one only while it has not seen the client's SETTINGS, and those travel on a stream of their
+  own: they can arrive after the request, and a payload of the target that comes in that moment goes into a capsule
+  and is lost to such a client. UDP may lose a payload, and this one is lost rarely and early; a proxy of another
+  make that falls back to capsules for large payloads is not heard at all.
 - `http.Client`'s extended CONNECT over HTTP/2 was not run with this protocol: no proxy here speaks it.
 - The system resolver's result is used in its order; no preference of family and no second address when the first
-  allowed one turns out unreachable after the answer.
+  allowed one turns out unreachable after the answer, or is the host's own.
+- What a router's "fragmentation needed" does to a tunnel was not run: no test here has a path with a smaller MTU
+  behind the first hop. Nor was a second address of an interface (`own_host`): the tests have the loopback's.
+- A payload longer than UDP has in a QUIC datagram (`frame.unwrap` at the listener) is not reached by a test: no
+  path here carries a datagram of 64 KiB. The same rule is tested through capsules.
 
 ## Backlog / deferred
 

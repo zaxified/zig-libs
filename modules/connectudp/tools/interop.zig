@@ -133,7 +133,7 @@ const Lab = struct {
 
     /// masque-go's client through this module's proxy.
     fn serves(l: *Lab) !void {
-        l.proxy = try .init(l.gpa, l.io, .{ .policy = .{ .ctx = l.echo, .allow = echoOnly } });
+        l.proxy = try .init(l.gpa, l.io, .{ .policy = .{ .ctx = l.echo, .allow = echoOnly, .own_host = true } });
         try l.quick.init(l.gpa, l.io, .{
             .http = .{ .handler = handler, .context = l, .connect_protocols = &.{connectudp.token}, .datagrams = .{} },
             .tls = l.tls,

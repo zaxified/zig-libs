@@ -15,8 +15,13 @@ pub const Policy = struct {
     ctx: ?*anyopaque = null,
     /// On the task of the handler. `asked` is what the client named; `ip` is never an IPv4-mapped address.
     allow: *const fn (ctx: ?*anyopaque, asked: target.Target, ip: netaddr.Ip) bool,
+    /// False: an address that `allow` let through is refused all the same when it is this host's own, public
+    /// or not: the loopback, and any address the system would send to from that same address. The services of
+    /// the proxy's host that listen on every address, or trust what comes from the host itself, are the first
+    /// thing such a request is after. True for a proxy that is meant to reach its own host.
+    own_host: bool = false,
 
-    /// Addresses of the public Internet (`isPublic`), any port.
+    /// Addresses of the public Internet (`isPublic`) that are not this host's own, any port.
     pub const public: Policy = .{ .allow = publicOnly };
 
     fn publicOnly(_: ?*anyopaque, _: target.Target, ip: netaddr.Ip) bool {
@@ -26,7 +31,9 @@ pub const Policy = struct {
 
 /// True for an address that is routed on the public Internet: none of the special-purpose registries of IANA
 /// (RFC 6890 and what followed) lists it as loopback, private, link-local, shared, multicast, reserved or meant
-/// for documentation or one protocol. The proxy's own public address is one, as any other host's.
+/// for documentation or one protocol; nor is it 168.63.129.16, which is in no registry and answers only inside a
+/// virtual network of Azure (its DNS and its agent's endpoint). The proxy's own public address is one, as any
+/// other host's: `Policy.own_host` is what keeps that out.
 ///
 /// An IPv4-mapped address and one of the NAT64 prefix `64:ff9b::/96` are judged by the IPv4 address they reach.
 pub fn isPublic(ip: netaddr.Ip) bool {
@@ -59,6 +66,8 @@ fn isPublic4(q: [4]u8) bool {
         0, 10, 127 => false,
         // 100.64.0.0/10: shared between a provider and its customers.
         100 => q[1] & 0xc0 != 0x40,
+        // 168.63.129.16: the platform's own address in every virtual network of Azure.
+        168 => !(q[1] == 63 and q[2] == 129 and q[3] == 16),
         // 169.254.0.0/16: link-local.
         169 => q[1] != 254,
         // 172.16.0.0/12: private.
@@ -84,6 +93,8 @@ test "the default policy: the edges of every range that is not the public Intern
         .{ "11.0.0.0", true },                 .{ "100.63.255.255", true },        .{ "100.64.0.0", false },
         .{ "100.127.255.255", false },         .{ "100.128.0.0", true },           .{ "126.255.255.255", true },
         .{ "127.0.0.1", false },               .{ "127.255.255.255", false },      .{ "128.0.0.0", true },
+        .{ "168.63.129.16", false },           .{ "168.63.129.15", true },         .{ "168.63.129.17", true },
+        .{ "168.63.128.16", true },            .{ "168.62.129.16", true },         .{ "168.63.130.16", true },
         .{ "169.253.255.255", true },          .{ "169.254.0.0", false },          .{ "169.254.169.254", false },
         .{ "169.255.0.0", true },              .{ "172.15.255.255", true },        .{ "172.16.0.0", false },
         .{ "172.31.255.255", false },          .{ "172.32.0.0", true },            .{ "192.0.0.0", false },

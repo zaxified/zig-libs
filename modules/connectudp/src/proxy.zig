@@ -17,7 +17,8 @@ const netaddr = @import("netaddr");
 const frame = @import("frame.zig");
 const policy = @import("policy.zig");
 const target = @import("target.zig");
-const Socket = @import("socket.zig").Socket;
+const socket = @import("socket.zig");
+const Socket = socket.Socket;
 const capsule = http3.capsule;
 
 const Request = http.Server.Request;
@@ -42,21 +43,29 @@ pub const Options = struct {
     /// (`target.Template`). A template with an origin is taken too, and its origin is not looked at. A request
     /// has to be this template's expansion.
     template: []const u8 = target.default_path,
-    /// Who may be reached. Without one of your own a tunnel goes to the public Internet only: not to this host,
-    /// not into the network around it (`policy.isPublic`).
+    /// Who may be reached. Without one of your own a tunnel goes to the public Internet only: not into the
+    /// network around this host (`policy.isPublic`), and not to an address this host has itself
+    /// (`policy.Policy.own_host`).
     policy: policy.Policy = .public,
     /// In place of the system's resolver.
     resolver: ?Resolver = null,
-    /// The name of this proxy in the `Proxy-Status` of a refusal (RFC 9209): a token of 64 octets at the most.
+    /// The name of this proxy in the `Proxy-Status` of a refusal (RFC 9209): a token of 64 octets at the most
+    /// that begins with a letter or `*`, as an item of a structured field has to.
     name: []const u8 = "connectudp",
     /// Tunnels at once. One more is refused with 503. Each holds a socket, two threads and two buffers of
     /// `max_payload`.
     max_tunnels: u32 = 64,
     /// The longest UDP payload carried, either way; a longer one is dropped. 65527 is the most UDP has.
     max_payload: u16 = 1500,
-    /// A tunnel that carried nothing either way for this long is ended. 0: never. RFC 9298 section 3.1 asks for
-    /// two minutes at the least, which is what a NAT keeps (RFC 4787).
+    /// A tunnel that carried nothing either way for this long is ended, and no later than at twice this. What
+    /// was dropped is not carried. 0: never. RFC 9298 section 3.1 asks for two minutes at the least, which is
+    /// what a NAT keeps (RFC 4787).
     idle_ms: u32 = 120_000,
+    /// Over HTTP/1.1: a client that takes nothing of a capsule for this long loses its tunnel
+    /// (`http.Server.Upgraded.setWriteTimeout`). 0: never, and then such a client holds its tunnel, with the
+    /// socket and both threads, for as long as it keeps its connection. Over HTTP/3 the server's own bound for
+    /// an answer nobody takes holds instead (`http3.Server`: `write_timeout` in its `http` options).
+    stall_ms: u32 = 10_000,
 };
 
 /// What `Proxy.serve` is told about one request.
@@ -82,9 +91,13 @@ pub const Stats = struct {
     /// Payloads that were not: too long, of a Context ID nobody knows, or no room where they had to go.
     dropped_to_target: u64,
     dropped_to_client: u64,
-    /// Tunnels the proxy ended: nothing passed for `idle_ms`, or the socket said the target is not there.
+    /// Tunnels the proxy ended: nothing passed for `idle_ms`; the socket said the target is not there.
     ended_idle: u64,
     ended_by_target: u64,
+    /// Tunnels that ended on a capsule the client took nothing of: a write to its stream that failed after it
+    /// had stood for `stall_ms` or longer, whichever bound ended it. A connection that broke under a write
+    /// sooner is the client's leaving, and is not counted.
+    ended_stalled: u64,
 };
 
 pub const ServeError = ResponseWriter.UpgradeError || ResponseWriter.SetHeaderError || std.Thread.SpawnError || error{
@@ -115,7 +128,7 @@ pub const Proxy = struct {
     open: std.atomic.Value(u32) = .init(0),
     counts: [count_fields]std.atomic.Value(u64) = @splat(.init(0)),
 
-    const Count = enum { opened, refused, to_target, to_client, dropped_to_target, dropped_to_client, ended_idle, ended_by_target };
+    const Count = enum { opened, refused, to_target, to_client, dropped_to_target, dropped_to_client, ended_idle, ended_by_target, ended_stalled };
     const count_fields = @typeInfo(Count).@"enum".field_names.len;
 
     /// `gpa` is used by every handler at once. `io` resolves names. Nothing is owned: there is no `deinit`, and
@@ -128,7 +141,9 @@ pub const Proxy = struct {
         // One that no request can be read from would refuse every client with a 404.
         if (!template.readable()) return error.InvalidTemplate;
         if (options.max_tunnels == 0 or options.max_payload == 0 or options.max_payload > frame.max_payload) return error.InvalidOptions;
-        if (options.name.len > 64 or !http.h1.isToken(options.name)) return error.InvalidOptions;
+        if (options.name.len == 0 or options.name.len > 64 or !http.h1.isToken(options.name)) return error.InvalidOptions;
+        // RFC 9209 section 2: the name is an sf-token (RFC 8941 section 3.3.4), which no digit or sign begins.
+        if (!std.ascii.isAlphabetic(options.name[0]) and options.name[0] != '*') return error.InvalidOptions;
         return .{ .gpa = gpa, .io = io, .options = options, .template = template };
     }
 
@@ -146,10 +161,11 @@ pub const Proxy = struct {
     /// Answers one request, whatever it is, and when it accepts stays for as long as the tunnel lasts. Call it
     /// from the handler, on its task, as the last thing it does:
     ///
-    /// - 400 for a request that is not one for a tunnel (`isRequest`) or names a target that cannot be one;
-    ///   404 for another path than the template's;
-    /// - 403 when the policy allows none of the target's addresses, 502 when its name has none or the system
-    ///   has no way there, 503 at `max_tunnels` or without memory; these carry `Proxy-Status`;
+    /// - 400 for a request that is not one for a tunnel (`isRequest`), that says it has content, or that names a
+    ///   target that cannot be one; 404 for another path than the template's;
+    /// - 403 when the policy allows none of the target's addresses or the one it allows is this host's own, 502
+    ///   when its name has none or the system has no way there, 503 at `max_tunnels` or without memory; these
+    ///   carry `Proxy-Status`;
     /// - otherwise 2xx (101 over HTTP/1.1) with `Capsule-Protocol: ?1`, and the tunnel.
     ///
     /// Who may use the proxy at all is the handler's to decide before the call: an open proxy lends its address
@@ -159,6 +175,10 @@ pub const Proxy = struct {
     /// error.
     pub fn serve(p: *Proxy, req: *Request, rw: *ResponseWriter, how: Serve) ServeError!void {
         if (!isRequest(req)) return p.refuse(rw, 400, null, "not a request for a UDP tunnel");
+        // RFC 9297 section 3.2: a message of the capsule protocol has none of these, and one that has is malformed.
+        for ([_][]const u8{ "content-length", "content-type", "transfer-encoding" }) |field| {
+            if (req.header(field) != null) return p.refuse(rw, 400, null, "a request for a tunnel has no content");
+        }
         var name_buf: [target.max_name + 1]u8 = undefined;
         const to = p.template.match(req.path, req.query, &name_buf) catch |err| switch (err) {
             error.NoMatch => return p.refuse(rw, 404, null, "no UDP proxy at this path"),
@@ -189,11 +209,12 @@ pub const Proxy = struct {
             if (judge.allow(judge.ctx, to, a)) break a;
         } else return p.refuse(rw, 403, "destination_ip_prohibited", "this target is not allowed");
 
-        const sock = Socket.open(ip, to.port) catch |err| return switch (err) {
-            error.Unroutable => p.refuse(rw, 502, "destination_ip_unroutable", "no way to the target"),
-            error.SystemResources => p.refuse(rw, 503, "proxy_internal_error", "out of sockets"),
-            error.Unexpected => p.refuse(rw, 500, "proxy_internal_error", "no socket"),
-        };
+        if (!judge.own_host) {
+            // The one address that was chosen: a name that has this host's among others is not tried further.
+            const own = socket.isOwn(ip) catch |err| return p.unopened(rw, err);
+            if (own) return p.refuse(rw, 403, "destination_ip_prohibited", "this target is the proxy's own host");
+        }
+        const sock = Socket.open(ip, to.port) catch |err| return p.unopened(rw, err);
         defer sock.close();
         // One buffer for each direction: what the socket gives with a Context ID in front, and a capsule's value.
         const out_len = frame.prefix_len + @as(usize, p.options.max_payload);
@@ -206,6 +227,8 @@ pub const Proxy = struct {
         const up = req.upgraded(rw) orelse return error.Unsupported;
         // The socket's thread writes while this one reads.
         try up.share();
+        // The server took its own bound off the connection when it handed it over.
+        up.setWriteTimeout(p.options.stall_ms);
         p.count(.opened);
 
         var tunnel: Tunnel = .{
@@ -223,9 +246,25 @@ pub const Proxy = struct {
             _ = tunnel.end.cmpxchgStrong(.running, .stopping, .acq_rel, .acquire);
             sock.wake();
             thread.join();
+            // Counted here and not where the write failed: the server's bound cuts the stream itself, so the
+            // handler's read may end before the socket's thread knows why.
+            if (tunnel.stalled) p.count(.ended_stalled);
         }
-        try tunnel.fromStream(buffers[out_len..]);
+        tunnel.fromStream(buffers[out_len..]) catch |err| switch (err) {
+            error.PayloadTooLong => return err,
+            // A tunnel the proxy ended itself was cut wherever the client's stream happened to be.
+            error.Truncated => if (tunnel.end.load(.acquire) == .running) return err,
+        };
         if (tunnel.end.load(.acquire) == .violation) return error.PayloadTooLong;
+    }
+
+    /// The answer when the system gave no socket to the target.
+    fn unopened(p: *Proxy, rw: *ResponseWriter, err: socket.OpenError) ServeError!void {
+        return switch (err) {
+            error.Unroutable => p.refuse(rw, 502, "destination_ip_unroutable", "no way to the target"),
+            error.SystemResources => p.refuse(rw, 503, "proxy_internal_error", "out of sockets"),
+            error.Unexpected => p.refuse(rw, 500, "proxy_internal_error", "no socket"),
+        };
     }
 
     /// An answer that is not the tunnel. `kind` is the Proxy Error Type of RFC 9209 section 2.3.
@@ -248,22 +287,32 @@ pub const Proxy = struct {
             for (out[0..n]) |*ip| ip.* = ip.unmap();
             return n;
         }
-        // `Io.net.HostName.lookup` does not wait for room in a queue of 16 or more.
-        var buf: [64]Io.net.HostName.LookupResult = undefined;
+        // The lookup waits for room in its queue once a name has more addresses than that holds (what the hosts
+        // file and the C library's resolver give has no bound), so the queue is emptied while it runs. An `Io`
+        // that cannot run the two at once resolves no name here.
+        var buf: [32]Io.net.HostName.LookupResult = undefined;
         var results: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
         const host: Io.net.HostName = .{ .bytes = name };
-        host.lookup(p.io, &results, .{ .port = port }) catch |err| return switch (err) {
-            error.Canceled => error.Canceled,
-            else => error.LookupFailed,
-        };
+        var looking = p.io.concurrent(Io.net.HostName.lookup, .{ host, p.io, &results, .{ .port = port } }) catch
+            return error.LookupFailed;
+        defer looking.cancel(p.io) catch {};
         var n: usize = 0;
-        while (results.getOneUncancelable(p.io)) |r| switch (r) {
+        while (results.getOne(p.io)) |r| switch (r) {
             .address => |a| if (n < out.len) {
                 out[n] = netaddr.Ip.fromStd(a).unmap();
                 n += 1;
             },
             .canonical_name => {},
-        } else |_| {}
+        } else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // The lookup is over, and closed the queue.
+            error.Closed => {},
+        }
+        // What it gave before it failed is as good as any.
+        looking.await(p.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {},
+        };
         return if (n == 0) error.LookupFailed else n;
     }
 };
@@ -280,6 +329,9 @@ const Tunnel = struct {
     end: std.atomic.Value(End) = .init(.running),
     /// Payloads that passed, either way: what the idle limit watches.
     passed: std.atomic.Value(u64) = .init(0),
+    /// A write to the client's stream failed after it had stood for `stall_ms`. The socket's thread writes it,
+    /// the handler reads it once that thread is gone.
+    stalled: bool = false,
 
     const End = enum(u8) {
         running,
@@ -341,12 +393,23 @@ const Tunnel = struct {
                 // Reset by the client, gone with its connection, or cut by the socket's thread.
                 error.ReadFailed => return,
             }) orelse return;
-            if (h.type == capsule.datagram and h.len > frame.max_prefix_len + frame.max_payload) return error.PayloadTooLong;
             if (h.type != capsule.datagram or h.len > buf.len) {
-                // RFC 9297 section 3.2: an unknown capsule is skipped. Section 3.5: one too long is read through
-                // and not kept.
-                if (h.type == capsule.datagram) t.proxy.count(.dropped_to_target);
-                capsule.skip(r, h.len) catch |err| switch (err) {
+                // RFC 9297 section 3.2: an unknown capsule is skipped. Section 3.5: a datagram too long is read
+                // through and not kept; its first octets say whether it was a UDP payload longer than UDP has
+                // (RFC 9298 section 5: the stream is aborted) or only one to drop.
+                var rest = h.len;
+                if (h.type == capsule.datagram) {
+                    var first: [frame.max_prefix_len]u8 = undefined;
+                    const n: usize = @intCast(@min(h.len, first.len));
+                    r.readSliceAll(first[0..n]) catch |err| switch (err) {
+                        error.EndOfStream => return error.Truncated,
+                        error.ReadFailed => return,
+                    };
+                    if (frame.kind(first[0..n], h.len) == .too_long) return error.PayloadTooLong;
+                    t.proxy.count(.dropped_to_target);
+                    rest -= @intCast(n);
+                }
+                capsule.skip(r, rest) catch |err| switch (err) {
                     error.Truncated => return error.Truncated,
                     error.ReadFailed => return,
                 };
@@ -365,36 +428,44 @@ const Tunnel = struct {
     /// The thread of the socket: what the target sends goes to the client, and the tunnel's own reasons to end
     /// are found here.
     fn fromTarget(t: *Tunnel) void {
-        const idle_ms: ?u32 = if (t.proxy.options.idle_ms == 0) null else t.proxy.options.idle_ms;
+        const idle_ms = t.proxy.options.idle_ms;
+        // How many had passed when that was last looked at, and when it was last found to have grown: the idle
+        // time runs from there, whatever the socket hears in between that is not carried.
         var seen = t.passed.load(.monotonic);
+        var since = socket.nowMs();
         while (true) {
-            switch (t.sock.wait(idle_ms)) {
+            var limit: ?u32 = null;
+            if (idle_ms != 0) {
+                const now = socket.nowMs();
+                const passed = t.passed.load(.monotonic);
+                if (passed != seen) {
+                    seen = passed;
+                    since = now;
+                }
+                if (now - since >= idle_ms) {
+                    // Section 3.1: the stream is closed with the socket.
+                    t.ends(.idle);
+                    return t.up.shutdown();
+                }
+                limit = @intCast(idle_ms - (now - since));
+            }
+            switch (t.sock.wait(limit)) {
                 .woken => {
                     // By the handler, which leaves; or for a reason to end, with the handler still in its read.
                     if (t.end.load(.acquire) != .stopping) t.up.shutdown();
                     return;
                 },
-                .timeout => {
-                    const now = t.passed.load(.monotonic);
-                    if (now == seen) {
-                        // Section 3.1: the stream is closed with the socket.
-                        t.ends(.idle);
+                .timeout => {},
+                // A few at a time, so that a target that never stops keeps neither a wake nor the idle time
+                // waiting.
+                .readable => for (0..32) |_| switch (t.sock.receive(t.out[frame.prefix_len..])) {
+                    .none => break,
+                    .too_long => t.proxy.count(.dropped_to_client),
+                    .failed => {
+                        t.ends(.target_failed);
                         return t.up.shutdown();
-                    }
-                    seen = now;
-                },
-                .readable => {
-                    // A few at a time, so that a target that never stops does not keep a wake waiting.
-                    for (0..32) |_| switch (t.sock.receive(t.out[frame.prefix_len..])) {
-                        .none => break,
-                        .too_long => t.proxy.count(.dropped_to_client),
-                        .failed => {
-                            t.ends(.target_failed);
-                            return t.up.shutdown();
-                        },
-                        .payload => |payload| if (!t.toClient(payload.len)) return t.up.shutdown(),
-                    };
-                    seen = t.passed.load(.monotonic);
+                    },
+                    .payload => |payload| if (!t.toClient(payload.len)) return t.up.shutdown(),
                 },
             }
         }
@@ -422,8 +493,19 @@ const Tunnel = struct {
                 error.Unsupported => {},
             }
         }
-        capsule.writeDatagram(t.up.writer, datagram) catch return false;
-        t.up.writer.flush() catch return false;
+        const began = socket.nowMs();
+        const written = written: {
+            capsule.writeDatagram(t.up.writer, datagram) catch break :written false;
+            t.up.writer.flush() catch break :written false;
+            break :written true;
+        };
+        if (!written) {
+            // A connection that broke fails at once; one whose client takes nothing fails when a bound ends the
+            // wait, the proxy's own or the server's.
+            const stall_ms = p.options.stall_ms;
+            if (stall_ms != 0 and socket.nowMs() - began >= stall_ms) t.stalled = true;
+            return false;
+        }
         _ = t.passed.fetchAdd(1, .monotonic);
         p.count(.to_client);
         return true;
