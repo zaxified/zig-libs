@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 318 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 319 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -328,7 +328,7 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 318 modules — a linux64-only module has nothing further to show here.
+Every one of the 319 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 319 modules — a linux64-only module has nothing further to show here.
 
 75 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 128 declared pairs, 127 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
@@ -465,6 +465,7 @@ Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) —
 
 | Module | [Grade](#module-grades) | What it does | Platform | Deps |
 |---|:-:|---|---|---|
+| [`connectudp`](modules/connectudp/README.md) *(net)* | 4? (A) | CONNECT-UDP (RFC 9298): UDP tunnels through an HTTP/3 or HTTP/1.1 server, proxy and client; URI templates, target policy against SSRF | linux (the proxy's socket); templates, targets and frames are pure | http, http3, quic, netaddr |
 | [`entropy`](modules/entropy/README.md) *(crypto)* | 2 (S,E,P) | Fail-closed entropy source — `fill` draws from the kernel CRNG (vDSO `getrandom` under std's Threaded Io on Linux, else `std.Io.randomSecure`) or aborts the process; no generator, no silent degrade. **Panics on failure.** | any | — |
 | [`keycodec`](modules/keycodec/README.md) *(crypto)* | 2 (S) | Key encodings: PKCS#8, SEC1, PKCS#1, SPKI and PEM for EC, Ed/X25519/448, RSA, ML-DSA, ML-KEM, SLH-DSA; type-agnostic, constant-time PEM | any | asn1ber, b64ct, aescbc, aes192, des |
 | [`netaddr`](modules/netaddr/README.md) *(net)* | 1 | IP parse/format (RFC 5952) + RFC 6724 source/dest selection + CIDR/Prefix ops + Go netip/netipx parity (zones, AddrPort, ordering, IpRange, IpSet) | any | — |
@@ -483,6 +484,7 @@ Every one of the 318 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`bacnet`](modules/bacnet/README.md) | 4 (S) | BACnet building automation over BACnet/IP **and** BACnet/SC — BVLL/BVLC framing, core APDU services (Read/WriteProperty, WhoIs/IAm, COV), SC secure-connect over `websocket` | any | netaddr, websocket |
 | [`bumtree`](modules/bumtree/README.md) | 4 (S) | SPB per-source loop-free BUM distribution tree + RPF check over `spf-ect` — per-node replication next-hops (pruned source SPT) + single RPF ingress for an I-SID member set | any | spf-ect |
 | [`coap`](modules/coap/README.md) | 3 (S,E,P) | CoAP (RFC 7252) — full client **and** server stack: message codec, options (URI↔options), reliability (CON retransmission + dedup), correlated client/server. Zero-alloc | any | — |
+| [`connectudp`](modules/connectudp/README.md) | 4? (A) | CONNECT-UDP (RFC 9298): UDP tunnels through an HTTP/3 or HTTP/1.1 server, proxy and client; URI templates, target policy against SSRF | linux (the proxy's socket); templates, targets and frames are pure | http, http3, quic, netaddr |
 | [`conntrack`](modules/conntrack/README.md) | 2 (S,E,P) | Linux ctnetlink (NETLINK_NETFILTER) client — typed conntrack flow dump/get/delete plus event subscription, over `netlink`'s write engine | **linux** | netlink, netaddr |
 | [`deadline`](modules/deadline/README.md) | 3 (E) | A call given a deadline: run on a concurrent std.Io task, canceled when the deadline passes — the connect/read timeout std.Io.Threaded cannot give (Go context.WithDeadline, tokio::time::timeout) | any (a bound needs an Io that grants concurrency; without one the caller gets ConcurrencyUnavailable) | — |
 | [`devlink`](modules/devlink/README.md) | 4 (S) | Linux devlink over genetlink — device/port enumeration, port split/unsplit, parameter/resource inspection, region snapshots, health reporters, eswitch mode | **linux** | genetlink, netlink |
