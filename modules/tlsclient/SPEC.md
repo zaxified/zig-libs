@@ -879,6 +879,38 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 ## Backlog / deferred
 
+- **Chain check off the caller's thread** (2026-12-31, a design from reading the code; nothing was built or measured).
+  `QuicClient.feed` checks the server's chain where it is called (`onCertificate`, `shared.acceptServerCertificate`), so a
+  thread that drives many connections does nothing else meanwhile. The module's text has no figure for the chain check by
+  itself; `http3`'s SPEC ("Client: speed") says some 400 ms in a Debug build. There is no hook for it, here or in `quic`.
+  What one would take:
+  - *The expensive part is one call*, `verify.verifyPathWith(sent, ca.bundle, options.anchors, now_sec, path_buf)` (and
+    `verify.verifySelfSigned` for `.self_signed`), a function over borrowed slices. The leaf's parse, the check of the host
+    name and the leaf's public key, which the CertificateVerify needs, are cheap and stay. `acceptServerCertificate` is
+    shared by the TLS 1.3 client, the TLS 1.2 client and `QuicClient`, and would be split into "leaf and host" and "path".
+  - *The pause is at the server's Finished, not at its Certificate.* `feed` returns a `Result` and no count of what it
+    took, so it cannot stop in the middle of its input. The CertificateVerify is checked with the leaf's key as now; the
+    Finished, the last message of its level, is held in `buffers.in`; `Result.chain_needed` says so, `chainRequest()` gives
+    the chain, the anchors and the time, and `provideChain(verdict)` or `chainFailed()` goes on from there. All additive,
+    behind a member of `Options` that is off by default.
+  - *The chain has to stay.* Its octets stay in `buffers.in` today only with a `session_cache` and room for a
+    CertificateVerify behind them (`keep` in `onCertificate`). With a verdict out they stay always, and a buffer too small
+    for that means the check where it is now. Whoever checks elsewhere needs a copy: the connection may be freed first.
+  - *The verdict carries the path*, not only yes or no: `session_cache` records it (`verify.recordPath`) and
+    `connection_info` keeps it (`keepPath`), so both are filled from the answer.
+  - *The trust bundle* is read under `ca.lock.lockShared(ca.io)`, a lock of `std.Io`. Whether a thread that is not one of
+    that `Io`'s may take it was **not checked**.
+  - *The check at the offer of a ticket stays where it is*: `storedChainValid` runs inside `QuicClient.initInto`, before
+    there is a ClientHello. Taking it off the thread means a connection whose ClientHello waits for an answer, which is a
+    change of how `quic` begins a client's connection and not a hook.
+  - *Above:* `quic` would add `Notice.chain_needed` and `Connection.chainRequest`, `provideChain`, `chainFailed`, as it has
+    for the server's signature; `quicio` would give its signers a second kind of job, with the worker's side as for a
+    signature (one block with a copy of the chain, a bound looked at before the allocation, counted in the App's `ceiling`,
+    the answer by the connection's handle, figures in `Stats`).
+
+  Size: M here (the split and the held Finished move the stack depths and the constant-time rows), S in `quic`, S to M in
+  `quicio`. Not built now: it is more than a hook, and it helps a client only, which checks one chain for each connection
+  it opens itself; nobody else can make it check more.
 - **`quic_hello_burn` on arm64** is still 160 KiB (x86_64: 64, 2026-12-28): the depths were not measured there. To close it:
   the depth probe of `stackprobe_test.zig` on a real arm64 machine in ReleaseFast and ReleaseSmall. Size: S.
 - **A session does not remember the scheme of the server's CertificateVerify** (2026-12-28). With

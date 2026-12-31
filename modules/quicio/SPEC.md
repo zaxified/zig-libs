@@ -781,6 +781,9 @@ changed, so no mutant was run.
 
 ## Backlog / deferred
 
+- **The signers check a client's chain too** (2026-12-31, a design, not built): a second kind of job for
+  `Options.signers`, with the worker's side as for a signature. It waits for the hook in `tlsclient` and the notice in
+  `quic` (`tlsclient`'s SPEC, Backlog, "Chain check off the caller's thread"). Size: S to M.
 - **`walk_test` "a walk of random moves …" ended with SIGSEGV once** (2026-12-31), in the ReleaseFast lane of the full
   CI on x86-64 (`-Dcpu=x86_64_v3+aes+pclmul+adx`, in the network namespace of `scripts/lib/netns-run`, beside the
   tests of seven other modules; the runner's seed 0x79c7dd8e, the walks' seeds 0 to 7 as always). No trace: a

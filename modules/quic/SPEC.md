@@ -2075,6 +2075,9 @@ not change.
 
 ## Backlog / deferred
 
+- **A client's chain check made elsewhere** (2026-12-31, a design, not built): `Notice.chain_needed` with
+  `Connection.chainRequest`, `provideChain` and `chainFailed`, as `signature_needed` is for a server. It waits for the hook
+  in `tlsclient` (its SPEC, Backlog, "Chain check off the caller's thread"). Size: S.
 - **The first congestion window as an option** (2026-12-31, from the links of `quicio`'s `tools/link.zig`). It is
   the 10 datagrams of RFC 9002 §7.2 (12,000 octets), and nothing sets another. quic-go begins with 32 packets, and
   over a round trip of 300 ms its 4 MB arrived half a second before ours (5.0 to 5.3 s against 5.6 to 5.7 s), which
