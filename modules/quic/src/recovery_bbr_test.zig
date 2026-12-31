@@ -137,6 +137,12 @@ test "bbr: a sender out of data is told to the model only when neither window no
     try full.sendMany(.application, 10);
     full.r.outOfData(full.now);
     try testing.expectEqual(@as(u64, 0), modelOf(&full).sampler.app_limited);
+    // Also once the pacer would let something go.
+    full.now += 100 * ms;
+    try testing.expect(full.r.path().windowFull());
+    try testing.expect(full.r.path().pacer.check(full.now, 1200) == .octets);
+    full.r.outOfData(full.now);
+    try testing.expectEqual(@as(u64, 0), modelOf(&full).sampler.app_limited);
 
     // Room in the window, but the pacer's bucket is empty.
     full.now += 50 * ms;
@@ -150,6 +156,70 @@ test "bbr: a sender out of data is told to the model only when neither window no
     full.now += 100 * ms;
     full.r.outOfData(full.now);
     try testing.expect(modelOf(&full).sampler.app_limited != 0);
+}
+
+test "bbr: the first packet after a pause of a sender that had run out of data is paced at the rate of the path at once" {
+    var s = subject(false);
+    defer s.deinit();
+    try s.sendMany(.application, 2);
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, 0, 1);
+    try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
+    // On its way down from a probe, at 90 % of the rate, when the data ended.
+    const m = modelOf(&s);
+    m.state = .probe_bw_down;
+    m.full_bw_reached = true;
+    m.bw = 1_000_000;
+    m.pacing_rate = 891_000;
+    s.r.outOfData(s.now);
+    try testing.expect(m.sampler.app_limited != 0);
+
+    s.now += 500 * ms;
+    _ = try s.send(.application, .{});
+    try testing.expect(m.idle_restart);
+    try testing.expectEqual(@as(?u64, 990_000), s.r.path().congestion.pacingRate());
+    var want: Pacer = .init(1200);
+    want.setRate(s.now, 990_000, 1200);
+    try testing.expectEqual(want.rate, s.r.path().pacer.rate);
+}
+
+test "bbr: of the packets one frame acknowledges, the one sent last gives the round trip and the sample" {
+    var s = subject(false);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    s.now += 10 * ms;
+    try s.sendMany(.application, 4);
+    s.now += 40 * ms;
+    _ = try s.ackOne(.application, 0, 4);
+    const m = modelOf(&s);
+    try testing.expectEqual(@as(u64, 40 * ms), m.min_rtt);
+    // The round trip that the next packet has to pass began with all of it delivered.
+    try testing.expectEqual(@as(u64, 6000), m.next_round_delivered);
+}
+
+test "bbr: what a loss taken back restores is kept once per recovery period, before its first packet" {
+    var s = subject(true);
+    defer s.deinit();
+    try s.sendMany(.application, 10);
+    const m = modelOf(&s);
+    // In a probe, with a bound that an earlier one found.
+    m.state = .probe_bw_up;
+    m.full_bw_reached = true;
+    m.check_probe_loss = true;
+    m.inflight_longterm = 100_000;
+    s.now += 100 * ms;
+    // Two packets given up by one frame. The first was all of its flight, which is too much lost: the
+    // probe ends and the bound falls. The second finds the period begun.
+    try testing.expectEqual(@as(usize, 2), (try s.ackOne(.application, 3, 4)).lost);
+    try testing.expect(m.prev_probe_too_high);
+    try testing.expectEqual(@as(u64, 100_000), m.undo_inflight_longterm);
+    try testing.expectEqual(@as(?congestion.bbr.State, .probe_bw_up), m.undo_state);
+
+    s.now += 5 * ms;
+    const late = try s.ackOne(.application, 0, 9);
+    try testing.expect(late.undone);
+    try testing.expectEqual(@as(u64, 100_000), m.inflight_longterm);
+    try testing.expect(m.undo_state == null);
 }
 
 test "bbr: each path has its own model; the one left keeps its; the memory of one given up is used again, begun anew" {

@@ -839,10 +839,9 @@ pub const Bbr = struct {
         return m.in_loss_recovery;
     }
 
+    /// The window is not changed by it.
     pub fn onPacketLost(b: *Bbr, now: Instant, snapshot: *const delivery_rate.Snapshot, size: u16) void {
-        const m = b.model orelse return;
-        m.onPacketLost(now, snapshot, size);
-        b.window = m.window;
+        if (b.model) |m| m.onPacketLost(now, snapshot, size);
     }
 
     pub fn onCongestion(b: *Bbr, now: Instant) void {
@@ -959,6 +958,498 @@ test "the generator gives every value below the bound, and the same ones for the
     // 200 each on average.
     for (seen) |n| try std.testing.expect(n > 150 and n < 250);
     try std.testing.expectEqual(@as(u32, 0), a.below(1));
+}
+
+// ── The rules of the model one by one, where the scripted links do not come by them ──
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const test_ms = std.time.ns_per_ms;
+
+/// Datagrams of 1200 octets, a window of ten.
+fn fresh() Model {
+    return .init(0, 12000, 1200, 1);
+}
+
+/// An acknowledgement whose sample has no rate, because no round trip is known: the rates of the
+/// model stay what the test set.
+fn rateless(now: Instant, delivered: u64, in_flight: u64) congestion.Acked {
+    return .{
+        .now = now,
+        .octets = 0,
+        .sent = 0,
+        .newest_sent = now -| 1,
+        .last_sent = now -| 1,
+        .rtt = null,
+        .smoothed_rtt = 100 * test_ms,
+        .idle = false,
+        .max_datagram = 1200,
+        .delivered = delivered,
+        .newest = .{ .sent = now -| 1, .snapshot = .{ .delivered = 0, .delivered_at = 0, .first_sent = 0, .lost = 0, .in_flight = 1200, .app_limited = false } },
+        .in_flight = in_flight,
+    };
+}
+
+test "the windowed maximum: a value above the third place takes it" {
+    var f: MaxFilter = .{};
+    f.update(1, 5, 2);
+    f.update(1, 4, 3);
+    f.update(1, 1, 4);
+    f.update(1, 3, 5);
+    try expectEqual(@as(u64, 3), f.best());
+}
+
+test "the windowed maximum: a value equal to the second place renews it" {
+    var f: MaxFilter = .{};
+    f.update(1, 5, 1);
+    f.update(1, 3, 2);
+    f.update(1, 3, 3);
+    f.update(1, 2, 3);
+    f.update(1, 2, 4);
+    // The 3 of tick 2 would be out of the window by now.
+    try expectEqual(@as(u64, 3), f.best());
+}
+
+test "the windowed maximum: when the second place has left the window too, the newest value is the best" {
+    var f: MaxFilter = .{};
+    f.update(1, 4, 5);
+    f.update(1, 3, 6);
+    f.update(1, 2, 7);
+    f.update(1, 2, 8);
+    try expectEqual(@as(u64, 2), f.best());
+}
+
+test "the first packet after a pause of a sender that had run out of data goes at the rate itself; any other pause changes nothing" {
+    var m = fresh();
+    m.state = .probe_bw_down;
+    m.pacing_gain = down_pacing_gain;
+    m.full_bw_reached = true;
+    m.bw = 1_000_000;
+    m.pacing_rate = 891_000;
+    m.extra_acked_delivered = 5000;
+    // It had data all along: nothing was in flight because the path took it all.
+    _ = m.sent(10 * test_ms, 1200, 1200);
+    try expect(!m.idle_restart);
+    try expectEqual(@as(u64, 891_000), m.pacing_rate);
+    try expectEqual(@as(u64, 5000), m.extra_acked_delivered);
+    // Out of data, with something still in flight: no pause yet.
+    m.sampler.app_limited = 1;
+    _ = m.sent(20 * test_ms, 2400, 1200);
+    try expect(!m.idle_restart);
+    try expectEqual(@as(u64, 891_000), m.pacing_rate);
+    _ = m.sent(30 * test_ms, 1200, 1200);
+    try expect(m.idle_restart);
+    try expectEqual(@as(u64, 990_000), m.pacing_rate);
+    try expectEqual(@as(u64, 0), m.extra_acked_delivered);
+}
+
+test "a loss taken back gives back the bounds as they were before its first packet, and nothing an earlier period left" {
+    var m = fresh();
+    m.state = .probe_bw_cruise;
+    m.full_bw_reached = true;
+    m.inflight_longterm = 50_000;
+    m.bw_shortterm = 900_000;
+    m.inflight_shortterm = 40_000;
+    m.undo_state = .startup;
+    m.lossBegins();
+    m.inflight_longterm = 30_000;
+    m.bw_shortterm = 600_000;
+    m.inflight_shortterm = 20_000;
+    m.full_bw = 5;
+    m.full_bw_count = 2;
+    m.full_bw_now = true;
+    m.spurious();
+    try expectEqual(@as(u64, 50_000), m.inflight_longterm);
+    try expectEqual(@as(u64, 900_000), m.bw_shortterm);
+    try expectEqual(@as(u64, 40_000), m.inflight_shortterm);
+    // The Startup of long ago is not gone back to.
+    try expect(m.state == .probe_bw_cruise and m.full_bw_reached and m.undo_state == null);
+    // Whether the pipe is full is asked anew.
+    try expect(m.full_bw == 0 and m.full_bw_count == 0 and !m.full_bw_now);
+    // A bound that rose meanwhile is not lowered.
+    m.lossBegins();
+    m.inflight_longterm = 80_000;
+    m.spurious();
+    try expectEqual(@as(u64, 80_000), m.inflight_longterm);
+}
+
+test "a probe that a loss ended goes on from a refill when the loss was none" {
+    var m = fresh();
+    m.full_bw_reached = true;
+    m.state = .probe_bw_down;
+    m.lossBegins();
+    m.undo_state = .probe_bw_up;
+    m.probe_up_rounds = 3;
+    m.spurious();
+    try expect(m.state == .probe_bw_refill and m.probe_up_rounds == 0 and m.undo_state == null);
+    // ProbeRTT is not left for it.
+    m.state = .probe_rtt;
+    m.undo_state = .probe_bw_up;
+    m.spurious();
+    try expect(m.state == .probe_rtt);
+    // A probe still under way is not begun again.
+    m.state = .probe_bw_up;
+    m.undo_state = .probe_bw_up;
+    m.probe_up_rounds = 3;
+    m.spurious();
+    try expect(m.state == .probe_bw_up and m.probe_up_rounds == 3);
+}
+
+test "a probe that loses more than 2 % of a flight ends where the 2 % were passed, and no lower than 70 % of what the path holds" {
+    const snapshot: delivery_rate.Snapshot = .{ .delivered = 0, .delivered_at = 0, .first_sent = 0, .lost = 0, .in_flight = 12000, .app_limited = false };
+    var m = fresh();
+    m.state = .probe_bw_up;
+    m.check_probe_loss = true;
+    m.onPacketLost(test_ms, &snapshot, 1200);
+    // The 10,800 octets before the lost packet were fine, and of the packet itself as much as keeps
+    // the loss at 2 %: 10,800 * 2 / 98.
+    try expectEqual(@as(u64, 11020), m.inflight_longterm);
+    try expect(m.prev_probe_too_high and !m.check_probe_loss);
+    // The probe is over, and remembered for the case that the loss was none.
+    try expect(m.state == .probe_bw_down and m.undo_state == .probe_bw_up);
+
+    // 70 % of the product of the path, or of the window where that is smaller.
+    for ([_][3]u64{ .{ 100_000, 100_000, 70_000 }, .{ 100_000, 50_000, 35_000 }, .{ 20_000, 100_000, 14_000 } }) |c| {
+        m = fresh();
+        m.state = .probe_bw_up;
+        m.check_probe_loss = true;
+        m.bdp = c[0];
+        m.window = c[1];
+        m.onPacketLost(test_ms, &snapshot, 1200);
+        try expectEqual(c[2], m.inflight_longterm);
+    }
+
+    // A flight of a sender without data says nothing about how much the path holds, but the probe ends.
+    var limited = snapshot;
+    limited.app_limited = true;
+    m = fresh();
+    m.state = .probe_bw_up;
+    m.check_probe_loss = true;
+    m.onPacketLost(test_ms, &limited, 1200);
+    try expectEqual(unbounded, m.inflight_longterm);
+    try expect(m.state == .probe_bw_down and m.prev_probe_too_high);
+
+    // What an earlier loss of the period remembered stays.
+    m = fresh();
+    m.state = .probe_bw_up;
+    m.check_probe_loss = true;
+    m.undo_state = .startup;
+    m.onPacketLost(test_ms, &snapshot, 1200);
+    try expect(m.undo_state == .startup);
+}
+
+test "marks: one reaction per round trip, counted from the moment of the last one, and never below four datagrams" {
+    var m = fresh();
+    m.handleMark(100, 50, 100_000);
+    try expectEqual(@as(u64, 70_000), m.inflight_shortterm);
+    // A packet that left at the instant of that reaction left before it took effect.
+    m.handleMark(200, 100, 50_000);
+    try expectEqual(@as(u64, 70_000), m.inflight_shortterm);
+    m.handleMark(300, 101, 50_000);
+    try expectEqual(@as(u64, 35_000), m.inflight_shortterm);
+    m.handleMark(400, 301, 1000);
+    try expectEqual(@as(u64, 4800), m.inflight_shortterm);
+}
+
+test "a mark on a frame that acknowledges nothing new is answered all the same, and once" {
+    var m = fresh();
+    m.window = 100_000;
+    m.onMark(5 * test_ms);
+    var a = rateless(10 * test_ms, 0, 50_000);
+    a.newest = null;
+    m.onAcked(&a);
+    try expect(m.marked == null);
+    try expectEqual(@as(u64, 70_000), m.inflight_shortterm);
+    try expectEqual(@as(u64, 70_000), m.window);
+}
+
+test "what leaves at once is a millisecond of the pacing rate, two datagrams at least and 64 KiB at most" {
+    for ([_][2]u64{ .{ 1_000_000, 2400 }, .{ 10_000_000, 9900 }, .{ 100_000_000, 65536 } }) |c| {
+        var m = fresh();
+        m.pacing_gain = cruise_pacing_gain;
+        m.max_bw = c[0];
+        m.onAcked(&rateless(test_ms, 1200, 0));
+        try expectEqual(c[0] / 100 * 99, m.pacing_rate);
+        try expectEqual(c[1], m.send_quantum);
+    }
+}
+
+test "the rate of a sender without data counts only where it is no lower than the highest seen" {
+    var m = fresh();
+    m.max_bw_filter.update(max_bw_cycles - 1, 1000, 0);
+    m.max_bw = 1000;
+    m.cycle_count = 2;
+    m.updateCongestionSignals(&.{ .rate = 500, .app_limited = true });
+    try expectEqual(@as(u64, 1000), m.max_bw);
+    // As high as the highest: it is that high still, and is kept for the cycles to come.
+    m.updateCongestionSignals(&.{ .rate = 1000, .app_limited = true });
+    m.cycle_count = 3;
+    m.updateCongestionSignals(&.{ .rate = 500 });
+    try expectEqual(@as(u64, 1000), m.max_bw);
+}
+
+test "what came acknowledged in a clump counts for no more than the window" {
+    var m = fresh();
+    m.updateAckAggregation(test_ms, 5000);
+    try expectEqual(@as(u64, 5000), m.extra_acked);
+    m = fresh();
+    m.updateAckAggregation(test_ms, 50_000);
+    try expectEqual(@as(u64, 12_000), m.extra_acked);
+}
+
+test "round trips of a sender without data do not say that the pipe is full" {
+    var m = fresh();
+    m.round_start = true;
+    m.full_bw = 1000;
+    for (0..3) |_| m.checkFullBwReached(&.{ .rate = 1000, .app_limited = true });
+    try expect(m.full_bw_count == 0 and !m.full_bw_reached);
+    for (0..3) |_| m.checkFullBwReached(&.{ .rate = 1000 });
+    try expect(m.full_bw_count == 3 and m.full_bw_reached);
+}
+
+/// In Startup, in a recovery period that began at 100, at the start of a round trip with six losses.
+fn lossy() Model {
+    var m = fresh();
+    m.loss_round_start = true;
+    m.in_loss_recovery = true;
+    m.recovery_start = 100;
+    m.loss_events_in_round = startup_full_loss_count;
+    m.bdp = 10_000;
+    m.inflight_latest = 50_000;
+    return m;
+}
+
+test "Startup ends on a round trip of the recovery period with six losses and more than 2 % lost, and on nothing less" {
+    // 2.5 % of the flight.
+    const high: Sample = .{ .lost = 300, .in_flight = 12_000 };
+    var m = lossy();
+    m.checkStartupHighLoss(&high, 101);
+    try expect(m.full_bw_reached and m.undo_state == .startup);
+    // What the last round trip delivered is the most that is known to fit, or the product of the path.
+    try expectEqual(@as(u64, 50_000), m.inflight_longterm);
+    m = lossy();
+    m.bdp = 60_000;
+    m.checkStartupHighLoss(&high, 101);
+    try expectEqual(@as(u64, 60_000), m.inflight_longterm);
+
+    // The period is over.
+    m = lossy();
+    m.in_loss_recovery = false;
+    m.checkStartupHighLoss(&high, 101);
+    try expect(!m.full_bw_reached);
+    // Five losses.
+    m = lossy();
+    m.loss_events_in_round = startup_full_loss_count - 1;
+    m.checkStartupHighLoss(&high, 101);
+    try expect(!m.full_bw_reached);
+    // 2 % and no more.
+    m = lossy();
+    m.checkStartupHighLoss(&.{ .lost = 240, .in_flight = 12_000 }, 101);
+    try expect(!m.full_bw_reached);
+    // The newest packet left at the instant the period began: the round trip is not of the period.
+    m = lossy();
+    m.checkStartupHighLoss(&high, 100);
+    try expect(!m.full_bw_reached);
+    // Not the start of a round trip.
+    m = lossy();
+    m.loss_round_start = false;
+    m.checkStartupHighLoss(&high, 101);
+    try expect(!m.full_bw_reached and m.undo_state == null and m.inflight_longterm == unbounded);
+}
+
+test "the shortest round trip is believed for ten seconds, the last instant of them included" {
+    var m = fresh();
+    m.min_rtt = 40 * test_ms;
+    m.min_rtt_at = 5;
+    m.updateMinRtt(5 + min_rtt_window, 50 * test_ms);
+    try expect(!m.min_rtt_expired);
+    try expectEqual(@as(u64, 40 * test_ms), m.min_rtt);
+    m.updateMinRtt(6 + min_rtt_window, 50 * test_ms);
+    try expect(m.min_rtt_expired);
+    try expectEqual(@as(u64, 50 * test_ms), m.min_rtt);
+    try expectEqual(@as(Instant, 6 + min_rtt_window), m.min_rtt_at);
+}
+
+test "before a round trip is known, any multiple of the path's product is the initial window" {
+    var m = fresh();
+    m.bw = 1_000_000;
+    try expectEqual(@as(u64, 12_000), m.bdpMultiple(50));
+    try expectEqual(@as(u64, 0), m.bdp);
+    m.min_rtt = 40 * test_ms;
+    try expectEqual(@as(u64, 20_000), m.bdpMultiple(50));
+    try expectEqual(@as(u64, 40_000), m.bdp);
+}
+
+test "no window is below what leaves at once; the headroom is 15 %, one datagram at least, and leaves four" {
+    var m = fresh();
+    m.send_quantum = 30_000;
+    try expectEqual(@as(u64, 30_000), m.quantized(100));
+    m.state = .probe_bw_up;
+    try expectEqual(@as(u64, 32_400), m.quantized(100));
+
+    try expectEqual(unbounded, m.inflightWithHeadroom());
+    m.inflight_longterm = 100_000;
+    try expectEqual(@as(u64, 85_000), m.inflightWithHeadroom());
+    // 15 % would be 900 octets.
+    m.inflight_longterm = 6000;
+    try expectEqual(@as(u64, 4800), m.inflightWithHeadroom());
+    m.inflight_longterm = 5000;
+    try expectEqual(@as(u64, 4800), m.inflightWithHeadroom());
+}
+
+test "going down, what a round trip delivers is counted anew" {
+    var m = fresh();
+    m.bw_latest = 5;
+    m.inflight_latest = 7;
+    m.loss_in_round = true;
+    m.loss_events_in_round = 3;
+    m.startProbeBwDown(test_ms);
+    try expect(m.bw_latest == 0 and m.inflight_latest == 0 and !m.loss_in_round and m.loss_events_in_round == 0);
+    try expect(m.state == .probe_bw_down and m.probe_stopping);
+    try expectEqual(@as(Instant, test_ms), m.cycle_at);
+    try expect(m.probe_wait >= 2 * std.time.ns_per_s and m.probe_wait <= 3 * std.time.ns_per_s);
+}
+
+test "a probe after one that lost too much stops where that one did, and is tried once more unless it lost too much there as well" {
+    const s: Sample = .{};
+    var m = fresh();
+    m.full_bw_reached = true;
+    m.state = .probe_bw_up;
+    m.inflight_longterm = 20_000;
+    m.prev_probe_too_high = true;
+    // Below the old bound it is a probe like any other: down when the rate has stopped growing.
+    try expect(!m.isTimeToGoDown(&s, 19_999));
+    try expect(!m.prev_probe_precautionary);
+    try expect(m.isTimeToGoDown(&s, 20_000));
+    try expect(m.prev_probe_precautionary);
+
+    // The round trip after it: lost too much again, so no more of it.
+    m.state = .probe_bw_down;
+    m.probe_stopping = true;
+    m.round_start = true;
+    try expect(!m.adaptLongtermModel(&s, 0));
+    try expect(m.state == .probe_bw_down and !m.probe_stopping);
+    // Lost nothing: once more, and that one is no longer out of caution.
+    m.probe_stopping = true;
+    m.prev_probe_too_high = false;
+    try expect(m.adaptLongtermModel(&s, 0));
+    try expect(m.state == .probe_bw_refill and !m.prev_probe_precautionary);
+}
+
+test "a probe that ends because the rate has stopped growing was not too high" {
+    var m = fresh();
+    m.full_bw_reached = true;
+    m.state = .probe_bw_up;
+    m.inflight_longterm = 20_000;
+    m.prev_probe_too_high = true;
+    m.full_bw_now = true;
+    m.updateProbeBwCyclePhase(&.{}, &rateless(test_ms, 1200, 10_000));
+    try expect(m.state == .probe_bw_down and !m.prev_probe_too_high and !m.prev_probe_precautionary);
+}
+
+test "the bound of a probe grows only while the window is held by it" {
+    var m = fresh();
+    m.full_bw_reached = true;
+    m.state = .probe_bw_up;
+    m.inflight_longterm = 20_000;
+    m.probe_up_acked_per_step = 1200;
+    m.window_limited = true;
+    // The window is in full use, but below the bound: something else holds it.
+    m.window = 10_000;
+    try expect(!m.adaptLongtermModel(&.{}, 2400));
+    try expectEqual(@as(u64, 20_000), m.inflight_longterm);
+    try expectEqual(@as(u64, 0), m.probe_up_acked);
+    // At the bound: a datagram more for each step acknowledged.
+    m.window = 20_000;
+    try expect(!m.adaptLongtermModel(&.{}, 3000));
+    try expectEqual(@as(u64, 22_400), m.inflight_longterm);
+    try expectEqual(@as(u64, 600), m.probe_up_acked);
+    // Not in full use.
+    m.window_limited = false;
+    m.window = 22_400;
+    try expect(!m.adaptLongtermModel(&.{}, 3000));
+    try expectEqual(@as(u64, 22_400), m.inflight_longterm);
+}
+
+/// Cruising with a window of 50,000 when the round trip is found ten seconds old, and then in
+/// ProbeRTT with little enough in flight at 3 ms.
+fn probingRtt() !Model {
+    const none: Sample = .{};
+    var m = fresh();
+    m.state = .probe_bw_cruise;
+    m.full_bw_reached = true;
+    m.window = 50_000;
+    m.min_rtt_expired = true;
+    // Just back from a pause: the round trip without a queue was seen there.
+    m.idle_restart = true;
+    m.checkProbeRtt(test_ms, &none, 30_000);
+    try expect(m.state == .probe_bw_cruise);
+    m.idle_restart = false;
+    m.checkProbeRtt(test_ms, &none, 30_000);
+    try expect(m.state == .probe_rtt and m.probe_rtt_done == null);
+    try expectEqual(@as(u64, 50_000), m.prior_window);
+    // No round trip is known to this model, so half the product of the path is the initial window.
+    m.checkProbeRtt(2 * test_ms, &none, 12_001);
+    try expect(m.probe_rtt_done == null);
+    m.checkProbeRtt(3 * test_ms, &none, 12_000);
+    try expectEqual(@as(?Instant, 3 * test_ms + probe_rtt_duration), m.probe_rtt_done);
+    try expect(!m.probe_rtt_round_done);
+    return m;
+}
+
+test "ProbeRTT lasts 200 ms and a round trip from when little enough is in flight, then the window comes back" {
+    const none: Sample = .{};
+    const done = 3 * test_ms + probe_rtt_duration;
+    // The time is over, the round trip is not.
+    var m = try probingRtt();
+    m.round_start = false;
+    m.checkProbeRtt(done + 100 * test_ms, &none, 12_000);
+    try expect(m.state == .probe_rtt);
+    // The round trip is over, at the last instant of the time.
+    m = try probingRtt();
+    m.round_start = true;
+    m.checkProbeRtt(done, &none, 12_000);
+    try expect(m.state == .probe_rtt and m.probe_rtt_round_done);
+    m.round_start = false;
+    m.checkProbeRtt(done + 1, &none, 12_000);
+    try expect(m.state == .probe_bw_cruise);
+    try expectEqual(@as(u64, 50_000), m.window);
+    try expectEqual(@as(Instant, done + 1), m.min_rtt_at);
+
+    // A Startup that it interrupted goes on.
+    m = try probingRtt();
+    m.full_bw_reached = false;
+    m.round_start = true;
+    m.checkProbeRtt(done + 1, &none, 12_000);
+    try expect(m.state == .startup and m.pacing_gain == startup_pacing_gain);
+}
+
+test "the recovery period ends with a packet sent after it began, not with one of that instant" {
+    var m = fresh();
+    m.window = 5000;
+    m.prior_window = 9000;
+    m.onCongestion(100);
+    m.leaveRecovery(100);
+    try expect(m.in_loss_recovery);
+    try expectEqual(@as(u64, 5000), m.window);
+    m.leaveRecovery(101);
+    try expect(!m.in_loss_recovery);
+    try expectEqual(@as(u64, 9000), m.window);
+}
+
+test "the least window follows the size of the datagrams" {
+    var m = fresh();
+    m.window = 4800;
+    m.max_datagram = 9000;
+    m.setWindow(1200);
+    try expectEqual(@as(u64, 36_000), m.window);
+
+    var of_arm = fresh();
+    var b: Bbr = .{ .window = 12_000 };
+    b.attach(&of_arm);
+    b.onPersistentCongestion(1452, 0);
+    try expectEqual(@as(u16, 1452), of_arm.max_datagram);
+    try expectEqual(@as(u64, 4 * 1452), b.window);
 }
 
 test {

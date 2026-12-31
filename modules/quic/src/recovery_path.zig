@@ -192,10 +192,9 @@ pub const Path = struct {
     /// filled the window (RFC 9002 §7.8), but what it still has is not known here. So the pause
     /// counts only with the window nearly in use: half of it in slow start, within one burst of the
     /// pacer after it. Otherwise one refusal per burst lets the window of an application that sends
-    /// in bursts grow without end. BBR is paced below its window all the time and asks only whether
-    /// the window itself was in the way.
+    /// in bursts grow without end. BBR does not go by this: it is paced below its window all the
+    /// time, and hears of the window alone (`windowHeldBack`).
     pub fn pacerHeldBack(p: *Path, now: Instant) void {
-        if (p.congestion == .bbr) return;
         const window = p.congestion.window();
         const nearly = if (p.congestion.inSlowStart())
             p.in_flight *| 2 >= window

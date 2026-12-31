@@ -234,6 +234,27 @@ test "losses and a sender without data are in the sample" {
     try testing.expectEqual(@as(u64, 1), fresh.app_limited);
 }
 
+test "which of two packets left later: by the time, then by what had been delivered, then by what was in flight" {
+    const base: Snapshot = .{ .delivered = 5000, .delivered_at = 0, .first_sent = 0, .lost = 0, .in_flight = 6000, .app_limited = false };
+    var a: Newest = .{ .snapshot = base, .sent = 20 };
+    var b: Newest = .{ .snapshot = base, .sent = 10 };
+    // The later one had less in flight and no more delivered: the time decides alone.
+    a.snapshot.in_flight = 1200;
+    try testing.expect(a.after(&b) and !b.after(&a));
+    b.snapshot.delivered = 9000;
+    try testing.expect(a.after(&b) and !b.after(&a));
+
+    // The same instant: the one that saw more delivered, whatever was in flight.
+    b = .{ .snapshot = base, .sent = 20 };
+    a.snapshot.delivered = 6200;
+    try testing.expect(a.after(&b) and !b.after(&a));
+    // And that the same too: the one with more in flight.
+    a.snapshot.delivered = 5000;
+    try testing.expect(b.after(&a) and !a.after(&b));
+    a.snapshot.in_flight = 6000;
+    try testing.expect(!a.after(&b) and !b.after(&a));
+}
+
 test "mulDiv does not overflow" {
     try testing.expectEqual(@as(u64, 1 << 62), mulDiv(1 << 32, 1 << 60, 1 << 30));
     try testing.expectEqual(@as(u64, std.math.maxInt(u64)), mulDiv(1 << 40, 1 << 40, 3));

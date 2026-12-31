@@ -619,6 +619,11 @@ test "connection: with BBR info has the rate that was measured, and the model he
         // The handshake ended with nothing more to send, and what left before that is acknowledged counts
         // for no rate.
         if (rounds == 0) try testing.expect(m.sampler.app_limited != 0);
+        // The window is what ended this flight, not the data: more of the stream is waiting.
+        if (rounds == 1) {
+            try testing.expect(c.streams.wantsWrite());
+            try testing.expectEqual(@as(u64, 0), m.sampler.app_limited);
+        }
         d.now += 20 * ms;
         try d.deliver(1);
         _ = try d.send(1);

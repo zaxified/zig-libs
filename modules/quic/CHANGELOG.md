@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **NO CONSUMER-VISIBLE CHANGE:** tests for the rules of the BBR model that the links held against
+  ngtcp2 do not come by one at a time (in `congestion_bbr.zig` and `delivery_rate.zig`, beside the code they call),
+  after a mutation run; two statements without effect removed (`Bbr.onPacketLost` copied a window that a lost packet
+  does not change, `Path.pacerHeldBack` returned early for BBR, which reads nothing of what it sets).
+
 - **2026-12-31** — Fix: after `handleTimeout`, `nextTimeout` could name a time that had passed, with the connection
   still open. The idle timeout is never less than three probe timeouts of the path in use; when a path with a long
   round trip was given up for want of proof and the path before taken again, the timeout could be over at that
