@@ -425,6 +425,11 @@ keep-alive off changes only how often the feeder wakes.
 
 ## Backlog / deferred
 
+- **No share per client in the tables all clients use** (2026-12-31, exposure audit; read from the code, not run):
+  sessions, held `subscriptions/listen` streams and resource subscriptions are bounded as a whole only, so one
+  client can take all of each. And `Transport.lock` defaults to `.none`, which is unsafe under `http`'s threaded
+  server (documented): a default that is wrong for the usual deployment.
+
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.
 - Decided: `scope_for` is consulted for POSTed JSON-RPC requests only; GET streams and DELETE are gated by the token and `required_scopes`.

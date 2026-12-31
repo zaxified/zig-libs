@@ -208,7 +208,9 @@ Known limit: `Registry.register`/`tryRegister` truncate a token longer than 8 oc
 
 ## Backlog / deferred
 
-Nothing is open.
+- **`RequestTagTracker` entries never expire** (2026-12-31, exposure audit; read from the code, not run): once the
+  table is full it answers `.full` to every new block-wise upload, from anyone, until the caller clears it. Wanted:
+  a lifetime per entry (the exchange lifetime of RFC 7252) or eviction of the oldest. Size: S.
 
 ## Anchoring
 

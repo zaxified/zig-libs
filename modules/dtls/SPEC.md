@@ -1001,7 +1001,16 @@ probe, 0 open.
 
 ## Backlog / deferred
 
-Nothing is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
+From the exposure audit of 2026-12-31 (read from the code, not run; the first two need `hello_retry` set):
+
+- **The DTLS 1.2 engine ignores `refuse_fragmented_client_hello`**: a fragment of 26 octets makes a server in
+  cookie mode keep a `Connection12` for an address that has proved nothing.
+- **In 1.3 an ACK of epoch 0 ahead of the ClientHello goes round the same refusal**, and alone (15 octets) leaves
+  the stateless server holding state.
+- **The retransmission of a handshake flight has no count limit**: with cookies off (the default) the flight goes
+  to a spoofed address for as long as the caller polls.
+
+Nothing else is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES
 instructions"; the soft-AES burn sizing of 2026-12-08 stays.)
 

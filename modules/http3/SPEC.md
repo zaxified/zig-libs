@@ -1344,6 +1344,13 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **What the exposure audit of 2026-12-31 read and did not fix** (from the code, not run). The server's own
+  refusals (reset and glitch budgets, timeouts, 431 and 413) are not counted in `Server.stats()`, so an operator
+  under attack sees `quic`'s counters only. Three known or documented ones were confirmed as the ways one host
+  takes the server from the others at the defaults: all 10,000 connection places held with PINGs
+  (`request_idle_timeout` 0, no ceiling per host; the entry on a limit of connections for each address, below);
+  four connections of eight slow readers hold all 32 handler threads (`write_rate` and `body_rate` 0, README); no
+  bound on the memory of all connections (`ceiling` null, `max_memory` 0, README).
 - **A body that begins while the owner has no rest has no looks until the next rest** (2026-12-30, read in the
   mutation run over `body_limits`, not reproduced). `looks_due` is worked out in `nextClock`, which `rest` calls only
   when a turn ends in `.wait`. A body with a rate that begins in a run of turns that all end in `.again` is not looked

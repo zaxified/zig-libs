@@ -1178,6 +1178,11 @@ records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
+- **Empty application-data records that open are not limited** (2026-12-31, exposure audit; LOW, read from the
+  code). A record with a valid tag and no content costs the peer an AEAD operation and yields nothing; a caller
+  whose read timeout every record renews is kept busy by them. `http` bounds it since 2026-12-31 (the request's
+  budget starts with the first octet of the wait); README here does not tell other callers to set an absolute
+  deadline for a wait.
 - **The limit of a ticket does not see the trust anchor (2026-12-30).** A ticket for a client certificate ends with the earliest `notAfter`
   of the chain the client sent (done 2026-12-30; it was the leaf's alone). The anchor the verifier ended its path at is not in that chain:
   its own end, or its removal from the verifier's set, does not end a ticket, so a resumption can outlive either by the lifetime of the

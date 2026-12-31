@@ -1437,6 +1437,19 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **A handler cannot ask whether its client is still there** (2026-12-31, exposure audit). Go has
+  `Request.Context().Done()`; here a handler learns that its peer reset the stream or closed the connection only
+  from its next read or write. A handler that waits for an event of its own (a status change, a message for an SSE
+  client, `grpc`'s health `Watch`) holds its task, and under a dispatcher or a pool its worker, for as long as that
+  event does not come. The HTTP/2 and HTTP/3 sessions know the answer (the stream's state in `mux`); HTTP/1.1 would
+  have to look at the socket. Wanted: `Request.clientGone()` (non-blocking), and a wait that ends on it. Size: M.
+- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): HTTP/2 has no
+  deadline for a request head, only the connection's lifetime cap; a peer that reads a trickle outlives that cap,
+  which is armed for reads only; with `h2_dispatcher`, `max_streams_per_connection` is not enforced while any
+  handler runs (`h2_server.zig`, the check before a new stream); `ProxyHandler` walks the headers once per name
+  listed in `Connection`; an upgraded connection (WebSocket) has no time bound of any kind after the 101 unless the
+  handler sets one; flood kills and refused streams are not reported through `on_error`; there is one `on_connect`
+  slot and no hook between the PROXY header and the TLS handshake.
 - **The client takes no trust anchors of the caller's** (2026-12-30, from `dns`). `TlsOptions` has `verify` only;
   strict verification trusts the system store (`ensureCaBundle`, or a `shared_ca` loaded from it). A server behind a
   private CA needs its certificate in the system store, or a caller that appends to `CaBundle.bundle` by hand, which

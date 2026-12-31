@@ -206,7 +206,15 @@ deterministic (injected clock) except the loopback integrations and the thread r
 
 ## Backlog / deferred
 
-None open.
+- **Behind a proxy a ban is recorded and never enforced** (2026-12-31, exposure audit; read from the code, not
+  run). Admission (`http`'s `on_connect`) is keyed on the socket peer, which is the proxy; the middleware records
+  strikes for the client (the PROXY header's source, or the trusted forwarded address). So the client's entry
+  reaches a greylist or a ban, and no connection is ever refused for it, because every connection comes from the
+  proxy's address. README does not say so. Wanted: a check of the client's address per request in the middleware
+  (a 403 or a closed connection) when the address is not the socket's. Size: S.
+- **No store for many expiring prefixes** (2026-12-31, from the research of outside verdict feeds): prefix bans are
+  capped (`max_prefix_bans`), scanned linearly and take no duration, so a feed of a hundred thousand expiring
+  addresses and ranges has no place here or in `netaddr.IpSet`.
 
 ## Anchoring
 

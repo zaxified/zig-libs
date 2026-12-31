@@ -535,5 +535,14 @@ retried with a back-off of 10 ms to 1 s.
 
 ## Backlog / deferred
 
+- **`TcpServer` counts connections after the TLS handshake, and has no share per address** (2026-12-31, exposure
+  audit; read from the code, not run). `connMain` starts the watchdog task, runs `Secure.openFn`, starts the
+  outbox, and only then calls `Broker.accept`, where `max_connections` is; `acceptUntilShutdown` starts a task
+  for every accepted socket without a check. With `secure` set, any number of sockets that send nothing sit in the
+  handshake for up to its timeout, each with two tasks, and any number of complete handshakes are paid for before
+  the refusal. There is no limit per address and no hook at accept. The failing test: `max_connections = 2`, a
+  `Secure` whose `openFn` counts and blocks, ten connections; the count must not pass 2. Size: S for the count,
+  M with a hook.
+
 
 None open.

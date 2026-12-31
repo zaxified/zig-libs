@@ -442,6 +442,10 @@ What this module does **not** do, with the reason:
 
 ## Backlog / deferred
 
+- **From the exposure audit of 2026-12-31** (read from the code, not run). Call Home: 16 connections that send
+  nothing fill `max_pending` (`callhome.zig`), and every real device is refused until they time out; there is no
+  share per address. Client: the notification queue is bounded by count (1024 entries of up to 16 MiB), not by
+  octets, so a device the caller pinned and that turns hostile can make it hold about 16 GiB.
 - **More of the live run against netopeer2** (2026-12-25): the candidate datastore, a confirmed commit and `get-schema` have
   not been tried against a foreign server. Size: S.
 Open survey findings; *What is deliberately not done* is the prose list of what is not done.

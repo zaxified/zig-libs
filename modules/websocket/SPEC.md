@@ -418,6 +418,14 @@ The bench binary installs `fastmem`'s `memset` and `memcpy`, as this collection'
 
 ## Backlog / deferred
 
+- **An accepted WebSocket over HTTP/1.1 has no time bound of any kind** (2026-12-31, exposure audit; read from the
+  code, not run). After the 101 `http` lifts every deadline and says the new protocol owns its liveness; `Conn`
+  owns none: no idle time, no write time (a pong to a peer that never reads blocks for ever), no time for the close
+  handshake (a first fragment that is never finished, or our Close answered with pings only, keeps
+  `readMessage` going; `max_frames_after_close` counts only after the PEER's close), no ping schedule. A handler
+  can set `req.setReadDeadline` / `setWriteDeadline` after `accept`; nothing documents that, and it was not
+  tried. Wanted: an idle and a close deadline in `Accepted` / `Conn`, on by default, or at the least the sentence
+  and the recipe in README. Size: S to M.
 - *BOUNCED (waits-external):* **`Conn` reads sized to the frame** — `Conn` over a `std.Io.Reader` fills its buffer greedily, so a large frame straddling
   the buffer's end is copied twice (slower than the accumulator path on 64 KiB frames). fastwebsockets reserves
   `payload + 14` bytes and reads one frame. Doing that here needs a read of an exact length into the reader's buffer,
