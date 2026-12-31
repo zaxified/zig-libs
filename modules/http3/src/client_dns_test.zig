@@ -520,6 +520,9 @@ test "the README's hook, with the module `dns`: an answer, and a server that is 
 }
 
 test "DoH3: the resolver of `dns` asks over this client when it is given as its doh_round_tripper, by POST and by GET" {
+    // `-Dprofile=small` leaves DNS over HTTPS out of `dns`: the resolver would
+    // ask the plain servers, where nothing listens.
+    if (!dns.Resolver.doh_enabled) return error.SkipZigTest;
     var r: ch.Rig = undefined;
     try r.init(ch.plain, .{}, null);
     defer r.deinit();

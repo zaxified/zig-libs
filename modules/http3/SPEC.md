@@ -1378,6 +1378,12 @@ over a kernel's QUIC sockets has to answer these.
   than the bound allows; the figures were not printed). It was a run that compiled the module first; four runs after
   it passed, three of them beside the same suite of another tree, and so did that tree. Cause not known: on a repeat
   run with `HTTP3_STATS=1`, which prints ceiling, held, closed and connections. Size: S.
+- **Two more tests of `serve_memory_test` failed once each, on a loaded machine** (2026-12-31). "max_memory: a page
+  of 100 requests at once is served beside 100 slow clients …" beside three other jobs: 96 of 100 left after 768
+  visits, 767 of them refused, in 60 s (15 handlers running, 18 connections); the 25 `max_memory` tests alone passed
+  right after it. "max_memory: what handlers hold for clients that have gone …" in the ReleaseSafe lane on arm64 of
+  the full CI, without a figure printed. Both tests wait fixed times (300 and 700 ms) for a state of the server.
+  Wanted: the waits ask the server's figures instead of the clock, and the failure prints them. Size: S.
 - **Tests of `client_find_test` that put the HTTP/3 server on the TCP origin's port number can find it taken**
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another
