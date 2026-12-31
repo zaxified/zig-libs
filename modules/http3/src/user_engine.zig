@@ -261,6 +261,8 @@ const App = struct {
         tls.random = a.tls.random;
         // Early data comes by a ticket.
         tls.early_data = if (tls.tickets == null) null else a.tls.early_data;
+        // On the worker: this key is borrowed until `gone`, and a signer may have it for longer.
+        tls.sign_elsewhere = .{};
         return tls;
     }
 
@@ -505,6 +507,8 @@ pub const Engine = struct {
         tls.alpn_protocols = &.{"h3"};
         tls.quic = &e.quic_tls;
         tls.early_data = null;
+        // Only with threads that answer: without them a key that waits for its signature waits for ever.
+        tls.sign_elsewhere = if (o.signers.threads == 0) .{} else o.signers.keys;
         if (setup.replay) |guard| {
             e.quic_tls.accept_early = e.config.acceptEarly();
             // The only size there is in QUIC (RFC 9001 section 4.6.1): flow control bounds it.
@@ -558,6 +562,7 @@ pub const Engine = struct {
             .share_ns = o.engine.user.share_ns,
             .ip6_only = o.ip6_only,
             .close_code = code.no_error,
+            .signers = .{ .threads = o.signers.threads, .waiting = o.signers.waiting },
         }) catch |err| return switch (err) {
             error.InvalidConfig => error.InvalidOptions,
             error.OptionUnsupported => error.Unexpected,
@@ -730,6 +735,11 @@ pub const Engine = struct {
             t.memory_held += w.memory_held;
             t.memory_refused += w.memory_refused;
             t.memory_closed += w.memory_closed;
+            t.signatures += w.signatures;
+            t.signatures_late += w.signatures_late;
+            t.signatures_refused += w.signatures_refused;
+            t.signatures_failed += w.signatures_failed;
+            t.signatures_out += w.signatures_out;
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);

@@ -166,6 +166,66 @@ test "conn: the certificate's key is elsewhere, and its answer comes late, wrong
     }
 }
 
+test "conn: a key the server holds is signed with on another thread, and a signer that cannot sign ends that handshake" {
+    const tlsserver = @import("tlsserver");
+    const Elsewhere = struct {
+        buf: [tlsserver.certverify.max_signature_len]u8 = undefined,
+        len: usize = 0,
+
+        fn run(x: *@This(), req: tlsserver.SignatureRequest) void {
+            const made = tlsserver.certverify.signContent(@fromBackingInt(req.scheme), req.key.?, req.message, null, &x.buf) catch return;
+            x.len = made.len;
+        }
+    };
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    for ([_]bool{ true, false }) |signs| {
+        const d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(d);
+        try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w, .key_elsewhere = true } });
+        defer d.deinit();
+        const s = d.server();
+        // Nobody was asked.
+        s.signatureFailed();
+        try testing.expect(!s.isOver());
+        _ = try d.send(0);
+        try d.deliver(1);
+        try testing.expect(s.notice().? == .signature_needed);
+        try testing.expectEqual(null, s.notice());
+        const wanted = s.signatureRequest().?;
+        // The key of the configuration, where it lies.
+        try testing.expect(wanted.key.?.ed25519 == &w.ed);
+        if (signs) {
+            var x: Elsewhere = .{};
+            const t = try std.Thread.spawn(.{}, Elsewhere.run, .{ &x, wanted });
+            t.join();
+            try testing.expect(x.len != 0);
+            s.provideSignature(x.buf[0..x.len]);
+            try testing.expectEqual(null, s.signatureRequest());
+            // The client checks the signature against the certificate.
+            try d.connect();
+            s.signatureFailed();
+            try testing.expect(!s.isOver());
+        } else {
+            s.signatureFailed();
+            try testing.expectEqual(@as(?quic.TransportError, .fromAlert(80)), d.fault(1));
+            s.signatureFailed();
+            s.provideSignature("too late");
+            try testing.expectEqual(@as(?quic.TransportError, .fromAlert(80)), d.fault(1));
+        }
+    }
+    // Without the option the same key signs in the handshake, and nothing is asked.
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w } });
+    defer d.deinit();
+    _ = try d.send(0);
+    try d.deliver(1);
+    while (d.server().notice()) |n| try testing.expect(n != .signature_needed);
+    try testing.expectEqual(null, d.server().signatureRequest());
+    try d.connect();
+}
+
 test "conn: a server sends three times what it got and no more, close and timers included" {
     var b: Bench = try .init(plain, null);
     defer b.deinit();

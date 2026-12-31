@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (1963/2072, 109 eq) · src 3f8d49df96dc444c
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1973/2082, 109 eq) · src a6f24ac125f91955
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -55,7 +55,7 @@ the project's public reputation, not read or measured.
 | server push: nghttp3 has no call for it, quic-go none | nobody does |
 | ORIGIN frame (RFC 9412) | missing, nobody would |
 | `:authority` checked against the certificate and 421 by the server | left to the handler, nobody would |
-| signing off the worker's thread (`quic` offers `signatureRequest`, not used) | missing, nobody would with ECDSA; RSA stalls the worker |
+| signing off the worker's thread (BoringSSL: `SSL_PRIVATE_KEY_METHOD`; what the three surveyed do with it was not looked at) | done, opt-in: `Options.signers`, RSA by default. Not for a configuration of one client (`Admission.Accept.tls`), and a key that is with somebody else (`CertifiedKey.offload`) is not answered |
 | event "room again" for a detached response (`DetachedEvent.room`) | done |
 | client: migration to another network | done: `Client.move`; by itself with `connections.watch_network` (rtnetlink, which Chromium's address tracker on Linux reads too; not compared with what the three surveyed do); what cannot migrate is retired |
 | client: race with TCP | done: `discovery.race_ms` (TCP made ready beside a new connection after a head start of fixed length; Chromium takes the delay of its TCP job from the path's round trip; not compared with what the three surveyed do) |
@@ -719,6 +719,58 @@ packet, and an object of TLS that is destroyed does not read it.
 memory for the copy ends the connection: a handler could not tell a client without a certificate from one it was not told of. A
 request of early data may run before that; it sees `handshake` false.
 
+### Signatures on other threads
+
+A worker signs once for each handshake, with the certificate's key, and its other connections wait meanwhile. One
+signature took 816.8 µs with RSA-2048, 25.0 µs with ECDSA P-256 and 20.8 µs with Ed25519 (`serve_signers_test`,
+`HTTP3_SIGNERS_BENCH=400 zig build test-http3 -Doptimize=ReleaseFast -Dtest-filter=measure: --summary all`, x86-64,
+2026-12-31, one run beside other jobs; an earlier one gave 695.7, 22.9 and 21.4). `Options.signers` (2026-12-31) has other threads sign:
+
+| `signers` | | |
+|---|---|---|
+| `threads` | 0 | how many threads sign, for all workers together; 0: every key signs on its worker, as before |
+| `waiting` | 1024 | how many signatures of one worker may be out, waiting or being computed; 0 with threads is `InvalidOptions` |
+| `keys` | `.{ .rsa = true }` | which kinds of key go to the threads (`rsa`, `ecdsa`, `ed25519`, `mldsa`); the others sign on the worker |
+
+The mechanism is `quicio`'s (its SPEC, "Signatures on other threads"); the server passes the three figures down and sets
+`tlsserver.Config.sign_elsewhere` in its copy of `Options.tls`, whose own `sign_elsewhere` is not read. What follows from
+it here:
+
+- **RSA only, by default.** The figures above are why: an RSA signature is thirty times the others. What the hand-over
+  costs the worker in place of a signature is not measured, so `keys` leaves ECDSA and Ed25519 where they were, and
+  whoever names them should measure.
+- **The answer finds its connection by place and generation**, not by a pointer: a connection that was closed, timed out
+  or freed while its signature was out gets none, also when another connection has its place, and the signature is dropped
+  (`stats().transport.signatures_late`).
+- **Beyond `waiting` a handshake is refused** (CONNECTION_REFUSED, `signatures_refused`), not signed on the worker. In a
+  wave of handshakes `signatures_out` rises to the bound, new clients are refused from there on and may come again, and
+  open connections are served: their worker only hands blocks over and takes them back. The threads are made at `init`
+  and a peer cannot have another made. A signature that is out holds one block (a copy of what is signed and room for the
+  signature), counted in `connections.max_memory` from the allocation to the free.
+- **The key is not copied.** The threads read it where `Options.tls` keeps it, several at once, until `deinit` returns;
+  what a signature leaves on a thread's stack is cleared as in a handshake on the worker, and each thread's CSPRNG is
+  wiped when the threads end.
+- **A configuration of one client** (`Admission.Accept.tls`) signs on the worker, whatever `keys` says: it is borrowed
+  until `gone`, and a signature that is out would read its key after that.
+- **A signature that fails** (a key that cannot sign what is asked, no memory for the block) ends that handshake with the
+  alert internal_error (`signatures_failed`) and touches no other.
+- **`deinit`** stops the workers, then ends and joins the signers, which finish the signature they are at and give the
+  rest back unsigned, then frees what came back, then the workers. It waits for at most one signature of each thread.
+
+`stats().transport` has `signatures` (given to a handshake), `signatures_late`, `signatures_refused`, `signatures_failed`
+and `signatures_out` (now).
+
+**Measured** (the same run, one worker, `threads = 2`): 400 handshakes with an RSA-2048 key in bursts of 32 every 60 ms,
+and meanwhile one request after the other on a connection that was open before, each case twice. With the key on the
+worker the 99th percentile of a request was 22.5 and 24.6 ms and the longest 32.7 and 44.9 ms (790 and 692 requests);
+with two signers 5.5 and 5.2 ms, and 9.8 and 8.7 ms (1489 and 1546 requests). The median stayed where it was (356 and
+340 µs; 359 and 352 µs), and requests over 2 ms were not fewer (26 and 28; 30 and 27): the rest of a handshake stays on
+the worker. All 400 handshakes were served in both cases and none refused. Clients, server and signers shared the
+machine's processors with other jobs, so the figures say which way it goes, not what a server gets; the table is in
+`quicio`'s SPEC. The test stays in the suite and is skipped without its variable.
+
+**Not tested:** more than one worker under such a wave; a key longer than RSA-2048; ML-DSA keys on the threads.
+
 ## The client
 
 `Client` (`client.zig`) is one hop for `http.Client`: it is given a method, a URL, fields and a body, and gives back a
@@ -1167,6 +1219,16 @@ over TCP, as if it had not been early ("Sent or not").
   (`serve_harness`). Bodies larger than every window, trailers, 103, answers in pieces, event streams left open, handlers
   that block, full pools, clients that give up, fall silent or go, stop with and without grace, two workers, 0-RTT. They
   wait for what they need; `HTTP3_PATIENCE=<seconds>` (20) only ends a test that is stuck. Skipped without loopback.
+- `serve_signers_test` (2026-12-31): with `signers.threads` an RSA key signs on a signer's thread, requests are served,
+  `signatures` says so and `memory_held` is back at zero; none by default, and then every key signs on the worker; only
+  the kinds `keys` names go; `Options.tls.sign_elsewhere` changes nothing without threads; a connection with a
+  configuration of its own signs on the worker; threads with `waiting = 0` are refused at `init`; while a signature is
+  held back an open connection is served and the handshake beyond the bound is refused (`signatures_refused`,
+  `signatures_out`); a server that ends with a signature out joins its signers and nothing stays counted or allocated
+  (leak-checking allocator); a handshake whose signature cannot be had (no memory for its block, by the transport's
+  test seam) is ended, counted in `signatures_failed`, and the next one is served; a signature held back until the
+  server gave its handshake up (`handshake_timeout_ms`) is counted in `signatures_late`. The measurement of "Signatures
+  on other threads" is the last test, skipped without `HTTP3_SIGNERS_BENCH`.
 - `serve_loop_test`: two workers on one thread that polls four descriptors and runs all handlers itself, through a small scheduler
   with `Dispatcher.io` (`baton`); a stop with a handler at work, and one whose connection went first; every verdict of `admission`,
   and `gone` once for six ends of a client, with loops and with threads (what a verdict points to is freed there); `peerOf` with
@@ -1379,6 +1441,10 @@ over a kernel's QUIC sockets has to answer these.
   comes one callback later (two places), the second look of `Own.load` without a writer in between, the wipe of a stack
   copy. Lines of the change without a mutant: the mapping of errors, defaults, field declarations, comptime constants.
   Not in this run: `http`'s `mux.zig` (the fields scanned once), which is that module's.
+- **Mutation 2026-12-31, delta of the signers (10 mutants, all of `user_engine.zig`: what `Options.signers` hands to
+  the group, which keys sign elsewhere, the figures),** ReleaseSafe, schemata: 10 killed,
+  two of them by the time limit, 0 open. The first run left two, both figures nothing read: a signature that could not
+  be had, and one that came back after its handshake was given up; `serve_signers_test` reads both now.
 - **Mutation 2026-12-31, delta of the client's race with TCP (29 mutants, all of `client.zig`: the clocks `race_ms`
   and `full_ms` in the wait for a stream, when TCP is begun and what ends the wait, the task that makes TCP ready,
   the addresses handed on to TCP),** ReleaseSafe, schemata, the client's tests (`client_race_test`,
@@ -1563,7 +1629,12 @@ over a kernel's QUIC sockets has to answer these.
   "at another host"), and a connection ID says nothing about its host unless the caller's own `quic` `cid_generator`
   puts it there, so a load balancer keeps a client at one host by its address (QUIC-LB, draft-ietf-quic-load-balancers,
   is not implemented here).
-- **Signatures of the handshake off the worker.** An RSA signature stands in the way of the worker's other connections.
+- **Signatures of the handshake off the worker** (2026-12-31: `Options.signers` does it for the keys of `Options.tls`,
+  "Signatures on other threads"). What is left: a connection with a configuration of its own (`Admission.Accept.tls`)
+  signs on the worker, because its key may go at `gone` while a signature is out, and holding `gone` back for it is a
+  change of that contract; a key that is with somebody else (`tlsserver.CertifiedKey.offload`) asks for its signature and
+  nobody answers, so its handshake times out; what the hand-over costs is not measured, so nothing says whether ECDSA or
+  Ed25519 should go the same way; a signer that hangs holds `deinit`. Size: S each, when somebody needs it.
 - **A server over QUIC sockets of the kernel**, a second `Options.Engine`, when a kernel has them.
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it
   holds.

@@ -218,6 +218,20 @@ pub const Connection = struct {
     /// out (the client hashes it while the key signs).
     fn sign(self: *Connection) Error!void {
         const req = self.server.signatureRequest().?;
+        // `Config.sign_elsewhere` without a `signer`: here, as without it.
+        if (self.signer == null) if (req.key) |key| {
+            try self.flushOut();
+            var buf: [@import("tls13").certverify.max_signature_len]u8 = undefined;
+            const sig = @import("tls13").certverify.signContent(@fromBackingInt(req.scheme), key, req.message, self.server.config.random, &buf) catch {
+                self.server.signatureFailed();
+                self.flushOut() catch {};
+                return error.SignatureNeeded;
+            };
+            return self.server.provideSignature(sig) catch |err| {
+                self.flushOut() catch {};
+                return err;
+            };
+        };
         const s = self.signer orelse {
             self.server.signatureFailed();
             self.flushOut() catch {};
@@ -1228,6 +1242,80 @@ test "an offloaded key signs through Connection.signer, after the flight so far 
         try testing.expectEqual(@as(?anyerror, error.TlsAlert), peer.err);
         try testing.expectEqual(std.crypto.tls.Alert.Description.internal_error, peer.alert.description);
     }
+}
+
+test "sign_elsewhere over a Connection: without a signer the key signs here, after the flight so far went out" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // The configuration's randomness, and where the flight was each time it was drawn from.
+    const Watch = struct {
+        rig: *GuardRig,
+        inner: std.Random,
+        /// Draws with something sent and nothing left to send.
+        at_rest: usize = 0,
+
+        fn fill(w: *@This(), buf: []u8) void {
+            if (w.rig.flushed != 0 and w.rig.conn.server.pendingOutput().len == 0) w.at_rest += 1;
+            w.inner.bytes(buf);
+        }
+    };
+    const g = try GuardRig.createWith(gpa, true);
+    defer g.destroy();
+    g.cfg.sign_elsewhere = .{ .ecdsa = true };
+    var watch: Watch = .{ .rig = g, .inner = g.prng.random() };
+    g.cfg.random = .init(&watch, Watch.fill);
+    var got: [5]u8 = undefined;
+    var peer: GuardRig.Peer = .{ .rig = g, .mode = .read_then_send, .got = &got };
+    var peer_thread: GuardRig.Joined = .{ .t = try std.Thread.spawn(.{}, GuardRig.Peer.run, .{&peer}) };
+    defer peer_thread.join();
+    errdefer g.shutdown();
+    try g.conn.handshake();
+    // What the ServerHello drew came before anything was sent. The signature drew its own from the same
+    // source, with the flight through the Certificate out.
+    try testing.expectEqual(@as(usize, 1), watch.at_rest);
+    try g.conn.writeAll("hello");
+    try testing.expectEqualStrings("a", (try g.conn.read()).?);
+    try g.conn.close();
+    try testing.expectEqual(null, try g.conn.read());
+    peer_thread.join();
+    // The client checked the CertificateVerify.
+    try testing.expectEqual(null, peer.err);
+    try testing.expectEqualStrings("hello", &got);
+    try testing.expectEqual(@as(usize, 0), g.unguarded_sends);
+}
+
+test "sign_elsewhere over a Connection: with a signer the signature is the signer's" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const Signer = struct {
+        signed: usize = 0,
+        rig: *GuardRig,
+
+        fn sign(ctx: ?*anyopaque, scheme: u16, message: []const u8, out: []u8) error{SigningFailed}![]const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.signed += 1;
+            return @import("tls13").certverify.signContent(@fromBackingInt(scheme), .{ .ecdsa_p256 = &s.rig.p256 }, message, null, out) catch error.SigningFailed;
+        }
+    };
+    const g = try GuardRig.createWith(gpa, true);
+    defer g.destroy();
+    g.cfg.sign_elsewhere = .{ .ecdsa = true };
+    var signer: Signer = .{ .rig = g };
+    g.conn.signer = .{ .ctx = &signer, .sign = Signer.sign };
+    var got: [5]u8 = undefined;
+    var peer: GuardRig.Peer = .{ .rig = g, .mode = .read_then_send, .got = &got };
+    var peer_thread: GuardRig.Joined = .{ .t = try std.Thread.spawn(.{}, GuardRig.Peer.run, .{&peer}) };
+    defer peer_thread.join();
+    errdefer g.shutdown();
+    try g.conn.handshake();
+    try testing.expectEqual(@as(usize, 1), signer.signed);
+    try g.conn.writeAll("hello");
+    try testing.expectEqualStrings("a", (try g.conn.read()).?);
+    try g.conn.close();
+    try testing.expectEqual(null, try g.conn.read());
+    peer_thread.join();
+    try testing.expectEqual(null, peer.err);
+    try testing.expectEqualStrings("hello", &got);
 }
 
 test "what a writer left in an open record is sealed before the reader queues anything" {

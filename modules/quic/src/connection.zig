@@ -1548,6 +1548,13 @@ pub const Connection = struct {
         t.provideSignature(signature, &sink) catch c.fail(.internal_error, null);
     }
 
+    /// Whoever was to sign cannot: the handshake ends with the alert internal_error, as after a signature that
+    /// is wrong. Nothing was asked for, or the connection is over: nothing happens.
+    pub fn signatureFailed(c: *Connection) void {
+        if (c.isOver() or c.signatureRequest() == null) return;
+        c.fail(.fromAlert(80), null);
+    }
+
     // ── for the endpoint ────────────────────────────────────────────────────
 
     /// Connection IDs to make or to forget (RFC 9000 §5.1.1). Ask until null after every `receive`.

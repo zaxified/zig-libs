@@ -9,6 +9,7 @@ const worker = @import("worker.zig");
 pub const Group = group.Group;
 pub const Options = group.Options;
 pub const StopOptions = group.StopOptions;
+pub const Signers = group.Signers;
 pub const InitError = group.InitError;
 pub const InitSocketsError = group.InitSocketsError;
 pub const NonQuic = worker.NonQuic;
@@ -46,6 +47,7 @@ pub const meta = .{
 test {
     _ = @import("signal.zig");
     _ = @import("handover.zig");
+    _ = @import("signers.zig");
     _ = @import("token_file.zig");
     _ = group;
     _ = worker;
