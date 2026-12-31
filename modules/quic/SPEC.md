@@ -1955,6 +1955,22 @@ not change.
 
 - **Never:** a list of ACK ranges or any other allocation in a parser.
 - **Not now:** `preferred_address`, more than one path in use.
+- **Decided against 2026-12-31, after a measurement: a STREAM payload sealed from the send buffer's pieces straight
+  into the datagram.** Today it is copied into the packet and sealed there. A consumer's profile of an HTTP/3
+  server sending answers of 64 KiB had `Streams.writeData` into the packet at 4.4 % of a worker's cycles
+  (`NiKey(256).sealBody` 16.5 %, the copy into the send buffer before it 4.3 %), and a seal that takes its plaintext
+  in pieces (the counter mode over the pieces, GHASH over what was written; for both ciphers and the soft path)
+  would leave that copy out. As far as known the other stacks copy and seal in place too (not checked in their
+  sources). Measured alone on 2026-12-30, before any of it was written (a probe over `aesgcm`'s keyed context,
+  ReleaseFast, one run on a machine that was not quiet, best of 21 rounds of 400,000 packets): 1,300 octets copied
+  into the packet and sealed there against sealed straight from where they lie, which is the cut's best case (one
+  piece, no bookkeeping). AES-128: 303 against 282 ns a packet with the source in a ring of 64 KiB, 310 against 287
+  with 2 MiB, 350 against 326 with 256 MiB; AES-256: 390 against 372, 398 against 377, 439 against 405. So 18 to 34
+  ns a packet, 5 to 8 % of the seal, about 1 to 1.8 us of the 124.5 us an answer of 64 KiB cost in that profile (51
+  packets): 0.9 to 1.4 %. Most of the profile's 4.4 % was the first read of the octets, which the seal would pay
+  instead. That is not worth a seal in pieces in three implementations. What would open it again: answers of
+  megabytes as the common case, with the figure measured there. Measured beside it and not asked for: a larger
+  chunk pool (the endpoint keeps 64 chunks of 2 KiB; keeping 2,048 gave -1.1 % instructions, inside the noise).
 
 ## Open
 
@@ -1963,23 +1979,6 @@ not change.
 
 ## Backlog / deferred
 
-- **A STREAM payload is copied into the packet and sealed there** (2026-12-30, a consumer's request with its
-  profile of an HTTP/3 server sending answers of 64 KiB: `Streams.writeData` into the packet 4.4 % of a worker's
-  cycles, `NiKey(256).sealBody` 16.5 %, the copy into the send buffer before it 4.3 %). Sealing from the send
-  buffer's pieces straight into the datagram (the counter mode over the pieces, GHASH over what was written) would
-  leave the copy into the packet out. As far as known the other stacks copy and seal in place too (not checked in
-  their sources), so this goes beyond the field; the share is a profile's, so an upper bound. Size: M (a seal that
-  takes its plaintext in pieces, for both ciphers and the soft path). Measured with it and NOT asked for: a larger
-  chunk pool (the endpoint keeps 64 chunks of 2 KiB; keeping 2,048 gave -1.1 % instructions, inside the noise).
-  **Measured alone 2026-12-30, before any of it was written** (a probe over `aesgcm`'s keyed context, ReleaseFast,
-  one run on a machine that was not quiet, best of 21 rounds of 400,000 packets): 1,300 octets copied into the
-  packet and sealed there against sealed straight from where they lie, which is the cut's best case (one piece, no
-  bookkeeping). AES-128: 303 against 282 ns a packet with the source in a ring of 64 KiB, 310 against 287 with 2 MiB,
-  350 against 326 with 256 MiB; AES-256: 390 against 372, 398 against 377, 439 against 405. So 18 to 34 ns a packet,
-  5 to 8 % of the seal, about 1 to 1.8 us of the 124.5 us an answer of 64 KiB cost in that profile (51 packets):
-  0.9 to 1.4 %. Most of the profile's 4.4 % was the first read of the octets, which the seal would pay instead. On
-  this figure the change is not worth a seal in pieces in three implementations; it stays here in case answers of
-  megabytes become the common case and the figure is measured again there.
 - **Packets later than 128 packets behind** — done 2026-12-30: the memory of scattered packets and the time
   threshold that adapts (see *Rules chosen where the RFCs leave one*). What is left: on a fast path a late packet is more than 128 numbers
   behind (at 500 Mbit/s that is 2.5 ms), the packet threshold gives it up at its cap, and no clock helps: with
