@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (1931/2039, 108 eq) · src 45c5f94c84f31e50
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1931/2039, 108 eq) · src a38c30dfcdf1fbda
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1331,6 +1331,8 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Source re-pin 2026-12-31 (no run, `45c5f94c84f31e50` → `a38c30dfcdf1fbda`):** tests only: the test of a resolver
+  over HTTP/3 is skipped where `dns` is built without DoH.
 - **Source re-pin 2026-12-29 (no run, `a291e9b2dfde6576` → `c09bee7c7304ffe2`):** tests only: a shorter idle timeout in one Debug case that waits it out.
 - **Source re-pin 2026-12-29 (no run, `9f35ca9ba99668d2` → `a291e9b2dfde6576`):** tests only: ceilings for connections without AES of the CPU, a steady allocator, a sweep skipped without TLS.
 - **Source re-pin 2026-12-28 (no run, `886266f8362f20c9` → `9f35ca9ba99668d2`):** tests only, two of the memory ceiling on a loaded machine.
@@ -1344,6 +1346,13 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **What the exposure audit of 2026-12-31 read and did not fix** (from the code, not run). The server's own
+  refusals (reset and glitch budgets, timeouts, 431 and 413) are not counted in `Server.stats()`, so an operator
+  under attack sees `quic`'s counters only. Three known or documented ones were confirmed as the ways one host
+  takes the server from the others at the defaults: all 10,000 connection places held with PINGs
+  (`request_idle_timeout` 0, no ceiling per host; the entry on a limit of connections for each address, below);
+  four connections of eight slow readers hold all 32 handler threads (`write_rate` and `body_rate` 0, README); no
+  bound on the memory of all connections (`ceiling` null, `max_memory` 0, README).
 - **A body that begins while the owner has no rest has no looks until the next rest** (2026-12-30, read in the
   mutation run over `body_limits`, not reproduced). `looks_due` is worked out in `nextClock`, which `rest` calls only
   when a turn ends in `.wait`. A body with a rate that begins in a run of turns that all end in `.again` is not looked
@@ -1371,6 +1380,12 @@ over a kernel's QUIC sockets has to answer these.
   than the bound allows; the figures were not printed). It was a run that compiled the module first; four runs after
   it passed, three of them beside the same suite of another tree, and so did that tree. Cause not known: on a repeat
   run with `HTTP3_STATS=1`, which prints ceiling, held, closed and connections. Size: S.
+- **Two more tests of `serve_memory_test` failed once each, on a loaded machine** (2026-12-31). "max_memory: a page
+  of 100 requests at once is served beside 100 slow clients …" beside three other jobs: 96 of 100 left after 768
+  visits, 767 of them refused, in 60 s (15 handlers running, 18 connections); the 25 `max_memory` tests alone passed
+  right after it. "max_memory: what handlers hold for clients that have gone …" in the ReleaseSafe lane on arm64 of
+  the full CI, without a figure printed. Both tests wait fixed times (300 and 700 ms) for a state of the server.
+  Wanted: the waits ask the server's figures instead of the clock, and the failure prints them. Size: S.
 - **Tests of `client_find_test` that put the HTTP/3 server on the TCP origin's port number can find it taken**
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another

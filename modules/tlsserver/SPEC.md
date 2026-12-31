@@ -8,7 +8,7 @@
 
 **Ahead:** feature — Encrypted Client Hello server, RFC 9849: 45 BoGo ECH-Server tests, Go 1.26's ECH client live and replayed (measured 2026-10-22) · feature — offloaded asynchronous CertificateVerify signing for HSM/KMS or a signing thread: BoGo's 49 Async tests through it (measured 2026-10-22) · feature — delegated credentials, RFC 9345: BoGo's DelegatedCredentials server tests (measured 2026-10-22) · feature — sealed connection migration to another process, serialize and deserialize (measured 2026-10-22) · feature — 0-RTT on stateless tickets with a replay guard (measured 2026-10-22) · feature — RFC 8449 record_size_limit: tlsfuzzer test-record-size-limit, every TLS 1.3 case (measured 2026-10-22) · feature — dynamic record sizing with an idle reset (measured 2026-10-22) · feature — the JA4 client fingerprint (measured 2026-10-22)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-30 (1946/2070, 124 eq) · src db0479116ddab6cd
+**Audit:** review 2026-11-12 · mutation 2026-12-31 (1956/2080, 124 eq) · src f4779d23210c367a
 
 **Hardening:** fuzz 2026-10-22 (after the grade-1 features, ReleaseSafe driver, 4 jobs: `tlsserver-ech` 1,000,000 runs clean, new — the inner hello rebuilt from a model, every fault refused with its error; `tlsserver-hello` 4,000,000, `tlsserver-server` 160,000 (ECH recordings included), `tlsserver-keyupdate` 400,000 (its model fixed: an empty record no longer refills the budget), `tlsserver-quic` 800,000, `tlsserver-record` 8,000,000, `tlsserver-inbound` 1,200,000, `tlsserver-keys` 400,000, `tlsserver-clientauth` 1,200,000, all clean; earlier: `tlsserver-quic`, 800,000 runs, clean, TLSSERVER_FUZZ: recorded Go QUICClient sessions whole, in pieces, flipped, at a wrong level, cut short; reach 8/8 in 400 seeds; `tlsserver-record`, 12,000,000-run budget, clean, TLSSERVER_FUZZ; 5 planted mutants all caught; `tlsserver-inbound`, 1,200,000 runs, clean, 5 planted mutants caught; `tlsserver-hello`, 4,000,000 runs, clean, 6 planted mutants caught; `tlsserver-server`, 160,000 runs, clean, 5 planted mutants caught) · ct 2026-12-13 (ctgrind, target `load` added: ECDSA key files with the scalar tainted, 13 in-file, all public verdicts and scans; 2026-10-22 target `ech` added: the recorded Go ECH sessions with the ECH private key tainted, 456 in-file contexts all on the decrypted inner hello, none on the key; hs/app/ticket unchanged 28/8/77; earlier the ClientHello to the first flight with the randomness and certificate key tainted, record seal/open per suite with the traffic secret tainted, ticket issue + resumption with the STEK tainted; `hs` 28 / `app` 8 / `ticket` 77 in-file, none a branch on a key — signing/kex verdicts below `tls13`/`p256`/std, AEAD/binder/Finished verdicts, the padding scan and the parse of decrypted tickets and records) · panic 2026-10-28 (independent sweep of every pub entry point: ECH retry-config buffer, `findShare` linear, caller-contract asserts made total or errors; hello 300,000 + server 30,000 driver runs clean after it)
 
@@ -1111,6 +1111,8 @@ Test classes, by area:
   run. One is killed by a case added here: without the check that a certificate behind the leaf parses, a
   certificate with a bent issuer that still shows its dates gave a limit, where the limit must be 0. Equivalent: the
   limit set for a raw public key, which only `serialize` reads and writes for an X.509 leaf alone.
+- **Delta mutation 2026-12-31** (a protected record with no octets costs one octet of the early-data budget and does
+  not open without one, `inbound.zig`): 10 mutants, ReleaseSafe, schemata: 10 killed, 0 open, by the suite as it was.
 
 ## What is deliberately not done
 
@@ -1178,6 +1180,11 @@ records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
+- **Empty application-data records that open are not limited** (2026-12-31, exposure audit; LOW, read from the
+  code). A record with a valid tag and no content costs the peer an AEAD operation and yields nothing; a caller
+  whose read timeout every record renews is kept busy by them. `http` bounds it since 2026-12-31 (the request's
+  budget starts with the first octet of the wait); README here does not tell other callers to set an absolute
+  deadline for a wait.
 - **The limit of a ticket does not see the trust anchor (2026-12-30).** A ticket for a client certificate ends with the earliest `notAfter`
   of the chain the client sent (done 2026-12-30; it was the leaf's alone). The anchor the verifier ended its path at is not in that chain:
   its own end, or its removal from the verifier's set, does not end a ticket, so a resumption can outlive either by the lifetime of the

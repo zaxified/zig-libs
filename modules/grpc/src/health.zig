@@ -21,11 +21,14 @@
 //!     unregistered service, not an error), then one message per change.
 //!
 //! A `Watch` handler blocks its call on a condition variable and wakes once a
-//! second to honour the call's deadline. It ends when the deadline expires, the
-//! client's stream breaks (the next send fails), or `Health.shutdown` is called
-//! (every status becomes `NOT_SERVING`, watchers are told, then finish with OK).
-//! A client that disconnects while the status is stable is noticed only at the
-//! next change or deadline: no write happens in between.
+//! second to ask whether the call's deadline passed and whether its client is
+//! still there (`Call.clientGone`). It ends when the deadline expires, the
+//! client resets the stream or closes the connection, or `Health.shutdown` is
+//! called (every status becomes `NOT_SERVING`, watchers are told, then finish
+//! with OK). Where `Call.clientGone` cannot watch (HTTP/2 served without
+//! `Router.pool` or a dispatcher), a client that disconnects while the status
+//! is stable is noticed only at the next change or deadline: no write happens
+//! in between.
 
 const std = @import("std");
 const protobuf = @import("protobuf");
@@ -172,9 +175,9 @@ pub fn Service(comptime get: fn (*server.Call) *Health) server.Service {
                         .raw = .fromMilliseconds(1000),
                         .clock = .awake,
                     } }) catch |e| switch (e) {
-                        error.Timeout => {
-                            if (s.call.expired()) break;
-                        },
+                        // A tick: the deadline and the client are asked below,
+                        // outside the registry's lock.
+                        error.Timeout => break,
                         error.Canceled => {
                             h.mutex.unlock(h.io);
                             return s.call.fail(.cancelled, "watch canceled");
@@ -192,6 +195,11 @@ pub fn Service(comptime get: fn (*server.Call) *Health) server.Service {
                 }
                 if (done) return;
                 if (s.call.expired()) return s.call.fail(.deadline_exceeded, "context deadline exceeded");
+                // A client that reset the stream or closed the connection is
+                // not seen by a handler that neither reads nor writes: without
+                // this question the call, and under a pool its worker, would
+                // stay until the next status change.
+                if (s.call.clientGone()) return s.call.fail(.cancelled, "the client is gone");
             }
         }
     };

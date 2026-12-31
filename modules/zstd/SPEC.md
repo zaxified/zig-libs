@@ -6,7 +6,7 @@
 
 **Scope:** parity — libzstd 1.6.0 (surveyed 2026-09-30 at 1.5.7; brought to 1.6.0 on 2026-12-25)
 
-**Audit:** review 2026-09-26 · mutation 2026-12-29 (3779/4375, 596 eq) · src 45ca0891f55857d9
+**Audit:** review 2026-09-26 · mutation 2026-12-29 (3779/4375, 596 eq) · src 3275ad046c919bcd
 
 **Hardening:** fuzz 2026-10-07 (2,000–40,000 runs clean per target, 6 targets, ZSTD_FUZZ; found the stale raw-block underflow, fixed) · ct n/a — compression only (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point, decoder and encoder + dictionaries, + blind review: caller sequence offsets and `stable_in_buffer` positions refused, crafted dictionaries no longer drive negative shifts, ring-wrap copies and zero-byte `decompressContinue` writes stay inside dst; empty writer buffers total; a `decompress` whose src starts before dst and overlaps it a checked panic)
 
@@ -1899,6 +1899,8 @@ Test classes, by area:
 - **Portability**: `check-portable` is compile-only. Beyond it the test suite is executed under qemu (`zig build test-zstd -Dtarget=<t> -Doptimize=ReleaseSafe`) on `x86-linux-musl`, `arm-linux-musleabihf` and `s390x-linux-musl` (64-bit big-endian, to separate the two axes `.linux32` conflates) in full, and on `mips-linux-musl` with `-Dcpu=baseline+mips32+soft_float` (`.linux32` itself) with `mt_test` skipped and `context_test` / `stream_test` trimmed, because `qemu-mips` trips its own page-tracking assertion on their allocation churn. A differential run of libzstd itself (`tools/zref.c` built with `zig cc` for x86-64, i386 and mips) shows its output does not depend on word size or byte order for the corpus's inputs; this module compiled for i386 matches libzstd's i386 build; and a large input at levels 5, 17 and 19 differs between little- and big-endian libzstd exactly where the pre-splitter's cut moves (the decision under *Portability*).
 - **Constant time**: n/a, compression only (the card's Hardening line records the keyword review).
 - **Mutation**: the whole-module run (the decoder, then the encoder in groups) ended with open ids by decision; they are not a defect claim. They are worked down in batches of about 20 ids, one schemata build per batch, each batch updating the card's counts; later changes are covered by delta mutation of the changed lines, never a whole-module rerun. Not mutated by decision: `dict_builder.zig`, `zdict.zig`, `zstdmt.zig`, `seekable.zig`, `seqapi.zig`, `huf_asm.zig` (`block_asm.zig` is: see the 2026-12-10 delta).
+- **Source re-pin 2026-12-31 (no run, `45ca0891f55857d9` → `3275ad046c919bcd`):** tests only. One test of
+  `open13_test.zig` that compresses with a lazy strategy is skipped where the build has none (`all_strategies` false).
 - **Source re-pin 2026-12-22 (no run, `9e246be8e702ca05` → `c0d65b274fff0305`):** tests only. One level 7 test in
   `frame_open_test.zig` is skipped where the build has no such strategy (`all_strategies` false); no production code changed.
 - **Source re-pin 2026-12-22 (no run, `837a4bd4ca949591` → `1beddb08f40f82a6`):** tests only. `chunk_test.zig` skips its one

@@ -6,7 +6,7 @@
 
 **Scope:** parity — Eclipse Mosquitto 2.1.2 broker + client libraries (paho, autopaho, rumqttc, mochi-mqtt): MQTT 3.1.1 and 5.0, QoS 0–2 both ways, sessions, extended AUTH, `$SYS`, bridging, persistence seam, ACL/password files, reconnect + in-flight resume, operator limits (surveyed 2026-09-30, re-surveyed 2026-10-16, gaps closed 2026-10-17)
 
-**Audit:** review 2026-10-01 · mutation 2026-12-28 (290/318, 28 eq) · src 1e483bea671ffd54
+**Audit:** review 2026-10-01 · mutation 2026-12-31 (305/333, 28 eq) · src 18a4ef4f857d6890
 
 **Hardening:** fuzz 2026-10-17 (200,000-run budget per harness clean, MQTT_FUZZ: decode ×4, acl-parse, broker-session) · fuzz 2026-10-19 (100,000 runs, new MQTT_FUZZ harness broker-multi: shared client ids, 3.1.1 + 5.0, persistent sessions, delayed Wills, failing subscriber transports) · ct 2026-10-17 (ctgrind: CONNECT password + auth data tainted, `encode` + `decode`, 0 in-file; `acl.Passwords.verify` password tainted, 0 in acl.zig) · panic 2026-10-29 (sweep of every pub entry point, wire + session, + blind review: clock overflows, per-packet compaction and fanout linear; a non-reading subscriber is cut after `TcpServer.write_timeout_ms` (10 s) instead of blocking publishers; `Config.max_subscription_nodes` 1 Mi)
 
@@ -62,7 +62,10 @@ registry mutations and the fan-out *snapshot* — never a socket write. The reta
 de-duplicated per packet (a filter repeated in one packet is walked once) and bounded by
 `max_retained_deliveries` / `max_retained_bytes`: otherwise a few hundred bytes of SUBSCRIBE could
 snapshot the whole retained store once per filter under the lock, and `Broker.mutex` is a pure spinlock
-with no yield, so every other handler thread would burn a core waiting. Each connection has its own
+with no yield, so every other handler thread would burn a core waiting. The copies of all SUBSCRIBEs together
+are bounded by `max_retained_in_flight_bytes` (64 MiB): each is held until its client has taken it, and until
+2026-12-31 `max_connections` slow subscribers held as many envelopes (exposure audit; the bound itself is tested,
+the thousand slow clients were not run). Each connection has its own
 `tx_lock`, and fan-out readers reference-count targets so a mid-fan-out disconnect never writes to
 freed memory; a per-subscriber delivery failure is contained to that subscriber. Same caller-driven
 socket-free seam as the client, reversed; `TcpServer` is an optional `std.Io.net` accept loop
@@ -505,6 +508,12 @@ and the `group.await` after the count is zero. 19 mutants had survived the suite
 `+` and `#`, the group key left by an allocation failure, serving again after a cancel, a connection for which no
 task starts, refused subscribes and acknowledgements of the wrong kind.
 
+**Delta mutation 2026-12-31** (`max_retained_in_flight_bytes`: the bound on copies of retained messages that
+subscribers are being sent, its count and where the octets are given back), ReleaseSafe, schemata: 15 mutants, 15
+killed, 0 open. Two survived the suite (`>` for `>=` at the bound; the octets given back before the copy is written)
+and are killed by a test added for them: a copy that fits exactly is sent, one octet less is not, and the octets are
+held while the client is written to. The default (64 MiB) is a compile-time value and has no mutant.
+
 ## Performance
 
 The bench is `zig build bench-mqtt` (`BENCH_ROUNDS=5`, ReleaseFast): one raw driver loads our `TcpServer` and Mosquitto 2.1.2 (podman, `set_tcp_nodelay true`, `max_queued_messages 0`; ours with `tcp_nodelay` and unbounded queues, since MQTT has no end-to-end flow control and bounded queues would compare drop policies). The card's Performance line carries the figures and is authoritative.
@@ -531,6 +540,15 @@ is used up by a write is ended by the server's `stopping` flag before its next r
 retried with a back-off of 10 ms to 1 s.
 
 ## Backlog / deferred
+
+- **`TcpServer` counts connections after the TLS handshake, and has no share per address** (2026-12-31, exposure
+  audit; read from the code, not run). `connMain` starts the watchdog task, runs `Secure.openFn`, starts the
+  outbox, and only then calls `Broker.accept`, where `max_connections` is; `acceptUntilShutdown` starts a task
+  for every accepted socket without a check. With `secure` set, any number of sockets that send nothing sit in the
+  handshake for up to its timeout, each with two tasks, and any number of complete handshakes are paid for before
+  the refusal. There is no limit per address and no hook at accept. The failing test: `max_connections = 2`, a
+  `Secure` whose `openFn` counts and blocks, ten connections; the count must not pass 2. Size: S for the count,
+  M with a hook.
 
 
 None open.

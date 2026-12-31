@@ -1979,6 +1979,14 @@ not change.
 
 ## Backlog / deferred
 
+- **A share of half-open handshakes for each host** (2026-12-31, exposure audit; read from the code, not run). One
+  address that answers Retries (an Initial, the Retry, the Initial again with the token, then silence; about 400 a
+  second) fills `drop_from` (4000 handshakes, or its octets first) within the handshake timeout, and from then on
+  `endpoint.zig` drops every new client's Initial without a reply, validated or not. The attacker pays about
+  1 MB/s; the server a signature per handshake and up to its handshake memory. `quicio` and `http3` give `incoming`
+  and `Admission` to build a share from; nothing does by default. The failing test: `drop_from.handshakes = 16`, one
+  address completes Retry 16 times and stops; an Initial from a second address must still get `.incoming` or a
+  Retry. Size: M.
 - **Packets later than 128 packets behind** — done 2026-12-30: the memory of scattered packets and the time
   threshold that adapts (see *Rules chosen where the RFCs leave one*). What is left: on a fast path a late packet is more than 128 numbers
   behind (at 500 Mbit/s that is 2.5 ms), the packet threshold gives it up at its cap, and no clock helps: with

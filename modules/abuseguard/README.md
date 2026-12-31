@@ -189,7 +189,9 @@ var guard2: abuseguard.Guard = .init(gpa, .{ .on_event = .{ .run = Fw.run } });
   means a malformed record only. The text codec is one line per record, `#` comments and
   blank lines ignored on read.
 - **Bounded store (the store must not be an abuse vector itself):** at most
-  `max_tracked_ips` entries. Fully-lapsed entries (no live connections, no
+  `max_tracked_ips` entries. A key with nothing to remember loses its entry
+  when its last connection closes, so connections that do nothing wrong
+  cannot fill the store. Fully-lapsed entries (no live connections, no
   ban, no offenses, greylist over, strikes decayed away) are swept from the
   LRU tail on insert; at the cap the least-recently-used evictable entry is
   dropped. Entries with live connections are **never** evicted (their loss

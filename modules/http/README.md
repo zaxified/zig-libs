@@ -901,7 +901,9 @@ success never calls it.
 before its first byte (its buffer slab and bookkeeping), and the server has
 no built-in connection cap: `Options.on_connect` is the admission control and
 `Server.activeConnections()` its input, so size `max connections x 46 KiB`
-into the process budget.
+into the process budget. With `Options.tls` every connection has its TLS
+record buffers on top (about 16 KiB for input and the handshake flight for
+output; `tls_listener.Options`).
 
 **Size limits** (all configurable in `Options`):
 
@@ -936,7 +938,7 @@ timeouts:
 | Timeout | Default | Bounds |
 |---|---|---|
 | `read_timeout_ms` | 10 s | any single read **stall**: head wait, body wait, keep-alive idle |
-| `request_timeout_ms` | 60 s | one whole request read — head + body from the request's first byte, **dribble included** (Go `ReadTimeout`; re-checked at every refill, so slowloris byte-trickling is bounded). The keep-alive wait before it is not counted (it was until 2026-10-12). Handler compute and response writing are not counted |
+| `request_timeout_ms` | 60 s | one whole request read — head + body from the request's first byte, **dribble included** (Go `ReadTimeout`; re-checked at every refill, so slowloris byte-trickling is bounded). The keep-alive wait before it is not counted (it was until 2026-10-12). Handler compute and response writing are not counted. **It also bounds what comes before the first request**, from `accept`: the PROXY header, the TLS handshake and the look for the HTTP/2 preface share one such budget (with `read_header_timeout_ms`, when set, as the tighter one), and on HTTP/1.1 it starts with the first octet that arrives during the wait for a request, so TLS records that carry nothing of a request cannot hold the connection |
 | `read_header_timeout_ms` | off | the head alone, absolute from its first byte (Go `ReadHeaderTimeout`): a head sent a line at a time passes every stall timeout, not this |
 | `idle_timeout_ms` | off | the keep-alive wait for the next request, absolute, in place of `read_timeout_ms` there (Go `IdleTimeout`) |
 | `write_timeout_ms` | 10 s | any single write **stall** (peer stops reading — slow-read attack); per socket write. A trickle-reading peer restarts the window per write |

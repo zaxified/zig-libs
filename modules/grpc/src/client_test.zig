@@ -1843,13 +1843,24 @@ const Rig = struct {
     }
 
     fn start(r: *Rig, alpn: ?[]const []const u8) !void {
+        return r.startWith(alpn, 8, &services, null, &.{});
+    }
+
+    fn startWith(
+        r: *Rig,
+        alpn: ?[]const []const u8,
+        workers: usize,
+        served: []const grpc.Service,
+        context: ?*anyopaque,
+        interceptors: []const grpc.Interceptor,
+    ) !void {
         if (comptime !http.Server.tls_enabled) if (alpn != null) return error.SkipZigTest;
         r.threaded = .init(gpa, .{});
         errdefer r.threaded.deinit();
         const io = r.threaded.io();
-        r.pool = try .init(gpa, io, .{ .workers = 8 });
+        r.pool = try .init(gpa, io, .{ .workers = workers });
         errdefer r.pool.deinit();
-        r.router = .{ .gpa = gpa, .services = &services, .pool = r.pool };
+        r.router = .{ .gpa = gpa, .services = served, .pool = r.pool, .context = context, .interceptors = interceptors };
         var o = r.router.httpOptions(.{ .handler = grpc.handleHttp });
         r.secure = alpn != null;
         if (alpn) |names| {
@@ -1892,6 +1903,131 @@ const Rig = struct {
         r.threaded.deinit();
     }
 };
+
+test "server: health Watch ends when its client resets the stream, and the pool's only worker is free again" {
+    // A client that opens Watch without a deadline and goes away must not keep
+    // the handler: the status may not change for days, and under a
+    // HandlerPool every such call holds a worker that no other RPC gets.
+    var hio: Io.Threaded = .init(gpa, .{});
+    defer hio.deinit();
+    var h = grpc.Health.init(hio.io(), gpa);
+    defer h.deinit();
+    try h.set("svc", .serving);
+    const Seen = struct {
+        var watch_status: std.atomic.Value(u32) = .init(std.math.maxInt(u32));
+        fn after(_: ?*anyopaque, c: *grpc.ServerCall) void {
+            if (std.mem.eql(u8, c.method, "Watch")) watch_status.store(@backingInt(c.status), .release);
+        }
+    };
+    Seen.watch_status.store(std.math.maxInt(u32), .release);
+    var r: Rig = undefined;
+    try r.startWith(null, 1, &.{grpc.health.service_from_context}, &h, &.{.{ .after = Seen.after }});
+    defer r.stop();
+    // Runs before `r.stop`: a Watch that nothing ended would hold it.
+    defer h.shutdown();
+
+    const Req = grpc.health.HealthCheckRequest;
+    const Resp = grpc.health.HealthCheckResponse;
+    var s: Side = undefined;
+    try s.to(&.{r.address()}, .{});
+    {
+        errdefer s.stop() catch {};
+        {
+            var watch = try grpc.ClientStream(Req, Resp).start(s.client, "/grpc.health.v1.Health/Watch", .{});
+            defer watch.deinit(); // not finished: RST_STREAM(CANCEL)
+            try watch.send(.{ .service = "svc" });
+            try watch.closeSend();
+            var first = (try watch.receive()).?;
+            defer first.deinit();
+            try testing.expectEqual(grpc.health.ServingStatus.serving, first.value.status);
+        }
+        // The handler is in its wait, on the only worker. This call gets that
+        // worker when Watch gives it back, which is within one tick of the wait.
+        var reply = try s.client.unary(Req, Resp, "/grpc.health.v1.Health/Check", .{ .service = "svc" }, .{
+            .timeout = .fromMillis(4000),
+        });
+        defer reply.deinit();
+        try testing.expectEqual(grpc.health.ServingStatus.serving, reply.value.status);
+        // What an interceptor sees of the abandoned call: CANCELLED, as grpc-go
+        // reports a context that its client cancelled.
+        try testing.expectEqual(@as(u32, @backingInt(grpc.Status.cancelled)), Seen.watch_status.load(.acquire));
+        // Nothing was said after the first status: the watch did not end by a change.
+        h.mutex.lockUncancelable(h.io);
+        const delivered = h.delivered;
+        h.mutex.unlock(h.io);
+        try testing.expectEqual(@as(u64, 1), delivered);
+    }
+    try s.stop();
+}
+
+fn openFds() !usize {
+    var d = try Io.Dir.cwd().openDir(testing.io, "/proc/self/fd", .{ .iterate = true });
+    defer d.close(testing.io);
+    var it = d.iterate();
+    var n: usize = 0;
+    while (try it.next(testing.io)) |_| n += 1;
+    return n;
+}
+
+/// A handler that asks `clientGone` at three moments and says what it heard.
+const WebAsk = struct {
+    const unset: u8 = 2;
+    var io: Io = undefined;
+    var before_body: std.atomic.Value(u8) = .init(unset);
+    var alive: std.atomic.Value(u8) = .init(unset);
+    var after_close: std.atomic.Value(u8) = .init(unset);
+
+    fn run(c: *grpc.ServerCall) anyerror!void {
+        // The body is still owed: nothing can be said, and nothing is decided.
+        before_body.store(@intFromBool(c.clientGone()), .release);
+        while (try c.receive()) |_| {}
+        // Read to its end: the watch starts now, and the client is there.
+        alive.store(@intFromBool(c.clientGone()), .release);
+        // The test closes its side when it sees that answer.
+        var waited: u32 = 0;
+        while (!c.clientGone() and waited < 3000) : (waited += 5) sleepMs(io, 5);
+        after_close.store(@intFromBool(c.clientGone()), .release);
+    }
+
+    fn answered(which: *std.atomic.Value(u8)) bool {
+        return which.load(.acquire) != unset;
+    }
+};
+
+test "server: Call.clientGone over HTTP/1.1 (gRPC-Web) waits for the body, then follows the socket, and leaves no descriptor behind" {
+    _ = try openFds(); // whatever the first look itself opens stays out of the count
+    const fds_before = try openFds();
+    {
+        var r: Rig = undefined;
+        try r.startWith(null, 1, &.{.{ .name = "web.S", .methods = &.{grpc.Method.raw("Ask", WebAsk.run)} }}, null, &.{});
+        defer r.stop();
+        const io = r.threaded.io();
+        WebAsk.io = io;
+        for ([_]*std.atomic.Value(u8){ &WebAsk.before_body, &WebAsk.alive, &WebAsk.after_close }) |v| v.store(WebAsk.unset, .release);
+
+        const stream = try r.address().connect(io, .{ .mode = .stream });
+        var open = true;
+        defer if (open) stream.close(io);
+        {
+            var wbuf: [256]u8 = undefined;
+            var sw = stream.writer(io, &wbuf);
+            // One message of three octets: flag, length, payload.
+            try sw.interface.writeAll("POST /web.S/Ask HTTP/1.1\r\nHost: t\r\nContent-Type: application/grpc-web\r\n" ++
+                "Content-Length: 8\r\n\r\n" ++ "\x00\x00\x00\x00\x03abc");
+            try sw.interface.flush();
+        }
+        try eventually(io, &WebAsk.alive, WebAsk.answered);
+        stream.close(io);
+        open = false;
+        try eventually(io, &WebAsk.after_close, WebAsk.answered);
+
+        try testing.expectEqual(@as(u8, 0), WebAsk.before_body.load(.acquire));
+        try testing.expectEqual(@as(u8, 0), WebAsk.alive.load(.acquire));
+        try testing.expectEqual(@as(u8, 1), WebAsk.after_close.load(.acquire));
+    }
+    // The watch's eventfd and task ended with the call.
+    try testing.expectEqual(fds_before, try openFds());
+}
 
 test "client: one task sends while another receives, and flow control holds the sender" {
     var r: Rig = undefined;

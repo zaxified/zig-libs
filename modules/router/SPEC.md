@@ -190,7 +190,9 @@ The bench is `zig build bench-router` (`tools/bench.zig` against go-chi/chi in `
 
 ## Backlog / deferred
 
-None open.
+- **The trailing-slash redirect echoes a path that begins with a backslash** (2026-12-31, exposure audit; LOW, read
+  from the code): `GET /\evil.example/` is answered with `Location: /\evil.example`, which some browsers read as
+  another host. Browsers do not send a raw backslash themselves, so it needs a client that does.
 
 ## Anchoring
 
