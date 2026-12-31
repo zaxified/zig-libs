@@ -1333,7 +1333,12 @@ this client for TCP) that has looked the name up for one of them and wants the o
   `connectHinted`, under the same `connect_timeout_ms`. More than one address: all at once, the first that answers is
   taken and the others are closed (`std.Io.Group` and a queue with room for every result), which is what std's
   `HostName.connect` does with a lookup's result; `addresses` are tried in order, because their order is the caller's
-  word. With `inline_blocking`, one after another on the caller's thread.
+  word. With `inline_blocking`, one after another on the caller's thread. Each connect asks for a task of its own
+  (`Group.concurrent`), not for `Group.async`: `async` runs its function on the caller's thread where the `Io` has no
+  thread to spare, which a `std.Io.Threaded` does on two processors under one task of the caller's, and the first
+  address was then tried alone (found 2026-12-31 by the CI's two-processor runners: an address that never answers held
+  up the one that did for the kernel's SYN retries). An address for which the `Io` has no task
+  (`error.ConcurrencyUnavailable`) is tried on the caller's thread after those that got one.
 - **Ignored, not refused,** beside `addresses`, with a proxy for the URL (the proxy resolves), with a round tripper, and
   after a redirect to another origin: a caller that passes a hint for every request need not know which of them can use
   it. A redirect to the same origin keeps it.
@@ -1346,7 +1351,8 @@ this client for TCP) that has looked the name up for one of them and wants the o
   `total_timeout_ms` for a slot; canceled, it ends with `error.Canceled` and leaves neither a connection nor a taken
   slot. Nothing holds the connection for the caller: another request may take it first.
 - Tests: `src/addresses_test.zig` ("address_hint: …", "warm: …"), and in `src/Client.zig` an address that never answers
-  beside one that does, and `warm` canceled while its connect waits.
+  beside one that does (on an `Io` whose `async` never leaves the caller's thread, so that the test says the same on
+  every machine, and on one that has no task to give), and `warm` canceled while its connect waits.
 
 ## The seam for multiplexed protocols (`mux.zig`)
 

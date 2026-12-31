@@ -5438,6 +5438,13 @@ const Connected = net.IpAddress.ConnectError!net.Stream;
 /// `HostName.connect` does with what its lookup brings. With
 /// `Options.inline_blocking`, or a single address, one after another on this
 /// thread, as `connectHostInline` does.
+///
+/// Each connect asks for a task of its own (`Group.concurrent`). `Group.async`
+/// may run its function on the caller's thread, and does where the `Io` has
+/// no thread to spare (a `Threaded` on two processors, under one task of the
+/// caller's): the first address was then tried alone, and one that never
+/// answers held up the rest for the kernel's own patience. An address that
+/// gets no task is tried on this thread, after those that got one.
 fn connectHintedBlocking(c: *Client, hint: []const net.IpAddress, port: u16) Error!net.Stream {
     const io = c.io;
     var peer: ?net.IpAddress = null;
@@ -5453,16 +5460,21 @@ fn connectHintedBlocking(c: *Client, hint: []const net.IpAddress, port: u16) Err
             if (loser) |s| s.close(io) else |_| {}
         } else |_| {}
     }
-    for (hint) |a| group.async(io, connectInto, .{ dialAddress(a, port), io, &results });
+    var started: usize = 0;
+    for (hint) |a| {
+        group.concurrent(io, connectInto, .{ dialAddress(a, port), io, &results }) catch break;
+        started += 1;
+    }
     var last: Error = error.ConnectFailed;
-    for (hint) |_| {
+    for (0..started) |_| {
         const result = results.getOne(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Closed => unreachable, // closed only above
         };
         if (result) |stream| return stream else |err| last = mapConnectError(err);
     }
-    return last;
+    if (started == hint.len) return last;
+    return c.connectAddressesBlocking(hint[started..], port, &peer);
 }
 
 fn connectInto(a: net.IpAddress, io: std.Io, results: *std.Io.Queue(Connected)) std.Io.Cancelable!void {
@@ -7705,7 +7717,10 @@ fn fillAcceptQueue(io: std.Io, target: net.IpAddress, held: []net.Stream) !usize
 
 test "address_hint: an address that never answers does not hold up one that does" {
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
+    // An `Io` on which `async` always runs its function on the caller's thread, as a `Threaded` does on a
+    // machine with two processors once one task of the caller's runs: what has to go on beside the caller must
+    // ask for a task. With the default limit this test said so only on such a machine (the CI's runners).
+    var threaded = std.Io.Threaded.init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -7759,6 +7774,18 @@ test "address_hint: an address that never answers does not hold up one that does
     try stuck.go(300);
     try testing.expect(stuck.hung);
     try testing.expectEqual(0, alone.poolIdleCount());
+
+    // An `Io` that has no task to give: the addresses are tried on the caller's thread, one after the other, and
+    // one that refuses is followed by the next.
+    var taskless = std.Io.Threaded.init(gpa, .{ .concurrent_limit = .nothing });
+    defer taskless.deinit();
+    var serial = Client.init(taskless.io(), gpa, .{ .connect_timeout_ms = 0, .total_timeout_ms = 0 });
+    defer serial.deinit();
+    // Port 1 of the loopback has no listener: the kernel refuses.
+    const refuses = try net.IpAddress.parse("127.0.0.1", 1);
+    try testing.expectEqual(Warmed.made, try serial.warm("http://hinted.invalid/", &.{ refuses, answers }));
+    try testing.expectEqual(1, serial.poolIdleCount());
+    try testing.expectError(error.ConnectFailed, serial.warm("http://other.invalid/", &.{ refuses, refuses }));
 }
 
 /// The hint of `watchdogWarmHinted`: the call of a `Watchdog` takes a client and a URL.

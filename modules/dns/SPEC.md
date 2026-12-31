@@ -744,6 +744,14 @@ back (`io.recancel`) and the loaded copy stays.
 
 ## Backlog / deferred
 
+- **`parallel_servers` and `lookupMany` are not at once on an `Io` with no thread to spare** (2026-12-31; read from
+  the code, not run). `Resolver.askGroup` starts its servers with `Select.async` and `CachingResolver.lookupMany` its
+  names with `Group.async`; `async` runs its function on the caller's thread where a `std.Io.Threaded` has no free
+  thread (two processors and one task of the caller's are enough), so the first server or name is then asked alone
+  and the rest wait for its answer or its timeout. Nothing hangs (each query has its own timeout), but a dead first
+  server costs that timeout, which is what `parallel_servers` is there to save. `http`'s client had the same in its
+  address hint and asks for a task per connect now (`Group.concurrent`, the rest on the caller's thread when there is
+  none). Here: the same, and a test on a `Threaded` with `async_limit = .nothing`. Size: S.
 - **DoQ: the task of an idle connection is opt-in** (2026-12-31). `doq_drive` closes two gaps (at best every second
   connection resumed without `dot_reuse`; a kept connection that nobody drove between two queries), but only for a
   caller that asks: the task allocates and frees between the Resolver's calls, so the caller's allocator has to be

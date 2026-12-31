@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **FIXED** (`Client`, not released): the addresses of `RequestOptions.address_hint` and of
+  `Client.warm` were tried one after another, not at once, where the `Io` had no thread to spare for `async` (a
+  `std.Io.Threaded` on a machine with two processors, under one task of the caller's): an address that never answers
+  then held up one that does until the kernel gave the connect up. Each connect now asks for a task of its own
+  (`Group.concurrent`), and an address for which the `Io` has none is tried on the caller's thread after the others.
+  Found by the CI's two-processor runners, where the test of it timed out; the test runs on an `Io` without `async`
+  threads now and fails on any machine with the old code. Test: `src/Client.zig` ("address_hint: an address that never
+  answers does not hold up one that does").
 - **2026-12-31** — **ADDED** (`Client`): `RequestOptions.address_hint` and `Client.warm`. A caller that had looked a
   name up could hand the addresses on only as `addresses`, which pins: the connection made served no later request
   without the same list, and the list was tried one address after another. `address_hint` is used only where a
