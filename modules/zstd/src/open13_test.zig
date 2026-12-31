@@ -5,10 +5,13 @@
 const std = @import("std");
 const zstd = @import("root.zig");
 const cases = @import("testdata/chunk_cases.zig");
+const params = @import("params.zig");
 
 const gpa = std.testing.allocator;
 
 test "after a partition stored raw, a split block with room for no block header is dstSize_tooSmall" {
+    // The lazy strategy it asks for is not in a `-Dprofile=small` build.
+    if (!params.all_strategies) return error.SkipZigTest;
     // One block of 340 sequences, each a 5-byte match after 250 literals that
     // hold no match (so the search never steps over a position): 200 in
     // 8-bit noise, then 140 in 6-bit noise and 20000 bytes more of that. The
