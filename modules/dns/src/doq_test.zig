@@ -1691,3 +1691,50 @@ test "DoQ: a build without it refuses transport .quic and sends nothing" {
     const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
     try testing.expectError(error.Timeout, plain.receiveTimeout(io, &buf, t.toDeadline(io)));
 }
+
+test "hasKeepalive: the option is found in an OPT record of any section, behind other records and other options, and only there" {
+    if (!enabled) return error.SkipZigTest;
+    const hasKeepalive = doq.hasKeepalive;
+    const question = "\x07example\x03com\x00\x00\x01\x00\x01";
+    const a = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
+    const opt_head = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00";
+    const padding = "\x00\x0c\x00\x03\x00\x00\x00";
+    const keepalive = "\x00\x0b\x00\x02\x00\x64";
+    const header = "\x00\x00\x81\x80";
+
+    // A question, an answer, an OPT record with the option behind another one.
+    const with = header ++ "\x00\x01\x00\x01\x00\x00\x00\x01" ++ question ++ a ++ opt_head ++ "\x00\x0d" ++ padding ++ keepalive;
+    try testing.expect(hasKeepalive(with));
+    // An empty option is one too, and the first of two as well.
+    try testing.expect(hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x04" ++ "\x00\x0b\x00\x00"));
+    try testing.expect(hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x0d" ++ keepalive ++ padding));
+    // Counted in the answer or the authority section, it is the same record.
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x01\x00\x00\x00\x00" ++ opt_head ++ "\x00\x06" ++ keepalive));
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x01\x00\x00" ++ opt_head ++ "\x00\x06" ++ keepalive));
+    // Two questions before it.
+    try testing.expect(hasKeepalive(header ++ "\x00\x02\x00\x00\x00\x00\x00\x01" ++ question ++ question ++ opt_head ++ "\x00\x06" ++ keepalive));
+
+    // None: no OPT record, an OPT record without it, the option's octets in a record of another type.
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x01\x00\x00\x00\x00" ++ question ++ a));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x07" ++ padding));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x00"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x01\x00\x00\x00\x00" ++ "\x00\x00\x10\x00\x01\x00\x00\x00\x00" ++ "\x00\x06" ++ keepalive));
+    // A code that only begins or only ends like it.
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x04" ++ "\x00\x0a\x00\x00"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x04" ++ "\x0b\x0b\x00\x00"));
+    // The record the header counts is not there, or not whole: nothing to find, and nothing read past the end.
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01"));
+    for (0..with.len) |n| try testing.expect(!hasKeepalive(with[0..n]));
+    try testing.expect(!hasKeepalive(with[0 .. with.len - keepalive.len - 1]));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ "\x07exam"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x40"));
+    // A label of 64 octets is none (RFC 1035 section 2.3.4): what stands behind it is not looked at.
+    const label: [64]u8 = @splat('a');
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x40" ++ label ++ opt_head ++ "\x00\x06" ++ keepalive));
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x3f" ++ label[0..63].* ++ opt_head ++ "\x00\x06" ++ keepalive));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\xc0"));
+    try testing.expect(!hasKeepalive("\x00\x00\x81\x80\x00\x00\x00\x00\x00\x00\x00"));
+    // An option whose length runs past the record ends the walk of that record, not the search before it.
+    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x0a" ++ keepalive ++ "\x00\x0c\x00\x09"));
+    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x0a" ++ "\x00\x0c\x00\x09" ++ keepalive));
+}

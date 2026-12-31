@@ -86,7 +86,6 @@ pub const Options = struct {
 /// The sessions of DoQ servers (`Options.sessions`): `sessions.zig`'s, made with `init(io, .quic)`.
 pub const Sessions = sessions_file.Sessions;
 const sessions_file = @import("sessions.zig");
-const localFor = sessions_file.localFor;
 
 /// The limits of one such connection. The server opens no streams; a reply is read as it comes, so the windows
 /// need not hold a whole one; and datagrams stay at the size every path carries (1200), because the socket is an
@@ -526,8 +525,8 @@ const opt_type = 41;
 const keepalive_option = 11;
 
 /// Whether a DNS message carries an edns-tcp-keepalive option (RFC 7828) in an OPT record (RFC 6891). A message
-/// that cannot be walked has none here: what is wrong with it is the decoder's to say.
-fn hasKeepalive(msg: []const u8) bool {
+/// that cannot be walked has none here: what is wrong with it is the decoder's to say. `pub` for `doq_test.zig`.
+pub fn hasKeepalive(msg: []const u8) bool {
     if (msg.len < 12) return false;
     var at: usize = 12;
     for (0..std.mem.readInt(u16, msg[4..6], .big)) |_| {
@@ -571,129 +570,8 @@ fn skipName(msg: []const u8, from: usize) ?usize {
     return null;
 }
 
-test "Sessions: a session stays while its server is reached from the address it was last reached from, and four servers are remembered" {
-    const testing = std.testing;
-    const io = testing.io;
-    const s = try testing.allocator.create(Sessions);
-    defer testing.allocator.destroy(s);
-    s.init(io, .quic);
-    defer s.deinit();
-    try testing.expect(s.cache.offer_once);
-
-    var remotes: [capacity_plus]net.IpAddress = undefined;
-    for (&remotes, 1..) |*r, i| r.* = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, @intCast(i) }, .port = 853 } };
-    // Where no local address can be told (no loopback in a sandbox), nothing here can be either.
-    const here = localFor(io, &remotes[0]) orelse return error.SkipZigTest;
-    try testing.expectEqual(@as(u16, 0), here.getPort());
-
-    const there: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 0 } };
-    try testing.expect(Sessions.sameLocal(here, here));
-    try testing.expect(!Sessions.sameLocal(here, there));
-    try testing.expect(!Sessions.sameLocal(here, null));
-    try testing.expect(!Sessions.sameLocal(null, here));
-    try testing.expect(!Sessions.sameLocal(null, null));
-
-    const Held = struct {
-        fn hold(x: *Sessions, name: []const u8) void {
-            _ = x.cache.reserveKind(.quic, name).?;
-        }
-        fn held(x: *Sessions, name: []const u8) bool {
-            return x.cache.findKind(.quic, name) != null;
-        }
-    };
-    // A server seen for the first time: a session under its name came some other way.
-    Held.hold(s, "a");
-    s.sameWay(io, &remotes[0], "a");
-    try testing.expect(!Held.held(s, "a"));
-    // Seen before, from here: it stays, and so does one of another name.
-    Held.hold(s, "a");
-    Held.hold(s, "b");
-    s.sameWay(io, &remotes[0], "a");
-    try testing.expect(Held.held(s, "a"));
-    try testing.expect(Held.held(s, "b"));
-    // The same address under another port is another server.
-    var other_port = remotes[0];
-    other_port.setPort(8853);
-    s.sameWay(io, &other_port, "a");
-    try testing.expect(!Held.held(s, "a"));
-    try testing.expect(Held.held(s, "b"));
-    s.ways[1] = null;
-    s.ways_next = 1;
-
-    // Last reached from elsewhere, or from nowhere that could be told: dropped, and here is what is remembered.
-    const elsewhere: [2]?net.IpAddress = .{ .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 0 } }, null };
-    for (elsewhere) |local| {
-        Held.hold(s, "a");
-        s.ways[0].?.local = local;
-        s.sameWay(io, &remotes[0], "a");
-        try testing.expect(!Held.held(s, "a"));
-        try testing.expect(s.ways[0].?.local.?.eql(&here));
-        Held.hold(s, "a");
-        s.sameWay(io, &remotes[0], "a");
-        try testing.expect(Held.held(s, "a"));
-    }
-
-    // Three more servers fill the table; the fifth takes the place of the first, and only of the first.
-    for (remotes[1..capacity_plus]) |*r| s.sameWay(io, r, "a");
-    try testing.expect(!s.ways[0].?.remote.eql(&remotes[0]));
-    try testing.expect(s.ways[0].?.remote.eql(&remotes[Sessions.capacity]));
-    for (1..Sessions.capacity) |i| try testing.expect(s.ways[i].?.remote.eql(&remotes[i]));
-    Held.hold(s, "a");
-    s.sameWay(io, &remotes[1], "a");
-    try testing.expect(Held.held(s, "a"));
-    s.sameWay(io, &remotes[0], "a");
-    try testing.expect(!Held.held(s, "a"));
-    // Which took the place of the second.
-    try testing.expect(s.ways[1].?.remote.eql(&remotes[0]));
-}
-
-const capacity_plus = Sessions.capacity + 1;
-
-test "hasKeepalive: the option is found in an OPT record of any section, behind other records and other options, and only there" {
-    const testing = std.testing;
-    const question = "\x07example\x03com\x00\x00\x01\x00\x01";
-    const a = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
-    const opt_head = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00";
-    const padding = "\x00\x0c\x00\x03\x00\x00\x00";
-    const keepalive = "\x00\x0b\x00\x02\x00\x64";
-    const header = "\x00\x00\x81\x80";
-
-    // A question, an answer, an OPT record with the option behind another one.
-    const with = header ++ "\x00\x01\x00\x01\x00\x00\x00\x01" ++ question ++ a ++ opt_head ++ "\x00\x0d" ++ padding ++ keepalive;
-    try testing.expect(hasKeepalive(with));
-    // An empty option is one too, and the first of two as well.
-    try testing.expect(hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x04" ++ "\x00\x0b\x00\x00"));
-    try testing.expect(hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x0d" ++ keepalive ++ padding));
-    // Counted in the answer or the authority section, it is the same record.
-    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x01\x00\x00\x00\x00" ++ opt_head ++ "\x00\x06" ++ keepalive));
-    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x01\x00\x00" ++ opt_head ++ "\x00\x06" ++ keepalive));
-    // Two questions before it.
-    try testing.expect(hasKeepalive(header ++ "\x00\x02\x00\x00\x00\x00\x00\x01" ++ question ++ question ++ opt_head ++ "\x00\x06" ++ keepalive));
-
-    // None: no OPT record, an OPT record without it, the option's octets in a record of another type.
-    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x01\x00\x00\x00\x00" ++ question ++ a));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x07" ++ padding));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt_head ++ "\x00\x00"));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x01\x00\x00\x00\x00" ++ "\x00\x00\x10\x00\x01\x00\x00\x00\x00" ++ "\x00\x06" ++ keepalive));
-    // A code that only begins or only ends like it.
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x04" ++ "\x00\x0a\x00\x00"));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x04" ++ "\x0b\x0b\x00\x00"));
-    // The record the header counts is not there, or not whole: nothing to find, and nothing read past the end.
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01"));
-    for (0..with.len) |n| try testing.expect(!hasKeepalive(with[0..n]));
-    try testing.expect(!hasKeepalive(with[0 .. with.len - keepalive.len - 1]));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x01\x00\x00\x00\x00\x00\x01" ++ "\x07exam"));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x40"));
-    // A label of 64 octets is none (RFC 1035 section 2.3.4): what stands behind it is not looked at.
-    const label: [64]u8 = @splat('a');
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x40" ++ label ++ opt_head ++ "\x00\x06" ++ keepalive));
-    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x3f" ++ label[0..63].* ++ opt_head ++ "\x00\x06" ++ keepalive));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\xc0"));
-    try testing.expect(!hasKeepalive("\x00\x00\x81\x80\x00\x00\x00\x00\x00\x00\x00"));
-    // An option whose length runs past the record ends the walk of that record, not the search before it.
-    try testing.expect(hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x0a" ++ keepalive ++ "\x00\x0c\x00\x09"));
-    try testing.expect(!hasKeepalive(header ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ opt_head ++ "\x00\x0a" ++ "\x00\x0c\x00\x09" ++ keepalive));
-}
+// The tests of `hasKeepalive` and of `Sessions` are in `doq_test.zig` and `sessions_test.zig`: this file is not
+// compiled without DNS over QUIC, and a test in it would be absent there, not skipped.
 
 fn failure(why: quic.connection.Closed) Error {
     return switch (why) {

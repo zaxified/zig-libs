@@ -101,34 +101,5 @@ pub fn localFor(io: std.Io, remote: *const net.IpAddress) ?net.IpAddress {
     return local;
 }
 
-test "Sessions: ready says whether a ticket waits, for the kind it was made for, and each kind drops only its own" {
-    const testing = std.testing;
-    const io = testing.io;
-    const s = try testing.allocator.create(Sessions);
-    defer testing.allocator.destroy(s);
-    inline for (.{ Kind.tcp, Kind.quic }) |kind| {
-        const other: Kind = if (kind == .tcp) .quic else .tcp;
-        s.init(io, kind);
-        defer s.deinit();
-        try testing.expect(s.cache.offer_once);
-        try testing.expect(!s.ready("a"));
-        // Reserved by a handshake: not yet a ticket.
-        const e = s.cache.reserveKind(kind, "a").?;
-        try testing.expect(!s.ready("a"));
-        e.usable = true;
-        try testing.expect(s.ready("a"));
-        try testing.expect(!s.ready("b"));
-        // A session of the other kind under the same name is not this transport's.
-        const x = s.cache.reserveKind(other, "c").?;
-        x.usable = true;
-        try testing.expect(!s.ready("c"));
-
-        // A server not seen before: the name's session of this kind goes, the other kind's stays.
-        const remote: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 853 } };
-        _ = s.cache.reserveKind(kind, "c").?;
-        s.sameWay(io, &remote, "c");
-        try testing.expect(s.cache.findKind(kind, "c") == null);
-        try testing.expect(s.cache.findKind(other, "c") != null);
-        try testing.expect(s.ready("a"));
-    }
-}
+// The tests are in `sessions_test.zig`: this file is not compiled without DNS over TLS or DNS over QUIC, and a
+// test in it would be absent there, not skipped.

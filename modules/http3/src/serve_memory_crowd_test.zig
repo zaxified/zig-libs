@@ -156,6 +156,15 @@ fn attack(k: Kind) !void {
     defer for (bad) |*v| v.deinit();
     defer for (&some) |*x| x.deinit();
     for (&honest) |*v| try c.send(v);
+    // The honest ones are there before the crowd comes: what is claimed is that an upload under way is not closed.
+    // One that came behind the crowd is refused at the door for the ceiling, as any newcomer is, and a slow machine
+    // let the crowd in first (three of three "gone" on a loaded runner, 2026-12-31).
+    try h.wait(&honest, struct {
+        fn f(all: *[3]Visit) bool {
+            for (all) |*v| if (v.state.load(.acquire) == .waiting) return false;
+            return true;
+        }
+    }.f);
     for (bad) |*v| try v.client.send(v);
     try h.io.sleep(.fromMilliseconds(1000), .awake);
     var most: u64 = 0;
@@ -199,7 +208,9 @@ fn attack(k: Kind) !void {
             taken += x.body.items.len;
         }
     }
-    if (testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{s}: {d} clients, ceiling {d}, most {d}, now {d}, above it {d} ms at a stretch, last at {d} ms; {d} closed for memory, refused {d}; honest closed {d} of 3, attackers {d}; their requests open {d}, whole {d}, reset {d}, failed {d}, dropped {d}; they took {d} octets\n", .{ k.name, k.crowd, k.top, most, t.transport.memory_held, above_ms, last_above, t.transport.memory_closed, t.transport.memory_refused, gone, bad_gone, ends[0], ends[1], ends[2], ends[3], ends[4], taken });
+    // A failure says what it saw, so that a red run on another machine can be read.
+    const wrong = gone != 0 or most > k.top + @max(k.beyond, k.top / 8) or t.transport.memory_held > k.top + k.top / 8;
+    if (wrong or testkit.getEnv("HTTP3_STATS") != null) std.debug.print("{s}: {d} clients, ceiling {d}, most {d}, now {d}, above it {d} ms at a stretch, last at {d} ms; {d} closed for memory, refused {d}; honest closed {d} of 3, attackers {d}; their requests open {d}, whole {d}, reset {d}, failed {d}, dropped {d}; they took {d} octets\n", .{ k.name, k.crowd, k.top, most, t.transport.memory_held, above_ms, last_above, t.transport.memory_closed, t.transport.memory_refused, gone, bad_gone, ends[0], ends[1], ends[2], ends[3], ends[4], taken });
     try testing.expectEqual(@as(usize, 0), gone);
     try testing.expect(most <= k.top + @max(k.beyond, k.top / 8));
     try testing.expect(t.transport.memory_held <= k.top + k.top / 8);
