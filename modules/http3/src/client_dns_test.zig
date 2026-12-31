@@ -70,9 +70,16 @@ const Bench = struct {
 
     /// In place.
     fn init(b: *Bench, outer: http.Client.Options) !void {
+        return b.initWith(outer, false);
+    }
+
+    /// `tcp_too`: the lookups of the client for TCP are counted, and wait, with the others.
+    fn initWith(b: *Bench, outer: http.Client.Options, tcp_too: bool) !void {
         b.* = .{};
         Origin.options_io = b.watched.init();
         errdefer Origin.options_io = null;
+        if (tcp_too) Origin.tcp_io = Origin.options_io;
+        errdefer Origin.tcp_io = null;
         var options = find.patient;
         options.discovery.https_records = b.d.hook();
         try b.o.init(options, .{}, outer);
@@ -81,6 +88,7 @@ const Bench = struct {
     fn deinit(b: *Bench) void {
         b.o.deinit();
         Origin.options_io = null;
+        Origin.tcp_io = null;
     }
 
     /// The answer of the DNS is in, so whoever asks for the addresses now has waited long enough: that takes the clock
@@ -223,6 +231,46 @@ test "the lookup of the addresses beside a question counts as long as it runs, a
             }
         }.f);
     }
+}
+
+test "no HTTP/3 in the DNS: TCP goes where the question found the origin, and waits for that as long as a record is waited for" {
+    // The record is there at once, and the lookup beside it is under way.
+    for ([_]u32{ 20_000, 1 }) |wait_ms| {
+        var b: Bench = undefined;
+        try b.initWith(.{}, true);
+        defer b.deinit();
+        b.d.says = .nothing;
+        b.o.h3.desk.?.records.wait_ms = wait_ms;
+        Watched.open.store(false, .release);
+        var c: Caller = .{ .o = &b.o, .url = b.o.url("localhost") };
+        try c.start();
+        // With patience there is the question's lookup alone; without it TCP has begun its own.
+        const lookups: u32 = if (wait_ms == 1) 2 else 1;
+        const there = blk: {
+            b.answered() catch |err| break :blk err;
+            ch.reached(&Watched.asked, lookups) catch |err| break :blk err;
+            // Long enough for TCP to have asked, if it were to.
+            if (wait_ms != 1) io.sleep(.fromMilliseconds(40), .awake) catch {};
+        };
+        const seen = Watched.asked.load(.acquire);
+        Watched.open.store(true, .release);
+        c.thread.join();
+        try there;
+        try testing.expectEqual(lookups, seen);
+        try testing.expect(try c.got != .http3);
+        try testing.expectEqual(lookups, Watched.asked.load(.acquire));
+        try testing.expectEqual(0, b.o.h3.stats().fallbacks);
+    }
+}
+
+test "a record that does not come: TCP goes where the question found the origin" {
+    var b: Bench = undefined;
+    try b.initWith(.{}, true);
+    defer b.deinit();
+    b.d.open.store(false, .release);
+    try b.o.expect("h1  -");
+    try testing.expectEqual(1, b.d.asked.load(.acquire));
+    try testing.expectEqual(1, Watched.asked.load(.acquire));
 }
 
 test "an answer that does not come holds no request up; when it comes it is for the next one" {

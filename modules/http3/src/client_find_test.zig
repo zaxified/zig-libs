@@ -60,7 +60,7 @@ pub const Origin = struct {
         inner.tls = .{ .verify = .insecure_no_verify };
         // A stall of a loaded machine is not a hang: only the budget of the whole request tells one.
         inner.connect_timeout_ms = 20_000;
-        o.tcp = .init(io, gpa, inner);
+        o.tcp = .init(tcp_io orelse io, gpa, inner);
         errdefer o.tcp.deinit();
         var c = options;
         c.mode = .{ .discover = &o.tcp };
@@ -70,6 +70,8 @@ pub const Origin = struct {
 
     /// Of the client under test.
     pub var options_io: ?Io = null;
+    /// Of the client it has for TCP: a test that counts its lookups too gives it a `Watched`.
+    pub var tcp_io: ?Io = null;
 
     fn run(s: *http.Server) void {
         s.serve() catch |err| std.debug.print("tcp: {t}\n", .{err});
@@ -120,6 +122,9 @@ pub const Origin = struct {
 pub const patient: client.Options = blk: {
     var o = ch.plain;
     o.discovery.fallback_ms = 20_000;
+    // Nor because a connection over TCP stood first, or a stream was long in coming.
+    o.discovery.race_ms = 0;
+    o.discovery.full_ms = 0;
     break :blk o;
 };
 
@@ -131,6 +136,8 @@ pub fn overH3(p: *Script.Peer, id: transport.StreamId, _: u32) void {
 const hasty: client.Options = blk: {
     var o = ch.plain;
     o.discovery.fallback_ms = 30;
+    // A test that gives it more time does not get a race with that.
+    o.discovery.race_ms = 0;
     break :blk o;
 };
 
@@ -260,6 +267,7 @@ test "nobody listens at the port a server names for HTTP/3: the request goes ove
     // An hour would pass before TCP is tried for silence: it is what the network reports that sends the request there.
     var patient_h3 = ch.plain;
     patient_h3.discovery.fallback_ms = 3_600_000;
+    patient_h3.discovery.race_ms = 0;
     patient_h3.connections.handshake_ms = 3_600_000;
     var o: Origin = undefined;
     try o.init(patient_h3, .{}, .{});
