@@ -569,4 +569,15 @@ test "warm: over TLS with HTTP/2 the connection is made once, and requests share
     try expectGet(&c, u, .{}, "a pinned.invalid");
     try expectBody(&first, "a pinned.invalid");
     try testing.expectEqual(1, c.dialCount());
+
+    // Through a proxy the hint counts for nothing over TLS either: the proxy is not there, and nobody goes to "a".
+    var proxy_buf: [64]u8 = undefined;
+    var proxied: Client = .init(io, testing.allocator, .{
+        .tls = .{ .verify = .insecure_no_verify },
+        .proxy = .{ .https = try std.mem.print(&proxy_buf, "http://127.0.0.1:{d}", .{(try closedPort(io)).getPort()}) },
+        .connect_timeout_ms = 3000,
+        .total_timeout_ms = 10000,
+    });
+    defer proxied.deinit();
+    try testing.expectError(error.ConnectFailed, proxied.request(.get, u, .{ .address_hint = &.{a.address} }));
 }

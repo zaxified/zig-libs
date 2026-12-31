@@ -1055,7 +1055,6 @@ const Trip = struct {
                 fall_at = null;
                 held = false;
                 full_at = null;
-                race.at = null;
             }
             if (falls_back and fall_at == null and (x.stage == .dialing or x.stage == .held)) {
                 held = x.stage == .held;
@@ -1081,8 +1080,10 @@ const Trip = struct {
                 if (falls_back and x.stage != .connected and !held) t.broke(x, .late);
                 return .{ .elsewhere = error.Timeout };
             }
-            // While a connection stands, TCP is not begun; one that was begun goes on, and counts if this one goes.
-            if (x.stage != .connected) if (race.at) |at| {
+            // TCP is begun only while a connection is being made, or may not be: not while one stands, and not between
+            // one that went and the next, whose time begins anew above. One that was begun goes on, and counts if the
+            // connection goes.
+            if (x.stage == .dialing or x.stage == .held) if (race.at) |at| {
                 if (exchange.passed(c.io, at)) race.begin(c.io, &t.req.url, t.seen[0..t.seen_len]) else until = exchange.earlier(until, at);
             };
             try x.park(until);

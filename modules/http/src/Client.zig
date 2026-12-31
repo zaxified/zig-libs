@@ -7750,6 +7750,15 @@ test "address_hint: an address that never answers does not hold up one that does
         try testing.expectEqual(@as(?anyerror, error.Timeout), late.outcome);
         try testing.expectEqual(0, bounded.poolIdleCount());
     }
+
+    // Where nothing may run beside the caller they are tried one after the other, and the first never answers.
+    var alone = Client.init(io, gpa, .{ .connect_timeout_ms = 0, .total_timeout_ms = 0, .inline_blocking = true });
+    defer alone.deinit();
+    var stuck: Watchdog = .{ .io = io, .client = &alone, .url = "http://hinted.invalid/", .call = watchdogWarmHinted };
+    hinted = &.{ deaf_at, answers };
+    try stuck.go(300);
+    try testing.expect(stuck.hung);
+    try testing.expectEqual(0, alone.poolIdleCount());
 }
 
 /// The hint of `watchdogWarmHinted`: the call of a `Watchdog` takes a client and a URL.

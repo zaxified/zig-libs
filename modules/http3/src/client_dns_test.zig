@@ -428,6 +428,24 @@ test "the filter of destinations has a word about where the DNS leads, before th
     try testing.expectEqual(1, Watched.asked.load(.acquire));
 }
 
+test "the filter refuses where the DNS leads: TCP goes where the question found the origin" {
+    const Home = struct {
+        fn only(_: ?*anyopaque, from: http.Url, to: http.Url) bool {
+            return from.port == to.port;
+        }
+    };
+    var b: Bench = undefined;
+    try b.initWith(.{}, true);
+    defer b.deinit();
+    // The record names another place, where nobody has to be: it is refused before anything is known of it.
+    b.d.port = b.port() +% 1;
+    b.d.target = "inside.localhost";
+    try b.o.expectWith(.get, "localhost", .{ .redirect_filter = .{ .ctx = null, .allow = Home.only } }, "h1  -");
+    try testing.expectEqual(1, b.d.asked.load(.acquire));
+    // The lookup beside the question, and none by the client over TCP.
+    try testing.expectEqual(1, Watched.asked.load(.acquire));
+}
+
 test "where a forged answer leads nobody can show to be the origin, and nothing is sent" {
     var b: Bench = undefined;
     try b.init(.{});

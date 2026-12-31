@@ -72,18 +72,26 @@ test "race: nobody answers over UDP, and the request is over TCP without the tim
     watchBoth(&watched);
     defer unwatch();
     var options = find.patient;
-    // An hour would pass before HTTP/3 is given up, and the request has twenty seconds: only TCP that stands ends its wait.
+    // An hour would pass before HTTP/3 is given up, and the request has five seconds, fewer than a handshake of
+    // QUIC that nobody answers lasts: only TCP that stands, and says so, ends its wait.
     options.discovery.fallback_ms = 3_600_000;
     options.discovery.race_ms = 20;
     var o: Origin = undefined;
-    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 5_000 });
     defer o.deinit();
     var deaf = try loopback.bind(io, .{ .mode = .dgram });
     defer deaf.close(io);
+    const port = o.server.boundAddress().getPort();
     try learnPort(&o, o.url("localhost"), deaf.address.getPort());
     try o.expect("h1  -");
     try testing.expectEqual(1, o.h3.stats().fallbacks);
     try testing.expectEqual(0, o.h3.stats().connections_opened);
+    // The alternative is left alone as one that was late, which a connection that comes up after all would lift.
+    const alt_svc = @import("alt_svc.zig");
+    try testing.expect(o.h3.known.look("localhost", port, alt_svc.nanoseconds(io)).what == .no);
+    o.h3.known.works("localhost", port, "localhost", deaf.address.getPort(), .late);
+    try testing.expect(o.h3.known.look("localhost", port, alt_svc.nanoseconds(io)).what == .yes);
+    o.h3.known.broke("localhost", port, "localhost", deaf.address.getPort(), .late, alt_svc.nanoseconds(io));
     // The connection that was made ready is the one the request took, and it was made where HTTP/3 had looked.
     try testing.expectEqual(1, o.tcp.poolIdleCount());
     try testing.expectEqual(1, Watched.asked.load(.acquire));
@@ -264,6 +272,154 @@ test "full: with full_ms 0 the request waits for its stream" {
     caller.thread.join();
     try testing.expectEqual(.http3, try caller.got);
     try testing.expectEqual(0, o.h3.stats().fallbacks);
+}
+
+test "race: while a connection stands that has no stream for the request, TCP is not begun" {
+    var options = find.patient;
+    // Long after the connection stands, and before the request gives up.
+    options.discovery.race_ms = 1000;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 1500 });
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(holdsTheFirst);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 0;
+    try learnPort(&o, o.url("localhost"), s.port());
+    try testing.expectError(error.Timeout, o.http.request(.get, o.url("localhost"), .{}));
+    try testing.expectEqual(1, o.h3.stats().connections_opened);
+    try testing.expectEqual(0, o.h3.stats().fallbacks);
+    // Nothing was made ready over TCP.
+    try testing.expectEqual(0, o.tcp.poolIdleCount());
+    try testing.expectEqual(0, o.tcp.dialCount());
+}
+
+/// Over TCP somebody takes every connection and says nothing, so no handshake of TLS ends; `taken` counts them.
+const Deaf = struct {
+    listener: Io.net.Server,
+    thread: std.Thread,
+    taken: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    held: [8]Io.net.Stream = undefined,
+
+    fn start(d: *Deaf) !void {
+        d.* = .{ .listener = try loopback.listen(io, .{}), .thread = undefined };
+        errdefer d.listener.deinit(io);
+        d.thread = try std.Thread.spawn(.{}, run, .{d});
+    }
+
+    fn port(d: *const Deaf) u16 {
+        return d.listener.socket.address.getPort();
+    }
+
+    fn run(d: *Deaf) void {
+        var n: usize = 0;
+        defer for (d.held[0..n]) |st| st.close(io);
+        while (n < d.held.len) {
+            d.held[n] = d.listener.accept(io) catch return;
+            n += 1;
+            if (d.stopping.load(.acquire)) return;
+            _ = d.taken.fetchAdd(1, .release);
+        }
+    }
+
+    /// The thread is in `accept`: one more connection lets it see that it is over.
+    fn stop(d: *Deaf) void {
+        d.stopping.store(true, .release);
+        const at: Io.net.IpAddress = .{ .ip4 = .loopback(d.port()) };
+        if (at.connect(io, .{ .mode = .stream })) |st| st.close(io) else |_| {}
+        d.thread.join();
+        d.listener.deinit(io);
+    }
+};
+
+fn noneLeft(x: *Origin) bool {
+    return x.h3.stats().connections == 0;
+}
+
+test "race: TCP is begun once for a request, also when its connection goes and the next one takes its time" {
+    var s: Script = undefined;
+    try s.init(holdsTheFirst);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 0;
+    s.frozen.store(true, .release);
+    var deaf: Deaf = undefined;
+    try deaf.start();
+    defer deaf.stop();
+    var options = find.patient;
+    options.discovery.fallback_ms = 3_600_000;
+    options.discovery.race_ms = 30;
+    options.connections.silence_ms = 400;
+    options.connections.keep_alive_ms = 100;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 2500 });
+    defer o.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/", .{deaf.port()});
+    try learnPort(&o, url, s.port());
+    var caller: Caller = .{ .o = &o, .url = url };
+    try caller.start();
+    var joined = false;
+    defer if (!joined) caller.thread.join();
+    // The first connection takes its time, and TCP is begun beside it.
+    try ch.reached(&deaf.taken, 1);
+    s.frozen.store(false, .release);
+    try h.wait(&o, opened(1));
+    // It stands, without a stream for the request, and goes; the next one takes its time too, to the request's end.
+    s.frozen.store(true, .release);
+    try h.wait(&o, noneLeft);
+    caller.thread.join();
+    joined = true;
+    try testing.expectError(error.Timeout, caller.got);
+    try testing.expectEqual(1, o.h3.stats().connections_opened);
+    try testing.expectEqual(1, deaf.taken.load(.acquire));
+}
+
+fn opened(n: u64) fn (*Origin) bool {
+    return struct {
+        fn f(x: *Origin) bool {
+            return x.h3.stats().connections_opened >= n;
+        }
+    }.f;
+}
+
+test "full: a connection that goes while the request waits takes its time with it, and the next one has full_ms again" {
+    var options = find.patient;
+    options.discovery.full_ms = 1000;
+    // A server that answers the sign of life keeps its connection, one that is silent loses it.
+    options.connections.silence_ms = 600;
+    options.connections.keep_alive_ms = 150;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(holdsTheFirst);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 0;
+    try learnPort(&o, o.url("localhost"), s.port());
+    var caller: Caller = .{ .o = &o, .url = o.url("localhost") };
+    try caller.start();
+    var joined = false;
+    defer if (!joined) {
+        s.frozen.store(false, .release);
+        caller.thread.join();
+    };
+    try h.wait(&o, opened(1));
+    const first = Io.Clock.awake.now(io);
+    // The server falls silent, the connection goes after `silence_ms`, and the next one comes up when it speaks again.
+    s.frozen.store(true, .release);
+    try h.wait(&o, noneLeft);
+    s.frozen.store(false, .release);
+    try h.wait(&o, opened(2));
+    // `full_ms` after the first connection stood, the request still waits: its time is the second one's.
+    const waited = since(first);
+    if (waited < 1150) io.sleep(.fromMilliseconds(1150 - waited), .awake) catch {};
+    try testing.expect(!caller.done.load(.acquire));
+    caller.thread.join();
+    joined = true;
+    try testing.expect(try caller.got != .http3);
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    try testing.expectEqual(2, o.h3.stats().connections_opened);
 }
 
 test "addresses: what HTTP/3 looked up for the origin's own name is where TCP goes, at the port of the URL" {

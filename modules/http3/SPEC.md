@@ -961,7 +961,8 @@ either protocol.
 **Two ways at once** (2026-12-31; `Trip.toBeSent`, `Race`). Three clocks run while a request waits for a connection
 that is being made: `race_ms`, `fallback_ms`, and the outer client's `connect_timeout_ms`.
 
-- *The race.* When `race_ms` has passed, a task runs `http.Client.warm` of the client for TCP: a connection to the
+- *The race.* When a connection has been in the making for `race_ms` (the stages `dialing` and `held`; after one that
+  stood and went, the next one has the time anew), a task runs `http.Client.warm` of the client for TCP: a connection to the
   origin, made ready and put into that client's pool, nothing sent. The task says what became of it under the lock of
   the request's exchange and rings it. If TCP stands while HTTP/3 has no connection, the request leaves exactly as it
   does when `fallback_ms` has passed: it quits its place, the alternative gets the mark `late` (not when the wait was
@@ -1116,16 +1117,21 @@ over TCP, as if it had not been early ("Sent or not").
   hosts, with a whole request; a lookup that does not end, its count and its clock; the README's hook
   with `dns` against a stub; with the lookups of the client for TCP counted too, a request for whose origin the DNS
   has no HTTP/3 goes over TCP after one lookup (the record first and the addresses behind it, with patience and
-  without; a record that never comes). The rules of the records are in `https_records.zig`, the table above in `alt_svc.zig`.
+  without; a record that never comes; a record whose place the filter refuses). The rules of the records are in
+  `https_records.zig`, the table above in `alt_svc.zig`.
 - `client_race_test`: the race with TCP over loopback. A UDP port where nobody answers, an hour to fall back and
-  twenty seconds for the request: the answer comes over TCP, on the connection that was made ready, after one lookup,
-  and the next requests do not try HTTP/3. A TCP port that takes the connection and never speaks, and an HTTP/3 server
-  that stands still until the test has that connection in its hand: the answer comes over HTTP/3 and the connection
-  ends. A TCP port where nobody listens: the request waits for HTTP/3. Six cases without a race (the six of the
-  design), each of which takes no less than `fallback_ms`. A connection with one stream, held: the next request is over
-  TCP after `full_ms` with the alternative unmarked, over HTTP/3 again when the stream is free, and with `full_ms = 0`
-  it waits. The addresses HTTP/3 looked up are TCP's at the URL's port, and those of an alternative with another name
-  are not. The one bound from above here is the request's own `total_timeout_ms`.
+  five seconds for the request, fewer than a handshake that nobody answers lasts: the answer comes over TCP, on the
+  connection that was made ready, after one lookup, the alternative is marked as late, and the next requests do not
+  try HTTP/3. A TCP port that takes the connection and never speaks, and an HTTP/3 server that stands still until the
+  test has that connection in its hand: TCP was begun no sooner than `race_ms`, the answer comes over HTTP/3 and the
+  connection ends. A TCP port where nobody listens: the request waits for HTTP/3. Six cases without a race (the six
+  of the design), each of which takes no less than `fallback_ms`. A connection that stands without a stream for the
+  request: nothing is made over TCP. A server that stands still, comes up, and falls silent until its connection is
+  gone: TCP was begun once. A connection with one stream, held: the next request is over TCP after `full_ms` with the
+  alternative unmarked, over HTTP/3 again when the stream is free, and with `full_ms = 0` it waits. A connection
+  without a stream that goes, and a second one: the request is still there when `full_ms` of the first has passed.
+  The addresses HTTP/3 looked up are TCP's at the URL's port, and those of an alternative with another name are not.
+  The one bound from above here is the request's own `total_timeout_ms`; three of the tests wait for it, 1.5 to 2.5 s.
 - `client_pool_test`: the client's pool without threads or sockets, for orders of events that a real engine brings about only
   now and then: attempts at several addresses, step by step, a connection that is up in the moment of its end, and what is said of
   each address. `client_history` has the rules of what is remembered; `client_life_test` a server whose name has a dead address in
