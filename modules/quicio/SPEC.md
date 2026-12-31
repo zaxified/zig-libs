@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (734/775, 41 eq) · src a79c45660c2d0f7b
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (797/844, 47 eq) · src 1682a808ec02c007
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -778,6 +778,23 @@ limit (without the unlock the next open of the file waits on the lock), 0 open. 
 in the tests: a batch that was handed over was never given an ID of another worker, so the guard that keeps it
 from being handed on could go; and two sockets with `shared_port = false` were only seen to serve, not that each
 worker stands alone on its own. Each has its lines in `socket_test.zig` now.
+
+**Mutation 2026-12-31, delta of the signers** (69 mutants, ReleaseSafe, schemata, four rounds: 24 of `signers.zig`,
+the lock, the pool's start and stop, the hand-in and the signer's sleep; 38 of `worker.zig`, which key goes out, the
+block and its ways back, the counts; 7 of `group.zig`): 63 killed, five of them by the time limit, 5 equivalent, 1 unobservable, 0 open.
+The first run left 20, and the tests written for them found a defect the run could not: **the signers' wait called the
+futex with three arguments**, so the kernel read its time limit from a register nobody had set and answered EINVAL, and
+a signer that had signed once went round its loop instead of sleeping. The test of a job handed in at the seam
+`Pool.idle` could not pass until the signer slept; the call has four arguments now, and a test holds the idle signers
+to no processor time. The other survivors were gaps in the tests, each closed (→ *Verification*, "Added after the
+delta mutation"); the stop without its word for a signer on its way to sleep survived 2000 quick stops and is killed
+by a stop placed at the seam.
+- *Equivalent (5):* a job that no signer took given back with the result it began with (unsigned either way); the wake
+  of `submit` without the look at who sleeps (a system call that wakes nobody); in the hand-back, the generation of
+  the place compared again (`Endpoint.get` on the line before refuses a handle whose place changed hands), the entry
+  that is done (its connection is over, which the next line asks), and a request that is still open (one job a
+  request, and `provideSignature` ignores a signature nobody asked for).
+- *Unobservable (1):* the wipe of a signer's seed on the stack of `init`.
 
 **Source re-pin 2026-12-31 (no run, `b3693de328f0afa7` → `6109d251b235d038`):** tests only. `test_world.zig` and
 `walk_test.zig` say where a job has no entry or an entry no connection (`@panic` in place of `.?`, which is undefined
