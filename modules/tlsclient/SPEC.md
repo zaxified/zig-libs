@@ -906,6 +906,12 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 ## Backlog / deferred
 
+- **0-RTT over TCP** (2026-12-31, asked by `http`): early data is offered for QUIC only (`QuicClient`), and the
+  stream client resumes without it. `tlsserver` takes early data over TCP and `http.Server` marks such requests
+  since this date, but their tests of it rest on a recorded OpenSSL session and on OpenSSL's `s_client` in the
+  interop lane, because no client here can send it. What a consumer would get: `http.Client` sending a safe request
+  in the first flight of a resumed connection (RFC 8470 section 4), with the retry after a rejection or a 425.
+  References: rustls `ClientConnection::early_data`, OpenSSL `SSL_write_early_data`; Go's `crypto/tls` has none.
 - **Chain check off the caller's thread** (2026-12-31, a design from reading the code; nothing was built or measured).
   `QuicClient.feed` checks the server's chain where it is called (`onCertificate`, `shared.acceptServerCertificate`), so a
   thread that drives many connections does nothing else meanwhile. The module's text has no figure for the chain check by

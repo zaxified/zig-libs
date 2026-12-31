@@ -411,7 +411,20 @@ request yourself and call `serveStep`, then you know when the receive side may g
 must not reach starts with
 `if (!try req.requireNoEarlyData(rw)) return;`, which answers 425 Too Early
 (RFC 8470) to early data and to a request a gateway marked `Early-Data: 1`.
-The TLS listener takes no 0-RTT: `bind` refuses a config with `early_data`.
+
+The TLS listener takes 0-RTT when the `tlsserver.Config` has `early_data` (and
+tickets); without it, the default, it takes none. A returning client's
+requests are then read and answered before its handshake is complete, and
+each one whose head was read before the client's Finished carries
+`req.early_data`. A request read after the Finished is not marked, on the same
+connection too. What the mark means: the request may be a recording sent
+again, and what a resumed session says of the client (its certificate) is not
+proved yet, so guard every route that changes something. The replay guard of
+the configuration is asked by every connection's task: put one without a lock
+of its own behind `Server.tls_listener.ReplayLock`
+(`.replay = lock.guard()`, with `.inner = tlsserver.server.strikeRegisterGuard(&register)`).
+Over a TLS stack of your own, `StreamOptions.early` (and
+`h2_server.Options.early`) is the same question, asked once per request.
 
 `Options.alt_svc` puts `Alt-Svc` on final responses over HTTP/1.1 and HTTP/2,
 not on 421 (RFC 7838 section 6); a handler that sets the header itself wins.

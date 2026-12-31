@@ -17,6 +17,7 @@ const burn = @import("burn.zig");
 
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
+const Early = @import("Server.zig").StreamOptions.Early;
 
 /// `Server.Options.tls`.
 pub const Options = struct {
@@ -32,6 +33,30 @@ pub const Options = struct {
     /// fixed certificate, and 48 KiB for a certificate selector (set it from
     /// `minOutputLen` of the largest key the selector can pick).
     output_buffer_len: usize = 0,
+};
+
+/// A `tlsserver` replay guard behind a lock, for a configuration that takes
+/// 0-RTT (`Options.config.early_data`). The server runs each connection's
+/// handshake on that connection's task, so the guard is asked by several at
+/// once, and one over a plain strike register
+/// (`tlsserver.server.strikeRegisterGuard`) has no lock of its own. Wrap it:
+/// `.replay = lock.guard()`. It lives as long as the configuration does.
+pub const ReplayLock = struct {
+    io: std.Io,
+    /// The guard that decides; asked by one task at a time.
+    inner: tlsserver.server.ReplayGuard,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn guard(l: *ReplayLock) tlsserver.server.ReplayGuard {
+        return .{ .ctx = l, .admit = admit };
+    }
+
+    fn admit(ctx: ?*anyopaque, ticket: []const u8, now_ms: i64) bool {
+        const l: *ReplayLock = @ptrCast(@alignCast(ctx.?));
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        return l.inner.admit(l.inner.ctx, ticket, now_ms);
+    }
 };
 
 /// A reader over the application data of a `tlsserver.Connection`, with a
@@ -161,9 +186,6 @@ pub const Session = struct {
             .joiner = joiner,
         };
         s.cfg.random = s.csprng.random();
-        // No 0-RTT on this listener (`Server.Options.tls`). `bind` refuses such
-        // a config; this holds against one set or swapped in afterwards.
-        s.cfg.early_data = null;
         return s;
     }
 
@@ -186,6 +208,12 @@ pub const Session = struct {
     /// Run the handshake over `raw_in` / `raw_out` (buffers `in_buf` /
     /// `out_buf`), and set the adapters up over `read_buf` / `write_buf`.
     /// Returns the negotiated ALPN protocol, borrowed from the connection.
+    ///
+    /// With `early_data` in the configuration and a client that resumes with
+    /// 0-RTT it returns before the client's Finished: what the reader hands
+    /// out then is early data, what the writer sends goes out ahead of the
+    /// handshake's end, and `early` says so until a later read has taken the
+    /// Finished.
     pub fn handshake(s: *Session, raw_in: *Reader, raw_out: *Writer, read_buf: []u8, write_buf: []u8) !?[]const u8 {
         s.conn = tlsserver.Connection.init(&s.cfg, raw_in, raw_out, s.joiner);
         s.conn.guard = .{ .ctx = s, .lock = lock, .unlock = unlock };
@@ -202,10 +230,30 @@ pub const Session = struct {
         return s.conn.server.alpnProtocol();
     }
 
+    /// `Server.StreamOptions.early` of this connection: true while the
+    /// client's Finished is not verified, which is the time its requests are
+    /// early data. Asked by the task that reads (the one that moves the
+    /// handshake on), after `handshake`.
+    pub fn early(s: *Session) Early {
+        return .{ .ctx = s, .pending = earlyPending };
+    }
+
+    fn earlyPending(ctx: ?*anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ctx.?));
+        // Under the connection's guard: once `share` was called, a writer on
+        // another task that fails changes the state this reads.
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        return !s.conn.server.isConnected();
+    }
+
     /// From here on the connection may be read by one task and written by
     /// another at the same time, and a send that waits does not stop the
-    /// reading. Called when the handshake is over, before there is a second
-    /// task. Writers take turns, as ever, and flush when they are done. Costs a
+    /// reading. Called when `handshake` has returned, before there is a second
+    /// task; with 0-RTT that is before the client's Finished, so what the
+    /// reading task sends when the handshake completes under it (the
+    /// NewSessionTickets) goes this way too. Writers take turns, as ever, and
+    /// flush when they are done. Costs a
     /// copy of the sealed octets and a list for them (up to about 80 KiB, for
     /// flushes that long; it stays), and a second, short one while the reading
     /// task has something to say during a send.
