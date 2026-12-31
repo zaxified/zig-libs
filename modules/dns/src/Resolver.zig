@@ -7179,6 +7179,30 @@ test "dot_resumption: sessions are kept only for strict transport .tls without a
     try testing.expect(other.state.?.dot_sessions == null);
 }
 
+test "keepDoq: a task that ended by itself is waited for before the next connection is put away" {
+    if (!doq_enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var st: State = .{ .locked = .{ .child = testing.allocator } };
+    // No connection and a task: what the query of another thread leaves between this query's take and its keep,
+    // when the task of its connection has ended by itself meanwhile. Whoever lets go of the task without
+    // waiting for it leaves what the `Io` holds for it, which the test's allocator finds.
+    st.doq_driver = try io.concurrent(struct {
+        fn ended() void {}
+    }.ended, .{});
+    var conn: doq.Conn = undefined;
+    const server = netaddr.parseIp("127.0.0.1").?;
+    try testing.expect(st.keepDoq(io, .{ .server = server, .conn = &conn }, false));
+    try testing.expect(st.doq_driver == null);
+    // A second one finds the place taken and stays its caller's; the first is given back as it was put away.
+    var other: doq.Conn = undefined;
+    try testing.expect(!st.keepDoq(io, .{ .server = server, .conn = &other }, false));
+    const kept = st.takeDoq(io).?;
+    try testing.expect(kept.conn == &conn and !kept.spent);
+    try testing.expect(st.takeDoq(io) == null);
+}
+
 test "DoT dot_resumption: every connection after the first is made with the ticket of the one before; none without the option or without verification" {
     if (!dot_enabled) return error.SkipZigTest;
     var threaded = std.Io.Threaded.init(testing.allocator, .{});

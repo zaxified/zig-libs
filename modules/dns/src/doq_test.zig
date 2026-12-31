@@ -1433,6 +1433,7 @@ test "DoQ: with doq_drive and without dot_reuse the connection of an early query
         var msg = try rig.r.query("example.com", .a);
         try testing.expectEqual(@as(usize, 1), msg.answers.len);
         msg.deinit();
+        const answered = Clock.Timestamp.now(io, .awake);
         // The reply to an early query comes before the server has the client's Finished, with which it counts.
         try expectSoon(io, &rig.stub.conns, n + 1);
         try testing.expectEqual(n, rig.stub.resumed.load(.acquire));
@@ -1441,6 +1442,7 @@ test "DoQ: with doq_drive and without dot_reuse the connection of an early query
         // The task lets go of the connection when the ticket is there, long before the second it would wait,
         // and tells the server so: no connection is left open on either side.
         try expectLetGo(io, &rig.r);
+        try testing.expect(elapsedMs(io, answered) < 600);
         try testing.expect(rig.r.state.?.doq_sessions.?.ready("localhost"));
         if (i > 0) try expectSoon(io, &rig.stub.closed_with, doq.code.no_error + 1);
     }
@@ -1613,6 +1615,58 @@ test "DoQ: doq_drive with an Io that has no task to spare is as without it: a ke
         try testing.expectEqual(reuse, st.doq != null);
         try expectSoon(io, &rig.stub.conns, if (reuse) 1 else 2);
     }
+}
+
+test "DoQ: doq_drive without dot_reuse: a connection that owes no ticket gets no task, and one whose ticket never comes is closed by its task after the second it has" {
+    if (!enabled) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // A server that gives no tickets: nothing to wait for, so the connection is closed with its reply and no
+    // task is started for it, sessions or not.
+    for ([_]bool{ true, false }) |resumption| {
+        var rig: Rig = undefined;
+        try rig.init(io, .{ .resumption = resumption, .drive = true });
+        defer rig.deinit(io);
+        try rig.start(io);
+        for (0..2) |_| {
+            var msg = try rig.r.query("example.com", .a);
+            msg.deinit();
+            // Without sessions there is not even a place to keep one in.
+            const st = rig.r.state orelse {
+                try testing.expect(!resumption);
+                continue;
+            };
+            st.mutex.lockUncancelable(io);
+            defer st.mutex.unlock(io);
+            try testing.expect(resumption and st.doq == null and st.doq_driver == null);
+        }
+        try expectSoon(io, &rig.stub.conns, 2);
+    }
+
+    // A server that gave a ticket once and gives none in its place.
+    var rig: Rig = undefined;
+    try rig.init(io, .{ .tickets = true, .server_early = true, .resumption = true, .early_data = true, .drive = true });
+    defer rig.deinit(io);
+    try rig.start(io);
+    var msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    // The first connection was made without a ticket and got one: it owes none, and is gone with its reply.
+    try testing.expect(rig.r.state.?.doq == null and rig.r.state.?.doq_driver == null);
+    rig.stub.no_tickets.store(true, .release);
+    // The server's loop looks at that once a turn, five milliseconds at most.
+    try io.sleep(.fromMilliseconds(20), .awake);
+    msg = try rig.r.query("example.com", .a);
+    msg.deinit();
+    const began = Clock.Timestamp.now(io, .awake);
+    try testing.expect(rig.r.state.?.doq != null);
+    // It stays for the ticket, and no longer than the second: then the task closes it, and the server hears so.
+    try expectLetGo(io, &rig.r);
+    const took = elapsedMs(io, began);
+    try testing.expect(took >= 900 and took < 1900);
+    try testing.expect(!rig.r.state.?.doq_sessions.?.ready("localhost"));
+    try expectSoon(io, &rig.stub.closed_with, doq.code.no_error + 1);
 }
 
 // The tests inside `doq.zig`: a file that is imported for its declarations only has none collected.
