@@ -6859,6 +6859,8 @@ const DohRig = struct {
 
 test "DoH: a server behind a private CA verifies with the caller's trust anchors and is DohFailed without them" {
     if (!dot_enabled or !doh_enabled) return error.SkipZigTest;
+    // The server of `http` is a 64-bit one (`meta.targets` of `http`); only its client is built on a 32-bit target.
+    if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
     if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
