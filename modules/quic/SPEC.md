@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3795/3952, 157 eq) · src 30d59ed73eb9eb9d
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3837/3995, 158 eq) · src 7d2cefe71e33e477
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1832,6 +1832,17 @@ with the tests of `endpoint_hosts_test.zig` as they were written with the change
   and its result is used for the endpoint's own places only, never for the table of routes: any constant behaves the
   same.
 - *Without a mutant:* `hosts_len` (comptime; its use as the mask is mutated).
+
+**Mutation 2026-12-31, delta of the delay asked of a peer (43 mutants, ReleaseSafe, schemata, the tests of
+`connection_ack_frequency_test`, `recovery_test`, `recovery_net_test`, `connection_paths_test` and
+`connection_memory_test` for each):** 42 killed, 1 equivalent, 0 open. 20 of `connection_ack_frequency.zig` (the
+delay wanted and when it differs enough to ask again, what an unmeasured path asks, the longest delay kept for the
+probe timeout while a frame is in flight and the newest one's once it is acknowledged, the question asked again on
+a proved path), 12 of `recovery.zig` (the silence after which a packet is acknowledged at once, and what starts and
+moves its clock), 3 of `connection_paths.zig` and 8 of `connection_send.zig` (IMMEDIATE_ACK owed after a move, and
+the packet that says it).
+- *Equivalent (1):* `atFlightEnd` called for an end that never asked. Without a frame sent `last.packets` is still
+  1, and the function returns on its first line without touching what it counts.
 
 **Mutation 2026-12-31, delta of the table that outlives a process and the worker an ID names (8 mutants,
 ReleaseSafe, schemata):** 8 killed, 0 open. Four of `UsedTokens.adopt` (each of the three
