@@ -516,17 +516,12 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 ## Backlog / deferred
 
-- **`Watch` of the health service is never released when its client goes** (2026-12-31, exposure audit; read from
-  the code, not run). `health.zig`'s `watch` waits on the registry's condition, a second at a time, and leaves on a
-  status change, a shutdown, a passed deadline or a cancelation. It neither reads nor writes the stream meanwhile, so
-  a RST_STREAM or a closed connection is not seen, and `server.Call` has no question to ask: `http` gives a handler
-  no "is my client still there" at all (see `http`'s backlog). A client that opens `Watch` without `grpc-timeout`,
-  reads the first status and goes away leaves the handler for as long as the status does not change. Without a
-  pool that is one connection task and its memory per call; with a `HandlerPool` as many such calls as it has
-  workers stop every other RPC, and four times as many make every new stream REFUSED_STREAM. Needs the health
-  service registered. The fix: the question in `http`, `Call.clientGone()` here, and `watch` asks it at every tick.
-  The failing test: a pool with one worker; open `Watch`, read one message, close the connection; a `Check` on a
-  new connection must be answered within a few seconds. Size: M with `http`'s half.
+- **Without a pool, `Watch` of the health service still outlives a client that went away** (2026-12-31, what is
+  left of the exposure audit's finding; with `Router.pool` it ends within a second, `Call.clientGone`). Served
+  sequentially the connection's own task runs the handler, `http.Server.PeerWatch` cannot watch there
+  (`http`'s backlog), and the call stays until the next status change or its deadline: one connection task and its
+  memory per abandoned call, bounded by the server's connection limit. A handler of the application that waits for
+  an event of its own has the same question to ask, and nothing reminds it to.
 - **An optional limit for a request stream** (2026-12-25), of messages or of time: a client without a deadline that sends
   empty messages (5 octets each) keeps a handler for ever, since the clock for a silent client starts again with each.
   Until then it is the handler's affair (`Router.httpOptions`). Size: S.

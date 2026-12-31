@@ -567,7 +567,12 @@ pub const Call = struct {
     messages_received: usize = 0,
     messages_sent: usize = 0,
 
+    /// The watch behind `clientGone`, started by its first call.
+    peer: http.Server.PeerWatch = .{},
+    peer_watch: enum { unasked, watching, unsupported } = .unasked,
+
     fn deinit(c: *Call) void {
+        c.peer.stop();
         if (c.inflated) |b| c.gpa.free(b);
         c.de.deinit(c.gpa);
         // Everything else lives in the request arena.
@@ -610,6 +615,33 @@ pub const Call = struct {
     pub fn expired(c: *const Call) bool {
         const left = c.remaining() orelse return false;
         return left == 0;
+    }
+
+    /// Whether the client is known to have left: it reset the stream, or its
+    /// connection ended (grpc-go's `ctx.Done()` without a deadline). A handler
+    /// that waits for an event of its own, neither reading nor writing the
+    /// stream, asks this between waits and returns; otherwise it holds its
+    /// worker for as long as the event does not come.
+    ///
+    /// The answer comes from `http.Server.PeerWatch`, started by the first
+    /// call, and is false where that cannot watch: HTTP/2 served without a
+    /// dispatcher (no `Router.pool`), where the connection's own task is the
+    /// one running the handler, and HTTP/1.1 (gRPC-Web) while the request
+    /// body is not read to its end. Does not block.
+    pub fn clientGone(c: *Call) bool {
+        switch (c.peer_watch) {
+            .watching => {},
+            .unsupported => return false,
+            .unasked => {
+                c.peer.start(c.req, null) catch |err| {
+                    // An unread body may be read later: ask again then.
+                    if (err != error.BodyUnread) c.peer_watch = .unsupported;
+                    return false;
+                };
+                c.peer_watch = .watching;
+            },
+        }
+        return c.peer.gone();
     }
 
     // ── receive ─────────────────────────────────────────────────────────

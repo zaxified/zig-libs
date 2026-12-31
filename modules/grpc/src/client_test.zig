@@ -1843,13 +1843,23 @@ const Rig = struct {
     }
 
     fn start(r: *Rig, alpn: ?[]const []const u8) !void {
+        return r.startWith(alpn, 8, &services, null);
+    }
+
+    fn startWith(
+        r: *Rig,
+        alpn: ?[]const []const u8,
+        workers: usize,
+        served: []const grpc.Service,
+        context: ?*anyopaque,
+    ) !void {
         if (comptime !http.Server.tls_enabled) if (alpn != null) return error.SkipZigTest;
         r.threaded = .init(gpa, .{});
         errdefer r.threaded.deinit();
         const io = r.threaded.io();
-        r.pool = try .init(gpa, io, .{ .workers = 8 });
+        r.pool = try .init(gpa, io, .{ .workers = workers });
         errdefer r.pool.deinit();
-        r.router = .{ .gpa = gpa, .services = &services, .pool = r.pool };
+        r.router = .{ .gpa = gpa, .services = served, .pool = r.pool, .context = context };
         var o = r.router.httpOptions(.{ .handler = grpc.handleHttp });
         r.secure = alpn != null;
         if (alpn) |names| {
@@ -1892,6 +1902,52 @@ const Rig = struct {
         r.threaded.deinit();
     }
 };
+
+test "server: health Watch ends when its client resets the stream, and the pool's only worker is free again" {
+    // A client that opens Watch without a deadline and goes away must not keep
+    // the handler: the status may not change for days, and under a
+    // HandlerPool every such call holds a worker that no other RPC gets.
+    var hio: Io.Threaded = .init(gpa, .{});
+    defer hio.deinit();
+    var h = grpc.Health.init(hio.io(), gpa);
+    defer h.deinit();
+    try h.set("svc", .serving);
+    var r: Rig = undefined;
+    try r.startWith(null, 1, &.{grpc.health.service_from_context}, &h);
+    defer r.stop();
+    // Runs before `r.stop`: a Watch that nothing ended would hold it.
+    defer h.shutdown();
+
+    const Req = grpc.health.HealthCheckRequest;
+    const Resp = grpc.health.HealthCheckResponse;
+    var s: Side = undefined;
+    try s.to(&.{r.address()}, .{});
+    {
+        errdefer s.stop() catch {};
+        {
+            var watch = try grpc.ClientStream(Req, Resp).start(s.client, "/grpc.health.v1.Health/Watch", .{});
+            defer watch.deinit(); // not finished: RST_STREAM(CANCEL)
+            try watch.send(.{ .service = "svc" });
+            try watch.closeSend();
+            var first = (try watch.receive()).?;
+            defer first.deinit();
+            try testing.expectEqual(grpc.health.ServingStatus.serving, first.value.status);
+        }
+        // The handler is in its wait, on the only worker. This call gets that
+        // worker when Watch gives it back, which is within one tick of the wait.
+        var reply = try s.client.unary(Req, Resp, "/grpc.health.v1.Health/Check", .{ .service = "svc" }, .{
+            .timeout = .fromMillis(4000),
+        });
+        defer reply.deinit();
+        try testing.expectEqual(grpc.health.ServingStatus.serving, reply.value.status);
+        // Nothing was said after the first status: the watch did not end by a change.
+        h.mutex.lockUncancelable(h.io);
+        const delivered = h.delivered;
+        h.mutex.unlock(h.io);
+        try testing.expectEqual(@as(u64, 1), delivered);
+    }
+    try s.stop();
+}
 
 test "client: one task sends while another receives, and flow control holds the sender" {
     var r: Rig = undefined;
