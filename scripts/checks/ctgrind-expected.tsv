@@ -1478,7 +1478,7 @@ mqtt	ReleaseFast	pwverify	1	0	07f32497895975e3	bcc95d04fa79c847
 # hs reads 7 (6 ladder + 1 verdict), not 8 -- the same attribution, not a new or lost class.
 noise	ReleaseFast	hs	1	7	a53ccf14aa6b2247	95912b58e70d0846
 noise	ReleaseFast	hfs	1	12	a53ccf14aa6b2247	ef725c1b0cd5a7fc
-noise	ReleaseFast	transport	1	6	6bd40b54d088583f	b4443cf65f6c3849
+noise	ReleaseFast	transport	1	1	6bd40b54d088583f	b4443cf65f6c3849
 # tlsclient (2026-10-10) — kex: Client.initInto on a canned ServerHello with
 # the key-share secrets (entropy[64..240]) tainted; cv: signCertificateVerify
 # with the client key tainted (P-256, P-384, Ed25519). No context is a branch
