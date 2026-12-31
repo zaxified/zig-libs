@@ -6,7 +6,7 @@
 
 **Scope:** parity — litespeedtech/ls-qpack 2.7.1 (surveyed 2026-12-26; all of RFC 9204 on both sides, decoding a section as it arrives, a do-not-insert mark and a flow-control limit; nothing a user would notice is missing)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-27 (463/492, 29 eq) · src b098d2fed9a82756
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (471/501, 30 eq) · src 24003654728bdff1
 
 **Hardening:** fuzz 2026-12-27 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors) · 2026-12-27: panic sweep of `SectionReader`, `encodeSectionWith` and the options (every decoder and encoder call with bound values, untrue section lengths and a failing allocator; 40,000 seeds each, 600 in every test run); found: a second `finish` after a result reached `unreachable`, repaired
 
@@ -195,6 +195,12 @@ builds overwrite anyway).
 
 2026-12-27, the repair found by the panic sweep (`finish` after a result): 1
 mutant of the changed line, 1 killed.
+
+2026-12-31, the three changes of 2026-12-30 to the decoder's working buffers
+(taken at once by a decoder with nothing kept, not grown past what is kept, the
+test for room at the caller): 9 mutants of the changed lines, 8 killed (five of
+them only by the three tests added for them), 1 equivalent (the test for room at
+the caller is repeated as the first line of what it calls).
 
 ## Measured
 
