@@ -770,6 +770,20 @@ released once `feed` reported `handshake_done`, `output` is null with the octets
 it needs from the table, and no ticket is wanted any more. Without it, CRYPTO data at the application level can be ignored
 only if it is a NewSessionTicket; the stack that cannot tell keeps the object for the connection's life.
 
+**Tickets without the `QuicClient`: `quic.TicketReader`.** A client with a session cache wants every ticket, and for them alone
+the object and its two buffers (52 KB and 20 KB at the least in `quic`) stayed for the connection's life. `TicketReader.initInto(&client)`,
+once `handshake_done` was reported, copies what a ticket is kept with (the cache, the entry's pointer and generation, the suite,
+the ALPN name, the server's transport parameters when a session can keep them, the time, and what the client has read of a ticket
+that came in part); then the client can be released. `TicketReader.feed` takes the CRYPTO octets of the application level
+and does what `QuicClient.feed` does at that point through the same function: the same tickets go into the cache and the same errors
+come out (`errorCode` for the CONNECTION_CLOSE), also for a CertificateRequest and a KeyUpdate. It is 3.4 KB, holds no secret (the
+resumption secret has been in the cache's entry since the handshake) and is not wiped. `initInto` says false when no ticket would be
+kept: no session cache, no place in it for this session, a client before `handshake_done` or after an error.
+One difference: a NewSessionTicket over `TicketReader.max_message_len` (2,560 octets: a ticket of `session.max_ticket_len` with the
+longest nonce and 240 octets of extensions) is passed over, neither kept nor checked, where the client refuses one over its `Buffers.in`.
+Such a message is never kept by either, so a wrong `max_early_data_size` in it changes nothing a later connection does.
+The session cache, its entries and its lock are lent until the reader is given up.
+
 | What | Available | Lives in | Before the release |
 |---|---|---|---|
 | Early write secret (`secret(.write, .early)`) | after `initInto`, if `earlyOffer` is not null | the object; wiped at a refusal and at `handshake_done` | take after `initInto` |
@@ -811,6 +825,14 @@ afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML
 **Tested:**
 - `src/quic_test.zig` against `tlsserver`: every feature above, both sides' secrets equal per level, the flights cut at every octet,
   in ones, sevens and at random; each refusal of the table with its number; the README's function.
+- `TicketReader` in the same file: fourteen messages (tickets that are kept, with and without 0-RTT and GREASE; a wrong early data
+  size, a known extension, damage; a lifetime of 0; a ticket of the cache's size and one octet over; a message of
+  `max_message_len` and one octet over; a CertificateRequest, a KeyUpdate), each with the client given up after every octet of it and
+  the rest fed in two pieces: the entry holds what the client alone leaves there, the error and its code are the client's, an error is
+  final, a ticket after a passed-over message is kept, two in one piece count as two, `setTime` dates the next one. Nothing is
+  kept in an entry that another connection has taken. `initInto` is refused without a cache, before `handshake_done` and after an
+  error. A server whose transport parameters are one octet over what a session keeps gives a ticket that resumes without 0-RTT,
+  and at the bound one with it.
 - Recorded connections with Go 1.26.12's `tls.QUICServer` (`src/quic_vectors.zig`) replayed octet for octet: hello, client flight and
   secrets from the same entropy. Written by `zig build interop-tlsclient -- --quic-capture`, which also runs them live
   (`tools/quic_interop.zig`, `tools/go_quic_server`): full, HelloRetryRequest, client certificate, resumption, 0-RTT accepted,

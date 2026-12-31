@@ -11,6 +11,7 @@ const duo = @import("sim/duo.zig");
 const frame = @import("frame.zig");
 const packet = @import("packet.zig");
 const connection = @import("connection.zig");
+const handshake = @import("handshake.zig");
 const quic_crypto = @import("quic-crypto");
 const transport_params = @import("transport_params.zig");
 const inbound = @import("connection_receive.zig");
@@ -578,6 +579,81 @@ test "conn: eight tickets are free, more cost a glitch each" {
     try testing.expect(!c.isOver());
     // Nothing of it is kept.
     try testing.expectEqual(@as(u32, 0), c.crypto.in.chunks.len);
+}
+
+/// A NewSessionTicket of an hour, its ticket "t"; `extensions` with their length in front.
+fn ticketOf(comptime extensions: []const u8) []const u8 {
+    const body = "\x00\x00\x0e\x10\x00\x00\x00\x00\x01n\x00\x01t" ++ extensions;
+    return "\x04\x00\x00" ++ [_]u8{body.len} ++ body;
+}
+
+/// CRYPTO of the server in 1-RTT packets, five octets in each.
+fn serverSays(d: *Duo, at: *u62, octets: []const u8) !void {
+    var rest = octets;
+    while (rest.len != 0) {
+        const n = @min(rest.len, 5);
+        try d.attack(1, &.{.{ .crypto = .{ .offset = at.*, .data = rest[0..n] } }}, .{ .pad_to = 50 });
+        at.* += @intCast(n);
+        rest = rest[n..];
+    }
+}
+
+test "conn: a client that keeps sessions gives its TLS object back with the handshake confirmed, and keeps the tickets after it" {
+    var setup = plain;
+    setup.sessions = true;
+    var b: Bench = try .connected(setup, plain);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const session = &b.w.sessions[0];
+    try testing.expect(c.state == .confirmed and c.tls == null and c.ticket_reader != null);
+    try testing.expect(@sizeOf(handshake.Tickets) <= 3456);
+    try testing.expect(!session.usable);
+    var at: u62 = 0;
+    try serverSays(d, &at, comptime ticketOf("\x00\x00"));
+    try testing.expect(session.usable);
+    try testing.expectEqualStrings("t", session.ticket());
+    try testing.expectEqual(@as(u32, 0), session.max_early_data);
+    const first_ms = session.received_ms;
+    // One that allows 0-RTT, five seconds later: dated by its arrival, with what 0-RTT needs beside it.
+    d.now += 5 * std.time.ns_per_s;
+    try serverSays(d, &at, comptime ticketOf("\x00\x08\x00\x2a\x00\x04\xff\xff\xff\xff"));
+    try testing.expectEqual(@as(u32, 0xffffffff), session.max_early_data);
+    try testing.expectEqual(first_ms + 5000, session.received_ms);
+    try testing.expectEqualStrings(c.alpn(), session.alpn());
+    try testing.expect(session.transportParameters() != null);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches);
+    try testing.expect(!c.isOver());
+    // RFC 9001 §4.6.1: any other early data size ends the connection, and the reader goes with the first `transmit` after it.
+    try serverSays(d, &at, comptime ticketOf("\x00\x08\x00\x2a\x00\x04\x00\x00\x40\x00"));
+    try testing.expectEqual(@as(?quic.TransportError, .protocol_violation), d.fault(0));
+    try testing.expect(c.ticket_reader != null);
+    _ = try d.send(0);
+    try testing.expect(c.ticket_reader == null);
+}
+
+test "conn: a ticket that is half there when the handshake is confirmed is kept whole, and without a wall clock it has no date" {
+    var setup = plain;
+    setup.sessions = true;
+    setup.no_wall_clock = true;
+    var b: Bench = try .init(setup, plain);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    _ = try d.send(0);
+    try d.deliver(1);
+    _ = try d.send(1);
+    try d.deliver(0);
+    try testing.expect(c.state == .connected and c.tls != null and c.ticket_reader == null);
+    const ticket = comptime ticketOf("\x00\x00");
+    try d.attack(1, &.{.{ .crypto = .{ .offset = 0, .data = ticket[0..7] } }}, .{ .pad_to = 50 });
+    try d.settle();
+    try testing.expect(c.state == .confirmed and c.tls == null and !b.w.sessions[0].usable);
+    d.now += 3 * std.time.ns_per_s;
+    try d.attack(1, &.{.{ .crypto = .{ .offset = 7, .data = ticket[7..] } }}, .{ .pad_to = 50 });
+    try testing.expect(b.w.sessions[0].usable);
+    try testing.expectEqualStrings("t", b.w.sessions[0].ticket());
+    try testing.expectEqual(@as(i64, 0), b.w.sessions[0].received_ms);
 }
 
 test "conn: CRYPTO repeated after the handshake is acknowledged, new octets are not taken" {

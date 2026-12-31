@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **CHANGED (memory):** a client whose TLS options name a session cache frees its TLS object when the
+  handshake is confirmed, as every other connection does, and reads the server's tickets with a reader of 3.4 KB
+  (`handshake.Tickets`, on `tlsclient.quic.TicketReader`) in place of the 52 KB object and its 20 KB of buffers that
+  stayed for the connection's life. Tickets go into the cache as before, one that was half read at that moment
+  included, with the same date and the same errors. Without memory for the reader the connection goes on and keeps no
+  ticket. A NewSessionTicket of more than 2,560 octets is passed over unread (no session keeps one that long).
+  `Handshake.wantsTickets` is gone, `Handshake.tickets` makes the reader.
 - **2026-12-31** — **ADDED:** `Config.ack_frequency.ask_delay` (false by default): a peer that takes ACK_FREQUENCY
   (draft-ietf-quic-ack-frequency-14) is asked to let an acknowledgement wait a quarter of the smoothed round trip,
   never less than its `min_ack_delay` nor more than the `max_ack_delay` it said, and again when that moved by half.

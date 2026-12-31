@@ -3277,6 +3277,165 @@ test "quic: tickets -- the early data size QUIC allows, lifetimes, damage; check
     try testing.expect((try c.feed(.application, msgOf(4, &.{ start, &len16(big.len - 1), big[1..], "\x00\x00" }))).ticket_stored);
 }
 
+fn feedTwo(r: *quic.TicketReader, a: []const u8, b: []const u8) quic.Error!u32 {
+    const n = try r.feed(a);
+    return n + try r.feed(b);
+}
+
+test "quic: TicketReader -- takes over from the client at any octet: the same tickets kept, the same errors" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    var g: Genuine = undefined;
+    try g.make(w, .{ .tickets = true, .early = true }, 208);
+    g.opts.session_cache = &cache;
+    g.base_ready = false;
+    var base: QuicClient = undefined;
+    try g.connected(&base);
+    const e = cache.findKind(.quic, host).?;
+    try testing.expect(@sizeOf(quic.TicketReader) <= 3400);
+
+    const most = quic.TicketReader.max_message_len;
+    const start = "\x00\x00\x0e\x10\x01\x02\x03\x04\x02no";
+    const ticket = "\x00\x06ticket";
+    const early = "\x00\x08\x00\x2a\x00\x04\xff\xff\xff\xff";
+    const wrong = "\x00\x08\x00\x2a\x00\x04\x00\x00\x40\x00";
+    const big: [most]u8 = @splat(1);
+    // With `wrong` behind it the message is of `most` octets.
+    const fits = most - 4 - start.len - 2 - wrong.len;
+    const Case = struct { type: u8 = 4, body: []const []const u8, err: ?quic.Error = null, code: u64 = 0, stored: u32 = 0, early: u32 = 0 };
+    const cases = [_]Case{
+        .{ .body = &.{ start, ticket, early }, .stored = 1, .early = 0xffffffff },
+        .{ .body = &.{ start, ticket, "\x00\x00" }, .stored = 1 },
+        .{ .body = &.{ start, ticket, "\x00\x07\x7a\x7a\x00\x03abc" }, .stored = 1 }, // GREASE
+        .{ .body = &.{ start, ticket, wrong }, .err = error.QuicTicketEarlyData, .code = 0x0a },
+        .{ .body = &.{ start, ticket, "\x00\x04\x00\x00\x00\x00" }, .err = error.TlsIllegalParameter, .code = 0x12f }, // server_name
+        .{ .body = &.{ start, ticket, "\x00\x00\x00" }, .err = error.TlsDecodeError, .code = 0x132 },
+        .{ .body = &.{}, .err = error.TlsDecodeError, .code = 0x132 },
+        .{ .body = &.{ "\x00\x00\x00\x00" ++ start[4..], ticket, "\x00\x00" } }, // discard at once
+        // Over what a session keeps: checked, not kept.
+        .{ .body = &.{ start, &len16(session.max_ticket_len + 1), big[0 .. session.max_ticket_len + 1], "\x00\x00" } },
+        .{ .body = &.{ start, &len16(session.max_ticket_len), big[0..session.max_ticket_len], "\x00\x00" }, .stored = 1 },
+        // The longest message that is read, and one octet more: passed over, whatever it says.
+        .{ .body = &.{ start, &len16(fits), big[0..fits], wrong }, .err = error.QuicTicketEarlyData, .code = 0x0a },
+        .{ .body = &.{ start, &len16(fits + 1), big[0 .. fits + 1], wrong } },
+        .{ .type = 13, .body = &.{"\x00\x00\x00"}, .err = error.QuicPostHandshakeAuth, .code = 0x0a },
+        .{ .type = 24, .body = &.{"\x00"}, .err = error.TlsUnexpectedMessage, .code = 0x10a },
+    };
+    var held: [most + 16]u8 = undefined;
+    for (cases, 0..) |case, i| {
+        const made = msgOf(case.type, case.body);
+        const m = held[0..made.len];
+        @memcpy(m, made);
+        const kept_ticket = if (m.len > 100) big[0..session.max_ticket_len] else "ticket";
+        // The client fails at the first octet of a message that is no ticket.
+        const cuts = if (case.type == 4) m.len else 1;
+        var k: usize = 0;
+        while (k < cuts) : (k += if (k < 40 or k + 40 >= m.len) 1 else 97) {
+            errdefer std.debug.print("case {d} cut {d}\n", .{ i, k });
+            var c = base;
+            e.usable = false;
+            e.ticket_len = 0;
+            e.max_early_data = 7;
+            try testing.expectEqual(quic.Result{}, try c.feed(.application, m[0..k]));
+            var r: quic.TicketReader = undefined;
+            try testing.expect(r.initInto(&c));
+            const half = k + (m.len - k) / 2;
+            if (case.err) |err| {
+                try testing.expectError(err, feedTwo(&r, m[k..half], m[half..]));
+                try testing.expectEqual(@as(?u64, case.code), r.errorCode());
+                // Final: the ticket after it is not read.
+                try testing.expectError(err, r.feed(msgOf(4, &.{ start, ticket, "\x00\x00" })));
+                try testing.expect(!e.usable);
+                continue;
+            }
+            try testing.expectEqual(case.stored, try feedTwo(&r, m[k..half], m[half..]));
+            try testing.expectEqual(@as(?u64, null), r.errorCode());
+            try testing.expectEqual(case.stored != 0, e.usable);
+            if (case.stored != 0) {
+                try testing.expectEqualStrings(kept_ticket, e.ticket());
+                try testing.expectEqual(case.early, e.max_early_data);
+                try testing.expectEqualStrings("h3", e.alpn());
+                try testing.expectEqualStrings(server_tp, e.transportParameters().?);
+                try testing.expectEqual(@backingInt(c.cipherSuite().?), e.suite13);
+                try testing.expectEqual(c.now_ms, e.received_ms);
+            }
+            // The next one replaces it, two in one piece count as two, and a later one is dated by the clock it was told.
+            const second = msgOf(4, &.{ start, "\x00\x06second", "\x00\x00" });
+            var twice: [64]u8 = undefined;
+            @memcpy(twice[0..second.len], second);
+            @memcpy(twice[second.len..][0..second.len], second);
+            r.setTime(.{ .nanoseconds = 5000 * std.time.ns_per_ms });
+            try testing.expectEqual(@as(u32, 2), try r.feed(twice[0 .. 2 * second.len]));
+            try testing.expectEqualStrings("second", e.ticket());
+            try testing.expectEqual(@as(u32, 0), e.max_early_data);
+            try testing.expectEqual(@as(i64, 5000), e.received_ms);
+        }
+    }
+
+    // The entry is another connection's now: nothing is kept in it.
+    var c = base;
+    var r: quic.TicketReader = undefined;
+    try testing.expect(r.initInto(&c));
+    const other = cache.reserveKind(.quic, host).?;
+    other.usable = false;
+    try testing.expectEqual(@as(u32, 0), try r.feed(msgOf(4, &.{ start, ticket, early })));
+    try testing.expect(!other.usable);
+}
+
+test "quic: TicketReader -- only from a client that is connected, whole and keeps sessions; parameters too long for a session" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const start = "\x00\x00\x0e\x10\x01\x02\x03\x04\x02no";
+    const ticket = "\x00\x06ticket";
+    const early = "\x00\x08\x00\x2a\x00\x04\xff\xff\xff\xff";
+    var g: Genuine = undefined;
+    try g.make(w, .{ .tickets = true, .early = true }, 209);
+    var c: QuicClient = undefined;
+    var r: quic.TicketReader = undefined;
+    // No session cache.
+    try g.connected(&c);
+    try testing.expect(!r.initInto(&c));
+    g.opts.session_cache = &cache;
+    g.base_ready = false;
+    // Not yet connected.
+    try g.client(&c);
+    try testing.expect(!r.initInto(&c));
+    _ = try c.feed(.initial, g.sh);
+    try testing.expect(!r.initInto(&c));
+    // Failed after it was.
+    try g.connected(&c);
+    try expectFailure(&c, .application, "\x18", error.TlsUnexpectedMessage, 0x10a);
+    try testing.expect(!r.initInto(&c));
+    try g.connected(&c);
+    try testing.expect(r.initInto(&c));
+
+    // The server's parameters are over what a session keeps, by one octet and not at all: resumption with the first, 0-RTT with the second.
+    const params: [session.max_transport_parameters_len + 1]u8 = @splat(0x11);
+    for ([_]usize{ params.len, params.len - 1 }) |len| {
+        _ = cache.dropKind(.quic, host);
+        try g.record(.{ .tickets = true, .early = true, .transport_parameters = params[0..len] });
+        try g.connected(&c);
+        try testing.expect(r.initInto(&c));
+        try testing.expectEqual(@as(u32, 1), try r.feed(msgOf(4, &.{ start, ticket, early })));
+        const e = cache.findKind(.quic, host).?;
+        try testing.expect(e.usable);
+        try testing.expectEqualStrings("ticket", e.ticket());
+        if (len == params.len) {
+            try testing.expectEqual(@as(u32, 0), e.max_early_data);
+            try testing.expect(e.transportParameters() == null);
+        } else {
+            try testing.expectEqual(@as(u32, 0xffffffff), e.max_early_data);
+            try testing.expectEqualStrings(params[0..len], e.transportParameters().?);
+        }
+    }
+}
+
 test "quic: a server that answers an offer wrongly -- its PSK under another hash, 0-RTT under another protocol or after a retry" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

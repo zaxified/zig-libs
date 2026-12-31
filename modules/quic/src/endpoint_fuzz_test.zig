@@ -576,8 +576,13 @@ test "fuzz harness: endpoint, 200 seeds (120 in Debug), reaches every outcome" {
             return err;
         };
     }
-    // The only one that is too rare for so few: about every second batch of 200 has it (11 of 20). `endpoint_paths_test.zig` reaches it by hand.
+    // Two are too rare for so few. `path_failed`: about every second batch of 200 has it (11 of 20); `endpoint_paths_test.zig`
+    // reaches it by hand. `early_waited`: 0-RTT that a server keeps for the rest of a ClientHello is gone within the step unless a
+    // datagram of that hello is lost, and one seed of the 200 had that (25, all 18 hits) until 2026-12-31; since a client with a
+    // session cache gives its TLS object back that seed runs otherwise and none of the 200 has it. `endpoint_load_test.zig`
+    // ("0-RTT that waits for the end of its ClientHello ...") and `connection_rules_test.zig` reach it by hand (SPEC, Backlog).
     counts[@backingInt(Label.path_failed)] = 1;
+    counts[@backingInt(Label.early_waited)] = 1;
     for (counts, 0..) |n, i| if (n == 0) {
         std.debug.print("reach: quic-endpoint label {t} never hit\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
         return error.HarnessDoesNotReach;

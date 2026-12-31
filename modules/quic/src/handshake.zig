@@ -306,12 +306,19 @@ pub const Handshake = struct {
         };
     }
 
-    /// Client: tickets go into a session cache as long as the handshake object lives.
-    pub fn wantsTickets(h: *const Handshake) bool {
-        return switch (h.engine) {
-            .client => |e| e.options.session_cache != null,
-            .server => false,
-        };
+    /// Client, from `Progress.done` on: what reads the server's tickets into the session cache when this object is gone, with what it
+    /// has of one that came in part. Null where no ticket would be kept: a server, a client without a session cache or without a
+    /// place in it, a handshake that failed.
+    pub fn tickets(h: *const Handshake, gpa: Allocator) error{OutOfMemory}!?*Tickets {
+        const e = if (h.engine == .client and !h.failed) h.engine.client else return null;
+        if (e.options.session_cache == null) return null;
+        const t = try gpa.create(Tickets);
+        if (t.reader.initInto(&e.tls)) {
+            t.began = e.options.realtime_now.nanoseconds;
+            return t;
+        }
+        gpa.destroy(t);
+        return null;
     }
 
     fn serverEarly(h: *Handshake, p: *Progress) void {
@@ -392,6 +399,22 @@ pub const Handshake = struct {
                 @backingInt(e.tls.cipherSuite() orelse return null),
             .server => |e| @backingInt(e.tls.cipherSuite() orelse return null),
         };
+    }
+};
+
+/// A client's reader of tickets for the time after its handshake object (→ `Handshake.tickets`): 3.4 KB in place of that object and
+/// its buffers. The session cache of the client's options is lent to it.
+pub const Tickets = struct {
+    reader: tlsclient.quic.TicketReader,
+    /// `realtime_now` of the client's options; 0 when its owner gave no clock.
+    began: i96,
+
+    /// Octets of the CRYPTO stream of 1-RTT packets, in order, each once, `ns` after the handshake object was made. What the
+    /// connection ends with when the server broke a rule; the same again from every later call.
+    pub fn feed(t: *Tickets, ns: u64, octets: []const u8) ?TransportError {
+        if (t.began != 0) t.reader.setTime(.{ .nanoseconds = t.began +| ns });
+        _ = t.reader.feed(octets) catch return @fromBackingInt(@intCast(t.reader.errorCode().?));
+        return null;
     }
 };
 
