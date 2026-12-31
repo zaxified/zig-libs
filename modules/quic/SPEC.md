@@ -1900,6 +1900,11 @@ holds already (the test of the peer's credit wrote all of it in one call); the t
   credit that is left and what may be ahead of it; after such a write no credit is left, `streamCap` is the cap or
   what the stream holds, and the two conditions say the same.
 
+**Mutation 2026-12-31, delta of the reader of tickets (15 mutants, ReleaseSafe: 6 of `handshake.zig`, 6 of
+`connection.zig`, 3 of `connection_receive.zig`; the tests of the connection for each):** 14 killed, 1 equivalent, 0
+open, by the tests as they were written with the change. Equivalent: the look at the session cache before the reader
+is allocated; without a cache `initInto` says no as well, after an allocation that is given back.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets

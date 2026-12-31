@@ -667,6 +667,11 @@ Run `scripts/modtest tlsclient` (Debug; the OpenSSL tests skip when `openssl` is
   check, where no scheme fits it afterwards and the choice ends the same.
 - **Delta mutation 2026-12-30, second** (`SessionCache.offer_once`, the mark in `Client.zig` and `quic.zig`): 4
   mutants, ReleaseSafe, schemata: 4 killed, 0 open, all by the test of both transports with the field on and off.
+- **Delta mutation 2026-12-31** (`quic.TicketReader`, and the check of a ticket that it shares with `QuicClient`): 45
+  mutants of `quic.zig`, ReleaseSafe, schemata, the tests of `quic_test.zig` for each: 44 killed, one of them by the time
+  limit, 1 equivalent, 0 open, by the tests as they were written with the change. Equivalent: the state asked first in
+  `initInto`. A client has an entry only from the feed of the Finished, which leaves it connected or failed, and
+  without an entry the reader is refused two lines on.
 - **Bench:** `zig build bench-tlsclient` (`tools/bench.zig`) measures the client's CPU per handshake
   against the same Go server, beside `tools/go_bench` (Go's client) and `tools/rust_fast_bench` (a rustls +
   aws-lc-rs client); the card's Performance line has the figures.
