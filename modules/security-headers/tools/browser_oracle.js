@@ -92,15 +92,26 @@ function want(cfg, k) {
 }
 
 // ── Chrome over the DevTools protocol ────────────────────────────────────────
-async function waitJson(url, tries = 100) {
-  for (let i = 0; i < tries; i++) {
+// The browser's first answer. A minute: on a busy CI runner it has taken more than the ten seconds this waited
+// before (2026-12-31). Not past the browser's own end, and what it wrote to stderr goes into the error.
+async function waitJson(url, browser, errPath) {
+  let why = "no answer from " + url + " in 60 s";
+  for (let i = 0; i < 600; i++) {
     try {
       const r = await fetch(url);
       if (r.ok) return await r.json();
     } catch (_) {}
+    if (browser.exitCode !== null || browser.signalCode !== null) {
+      why = `the browser ended (exit ${browser.exitCode}, signal ${browser.signalCode}) before it answered at ${url}`;
+      break;
+    }
     await Bun.sleep(100);
   }
-  throw new Error("no answer from " + url);
+  let said = "";
+  try {
+    said = fs.readFileSync(errPath, "utf8").slice(-2000);
+  } catch (_) {}
+  throw new Error(why + (said ? "\nthe browser's stderr, its end:\n" + said : ""));
 }
 
 function cdp(wsUrl) {
@@ -192,14 +203,15 @@ async function main() {
   }
 
   const profile = path.join(SCRATCH, "chrome-profile");
+  const chromeErr = path.join(SCRATCH, "chrome-stderr.txt");
   const chrome = Bun.spawn(
     ["google-chrome", "--headless=new", `--remote-debugging-port=${DEVTOOLS}`, `--user-data-dir=${profile}`, "--no-first-run", "--password-store=basic", "--use-mock-keychain", "--no-default-browser-check", "--disable-gpu", "--disable-extensions", "--disable-popup-blocking", "about:blank"],
-    { stdout: "ignore", stderr: "ignore" },
+    { stdout: "ignore", stderr: Bun.file(chromeErr) },
   );
   let chromeVersion = "";
   const results = [];
   try {
-    const version = await waitJson(`http://127.0.0.1:${DEVTOOLS}/json/version`);
+    const version = await waitJson(`http://127.0.0.1:${DEVTOOLS}/json/version`, chrome, chromeErr);
     chromeVersion = version.Browser;
     const c = cdp(version.webSocketDebuggerUrl);
     await c.ready;
