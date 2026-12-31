@@ -387,6 +387,7 @@ Run `scripts/modtest ct25519` (also `-Dprofile=small`, § Build options; the sta
 - **Ed25519 sign:** `signEd25519` is held to std's `KeyPair.sign` byte for byte on 4000 random seeds, messages of 0-299 bytes and alternating `null` / random noise, each result also checked by std's `verifyStrict`, plus RFC 8032 §7.1 TEST 1 and the `KeyMismatch` refusal of a key pair whose two public halves disagree (`root.zig`, tests "signEd25519 …"). The prepared `Ed25519Signer` (both `Ed25519PkCheck` modes) and the checked one-shot `signEd25519Checked` share its body (`signCore`) and are held to std byte for byte on 2000 more seeds/messages/noises; a secret key whose embedded public half is not the seed's is refused by `initInto` (output zeroed) and by `signEd25519Checked`, and a public half corrupted after load by `.every_sign` (tests "Ed25519Signer …", 2026-11-27; `tls13`'s CertificateVerify signer is a wrapper over them since then). Constant time: ctgrind target `sign` (the whole secret key, seed and embedded public half, tainted after an untainted key generation) reads 0 in-file contexts on the native and the `x86_64` build. Its two branches are on public values, each computed branch-free and declassified: the `KeyMismatch` verdict (two copies of the public key) and the `R = O` verdict (probability 2^-252, std's `IdentityElement`; `R` is the returned signature's public half). With a plain `std.mem.eql` on `R` the row read 1 in-file context at that line, and `mls`'s rows, which taint a whole key pair, read 1 at the `KeyMismatch` compare (the positive controls, 2026-11-25).
 - **Ed25519 verify, published vectors:** `src/verify_vectors_test.zig` holds the three verifiers, and std's two, to one verdict each on the 12 cases of "Taming the many EdDSAs" and 198 Wycheproof rows (`tools/gen_verify_vectors.py`).
 - **Ed25519 verify and encode:** `verifyEd25519Strict` is held to std's `verifyStrict` for the verdict AND the error value over valid, mutated, torsion and non-canonical inputs, including a forged signature with `R` the identity or `(0,-1)` (`root.zig`, `:3072`) and the RFC 8032 §7.1 vectors (`:3008`); `mulBaseEncode` / `mulBaseEncode2` against the window ladder (`:2880`, `:2942`).
+- **Ristretto encoding (§ P16):** `encodeRistretto` and `mulRistrettoBaseEncode` are held to std's `Ristretto255.toBytes` byte for byte (300 elements in random projective forms, each shifted by the eight low-order points, limbs reduced and unreduced, every compiled backend; 400 scalars, edge and full-width ones included) and to RFC 9496 Appendix A.1's sixteen multiples of the generator; `pow2523` to a `u512` square-and-multiply. Constant time: ctgrind target `encode` (a tainted scalar through `mulRistrettoBaseEncode`, then a tainted element, the scalar's multiple of a runtime point, through `encodeRistretto`) reads 0 in-file contexts, 4 witness contexts, controls and traps 0.
 - **Fuzz:** `CT25519_FUZZ` runs the deterministic driver (`src/fuzz_test.zig`) over `verifyEd25519Strict` against std's `verifyStrict` (valid signatures, bit flips in signature / key / message, `S + L`, small-order and non-canonical `R` / `A`, mixed-order points, random bytes) and `X25519.scalarmult` / `recoverPublicKey` against std for random and low-order `u`; every reach label is hit.
 - **Stack probes:** `src/stackprobe_test.zig` (every secret-scalar entry point: no scalar or shared-secret image in the dead stack afterwards, with negative and positive controls, and since 2026-11-23 the residue rule `testkit.stackprobe.residueOf` over each snapshot, which found the comb's frames below `fastBaseMul`'s state wipe while `mul`/`mulBase` burned nothing; every secret-scalar primitive now burns, `burn.mul_burn` / `burn.base_burn`; optimized modes only) `src/mutation_test.zig` (2026-11-25 delta mutation audit: the comb encoders and `mul`/`mulRistretto` under the residue rule, and `signEd25519`, whose seed, SHA-512(seed) low half, clamped scalar and nonce were left 0.6..5.5 KiB deep with no burn until `burn.sign_burn`) and `src/stackprobe2_test.zig` (X25519 key generation; `Ed25519Signer.initInto`/`sign` in both modes and `signEd25519Checked`, seed, both SHA-512 halves, clamped scalar and nonce as needles, 2026-11-27; and the figures of README *Stack use*: Straus tables, burn sizes, the four entry points run in a 64 KiB thread).
 - **Gaps the mutation runs closed (now tests):** the portable 4-bit comb, which a BMI2 host never reaches through `mulBase`, is called directly by `expectCombMatchesLadder`; `mul121665` drops a carry only when a limb's low product word is `2^64−1` over a large limb below it (probability about 2^-47 for random limbs), so a constructed-limb test drives it; `combRecode5`'s digit range `[-16, 15]` is value-invisible (`+16` and `-16` plus a carry give the same point), so a direct range-and-reconstruction test pins it; `wipeState` zeroes the whole state. Not killable in the ReleaseSafe killer: dropping `mul`'s `secureZero` of its scalar copy (the stack probe runs in optimized modes only). Unreached on non-BMI2 targets: `verifyTailStd` and the non-fast `mulBaseEncode2` branch (the host takes the 4×64 paths).
@@ -529,7 +530,7 @@ reason the harness is documented here rather than treated as optional:
 for the property the module is named after.** Re-run it after any change to
 `mul`, `pcSelect`, `precompute`, or the comb (`combRecode`, `combSelect`,
 `combMulBase`, the table). The table above covers the two original targets; the
-`comb`, `ladderbase`, `ladder`, `msm` and `x25519` targets and their positive controls are in the sections of those features (§ C3, § B9, § X25519 key generation, § P6).
+`comb`, `ladderbase`, `ladder`, `msm` and `x25519` targets and their positive controls are in the sections of those features (§ C3, § B9, § X25519 key generation, § P6); `sign` is in § Verification and `encode` in § P16.
 - **Delta mutation 2026-11-27 (prepared Ed25519 signer):** 50 mutants over `Ed25519Signer`, `signEd25519Checked` and the shared `signCore` added 2026-11-27; 40 killed, 10 equivalent (nine local wipes inside bodies the wrapper burn zeroes anyway; one shrink of the `initInto` burn that is only headroom). A new test catches `signEd25519` re-deriving a consistent but wrong key pair.
 - **Delta audit 2026-12-04 (§ P11 fiat squaring and own ladder order, § P12 s2n-bignum X25519, `.mulx_adx` removed):** independent read-only review (Sonnet) of the wrapper, the generator (re-run: byte-identical), constant time, semantics and the MULX ladder's data dependencies: no HIGH/MEDIUM; its LOW test gap (nothing checked the wrapper contract) closed by the test "P12 X25519: the s2n block restores …". 43 mutants over `sharedSecret`, the s2n dispatch, the MULX `ladder` whole, the fiat `sq_adx` asm (9 instruction mutants) and the s2n block (12: the wrapper's red-zone skip, pop order and rdi save, the u mask, loop bounds, bit extraction, a24, inverse count and normalisation, the mux condition); 37 killed (the three wrapper mutants by the contract test alone), 6 equivalent: `k`'s local wipe (inside `x25519_burn`), s2n→MULX routing (cost-only), the final cswap (bit 0 of a clamped scalar is 0), and three flag-clearing instructions of the CryptOpt squaring (`clc`, `incq`, `testb`) whose flag is provably 0 at that point (carry bounds on `hi(x·y) ≤ 2^64−2`).
 - **Delta audit 2026-12-04 (`fastMulVar`, `selectCached`, `ladderBody` split, commit 0975ba54c):** 58 mutants over `selectCached` whole (the four neutral-element initialisers, the masked-scan index, the mask expression once per operator class, the entry-field wiring, every `& m` and every store into the n-slots), `mulVar` whole (state set-up and the four point loads, table build bound / source / skipped addition, identity start, top position, digit byte and shift, the select and addition skipped, loop exit, each of the three plain doublings and the last one), `fastMulVar`'s two wipes, `toStd`'s four slot reads and the `mulBody` dispatch. 49 killed, 9 not observable by any test and argued: 5 equivalent (`>> 7` for `>> 8` in the select mask: x−1 is 2^64−1 for x = 0 and below 16 otherwise, so every shift from 4 to 63 yields the same bit; the extra `T` product of a doubling the next doubling recomputes; the three dispatch variants (`p.is_base` inverted, never fast, non-ADX instance), all returning the same group element, cost-only) and 4 unobservable (the optimizer barrier of the mask, a compiler-codegen property only ctgrind could see; the three wipe mutants of `fastMulVar`, which sit under the `burn.stack(mul_burn)` of `mul`/`mulRistretto`, the only callers, and survive the ReleaseFast stack probes too: a kill would need an entry point that calls `fastMulVar` without the burn). 0 open; no defect; the tests' expected values come from `ladderBody` and std's `mul`, none from `fastMulVar`, and no new test was needed. The `toStd` slot-read mutants initially read as survivors only because a `comptime` slot argument cannot take a runtime switch; they were rewritten as whole-expression mutants and are killed. **Constant-time positive control:** in a scratch copy `selectCached` was made to index the table by the secret digit (`if (digit != 0) tab[digit - 1]` after the masked scan); `scripts/checks/ctgrind.sh --check ct25519` then fails on the `ladder` row (in-file contexts 2, expected 0), so the harness does see a digit-indexed select; on the unmutated tree the check passes with every count unchanged (the digests were re-pinned by 0975ba54c). The `!fast_ed` fallback (`modtest ct25519 --fresh -Dcpu=x86_64`) was run by the maintainer: 45 passed, 16 skipped.
@@ -849,15 +850,68 @@ was left as it was that day.
 1.7 %): `x25519_pub` **0.294–0.295× libsodium**, `x25519` 0.630–0.631 (0.706× OpenSSL 3.5.5), `ed_base` 0.612–0.613,
 `rist_base` 0.611–0.612. The card's Performance line carries these. `bench-tls13` was not run again.
 
+## P16 — the ristretto255 encoding on the 4×64 field (2026-12-31)
+
+**Why.** A ristretto255 element leaves the module as `std`'s `Ristretto255`, and its 32 octets were `std`'s `toBytes`:
+an inverse square root (a chain of about 250 squarings) on std's 5×51 field. `voprf` and `opaque` encode an element after every
+scalar multiplication (`Group.encode`), and the `rist_base` row measured `mulRistrettoBase(s).toBytes()`. Ed25519 has
+had `mulBaseEncode` on the fast field since § P8; Ristretto had nothing.
+
+**Change.** `fe64.Ops.pow2523` (`z^(2^252 − 3)`, the chain `invert` already ran, now shared as `chain250`) and
+`EdOps.ristrettoEncode`: RFC 9496 §4.3.2 as std's `toBytes` computes it, step for step on state slots (`u1 = (Z+Y)(Z−Y)`,
+`u2 = XY`, the inverse square root of `u1·u2²` with std's correction by `√−1`, the rotation, the sign of `x·z_inv`, the
+absolute value of `s`), every choice a mask (`cmov`, `absSlot`; the masks pass `opaque_mask`). Two entry points:
+
+- `encodeRistretto(p)` loads the element's four coordinates into one `fe64.State`, encodes, wipes the state and burns
+  4 KiB (`burn.encode_burn`). The element may be secret (in `opaque` it is a blinded password element).
+- `mulRistrettoBaseEncode(s)` runs the comb and the encoding in the same state, so the point never goes back to std's
+  field; wiped and burned like `mulRistrettoBaseInto`.
+
+Builds without the fast field (not x86-64 BMI2, or not LLVM) call std's `toBytes`; without the comb
+(`ct25519-base-comb=false`) the ladder's point is encoded by `encodeRistretto`'s body. The result is `toBytes`'s for
+every point a caller can put into a `Ristretto255`, a point outside the curve's even subgroup `2E` (shifted by a point of order 8) included: RFC 9496 does
+not ask whether the root's argument was a square, std's `sqrtRatioM1` corrects for `−√−1` as well, and that is kept.
+
+**Tests.** `pow2523` against a square-and-multiply over `u512` for both asm paths (the `fieldOp` rows). RFC 9496
+Appendix A.1's sixteen multiples of the generator through both entry points. `encodeRistretto` against `toBytes` for
+300 elements, each in a random projective form and shifted by each of the eight low-order points (the four
+4-torsion shifts must keep the encoding), with limbs reduced and unreduced, on every compiled backend.
+`mulRistrettoBaseEncode` against `mulRistrettoBase(s).toBytes()` for edge, random and full-width scalars (400), the
+scalar unchanged afterwards. `voprf`'s RFC 9497 vectors and `opaque`'s tests run through `encodeRistretto`
+(`voprf`'s `Ristretto255Sha512.encode`). Stack probes: both entry points clean under the needle and the residue
+rule in ReleaseFast (dirty depth 4159 B, the burn's own) and in ReleaseSmall.
+
+**Constant time.** ctgrind target `encode`: the tainted scalar through `mulRistrettoBaseEncode`, then the scalar's
+multiple of a point decoded at run time (a tainted element) through `encodeRistretto`. 0 contexts in `root.zig`, 4
+witness contexts (the harness printing both results), controls and traps 0, on the native build (the 4×64 field) and
+on the `x86_64` build (std's `toBytes`). `voprf`'s, `opaque`'s and `ecvrf`'s rows kept their counts on both builds.
+
+**Cost** (ReleaseFast, this machine, on a fenced core; in-process pairs of `src/bench.zig`, seven interleaved rounds):
+
+| what | new | before | ratio |
+|---|--:|--:|--:|
+| `encodeRistretto(p)` against `p.toBytes()` | 3.5 µs | 4.8 µs | 1.36× (pairs 1.33–1.38) |
+| `mulRistrettoBaseEncode(s)` against `mulRistrettoBase(s).toBytes()` | 10.4 µs | 12.1 µs | 1.16× (pairs 1.13–1.18) |
+
+`bench-ct25519`: `rist_base` 11731 → 10090–10372 ns, **0.617 → 0.54× libsodium**. The `ed_base` row was measuring
+`mulBase(s).toBytes()`, which no consumer needs to call; it now calls `mulBaseEncode` (§ P8) and reads 0.617 → 0.54
+as well. The gain is 1.3 µs for each encoded element: a few per cent of a `voprf` evaluation, whose time is the
+variable-base multiplications.
+
+**Not done.** A variable-base form that encodes in the ladder's state (`mulRistretto` then `encodeRistretto` converts
+through std's struct once: about 0.5 % of the pair, not worth an entry point). `bulletproofs` still calls std's
+`toBytes` on its commitments (public values; its own choice). The decoding (`fromBytes`, a public input in every
+caller here) stays std's.
+
 ## Performance — `bench-ct25519`
 
 `zig build bench-ct25519` (`tools/bench.zig` driving `tools/c_bench/foreign_bench.c`) is the comparative benchmark behind the card's `**Performance:**` line, which carries the figures and is authoritative. **Reference: libsodium 1.0.18** (system `libsodium.so.23`) as a stand-in: the scope's reference, curve25519-dalek 5.0, is a Rust crate that is not measured here. The X25519 rows also run OpenSSL 3.5.5 (`libcrypto.so.3`, the `x25519-x86_64` MULX/ADX assembly), the faster of the two there and the card's `fastest`. The foreign side is built with `zig cc -O3 -march=native`.
 
 Method: each side doubles its batch until it takes over 100 ms and keeps the best of five; per workload the sides alternate for `BENCH_ROUNDS` rounds and each keeps its best; ratio = ours/theirs by user-mode cycles; spread = (worst round − best round) / best round per side, printed per row (a row measured under host load is to be repeated). Before timing, an interop check: every foreign output — both X25519s from both libraries, the Edwards and Ristretto base multiples — must equal ours byte for byte.
 
-Workloads, encoded output included on both sides: `x25519` = `X25519.scalarmultInto` vs `crypto_scalarmult` / OpenSSL `EVP_PKEY_derive` (peer set once); `x25519_pub` = `X25519.recoverPublicKeyInto` vs `crypto_scalarmult_base` / OpenSSL raw-key import + `get_raw_public_key`; `ed_base` = `mulBase(s).toBytes()` vs `crypto_scalarmult_ed25519_base_noclamp`; `rist_base` = `mulRistrettoBase(s).toBytes()` vs `crypto_scalarmult_ristretto255_base`. Not compared: the variable-base Edwards/Ristretto `mul` — libsodium's `crypto_scalarmult_ed25519_noclamp` adds a prime-order-subgroup check (a second scalar multiplication) that `mul` does not do.
+Workloads, encoded output included on both sides: `x25519` = `X25519.scalarmultInto` vs `crypto_scalarmult` / OpenSSL `EVP_PKEY_derive` (peer set once); `x25519_pub` = `X25519.recoverPublicKeyInto` vs `crypto_scalarmult_base` / OpenSSL raw-key import + `get_raw_public_key`; `ed_base` = `mulBaseEncode(s)` vs `crypto_scalarmult_ed25519_base_noclamp`; `rist_base` = `mulRistrettoBaseEncode(s)` vs `crypto_scalarmult_ristretto255_base` (both rows called `mulBase(s).toBytes()` / `mulRistrettoBase(s).toBytes()` until 2026-12-31, § P16). Not compared: the variable-base Edwards/Ristretto `mul` — libsodium's `crypto_scalarmult_ed25519_noclamp` adds a prime-order-subgroup check (a second scalar multiplication) that `mul` does not do.
 
-`CT25519_BENCH=1 scripts/modtest ct25519 -Doptimize=ReleaseFast` (`src/bench.zig`) re-runs the in-module pairs (comb against ladder, `recoverPublicKey` against std, the MSM against the per-term sum, the X25519 ladder against std).
+`CT25519_BENCH=1 scripts/modtest ct25519 -Doptimize=ReleaseFast` (`src/bench.zig`) re-runs the in-module pairs (comb against ladder, `recoverPublicKey` against std, the MSM against the per-term sum, the X25519 ladder against std, the Ristretto encoding against std's `toBytes`).
 
 ## Build options
 
@@ -879,6 +933,12 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
   rows 0 in-file contexts, controls 0, traps 0. The expected table pins the default build only.
 - **Tested:** `scripts/modtest ct25519 -Dprofile=small` in Debug, ReleaseSafe and ReleaseFast (stackprobe runs in ReleaseFast:
   the ladder's stack stays within `burn.x25519_base_burn`); `sealedbox -Dprofile=small`.
+- **Stack burns (2026-12-31):** the fixed-base entry points and signing burn the ladder's size here, 16 KiB
+  (`fixed_base_burn`, `signing_burn` in `src/root.zig`), not the comb's 4 and 8 KiB. They burned the comb's sizes until
+  that day: the probe's residue rule (2026-11-23), run with this option in ReleaseFast, found 0.5 to 1.9 KiB of
+  the ladder's frames below the burn (`mulBase` to 7.8 KiB, `signEd25519` to 9.4 KiB; no needle). The split is by
+  algorithm, not by optimize mode: one size for every mode of each. Probes clean with `-Dprofile=small` in ReleaseFast
+  and ReleaseSmall, run by hand; the `small` lane runs ReleaseSafe, where the probes do not run (Backlog).
 
 ## What is deliberately not done
 
@@ -890,6 +950,10 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## Backlog / deferred
 
+- **No lane runs the stack probes with `-Dprofile=small`** (2026-12-31): the `small` lane is ReleaseSafe and the probes
+  need ReleaseFast or ReleaseSmall, so the short burns of a build without the comb went unseen (CHANGELOG 2026-12-31). One run of `zig build stackprobe-ct25519 -Dprofile=small -Doptimize=ReleaseSmall` in the tag lane would
+  hold it. Also: in ReleaseSmall the passing probe writes its "caller's own frame is left out" lines to stderr, which
+  `scripts/modtest` counts as a failure. Size: S.
 - **Callers that still pass a secret scalar by value** (2026-12-30, from the review of the pointer forms; read, not
   probed): `bulletproofs` (`scalarvec.mulCt = ct25519.mulRistretto`, about 25 calls in `rangeproof`, `mpc`, `ipa`; the
   module carries its scalars by value throughout, so it is that module's work, in its Backlog), `olm`
@@ -910,10 +974,6 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
   § P12's (generator, wrapper contract test, ctgrind row). No row needs it: every X25519 row is under aws-lc-rs or
   within 1 % of it.
   Size: M.
-- **`mulBase(s).toBytes()` and `mulRistrettoBase(s).toBytes()` invert on std's field** (the `ed_base` and `rist_base`
-  rows, about 0.6× libsodium): the point leaves the 4×64 field before it is encoded. Ed25519 callers have
-  `mulBaseEncode`; Ristretto has no encode on the fast field (an inverse square root there). `voprf` and `opaque`
-  would use it. Not measured beyond the bench rows. Size: M.
 
 ## Roadmap
 

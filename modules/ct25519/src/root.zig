@@ -359,7 +359,7 @@ pub fn mulBase(s: [32]u8) Edwards25519 {
     var sc = s;
     defer std.crypto.secureZero(u8, &sc);
     const r = baseMul(&sc);
-    burn.stack(burn.base_burn);
+    burn.stack(fixed_base_burn);
     return r;
 }
 
@@ -371,7 +371,7 @@ pub fn mulBase(s: [32]u8) Edwards25519 {
 /// comb's frames are burned as `mulBase`'s are.
 pub fn mulBaseInto(out: *Edwards25519, s: *const [32]u8) void {
     out.* = baseMul(s);
-    burn.stack(burn.base_burn);
+    burn.stack(fixed_base_burn);
 }
 
 /// Whether the fixed-base scalar multiplications (`mulBase`,
@@ -391,6 +391,16 @@ pub const base_comb: bool = zl_options.ct25519_base_comb orelse switch (zl_optio
     .small => false,
 };
 const zl_options = @import("zl_options");
+
+/// What a fixed-base entry point burns: the comb's frames, or the window
+/// ladder's where the comb is compiled out (`baseMul` is `mul`'s body
+/// there). Until 2026-12-31 these burned `burn.base_burn` in either build,
+/// and a ReleaseFast build without the comb left 0.5 KiB of the ladder's
+/// frames below it (the probe's residue rule; no image of the scalar).
+const fixed_base_burn: usize = if (base_comb) burn.base_burn else burn.mul_burn;
+
+/// The same for signing, whose nonce multiplication is `baseMul`.
+const signing_burn: usize = if (base_comb) burn.sign_burn else burn.sign_ladder_burn;
 
 /// `s·B` through the comb or the ladder, per `base_comb`.
 /// `noinline`: its frames lie below the public callers', which burn them.
@@ -1054,6 +1064,24 @@ const fe64 = struct {
             /// `invert`. The exponent of each intermediate is in the comments.
             /// Uses slots `t` and `v*`; `o` must be none of them.
             fn invert(st: *State, comptime o: Slot, comptime z: Slot) void {
+                chain250(st, z);
+                sqN(st, .t, .v250, 5); // 2^255 − 2^5
+                fmul(st, o, .t, .v11); // 2^255 − 21 = p − 2
+            }
+
+            /// `o = z^((p−5)/8)`, which is `z^(2^252 − 3)`: the power an
+            /// inverse square root is made of (std's `pow2523`); `0 ↦ 0`.
+            /// 252 squarings and 11 multiplications. Uses slots `t` and
+            /// `v*`; `o` and `z` must be none of them.
+            fn pow2523(st: *State, comptime o: Slot, comptime z: Slot) void {
+                chain250(st, z);
+                sqN(st, .t, .v250, 2); // 2^252 − 4
+                fmul(st, o, .t, z); // 2^252 − 3
+            }
+
+            /// `v250 = z^(2^250 − 1)` and `v11 = z^11`: what `invert` and
+            /// `pow2523` share.
+            fn chain250(st: *State, comptime z: Slot) void {
                 sq(st, .v2, z); // 2
                 sqN(st, .t, .v2, 2); // 8
                 fmul(st, .v9, .t, z); // 9
@@ -1074,8 +1102,6 @@ const fe64 = struct {
                 fmul(st, .v200, .t, .v100); // 2^200 − 1
                 sqN(st, .t, .v200, 50);
                 fmul(st, .v250, .t, .v50); // 2^250 − 1
-                sqN(st, .t, .v250, 5); // 2^255 − 2^5
-                fmul(st, o, .t, .v11); // 2^255 − 21 = p − 2
             }
         };
     }
@@ -1572,6 +1598,11 @@ fn limbsOfFe(f: Fe) fe64.Limbs {
 
 const ed_d2: fe64.Limbs = limbsOfFe(Fe.edwards25519d.add(Fe.edwards25519d));
 
+/// √−1 and 1/√(a−d), the two constants of the ristretto255 encoding
+/// (RFC 9496 §4.1: SQRT_M1 and INVSQRT_A_MINUS_D).
+const fe_sqrtm1: fe64.Limbs = limbsOfFe(Fe.sqrtm1);
+const fe_invsqrt_a_minus_d: fe64.Limbs = limbsOfFe(Fe.edwards25519sqrtamd);
+
 /// Affine `Niels` form of `pts` with ONE field inversion (Montgomery's
 /// simultaneous-inversion trick) — comptime only.
 fn nielsBatch(comptime N: usize, pts: *const [N]Edwards25519) [N]Niels {
@@ -1930,6 +1961,104 @@ fn EdOps(comptime use_adx: bool) type {
             return out;
         }
 
+        /// All ones iff the canonical value of slot `a` is odd ("negative",
+        /// RFC 9496 §4.1), as a mask the optimizer cannot turn into a branch.
+        fn negMask(st: *fe64.State, comptime a: Slot) u64 {
+            const b = fe64.toBytes(slot(st, a));
+            return opaque_mask(0 -% @as(u64, b[0] & 1));
+        }
+
+        /// All ones iff slot `a` is zero mod p.
+        fn zeroMask(st: *fe64.State, comptime a: Slot) u64 {
+            const b = fe64.toBytes(slot(st, a));
+            var acc: u8 = 0;
+            for (b) |x| acc |= x;
+            return opaque_mask(0 -% ((@as(u64, acc) -% 1) >> 63));
+        }
+
+        /// `dst ← src` iff `m` is all ones (`m` is all ones or zero).
+        fn cmov(st: *fe64.State, comptime dst: Slot, comptime src: Slot, m: u64) void {
+            const V = @Vector(4, u64);
+            const d: V = slot(st, dst).*;
+            const s: V = slot(st, src).*;
+            const mv: V = @splat(m);
+            slot(st, dst).* = d ^ ((d ^ s) & mv);
+        }
+
+        /// `a ← |a|`: the negation where the canonical value is odd.
+        /// Uses slot `tmp`.
+        fn absSlot(st: *fe64.State, comptime a: Slot, comptime tmp: Slot) void {
+            F.sub(st, tmp, .zero, a);
+            cmov(st, a, tmp, negMask(st, a));
+        }
+
+        /// The ristretto255 encoding (RFC 9496 §4.3.2) of the point in the
+        /// `p` slots, `pt` included: std's `Ristretto255.toBytes` step by
+        /// step, on this field. Every choice is a masked move; nothing
+        /// branches on or indexes by a value of the point. `zero` must be
+        /// set (`init`). Overwrites the temporaries, the `n` slots, `zi`
+        /// and the inversion chain's slots; the `p` slots stay.
+        fn ristrettoEncode(st: *fe64.State) [32]u8 {
+            slot(st, .n0).* = fe_sqrtm1;
+            slot(st, .n1).* = fe_invsqrt_a_minus_d;
+
+            F.add(st, .ta, .pz, .py);
+            F.sub(st, .tb, .pz, .py);
+            F.fmul(st, .tc, .ta, .tb); // u1 = (Z+Y)(Z−Y)
+            F.fmul(st, .td, .px, .py); // u2 = X·Y
+            F.sq(st, .te, .td);
+            F.fmul(st, .tf, .te, .tc); // v = u1·u2²
+
+            // 1/√v as std's `sqrtRatioM1(1, v)`: x = v³·(v⁷)^((p−5)/8), then
+            // x·√−1 where v·x² is −1 or −√−1, then |x|. RFC 9496 does not
+            // ask whether v was a square (it is for an element of the
+            // group); −√−1 is the non-square case, kept so the bytes are
+            // std's for any point a caller put into the struct.
+            F.sq(st, .te, .tf);
+            F.fmul(st, .tg, .te, .tf); // v³
+            F.sq(st, .te, .tg);
+            F.fmul(st, .n2, .te, .tf); // v⁷
+            F.pow2523(st, .zi, .n2);
+            F.fmul(st, .n3, .zi, .tg); // x
+            F.sq(st, .te, .n3);
+            F.fmul(st, .n2, .te, .tf); // v·x²
+            slot(st, .zi).* = .{ 1, 0, 0, 0 };
+            F.add(st, .te, .n2, .zi);
+            const minus_one = zeroMask(st, .te); // v·x² = −1
+            F.add(st, .te, .n2, .n0);
+            const minus_i = zeroMask(st, .te); // v·x² = −√−1
+            F.fmul(st, .zi, .n3, .n0);
+            cmov(st, .n3, .zi, minus_one | minus_i);
+            absSlot(st, .n3, .zi);
+
+            F.fmul(st, .te, .n3, .tc); // den1 = u1/√v
+            F.fmul(st, .tg, .n3, .td); // den2 = u2/√v
+            F.fmul(st, .zi, .te, .tg);
+            F.fmul(st, .n2, .zi, .pt); // z_inv = den1·den2·T
+            F.fmul(st, .ta, .px, .n0); // X·√−1
+            F.fmul(st, .tb, .py, .n0); // Y·√−1
+            F.fmul(st, .tc, .te, .n1); // den1/√(a−d)
+            F.fmul(st, .td, .pt, .n2); // T·z_inv
+
+            // Where T·z_inv is negative the point is rotated by a 4-torsion
+            // point: x ← Y·√−1, y ← X·√−1, den_inv ← den1/√(a−d).
+            const rotate = negMask(st, .td);
+            slot(st, .zi).* = slot(st, .px).*;
+            slot(st, .te).* = slot(st, .py).*;
+            cmov(st, .zi, .tb, rotate);
+            cmov(st, .te, .ta, rotate);
+            cmov(st, .tg, .tc, rotate);
+
+            F.fmul(st, .td, .zi, .n2); // x·z_inv
+            F.sub(st, .ta, .zero, .te);
+            cmov(st, .te, .ta, negMask(st, .td)); // y ← −y where x·z_inv is negative
+
+            F.sub(st, .ta, .pz, .te);
+            F.fmul(st, .tb, .ta, .tg); // s = (Z − y)·den_inv
+            absSlot(st, .tb, .tc);
+            return fe64.toBytes(slot(st, .tb));
+        }
+
         fn toStd(st: *fe64.State) Edwards25519 {
             const x = fe64.toBytes(slot(st, .px));
             const y = fe64.toBytes(slot(st, .py));
@@ -2185,7 +2314,7 @@ pub fn mulBaseEncode(s: [32]u8) [32]u8 {
     var sc = s;
     defer std.crypto.secureZero(u8, &sc);
     const r = mulBaseEncodeBody(&sc);
-    burn.stack(burn.base_burn);
+    burn.stack(fixed_base_burn);
     return r;
 }
 
@@ -2211,7 +2340,7 @@ noinline fn mulBaseEncodeBody(sc: *const [32]u8) [32]u8 {
 pub fn mulBaseEncode2(s1: [32]u8, s2: [32]u8) [2][32]u8 {
     if (comptime base_comb and fast_ed) {
         const r = fastBaseEncode2(s1, s2);
-        burn.stack(burn.base_burn);
+        burn.stack(fixed_base_burn);
         return r;
     }
     return .{ mulBaseEncode(s1), mulBaseEncode(s2) };
@@ -2238,7 +2367,7 @@ pub fn mulRistrettoBase(s: [32]u8) Ristretto255 {
     var sc = s;
     defer std.crypto.secureZero(u8, &sc);
     const r: Ristretto255 = .{ .p = baseMul(&sc) };
-    burn.stack(burn.base_burn);
+    burn.stack(fixed_base_burn);
     return r;
 }
 
@@ -2246,7 +2375,62 @@ pub fn mulRistrettoBase(s: [32]u8) Ristretto255 {
 /// `out` (see `mulBaseInto`): the form for a secret `s`.
 pub fn mulRistrettoBaseInto(out: *Ristretto255, s: *const [32]u8) void {
     out.* = .{ .p = baseMul(s) };
-    burn.stack(burn.base_burn);
+    burn.stack(fixed_base_burn);
+}
+
+/// The ristretto255 encoding of `p` (RFC 9496 §4.3.2): the 32 bytes that
+/// std's `Ristretto255.toBytes` gives, for every point the struct can hold.
+/// With a 4×64 field (`x86_64` with BMI2, built by LLVM) the inverse square
+/// root, which is nearly all of an encoding, runs there; elsewhere this is
+/// std's code.
+///
+/// Constant time in `p`, which can be a secret (an OPRF output before it is
+/// hashed): every choice the encoding makes is a masked move. The element is
+/// taken by pointer so that no copy of it is made for the call, the working
+/// state is wiped and the dead stack below is burned.
+pub fn encodeRistretto(p: *const Ristretto255) [32]u8 {
+    const r = encodeRistrettoBody(p);
+    burn.stack(burn.encode_burn);
+    return r;
+}
+
+noinline fn encodeRistrettoBody(p: *const Ristretto255) [32]u8 {
+    if (comptime fast_ed) {
+        var st: fe64.State = undefined;
+        defer wipeState(&st);
+        const E = EdOps(fe64.adx);
+        E.init(&st);
+        E.slot(&st, .px).* = limbsOfFe(p.p.x);
+        E.slot(&st, .py).* = limbsOfFe(p.p.y);
+        E.slot(&st, .pz).* = limbsOfFe(p.p.z);
+        E.slot(&st, .pt).* = limbsOfFe(p.p.t);
+        return E.ristrettoEncode(&st);
+    }
+    return p.toBytes();
+}
+
+/// `s·B` as its ristretto255 encoding: `mulRistrettoBase(s.*).toBytes()` for
+/// every 256-bit `s`, constant time in `s` (all bits read, no reduction).
+/// With the comb on a 4×64 field the point is encoded where it was computed,
+/// without the conversion to std's field and std's inverse square root.
+/// The scalar is taken by pointer and never copied (see `mulBaseInto`).
+pub fn mulRistrettoBaseEncode(s: *const [32]u8) [32]u8 {
+    const r = mulRistrettoBaseEncodeBody(s);
+    burn.stack(fixed_base_burn);
+    return r;
+}
+
+noinline fn mulRistrettoBaseEncodeBody(s: *const [32]u8) [32]u8 {
+    if (comptime base_comb and fast_ed) {
+        var st: fe64.State = undefined;
+        defer wipeState(&st);
+        const E = EdOps(fe64.adx);
+        E.combMulBase(&st, s);
+        return E.ristrettoEncode(&st);
+    }
+    var p: Ristretto255 = .{ .p = baseMul(s) };
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
+    return encodeRistrettoBody(&p);
 }
 
 /// Everything `std.crypto.sign.Ed25519.KeyPair.sign` can answer (the same
@@ -2277,7 +2461,7 @@ pub fn signEd25519(
     noise: ?[std.crypto.sign.Ed25519.noise_length]u8,
 ) Ed25519SignError!std.crypto.sign.Ed25519.Signature {
     const sig = signEd25519Unburned(key_pair, msg, noise);
-    burn.stack(burn.sign_burn);
+    burn.stack(signing_burn);
     return sig;
 }
 
@@ -2315,7 +2499,7 @@ pub fn signEd25519Checked(
     noise: ?[std.crypto.sign.Ed25519.noise_length]u8,
 ) Ed25519SignError!std.crypto.sign.Ed25519.Signature {
     const sig = signEd25519CheckedUnburned(secret_key, msg, noise);
-    burn.stack(burn.sign_burn);
+    burn.stack(signing_burn);
     return sig;
 }
 
@@ -2362,7 +2546,7 @@ pub const Ed25519Signer = struct {
     /// embedded public half (`error.KeyMismatch`, `out` zeroed). Burned.
     pub fn initInto(out: *Ed25519Signer, secret_key: *const std.crypto.sign.Ed25519.SecretKey, pk_check: Ed25519PkCheck) InitError!void {
         const ok = initUnburned(out, secret_key, pk_check);
-        burn.stack(burn.sign_burn);
+        burn.stack(signing_burn);
         if (!ok) {
             std.crypto.secureZero(u8, std.mem.asBytes(out));
             return error.KeyMismatch;
@@ -2391,7 +2575,7 @@ pub const Ed25519Signer = struct {
     /// deterministic signature. Burned (`burn.sign_burn`).
     pub fn sign(self: *const Ed25519Signer, msg: []const u8, noise: ?[std.crypto.sign.Ed25519.noise_length]u8) Ed25519SignError!std.crypto.sign.Ed25519.Signature {
         const sig = signUnburned(self, msg, noise);
-        burn.stack(burn.sign_burn);
+        burn.stack(signing_burn);
         return sig;
     }
 
@@ -3829,7 +4013,7 @@ const field_edges = blk: {
 
 /// One operation on fresh copies of `x`, `y` in slots `p`, `q`; `o` chooses
 /// the output slot, so the aliasing cases (`o` = an input) run too.
-fn fieldOp(comptime adx: bool, comptime op: enum { mul, sq, add, sub, mul121665, invert, addsub_sum, addsub_diff, addsub_sum_other, addsub_diff_other }, comptime o: fe64.Slot, x: u256, y: u256) u512 {
+fn fieldOp(comptime adx: bool, comptime op: enum { mul, sq, add, sub, mul121665, invert, pow2523, addsub_sum, addsub_diff, addsub_sum_other, addsub_diff_other }, comptime o: fe64.Slot, x: u256, y: u256) u512 {
     const F = fe64.Ops(adx);
     var st: fe64.State = undefined;
     for (&st) |*l| l.* = .{ 0xdead, 0xbeef, 0xdead, 0xbeef }; // no stale answer to find
@@ -3842,6 +4026,7 @@ fn fieldOp(comptime adx: bool, comptime op: enum { mul, sq, add, sub, mul121665,
         .sub => F.sub(&st, o, .p, .q),
         .mul121665 => F.mul121665(&st, o, .p),
         .invert => F.invert(&st, o, .p),
+        .pow2523 => F.pow2523(&st, o, .p),
         // the other output goes to `t` (or to `r` when `o` is `t`)
         .addsub_sum, .addsub_sum_other => F.addsub(&st, o, if (o == .t) .r else .t, .p, .q),
         .addsub_diff, .addsub_diff_other => F.addsub(&st, if (o == .t) .r else .t, o, .p, .q),
@@ -3943,6 +4128,33 @@ test "P6 fe64: invert is z^(p-2) — z·z⁻¹ ≡ 1, and 0, p ↦ 0" {
     }
 }
 
+fn powMod25519(x: u512, e: u256) u512 {
+    var r: u512 = 1;
+    var b = x % p25519;
+    var k = e;
+    while (k != 0) : (k >>= 1) {
+        if (k & 1 == 1) r = (r * b) % p25519;
+        b = (b * b) % p25519;
+    }
+    return r;
+}
+
+test "fe64: pow2523 is z^(2^252 − 3), the power of an inverse square root, and 0, p ↦ 0" {
+    if (!fe64.bmi2) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x2523_2559);
+    const random = prng.random();
+    inline for (.{ false, true }) |adx| {
+        if (comptime (if (adx) fe64.adx else fe64.bmi2)) {
+            for (0..field_edges.len + 48) |i| {
+                const x = if (i < field_edges.len) field_edges[i] else random.int(u256);
+                const got = fieldOp(adx, .pow2523, .r, x, 0);
+                try testing.expectEqual(powMod25519(x, (1 << 252) - 3), got);
+                if (@as(u512, x) % p25519 == 0) try testing.expectEqual(@as(u512, 0), got);
+            }
+        }
+    }
+}
+
 test "P6 X25519: scalarmult keeps std's signature (drop-in for the web-server consumer's TLS shim)" {
     try testing.expectEqual(@TypeOf(std.crypto.dh.X25519.scalarmult), @TypeOf(X25519.scalarmult));
 }
@@ -4025,6 +4237,115 @@ test "mulBaseEncode2 equals two mulBaseEncode" {
         const got = mulBaseEncode2(a, b);
         try testing.expectEqualSlices(u8, &mulBaseEncode(a), &got[0]);
         try testing.expectEqualSlices(u8, &mulBaseEncode(b), &got[1]);
+    }
+}
+
+// ── tests: the ristretto255 encoding on the 4×64 field ─────────────────────
+
+/// RFC 9496 Appendix A.1: the encodings of `0·B` to `15·B`.
+const rfc9496_multiples = [16][32]u8{
+    hex32("0000000000000000000000000000000000000000000000000000000000000000"),
+    hex32("e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76"),
+    hex32("6a493210f7499cd17fecb510ae0cea23a110e8d5b901f8acadd3095c73a3b919"),
+    hex32("94741f5d5d52755ece4f23f044ee27d5d1ea1e2bd196b462166b16152a9d0259"),
+    hex32("da80862773358b466ffadfe0b3293ab3d9fd53c5ea6c955358f568322daf6a57"),
+    hex32("e882b131016b52c1d3337080187cf768423efccbb517bb495ab812c4160ff44e"),
+    hex32("f64746d3c92b13050ed8d80236a7f0007c3b3f962f5ba793d19a601ebb1df403"),
+    hex32("44f53520926ec81fbd5a387845beb7df85a96a24ece18738bdcfa6a7822a176d"),
+    hex32("903293d8f2287ebe10e2374dc1a53e0bc887e592699f02d077d5263cdd55601c"),
+    hex32("02622ace8f7303a31cafc63f8fc48fdc16e1c8c8d234b2f0d6685282a9076031"),
+    hex32("20706fd788b2720a1ed2a5dad4952b01f413bcf0e7564de8cdc816689e2db95f"),
+    hex32("bce83f8ba5dd2fa572864c24ba1810f9522bc6004afe95877ac73241cafdab42"),
+    hex32("e4549ee16b9aa03099ca208c67adafcafa4c3f3e4e5303de6026e3ca8ff84460"),
+    hex32("aa52e000df2e16f55fb1032fc33bc42742dad6bd5a8fc0be0167436c5948501f"),
+    hex32("46376b80f409b29dc2b5f6f0c52591990896e5716f41477cd30085ab7f10301e"),
+    hex32("e0c418f7c8d9c4cdd7395b93ea124f3ad99021bb681dfc3302a9d99a2e53e64e"),
+};
+
+test "encodeRistretto and mulRistrettoBaseEncode give RFC 9496 Appendix A.1's sixteen multiples of the generator" {
+    var acc: Ristretto255 = .{ .p = Edwards25519.identityElement };
+    for (rfc9496_multiples, 0..) |want, i| {
+        try testing.expectEqualSlices(u8, &want, &encodeRistretto(&acc));
+        var s: [32]u8 = @splat(0);
+        s[0] = @intCast(i);
+        try testing.expectEqualSlices(u8, &want, &mulRistrettoBaseEncode(&s));
+        acc = acc.add(Ristretto255.basePoint);
+    }
+}
+
+/// The encoding on one named backend, with the point's limbs as they are
+/// (`unreduced = false`) or each raised by p, which the arithmetic must not
+/// notice.
+fn ristrettoEncodeOn(comptime adx: bool, p: Edwards25519, unreduced: bool) [32]u8 {
+    const E = EdOps(adx);
+    var st: fe64.State = undefined;
+    E.init(&st);
+    inline for (.{ .px, .py, .pz, .pt }, .{ p.x, p.y, p.z, p.t }) |s, f| {
+        var l = limbsOfFe(f);
+        if (unreduced) l = limbsOf(@intCast(canonical(l) + p25519));
+        E.slot(&st, s).* = l;
+    }
+    return E.ristrettoEncode(&st);
+}
+
+test "encodeRistretto is std's toBytes: elements in any projective form, shifted by every low-order point, limbs reduced or not, every backend" {
+    var prng = std.Random.DefaultPrng.init(0x9496_0001);
+    const rnd = prng.random();
+    var torsion: [8]Edwards25519 = undefined;
+    for (&torsion, low_order_encodings[0..8]) |*t, enc| t.* = try Edwards25519.fromBytes(enc);
+    var n: usize = 0;
+    while (n < 300) : (n += 1) {
+        var wide: [64]u8 = undefined;
+        rnd.bytes(&wide);
+        var base: Edwards25519 = if (n == 0) Edwards25519.identityElement else Ristretto255.fromUniform(wide).p;
+        if (n % 2 == 1) {
+            // Another representative of the same point: every coordinate times λ.
+            var lb: [32]u8 = undefined;
+            rnd.bytes(&lb);
+            lb[31] &= 0x7f;
+            lb[0] |= 1;
+            const l = Fe.fromBytes(lb);
+            base = .{ .x = base.x.mul(l), .y = base.y.mul(l), .z = base.z.mul(l), .t = base.t.mul(l) };
+        }
+        const element = (Ristretto255{ .p = base }).toBytes();
+        for (torsion, 0..) |t, ti| {
+            const q: Ristretto255 = .{ .p = base.add(t) };
+            const want = q.toBytes();
+            // The four points of order 1, 2 and 4 are what ristretto255
+            // divides out: the element and its encoding stay.
+            if (ti < 4) try testing.expectEqualSlices(u8, &element, &want);
+            try testing.expectEqualSlices(u8, &want, &encodeRistretto(&q));
+            inline for (.{ false, true }) |adx| {
+                if (comptime (if (adx) fe64.adx else fast_ed)) {
+                    try testing.expectEqualSlices(u8, &want, &ristrettoEncodeOn(adx, q.p, false));
+                    try testing.expectEqualSlices(u8, &want, &ristrettoEncodeOn(adx, q.p, true));
+                }
+            }
+        }
+    }
+}
+
+test "mulRistrettoBaseEncode is the encoding of mulRistrettoBase: edge, random and full-width scalars, every backend, the scalar left as it was" {
+    var prng = std.Random.DefaultPrng.init(0x9496_0002);
+    const rnd = prng.random();
+    var n: usize = 0;
+    while (n < 400) : (n += 1) {
+        var k: [32]u8 = undefined;
+        rnd.bytes(&k);
+        if (n % 3 == 1) k[31] &= 0x0f; // small
+        if (n % 7 == 2) @memset(k[8..], 0);
+        if (n < 40) k = edgeScalar(n);
+        const before = k;
+        const want = (Ristretto255{ .p = mul(Edwards25519.basePoint, k) }).toBytes();
+        try testing.expectEqualSlices(u8, &want, &mulRistrettoBaseEncode(&k));
+        try testing.expectEqualSlices(u8, &before, &k);
+        try testing.expectEqualSlices(u8, &want, &mulRistrettoBase(k).toBytes());
+        if (comptime fe64.adx) {
+            var st: fe64.State = undefined;
+            const E = EdOps(false);
+            E.combMulBase(&st, &k);
+            try testing.expectEqualSlices(u8, &want, &E.ristrettoEncode(&st));
+        }
     }
 }
 

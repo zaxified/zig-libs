@@ -121,7 +121,15 @@ fn reloadVolatile(s: *const [32]u8) [32]u8 {
 ///   the seed, the clamped scalar `a`, the nonce `r`, the comb's `[r]B` and
 ///   `S = k·a + r` all run on secret data. `sig=` and `result=` (`S`) are the
 ///   printed witness.
-const Target = enum { ct25519, std_mul, comb, ladderbase, ladder, msm, x25519, sign };
+/// `encode` — `mulRistrettoBaseEncode` (2026-12-31): the comb and the
+///   ristretto255 encoding in one field state; THEN `encodeRistretto` of an
+///   element computed from the tainted scalar over the runtime point, the
+///   path `voprf` takes for every element it sends or hashes. The element is
+///   a secret here (its coordinates are tainted), so the masks of the
+///   encoding (the two root cases, the rotation, the two signs) are what is
+///   measured. Both print the encoding of `s·B` (`result=`, `element=`), the
+///   bytes of the `ct25519` row.
+const Target = enum { ct25519, std_mul, comb, ladderbase, ladder, msm, x25519, sign, encode };
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
@@ -133,6 +141,7 @@ fn parseTarget(s: []const u8) !Target {
     if (std.mem.eql(u8, s, "msm")) return .msm;
     if (std.mem.eql(u8, s, "x25519")) return .x25519;
     if (std.mem.eql(u8, s, "sign")) return .sign;
+    if (std.mem.eql(u8, s, "encode")) return .encode;
     return error.UnknownTarget;
 }
 
@@ -245,6 +254,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const sig = ct25519.signEd25519(&kp, "ctgrind sign target", null) catch @panic("key pair is consistent");
             std.debug.print("sig={x}\n", .{sig.toBytes()});
             out_bytes = sig.s;
+        },
+        .encode => {
+            out_bytes = ct25519.mulRistrettoBaseEncode(&sec);
+            var q: Ristretto255 = undefined;
+            ct25519.mulRistrettoInto(&q, var_point, &sec);
+            std.debug.print("element={x}\n", .{ct25519.encodeRistretto(&q)});
         },
         .std_mul => {
             if (Ristretto255.basePoint.mul(sec)) |q| {

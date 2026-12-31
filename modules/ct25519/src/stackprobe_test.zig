@@ -322,6 +322,15 @@ noinline fn callMulBaseInto() void {
 noinline fn callMulRistrettoBaseInto() void {
     ct.mulRistrettoBaseInto(&into_r, &cur_s);
 }
+var encoded: [32]u8 = undefined;
+noinline fn callMulRistrettoBaseEncode() void {
+    encoded = ct.mulRistrettoBaseEncode(&cur_s);
+}
+/// The secret here is the element, which has no needle: the residue rule
+/// judges this call (a frame below the burn fails, whatever it held).
+noinline fn callEncodeRistretto() void {
+    encoded = ct.encodeRistretto(&cur_r);
+}
 noinline fn callMulMulti() void {
     // The scalars array is the caller's own data: kept in static memory.
     msm_scalars = .{ cur_s, cur_s2 };
@@ -381,6 +390,8 @@ test "STACKPROBE: no scalar or shared-secret residue on the dead stack after the
             .{ .name = "mulRistrettoInto", .f = callMulRistrettoInto },
             .{ .name = "mulBaseInto", .f = callMulBaseInto },
             .{ .name = "mulRistrettoBaseInto", .f = callMulRistrettoBaseInto },
+            .{ .name = "mulRistrettoBaseEncode", .f = callMulRistrettoBaseEncode },
+            .{ .name = "encodeRistretto", .f = callEncodeRistretto },
             .{ .name = "mulMultiRistretto", .f = callMulMulti },
             .{ .name = "mulMulti", .f = callMulMultiEdwards },
             .{ .name = "X25519.recoverPublicKey", .f = callX25519Public },

@@ -18,6 +18,8 @@
 //! - `mulBase` (fixed-base comb, C3) vs `mul(basePoint, s)` — the window
 //!   ladder over the comptime table, which IS the pre-C3 `mulBase`;
 //! - `mulRistrettoBase` (comb) vs `mulRistretto(basePoint, s)` (ladder);
+//! - `encodeRistretto` vs std's `Ristretto255.toBytes` over the same elements,
+//!   and `mulRistrettoBaseEncode` vs `mulRistrettoBase(s).toBytes()`;
 //! - `X25519.recoverPublicKey` (comb + one inversion) vs std's Montgomery ladder;
 //! - `X25519.scalarmult` (the shared secret, P6) on each compiled 4×64 asm
 //!   path — s2n-bignum's (BMI2+ADX) and the MULX-only ladder — vs std's 5×51 ladder, and s2n vs MULX;
@@ -48,7 +50,11 @@ fn lessThan(_: void, a: f64, b: f64) bool {
 const rounds = 7;
 const nscalars = 64;
 
-const Op = enum { comb_base, ladder_base, comb_ristretto, ladder_ristretto, ladder_var, std_var, x25519_comb, x25519_std, dh_std, dh_mulx, dh_s2n };
+const Op = enum { comb_base, ladder_base, comb_ristretto, ladder_ristretto, ladder_var, std_var, x25519_comb, x25519_std, dh_std, dh_mulx, dh_s2n, encode, encode_std, comb_ristretto_encode };
+
+/// The elements the two encoding ops walk (computed at run time, in several
+/// projective forms, so no encoding is a loop invariant).
+var elements: [16]Ristretto255 = undefined;
 
 /// The peer's public key for the shared-secret ops (a u-coordinate derived
 /// at run time, so nothing about it folds at comptime).
@@ -78,6 +84,9 @@ fn run(op: Op, iters: usize, scalars: *const [nscalars][32]u8, pv: Ristretto255)
             .dh_std => dh(.stdlib, s),
             .dh_mulx => dh(.mulx, s),
             .dh_s2n => dh(.s2n, s),
+            .encode => ct.encodeRistretto(&elements[i % elements.len]),
+            .encode_std => elements[i % elements.len].toBytes(),
+            .comb_ristretto_encode => ct.mulRistrettoBaseEncode(&s),
         };
         acc ^= b[i % 32];
     }
@@ -124,6 +133,9 @@ test "bench (opt-in via CT25519_BENCH)" {
     chk ^= pair("base point, Edwards", .comb_base, .ladder_base, iters, &scalars, pv);
     chk ^= pair("base point, ristretto255", .comb_ristretto, .ladder_ristretto, iters, &scalars, pv);
     chk ^= pair("runtime point (control)", .ladder_var, .std_var, iters, &scalars, pv);
+    for (&elements, scalars[0..elements.len]) |*e, s| e.* = ct.mulRistretto(pv, s);
+    chk ^= pair("ristretto255 encoding", .encode, .encode_std, iters * 4, &scalars, pv);
+    chk ^= pair("base point, encoded", .comb_ristretto_encode, .comb_ristretto, iters, &scalars, pv);
     chk ^= pair("X25519 public key", .x25519_comb, .x25519_std, iters, &scalars, pv);
     peer_u = std.crypto.dh.X25519.recoverPublicKey(scalars[7]);
     std.debug.print("X25519 shared secret: this build dispatches to {t}\n", .{ct.test_hooks.default});

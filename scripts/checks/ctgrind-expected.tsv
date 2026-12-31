@@ -352,7 +352,7 @@ ocsp	ReleaseFast	pair	1	0	d7a2e0a89668e124	a44f0aa25d213744
 # "one witness context, zero in-file", never as "one expected context in
 # ct25519's own code" — that reading would describe the fragile
 # single-context pin this module deliberately does not have.
-ct25519	ReleaseFast	ct25519	1	0	ef2e96c4d8c0163b	4e5e08fafcda58f8
+ct25519	ReleaseFast	ct25519	1	0	3f41a9b39e289cb1	4e5e08fafcda58f8
 ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 # ct25519 targets added 2026-09-16, first pinned 2026-09-15 (A1 ct25519 C3/C4,
 # bulletproofs B9). All four claim zero in-file contexts, 2 witness each
@@ -364,10 +364,10 @@ ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 #               the same point as the `ct25519` row, so its output pin equals
 #               that row's.
 #   msm         `mulMultiRistretto` over 9 terms (B9).
-ct25519	ReleaseFast	comb	1	0	ef2e96c4d8c0163b	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladderbase	1	0	ef2e96c4d8c0163b	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladder	1	0	ef2e96c4d8c0163b	4e5e08fafcda58f8
-ct25519	ReleaseFast	msm	1	0	ef2e96c4d8c0163b	09aa32de83cec03a
+ct25519	ReleaseFast	comb	1	0	3f41a9b39e289cb1	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladderbase	1	0	3f41a9b39e289cb1	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladder	1	0	3f41a9b39e289cb1	4e5e08fafcda58f8
+ct25519	ReleaseFast	msm	1	0	3f41a9b39e289cb1	09aa32de83cec03a
 # x25519 (added 2026-09-28, pinned 2026-09-29 with P6): `X25519.recoverPublicKey`
 # (comb + Edwards->Montgomery map) and then `X25519.scalarmult` of the same
 # tainted key against RFC 7748 §6.1 Bob's public key -- the shared-secret
@@ -377,10 +377,14 @@ ct25519	ReleaseFast	msm	1	0	ef2e96c4d8c0163b	09aa32de83cec03a
 # shape is declassified (a function of the public point only, SPEC.md § P6);
 # positive controls in SPEC.md § P6: without the declassify 1 in-file at that
 # line, a branching cswap 1 in-file at the swap (native and -mcpu=x86_64_v3).
-ct25519	ReleaseFast	x25519	1	0	eaa87e02d8dec207	8af2fe8213b778aa
+ct25519	ReleaseFast	x25519	1	0	fa2aed6d0d5fab0c	8af2fe8213b778aa
 # ct25519 sign (2026-11-25): signEd25519 with the seed tainted; 0 in-file (the R = O verdict is declassified, R is the
 # returned signature's public half; without the declassify that branch is 1 in-file context, measured).
-ct25519	ReleaseFast	sign	1	0	ef2e96c4d8c0163b	d582fbce54fcf8d1
+ct25519	ReleaseFast	sign	1	0	3f41a9b39e289cb1	d582fbce54fcf8d1
+# ct25519 encode (2026-12-31): mulRistrettoBaseEncode of the tainted scalar, then encodeRistretto of an element computed
+# from it over a runtime point (a secret element: its coordinates are tainted). 0 in-file: the two root cases, the
+# rotation and the two signs of the encoding are masked moves.
+ct25519	ReleaseFast	encode	1	0	3f41a9b39e289cb1	7cc399fffa177c13
 decaf448	ReleaseFast	scalarmul	1	0	201ab16070d1082e	77a1bd1038ca1053
 decaf448	ReleaseFast	invert	1	0	333e931e1c4f8d5f	3108a171dc3725b6
 # ecvrf prove 3 -> 0 (4db1e627): the three contexts were try-and-increment
@@ -1906,9 +1910,9 @@ base32	ReleaseFast	decode	1	8	7afa2361f983f652	4b6a48f852c57125
 # the t == 0 verdict 2; client 8 = hashToGroup rejectIdentity 2 + the blind
 # canonical-scalar verdict 3 + the blind == 0 verdict 3; keygen 3 = the
 # constant-time skS == 0 verdict per mode.
-voprf	ReleaseFast	server	1	5	eb606aa0e2902f22	985a5bcd0456a35f
-voprf	ReleaseFast	client	1	8	eb606aa0e2902f22	82e99d9133134c5f
-voprf	ReleaseFast	keygen	1	3	eb606aa0e2902f22	f2504d3c494735f2
+voprf	ReleaseFast	server	1	5	b3a594972255ef05	985a5bcd0456a35f
+voprf	ReleaseFast	client	1	8	b3a594972255ef05	82e99d9133134c5f
+voprf	ReleaseFast	keygen	1	3	b3a594972255ef05	f2504d3c494735f2
 # voprf (2026-11-13): the protocol code moved from root.zig into protocol.zig/groups.zig/h2c.zig
 # (every RFC 9497 suite through one generic layer); PATTERN widened to those files. The three
 # ristretto255 rows above kept their counts (5/8/3, same contexts, same out digests).
@@ -1947,19 +1951,19 @@ voprf	ReleaseFast	keygen	1	3	eb606aa0e2902f22	f2504d3c494735f2
 #                 it (main 2026-11-13); h2c now uses the sibling's `Fe.cMov` for p256 and p521
 #                 (re-measured: every count unchanged) and keeps its own laundered byte select
 #                 for p384, whose `Fe.cMov` still builds its mask from the bare bit.
-voprf	ReleaseFast	decaf448-server	1	21	eb606aa0e2902f22	9543f02b1201b9cb
-voprf	ReleaseFast	decaf448-client	1	19	eb606aa0e2902f22	969cd54fa62ca9e8
-voprf	ReleaseFast	decaf448-keygen	1	6	eb606aa0e2902f22	d3f8144ee6d4be08
+voprf	ReleaseFast	decaf448-server	1	21	b3a594972255ef05	9543f02b1201b9cb
+voprf	ReleaseFast	decaf448-client	1	19	b3a594972255ef05	969cd54fa62ca9e8
+voprf	ReleaseFast	decaf448-keygen	1	6	b3a594972255ef05	d3f8144ee6d4be08
 # voprf p256-server 59 -> 64 (2026-12-09, p256 wave 14: the vartime verify path on s2n point routines + `modinv.invertVar`): the 5 new contexts are all inside `mulPublic` over the server's public composite points (`Jac.addMixed`/`add` s2n z3 = 0 checks, `invertVar` in `batchToAffine`) -- the documented class "variable-time mulPublic on the public composite"; --stacks read, no context outside that tree. Native and cpu=x86_64 both 64.
-voprf	ReleaseFast	p256-server	1	64	eb606aa0e2902f22	6afdfb7a486b2a85
-voprf	ReleaseFast	p256-client	1	27	eb606aa0e2902f22	5d8dfb2d4afe8974
-voprf	ReleaseFast	p256-keygen	1	12	eb606aa0e2902f22	d26dc23c71b4c631
-voprf	ReleaseFast	p384-server	1	30	eb606aa0e2902f22	5ed6c2e0c382fda2
-voprf	ReleaseFast	p384-client	1	15	eb606aa0e2902f22	ff25c1410ee44fb9
-voprf	ReleaseFast	p384-keygen	1	3	eb606aa0e2902f22	c65d6fb0102b9c90
-voprf	ReleaseFast	p521-server	1	24	eb606aa0e2902f22	5a0178ab968c5fe9
-voprf	ReleaseFast	p521-client	1	7	eb606aa0e2902f22	c519de5273b05353
-voprf	ReleaseFast	p521-keygen	1	3	eb606aa0e2902f22	517083316574f2e7
+voprf	ReleaseFast	p256-server	1	64	b3a594972255ef05	6afdfb7a486b2a85
+voprf	ReleaseFast	p256-client	1	27	b3a594972255ef05	5d8dfb2d4afe8974
+voprf	ReleaseFast	p256-keygen	1	12	b3a594972255ef05	d26dc23c71b4c631
+voprf	ReleaseFast	p384-server	1	30	b3a594972255ef05	5ed6c2e0c382fda2
+voprf	ReleaseFast	p384-client	1	15	b3a594972255ef05	ff25c1410ee44fb9
+voprf	ReleaseFast	p384-keygen	1	3	b3a594972255ef05	c65d6fb0102b9c90
+voprf	ReleaseFast	p521-server	1	24	b3a594972255ef05	5a0178ab968c5fe9
+voprf	ReleaseFast	p521-client	1	7	b3a594972255ef05	c519de5273b05353
+voprf	ReleaseFast	p521-keygen	1	3	b3a594972255ef05	517083316574f2e7
 # smtp (2026-10-10) — auth: the password through plainResponse/loginResponse
 # at three tail lengths. FIX: std.base64 indexed its alphabet by the secret
 # and checkCredential branched per byte: 312 -> 6. The 6 = the one
@@ -2720,8 +2724,8 @@ opaque	ReleaseFast	serverke2_x25519	1	4	7e60eaec41dce5e4	28c4b4c908b2e302	cpu=x8
 # voprf p521-server (2026-11-24): portable 26 against native 24 -- the same classes, p521 group.zig's
 # variable-time addAffineVt (mulPublic on the PUBLIC composite scalars) reads 6 contexts without the
 # amd64 MULX field core (4 with it); nothing outside the documented classes.
-voprf	ReleaseFast	p521-server	1	26	eb606aa0e2902f22	5a0178ab968c5fe9	cpu=x86_64
-ct25519	ReleaseFast	x25519	1	1	eaa87e02d8dec207	8af2fe8213b778aa	cpu=x86_64
+voprf	ReleaseFast	p521-server	1	26	b3a594972255ef05	5a0178ab968c5fe9	cpu=x86_64
+ct25519	ReleaseFast	x25519	1	1	fa2aed6d0d5fab0c	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	18e634330c74dbaf	a1bdb379c24261c4	cpu=x86_64
@@ -2764,7 +2768,7 @@ paillier	ReleaseFast	keygen	1	<=270	08e0fff9199a53b9	61a35e2d95a376cf	cpu=x86_64
 # only as consequences of k. The secret `k` goes through `mulSecret` (protocol.zig `computeCompositesFast`), which is not
 # involved. On native the same table load is attributed to addAffineVt (-2), because the asm field
 # mul is inlined there.
-voprf	ReleaseFast	p384-server	1	32	eb606aa0e2902f22	5ed6c2e0c382fda2	cpu=x86_64
+voprf	ReleaseFast	p384-server	1	32	b3a594972255ef05	5ed6c2e0c382fda2	cpu=x86_64
 # 2026-12-13 acme pem 41 -> 40, pem384 41 -> 40, pkcs8 43 -> 41, anykey 15 -> 14: gone is one jump per key written,
 # keycodec root.zig `checkWritable` under `writeSec1` (pem, pem384) / `writePkcs8` (pkcs8 writes two keys, anykey one).
 # Cause: e9a830eb2 (keycodec's SLH-DSA keys); the compiler now emits that scalar range verdict as one jump, not two,

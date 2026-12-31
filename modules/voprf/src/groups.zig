@@ -72,8 +72,12 @@ pub const Ristretto255Sha512 = struct {
     pub fn hash(parts: []const []const u8) [Nh]u8 {
         return shaHash(Sha512, parts);
     }
+    /// `ct25519`: std's encoding, with its inverse square root on the 4×64
+    /// field where the build has one. An element can be a secret (the
+    /// unblinded output before it is hashed); the encoding is constant time
+    /// in it and clears what it used.
     pub fn encode(p: Point) [Ne]u8 {
-        return p.toBytes();
+        return ct25519.encodeRistretto(&p);
     }
     pub fn decode(b: [Ne]u8) ElementError!Point {
         const p = Point.fromBytes(b) catch return error.InvalidElement;
