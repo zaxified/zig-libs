@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go net resolver (reference) / c-ares / hickory-resolver / libunbound / dnspython / systemd-resolved / Node `dns` (surveyed 2026-11-15; parity -> core 2026-11-15 for the blocking-only API alone, core -> parity 2026-11-16: many lookups in flight through `std.Io` (`lookupIpMany`, `io.async` on the thread-safe `CachingResolver`), request coalescing and prefetch; what remains behind — in-line DNSSEC, IDNA — is in the Backlog or *What is deliberately not done* with its reason, see "Where we are behind")
 
-**Audit:** review 2026-09-12 · mutation 2026-12-31 (733/778, 45 eq) · src 399779f255d33433
+**Audit:** review 2026-09-12 · mutation 2026-12-31 (733/778, 45 eq) · src cd349fd2c68f80f2
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DNS_FUZZ); 2026-11-02 `dns-query-roundtrip` (random QueryOptions incl. DO/AD/CD and EDNS options → encode → decode equal, or the documented refusal; 200,000 driver runs clean, ReleaseSafe) · ct n/a — public DNS codec (keyword review, 2026-10-07); TSIG (2026-10-16): std HMAC, MAC compared with `timing_safe.eql`, secret frames burned (stack probe) · panic 2026-10-31 (sweep + blind review: `RequestTooLarge` for > 65535 B, TSIG length guards, spoofed/QR-clear/undecodable UDP replies dropped to the same deadline, DoH body ≤ 65535, owner-name sharing 17.8 → 0.85 MB on a pointer flood; delta audit 28/31 + 3 eq)
 
@@ -533,7 +533,8 @@ value. The DoH-JSON `name` is validated by the wire path's rule and percent-enco
   with `tls_anchors` or `doh_tls.anchors` and the system store unread; `DohFailed` and no query at the server
   without an anchor, with somebody else's, with the system store alone, and when `doh_tls.anchors` names the wrong
   one beside a right `tls_anchors`; seventeen anchors are `InvalidOptions` for `query` and `queryJson` with no dial,
-  not for a round tripper). `src/sessions.zig`: `ready` and `sameWay` for each kind of session.
+  not for a round tripper). `src/sessions_test.zig`: `ready` and `sameWay` for each kind of session (skipped in a
+  build without DoT and DoQ, where `sessions.zig` is not compiled).
 - **`src/doq_test.zig`** (DNS over QUIC against a loopback server on a thread: `quic.Endpoint` with `tlsserver`, ALPN
   `doq`, tickets and 0-RTT with a replay guard when a test asks for them; 29 tests, each bounded by `timeout_ms`): a query through a verified connection with Message ID 0 on the wire, the
   close with DOQ_NO_ERROR seen by the server, nothing on the plain port; no verification; a certificate for another name,
@@ -571,8 +572,8 @@ value. The DoH-JSON `name` is validated by the wire path's rule and percent-enco
   afterwards the datagrams the connection was handed are as many as the server sent (one dropped by a cancelled
   task would be missing for good); `deinit` with a spent connection whose ticket never comes returns in under
   half a second and leaves nothing allocated; with an `Io` whose `concurrent_limit` is nothing a kept connection
-  is kept without a task and a spent one is not kept. The tests inside `doq.zig` are collected through a `test`
-  block here (they were in no test binary before); a reply with edns-tcp-keepalive and a STOP_SENDING are `MalformedResponse` and the server sees
+  is kept without a task and a spent one is not kept. The unit tests of `doq.zig` are in this file (inside
+  `doq.zig` they were in no test binary at first, and then absent from a build without DoQ); a reply with edns-tcp-keepalive and a STOP_SENDING are `MalformedResponse` and the server sees
   DOQ_PROTOCOL_ERROR; unit tests of `Sessions.sameWay`, `hasKeepalive` and `replayable`. *Not tested:* a cancel in the middle of a
   handshake or of a query's wait; loss and
   reordering on the path (the transport's own tests are `quic`'s); a
@@ -683,6 +684,12 @@ task is closed by it at its first look.
 **Source re-pin 2026-12-31, second (no run, `72eb975b4d0aa72a` → `399779f255d33433`):** one line of a test. The DoH
 test with a private CA starts the server of `http`, a 64-bit module, and is skipped on a target narrower than 64
 bits, where it did not compile. No code of the module changed.
+
+**Source re-pin 2026-12-31, third (no run, `399779f255d33433` → `cd349fd2c68f80f2`):** three tests moved, none
+changed. The `test` blocks inside `doq.zig` and `sessions.zig` are in `doq_test.zig` and the new `sessions_test.zig`,
+because those two files are not compiled without DoT and DoQ and their tests were absent from such a build
+(the gate's dark-tests check, small lane of the full CI). The one change outside tests is the word `pub` before
+`doq.hasKeepalive`, which no mutant of the kit is made from.
 
 ## Build options
 
