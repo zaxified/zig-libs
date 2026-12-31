@@ -704,6 +704,30 @@ test "a datagram that came before the stream of its request waits for the head, 
     try testing.expectEqual(null, h.end(.server).closed);
 }
 
+test "datagrams ahead of two requests go to each its own, in the order they came" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    const s = h.ses(.server);
+    // Quarter stream id 1 is the second request: stream 4.
+    h.t(.server).datagrams_in = &.{ "\x01y", "\x00x", "\x01z" };
+    try h.run();
+    try testing.expectEqual(3, s.ahead.items.len);
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const first = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqualStrings("x|", h.seen(.server, first).datagrams.items);
+    try testing.expectEqual(2, s.ahead.items.len);
+    try testing.expectEqual(2, s.ahead_octets);
+    const next = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqual(@as(u62, 4), @backingInt(next));
+    try testing.expectEqualStrings("y|z|", h.seen(.server, next).datagrams.items);
+    try testing.expectEqualStrings("x|", h.seen(.server, first).datagrams.items);
+    try testing.expectEqual(0, s.ahead.items.len);
+    try testing.expectEqual(0, s.ahead_octets);
+    try testing.expectEqual(null, h.end(.server).closed);
+}
+
 test "a datagram ahead of its head is kept for as long as the bound says, and no longer" {
     const wait = 100 * std.time.ns_per_ms;
     for ([_]struct { after: u64, given: []const u8 }{

@@ -787,6 +787,8 @@ test "a datagram that is here before its request waits for the head as the optio
     try testing.expectEqual(2, try heldAhead(.{ .ahead = 1 }, &.{ "\x00a", "\x00bc" }, 0));
     // No longer than a request's queue takes, and never more than the session's 16 KiB.
     try testing.expectEqual(3, try heldAhead(.{ .octets = 3 }, &.{ "\x00abcd", "\x00abc" }, 0));
+    // One that is too long for the queue is not kept at all: it does not push out one that fits.
+    try testing.expectEqual(3, try heldAhead(.{ .octets = 3, .ahead = 1 }, &.{ "\x00abc", "\x00abcd" }, 0));
     const long: [1 + 16 * 1024 + 1]u8 = @splat(0);
     try testing.expectEqual(16 * 1024, try heldAhead(.{}, &.{long[0 .. long.len - 1]}, 0));
     try testing.expectEqual(0, try heldAhead(.{}, &.{&long}, 0));
@@ -882,6 +884,7 @@ test "a send that waits for room: Timeout while the queue stays full, and throug
     // `send` does not wait.
     try saidAtRest(&r, &c, 2);
     try testing.expectEqual(@intFromError(error.QueueFull), c.result.load(.acquire));
+    try testing.expect(!askedForRoom(&r));
     // With no time to wait it is the same under the other name.
     c.go.store(2, .release);
     try saidAtRest(&r, &c, 3);
@@ -894,6 +897,8 @@ test "a send that waits for room: Timeout while the queue stays full, and throug
     try testing.expect(awakeNow() - began >= 30 * std.time.ns_per_ms);
     for (0..4) |_| _ = try r.turn();
     try testing.expectEqual(0, r.h.t(.server).datagrams_sent);
+    // Whoever waited left word for the owner, to be told of room.
+    try testing.expect(askedForRoom(&r));
     // With a minute the handler sleeps. Then there is room for one: the first leaves, and the sender is woken
     // for it, long before its minute is over.
     c.go.store(4, .release);
@@ -915,6 +920,16 @@ test "a send that waits for room: Timeout while the queue stays full, and throug
     for (0..4) |_| _ = try r.turn();
     try testing.expectEqualStrings("\x002nd", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
     try testing.expectEqual(2, r.h.t(.server).datagrams_sent);
+    // It was told once, and nobody waits now.
+    try testing.expect(!askedForRoom(&r));
+}
+
+/// A sender of some request of the connection found its queue full and waits to be told of room.
+fn askedForRoom(r: *Rig(StreamsTransport)) bool {
+    r.conn.gate.lock();
+    defer r.conn.gate.unlock();
+    for (r.conn.outs.items) |o| if (o.dg) |d| if (d.full) return true;
+    return false;
 }
 
 fn heldDatagrams(r: *Rig(StreamsTransport)) usize {

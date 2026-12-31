@@ -1483,6 +1483,22 @@ fn announceLater(g: *mux.Gate) void {
     g.unlock();
 }
 
+/// Ends the session as `Session` does, once a waiter is parked (on a futex that is seen; on an Io it is given 20 ms).
+fn goneLater(g: *mux.Gate, with_io: bool) void {
+    if (with_io) testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    while (!with_io) {
+        g.lock();
+        const parked = g.parked;
+        g.release();
+        if (parked != 0) break;
+        std.Thread.yield() catch {};
+    }
+    g.gone.store(true, .release);
+    g.lock();
+    g.announce();
+    g.unlock();
+}
+
 test "mux: Gate.waitUntil ends at its deadline and not before, returns for progress, and says when the session is gone; parked on a futex and on an Io" {
     var threads: Threads = .{};
     defer threads.join();
@@ -1497,10 +1513,13 @@ test "mux: Gate.waitUntil ends at its deadline and not before, returns for progr
         const began = std.Io.Clock.awake.now(testing.io).nanoseconds;
         const soon = g.deadlineIn(30);
         try testing.expect(soon.nanoseconds - began >= 30 * std.time.ns_per_ms);
-        const ended = while (true) g.waitUntil(0, soon) catch |err| break err;
+        var returns: u32 = 0;
+        const ended = while (true) : (returns += 1) g.waitUntil(0, soon) catch |err| break err;
         try testing.expectEqual(error.Timeout, ended);
         try testing.expect(std.Io.Clock.awake.now(testing.io).nanoseconds >= soon.nanoseconds);
         try testing.expectEqual(@as(u32, 0), g.parked);
+        // It slept: a return for nothing is allowed, a loop of them that burns the 30 ms is not.
+        try testing.expect(returns < 100);
         // Progress made before the call: at once, with a deadline far away.
         g.lock();
         g.announce();
@@ -1513,9 +1532,16 @@ test "mux: Gate.waitUntil ends at its deadline and not before, returns for progr
         while (g.ticket() == seen) try g.waitUntil(seen, far);
         other.join();
         try testing.expectEqual(@as(u32, 0), g.parked);
-        // Nobody is left who would make any.
-        g.gone.store(true, .release);
-        try testing.expectError(error.Closed, g.waitUntil(g.ticket(), far));
+        // The session goes while it waits: that very call says so.
+        const last = g.ticket();
+        const ender = try std.Thread.spawn(.{}, goneLater, .{ &g, with_io });
+        const parked = g.waitUntil(last, far);
+        ender.join();
+        try testing.expectError(error.Closed, parked);
+        // Nobody is left who would make any progress: said at once, not when the minute is over.
+        const before = std.Io.Clock.awake.now(testing.io).nanoseconds;
+        try testing.expectError(error.Closed, g.waitUntil(g.ticket(), g.deadlineIn(60_000)));
+        try testing.expect(std.Io.Clock.awake.now(testing.io).nanoseconds - before < 30 * std.time.ns_per_s);
     }
 }
 
