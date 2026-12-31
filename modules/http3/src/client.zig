@@ -135,6 +135,17 @@ pub const Options = struct {
         /// How long a request waits for a new connection of HTTP/3 before it goes over TCP; the lookup of the name does
         /// not count. The connection goes on being made, for later requests.
         fallback_ms: u32 = 300,
+        /// How long a new connection of HTTP/3 is alone. Then one over TCP is made ready beside it (`http.Client.warm`),
+        /// and the request goes over whichever stands first: over TCP as after `fallback_ms`, which stays the longest
+        /// that it waits, or over HTTP/3, and then what TCP had begun is given up. 0, or no less than `fallback_ms`:
+        /// TCP begins when HTTP/3 is given up, not before. So it is for a request with
+        /// `http.Client.RequestOptions.addresses`, with `inline_blocking` in either `http.Client`, and where the one
+        /// for TCP has no pool, or a round tripper.
+        race_ms: u32 = 100,
+        /// How long a request waits for a stream of a connection that is up and has none free (long answers, tunnels)
+        /// before it goes over TCP. Nothing is said against the alternative. 0: it waits as long as the request may
+        /// take.
+        full_ms: u32 = 1000,
         /// How long an alternative that did not work is left alone. One whose connection only came late is used again
         /// as soon as it is there.
         broken_ms: u32 = 300_000,
@@ -501,18 +512,18 @@ pub const Client = struct {
         const tcp_proxied = try tcp.options.proxy.forUrl(req.url) != null;
         // The outer client's proxy would be passed by without a word.
         if (proxied and !tcp_proxied) return error.BadProxy;
-        if (req.url.scheme != .https or tcp_proxied or upgrade) return c.overTcp(tcp, &req);
+        if (req.url.scheme != .https or tcp_proxied or upgrade) return c.overTcp(tcp, &req, &.{});
         defer if (trip.asked) |q| q.unref();
-        const alt = try trip.find() orelse return c.overTcp(tcp, &req);
+        const alt = try trip.find() orelse return c.overTcp(tcp, &req, try trip.whereabouts());
         const moved = alt.port != req.url.port or !std.ascii.eqlIgnoreCase(alt.host(), req.url.host);
         // The caller has said where the origin is. Only the origin itself may be there.
-        if (moved and req.addresses.len != 0) return c.overTcp(tcp, &req);
+        if (moved and req.addresses.len != 0) return c.overTcp(tcp, &req, &.{});
         if (moved) if (req.redirect_filter) |f| {
             var to = req.url;
             to.host = alt.host();
             to.port = alt.port;
             // Before anything is known of it, its addresses included.
-            if (!f.allow(f.ctx, req.url, to)) return c.overTcp(tcp, &req);
+            if (!f.allow(f.ctx, req.url, to)) return c.overTcp(tcp, &req, try trip.whereabouts());
         };
         trip.by_dns = alt.by == .dns;
         // `alt-used` is a word about `Alt-Svc` (RFC 7838 section 5).
@@ -520,12 +531,13 @@ pub const Client = struct {
             .answer => |r| return r,
             .elsewhere => {
                 _ = c.fallbacks.fetchAdd(1, .monotonic);
-                return c.overTcp(tcp, &req);
+                return c.overTcp(tcp, &req, try trip.whereabouts());
             },
         }
     }
 
-    fn overTcp(c: *Client, tcp: *http.Client, req: *const Request) Error!Response {
+    /// `hint`: where the origin is, if this request has seen its addresses looked up.
+    fn overTcp(c: *Client, tcp: *http.Client, req: *const Request, hint: []const exchange.Address) Error!Response {
         const u = &req.url;
         const v6 = std.mem.findScalar(u8, u.host, ':') != null;
         const whole_server = std.mem.eql(u8, u.path, "*"); // `http.Client.RequestOptions.whole_server`
@@ -546,6 +558,8 @@ pub const Client = struct {
             .interim = req.interim,
             .whole_server = whole_server,
             .addresses = req.addresses,
+            // So that they are not looked up once more.
+            .address_hint = hint,
         });
         // One of a 421 is not to be heard (RFC 7838 section 6).
         if (u.scheme == .https and res.status != 421) {
@@ -567,6 +581,51 @@ pub const Client = struct {
     }
 };
 
+/// A connection over TCP that is made ready beside one of HTTP/3 which takes its time (`Options.Discovery.race_ms`).
+/// It lives in the frame of the wait, which ends its task before it returns.
+const Race = struct {
+    x: *Exchange,
+    tcp: *http.Client,
+    /// When it begins. Null: not at all, or it has.
+    at: ?Io.Timestamp = null,
+    /// Once for a wait.
+    begun: bool = false,
+    task: ?Io.Future(void) = null,
+    /// TCP stands. Under the lock of `x`.
+    ready: bool = false,
+    url_buf: [320]u8 = undefined,
+    url_len: u16 = 0,
+    /// A copy: the wait may look the addresses up again while the task reads them.
+    hint: [exchange.max_addresses]exchange.Address = undefined,
+    hint_len: u8 = 0,
+
+    fn begin(r: *Race, io: Io, url: *const http.Url, hint: []const exchange.Address) void {
+        r.at = null;
+        r.begun = true;
+        const v6 = std.mem.findScalar(u8, url.host, ':') != null;
+        const text = std.mem.print(&r.url_buf, "https://{s}{s}{s}:{d}/", .{ if (v6) "[" else "", url.host, if (v6) "]" else "", url.port }) catch return;
+        r.url_len = @intCast(text.len);
+        r.hint_len = @intCast(hint.len);
+        @memcpy(r.hint[0..hint.len], hint);
+        // Without a task the request waits as it would without a race.
+        r.task = io.concurrent(run, .{r}) catch null;
+    }
+
+    fn run(r: *Race) void {
+        const stands = if (r.tcp.warm(r.url_buf[0..r.url_len], r.hint[0..r.hint_len])) |_| true else |_| false;
+        r.x.acquire();
+        defer r.x.release();
+        r.ready = stands;
+        r.x.ring();
+    }
+
+    /// Not under the lock of `x`. A connection that stands by now stays in the pool of `tcp`, for whoever comes.
+    fn end(r: *Race, io: Io) void {
+        if (r.task) |*task| task.cancel(io);
+        r.task = null;
+    }
+};
+
 /// One hop, on the caller's thread.
 const Trip = struct {
     c: *Client,
@@ -578,6 +637,9 @@ const Trip = struct {
     asked: ?*Question = null,
     /// The place it goes to is one the DNS named.
     by_dns: bool = false,
+    /// The addresses of the origin itself, as this request saw them looked up: a way over TCP need not ask again.
+    seen: [exchange.max_addresses]exchange.Address = undefined,
+    seen_len: u8 = 0,
 
     const Outcome = union(enum) {
         answer: Response,
@@ -622,6 +684,36 @@ const Trip = struct {
             return offer(c.known.look(u.host, u.port, c.now()));
         };
         return offer(look);
+    }
+
+    /// Where the origin is, for a way over TCP: what this request saw looked up, or nothing. If its question to the DNS
+    /// still looks the addresses up (the record came first), that is waited for as the record was for them
+    /// (`HttpsRecords.wait_ms`): the lookup began before any that TCP would begin now, but a connection may stand over
+    /// TCP that needs none.
+    fn whereabouts(t: *Trip) Io.Cancelable![]const exchange.Address {
+        // A question that is still this request's has not been asked for them yet (`lookup` takes it away).
+        if (t.asked) |q| {
+            const c = t.c;
+            const patience: i96 = if (c.desk) |*d| d.records.wait_ms else 0;
+            const until: Io.Timestamp = .{ .nanoseconds = Io.Clock.awake.now(c.io).nanoseconds + patience * std.time.ns_per_ms };
+            var found: [exchange.max_addresses]exchange.Address = undefined;
+            const n = q.found(c.io, t.req.url.port, &found, exchange.earlier(t.total, until)) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                // TCP asks for itself, and says what it finds.
+                else => 0,
+            };
+            t.keep(found[0..n]);
+        }
+        return t.seen[0..t.seen_len];
+    }
+
+    fn keep(t: *Trip, found: []const exchange.Address) void {
+        t.seen_len = @intCast(found.len);
+        // Without the port they were looked up for, which may be the alternative's: over TCP it is the URL's.
+        for (t.seen[0..found.len], found) |*to, a| {
+            to.* = a;
+            to.setPort(0);
+        }
     }
 
     fn offer(look: alt_svc.Cache.Look) ?alt_svc.Cache.Found {
@@ -903,6 +995,12 @@ const Trip = struct {
         // The time to fall back began when no connection might be made: that says nothing about the alternative.
         var held = false;
         var connected = false;
+        // When a connection that is up has had no stream for long enough.
+        var full_at: ?Io.Timestamp = null;
+        const racing = t.mayRace();
+        var race: Race = .{ .x = x, .tcp = racing orelse undefined };
+        // Behind the lock's: its task takes the lock to say what became of it.
+        defer race.end(c.io);
         x.acquire();
         defer x.release();
         while (x.stage != .sent) {
@@ -949,22 +1047,32 @@ const Trip = struct {
             }
             if (x.stage == .connected) {
                 connected = true;
+                if (falls_back and full_at == null) full_at = exchange.after(c.io, c.options.discovery.full_ms);
             } else if (connected) {
                 // That one is gone, and another one has the time a new one has. But a tunnel has waited for the whole.
                 connected = false;
                 if (!x.tunnel) connect_by = exchange.after(c.io, t.hc.options.connect_timeout_ms);
                 fall_at = null;
                 held = false;
+                full_at = null;
             }
             if (falls_back and fall_at == null and (x.stage == .dialing or x.stage == .held)) {
                 held = x.stage == .held;
                 fall_at = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
+                if (racing != null and !race.begun) race.at = exchange.after(c.io, c.options.discovery.race_ms);
             }
             var until = t.total;
-            // While there is a connection, it is for the server to let the request in. A tunnel waits for its SETTINGS
-            // too, and those belong to the connecting.
-            if (x.stage != .connected) until = exchange.earlier(until, exchange.earlier(connect_by, fall_at)) else if (x.tunnel) until = exchange.earlier(until, connect_by);
-            if (exchange.passed(c.io, until)) {
+            // While there is a connection, it is for the server to let the request in, for as long as `full_ms` says. A
+            // tunnel waits for its SETTINGS too, and those belong to the connecting.
+            if (x.stage != .connected) {
+                until = exchange.earlier(until, exchange.earlier(connect_by, fall_at));
+            } else {
+                if (x.tunnel) until = exchange.earlier(until, connect_by);
+                until = exchange.earlier(until, full_at);
+            }
+            // TCP stands and HTTP/3 does not: as if the time to fall back had passed.
+            const lost = race.ready and x.stage != .connected;
+            if (lost or exchange.passed(c.io, until)) {
                 x.quit = true;
                 x.poke();
                 if (exchange.passed(c.io, t.total)) return error.Timeout;
@@ -972,9 +1080,31 @@ const Trip = struct {
                 if (falls_back and x.stage != .connected and !held) t.broke(x, .late);
                 return .{ .elsewhere = error.Timeout };
             }
+            // TCP is begun only while a connection is being made, or may not be: not while one stands, and not between
+            // one that went and the next, whose time begins anew above. One that was begun goes on, and counts if the
+            // connection goes.
+            if (x.stage == .dialing or x.stage == .held) if (race.at) |at| {
+                if (exchange.passed(c.io, at)) race.begin(c.io, &t.req.url, t.seen[0..t.seen_len]) else until = exchange.earlier(until, at);
+            };
             try x.park(until);
         }
         return null;
+    }
+
+    /// The client over TCP with which a new connection is raced (`Discovery.race_ms`), if this request may. Three
+    /// more cases need no word here: a `race_ms` of 0 is a clock that never runs out, one that is not below
+    /// `fallback_ms` runs out behind it, and a client without a pool is told so by `http.Client.warm`, which then
+    /// makes nothing ready.
+    fn mayRace(t: *const Trip) ?*http.Client {
+        const tcp = switch (t.c.options.mode) {
+            .discover => |tcp| tcp,
+            .http3_only => return null,
+        };
+        // A connection made ready would not be the one this request takes.
+        if (t.req.addresses.len != 0) return null;
+        // Nothing may run beside the caller's thread.
+        if (t.hc.options.inline_blocking or tcp.options.inline_blocking) return null;
+        return tcp;
     }
 
     fn broke(t: *Trip, x: *Exchange, why: alt_svc.Why) void {
@@ -994,6 +1124,13 @@ const Trip = struct {
             out[0] = a;
             return 1;
         } else |_| {}
+        const n = try t.lookupName(host, port, out, until);
+        // The origin's own name: over TCP it is there too.
+        if (std.ascii.eqlIgnoreCase(host, t.req.url.host)) t.keep(out[0..n]);
+        return n;
+    }
+
+    fn lookupName(t: *Trip, host: []const u8, port: u16, out: *[exchange.max_addresses]exchange.Address, until: ?Io.Timestamp) Error!u8 {
         const name = if (t.by_dns)
             addresses.nameOfDns(host) orelse return error.UnknownHostName
         else

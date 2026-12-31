@@ -822,6 +822,19 @@ test "a server that takes connections and no requests is given up" {
     try testing.expectEqual(3, p.h3.stats().connections_opened);
 }
 
+test "without a way over TCP a request that waits for a stream has the whole of its time, whatever full_ms says" {
+    var o = ch.plain;
+    o.discovery.full_ms = 100;
+    var p: Pair = undefined;
+    try p.init(ok, o, .{ .connect_timeout_ms = 0, .total_timeout_ms = 600 });
+    defer p.deinit();
+    p.script.config.streams.max_streams_bidi = 0;
+    const from = std.Io.Clock.awake.now(io);
+    try testing.expectError(error.Timeout, p.http.request(.get, p.url(), .{}));
+    try testing.expect(from.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= 600);
+    try testing.expectEqual(1, p.h3.stats().connections_opened);
+}
+
 test "however a connection ends that took nothing, who waits behind it is served by the next one, or told after three" {
     const Way = struct { ending: Script.Ending, idle_ms: u32 = 30_000, silence_ms: u32 = 30_000 };
     for ([_]Way{

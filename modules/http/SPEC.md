@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-31 (3071/3442, 371 eq) · src 128e0bf96be09862
+**Audit:** review 2026-12-25 · mutation 2026-12-31 (3091/3463, 372 eq) · src 51092b9bc00259f1
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -1048,6 +1048,7 @@ under *Anchoring*.
 - **Source re-pin 2026-12-16 (`433ac8ad507254e4` → `ff2eefe9cd8c6000`):** type annotation only, `const …: usize = @min(…)` on `subtagCount` `dashes` in `conneg.zig` (one-time `@min/@max` narrowing audit, owner 2026-12-16: the result was a narrow integer, the arithmetic after it stayed in range; no behaviour change, no new mutant).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it; the grade line names what still caps it.
+- **Delta mutation 2026-12-31 of the client's address hint and of a connection made ahead** (`RequestOptions.address_hint`, `Client.warm`, the connect to all hinted addresses at once and its twin for a client that blocks), ReleaseSafe, schemata, the tests of addresses, of the hint and of `warm` for each: 21 mutants, 20 killed, 1 unobservable (the close of a connection whose task is canceled between the end of its connect and its put into the queue, which has room for every result), 0 open. The first run left 3 survivors, 2 of them gaps in the tests: `warm` through an HTTPS proxy was never asked with a hint, and an `inline_blocking` client with a hint was not seen to try its addresses one after another. Both are tested now.
 - **Delta mutation 2026-12-31 of the client's trust anchors** (`Client.TlsOptions.anchors` and `system_roots`: the check of the options, the load of the system's roots and the roots a handshake is given), ReleaseSafe, schemata, the client's TLS tests for each: 4 mutants, 4 killed, 0 open.
 - **Delta mutation 2026-12-31** (`mux.Gate.deadlineIn` and `Gate.waitUntil`), ReleaseSafe, schemata, the tests of `mux` for each: 11 mutants, 11 killed, 0 open. The first run left 3 survivors, all on the path that parks on a futex and all gaps in the test: the look at a session that is gone before parking (the call still said `Closed`, a minute late), the same look after the wake (the next call would have said it), and the park itself left out (a loop of empty returns until the deadline). The test now ends the session while the caller is parked, bounds the call for a session already gone, and counts the returns of a wait of 30 ms.
 - **Delta mutation 2026-12-30, second** (`mux.Gate.held` and the assertion of it in `dropJob`), ReleaseSafe, schemata, the whole suite for each: 4 mutants, 3 killed (each answer of `held` turned over: the sequential path, a gate with an `Io`, one without; all by the assertion, in the tests that drop a job), 1 equivalent (the assertion left out: it states what every caller has to hold and changes nothing for one that does; `http3`'s mutant of a lock left out is what it stops), 0 open.
@@ -1318,6 +1319,34 @@ What differs from those, and why:
   proxy choice is the origin's, and no other origin gets the list.
 - **Round tripper:** `takes_addresses` is off by default, because a transport written before the field would drop the pin.
 - Not covered: `connectH2c` / `connectH2Over` (the caller names the host, or brings the transport).
+
+## A hint of the addresses, and a connection made ahead (2026-12-31)
+
+`RequestOptions.address_hint` and `Client.warm`, for a caller with two ways to an origin (`http3.Client`: HTTP/3, and
+this client for TCP) that has looked the name up for one of them and wants the other ready beside it.
+
+- **A hint is not a pin.** `Where` carries both through the dial path (`pin`, `hint`); the pool is asked with the pin
+  alone, so a hinted request takes any connection of the origin and the one it makes has no `Conn.peer`. That is the
+  reason it is a field of its own: `addresses` for the purpose would make a connection that serves no later request
+  without the same list.
+- **Used only where a connection is made**, in `dialPlain` and `dialTls`, in place of `connectStream`'s lookup:
+  `connectHinted`, under the same `connect_timeout_ms`. More than one address: all at once, the first that answers is
+  taken and the others are closed (`std.Io.Group` and a queue with room for every result), which is what std's
+  `HostName.connect` does with a lookup's result; `addresses` are tried in order, because their order is the caller's
+  word. With `inline_blocking`, one after another on the caller's thread.
+- **Ignored, not refused,** beside `addresses`, with a proxy for the URL (the proxy resolves), with a round tripper, and
+  after a redirect to another origin: a caller that passes a hint for every request need not know which of them can use
+  it. A redirect to the same origin keeps it.
+- **Trust:** the hint decides where the TCP connection goes and nothing else; over TLS the certificate is checked
+  against the URL's host as always. A caller that passes addresses it did not look up for that name has what a lying
+  resolver would give it.
+- **`warm`** runs `acquireConn` as a request does (pool, `max_conns_per_host` and its wait, HTTP/2 sharing, the proxy)
+  and gives the connection straight back: an HTTP/1.1 one is released to the pool, an HTTP/2 exchange on which nothing
+  was sent is retired and its connection stays shared. It is bounded by `connect_timeout_ms` for the connect and by
+  `total_timeout_ms` for a slot; canceled, it ends with `error.Canceled` and leaves neither a connection nor a taken
+  slot. Nothing holds the connection for the caller: another request may take it first.
+- Tests: `src/addresses_test.zig` ("address_hint: …", "warm: …"), and in `src/Client.zig` an address that never answers
+  beside one that does, and `warm` canceled while its connect waits.
 
 ## The seam for multiplexed protocols (`mux.zig`)
 

@@ -68,6 +68,19 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   again over TCP, unless the server says 421 (below). One that went early (0-RTT) counts as sent when the handshake is
   done: until then it falls back like any other, and may then arrive twice. While `connections` allows no new one, a
   request falls back in the same time, and the origin keeps its HTTP/3.
+- **TCP beside HTTP/3.** A new connection of HTTP/3 is alone for `discovery.race_ms` (100). Then a connection over TCP is
+  made ready beside it (`http.Client.warm` of `tcp`, on a task), and the request goes over whichever stands first: where UDP
+  is blocked that is TCP, about 200 ms sooner than `fallback_ms` alone would have it there, and from then on as after a
+  fallback. When HTTP/3 stands first, what TCP had begun is given up; a connection over TCP that was ready by then stays in
+  the pool of `tcp`. So a server whose HTTP/3 handshake takes longer than 100 ms sees the start of a TCP connection that
+  is not used. `race_ms = 0` (or no less than `fallback_ms`) turns it off; it is off for a request with
+  `RequestOptions.addresses`, with `inline_blocking` in either `http.Client`, and when `tcp` has no pool.
+- **A connection with no stream left.** A request behind a connection whose streams are all in use (long answers,
+  tunnels) waits `discovery.full_ms` (1 s) for one and then goes over TCP; the origin keeps its HTTP/3, and the next
+  request tries the connection again. `full_ms = 0`: it waits as long as the request may take. With `http3_only` it waits.
+- **The addresses are looked up once.** What HTTP/3 looked up for the origin's own name, or the question to the DNS beside
+  its HTTPS record, is handed to `tcp` when a request goes there (`RequestOptions.address_hint`: no pin, only a lookup
+  saved). Not those of an alternative under another name.
 - **What is repeated.** Only a request of which the server says that it did not begin with it (once, if the body is in
   memory), an early one that it wants after the handshake (425), and one that an alternative refuses to answer for (421).
   When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
@@ -133,8 +146,9 @@ try h3.init(gpa, io, .{
 ```
 
 - **What it costs.** The first request to an origin waits for the record while its addresses are looked up, and then for a
-  fifth of that time more, at least 5 ms and at most 50 (`wait_ms`). So an answer that never comes, or says that there is no HTTP/3, costs that request at most 50 ms
-  and a second lookup of the addresses, which TCP makes for itself; and never more than `fallback_ms` in all. With `wait_ms = 0` it waits for the addresses
+  fifth of that time more, at least 5 ms and at most 50 (`wait_ms`). So an answer that never comes, or says that there is no HTTP/3, costs that request at most 50 ms,
+  and never more than `fallback_ms` in all. The addresses that were looked up beside the record are where TCP goes, without a second lookup; when the record is there
+  first, the request waits for them as it would have waited for the record (at most `wait_ms`), and after that TCP looks them up for itself. With `wait_ms = 0` it waits for the addresses
   alone. Later requests do not wait: what the DNS said is remembered, "nothing" too, and asked for anew on the side.
 - **An answer is not trusted.** The server it names has to show the certificate of the origin, and `redirect_filter` of the
   request is asked about it. What a forged one can do: SPEC.md, "Discovery by DNS".
