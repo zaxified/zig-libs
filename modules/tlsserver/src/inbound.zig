@@ -356,10 +356,13 @@ pub const Inbound = struct {
             }
         }
         const o = self.rx.open(rec) catch |err| return switch (err) {
-            error.BadRecordMac => if (self.skip_early >= h.length and self.joiner.isEmpty()) {
+            // An empty record costs one octet here too: with no budget left
+            // (`0 >= 0`) it was skipped for ever, RFC 8446 section 5.2 wants
+            // bad_record_mac for a record that does not open.
+            error.BadRecordMac => if (self.skip_early >= @max(h.length, 1) and self.joiner.isEmpty()) {
                 // An early-data record under the key the client used for
                 // 0-RTT: skip it (`open` left the sequence number alone).
-                self.skip_early -= h.length;
+                self.skip_early -= @max(h.length, 1);
                 return null;
             } else error.BadRecordMac,
             error.RecordOverflow => error.RecordOverflow,
@@ -765,6 +768,34 @@ test "rejected early data: records that fail to open are skipped within the budg
     var in3: Inbound = .init(&joiner_storage);
     try in3.installRx(.aes_128_gcm_sha256, &hs_secret);
     try testing.expectError(error.BadRecordMac, in3.next(s.bytes()));
+}
+
+test "protected: a record with no octets at all is bad_record_mac, and costs an octet of the early-data budget" {
+    const secret: [32]u8 = @splat(0x23);
+    // After the handshake (no budget left): not skipped. It was, for ever and
+    // for free: a peer kept a connection busy with five octets at a time.
+    var in: Inbound = .init(&joiner_storage);
+    try in.installRx(.aes_128_gcm_sha256, &secret);
+    in.app_data_ok = true;
+    var s: Stream = .{};
+    s.plain(.application_data, "");
+    try testing.expectError(error.BadRecordMac, in.next(s.bytes()));
+
+    // Inside the budget an empty record is skipped as any record that does
+    // not open, for one octet: two of them use up a budget of two.
+    var in2: Inbound = .init(&joiner_storage);
+    try in2.installRx(.aes_128_gcm_sha256, &secret);
+    in2.skip_early = 2;
+    s = .{};
+    s.plain(.application_data, "");
+    s.plain(.application_data, "");
+    const r = try in2.next(s.bytes());
+    try testing.expect(r.event == .need_more);
+    try testing.expectEqual(s.len, r.consumed);
+    try testing.expectEqual(@as(usize, 0), in2.skip_early);
+    s = .{};
+    s.plain(.application_data, "");
+    try testing.expectError(error.BadRecordMac, in2.next(s.bytes()));
 }
 
 test "after a HelloRetryRequest: plaintext early data is skipped within the budget, before any key" {
