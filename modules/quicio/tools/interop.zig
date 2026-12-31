@@ -9,7 +9,8 @@
 //!     zig build interop-quicio -- [case… | -list]
 //!
 //! Every case compares each file octet for octet and says what else it must have met. Exit 1 if one
-//! does not. With `-endpoint` it is the endpoint of the QUIC interop runner: `tools/runner/`.
+//! does not. With `-endpoint` it is the endpoint of the QUIC interop runner: `tools/runner/`. With
+//! `-link` it fetches files over links with a rate, a delay and loss: `tools/link.zig`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,6 +23,7 @@ const tlsclient = @import("tlsclient");
 const hq = @import("hq.zig");
 const Relay = @import("relay.zig").Relay;
 const runner = @import("runner.zig");
+const link = @import("link.zig");
 
 const dir = ".zig-cache/interop-quicio";
 const go_peer = dir ++ "/hqgo";
@@ -98,15 +100,7 @@ fn nameOf(c: *const Case, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{t}-{s}-{s}", .{ c.peer, if (c.ours == .server) "our-server" else "our-client", c.what }) catch unreachable;
 }
 
-/// The octets of a file, from its name.
-fn content(arena: Allocator, name: []const u8) ![]u8 {
-    const cut = std.mem.findScalar(u8, name, '-') orelse name.len;
-    const size = try std.fmt.parseInt(usize, name[0..cut], 10);
-    const k: usize = if (cut == name.len) 0 else try std.fmt.parseInt(usize, name[cut + 1 ..], 10);
-    const b = try arena.alloc(u8, size);
-    for (b, 0..) |*x, i| x.* = @truncate((i +% k) *% 31 +% (i >> 8) *% 7);
-    return b;
-}
+const content = hq.content;
 
 const Lab = struct {
     io: Io,
@@ -415,6 +409,8 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len > 1 and std.mem.eql(u8, args[1], "-endpoint")) return runner.main(init);
+    // The two ends of a link: the certificate is the one their `-link` has made.
+    if (args.len > 1 and std.mem.startsWith(u8, args[1], "-link-")) return link.main(init, dir, args);
     var buf: [128]u8 = undefined;
     if (args.len > 1 and std.mem.eql(u8, args[1], "-list")) {
         for (cases) |*c| std.debug.print("{s}\n", .{nameOf(c, &buf)});
@@ -430,6 +426,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("openssl made no certificate: {s}\n", .{made.stderr});
         return 1;
     }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "-link")) return link.main(init, dir, args);
     Lab.container = try arena.print("zl-quicio-{d}", .{std.os.linux.getpid()});
     var failed: usize = 0;
     var ran: usize = 0;

@@ -42,7 +42,7 @@ fn atOpen(w: *Worker, a: *const Address) bool {
 fn inUse(w: *Worker, p: anytype) bool {
     const label = p.socket.address();
     for (w.entries) |slot| if (slot) |e| {
-        const local = w.e.get(e.h).?.path.local;
+        const local = world.live(w, e.h).path.local;
         if ((e.client and e.home.eql(&label)) or (if (p.wildcard) label.getPort() == local.getPort() else label.eql(&local))) return true;
     };
     return false;
@@ -54,7 +54,7 @@ pub fn whole(x: *World) !void {
     var live: u32 = 0;
     for (w.entries) |slot| if (slot) |e| {
         live += 1;
-        const c = w.e.get(e.h).?;
+        const c = world.live(w, e.h);
         if (!e.done and !c.isOver() and !atOpen(w, &c.path.local)) return error.NoSocket;
     };
     // It is there for somebody.
@@ -114,7 +114,7 @@ fn walk(seed: u64) !void {
                     n += 1;
                 },
                 7 => for (w.entries) |slot| if (slot) |e| {
-                    if (e.client and r.boolean()) w.e.get(e.h).?.peer_no_migration = r.boolean();
+                    if (e.client and r.boolean()) world.live(w, e.h).peer_no_migration = r.boolean();
                 },
                 8 => if (w.prior != null and r.uintLessThan(u8, 3) == 0) {
                     const s = if (takes) &w.socket else &w.prior.?.socket;

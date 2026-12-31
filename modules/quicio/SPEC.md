@@ -6,7 +6,7 @@
 
 **Scope:** parity — quic-go v0.67.0 `Transport` (surveyed 2026-12-26; serve and dial, the caller's socket, other protocols on the port, several threads and an outer event loop; a client's change of address)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (689/730, 41 eq) · src b3693de328f0afa7
+**Audit:** review 2026-12-28 · mutation 2026-12-30 (689/730, 41 eq) · src 6109d251b235d038
 
 **Hardening:** fuzz 2026-12-26 (QUICIO_FUZZ: the one place that reads a datagram, `isNonQuic`, against RFC 9443's table, 200,000 seeds; what is QUIC goes to `quic` as it came; 2026-12-28, ReleaseSafe: that again, `QUICIO_OPTIONS_FUZZ` 8,000 seeds and `QUICIO_CALLS_FUZZ` 3,000 seeds clean) · ct n/a — keys are drawn here and used in `quic` · panic 2026-12-26 (every public entry point of `Group`, `Worker` and `Link`: what a peer brings is dropped or counted; a configuration or a socket is an error, and is checked before it is allocated by; a call after a worker left is total; a worker number out of range or driven twice is a checked `@panic`; `unreachable` only for errors of `adopt` in `init`, which has no sockets; contracts not checked: `deinit` and `wait` from a worker's thread, one task posted twice; 2026-12-28, `sweep_test.zig`: any options and sockets of a caller to `init` and `initSockets`, calls in any order between the turns and from the App's hooks, `move`, `connect`, `sendNonQuic`, ceiling, shares and address check, datagrams of any shape and hand-over between two workers: no panic, every worker leaves)
 
@@ -430,6 +430,39 @@ stream, datagrams of 1200 octets, AES-128-GCM. The CPU is that of the server's t
   one container on the same shielded cores. Server CPU 1.06 to 1.29 s against 2.44 to 2.49 s; time 2.3 to 2.7 s against
   2.6 s, where the client is what limits both. An example server, not a library at its best.
 
+### Over a link
+
+`zig build interop-quicio -Doptimize=ReleaseFast -- -link` (`tools/link.zig`), 2026-12-31, kernel 7.3: one file over a
+link that netem makes between three network namespaces, sender, router and receiver, without root. The link has a rate,
+a delay each way, a queue in packets and, in one of them, loss; segmentation is off at the ends, so the queue sees
+packets as a wire has them. Seconds from the start of the client's program to its end, with the handshake; each figure
+one transfer, the range over our receiver and quic-go's (v0.60.0, whose default is Reno with a backoff of 0.7 and a
+first window of 32 packets). Not run in CI: it wants `unshare`, `nsenter`, `ip`, `tc` with netem, and `ethtool`.
+
+| Link | file | our CUBIC | our BBR | quic-go |
+|---|---|---|---|---|
+| 10 Mbit/s, 20 ms each way, a queue of 100 | 5 MB | 4.41 to 4.43 | 4.42 to 4.44 | 4.35 to 4.38 |
+| the same, a queue of 30 | 5 MB | 4.46 to 4.48 | 4.46 to 4.49 | 4.41 to 4.46 |
+| the same, the delay 20 ± 5 ms | 5 MB | 4.42 | 4.42 to 4.43 | 4.37 to 4.39 |
+| 10 Mbit/s, 150 ms each way, a queue of 400 | 4 MB | 5.57 to 5.73 | 5.48 to 6.12 | 5.00 to 5.27 |
+| 1 Mbit/s, 50 ms each way, a queue of 30 | 600 kB | 5.42 to 5.45 | 5.41 to 5.45 | 5.42 to 5.45 |
+| 100 Mbit/s, 5 ms each way, a queue of 200 | 40 MB | 3.49 to 3.50 | 3.49 to 3.50 | 3.47 to 3.49 |
+| 10 Mbit/s, 20 ms each way, 1 % lost each way (two transfers a pair) | 3 MB | 5.07 to 6.82 | 2.80 to 3.26 | 4.21 to 5.42 |
+
+- **Where the link is the limit all three take 88 to 92 % of it**, the rest being the handshake and slow start, and
+  our senders fill their datagrams (1,416 to 1,451 octets on average over all seven).
+- **At 300 ms of round trip quic-go is half a second ahead.** It begins with 32 packets, we with the 10 of RFC 9002
+  §7.2: 1.7 doublings, 0.5 s there (reckoned; our first window is no option).
+- **With random loss our CUBIC is slower than quic-go's Reno, and our BBR twice as fast as either.** quic-go backs off
+  to 0.7 and grows by a packet a round trip, which over random loss gives 1.37 times what Reno with a backoff of a
+  half gets, and CUBIC's rule for such a link is that Reno (RFC 9438 §4.3); measured 1.31 times, from four transfers
+  each.
+- **What the links found**, both fixed in `quic` the same day: a stream held 256 KiB whatever the window was (the
+  fourth row took 6.6 to 6.7 s, the sixth 37,600 packets instead of 28,300), and a batch of full datagrams dropped by
+  the full queue was taken for a path that carries less (the sixth row, 5 of 43 downloads with CUBIC to our
+  receiver went on with 1200 octets; none of 30 after).
+- `LINK_PAIR=cubic:ours` runs one pair only; a link's name may be given many times.
+
 ## Threat model
 
 Peers control what arrives and when. What they can cost: a turn, a place in a ring, a trial, each with a bound above.
@@ -477,6 +510,9 @@ a system call, and eight of them a call a look at the places for connections.
   so it cannot follow a fourth). Not covered: ChaCha20 with a quic-go server (Go gives its user no choice), the change of
   version inside a handshake (RFC 9368, not in `quic`), a client that moves to another address by itself (`move`; only over
   loopback against our own server).
+- **Links with a rate, a delay, a queue and loss** (`zig build interop-quicio -- -link`, `tools/link.zig`; last run
+  2026-12-31, by hand): 48 transfers over seven links, our server with CUBIC and with BBR and quic-go's as senders,
+  our client and quic-go's as receivers, each file compared. The figures and what they found: "Over a link".
 - **The QUIC interop runner**: `tools/runner/` builds an endpoint for it, whose program ran as both ends in one
   container. The runner itself, with its simulator, has not been run: it wants `docker compose` and `NET_ADMIN`.
 
@@ -569,6 +605,11 @@ the network is down (the same arm as want of memory).
 module's suite does not read them; `http3`'s test that sends junk from one address to a running server does, and
 its binary ran them.
 
+**Source re-pin 2026-12-31 (no run, `b3693de328f0afa7` → `6109d251b235d038`):** tests only. `test_world.zig` and
+`walk_test.zig` say where a job has no entry or an entry no connection (`@panic` in place of `.?`, which is undefined
+in ReleaseFast), and `World.carries` asks for its connection by the handle in each round. No code of the module
+changed, so no mutant was run.
+
 ## Anchoring
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -579,6 +620,18 @@ its binary ran them.
 
 ## Backlog / deferred
 
+- **`walk_test` "a walk of random moves …" ended with SIGSEGV once** (2026-12-31), in the ReleaseFast lane of the full
+  CI on x86-64 (`-Dcpu=x86_64_v3+aes+pclmul+adx`, in the network namespace of `scripts/lib/netns-run`, beside the
+  tests of seven other modules; the runner's seed 0x79c7dd8e, the walks' seeds 0 to 7 as always). No trace: a
+  ReleaseFast test binary has no handler for the signal. Not reproduced here: the same test built the same way ran
+  285 times under gdb without a failure, 45 of them alone and 240 as eight loops at once. The walk's moves are
+  seeded, their timing is the machine's (real sockets, `sleep` of 200 µs between turns), so the CI's two slow cores
+  may reach an order that eight fast ones do not. Read, without a finding: the test's own `.?` on
+  `Endpoint.get` and on `entries[slot]` (undefined in ReleaseFast if a connection is gone while its job says
+  `settled`), and `World.carries`, which kept a `*Connection` over rounds in which it can end. Those say so in every
+  mode now (`@panic` with a sentence; `carries` asks by the handle each round), so the next time names the place if
+  it is one of them. Wanted: the walk in ReleaseSafe with many seeds under load, and a test runner that prints a
+  trace for SIGSEGV in every mode. Size: M.
 - **After a `move` that failed** (2026-12-29): new connections of the client still begin on the newest socket, though
   nothing was proved there, until the next `move`. To consider: go back to the socket that was proved. Size: S.
 - **Admission under overload** (2026-12-29, an idea, not measured): a worker that is short of CPU takes no new client while

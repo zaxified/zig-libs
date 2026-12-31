@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **NO CONSUMER-VISIBLE CHANGE:** `tools/link.zig`, files over links that have a rate, a delay, a
+  queue and loss (`zig build interop-quicio -- -link [link…]`): three network namespaces and netem for each transfer,
+  without root, ours with CUBIC and with BBR and quic-go as senders, ours and quic-go as receivers. Seven links; what
+  they showed is in `quic`'s changelog of the same day (what one stream holds, and a burst of loss taken for a
+  narrow path) and in SPEC, "Over a link". `tools/hqgo` takes `-any` for a server address that is not loopback.
+
 - **2026-12-30** — **ADDED**: `Stats.unsaid` and `Stats.unsaid_address`, copied from the endpoint as the other figures
   of it are: answers without a connection that the rates left out, and those among them that were one host's share
   (`quic.endpoint.Config.answers_per_address`, new the same day and on by default: a quarter of `answers_per_second`).

@@ -753,9 +753,11 @@ test "endpoint: what a connection costs its endpoint, and how often the allocato
         \\idle: {d} octets at the server, {d} at the client, and {d} of tables
         \\
     , .{ shake[0], shake[1], moved[0], packets[0], moved[1], packets[1], live[0], live[1], table });
-    // No packet asks for memory once the pool has it: only the queues grow, by doubling.
+    // No packet asks for memory once the pool has it: only the queues grow, by doubling. The sender holds two congestion
+    // windows of the megabyte, more than the 128 KiB the pool keeps free, and chunks above those come from the allocator
+    // and go back to it.
     try testing.expect(shake[0] <= 40 and shake[1] <= 40);
-    try testing.expect(moved[0] * 4 <= packets[0] and moved[1] * 4 <= packets[1]);
+    try testing.expect(moved[0] * 2 <= packets[0] and moved[1] * 4 <= packets[1]);
     try testing.expect(table <= 250);
 }
 
