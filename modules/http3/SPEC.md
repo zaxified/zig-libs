@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-30 (1863/1968, 105 eq) · src 4fa7febe69849453
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1931/2039, 108 eq) · src 45c5f94c84f31e50
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1316,6 +1316,21 @@ over a kernel's QUIC sockets has to answer these.
   comes one callback later (two places), the second look of `Own.load` without a writer in between, the wipe of a stack
   copy. Lines of the change without a mutant: the mapping of errors, defaults, field declarations, comptime constants.
   Not in this run: `http`'s `mux.zig` (the fields scanned once), which is that module's.
+- **Mutation 2026-12-31, delta of the datagram work (71 mutants: the wait ahead of a head in `session`, the options'
+  way into it, the waits with a time, the word a waiting sender leaves and the listener in `server`,
+  `client_exchange` and `client_pool`, the handle in `datagram`),** ReleaseSafe, schemata, the tests of datagrams, of
+  the pool, of the exchange and `session_edge_test` for each: 68 killed (10 of them by time limit), 2 equivalent, 1
+  unobservable, 0 open. The first run left 8 survivors, 5 of them gaps in the tests: a datagram ahead of the *second*
+  request of a connection was only ever seen to expire, so the stream it was found by and told for could be any (a
+  new test of two requests); `ahead` and `ahead_wait_ms` reached the session untested until the list of mutants was
+  written (a new test at the server, by what a request holds when its head is read), and one too long for a request's
+  queue could push out one that fits (a new case of it); the word a sender leaves for the owner was never looked at
+  (three looks in the test of a send that waits). Equivalent: a datagram that ends its request stays in the list for
+  one more look, which drops it; `.none` for `.again` after such an end, which the first look of a call treats alike
+  (only the order of a datagram of another request and this one's `.failed` differs). Unobservable: the wipe of a
+  kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
+  runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
+  of the same day.
 - **Source re-pin 2026-12-29 (no run, `a291e9b2dfde6576` → `c09bee7c7304ffe2`):** tests only: a shorter idle timeout in one Debug case that waits it out.
 - **Source re-pin 2026-12-29 (no run, `9f35ca9ba99668d2` → `a291e9b2dfde6576`):** tests only: ceilings for connections without AES of the CPU, a steady allocator, a sweep skipped without TLS.
 - **Source re-pin 2026-12-28 (no run, `886266f8362f20c9` → `9f35ca9ba99668d2`):** tests only, two of the memory ceiling on a loaded machine.
