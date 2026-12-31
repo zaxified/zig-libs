@@ -932,6 +932,13 @@ test "ACK_FREQUENCY: after a silence of ours longer than the round trip and the 
     _ = late.r.packetReceived(late.now + 10_000 * ms, .application, 0, true, .not_ect);
     try testing.expect(late.r.ackDue(.application));
 
+    // A clock that begins at 0 changes nothing: a frame that comes then has come.
+    var zero: Subject = .plain(testing.allocator);
+    defer zero.deinit();
+    zero.r.ackFrequency(0, 10, 25 * ms, 3);
+    _ = zero.r.packetReceived(10_000 * ms, .application, 0, true, .not_ect);
+    try testing.expect(zero.r.ackDue(.application));
+
     // A peer that asked nothing is acknowledged as RFC 9000 says, after any silence.
     var plain: Subject = .plain(testing.allocator);
     defer plain.deinit();
