@@ -889,6 +889,13 @@ pub const Bbr = struct {
         const m = b.model orelse return null;
         return if (m.pacing_rate == 0) null else m.pacing_rate;
     }
+
+    /// What may leave at once at that rate: a millisecond of it, two datagrams at least and 64 KiB
+    /// at most. Null with `pacingRate`.
+    pub fn sendQuantum(b: *const Bbr) ?u64 {
+        const m = b.model orelse return null;
+        return if (m.pacing_rate == 0) null else m.send_quantum;
+    }
 };
 
 test "the model is what a BBR path costs beside its packets" {
