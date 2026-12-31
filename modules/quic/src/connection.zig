@@ -148,10 +148,18 @@ pub const Config = struct {
         /// acknowledges; RFC 9000 has it acknowledge every second one. 0, the default, and 1: it is asked
         /// nothing. Else it is asked for a sixteenth of what the congestion window holds, up to this number, as
         /// the window moves, and to acknowledge a gap only when a packet is as far behind as loss detection here
-        /// waits for; its delay stays what it said at the handshake. While the window holds under 32 packets
-        /// nothing is asked, or what RFC 9000 does is asked back. Probes carry IMMEDIATE_ACK from the first
-        /// frame on.
+        /// waits for; its delay stays what it said at the handshake unless `ask_delay` is set. While the window
+        /// holds under 32 packets nothing is asked, or what RFC 9000 does is asked back. Probes carry
+        /// IMMEDIATE_ACK from the first frame on.
         ask_packets: u16 = 0,
+        /// A peer that takes ACK_FREQUENCY is asked to let an acknowledgement wait no longer than a quarter of
+        /// the smoothed round trip, never less than its `min_ack_delay` and never more than the `max_ack_delay`
+        /// it said: on a path shorter than four of those it acknowledges the end of a flight sooner, and the
+        /// probe timeout here, which counts with its delay, is shorter by as much. Asked once a round trip is
+        /// measured, and again when the delay to ask has moved by half. Until the peer has acknowledged such a
+        /// frame the probe timeout counts with the longest delay it may still use (§7 of the draft). False, the
+        /// default: its delay stays what it said at the handshake.
+        ask_delay: bool = false,
     };
 
     /// DATAGRAM frames. Sending needs only that the peer takes them; receiving needs
@@ -573,6 +581,10 @@ pub const Connection = struct {
     own_live: u32 = 0,
     handshake_done_owed: bool = false,
     ping_owed: bool = false,
+    /// Client: it has moved to another address by its own will, and the server takes IMMEDIATE_ACK. The next
+    /// packet that asks for an acknowledgement says it, so that the first one from there does not wait
+    /// (draft-ietf-quic-ack-frequency-14 §8.4).
+    immediate_owed: bool = false,
     /// `keepAlive`.
     kept_alive: bool = false,
     /// Client: for our Initials. Server: for a NEW_TOKEN frame.

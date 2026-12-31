@@ -234,6 +234,17 @@ the receiver sent 42 % of the datagrams in the same time where the queue of the 
 half is on by default: what a peer asks of us is done, within `config.ack_frequency.min_ack_delay_us` (`null`: we do
 not say that we know the extension).
 
+```zig
+config.ack_frequency.ask_delay = true; // false, the default: the peer waits as long as it said at the handshake
+```
+
+A peer lets the acknowledgement of a packet that nothing follows wait up to its `max_ack_delay`, 25 ms as a rule,
+and the timer that sends a lost end of an answer again counts with that. On a path of a few milliseconds that is
+many round trips. With `ask_delay` the peer is asked to wait a quarter of the smoothed round trip instead, within
+what it said it can do; the timer follows once the peer has the frame. On the test bench the lost last packet of an
+answer came again after 22 ms instead of 50 (SPEC, *How often packets are acknowledged*). It costs the peer an
+acknowledgement of its own for packets that come a few milliseconds apart; no real network was measured.
+
 ## qlog
 
 ```zig

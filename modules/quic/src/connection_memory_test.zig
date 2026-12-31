@@ -38,9 +38,10 @@ const Budget = if (soft_aes and @sizeOf(usize) == 8)
 else if (soft_aes)
     struct { idle: usize = 17 * 1024, half_open: usize = 68 * 1024 }
 else
-    // 8 KiB and 512 octets: the 192 that recognising a spurious loss took (2026-12-29) did not fit under 8 KiB,
-    // nor the bits for the last numbers given up (2026-12-30) under 256 more.
-    struct { idle: usize = 8 * 1024 + 512, half_open: usize = 36 * 1024 };
+    // 8 KiB and 576 octets: the 192 that recognising a spurious loss took (2026-12-29) did not fit under 8 KiB,
+    // nor the bits for the last numbers given up (2026-12-30) under 256 more, which left 5 octets; the 16 for the
+    // delay asked of a peer and for the silence that ends a peer's wait (2026-12-31) took 64 more.
+    struct { idle: usize = 8 * 1024 + 576, half_open: usize = 36 * 1024 };
 
 test "conn: memory of an idle connection, and of a server in the middle of a handshake" {
     const budget: Budget = .{};

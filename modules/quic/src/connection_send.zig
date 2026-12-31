@@ -300,19 +300,24 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     // A peer that was asked to acknowledge less often would let a probe wait as well: it is told not to
     // (draft-ietf-quic-ack-frequency-14 §5). IMMEDIATE_ACK asks for an ACK and moves a server, as PING does.
     const at_once = level == .application and c.ack_ask.asked();
+    // So is the first packet that asks for an ACK from where a client has moved to, whether or not anything was
+    // asked before (§8.4): the round trip of the new path is measured by its acknowledgement.
+    const moved = level == .application and c.immediate_owed;
     if (here or (ping and !o.eliciting)) {
-        payload[o.payload] = if (at_once) immediate_ack else @intCast(comptime frame.Kind.wireType(.ping));
+        payload[o.payload] = if (at_once or moved) immediate_ack else @intCast(comptime frame.Kind.wireType(.ping));
         o.payload += 1;
         o.eliciting = true;
         if (at_once) ack_frequency.told(c);
-    } else if (at_once and o.eliciting) {
+        c.immediate_owed = false;
+    } else if ((at_once or moved) and o.eliciting) {
         // So does the last packet of what there was to send (§8.1.1), if RFC 9000 would have had an ACK by now.
         const fits = o.payload < payload.len;
-        const last = ack_frequency.atFlightEnd(c, fits and !hasData(c, level));
-        if (last or (probe and fits)) {
+        const last = at_once and ack_frequency.atFlightEnd(c, fits and !hasData(c, level));
+        if (last or ((probe or moved) and fits)) {
             payload[o.payload] = immediate_ack;
             o.payload += 1;
             ack_frequency.told(c);
+            c.immediate_owed = false;
         }
     }
     if (o.eliciting) c.ping_owed = false;

@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED:** `Config.ack_frequency.ask_delay` (false by default): a peer that takes ACK_FREQUENCY
+  (draft-ietf-quic-ack-frequency-14) is asked to let an acknowledgement wait a quarter of the smoothed round trip,
+  never less than its `min_ack_delay` nor more than the `max_ack_delay` it said, and again when that moved by half.
+  The probe timeout counts with the longest delay the peer may still use (§7 of the draft): the longer of the
+  delay before and the one asked from the moment a frame leaves, the newest frame's once it is acknowledged. On
+  the bench the lost last packet of an answer came again after 22.0 ms instead of 49.6. **CHANGED** for a peer that
+  has sent an ACK_FREQUENCY frame: an ack-eliciting packet that comes when no ACK frame of ours was written for
+  longer than the smoothed round trip, or than the delay it asked for where that is longer, is acknowledged at
+  once (§6.1); a peer that sent none is acknowledged as before. A client that moves to another address says
+  IMMEDIATE_ACK in the first packet from there that asks for an acknowledgement, to a server that sent
+  `min_ack_delay` (§8.4), and an end that asked for anything asks again when the path in use is proved. `Recovery`:
+  `ackFrequency` takes the time as its second argument, and `setPeerAckDelay(ns)` is new. An idle connection holds
+  16 octets more (8,715 at a client; the bound a test holds is 8,768).
 - **2026-12-31** — **ADDED:** `UsedTokens.adopt(buckets, id)` takes up a table of used address tokens as it is,
   under the ID its tokens carry, where `init` empties one and draws a new ID: for a table that outlives the process
   (a file mapped into every server process of a host), so that a token given before a restart proves its client's

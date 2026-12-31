@@ -194,7 +194,7 @@ const World = struct {
                 const p = e.r.path();
                 const a = ack_frequency.wanted(w.s.ask_packets, p.congestion.window(), mss, p.reorder);
                 const peer = &f.ends[1].r;
-                peer.ackFrequency(a.packets, peer.received.max_delay, a.reordering);
+                peer.ackFrequency(now, a.packets, peer.received.max_delay, a.reordering);
             }
             while (true) {
                 if (f.fixed_window) |n| {

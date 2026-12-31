@@ -867,6 +867,90 @@ test "an ACK of ours that arrived shortens the next ones" {
     try testing.expectEqual(null, it.next());
 }
 
+test "ACK_FREQUENCY: after a silence of ours longer than the round trip and the delay asked, a 1-RTT packet is acknowledged at once" {
+    var buf: [64]u8 = undefined;
+    const Case = struct { trip: u64, delay: u64, gap: u64, due: bool };
+    for ([_]Case{
+        // The round trip is the longer one: a silence of exactly that is none yet.
+        .{ .trip = 40 * ms, .delay = 25 * ms, .gap = 40 * ms, .due = false },
+        .{ .trip = 40 * ms, .delay = 25 * ms, .gap = 40 * ms + 1, .due = true },
+        .{ .trip = 40 * ms, .delay = 25 * ms, .gap = 26 * ms, .due = false },
+        // The delay the peer asked for is: on a short path its slow flow is not acknowledged packet by packet.
+        .{ .trip = 2 * ms, .delay = 25 * ms, .gap = 3 * ms, .due = false },
+        .{ .trip = 2 * ms, .delay = 25 * ms, .gap = 25 * ms, .due = false },
+        .{ .trip = 2 * ms, .delay = 25 * ms, .gap = 25 * ms + 1, .due = true },
+        .{ .trip = 0, .delay = 5 * ms, .gap = 5 * ms + 1, .due = true },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var s: Subject = .plain(testing.allocator);
+        defer s.deinit();
+        s.r.ackFrequency(s.now, 10, c.delay, 3);
+        s.r.current.rtt.smoothed = c.trip;
+        // The silence counts from the peer's first frame at the earliest, though no ACK frame was ever written.
+        try testing.expectEqual(.new, s.r.packetReceived(s.now, .application, 0, true, .not_ect));
+        try testing.expect(!s.r.ackDue(.application));
+        const first = s.r.writeAck(s.now, .application, &buf).?;
+        _ = try s.send(.application, .{ .acked = first.largest });
+        const left = s.now;
+        // What asks for no acknowledgement gets none, however long the silence was.
+        _ = s.r.packetReceived(left + c.gap + 1, .application, 1, false, .not_ect);
+        try testing.expect(!s.r.ackDue(.application));
+        s.now = left + c.gap;
+        _ = s.r.packetReceived(s.now, .application, 2, true, .not_ect);
+        try testing.expectEqual(c.due, s.r.ackDue(.application));
+        try testing.expectEqual(@as(?u64, if (c.due) null else s.now + c.delay), s.r.received.timeout());
+        // The frame that leaves ends the silence: the next packet waits again.
+        const second = s.r.writeAck(s.now, .application, &buf).?;
+        _ = try s.send(.application, .{ .acked = second.largest });
+        _ = s.r.packetReceived(s.now + 1, .application, 3, true, .not_ect);
+        try testing.expect(!s.r.ackDue(.application));
+    }
+
+    // A packet that came before and comes again is no packet, after any silence.
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.ackFrequency(s.now, 10, 25 * ms, 3);
+    _ = s.r.packetReceived(s.now, .application, 0, true, .not_ect);
+    const w = s.r.writeAck(s.now, .application, &buf).?;
+    _ = try s.send(.application, .{ .acked = w.largest });
+    s.now += 10_000 * ms;
+    try testing.expectEqual(.duplicate, s.r.packetReceived(s.now, .application, 0, true, .not_ect));
+    try testing.expect(!s.r.ackDue(.application));
+    // An ACK frame of Handshake packets is none of 1-RTT packets: the silence goes on, and ends the wait.
+    _ = s.r.packetReceived(s.now, .handshake, 0, true, .not_ect);
+    _ = s.r.writeAck(s.now, .handshake, &buf).?;
+    s.now += 1;
+    _ = s.r.packetReceived(s.now, .application, 1, true, .not_ect);
+    try testing.expect(s.r.ackDue(.application));
+
+    // A frame of the peer's that comes later moves nothing: the silence counts from the last ACK frame, which a
+    // packet that waits longer than it ends at once, and from the first frame for one that never had an ACK.
+    var late: Subject = .plain(testing.allocator);
+    defer late.deinit();
+    late.r.ackFrequency(late.now, 10, 25 * ms, 3);
+    late.r.ackFrequency(late.now + 10_000 * ms, 10, 25 * ms, 3);
+    _ = late.r.packetReceived(late.now + 10_000 * ms, .application, 0, true, .not_ect);
+    try testing.expect(late.r.ackDue(.application));
+
+    // A clock that begins at 0 changes nothing: a frame that comes then has come.
+    var zero: Subject = .plain(testing.allocator);
+    defer zero.deinit();
+    zero.r.ackFrequency(0, 10, 25 * ms, 3);
+    _ = zero.r.packetReceived(10_000 * ms, .application, 0, true, .not_ect);
+    try testing.expect(zero.r.ackDue(.application));
+
+    // A peer that asked nothing is acknowledged as RFC 9000 says, after any silence.
+    var plain: Subject = .plain(testing.allocator);
+    defer plain.deinit();
+    _ = plain.r.packetReceived(plain.now, .application, 0, true, .not_ect);
+    const only = plain.r.writeAck(plain.now, .application, &buf).?;
+    _ = try plain.send(.application, .{ .acked = only.largest });
+    plain.now += 10_000 * ms;
+    _ = plain.r.packetReceived(plain.now, .application, 1, true, .not_ect);
+    try testing.expect(!plain.r.ackDue(.application));
+    try testing.expectEqual(@as(?u64, plain.now + 25 * ms), plain.r.received.timeout());
+}
+
 test "what was acknowledged is acknowledged again when an ACK went where nobody was" {
     var s: Subject = .plain(testing.allocator);
     defer s.deinit();

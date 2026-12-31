@@ -3086,3 +3086,131 @@ test "probe: a look whose connection ID the server retires with another one to s
     try c.migrate(d.now, host(0));
     try testing.expect(inUse(c) == 5 and outcome(c).?.proved);
 }
+
+/// What a client's packets said to ask for an acknowledgement, as its qlog sink was told.
+const Asked = struct {
+    immediate: usize = 0,
+    pings: usize = 0,
+    /// IMMEDIATE_ACK in a packet that asks the path too, and in one with a stream's octets.
+    with_challenge: usize = 0,
+    with_stream: usize = 0,
+
+    fn take(ctx: ?*anyopaque, _: *const quic.qlog.Origin, ev: *const quic.qlog.Event) void {
+        const x: *Asked = @ptrCast(@alignCast(ctx.?));
+        if (ev.* != .packet_sent) return;
+        var said = false;
+        var challenge = false;
+        var stream = false;
+        for (ev.packet_sent.frames) |f| switch (f) {
+            .immediate_ack => said = true,
+            .ping => x.pings += 1,
+            .path_challenge => challenge = true,
+            .stream => stream = true,
+            else => {},
+        };
+        if (!said) return;
+        x.immediate += 1;
+        x.with_challenge += @intFromBool(challenge);
+        x.with_stream += @intFromBool(stream);
+    }
+};
+
+test "migrate: the first packet from the new address says IMMEDIATE_ACK to a server that takes it, and PING to one that does not" {
+    for ([_]bool{ true, false }) |takes| {
+        errdefer std.debug.print("takes: {}\n", .{takes});
+        var seen: Asked = .{};
+        var client = plain;
+        client.config.qlog = .{ .ctx = &seen, .event = Asked.take };
+        var server = plain;
+        if (!takes) server.config.ack_frequency.min_ack_delay_us = null;
+        var b: Bench = try .connected(client, server);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        unit.drain(s);
+        // The client never asked for anything: no packet of its own would say IMMEDIATE_ACK.
+        try testing.expect(c.ack_ask.peer_takes == takes and !c.ack_ask.asked() and !c.immediate_owed);
+        seen = .{};
+        d.outside = host(0);
+        try c.migrate(d.now, host(0));
+        try testing.expectEqual(takes, c.immediate_owed);
+        // The packet that asks the new path says it, where a PING would be.
+        const t = c.transmit(d.now, &d.out, 1).?;
+        try testing.expect(!c.immediate_owed);
+        try testing.expectEqual(@as(usize, @intFromBool(takes)), seen.immediate);
+        try testing.expectEqual(seen.immediate, seen.with_challenge);
+        try testing.expectEqual(@as(usize, @intFromBool(!takes)), seen.pings);
+        d.arrive(d.outside, d.out[0..t.len]);
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+        // Once: what follows from there says nothing of the kind.
+        _ = try request(d, 3000);
+        try d.settle();
+        try testing.expect(outcome(c).?.proved and at(s, host(0)));
+        try testing.expectEqual(@as(usize, @intFromBool(takes)), seen.immediate);
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+    }
+}
+
+test "migrate: where the first packets from the new address are full, the first with room says IMMEDIATE_ACK" {
+    var seen: Asked = .{};
+    var client = plain;
+    client.config.qlog = .{ .ctx = &seen, .event = Asked.take };
+    var b: Bench = try .connected(client, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    seen = .{};
+    d.outside = host(0);
+    try c.migrate(d.now, host(0));
+    // A request waits: the packet that asks the path is filled with it, and so is the next.
+    _ = try request(d, 3000);
+    try testing.expect(try d.send(0) >= 3);
+    try testing.expect(!c.immediate_owed);
+    try testing.expectEqual(@as(usize, 1), seen.immediate);
+    try testing.expectEqual(@as(usize, 0), seen.with_challenge);
+    try testing.expectEqual(@as(usize, 1), seen.with_stream);
+    try d.settle();
+    try testing.expect(outcome(c).?.proved);
+    try testing.expectEqual(@as(usize, 1), seen.immediate);
+    try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+}
+
+test "migrate: an end that asked how its packets are acknowledged asks again once the new path is proved" {
+    // Who asks: nobody, the client that moves, the server that follows.
+    for ([_]?u1{ null, 0, 1 }) |who| {
+        errdefer std.debug.print("who: {?d}\n", .{who});
+        var client = plain;
+        var server = plain;
+        if (who == 0) client.config.ack_frequency.ask_delay = true;
+        if (who == 1) server.config.ack_frequency.ask_delay = true;
+        var b: Bench = try .connected(client, server);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        try d.wait(100 * ms);
+        unit.drain(c);
+        unit.drain(s);
+        const before = [2]u32{ c.ack_ask.next, s.ack_ask.next };
+        try testing.expectEqual(who == 0, before[0] != 0);
+        try testing.expectEqual(who == 1, before[1] != 0);
+        d.outside = host(0);
+        try c.migrate(d.now, host(0));
+        _ = try request(d, 3000);
+        try d.settle();
+        try testing.expect(outcome(c).?.proved and s.path.validated);
+        try d.wait(100 * ms);
+        // A frame more from whoever asked before, and the other end has the newest; nothing from one that did not.
+        try testing.expectEqual(who == 0, c.ack_ask.next > before[0]);
+        try testing.expectEqual(who == 1, s.ack_ask.next > before[1]);
+        try testing.expectEqual(@as(u64, c.ack_ask.next), s.ack_asked_end);
+        try testing.expectEqual(@as(u64, s.ack_ask.next), c.ack_asked_end);
+        for ([_]*Connection{ c, s }) |x| try testing.expect(!x.ack_ask.owed and !x.ack_ask.in_flight);
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(0));
+        try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
+    }
+}
