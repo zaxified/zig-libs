@@ -350,6 +350,8 @@ flight of more than three datagrams (a long certificate chain, post-quantum keys
 It proves the host (the IPv4 address or the IPv6 /64, at any port), in this process, until a restart; `stats().transport.fresh_tokens` counts them beside `token_handshakes`.
 What it proves is a day old: a client that was at an address, kept a token unused and has left can have the server send there without the limit, once for each token. So the
 "never more than came from it" of the table above holds with `remembered_tokens = 0` only.
+With `remembered_tokens_file = .{ .name = "tokens" }` (and `.dir`, a directory of the server's own; needs `host_key`) the table is a file instead: a token of before a
+restart proves its client's address after it, once, and the server processes of one host that name the same file and key have one table. It holds until the machine reboots.
 
 **Other switches of the transport:** `connections.migration = false` where something in front spreads datagrams by address (a client that goes to another network connects anew),
 `engine.user.gso = false` for a network driver that is bad at batches.

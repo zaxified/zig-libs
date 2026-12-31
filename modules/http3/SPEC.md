@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (1931/2039, 108 eq) · src a38c30dfcdf1fbda
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (1935/2043, 108 eq) · src 0d4a57348f2668d4
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -678,6 +678,15 @@ that comes back within a day, outside `max_memory`) and draws its 24-bit name an
 (→ `quic`'s backlog, "at another host"). A second use, on whichever worker, and a token whose bucket is full spare the Retry and prove nothing, as without the table.
 `transport.fresh_tokens` counts the first uses.
 
+**Over a restart, and between the processes of a host** (`Options.remembered_tokens_file`, 2026-12-31). With it the table is a file that the engine maps
+(`quicio.TokenFile`: 64 octets and the buckets, mode 0600, made where it is missing) and takes up as it is, under the name its tokens carry. With `host_key`, which
+keeps the key of the tokens the same, a token of before a restart is then a first use after it, and the processes of one host that name the same file and key have
+one table: a token is new once among all of them (the entry is taken with a compare-and-swap in the shared mapping, as between threads). The table holds for one
+boot, told by the kernel's boot ID: a crash of the process loses nothing, because the pages are the kernel's, but after a reboot the last writes may be missing, and a
+lost entry would make a used token new, so the file is emptied then and gets a new name. Whoever can write the file can do the same; it belongs in a directory of the
+server's own. `InvalidOptions`: no `host_key` or `remembered_tokens` 0, a file that is something else (it is left as it was), or no boot ID to read. Hosts do not
+share it (→ `quic`'s backlog, "at another host"). Test: three servers in a row over one file, of which the second sees the first use and the third the second use.
+
 **One client may be asked about several times.** What waits for a verdict is found again by its next datagram; what was refused,
 sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
 of X25519MLKEM768 does not fit into one, so `.prove` and `.refuse` come to two questions and two answers, of which the
@@ -1316,6 +1325,10 @@ over a kernel's QUIC sockets has to answer these.
   comes one callback later (two places), the second look of `Own.load` without a writer in between, the wipe of a stack
   copy. Lines of the change without a mutant: the mapping of errors, defaults, field declarations, comptime constants.
   Not in this run: `http`'s `mux.zig` (the fields scanned once), which is that module's.
+- **Mutation 2026-12-31, delta of the table of used tokens in a file (4 mutants, all of `user_engine.zig`: the two
+  refusals of `Options.remembered_tokens_file` without a key or a size, the table of the file taken as the
+  engine's, the table in memory where no file is named),** ReleaseSafe, schemata, the tests of tokens, of the
+  server and of memory for each: 4 killed, 0 open. Lines without a mutant: the option and its type in `serve.zig`, which hold no logic.
 - **Mutation 2026-12-31, delta of the datagram work (71 mutants: the wait ahead of a head in `session`, the options'
   way into it, the waits with a time, the word a waiting sender leaves and the listener in `server`,
   `client_exchange` and `client_pool`, the handle in `datagram`),** ReleaseSafe, schemata, the tests of datagrams, of
@@ -1390,6 +1403,10 @@ over a kernel's QUIC sockets has to answer these.
   that does not end and not a slow machine: either the test's slow clients hold what the page waits for, or the
   server keeps refusing after what was held is free. Wanted: find which, with the server's figures printed at the
   failure; the waits ask those figures instead of the clock. Size: S to M.
+- **Test `client_test` "moveIfChanged: the same address through another router or interface is a move …" failed
+  once beside two other suites** (2026-12-31): at the move to another address right after a move, `moved` was 0 where
+  1 is expected; the eight `moveIfChanged` tests alone passed right after it. Not looked into. A guess to check
+  first: the move before it had not finished when the next one was asked for. Size: S.
 - **Tests of `client_find_test` that put the HTTP/3 server on the TCP origin's port number can find it taken**
   (2026-12-30, once: `error.AddressInUse` from `own`, which binds UDP at the number the kernel chose for TCP; the
   four parts of the suite run side by side and each holds UDP ports of the same range). Wanted: `own` tries another
@@ -1468,8 +1485,11 @@ over a kernel's QUIC sockets has to answer these.
 - **Blocked sections of a connection that is over:** with a QPACK table (`qpack_max_table_capacity`, off by default) the decoder keeps
   the sections that wait for it until the session is freed, which a handler that stands can delay. Bounded by the limits of the table;
   found by reading (2026-12-28), not measured. Size: S.
-- **Several hosts behind one address:** stateless reset and address tokens have keys of one process; `quicio` would have
-  to take them from outside.
+- **Several hosts behind one address:** the keys come from outside (`Options.host_key`), and the processes of one host
+  share the memory of used tokens (`remembered_tokens_file`). What hosts do not share: that memory (→ `quic`'s backlog,
+  "at another host"), and a connection ID says nothing about its host unless the caller's own `quic` `cid_generator`
+  puts it there, so a load balancer keeps a client at one host by its address (QUIC-LB, draft-ietf-quic-load-balancers,
+  is not implemented here).
 - **Signatures of the handshake off the worker.** An RSA signature stands in the way of the worker's other connections.
 - **A server over QUIC sockets of the kernel**, a second `Options.Engine`, when a kernel has them.
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it

@@ -39,6 +39,25 @@ test "handover: what went in comes out in order as a copy, and a full one or a l
     }
 }
 
+test "handover: what a socket's one reader placed comes out as the socket's, between what endpoints handed over" {
+    var h: Handover = try .init(testing.allocator, 3, 8);
+    defer h.deinit(testing.allocator);
+    var bytes: [9]u8 = "abcdefghi".*;
+    try testing.expect(!h.pushPlaced(&datagram(&bytes)));
+    try testing.expect(h.push(&datagram(bytes[0..3])));
+    try testing.expect(h.pushPlaced(&datagram(bytes[0..4])));
+    try testing.expect(h.push(&datagram(bytes[0..5])));
+    try testing.expect(!h.pushPlaced(&datagram(bytes[0..1])));
+    for ([_]bool{ true, false, true }, 3..) |handed, len| {
+        const b = h.front().?;
+        try testing.expectEqualStrings("abcde"[0..len], b.bytes);
+        try testing.expectEqual(handed, b.handed);
+        try testing.expect(b.ecn == .ce and b.local.eql(&here) and b.remote.eql(&there));
+        h.done();
+    }
+    try testing.expectEqual(@as(?Batch, null), h.front());
+}
+
 test "handover: failures of the allocator leave nothing behind" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(gpa: std.mem.Allocator) !void {

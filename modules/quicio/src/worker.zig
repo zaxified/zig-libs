@@ -285,7 +285,40 @@ pub const Setup = struct {
     apart: bool = false,
     /// Instead of binding `address`: a socket of the caller's, ready, and not to be closed here.
     adopted: ?udpio.Socket = null,
+    /// One socket for all workers of the group: who reads it.
+    role: Role = .alone,
+    /// For the receiver: what the first packets of new clients are spread by, drawn for the group.
+    spread_key: [16]u8 = @splat(0),
 };
+
+/// A worker's part where all workers of a group have one socket (`Group.initSockets` with one descriptor).
+pub const Role = enum {
+    /// A socket of its own.
+    alone,
+    /// It reads the socket for all. A packet with a long header goes to the worker its connection ID names
+    /// (`quic.Endpoint.workerOf`), and where it names none to the one `spreadWorker` gives; what has a short
+    /// header the endpoint places, as between sockets of a shared port.
+    receiver,
+    /// It sends on the socket and never reads it: what is its own comes from the receiver.
+    mute,
+};
+
+/// The destination connection ID of a datagram whose first packet has a long header (RFC 8999 section 5.1, the
+/// same in every version). Null: a short header, or octets that are no such packet.
+pub fn longHeaderDcid(datagram: []const u8) ?[]const u8 {
+    if (datagram.len < 6 or datagram[0] & 0x80 == 0) return null;
+    const len = datagram[5];
+    if (len > quic.max_cid_len or datagram.len - 6 < len) return null;
+    return datagram[6..][0..len];
+}
+
+/// The worker for a connection ID that names none, which is what a client's first packets carry until it has an
+/// ID of the server's: the same ID gives the same worker, whatever address it comes from, so a handshake stays at
+/// one. The hash is SipHash under a key nobody outside knows, so a client cannot choose IDs that all go to one
+/// worker.
+pub fn spreadWorker(dcid: []const u8, workers: u16, key: *const [16]u8) u8 {
+    return @intCast(std.crypto.auth.siphash.SipHash64(1, 3).toInt(dcid, key) % workers);
+}
 
 pub fn Worker(comptime App: type) type {
     return struct {
@@ -300,6 +333,9 @@ pub fn Worker(comptime App: type) type {
         socket: udpio.Socket,
         /// False: the caller made it, and closes it.
         owned: bool,
+        /// With one socket for the whole group: whether this worker reads it.
+        role: Role = .alone,
+        spread_key: [16]u8 = @splat(0),
         /// The socket's address is a wildcard: each send names the address it leaves from.
         wildcard: bool,
         reach: Reach,
@@ -446,6 +482,8 @@ pub fn Worker(comptime App: type) type {
                 .index = s.index,
                 .socket = socket,
                 .owned = s.adopted == null,
+                .role = s.role,
+                .spread_key = s.spread_key,
                 .options = s.socket,
                 .wildcard = isWildcard(&socket.address()),
                 .reach = .of(&socket),
@@ -716,7 +754,7 @@ pub fn Worker(comptime App: type) type {
                 }
                 const deaf = now < w.deaf_until;
                 if (deaf) x.until = @min(x.until orelse Shared.never, w.deaf_until);
-                const in: i16 = if (deaf) 0 else linux.POLL.IN;
+                const in: i16 = if (deaf or w.role == .mute) 0 else linux.POLL.IN;
                 if (w.both == -1) {
                     const events = in | if (w.e.blocked) @as(i16, linux.POLL.OUT) else 0;
                     // An error is reported whether asked for or not: then there would be no sleep.
@@ -802,7 +840,8 @@ pub fn Worker(comptime App: type) type {
             var n: usize = 0;
             while (true) {
                 if (w.got.len == 0) {
-                    if (!w.look or w.now < w.deaf_until) return more_handed;
+                    // The receiver reads for a worker that is mute.
+                    if (!w.look or w.role == .mute or w.now < w.deaf_until) return more_handed;
                     try w.fetch();
                     if (w.got.len == 0) return more_handed;
                     w.count("receives", 1);
@@ -1000,7 +1039,49 @@ pub fn Worker(comptime App: type) type {
         fn take(w: *Self, batch: *Batch) void {
             // What another worker handed over is QUIC: it was looked at there.
             if (takes_others and !batch.handed and w.sift(batch)) return;
+            w.place(batch);
+        }
+
+        /// What is QUIC, as far as anybody looked: to the endpoint here, unless this worker reads the socket for
+        /// all and it is another worker's to begin with.
+        fn place(w: *Self, batch: *Batch) void {
+            if (w.role == .receiver and !batch.handed and w.spread(batch)) return;
             w.feed(batch);
+        }
+
+        /// Where a datagram of the socket goes that another worker is to have before any endpoint sees it; null:
+        /// to the endpoint here.
+        fn elsewhere(w: *const Self, datagram: []const u8) ?u8 {
+            const dcid = longHeaderDcid(datagram) orelse return null;
+            const to = w.e.workerOf(dcid) orelse spreadWorker(dcid, w.cfg.workers, &w.spread_key);
+            return if (to == w.index) null else to;
+        }
+
+        /// The receiver's look at what the socket gave: a packet with a long header goes to the worker its
+        /// connection ID gives, so that new clients are spread over all workers and each handshake stays at one.
+        /// An endpoint that is given a new client's first packet begins the connection where it is, and takes
+        /// nothing new from what another endpoint handed over, so this is asked before the endpoint, and such a
+        /// datagram goes over as the socket's (`Handover.pushPlaced`). A run with such a datagram is split, and
+        /// the others go to the endpoint here one by one, which places what has a short header as ever. False:
+        /// it has none, and `batch` was not touched.
+        fn spread(w: *Self, batch: *const Batch) bool {
+            const step_ = if (batch.segment_size == 0) batch.bytes.len else batch.segment_size;
+            var at: usize = 0;
+            while (at < batch.bytes.len) : (at += step_) {
+                if (w.elsewhere(batch.bytes[at..@min(at + step_, batch.bytes.len)]) != null) break;
+            } else return false;
+            at = 0;
+            while (at < batch.bytes.len) : (at += step_) {
+                var one: Batch = batch.*;
+                one.bytes = batch.bytes[at..@min(at + step_, batch.bytes.len)];
+                one.segment_size = 0;
+                if (w.elsewhere(one.bytes)) |to| {
+                    w.count("handed_out", 1);
+                    const p = &w.peers[to];
+                    if (p.handover.?.pushPlaced(&one)) p.signal.ring() else w.count("handed_lost", 1);
+                } else w.feed(&one);
+            }
+            return true;
         }
 
         /// If some of the datagrams of `batch` are not QUIC, a GRO run is split: those go to the App, the
@@ -1018,7 +1099,7 @@ pub fn Worker(comptime App: type) type {
                     var one: Batch = batch.*;
                     one.bytes = d;
                     one.segment_size = 0;
-                    w.feed(&one);
+                    w.place(&one);
                 } else if (batch.remote.getPort() != 0) {
                     w.count("non_quic", 1);
                     w.app.nonQuic(w, &.{ .local = batch.local, .remote = batch.remote, .ecn = batch.ecn, .data = d });

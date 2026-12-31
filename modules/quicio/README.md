@@ -118,7 +118,12 @@ try g.initSockets(gpa, io, &apps, &fds, .{ .endpoint = endpoint }); // `address`
 ```
 
 One socket for each worker; several workers on one port need several sockets
-bound to it with `SO_REUSEPORT`, in the order of the workers. Each is UDP, bound
+bound to it with `SO_REUSEPORT`, in the order of the workers. If you are given
+only one socket (socket activation with one descriptor), pass it alone with
+several Apps: the first worker then reads for all and gives each datagram to
+the worker it belongs to, new clients spread over all of them; every worker
+still sends by itself. Reading is one thread's work that way, so prefer a
+socket for each worker where you can make them. Each is UDP, bound
 and not connected. quicio sets on them what QUIC needs (local address and ECN of
 each datagram, no fragments, GRO, GSO, buffers) and clears what would get in the
 way; other options stay, the DSCP included, and a buffer you made larger is not
@@ -126,6 +131,20 @@ shrunk. You close them, after `deinit` and also after an error. With several
 workers on one port `steering = .auto` attaches quicio's filter in place of one of
 yours: **the sockets you give must then be the whole `SO_REUSEPORT` group**, in the
 order you bound them; where another process shares the port, say `.off`.
+
+**Over a restart.** A server that tells returning clients by the first use of
+their address token (`quic.UsedTokens` in `Options.endpoint.used_tokens`) can
+keep that table in a file, so that it outlives the process and the processes of
+one host share it:
+
+```zig
+var tokens = try quicio.TokenFile.open(io, dir, "tokens", 100_000); // made if missing, mode 0600
+defer tokens.close();
+endpoint.used_tokens = &tokens.used; // with the same `keys.token` as before the restart
+```
+
+It holds until the machine reboots; keep it in a directory only the server
+writes (`/run/<service>`).
 
 ## What is not QUIC on the same port
 

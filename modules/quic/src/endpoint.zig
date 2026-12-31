@@ -988,12 +988,22 @@ pub const Endpoint = struct {
 
     /// The worker a connection ID names, if that is another one of the group.
     fn otherWorker(e: *const Endpoint, dcid: []const u8) ?u8 {
+        const w = e.workerOf(dcid) orelse return null;
+        return if (w == e.cfg.worker) null else w;
+    }
+
+    /// The worker of the group (`Config.workers`) that a destination connection ID names, this one included: the
+    /// one that made it, if one of them did, and for an ID a client chose the one this endpoint would hand a
+    /// packet with it to. Null: none (one worker, an ID of another length than `Config.cid_len`, an octet that
+    /// names no worker). The same for every endpoint of the group. For whoever reads one socket for several
+    /// endpoints and places a datagram before any of them sees it.
+    pub fn workerOf(e: *const Endpoint, dcid: []const u8) ?u8 {
         if (e.cfg.workers == 1 or dcid.len != e.cfg.cid_len) return null;
         const w = if (e.cfg.cid_generator) |*g|
             if (g.workerOf) |of| of(g.ctx, dcid) orelse return null else dcid[0] ^ e.cfg.cid_mask
         else
             dcid[0] ^ e.cfg.cid_mask;
-        return if (w == e.cfg.worker or w >= e.cfg.workers) null else w;
+        return if (w >= e.cfg.workers) null else w;
     }
 
     /// A connection ID nobody has.

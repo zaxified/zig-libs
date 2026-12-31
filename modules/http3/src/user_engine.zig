@@ -433,6 +433,8 @@ pub const Engine = struct {
     keys: struct { token: [32]u8, reset: [32]u8 } = undefined,
     /// With `Options.remembered_tokens`: which tokens were shown, for all workers. The endpoints borrow it.
     used: ?quic.endpoint.UsedTokens = null,
+    /// With `Options.remembered_tokens_file`: the mapping `used` lies in.
+    used_file: ?quicio.TokenFile = null,
     /// With `Driver.loops`: how many workers loops have, and the two marks. `wait` sleeps on it.
     attached: std.atomic.Value(u32) = .init(0),
     group: Group,
@@ -470,7 +472,17 @@ pub const Engine = struct {
             Hkdf.expand(&e.keys.reset, "stateless reset", prk);
         }
         errdefer gpa.free(e.apps);
-        if (o.remembered_tokens != 0) {
+        if (o.remembered_tokens_file) |at| {
+            if (o.remembered_tokens == 0 or o.host_key == null) return error.InvalidOptions;
+            e.used_file = quicio.TokenFile.open(io, at.dir, at.name, o.remembered_tokens) catch |err| return switch (err) {
+                error.NotATokenFile, error.BootUnknown => error.InvalidOptions,
+                error.AccessDenied => error.AccessDenied,
+                error.SystemResources => error.SystemResources,
+                error.EntropyUnavailable => error.EntropyUnavailable,
+                error.Unexpected => error.Unexpected,
+            };
+            e.used = e.used_file.?.used;
+        } else if (o.remembered_tokens != 0) {
             const UsedTokens = quic.endpoint.UsedTokens;
             // Drawn anew for each process: a token says with it whose memory has its use.
             var random: [4]u8 = undefined;
@@ -478,7 +490,7 @@ pub const Engine = struct {
             const buckets = try gpa.alloc(UsedTokens.Bucket, UsedTokens.bucketsFor(o.remembered_tokens));
             e.used = .init(buckets, std.mem.readInt(u32, &random, .little));
         }
-        errdefer if (e.used) |m| gpa.free(m.buckets);
+        errdefer if (e.used_file) |*f| f.close() else if (e.used) |m| gpa.free(m.buckets);
         const s = &e.config.streams;
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
         s.max_streams_uni = n.max_streams_uni;
@@ -566,7 +578,7 @@ pub const Engine = struct {
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
         }
         e.gpa.free(e.apps);
-        if (e.used) |m| e.gpa.free(m.buckets);
+        if (e.used_file) |*f| f.close() else if (e.used) |m| e.gpa.free(m.buckets);
         e.* = undefined;
     }
 

@@ -9,6 +9,7 @@ const quic = @import("quic");
 const udpio = @import("udpio");
 const testkit = @import("testkit");
 const root = @import("root.zig");
+const worker_mod = @import("worker.zig");
 const app = @import("test_app.zig");
 const Group = app.Group;
 const Peer = app.Peer;
@@ -89,6 +90,8 @@ test "a socket of the caller's: served on, and left open for the caller" {
     {
         errdefer server.deinit();
         try testing.expectEqual(portOf(fd), server.address().getPort());
+        // One worker reads its own socket: nothing is placed for anybody.
+        try testing.expectEqual(worker_mod.Role.alone, server.workers[0].role);
         try clientOf(&client, &peers[1]);
     }
     {
@@ -124,8 +127,255 @@ test "sockets of the caller's, one for each worker of a port" {
     try testing.expectEqual(@as(u64, 16), server.stats(0).accepted + server.stats(1).accepted);
 }
 
-test "sockets that cannot be served on are refused, and left open" {
+test "one socket of the caller's for several workers: the first reads for all, and clients are spread over them" {
+    // Not shared, and not to be: the caller has this one descriptor.
+    const fd = try socket(0, false);
+    defer close(fd);
+    var peers: [5]Peer = undefined;
+    for (&peers) |*p| try p.init();
+    {
+        var server: Group = undefined;
+        try server.initSockets(testing.allocator, io, peers[0..4], &.{fd}, serverOptions());
+        defer server.deinit();
+        try testing.expect(!server.steered());
+        try testing.expectEqual(portOf(fd), server.address().getPort());
+        var client: Group = undefined;
+        try clientOf(&client, &peers[4]);
+        defer client.deinit();
+        try server.start();
+        try client.start();
+        // Small ones for the handshakes, and two that take many datagrams each way.
+        var jobs: [40]Job = undefined;
+        for (&jobs, 0..) |*j, i| j.* = .{ .remote = server.address(), .octets = if (i < 2) 300_000 else 4000 };
+        try transfer(&server, &client, &jobs);
+        var accepted: u64 = 0;
+        var took: usize = 0;
+        for (0..4) |i| {
+            const s = server.stats(i);
+            accepted += s.accepted;
+            if (s.accepted != 0) took += 1;
+            // Only the first one reads the socket; the others have what it gave them, and send by themselves.
+            if (i != 0) {
+                try testing.expectEqual(@as(u64, 0), s.receives);
+                if (s.accepted != 0) try testing.expect(s.handed_in != 0 and s.sends != 0);
+            }
+        }
+        try testing.expectEqual(@as(u64, 40), accepted);
+        // 40 clients under a key drawn here: all at one worker once in 4^39 runs, at two in 2^38.
+        try testing.expect(took >= 3);
+        try testing.expect(server.stats(0).receives != 0 and server.stats(0).handed_out != 0);
+    }
+    try testing.expect(isOpen(fd));
+}
+
+/// A packet of a version nobody knows, which every endpoint answers with its versions, to `dcid`.
+fn unknownVersion(out: *[1200]u8, dcid: []const u8) void {
+    out.* = @splat('.');
+    out[0..5].* = .{ 0xc0, 0x1a, 0x2a, 0x3a, 0x4a };
+    out[5] = @intCast(dcid.len);
+    @memcpy(out[6..][0..dcid.len], dcid);
+    out[6 + dcid.len] = 0;
+}
+
+/// The connection ID a Version Negotiation packet answers (its source ID, behind an empty destination ID).
+fn answeredId(packet: []const u8) []const u8 {
+    return packet[7..][0..packet[6]];
+}
+
+/// The wait a worker asks for once it has nothing to do.
+fn restOf(g: anytype, worker: usize) !root.Wait {
+    for (0..100) |_| switch (try g.turn(worker)) {
+        .wait => |x| return x,
+        .again => {},
+        .left => break,
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "one socket for several workers: a long header goes to the worker its ID names or the key gives, before any endpoint" {
+    // One that could be shared: the group's filter is for sockets of several workers, and none is attached here.
+    const fd = try socket(0, true);
+    defer close(fd);
+    var peers: [3]Peer = undefined;
+    for (&peers) |*p| try p.init();
+    var g: Group = undefined;
+    try g.initSockets(testing.allocator, io, &peers, &.{fd}, serverOptions());
+    defer g.deinit();
+    try testing.expect(!g.steered());
+    const w = &g.workers[0];
+    try testing.expectEqual(worker_mod.Role.receiver, w.role);
+    for (g.workers[1..]) |*x| {
+        try testing.expectEqual(worker_mod.Role.mute, x.role);
+        try testing.expectEqualSlices(u8, &w.spread_key, &x.spread_key);
+    }
+    try testing.expect(!std.mem.allEqual(u8, &w.spread_key, 0));
+    var sock = try udp();
+    defer sock.close(io);
+
+    // IDs of another length than the group's name nobody: the key places them. One for each worker.
+    const cid_len = w.cfg.cid_len;
+    try testing.expect(cid_len != 5);
+    var spread: [3][5]u8 = undefined;
+    var found: [3]bool = @splat(false);
+    var n: u32 = 0;
+    while (!(found[0] and found[1] and found[2])) : (n += 1) {
+        var id: [5]u8 = @splat(0x77);
+        std.mem.writeInt(u32, id[0..4], n, .little);
+        const to = worker_mod.spreadWorker(&id, 3, &w.spread_key);
+        try testing.expectEqual(@as(?u8, null), w.e.workerOf(&id));
+        spread[to] = id;
+        found[to] = true;
+    }
+    // IDs of the group's length: the first octet names worker 2, where the key would give another, and then one
+    // that names none, which the key places.
+    var named: [quic.max_cid_len]u8 = @splat(0x55);
+    named[0] = 2 ^ w.cfg.cid_mask;
+    while (worker_mod.spreadWorker(named[0..cid_len], 3, &w.spread_key) == 2) named[1] +%= 1;
+    try testing.expectEqual(@as(?u8, 2), w.e.workerOf(named[0..cid_len]));
+    var unnamed: [quic.max_cid_len]u8 = @splat(0x66);
+    unnamed[0] = 200 ^ w.cfg.cid_mask;
+    try testing.expectEqual(@as(?u8, null), w.e.workerOf(unnamed[0..cid_len]));
+    const unnamed_to = worker_mod.spreadWorker(unnamed[0..cid_len], 3, &w.spread_key);
+
+    // One run of the kernel's with five of them: for worker 1, for the receiver, for 2 by the key, for 2 by name,
+    // and the one that names no worker.
+    var data: [6000]u8 = undefined;
+    unknownVersion(data[0..1200], &spread[1]);
+    unknownVersion(data[1200..2400], &spread[0]);
+    unknownVersion(data[2400..3600], &spread[2]);
+    unknownVersion(data[3600..4800], named[0..cid_len]);
+    unknownVersion(data[4800..6000], unnamed[0..cid_len]);
+    arrive(w, &.{sock.address()}, &data, 1200);
+    _ = try g.turn(0);
+    const mine: u64 = if (unnamed_to == 0) 2 else 1;
+    try testing.expectEqual(5 - mine, g.stats(0).handed_out);
+    try testing.expectEqual(@as(u64, 0), g.stats(0).handed_lost);
+    // The receiver's own were answered by it, and nothing else was.
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqualSlices(u8, &spread[0], answeredId(try next(&sock, &buffer)));
+    if (unnamed_to == 0) try testing.expectEqualSlices(u8, unnamed[0..cid_len], answeredId(try next(&sock, &buffer)));
+
+    // Worker 1 has its one, as the socket's: it is answered there, which what an endpoint hands over never is.
+    _ = try g.turn(1);
+    try testing.expectEqual(@as(u64, if (unnamed_to == 1) 2 else 1), g.stats(1).handed_in);
+    try testing.expectEqual(@as(u64, 0), g.stats(1).receives + g.stats(1).handed_out);
+    try testing.expectEqualSlices(u8, &spread[1], answeredId(try next(&sock, &buffer)));
+    if (unnamed_to == 1) try testing.expectEqualSlices(u8, unnamed[0..cid_len], answeredId(try next(&sock, &buffer)));
+
+    // Worker 2 has the one the key gave it and the one that names it, in the order they came.
+    _ = try g.turn(2);
+    try testing.expectEqual(@as(u64, if (unnamed_to == 2) 3 else 2), g.stats(2).handed_in);
+    try testing.expectEqualSlices(u8, &spread[2], answeredId(try next(&sock, &buffer)));
+    try testing.expectEqualSlices(u8, named[0..cid_len], answeredId(try next(&sock, &buffer)));
+    if (unnamed_to == 2) try testing.expectEqualSlices(u8, unnamed[0..cid_len], answeredId(try next(&sock, &buffer)));
+
+    // A run without a long header for another worker is the endpoint's, whole.
+    unknownVersion(data[0..1200], &spread[0]);
+    unknownVersion(data[1200..2400], &spread[0]);
+    arrive(w, &.{sock.address()}, data[0..2400], 1200);
+    _ = try g.turn(0);
+    try testing.expectEqual(5 - mine, g.stats(0).handed_out);
+    for (0..2) |_| try testing.expectEqualSlices(u8, &spread[0], answeredId(try next(&sock, &buffer)));
+
+    // What another worker hands over to the receiver was placed once: it is the endpoint's here, whatever worker
+    // its ID is for, and does not go round again.
+    unknownVersion(data[0..1200], &spread[1]);
+    try testing.expect(w.handover.?.push(&.{ .local = g.address(), .remote = sock.address(), .ecn = .not_ect, .bytes = data[0..1200] }));
+    const before = [2]u64{ g.stats(0).handed_in, g.stats(1).handed_in };
+    _ = try g.turn(0);
+    try testing.expectEqual(before[0] + 1, g.stats(0).handed_in);
+    try testing.expectEqual(5 - mine, g.stats(0).handed_out);
+    _ = try g.turn(1);
+    try testing.expectEqual(before[1], g.stats(1).handed_in);
+
+    // What waits in the socket is the receiver's to read, whichever worker it is for: the others do not look at
+    // the socket, and do not wait for it either.
+    var one: [1200]u8 = undefined;
+    unknownVersion(&one, &spread[1]);
+    const receives = g.stats(0).receives;
+    try sock.send(io, .{ .to = &g.address(), .data = &one });
+    var there = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), linux.poll(&there, 1, 5000));
+    for (1..3) |i| {
+        const x = try restOf(&g, i);
+        try testing.expectEqual(@as(linux.fd_t, -1), x.fds[0].fd);
+        try testing.expectEqual(@as(u64, 0), g.stats(i).receives);
+    }
+    _ = try g.turn(0);
+    try testing.expectEqual(receives + 1, g.stats(0).receives);
+    try testing.expectEqual(6 - mine, g.stats(0).handed_out);
+    const rest = try restOf(&g, 0);
+    try testing.expectEqual(fd, rest.fds[0].fd);
+    try testing.expect(rest.fds[0].events & linux.POLL.IN != 0);
+    _ = try g.turn(1);
+    try testing.expectEqualSlices(u8, &spread[1], answeredId(try next(&sock, &buffer)));
+}
+
+test "one socket for several workers: what the queue of a worker has no room for is lost, and counted" {
+    const fd = try socket(0, false);
+    defer close(fd);
     var peers: [2]Peer = undefined;
+    for (&peers) |*p| try p.init();
+    var o = serverOptions();
+    o.handed = 1;
+    var g: Group = undefined;
+    try g.initSockets(testing.allocator, io, &peers, &.{fd}, o);
+    defer g.deinit();
+    const w = &g.workers[0];
+    var sock = try udp();
+    defer sock.close(io);
+    var id: [5]u8 = @splat(0x77);
+    while (worker_mod.spreadWorker(&id, 2, &w.spread_key) != 1) id[0] +%= 1;
+    var data: [3600]u8 = undefined;
+    for (0..3) |i| unknownVersion(data[i * 1200 ..][0..1200], &id);
+    arrive(w, &.{sock.address()}, &data, 1200);
+    _ = try g.turn(0);
+    try testing.expectEqual(@as(u64, 3), g.stats(0).handed_out);
+    try testing.expectEqual(@as(u64, 2), g.stats(0).handed_lost);
+    _ = try g.turn(1);
+    try testing.expectEqual(@as(u64, 1), g.stats(1).handed_in);
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqualSlices(u8, &id, answeredId(try next(&sock, &buffer)));
+}
+
+test "the ID of a long header, and the worker a key gives it" {
+    var packet: [40]u8 = @splat(0);
+    packet[0] = 0xc3;
+    packet[5] = 20;
+    for (packet[6..26], 1..) |*b, i| b.* = @intCast(i);
+    try testing.expectEqualSlices(u8, packet[6..26], worker_mod.longHeaderDcid(&packet).?);
+    try testing.expectEqualSlices(u8, packet[6..26], worker_mod.longHeaderDcid(packet[0..26]).?);
+    // Cut short, an ID longer than any version has, a short header, and less than a header.
+    try testing.expectEqual(@as(?[]const u8, null), worker_mod.longHeaderDcid(packet[0..25]));
+    packet[5] = 21;
+    try testing.expectEqual(@as(?[]const u8, null), worker_mod.longHeaderDcid(&packet));
+    packet[5] = 0;
+    try testing.expectEqual(@as(usize, 0), worker_mod.longHeaderDcid(packet[0..6]).?.len);
+    try testing.expectEqual(@as(?[]const u8, null), worker_mod.longHeaderDcid(packet[0..5]));
+    packet[0] = 0x43;
+    try testing.expectEqual(@as(?[]const u8, null), worker_mod.longHeaderDcid(&packet));
+    try testing.expectEqual(@as(?[]const u8, null), worker_mod.longHeaderDcid(""));
+
+    // The same ID has the same worker; the IDs are spread evenly; and another key spreads them another way.
+    const key: [16]u8 = @splat(0x11);
+    const other: [16]u8 = @splat(0x12);
+    var count: [4]u32 = @splat(0);
+    var differ: u32 = 0;
+    for (0..4000) |i| {
+        var id: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id, i, .little);
+        const to = worker_mod.spreadWorker(&id, 4, &key);
+        try testing.expectEqual(to, worker_mod.spreadWorker(&id, 4, &key));
+        count[to] += 1;
+        if (worker_mod.spreadWorker(&id, 4, &other) != to) differ += 1;
+    }
+    for (count) |c| try testing.expect(c > 850 and c < 1150);
+    try testing.expect(differ > 2700 and differ < 3300);
+    try testing.expectEqual(@as(u8, 0), worker_mod.spreadWorker("any", 1, &key));
+}
+
+test "sockets that cannot be served on are refused, and left open" {
+    var peers: [3]Peer = undefined;
     for (&peers) |*p| try p.init();
     var g: Group = undefined;
     const one = try socket(0, false);
@@ -145,8 +395,14 @@ test "sockets that cannot be served on are refused, and left open" {
     const o = serverOptions();
     try testing.expectError(error.NotUdpSocket, g.initSockets(gpa, io, peers[0..1], &.{tcp}, o));
     try testing.expectError(error.NotUdpSocket, g.initSockets(gpa, io, peers[0..2], &.{ one, -1 }, o));
-    // As many sockets as Apps.
-    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{one}, o));
+    // As many sockets as Apps, or one for all of them: not two for three, and not one for a group in which each
+    // worker has a port of its own.
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, &peers, &.{ shared, other }, o));
+    var each = o;
+    each.shared_port = false;
+    each.endpoint = app.endpoint(false);
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{one}, each));
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{}, o));
     // The same socket twice, under two descriptors.
     try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{ shared, twin }, o));
     // Two ports for a group that shares one, also if either could be shared.
@@ -160,6 +416,8 @@ test "sockets that cannot be served on are refused, and left open" {
     var apart = o;
     apart.shared_port = false;
     try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, peers[0..2], &.{ shared, same }, apart));
+    // Two that are right for two workers are not one for three.
+    try testing.expectError(error.InvalidConfig, g.initSockets(gpa, io, &peers, &.{ shared, same }, o));
     // One port by an option that does not share it among them: the last one bound gets everything.
     const last = try reused(0);
     defer close(last[0]);
@@ -180,6 +438,11 @@ test "sockets that cannot be served on are refused, and left open" {
     bad.shared_port = false;
     bad.endpoint = app.endpoint(false);
     try g.initSockets(gpa, io, peers[0..2], &.{ one, other }, bad);
+    // Each worker has the socket it was given and reads it itself: nobody reads for another.
+    for (g.workers, [_]linux.fd_t{ one, other }) |*x, fd| {
+        try testing.expectEqual(worker_mod.Role.alone, x.role);
+        try testing.expectEqual(fd, x.socket.net.handle);
+    }
     g.deinit();
     try testing.expect(isOpen(one) and isOpen(other));
 }
@@ -753,7 +1016,7 @@ test "sendNonQuic that names no address leaves from where the worker is reached"
 }
 
 /// Runs of `size` octets each, as the kernel would have given them.
-fn arrive(w: *Other.Server.Worker, from: []const quic.Address, data: []u8, size: u16) void {
+fn arrive(w: anytype, from: []const quic.Address, data: []u8, size: u16) void {
     for (w.slots[0..from.len], from) |*d, a| d.* = .{ .from = a, .data = data, .meta = .{ .segment_size = size }, .truncated = false, .control_truncated = false };
     w.got = w.slots[0..from.len];
 }
@@ -783,6 +1046,40 @@ test "a run of which one datagram is not QUIC: the App has that one, the endpoin
     _ = try g.turn(0);
     try testing.expectEqual(@as(u64, 1), g.stats(0).non_quic);
     try testing.expectEqual(@as(u32, 1), other.seen.load(.acquire));
+}
+
+test "one socket for several workers, with what is not QUIC in a run: the App of the receiver has that, and a long header its own worker" {
+    const fd = try socket(0, false);
+    defer close(fd);
+    var others: [2]Other = undefined;
+    for (&others) |*o| {
+        o.* = .{ .peer = undefined };
+        try o.peer.init();
+    }
+    var o = Other.options();
+    o.address = null;
+    var g: Other.Server = undefined;
+    try g.initSockets(testing.allocator, io, &others, &.{fd}, o);
+    defer g.deinit();
+    const w = &g.workers[0];
+    var sock = try udp();
+    defer sock.close(io);
+    // An ID that names nobody and that the key gives to the other worker.
+    var id: [5]u8 = @splat(0x77);
+    while (worker_mod.spreadWorker(&id, 2, &w.spread_key) != 1) id[0] +%= 1;
+    var data: [2400]u8 = @splat('.');
+    data[0..2].* = "\x00\x01".*;
+    unknownVersion(data[1200..2400], &id);
+    arrive(w, &.{sock.address()}, &data, 1200);
+    _ = try g.turn(0);
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqualStrings("re:\x00\x01.", (try next(&sock, &buffer))[0..6]);
+    try testing.expectEqual(@as(u32, 1), others[0].seen.load(.acquire));
+    try testing.expectEqual(@as(u64, 1), g.stats(0).handed_out);
+    _ = try g.turn(1);
+    try testing.expectEqual(@as(u64, 1), g.stats(1).handed_in);
+    try testing.expectEqualSlices(u8, &id, answeredId(try next(&sock, &buffer)));
+    try testing.expectEqual(@as(u32, 0), others[1].seen.load(.acquire));
 }
 
 test "an App that moves out of nonQuic: what was received before and not looked at is lost" {
