@@ -277,6 +277,17 @@ test "one socket for several workers: a long header goes to the worker its ID na
     try testing.expectEqual(5 - mine, g.stats(0).handed_out);
     for (0..2) |_| try testing.expectEqualSlices(u8, &spread[0], answeredId(try next(&sock, &buffer)));
 
+    // What another worker hands over to the receiver was placed once: it is the endpoint's here, whatever worker
+    // its ID is for, and does not go round again.
+    unknownVersion(data[0..1200], &spread[1]);
+    try testing.expect(w.handover.?.push(&.{ .local = g.address(), .remote = sock.address(), .ecn = .not_ect, .bytes = data[0..1200] }));
+    const before = [2]u64{ g.stats(0).handed_in, g.stats(1).handed_in };
+    _ = try g.turn(0);
+    try testing.expectEqual(before[0] + 1, g.stats(0).handed_in);
+    try testing.expectEqual(5 - mine, g.stats(0).handed_out);
+    _ = try g.turn(1);
+    try testing.expectEqual(before[1], g.stats(1).handed_in);
+
     // What waits in the socket is the receiver's to read, whichever worker it is for: the others do not look at
     // the socket, and do not wait for it either.
     var one: [1200]u8 = undefined;
@@ -427,6 +438,11 @@ test "sockets that cannot be served on are refused, and left open" {
     bad.shared_port = false;
     bad.endpoint = app.endpoint(false);
     try g.initSockets(gpa, io, peers[0..2], &.{ one, other }, bad);
+    // Each worker has the socket it was given and reads it itself: nobody reads for another.
+    for (g.workers, [_]linux.fd_t{ one, other }) |*x, fd| {
+        try testing.expectEqual(worker_mod.Role.alone, x.role);
+        try testing.expectEqual(fd, x.socket.net.handle);
+    }
     g.deinit();
     try testing.expect(isOpen(one) and isOpen(other));
 }
