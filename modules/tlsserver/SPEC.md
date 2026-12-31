@@ -420,6 +420,37 @@ every key kind × suite through `tlsclient`, after a HelloRetryRequest and with 
 certificate; and BoGo's 49 `*-Async` tests, which the shim runs with the key offloaded and
 `Connection.signer`.
 
+**A key the server holds, signed with elsewhere** (2026-12-31). `Config.sign_elsewhere` names kinds
+of key (`rsa`, `ecdsa`, `ed25519`, `mldsa`; none by default). A `CertifiedKey` whose `key` is of
+such a kind does not sign inside `feed`: the flight stops as for an offloaded key, with
+`signature_needed`, and `SignatureRequest.key` is that key, so that a caller who drives many
+connections on one thread can compute the signature on another (`certverify.signContent`) and
+answer with `provideSignature`, or with `signatureFailed`. What the contract is:
+
+- **Nothing copies the key.** `SignatureRequest.key` is the union of `CertifiedKey.key`, which holds
+  a pointer: the signer reads the key where its owner keeps it. It is good for as long as that
+  `CertifiedKey` is, which is the life of the `Config` that names it, and so longer than the
+  connection: a caller who hands the request to another thread keeps the key until that thread has
+  answered, also when the connection has ended meanwhile. What `signContent` leaves on the signer's
+  stack it clears itself, as it does inside `feed`.
+- **The signature is not verified here.** `Offload.verify` is for a key somebody else holds; this one
+  signed as it would have inside `feed`, where nothing verifies either.
+- **`rsa_blinding` is not used**: the cache is one thread's. The signer passes its own, or none.
+- **The randomness is the signer's.** RSA-PSS needs it (`error.RandomRequired` without); `Config.random`
+  belongs to the thread of the connection.
+- **The default changes nothing.** With no kind named, a key that is here signs in `feed` and
+  `signature_needed` comes for offloaded keys only. A kind that is named and a key of another kind:
+  the same.
+- **The blocking `Connection`** has no other thread: with `sign_elsewhere` and no `signer` it signs
+  where it stands, after the flight so far went out; with a `signer` that one is asked, as for an
+  offloaded key.
+
+Checked by: `server.zig` "sign_elsewhere: …" (the default and the other kinds never ask; the request
+names the key by its address, the handshake goes on, a signature of the caller's goes out unverified,
+`signatureFailed` ends it; each of the nine kinds of key is taken by its own member and no other),
+`connection.zig` "sign_elsewhere over a Connection" (a `tlsclient` checks the CertificateVerify), and
+through QUIC in `quic` and `quicio`, where signer threads use it.
+
 **Client certificates** (RFC 8446 §4.3.2, §4.4.2, §4.4.3; rustls 0.23 rules,
 `Config.client_auth`). A full handshake sends a CertificateRequest after the
 EncryptedExtensions: an empty context, `ClientAuth.schemes` as `signature_algorithms` (rustls's

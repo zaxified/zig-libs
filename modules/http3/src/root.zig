@@ -71,6 +71,7 @@ test {
     _ = @import("serve_memory_crowd_test.zig");
     _ = @import("serve_uni_test.zig");
     _ = @import("serve_storm_test.zig");
+    _ = @import("serve_signers_test.zig");
     _ = @import("serve_loop_test.zig");
     _ = @import("serve_loop_life_test.zig");
     _ = client;

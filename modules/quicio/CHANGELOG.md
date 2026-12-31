@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED:** `Options.signers` (`Signers`: `threads`, 0 by default, and `waiting`, 1024): threads
+  that compute the signature of a server's handshake in place of the workers, for a key that the connection's
+  `tlsserver.Config` holds and names with `sign_elsewhere`. The worker copies what is to be signed into one block,
+  hands it to the signers and goes on with its other connections; the signature comes back as a task and is given
+  to the connection its `quic.endpoint.Handle` names, or dropped if that one has ended or its place is another's.
+  Each worker may have `waiting` signatures out; the handshake beyond that is refused with CONNECTION_REFUSED
+  before anything is allocated. A block is counted where the App counts (`App.ceiling`), so the endpoint's ceiling
+  bounds it. `Stats` has `signatures`, `signatures_late`, `signatures_refused`, `signatures_failed` and
+  `signatures_out`. `Group.end` and `deinit` end and join the signers after the workers' threads and before any
+  worker is destroyed. The key has to live until `Group.deinit`. Without `threads` nothing changes:
+  `Notice.signature_needed` goes to the App as before.
+
 - **2026-12-31** — **ADDED**, two things for a server that is restarted or handed its socket.
   `TokenFile.open(io, dir, name, tokens)`: the table of used address tokens (`quic.UsedTokens`) in a file that
   every server process of the host maps, so that a token is used once whichever process sees it, also one given

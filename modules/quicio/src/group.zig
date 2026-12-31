@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const quic = @import("quic");
 const udpio = @import("udpio");
 const worker_mod = @import("worker.zig");
+const signers_mod = @import("signers.zig");
 const max_kept_sockets = worker_mod.max_left;
 const Shared = worker_mod.Shared;
 const Address = quic.Address;
@@ -75,7 +76,17 @@ pub const Options = struct {
     /// What they hear. The reason is borrowed until `Group.deinit`.
     close_code: u62 = 0,
     close_reason: []const u8 = "",
+    /// Threads that compute the signature of a server's handshake (CertificateVerify) in place of the workers,
+    /// for a key that the connection's `tlsserver.Config` holds and names with `sign_elsewhere`: the worker
+    /// goes on with its other connections while a key signs, and the signature comes back to it as a task. The
+    /// default has no such thread, and nothing changes: a key signs in the handshake, on the worker, and
+    /// `Notice.signature_needed` of a key that is elsewhere goes to the App. Such a key is read by the signers
+    /// where it lies, also after its connection has gone: it lives until `Group.deinit`. SPEC.md, "Signatures on
+    /// other threads".
+    signers: Signers = .{},
 };
+
+pub const Signers = signers_mod.Options;
 
 pub const InitError = worker_mod.StartError || error{EntropyUnavailable};
 
@@ -136,6 +147,8 @@ pub fn Group(comptime App: type) type {
         keys: Keys,
         /// The endpoints read it.
         address_check: quic.endpoint.AddressCheck.Shared,
+        /// `Options.signers`, if it names threads: `shared.signers` points here.
+        signers: signers_mod.Pool = undefined,
         /// Test seam: which thread cannot be made, from 1.
         fail_thread: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
@@ -204,6 +217,7 @@ pub fn Group(comptime App: type) type {
                 (n > 1 and o.shared_port and o.icmp)) return error.InvalidConfig;
             if (o.endpoint.address_check != null) return error.InvalidConfig;
             if (o.kept_sockets > max_kept_sockets) return error.InvalidConfig;
+            if (o.signers.threads != 0 and o.signers.waiting == 0) return error.InvalidConfig;
             if (o.endpoint.ceiling) |x| if (x.shared != null) return error.InvalidConfig;
             if (@hasDecl(App, "nonQuic") and o.endpoint.connection.grease) return error.InvalidConfig;
             g.* = .{
@@ -285,6 +299,12 @@ pub fn Group(comptime App: type) type {
             if (o.steering == .auto and together and !one) if (g.workers[0].socket.attachCidSteering(.{ .xor = mask[0] })) |_| {
                 g.steers = true;
             } else |_| {};
+            // Last: nothing after it fails, so no thread is made that has to be ended again.
+            if (o.signers.threads != 0) {
+                try g.signers.init(gpa, io, o.signers.threads);
+                g.shared.signing_most = o.signers.waiting;
+                g.shared.signers = &g.signers;
+            }
         }
 
         /// The caller's sockets, made ready, and checked to be usable together.
@@ -330,6 +350,8 @@ pub fn Group(comptime App: type) type {
         /// A worker whose last `turn` did not say `.left` is ended here: see `end`.
         pub fn deinit(g: *Self) void {
             g.end();
+            // Its threads have ended in `end`, and every job is its worker's again, or freed.
+            if (g.shared.signers) |p| p.deinit();
             for (g.workers) |*w| w.deinit();
             g.gpa.free(g.workers);
             g.gpa.free(g.threads);
@@ -339,10 +361,14 @@ pub fn Group(comptime App: type) type {
 
         /// Stops at once, waits for the threads of `start`, and ends each worker that has not left, on this
         /// thread: one CONNECTION_CLOSE for each of its connections, `App.gone`, and the tasks. `App.idle` is not
-        /// asked. Nobody is inside `run` or `turn`, and nobody calls them again.
+        /// asked. Nobody is inside `run` or `turn`, and nobody calls them again. Between the two the signers
+        /// (`Options.signers`) are ended and waited for: no worker asks for a signature any more, a signature that
+        /// is being computed is finished, and each job is handed back to its worker, whose tasks free it, or is
+        /// freed at once if that worker has left.
         pub fn end(g: *Self) void {
             g.stop(.{});
             g.join();
+            if (g.shared.signers) |p| p.stop();
             // All of them before the first is destroyed: a task that is run here may post to any worker.
             for (g.workers) |*w| w.end();
         }

@@ -131,6 +131,14 @@ pub const Peer = struct {
     /// Of the connections that are over: packets that came twice, and paths on which ECN works.
     duplicates: std.atomic.Value(u64) = .init(0),
     ecn_capable: std.atomic.Value(u32) = .init(0),
+    /// `Notice.signature_needed` that came here, each answered at once on the worker.
+    sign_asked: std.atomic.Value(u32) = .init(0),
+    /// With `Options.endpoint.ceiling`: what the worker counts here beside its endpoint.
+    held: quic.endpoint.Ceiling.Shared = .{},
+
+    pub fn ceiling(p: *Peer) *quic.endpoint.Ceiling.Shared {
+        return &p.held;
+    }
 
     pub const Conn = struct {
         job: ?*Job,
@@ -157,7 +165,14 @@ pub const Peer = struct {
         p.tls.quic = &early_mode;
     }
 
-    pub fn notice(_: *Peer, s: *Conn, c: *Connection, n: quic.connection.Notice) void {
+    pub fn notice(p: *Peer, s: *Conn, c: *Connection, n: quic.connection.Notice) void {
+        if (n == .signature_needed) {
+            _ = p.sign_asked.fetchAdd(1, .release);
+            const req = c.signatureRequest().?;
+            var buf: [tlsserver.certverify.max_signature_len]u8 = undefined;
+            const made = tlsserver.certverify.signContent(@fromBackingInt(req.scheme), req.key.?, req.message, null, &buf) catch return c.signatureFailed();
+            c.provideSignature(made);
+        }
         if (n == .connected) if (s.job) |j| {
             j.retried = c.retry_scid != null;
             j.resumed = n.connected.resumed;
@@ -442,6 +457,10 @@ pub const Pair = struct {
         icmp: bool = false,
         /// `Options.kept_sockets` of the clients.
         kept_sockets: u8 = 0,
+        /// `Options.signers` of the servers, what their connections are made with, and a ceiling of this many octets.
+        signers: root.Signers = .{},
+        server_config: *const quic.connection.Config = &config,
+        ceiling: u64 = 0,
     };
 
     /// In place. `deinit` after it.
@@ -461,8 +480,13 @@ pub const Pair = struct {
             .close_code = 7,
         };
         options.endpoint.max_connections = o.connections;
+        options.endpoint.connection = o.server_config;
+        if (o.ceiling != 0) options.endpoint.ceiling = .{ .octets = o.ceiling };
+        options.signers = o.signers;
         try make(&p.server, testing.allocator, p.apps[0..o.servers], options);
         errdefer p.server.deinit();
+        options.signers = .{};
+        options.endpoint.ceiling = null;
         options.address = o.client_address orelse o.address;
         options.endpoint = endpoint(false);
         // One that is over keeps its place here for a while, and the next must not be refused for it.

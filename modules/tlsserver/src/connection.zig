@@ -218,6 +218,20 @@ pub const Connection = struct {
     /// out (the client hashes it while the key signs).
     fn sign(self: *Connection) Error!void {
         const req = self.server.signatureRequest().?;
+        // `Config.sign_elsewhere` without a `signer`: here, as without it.
+        if (self.signer == null) if (req.key) |key| {
+            try self.flushOut();
+            var buf: [@import("tls13").certverify.max_signature_len]u8 = undefined;
+            const sig = @import("tls13").certverify.signContent(@fromBackingInt(req.scheme), key, req.message, self.server.config.random, &buf) catch {
+                self.server.signatureFailed();
+                self.flushOut() catch {};
+                return error.SignatureNeeded;
+            };
+            return self.server.provideSignature(sig) catch |err| {
+                self.flushOut() catch {};
+                return err;
+            };
+        };
         const s = self.signer orelse {
             self.server.signatureFailed();
             self.flushOut() catch {};
@@ -1228,6 +1242,29 @@ test "an offloaded key signs through Connection.signer, after the flight so far 
         try testing.expectEqual(@as(?anyerror, error.TlsAlert), peer.err);
         try testing.expectEqual(std.crypto.tls.Alert.Description.internal_error, peer.alert.description);
     }
+}
+
+test "sign_elsewhere over a Connection: without a signer the key signs here, after the flight so far went out" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const g = try GuardRig.createWith(gpa, true);
+    defer g.destroy();
+    g.cfg.sign_elsewhere = .{ .ecdsa = true };
+    var got: [5]u8 = undefined;
+    var peer: GuardRig.Peer = .{ .rig = g, .mode = .read_then_send, .got = &got };
+    var peer_thread: GuardRig.Joined = .{ .t = try std.Thread.spawn(.{}, GuardRig.Peer.run, .{&peer}) };
+    defer peer_thread.join();
+    errdefer g.shutdown();
+    try g.conn.handshake();
+    try g.conn.writeAll("hello");
+    try testing.expectEqualStrings("a", (try g.conn.read()).?);
+    try g.conn.close();
+    try testing.expectEqual(null, try g.conn.read());
+    peer_thread.join();
+    // The client checked the CertificateVerify.
+    try testing.expectEqual(null, peer.err);
+    try testing.expectEqualStrings("hello", &got);
+    try testing.expectEqual(@as(usize, 0), g.unguarded_sends);
 }
 
 test "what a writer left in an open record is sealed before the reader queues anything" {

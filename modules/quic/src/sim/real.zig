@@ -148,6 +148,8 @@ pub const Setup = struct {
     key_log: ?tlsserver.KeyLog = null,
     /// Server: `World.ck_away`.
     key_away: bool = false,
+    /// Server: the key is here, and signs wherever the caller likes (`tlsserver.Config.sign_elsewhere`).
+    key_elsewhere: bool = false,
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
     /// Client: `World.long_client_chain`.
     long_chain: bool = false,
@@ -247,6 +249,7 @@ pub const Subject = struct {
                 .random = w.csprng.random(),
                 .quic = &held.quic_cfg,
                 .key_log = setup.key_log,
+                .sign_elsewhere = if (setup.key_elsewhere) .all else .{},
                 .tickets = if (setup.tickets) &w.tickets else null,
                 .early_data = if (setup.early) &w.early else null,
                 .client_auth = if (setup.client_auth) &held.client_auth else null,

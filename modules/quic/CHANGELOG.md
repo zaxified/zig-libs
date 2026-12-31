@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED:** `Connection.signatureFailed()`: whoever was asked for the signature of a handshake
+  (`Notice.signature_needed`) cannot make it, and the connection ends with the alert internal_error (0x150), as
+  after a signature that is wrong. It does nothing when no signature is awaited or the connection is over. With
+  `tlsserver.Config.sign_elsewhere` the notice comes for a key the configuration holds as well, and
+  `signatureRequest().key` names it; nothing changes without that option.
 - **2026-12-31** — **ADDED:** `Config.ack_frequency.ask_delay` (false by default): a peer that takes ACK_FREQUENCY
   (draft-ietf-quic-ack-frequency-14) is asked to let an acknowledgement wait a quarter of the smoothed round trip,
   never less than its `min_ack_delay` nor more than the `max_ack_delay` it said, and again when that moved by half.

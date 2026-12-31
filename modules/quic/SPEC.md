@@ -687,7 +687,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 |---|---|---|
 | `init`, `deinit` | endpoint | once; in place, the object is never moved; `deinit` in every state |
 | `receive`, `transmit`, `handleTimeout`, `nextTimeout` | endpoint | any time; `now` may repeat, an earlier one counts as the latest |
-| `notice`, `signatureRequest`, `provideSignature` | endpoint | any time; before the session sees `event` |
+| `notice`, `signatureRequest`, `provideSignature`, `signatureFailed` | endpoint | any time; before the session sees `event` |
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
 | `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does. A `close` after `closed` was taken frees what is left |
 
@@ -696,6 +696,16 @@ each: a newer one replaces an older one that nobody took. `event` gives `early_d
 `streams_available`, then the events of the streams, then `closed`, once and last. Whoever drives the connection
 takes the notices before it runs the session: then `connected` (with the ALPN, whether a session was resumed, and whether 0-RTT was accepted) comes
 before `early_data_rejected` and before the first stream of the peer; `signature_needed` before anything.
+**A signature that is made elsewhere.** `signature_needed` comes when the certificate's key is not in the
+configuration (`tlsserver.CertifiedKey.offload`), and also for a key that is there when the configuration says
+`sign_elsewhere`: then `signatureRequest().key` names it, for a caller that signs on another thread. The connection
+goes on meanwhile (it sends what it has, answers, and times out by `handshake_timeout_ms` if no answer comes), and the
+request may be read until `provideSignature`, also after the connection has closed. The answer is one of
+`provideSignature` and `signatureFailed` (2026-12-31), on the thread that drives the connection; both do nothing when
+nothing is awaited or the connection is over, so an answer that comes late is harmless **for this connection**. Whoever
+carries the answer across threads names the connection by `endpoint.Handle` and not by its address: the place may be
+another connection's by then, which waits for a signature of its own (`quicio` does so). Checked by `connection_unit_test`
+"a key the server holds is signed with on another thread".
 **One exception: a server that accepts 0-RTT** gives `streams_available` and the streams of the peer, which can be read
 and answered, while the handshake goes on. Then `earlyData()` is true and `alpn()` is known; `connected` with `early`
 follows, or `closed` without it. So a server makes its session at `connected` or at the first event, whichever comes

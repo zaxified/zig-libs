@@ -13,6 +13,7 @@ const udpio = @import("udpio");
 const tlsclient = @import("tlsclient");
 const tlsserver = @import("tlsserver");
 const signal_mod = @import("signal.zig");
+const signers_mod = @import("signers.zig");
 const Handover = @import("handover.zig").Handover;
 const Address = quic.Address;
 const Instant = quic.Instant;
@@ -234,6 +235,16 @@ pub const Stats = struct {
     memory_held: u64 = 0,
     memory_refused: u64 = 0,
     memory_closed: u64 = 0,
+    /// With `Options.signers`: signatures of handshakes that a signer thread computed and that went into their
+    /// handshake; answers that came for a connection that had ended or gone meanwhile, and were dropped;
+    /// handshakes that were refused because `Options.signers.waiting` of this worker's signatures were out; and
+    /// handshakes that ended because the key refused, or there was no memory for the job.
+    signatures: u64 = 0,
+    signatures_late: u64 = 0,
+    signatures_refused: u64 = 0,
+    signatures_failed: u64 = 0,
+    /// Not a sum: signatures of this worker that are with the signers now, or on their way back.
+    signatures_out: u64 = 0,
 };
 
 /// The members of `Stats` that are summed from connections, those copied from the endpoint, and those of the first to which
@@ -263,6 +274,9 @@ pub const Shared = struct {
     arrived: std.atomic.Value(u32) = .init(0),
     /// The first error that ended one, as an integer; 0: none.
     failure: std.atomic.Value(u16) = .init(0),
+    /// `Options.signers`: the threads, if there are any, and how many signatures of one worker may be out.
+    signers: ?*signers_mod.Pool = null,
+    signing_most: u32 = 0,
 
     pub const never = std.math.maxInt(u64);
 
@@ -352,6 +366,8 @@ pub fn Worker(comptime App: type) type {
         e: quic.Endpoint,
         entries: []?*Entry,
         live: u32 = 0,
+        /// Signatures of its handshakes that are with the signers, or on their way back as tasks.
+        signing: u32 = 0,
 
         slots: []udpio.Datagram,
         controls: []udpio.Batch.Control,
@@ -412,6 +428,18 @@ pub fn Worker(comptime App: type) type {
             /// Runs on the worker's thread, between turns. The task is the caller's again from here on.
             func: *const fn (*Task, *Self) void,
             next: ?*Task = null,
+        };
+
+        /// A signature that is out: one block, with what is signed and the room for the signature behind it. It
+        /// names its connection by the handle and never by a pointer: the connection may end, and its place may
+        /// be another one's, before the signature is there.
+        const Signing = struct {
+            task: Task = .{ .func = signed },
+            w: *Self,
+            h: quic.endpoint.Handle,
+            /// Of the block.
+            size: usize,
+            job: signers_mod.Job,
         };
 
         const Prior = struct { socket: udpio.Socket, owned: bool, wildcard: bool, reach: Reach, drops: u32 };
@@ -1278,6 +1306,7 @@ pub fn Worker(comptime App: type) type {
                     var n = x;
                     // Back on a socket that has gone meanwhile: it goes on to an open one, and is told so.
                     if (n == .migrated and !n.migrated.proved and !w.has(&c.path.local)) n.migrated.local = w.refuge().address();
+                    if (n == .signature_needed and w.sign(h, c)) continue;
                     if (@hasDecl(App, "notice")) w.app.notice(&entry.conn, c, n);
                 }
                 w.rescue(c);
@@ -1308,6 +1337,113 @@ pub fn Worker(comptime App: type) type {
             } else if (again) w.e.wake(h);
             w.account(entry, c);
             w.e.rearm(h, also);
+        }
+
+        // ── a signature on another thread ───────────────────────────────────
+
+        /// The handshake of `h` waits for a signature. True: with a key that its configuration holds
+        /// (`tlsserver.Config.sign_elsewhere`) and signers in the group it is this worker's matter, and the App
+        /// is not told. False: the key is with somebody else, or there are no signers, and the App answers.
+        fn sign(w: *Self, h: quic.endpoint.Handle, c: *quic.Connection) bool {
+            const pool = w.shared.signers orelse return false;
+            const req = c.signatureRequest() orelse return false;
+            const key = req.key orelse return false;
+            // Before anything is allocated: whoever makes handshakes has not proved who he is.
+            if (w.signing >= w.shared.signing_most) {
+                w.count("signatures_refused", 1);
+                c.fail(.connection_refused, null);
+                return true;
+            }
+            const room = tlsserver.certverify.maxSignatureLen(@fromBackingInt(req.scheme));
+            const size = @sizeOf(Signing) + req.message.len + room;
+            const mem = w.gpa.alignedAlloc(u8, .of(Signing), size) catch {
+                w.count("signatures_failed", 1);
+                c.signatureFailed();
+                return true;
+            };
+            const s: *Signing = @ptrCast(mem.ptr);
+            const behind = mem[@sizeOf(Signing)..];
+            // A copy: the connection may be gone before a signer reads it.
+            @memcpy(behind[0..req.message.len], req.message);
+            s.* = .{ .w = w, .h = h, .size = size, .job = .{
+                .done = handBack,
+                .scheme = req.scheme,
+                .key = key,
+                .message = behind[0..req.message.len],
+                .out = behind[req.message.len..],
+            } };
+            w.weigh(size);
+            w.away(1);
+            if (pool.submit(&s.job)) return true;
+            // The signers have stopped, which they do after the workers.
+            w.away(-1);
+            w.discard(s);
+            w.count("signatures_failed", 1);
+            c.signatureFailed();
+            return true;
+        }
+
+        /// A signer's thread, or that of the signers' stop: the job goes back to its worker as a task. A worker
+        /// that has left takes none: then it is freed here.
+        fn handBack(job: *signers_mod.Job) void {
+            const s: *Signing = @alignCast(@fieldParentPtr("job", job));
+            // Not through `s` after the push: the task may have run by then.
+            const w = s.w;
+            if (w.tasks.push(&s.task)) w.signal.ring() else w.discard(s);
+        }
+
+        /// The task: the signature goes to its handshake, if that still waits for it.
+        fn signed(task: *Task, w: *Self) void {
+            const s: *Signing = @alignCast(@fieldParentPtr("task", task));
+            defer w.discard(s);
+            w.away(-1);
+            // The signers stopped before one took it: the group ends.
+            if (s.job.result == .unsigned) return;
+            const c = w.awaits(s.h) orelse return w.count("signatures_late", 1);
+            switch (s.job.result) {
+                .signed => {
+                    c.provideSignature(s.job.signature);
+                    w.count("signatures", 1);
+                },
+                .refused, .unsigned => {
+                    c.signatureFailed();
+                    w.count("signatures_failed", 1);
+                },
+            }
+            // Its flight goes out in its turn.
+            w.e.wake(s.h);
+        }
+
+        /// The connection of `h` if it is the one that asked and still waits for the signature. Null: it has
+        /// ended, the App has finished with it, or it is gone and its place is free or another one's.
+        fn awaits(w: *Self, h: quic.endpoint.Handle) ?*quic.Connection {
+            const entry = w.entries[h.index] orelse return null;
+            if (entry.h.generation != h.generation or entry.done) return null;
+            const c = w.e.get(h) orelse return null;
+            if (c.isOver() or c.signatureRequest() == null) return null;
+            return c;
+        }
+
+        /// One more signature of this worker is out, or one fewer.
+        fn away(w: *Self, by: i2) void {
+            if (by > 0) w.signing += 1 else w.signing -= 1;
+            store(&w.counts.signatures_out, w.signing);
+        }
+
+        /// Any thread.
+        fn discard(w: *Self, s: *Signing) void {
+            const size = s.size;
+            const mem: []align(@alignOf(Signing)) u8 = @as([*]align(@alignOf(Signing)) u8, @ptrCast(s))[0..size];
+            w.gpa.free(mem);
+            w.weigh(0 -% size);
+        }
+
+        /// Octets held for signatures, or `-% n` given back: where the App counts what it holds beside the
+        /// endpoint (`App.ceiling`), so that the endpoint's ceiling bounds them with the rest. Any thread.
+        fn weigh(w: *Self, n: usize) void {
+            const ceiling = w.cfg.ceiling orelse return;
+            const held = ceiling.shared orelse return;
+            _ = held.octets.fetchAdd(n, .monotonic);
         }
 
         fn release(w: *Self, entry: *Entry, c: *const quic.Connection) void {
