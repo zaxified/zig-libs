@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go net resolver (reference) / c-ares / hickory-resolver / libunbound / dnspython / systemd-resolved / Node `dns` (surveyed 2026-11-15; parity -> core 2026-11-15 for the blocking-only API alone, core -> parity 2026-11-16: many lookups in flight through `std.Io` (`lookupIpMany`, `io.async` on the thread-safe `CachingResolver`), request coalescing and prefetch; what remains behind — in-line DNSSEC, IDNA — is in the Backlog or *What is deliberately not done* with its reason, see "Where we are behind")
 
-**Audit:** review 2026-09-12 · mutation 2026-12-30 (701/740, 39 eq) · src f4d6d7812f70499f
+**Audit:** review 2026-09-12 · mutation 2026-12-31 (733/778, 45 eq) · src 72eb975b4d0aa72a
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DNS_FUZZ); 2026-11-02 `dns-query-roundtrip` (random QueryOptions incl. DO/AD/CD and EDNS options → encode → decode equal, or the documented refusal; 200,000 driver runs clean, ReleaseSafe) · ct n/a — public DNS codec (keyword review, 2026-10-07); TSIG (2026-10-16): std HMAC, MAC compared with `timing_safe.eql`, secret frames burned (stack probe) · panic 2026-10-31 (sweep + blind review: `RequestTooLarge` for > 65535 B, TSIG length guards, spoofed/QR-clear/undecodable UDP replies dropped to the same deadline, DoH body ≤ 65535, owner-name sharing 17.8 → 0.85 MB on a pointer flood; delta audit 28/31 + 3 eq)
 
@@ -57,7 +57,8 @@ cache with request coalescing, prefetch and serve-stale (`CachingResolver`) and 
   `Resolver` stays single-owner and blocking, as Go's is; many lookups in flight go through `CachingResolver`.
 - **No per-address TTL** (c-ares `ai_ttl`, Node `{ttl: true}`): RFC 2181 §5.2 makes it one value per RRset; `lookupIp` reports the two families' TTLs in `Lookup.detail`, `resolve` every record's. Not done on purpose.
 - **DoQ resumes and sends 0-RTT only when asked** (`doq_resumption`, `doq_early_data`; hickory and AdGuard's dnsproxy
-  resume by default), and without `dot_reuse` at best every second connection (below). **DoH3 only through
+  resume by default), and without `dot_reuse` or `doq_drive` at best every second connection (below). **DoT
+  resumes only when asked** too (`dot_resumption`). **DoH3 only through
   an HTTP/3 client the caller makes** (`Options.doh_round_tripper`); hickory has it behind a feature of its own, in
   the backlog.
 - **DNSSEC validation** lives in the sibling `dnssec` module and is not wired into the resolver (unbound, hickory
@@ -112,9 +113,25 @@ SNI; null checks the certificate against the server's IP and sends no SNI). A fa
 plain-DNS retry (`Resolver.zig`); a build without `dns-dot` refuses `.tls` with `error.NoDotSupport`
 (`Resolver.zig`, *Build options*).
 
+**Session resumption over DoT (`dot_resumption`, 2026-12-31).** Off by default, and only with strict verification
+(a session is kept under the name its certificate was checked for). The Resolver keeps the tickets of up to four
+DoT servers (`sessions.zig`'s `Sessions`, the type DoQ has, made for `tlsclient`'s TCP sessions; about 80 KiB,
+allocated with the first query, wiped by `deinit`) and hands the cache to every handshake
+(`tlsclient.Client.Options.session_cache`): the next connection to a server is made with the ticket the last one
+left, in TLS 1.3 as a PSK with a new key exchange, in TLS 1.2 by its session ticket; no certificate is sent or
+verified again. A server gives its tickets right behind the handshake, so before its first reply: they are read
+with that reply, and every connection after the first resumes, with or without `dot_reuse` (with it, the session
+that replaces one the server closed). The two rules DoQ keeps are kept here too: a TLS 1.3 ticket goes into one
+ClientHello only (`offer_once`, RFC 8446 appendix C.4), and not from another local address than the one it came
+to (`Sessions.sameWay`; RFC 7858 has no such rule, but what RFC 9250 §5.5.3 says of the server that links a client
+across two networks holds for TCP as well). A ticket the server does not take (its key changed, it restarted, the
+ticket is too old) costs nothing: the handshake is a full one, the query is answered, and the ticket of that
+connection is good for the next. Why off: the server can tell that two connections are one client's, as over DoQ.
+
 **DNS over QUIC (RFC 9250).** `Transport.quic` sends a query over a QUIC connection to `Options.doq_port` (UDP 853), ALPN
 `doq`, authenticated by the options of DoT (`dot_tls`, `tls_server_name`; the CA bundle is the same one). `src/doq.zig` is
-the connection: the module `quic`'s `Connection` over a UDP socket of its own, with no thread and without `quicio`. The
+the connection: the module `quic`'s `Connection` over a UDP socket of its own, with no thread and without `quicio`
+(a task for the time between two queries only when the caller asks for one, `doq_drive` below). The
 Resolver blocks, so whoever asks drives the connection: every wait is one `receiveTimeout` on the socket until the
 earliest of the connection's next timer and the attempt's deadline, which is why DoQ needs no `deadline.run` task
 (`timeout_ms = 0` leaves QUIC's own handshake and idle timeouts as the bound). What the RFC asks of a client:
@@ -168,12 +185,46 @@ verification (a session is kept under the name its certificate was checked for; 
   therefore finds no ticket and is a full handshake: at best every second connection resumes. With `dot_reuse` the
   kept connection reads the ticket with its next query, and every connection after the first begins in 0-RTT (test
   "with dot_reuse the kept connection reads the ticket ..."). Keeping the spent connection open for a moment to wait
-  for the ticket was tried and dropped: whether it arrives in that moment is the server's timing.
+  for the ticket, inside the call, was tried and dropped: whether it arrives in that moment is the server's timing,
+  and the caller pays the moment. With `doq_drive` the wait is a task's and not the caller's: every connection
+  after the first begins in 0-RTT without `dot_reuse` as well (next paragraph).
 
-**Trust anchors for DoT and DoQ.** `Options.tls_anchors` are DER certificates trusted beside the system store for
-strict `.tls` and `.quic` (at most sixteen, `tlsclient`'s bound; more is `InvalidOptions`), and
-`tls_system_roots = false` leaves the system store unread, so the anchors are all that is trusted: a resolver for a
-private CA. Not for DoH, whose trust is the `http` client's (backlog).
+**A task for the idle DoQ connection (`doq_drive`, 2026-12-31).** Off by default. With it an idle connection is
+driven between two queries by one task of the Resolver's (`io.concurrent`; `State.doq_driver`), which runs
+`doq.Conn.idle`: the timers are served and the socket is read, so what the server sends is acknowledged when it
+comes (its answer to a STOP_SENDING, a ticket) instead of repeated until the next query, and a connection whose
+idle time passed or that the server closed is taken out of the state, closed and freed by the task then, with its
+socket.
+- Whose the connection is. It is never shared. A query takes the idle connection out of the state together with
+  the task's future and cancels the task (`State.takeDoq`); when the cancel returns, the task has returned, and
+  the connection is the query's alone. A reply puts the connection back and starts a new task (`keepDoq`). A task
+  that ends by itself looks at the state once more, under the lock: only if its connection is still there does it
+  take and close it. `deinit` takes the connection the same way, so it ends the task whatever the task waited for.
+- A cancel loses nothing. The task can be cancelled in two places only: in the read of the socket, which has then
+  taken no datagram out of it, and in a send, before which every datagram that was read has been handed to the
+  connection (`round`: receive, `take`, then `flush`). Datagrams a cancelled send did not send are lost like any
+  packet and repeated by QUIC. No place on the task's path keeps a cancellation to itself: `round` returns it,
+  `flushLast` puts it back (`io.recancel`).
+- Without `dot_reuse`. The connection of a query is closed with its reply, except one that was made with a ticket
+  and has not been given the next (`Conn.owesTicket`: the reply to an early query comes a round trip before the
+  ticket). That one is left to the task as *spent*: it takes no query, the task holds it until the ticket is in
+  the sessions, at most one second (`doq_linger_ms`), and closes it. A query that comes sooner closes it and is a
+  full handshake; one that comes later resumes, and with `doq_early_data` goes early. A connection that was made
+  without a ticket is not held: nothing says that its server gives any.
+- What it asks of the caller, and why it is not the default. The task runs between the Resolver's calls, and a
+  QUIC connection allocates and frees as it is driven: the allocator given to `init` has to be safe to use from
+  another thread. Without the option the Resolver touches the allocator inside its calls only. And the `Io` needs
+  a task to spare: where `io.concurrent` says `ConcurrencyUnavailable`, a kept connection is kept undriven and a
+  spent one is closed with its reply, as without the option.
+
+**Trust anchors of the caller's.** `Options.tls_anchors` are DER certificates trusted beside the system store for
+strict `.tls`, `.quic` and DoH (at most sixteen, `tlsclient`'s bound; more is `InvalidOptions` before anything is
+sent), and `tls_system_roots = false` leaves the system store unread, so the anchors are all that is trusted: a
+resolver for a private CA. For DoH both are handed to the `http` client when the Resolver is made
+(`http.Client.TlsOptions.anchors` and `system_roots`, since 2026-12-31; `dohTls`), so a later change of the fields
+is seen by `.tls` and `.quic` only; anchors in `doh_tls.anchors` take the place of `tls_anchors` for DoH, and
+either `system_roots` set to false keeps the store out. A handshake that fails is `DohFailed`. A
+`doh_round_tripper` has its own trust and is given none of this.
 
 Errors: an alert of TLS from either side (QUIC codes 0x100..0x1ff: certificate, name, no ALPN `doq`) is `TlsFailed`; the
 idle or handshake timeout and the attempt's deadline are `Timeout`; a stream the server resets, a connection it closes,
@@ -206,7 +257,8 @@ that the parallel A/AAAA copy shares under a mutex; a `CachingResolver` therefor
   of the state for the exchange, so concurrent exchanges never share a session and an error, a cancel or a deadline closes
   it rather than put it back. A reused session that fails is replaced once; a fresh one that fails is the error.
   Over `.quic` the same option keeps the connection (RFC 9250 §5.5.1) and the next query is a new stream on it. Nobody
-  reads its socket between two queries: what came meanwhile is taken before the next query is sent, a connection
+  reads its socket between two queries unless `doq_drive` gives it a task (above); what follows is the connection
+  without one: what came meanwhile is taken before the next query is sent, a connection
   whose idle time has passed by then (30 s, or the server's shorter one) or that the server closed is not tried, and
   one the server no longer knows (a stateless reset in answer to the query) is replaced once. The idle time is
   looked at before the waiting datagrams are: `quic` restarts it with every packet it is handed, so the server's
@@ -472,7 +524,16 @@ value. The DoH-JSON `name` is validated by the wire path's rule and percent-enco
   due-never / due-always (which server each of three queries reaches); every server down still returns the last failure.
   `Resolver.zig` tests: padding to the block over `.tls` and DoH for four names and three blocks, none over UDP or without
   EDNS, none when the options leave no room, `InvalidOptions`; DoT session reuse over `tlsserver` (three queries one
-  connection; a session the server closed is replaced and the query repeated; a failed exchange leaves none).
+  connection; a session the server closed is replaced and the query repeated; a failed exchange leaves none);
+  `dot_resumption` (the stub gives tickets under a key read anew for every connection and counts the connections
+  made with one: four connections, three resumed, also when each replaces a kept session the server closed; none
+  without the option or without verification; a server whose key changed and a ticket that came to another local
+  address cost one full handshake, the query is answered and the next connection resumes; the sessions exist only
+  for strict `.tls` without a DoH URL); DoH over TLS against `http.Server` with the stub's certificate (answered
+  with `tls_anchors` or `doh_tls.anchors` and the system store unread; `DohFailed` and no query at the server
+  without an anchor, with somebody else's, with the system store alone, and when `doh_tls.anchors` names the wrong
+  one beside a right `tls_anchors`; seventeen anchors are `InvalidOptions` for `query` and `queryJson` with no dial,
+  not for a round tripper). `src/sessions.zig`: `ready` and `sameWay` for each kind of session.
 - **`src/doq_test.zig`** (DNS over QUIC against a loopback server on a thread: `quic.Endpoint` with `tlsserver`, ALPN
   `doq`, tickets and 0-RTT with a replay guard when a test asks for them; 29 tests, each bounded by `timeout_ms`): a query through a verified connection with Message ID 0 on the wire, the
   close with DOQ_NO_ERROR seen by the server, nothing on the plain port; no verification; a certificate for another name,
@@ -501,7 +562,17 @@ value. The DoH-JSON `name` is validated by the wire path's rule and percent-enco
   offered once (a connection made beside one that holds the ticket is a full handshake) and not from another local
   address or an unknown one; `doq_early_data` (the server reads the query before the client's Finished; a refused
   0-RTT is asked again and read once; an UPDATE waits, a NOTIFY does not); with `dot_reuse` every connection after
-  the first in 0-RTT; a reply with edns-tcp-keepalive and a STOP_SENDING are `MalformedResponse` and the server sees
+  the first in 0-RTT; `doq_drive` (2026-12-31): without `dot_reuse` five connections, four of them resumed and in
+  0-RTT, each spent connection let go by its task once the ticket is there and closed with DOQ_NO_ERROR; a kept
+  connection closed and freed by the task when its idle time passes (the server counts no stateless reset) and a
+  tenth of a second after the server's CONNECTION_CLOSE (without the option it stays until the next query); the
+  server's answer to a STOP_SENDING acknowledged, so that it sends nothing more in 0.6 s; forty queries back to
+  back and two after 150 ms of idling each take the connection from its task and return, on one connection, and
+  afterwards the datagrams the connection was handed are as many as the server sent (one dropped by a cancelled
+  task would be missing for good); `deinit` with a spent connection whose ticket never comes returns in under
+  half a second and leaves nothing allocated; with an `Io` whose `concurrent_limit` is nothing a kept connection
+  is kept without a task and a spent one is not kept. The tests inside `doq.zig` are collected through a `test`
+  block here (they were in no test binary before); a reply with edns-tcp-keepalive and a STOP_SENDING are `MalformedResponse` and the server sees
   DOQ_PROTOCOL_ERROR; unit tests of `Sessions.sameWay`, `hasKeepalive` and `replayable`. *Not tested:* a cancel in the middle of a
   handshake or of a query's wait; loss and
   reordering on the path (the transport's own tests are `quic`'s); a
@@ -595,6 +666,20 @@ the second reply on a kept connection.
 narrower than 64 bits, a compile-time value that is the same as before on every 64-bit target; the rest is one
 test that follows the switch. No mutated line changed.
 
+**Delta mutation 2026-12-31** (the task of an idle DoQ connection, DoT resumption and the trust anchors of DoH: in
+`Resolver.zig` `State.takeDoq`, `keepDoq` and `driveDoq`, the anchors and the roots of the DoH client, `resumesDot`
+and what a kept DoQ connection is used for; in `doq.zig` `owesTicket` and `idle`; `sessions.zig` whole), ReleaseSafe,
+schemata, the DoQ, DoT, DoH and session tests for each: 38 mutants, 32 killed (two of them by a test that never
+ends), 6 equivalent, 0 open. The first run left 12 alive. Six were gaps in the tests, closed by two new tests and
+one bound: a connection that owes no ticket got a task anyway, one whose ticket never comes was not closed by its
+task (`doq_drive` without `dot_reuse` was not tested at all), a task that had ended by itself was not waited for
+before the next connection was put away, and a connection whose ticket had come was let go only after its second
+was over (the 0-RTT test now bounds that at 600 ms). The six equivalent ones: a canceled task that goes on, or says
+`.over`, finds its connection taken by whoever canceled it and does nothing (two); while a task lives the state
+holds its connection or none, so the comparison with its own never fails; a kept connection is spent exactly when
+`dot_reuse` is off, so either half of `reuse and !spent` decides alone (two); a closed connection that is given a
+task is closed by it at its first look.
+
 ## Build options
 
 Consumer build options (CONVENTIONS §4.2), for a consumer that wants hop names over PTR and no DoH:
@@ -648,16 +733,24 @@ back (`io.recancel`) and the loaded copy stays.
 
 ## Backlog / deferred
 
-- **DoQ: without `dot_reuse` at best every second connection resumes** (2026-12-30). The server's ticket comes
-  behind the reply to an early query, and the connection is closed with the reply. A connection that outlives its
-  query needs somebody to drive it: the same missing piece as the kept connection below. Size: M, with that.
-- **DoQ: a ticket is held back after a change of address, not of network** (2026-12-30; RFC 9250 §5.5.3). Two
-  networks that hand out the same local address are one to `Sessions.sameWay`. Telling them apart needs the
+- **DoQ: the task of an idle connection is opt-in** (2026-12-31). `doq_drive` closes two gaps (at best every second
+  connection resumed without `dot_reuse`; a kept connection that nobody drove between two queries), but only for a
+  caller that asks: the task allocates and frees between the Resolver's calls, so the caller's allocator has to be
+  thread-safe, which nothing asked of it before. Left: without the option both gaps are as they were. Making it
+  the default needs a connection whose memory is not the caller's allocator (a `quic.Connection` over a block of
+  its own, which `quic` does not offer), or a call the caller's own loop makes instead of a task, with the socket
+  handed out for its poll. Size: M.
+- **DoQ: the wait for a ticket is a fixed second** (2026-12-31; `doq_linger_ms`). The ticket is one round trip
+  behind the reply; a path slower than that second loses it, a server that stopped giving tickets holds one socket
+  and one task for it after every resumed query. The connection's own round-trip estimate would fit both. Size: S.
+- **DoT: a kept session is not watched** (2026-12-31). `doq_drive` is DoQ's; an idle DoT session that the server
+  closes is found closed by the next query, which replaces it once (and resumes, with `dot_resumption`). Size: S.
+- **DoT and DoQ: a ticket is held back after a change of address, not of network** (2026-12-30; RFC 9250 §5.5.3).
+  Two networks that hand out the same local address are one to `Sessions.sameWay`. Telling them apart needs the
   gateway's link address or the interface's network name, both outside what `std.Io` gives. Size: M.
-- **DoT: no session resumption** (2026-12-30). `tlsclient` has the cache and `offer_once`; the Resolver gives DoT
-  none, so every connection without `dot_reuse` is a full handshake. Size: S, the state is `doq.Sessions`' twin.
-- **DoH: no trust anchors of the caller's** (2026-12-30). `tls_anchors` covers `.tls` and `.quic`; the DoH client
-  is `http.Client`, which has no such option (`http` backlog). Size: S here once `http` has it.
+- **DoH: trust anchors are fixed when the Resolver is made** (2026-12-31). `http.Client` takes its options at
+  `init`, so a change of `tls_anchors` or `tls_system_roots` afterwards reaches `.tls` and `.quic` only. Size: S,
+  if somebody needs it (a new Resolver does it today).
 - **DoQ: the size of a build with it** (2026-12-30) is not measured; `tools/sizeprobe.zig` has no `.quic` case. `quic`
   brings `tlsserver` with it although a resolver is only ever a client. Size: S for the figure; a client-only `quic`
   is `quic`'s question.
@@ -667,11 +760,6 @@ back (`io.recancel`) and the loaded copy stays.
 - **Zone transfer over QUIC** (2026-12-30; RFC 9250 §4.2, several replies on one stream): no caller; `exchange` returns
   one message, and a second one on the stream is `MalformedResponse` when it came with the first and unseen when it
   comes later. Size: S, once somebody needs AXFR at all.
-- **DoQ: a kept connection is not driven between two queries** (2026-12-30, review). The reply itself is acknowledged
-  at once now. What the server sends after it (RESET_STREAM in answer to our STOP_SENDING of a reply without an end,
-  a session ticket behind an early reply) waits for the next query, so the server repeats it until its own timers
-  give up. A caller with an event loop could drive it; the blocking Resolver has nobody to. Size: M (a thread of
-  the Resolver's, or a call the caller's loop makes).
 
 ## Roadmap
 
