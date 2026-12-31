@@ -521,7 +521,11 @@ test "mtu: large datagrams that are lost while small ones arrive: six, and not f
         defer b.deinit();
         const s = b.d.server();
         mtu.use(s, 1452);
-        for (0..n) |i| mtu.onLost(s, .{ .pn = @intCast(100 + 2 * i), .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        // All but the last were under way when the first of them was given up; the last was sent after that.
+        mtu.onLost(s, .{ .pn = 100, .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        s.mtu.known = 150;
+        for (1..n - 1) |i| mtu.onLost(s, .{ .pn = @intCast(100 + 2 * i), .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        mtu.onLost(s, .{ .pn = 150, .size = 1452, .ack_eliciting = true, .zero_rtt = false });
         // Neither small ones nor what was sent before the last that arrived counts.
         mtu.onLost(s, .{ .pn = 200, .size = 1200, .ack_eliciting = true, .zero_rtt = false });
         mtu.settle(s, 1);
@@ -535,6 +539,81 @@ test "mtu: large datagrams that are lost while small ones arrive: six, and not f
         mtu.settle(s, 2);
         try testing.expectEqual(@as(u16, 1200), s.max_datagram);
     }
+}
+
+test "mtu: a batch of large datagrams that a full queue drops, told by a short one behind it, is no narrow path" {
+    {
+        // However many of one batch: they were all under way when the first was given up.
+        var b: Bench = try .connected(wide, null);
+        defer b.deinit();
+        const s = b.d.server();
+        mtu.use(s, 1452);
+        mtu.onLost(s, .{ .pn = 100, .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        try testing.expectEqual(s.recovery.numbers()[2], s.mtu.known);
+        s.mtu.known = 150;
+        for (101..150) |pn| mtu.onLost(s, .{ .pn = @intCast(pn), .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        mtu.settle(s, 0);
+        try testing.expectEqual(@as(u16, 1452), s.max_datagram);
+        // A large one that arrives begins the count again, and the number from which one was sent knowing.
+        mtu.onAcked(s, .{ .pn = 160, .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        mtu.onLost(s, .{ .pn = 170, .size = 1452, .ack_eliciting = true, .zero_rtt = false });
+        try testing.expectEqual(s.recovery.numbers()[2], s.mtu.known);
+        mtu.settle(s, 0);
+        try testing.expect(s.mtu.missing == 1 and s.max_datagram == 1452);
+    }
+    // And through the connection: the server sends a window of full datagrams and a short one, the full ones are
+    // dropped, the short one arrives and is acknowledged.
+    var b: Bench = try .connected(wide, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const id = try busy(d);
+    try flow(d, id, 65535, 10);
+    try testing.expectEqual(@as(u16, 1452), s.max_datagram);
+    const lost = s.stats.packets_lost;
+    try more(d, id);
+    const q = &d.queue[0];
+    for (0..4) |_| {
+        _ = try d.send(1);
+        d.now += 2 * ms;
+    }
+    errdefer {
+        std.debug.print("on their way:", .{});
+        for (q.items) |x| std.debug.print(" {d}", .{x.bytes.len});
+        std.debug.print("\n", .{});
+    }
+    try testing.expect(q.items.len >= 10 and q.items[q.items.len - 1].bytes.len <= 1200);
+    try testing.expect(narrow(d, 1200) >= 9);
+    d.now += 10 * ms;
+    try d.deliver(0);
+    _ = try d.send(0);
+    d.now += 10 * ms;
+    try d.deliver(1);
+    try testing.expect(s.stats.packets_lost >= lost + 6 and s.mtu.missing >= 6);
+    try testing.expect(s.stats.mtu_black_holes == 0 and s.max_datagram == 1452);
+    // What comes after them arrives, and the count is over.
+    try flow(d, id, 65535, 5);
+    try testing.expect(s.mtu.missing == 0 and s.stats.mtu_black_holes == 0 and s.max_datagram == 1452);
+}
+
+test "mtu: a path that carries less is told by the large ones sent after the first were known lost, without a timeout" {
+    var b: Bench = try .connected(wide, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const id = try busy(d);
+    try flow(d, id, 65535, 10);
+    try testing.expectEqual(@as(u16, 1452), s.max_datagram);
+    // From here on nothing over 1300 arrives, and the short ones behind do. There are never two probe timeouts in a
+    // row: the acknowledgements of the short ones are what tells.
+    var rounds: usize = 0;
+    while (s.max_datagram != 1200) : (rounds += 1) {
+        try testing.expect(rounds < 20);
+        try flow(d, id, 1300, 1);
+        try testing.expect(s.recovery.probe_count < 2);
+    }
+    // Not in the round in which the first were given up: those were under way.
+    try testing.expect(rounds >= 2 and s.stats.mtu_black_holes == 1);
 }
 
 // ── over simulated links ────────────────────────────────────────────────────

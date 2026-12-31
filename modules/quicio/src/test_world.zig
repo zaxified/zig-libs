@@ -181,10 +181,13 @@ pub const World = struct {
 
     /// Whether what is sent on `j`'s connection of `g` is answered.
     pub fn carries(x: *World, g: *Group, j: *const Job) !bool {
-        const c = connection(&g.workers[0], j);
-        const before = c.stats.packets_received;
+        const w = &g.workers[0];
+        const h = entryOf(w, j).h;
+        const before = live(w, h).stats.packets_received;
         try x.say(g, j);
         for (0..2000) |_| {
+            // It can end in any round, and then its memory is another connection's: asked for by its handle each time.
+            const c = w.e.get(h) orelse return false;
             // The word that it is over is no answer.
             if (c.stats.packets_received != before) return !c.isOver();
             try x.round();
@@ -206,17 +209,23 @@ pub const World = struct {
     /// `middle`'s side of `in`.
     pub fn taken(x: *World) *quic.Connection {
         const w = x.worker();
-        for (w.entries) |slot| if (slot) |e| if (!e.client) return w.e.get(e.h).?;
+        for (w.entries) |slot| if (slot) |e| if (!e.client) return live(w, e.h);
         unreachable;
     }
 };
 
 pub fn entryOf(w: *Worker, j: *const Job) @typeInfo(@TypeOf(w.entries[0])).optional.child {
-    return w.entries[j.link.slot].?;
+    // Said in every mode: `.?` on what is not there is undefined in ReleaseFast, and ends as a signal without a word.
+    return w.entries[j.link.slot] orelse @panic("the job has no entry at this worker");
 }
 
 pub fn connection(w: *Worker, j: *const Job) *quic.Connection {
-    return w.e.get(entryOf(w, j).h).?;
+    return live(w, entryOf(w, j).h);
+}
+
+/// The connection of an entry, which has one as long as it is there.
+pub fn live(w: *Worker, h: quic.endpoint.Handle) *quic.Connection {
+    return w.e.get(h) orelse @panic("an entry without a connection");
 }
 
 pub fn over(j: *Job) bool {

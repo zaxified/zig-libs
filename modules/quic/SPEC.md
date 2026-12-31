@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2026-12-31 (3777/3933, 156 eq) · src 3dcf7c8efef83b3e
+**Audit:** review 2026-12-28 · mutation 2026-12-31 (3787/3944, 157 eq) · src 712bfb1109c494f0
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -158,7 +158,13 @@ with `acceptStream`.
 - **A share for each stream:** `send_stream_share` (16 KiB) may be held by any stream even when the others have filled
   `send_conn_cap`. Without it 16 streams that the peer does not read, paused downloads say, stop every other answer of the
   connection. While the cap is full, `writable` comes for a stream's own share as its own octets are acknowledged.
-- **Borrowed pieces** hold none of our memory and do not count against the send caps; copied octets do
+- **What one stream holds:** `send_stream_cap` (256 KiB), or two congestion windows where that is more, as far as the
+  peer's credit for the stream lets the octets go; a stream whose peer gives no credit holds the cap. The fixed cap
+  alone was a stream's own bound on a path with a large window: the cap in a round trip (256 KiB at 300 ms are
+  7 Mbit/s whatever the link carries), and what an acknowledgement freed was written and sent as it came, in datagrams
+  that were not full. `send_conn_cap` (4 MiB) and the endpoint's allowance bound the connection as before, so a
+  connection sends no more than those in a round trip. Measured over a link: `quicio`'s SPEC, "Over a link".
+
   (`send_stream_cap`, `send_conn_cap`). `release` is called once per accepted piece: acknowledged, reset, or
   `deinit`. It must not call into the library.
 - **0-RTT:** `rejectEarlyData` drops every stream, event and frame in flight, releases borrowed pieces once and
@@ -1146,7 +1152,7 @@ All of it is in `connection_mtu.zig`.
 | A probe | A datagram of its own with a PING and padding, so its loss costs nothing. It counts in the window and is asked for a permit like data; lost, it is no sign of congestion (§14.4) and says nothing about ECN |
 | When | One at a time, with a datagram's worth of data under way, on an address that is proved. There is no timer: who sends nothing needs no larger datagrams, and an idle connection does not wake for it |
 | Which size | The ceiling first, because most paths carry it. After three losses the middle one of the steps below it, and so on: 1232, 1392, 1420, 1444, 1452, 1472, 4096, 8952. At most 12 probes of a ceiling up to 8952 |
-| The path carries less now | 6 packets of more than 1200 octets lost, none of that kind acknowledged that was sent after the first of them; or the second probe timeout in a row. Back to 1200, and the next search after 60 s |
+| The path carries less now | 6 packets of more than 1200 octets lost, none of that kind acknowledged that was sent after the first of them, and one of them sent when the first was known to be lost; or the second probe timeout in a row. Back to 1200, and the next search after 60 s |
 | The path carries more now | After a search that ended below the ceiling the next one after 10 minutes |
 | The peer has another port | The size stays, and the rule above notices a narrower path. A probe under way is forgotten, and what was sent before the change does not count when it is lost: it went to the port before |
 | Another host | 1200 and a new search. Its acknowledgment of a probe that went to the address before does not count. Back at the old address the old size is back too |
@@ -1169,7 +1175,11 @@ All of it is in `connection_mtu.zig`.
 - **`transmit` with less room than the size in use** makes datagrams that fit, down to 1200 octets, so a driver with a buffer of 1200 works
   under any configuration. With less than that it gives null.
 - **Congestion is told from a narrow path** by what comes after a loss: a burst that a full queue drops has large packets behind it that
-  arrive. Six in a row without one that does are taken for the path. A wrong verdict costs a sixth of the rate for a minute.
+  arrive. Six in a row without one that does are taken for the path, if one of them was sent when the first was known
+  to be lost: a queue drops a whole batch of full datagrams, the short one behind it arrives and tells, and the large
+  ones under way by then have not had the time to arrive. Without that rule a link of 100 Mbit/s with a queue of 200
+  packets (netem, `quicio`'s `tools/link.zig`) took the size back to 1200 in 5 of 43 downloads with CUBIC, at the end
+  of slow start. A wrong verdict costs a sixth of the rate for a minute.
 - **A blackout** of two timeouts looks the same as a narrow path and has the same price.
 - **A datagram longer than we said** is read like any other if it comes (RFC 9000 §18.2 only lets us not do so), where it lies;
   one that is ahead of its keys is dropped, because it does not fit into the chunk that would keep it.
@@ -1472,17 +1482,21 @@ pressure: a connection that is past its allowance by what it holds beside its an
 
 | Slow clients | none | 9 | 36 | 100 | 300 | new ones refused from |
 |---|---|---|---|---|---|---|
-| give no credit | 4.56 s | 4.56 s | 4.56 s | 4.56 s | 4.56 s | 583 |
-| give all credit, acknowledge nothing | 4.56 s | 4.56 s | 4.56 s | 4.56 s | 4.56 s | 388 |
-| take 20 MiB fast, then give no more credit | 4.56 s | 4.56 s | 4.56 s | 4.56 s | not measured | above 100 |
-| take 20 MiB fast, then acknowledge nothing | 4.56 s | 4.56 s | 4.56 s | refused | refused | **59** |
-| take 1 MiB fast, then acknowledge nothing | 4.56 s | 4.56 s | 11.06 s | refused | refused | **41** |
+| give no credit | 1.26 s | 1.34 s | 1.34 s | 1.34 s | 1.52 s | 570 |
+| give all credit, acknowledge nothing | 1.26 s | 1.34 s | 1.34 s | 1.34 s | 2.08 s | 381 |
+| take 20 MiB fast, then give no more credit | 1.26 s | 1.32 s | 1.32 s | 1.34 s | not measured | above 100 |
+| take 20 MiB fast, then acknowledge nothing | 1.26 s | 1.34 s | 3.88 s | refused | refused | **59** |
+| take 1 MiB fast, then acknowledge nothing | 1.26 s | 1.34 s | 11.32 s | refused | refused | **41** |
+
+The download holds two congestion windows of its path, or what is left of the allowance where that is less: beside 300
+slow ones 0.9 to 2 MiB were left of it, beside 36 that went deaf 0.1 to 0.3 MiB. Until 2026-12-31 a stream held 256 KiB
+whatever the window was, and every time of the table was 4.56 s but the 11.06 s of the last row.
 
 **What is not promised.** *A client that takes much, fast, and then falls silent* keeps all that was in flight until its connection ends: its window was large by right, and nothing takes the octets back. The last two rows say how few of them fill the ceiling. They cost whoever
 does it that much of real traffic each, and nobody else is closed for them. But from some 41 to 59 of them for each 64 MiB new clients are refused, and others are slower before that
-(11.06 s instead of 4.56 s beside 36). One that sends nothing any more goes by the idle timeout. One that sends PINGs stays: no clock of `quic` ends it, so what runs over the connection has to close it, by `SendProgress.out_all` and `acked_all` (`http3` does after a `write_timeout`). In the runs of the
+(3.88 s and 11.32 s instead of 1.26 s beside 36). One that sends nothing any more goes by the idle timeout. One that sends PINGs stays: no clock of `quic` ends it, so what runs over the connection has to close it, by `SendProgress.out_all` and `acked_all` (`http3` does after a `write_timeout`). In the runs of the
 table the idle timeout was 600 s, so nothing ended them. One that acknowledges a little at a time is ended by neither: `http3`'s least rate asks for so few octets that it can keep what it has for some 17
-windows, a quarter of an hour (reckoned; its SPEC). What helps: a larger ceiling, a shorter clock, a limit of connections for each address. *An honest upload* whose reader is slow goes if it is the one with most unread octets when
+windows, a quarter of an hour, and longer where one answer holds more than 256 KiB (reckoned; its SPEC). What helps: a larger ceiling, a shorter clock, a limit of connections for each address. *An honest upload* whose reader is slow goes if it is the one with most unread octets when
 the ceiling is passed: that is the one case left in which a client that does nothing wrong is closed. *Idle connections* cost their state and the 16 KiB: 8,313 octets and
 16,384, so about 2,700 for each 64 MiB have a place before new ones are refused (644 in 16 MiB, measured), and fewer with state of what runs over them (`http3`: about 2,300).
 
@@ -1577,7 +1591,7 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
 | **handshakes at the worst moment, all together** (`drop_from` full, and each of them then takes all it can get) | **196 MB (187 MiB)**: 4,000 times 49,100 octets. **Without AES instructions 164 MB (156 MiB)**: `drop_from.octets` is full with 1,400, and they grow to 116,988 octets. In general no more than `drop_from.octets` and 21,040 for each. Clients that wait are 0.5 MiB more |
 | **100,000 connections** | **0.8 GB idle**, their tables included; 1.1 GB in the benchmark below, probably because its clients went away before they acknowledged the last packets |
 | allocator calls of a handshake, once the pool and the spare connections are warm | 16 at the server, 16 at the client |
-| allocator calls for a packet | 0.20 sent, 0.03 received (a megabyte of 727 packets: 149 and 21, most of them for tables that grow and shrink) |
+| allocator calls for a packet | 0.44 sent, 0.06 received (a megabyte of 716 packets: 316 and 41, for tables that grow and shrink and for the chunks a sender holds above the 128 KiB the pool keeps free; 149 and 21 for 727 packets while a stream held 256 KiB at most) |
 
 Time (`zig build bench-quic`, `BENCH_ENDPOINT=100,100000`; ReleaseFast, i7-7920HQ, three cores set apart, 2026-12-24, best of 3; connections drawn at random):
 
@@ -1803,6 +1817,16 @@ went (the window copied after a loss that assigns none; an early return of `pace
   `head` arithmetic of the sent-packet table with snapshots. What holds those is the oracle (693 samples compared with
   ngtcp2's state) and the bottleneck runs, not a mutant.
 
+**Mutation 2026-12-31, delta of what one stream holds and of the narrow-path verdict (11 mutants, ReleaseSafe: 8 of
+`streamCap` and its two uses in `streams.zig`, 3 of `known` in `connection_mtu.zig`):** 10 killed, 1 equivalent, 0
+open. One survived the suite as it stood with the change: the credit that is left counted without what the stream
+holds already (the test of the peer's credit wrote all of it in one call); the test writes in two pieces now.
+- *Equivalent (1):* `streamCap` against the plain cap in the condition of `write` that puts a writer in line. That
+  half decides only where the connection's cap is not reached and the write took all that fitted. What fitted is
+  then either what `streamCap` left (the stream holds at least the cap: false both ways) or, in a pressed pool, the
+  credit that is left and what may be ahead of it; after such a write no credit is left, `streamCap` is the cap or
+  what the stream holds, and the two conditions say the same.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -1975,10 +1999,18 @@ not change.
 ## Open
 
 - The quic-go anchor holds no packet header; headers rest on the RFC appendices.
-- Not run against a peer over a real network, only quic-go on the loopback address.
+- Not run against a peer over the Internet. Since 2026-12-31 over links with a rate, a delay, a queue and loss that
+  netem makes between network namespaces, beside quic-go and against it (`quicio`'s SPEC, "Over a link"): two
+  findings, both fixed (what one stream holds; a burst of loss taken for a narrow path). What such a link does not
+  have: other traffic, routers that change the path, policers, and a receiver that is not on the same machine.
 
 ## Backlog / deferred
 
+- **The first congestion window as an option** (2026-12-31, from the links of `quicio`'s `tools/link.zig`). It is
+  the 10 datagrams of RFC 9002 §7.2 (12,000 octets), and nothing sets another. quic-go begins with 32 packets, and
+  over a round trip of 300 ms its 4 MB arrived half a second before ours (5.0 to 5.3 s against 5.6 to 5.7 s), which
+  is 1.7 doublings (reckoned). To decide with it: what a server may send to an address it has only just proved,
+  and whether a resumed connection may begin where the last one was. Size: S for the option.
 - **A share of half-open handshakes for each host** (2026-12-31, exposure audit; read from the code, not run). One
   address that answers Retries (an Initial, the Retry, the Initial again with the token, then silence; about 400 a
   second) fills `drop_from` (4000 handshakes, or its octets first) within the handshake timeout, and from then on
