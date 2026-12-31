@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-31** — **ADDED** (`mux`): `Gate.waitUntil(seen, deadline)`, `Gate.wait` that ends with `error.Timeout`
+  at a deadline of the awake clock, and `Gate.deadlineIn(ms)`, which makes one. On both paths of a gate (a futex, and
+  a condition of an `Io`). For a session whose handler waits a bounded time for something its owner brings: `http3`
+  uses it for `Datagrams.receiveBy` and `sendBy`. Nothing that exists changes.
+
 - **2026-12-30** — **ADDED** (`mux`): `Gate.held()`, true while somebody has the gate's lock (always on the sequential
   path, which has none), and `dropJob` asserts it. A session that drops a job without the lock is now stopped by every
   test that passes there with handlers on other tasks, not only by one that loses the race for the map. Behaviour of a

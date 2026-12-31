@@ -269,10 +269,35 @@ in capsules (`http3.capsule.writeDatagram`, `nextDatagram`), which both ends hav
 is the header that says so. WebSockets have no datagrams.
 
 What was sent before a side ended its part of the request arrives before the end, as far as the path keeps the order:
-UDP may not, and a datagram behind the end of its stream is dropped. After a reset what waits may be dropped. `receive`
-has no deadline: it ends with the peer's end, the connection, or a cancel of the task; the peer's end is seen only when
-the stream's octets have been read or fit the window. `send` saying `Unsupported` at a server may also mean that the
-client's SETTINGS are not there yet.
+UDP may not, and a datagram behind the end of its stream is dropped. One that is at the server *ahead* of its request
+(another packet carried it) waits for the head, half a second at the most, 4 of a connection at once
+(`datagrams.ahead`, `ahead_wait_ms`; 0 drops them). After a reset what waits may be dropped. `receive` ends with the
+peer's end, the connection, or a cancel of the task; the peer's end is seen only when the stream's octets have been
+read or fit the window. `send` saying `Unsupported` at a server may also mean that the client's SETTINGS are not there
+yet.
+
+With a time, and without a thread in between:
+
+```zig
+// A tunnel with something to do when its peer is silent.
+const payload = d.receiveBy(&buf, 15_000) catch |err| switch (err) {
+    error.Timeout => return keepAlive(),
+    else => return err,
+};
+// A sender that would rather be slowed down than lose: waits for room where `send` says `QueueFull`.
+try d.sendBy(bytes, 200);
+
+// Each datagram straight to where it goes, on the task that drives the connection.
+fn toSocket(ctx: ?*anyopaque, payload: []const u8) void {
+    const socket: *Socket = @ptrCast(@alignCast(ctx.?));
+    socket.sendNoWait(payload); // quick, and nothing of `d`, the request or the connection: its lock is held
+}
+d.listen(.{ .ctx = &socket, .call = toSocket });
+defer d.listen(null); // before `socket` goes, and before the handler returns
+```
+
+A tunnel lasts as long as its handler: a handler that listens still stays until the tunnel is over (it reads the other
+direction, or waits for the stream's end).
 
 **0-RTT** is off. With `.early_data = .{}` (and `tls.tickets`) a client that comes back may send requests in its first
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
@@ -280,7 +305,8 @@ flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRAC
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
 
 **With datagrams** one client can make the server hold, besides what follows, 1 MiB of datagrams nobody has read for
-each connection (`datagrams.connection_octets`; the oldest go), 4 of a request that waits for a handler. A client holds
+each connection (`datagrams.connection_octets`; the oldest go), 4 of a request that waits for a handler, and 4 (16 KiB
+at the most) that came ahead of their requests, for half a second. A client holds
 up to `datagrams.octets` (64 KiB) for each such request it has open.
 
 **What one client can make the server hold** of request bodies nobody has read: `connections.max_connection_window`

@@ -610,13 +610,16 @@ const Chat = struct {
     most: std.atomic.Value(usize) = .init(0),
     /// How the last `send` ended.
     result: std.atomic.Value(u32) = .init(0),
+    /// What the listener was told, each with a bar behind it.
+    heard_log: [64]u8 = undefined,
+    heard_len: std.atomic.Value(usize) = .init(0),
 
     fn step(c: *Chat) void {
         _ = c.said.fetchAdd(1, .release);
         while (c.go.load(.acquire) < c.said.load(.acquire)) std.Thread.yield() catch {};
     }
 
-    fn outcome(c: *Chat, r: datagram.SendError!void) void {
+    fn outcome(c: *Chat, r: anyerror!void) void {
         c.result.store(if (r) |_| 0 else |err| @intFromError(err), .release);
     }
 
@@ -674,7 +677,49 @@ const Chat = struct {
             if (got) |_| {} else |err| c.result.store(@intFromError(err), .release);
             c.outcome(d.send("x"));
             _ = c.said.fetchAdd(1, .release);
+        } else if (std.mem.eql(u8, req.path, "/by")) {
+            var buf: [64]u8 = undefined;
+            // None comes in the time given, and then one does.
+            c.outcome(if (d.receiveBy(&buf, 30)) |_| {} else |err| err);
+            c.step();
+            const got = d.receiveBy(&buf, 60_000) catch null;
+            c.most.store(if (got) |bytes| bytes.len + 1 else 0, .release);
+            c.step();
+        } else if (std.mem.eql(u8, req.path, "/room")) {
+            // The queue holds one, and the transport takes none.
+            try d.send("1st");
+            c.outcome(d.send("2nd"));
+            c.step();
+            c.outcome(d.sendBy("2nd", 0));
+            c.step();
+            c.outcome(d.sendBy("2nd", 30));
+            c.step();
+            c.outcome(d.sendBy("2nd", 60_000));
+            c.step();
+        } else if (std.mem.eql(u8, req.path, "/listen")) {
+            c.step();
+            d.listen(.{ .ctx = c, .call = heard });
+            c.step();
+            d.listen(null);
+            c.step();
+            var buf: [64]u8 = undefined;
+            const got = d.tryReceive(&buf) catch null;
+            c.most.store(if (got) |bytes| bytes.len + 1 else 0, .release);
+            c.step();
         }
+    }
+
+    /// The listener: under the connection's lock, whoever calls it.
+    fn heard(ctx: ?*anyopaque, payload: []const u8) void {
+        const c: *Chat = @ptrCast(@alignCast(ctx.?));
+        const at = c.heard_len.load(.acquire);
+        @memcpy(c.heard_log[at..][0..payload.len], payload);
+        c.heard_log[at + payload.len] = '|';
+        c.heard_len.store(at + payload.len + 1, .release);
+    }
+
+    fn heardSoFar(c: *const Chat) []const u8 {
+        return c.heard_log[0..c.heard_len.load(.acquire)];
     }
 };
 
@@ -684,9 +729,11 @@ fn chatTo(comptime path: []const u8) [5]Field {
     return f;
 }
 
-fn chatRig(r: *Rig(StreamsTransport), c: *Chat, how: struct { most: usize = 60, octets: u32 = 1 << 16, offered: bool = true, threads: bool = true }) !void {
+const ChatHow = struct { most: usize = 60, octets: u32 = 1 << 16, queue: u16 = 32, ahead: u8 = 4, ahead_wait_ms: u32 = 500, offered: bool = true, threads: bool = true };
+
+fn chatRig(r: *Rig(StreamsTransport), c: *Chat, how: ChatHow) !void {
     try r.init(.{
-        .options = .{ .handler = Chat.handler, .context = c, .connect_protocols = &.{"chat"}, .websocket = true, .datagrams = .{ .octets = how.octets }, .stream_request = always },
+        .options = .{ .handler = Chat.handler, .context = c, .connect_protocols = &.{"chat"}, .websocket = true, .datagrams = .{ .octets = how.octets, .queue = how.queue, .ahead = how.ahead, .ahead_wait_ms = how.ahead_wait_ms }, .stream_request = always },
         .client = .{ .datagrams = how.offered },
         .threads = how.threads,
     });
@@ -709,6 +756,47 @@ test "datagrams sent before the head of the response wait for it" {
     for (0..4) |_| _ = try r.turn();
     try testing.expectEqual(1, r.h.t(.server).datagrams_sent);
     try testing.expectEqualStrings("\x00early", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
+}
+
+/// The octets a request holds when its head has been read, of the datagrams `ahead` that were here `pause`
+/// before it. Its handler has not taken any.
+fn heldAhead(how: ChatHow, ahead: []const []const u8, pause: u64) !usize {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, how);
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    r.h.t(.server).datagrams_in = ahead;
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(0, heldDatagrams(&r));
+    try r.wait(pause);
+    // A handler that sits in its first step, and then returns.
+    _ = try r.request(&chat_fields, false);
+    try r.until(&c.said, 1);
+    for (0..4) |_| _ = try r.turn();
+    return heldDatagrams(&r);
+}
+
+test "a datagram that is here before its request waits for the head as the options say: so many, of so many octets, for so long" {
+    const ms = std.time.ns_per_ms;
+    // Two of the four there may be, and both are the request's when its head is read.
+    try testing.expectEqual(3, try heldAhead(.{}, &.{ "\x00a", "\x00bc" }, 0));
+    // None are kept, or the newest one.
+    try testing.expectEqual(0, try heldAhead(.{ .ahead = 0 }, &.{ "\x00a", "\x00bc" }, 0));
+    try testing.expectEqual(2, try heldAhead(.{ .ahead = 1 }, &.{ "\x00a", "\x00bc" }, 0));
+    // No longer than a request's queue takes, and never more than the session's 16 KiB.
+    try testing.expectEqual(3, try heldAhead(.{ .octets = 3 }, &.{ "\x00abcd", "\x00abc" }, 0));
+    // One that is too long for the queue is not kept at all: it does not push out one that fits.
+    try testing.expectEqual(3, try heldAhead(.{ .octets = 3, .ahead = 1 }, &.{ "\x00abc", "\x00abcd" }, 0));
+    const long: [1 + 16 * 1024 + 1]u8 = @splat(0);
+    try testing.expectEqual(16 * 1024, try heldAhead(.{}, &.{long[0 .. long.len - 1]}, 0));
+    try testing.expectEqual(0, try heldAhead(.{}, &.{&long}, 0));
+    // For as long as the option says, to the nanosecond.
+    try testing.expectEqual(3, try heldAhead(.{ .ahead_wait_ms = 100 }, &.{ "\x00a", "\x00bc" }, 100 * ms));
+    try testing.expectEqual(0, try heldAhead(.{ .ahead_wait_ms = 100 }, &.{ "\x00a", "\x00bc" }, 100 * ms + 1));
+    try testing.expectEqual(3, try heldAhead(.{}, &.{ "\x00a", "\x00bc" }, 500 * ms));
+    try testing.expectEqual(0, try heldAhead(.{}, &.{ "\x00a", "\x00bc" }, 500 * ms + 1));
 }
 
 test "datagrams the transport has no room for wait, in their order, and the owner is woken for one" {
@@ -741,6 +829,150 @@ test "datagrams the transport has no room for wait, in their order, and the owne
     for (0..4) |_| _ = try r.turn();
     try testing.expectEqualStrings("\x00two", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
     try testing.expectEqual(2, r.h.t(.server).datagrams_sent);
+}
+
+fn awakeNow() i96 {
+    return std.Io.Clock.awake.now(testing.io).nanoseconds;
+}
+
+/// Waits for the handler while the owner rests: nobody takes anything out of a queue meanwhile.
+fn saidAtRest(r: *Rig(StreamsTransport), c: *Chat, n: u32) !void {
+    const w: rigs.Watchdog = .start();
+    while (c.said.load(.acquire) < n) {
+        try r.within(&w);
+        std.Thread.yield() catch {};
+    }
+}
+
+test "a wait for a datagram with a time ends by itself and the request goes on: the next one is read" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    const id = try r.request(&chatTo("/by"), false);
+    try r.until(&c.said, 1);
+    const began = awakeNow();
+    c.go.store(1, .release);
+    try r.until(&c.said, 2);
+    try testing.expectEqual(@intFromError(error.Timeout), c.result.load(.acquire));
+    try testing.expect(awakeNow() - began >= 30 * std.time.ns_per_ms);
+    // The handler waits again, and the datagram that comes wakes it.
+    c.go.store(2, .release);
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(2, c.said.load(.acquire));
+    r.h.t(.server).datagrams_in = &.{"\x00ping"};
+    try r.until(&c.said, 3);
+    try testing.expectEqual(5, c.most.load(.acquire));
+    try testing.expect(!r.seen(id).ended);
+}
+
+test "a send that waits for room: Timeout while the queue stays full, and through as soon as the owner has taken one out" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{ .queue = 1 });
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    r.h.t(.server).datagram_room = 0;
+    try r.run();
+    _ = try r.request(&chatTo("/room"), false);
+    try r.until(&c.said, 1);
+    // The head of the response is out, and the owner rests: the queue is what the handler makes of it.
+    for (0..4) |_| _ = try r.turn();
+    c.go.store(1, .release);
+    // `send` does not wait.
+    try saidAtRest(&r, &c, 2);
+    try testing.expectEqual(@intFromError(error.QueueFull), c.result.load(.acquire));
+    try testing.expect(!askedForRoom(&r));
+    // With no time to wait it is the same under the other name.
+    c.go.store(2, .release);
+    try saidAtRest(&r, &c, 3);
+    try testing.expectEqual(@intFromError(error.Timeout), c.result.load(.acquire));
+    // With 30 ms it takes them.
+    const began = awakeNow();
+    c.go.store(3, .release);
+    try saidAtRest(&r, &c, 4);
+    try testing.expectEqual(@intFromError(error.Timeout), c.result.load(.acquire));
+    try testing.expect(awakeNow() - began >= 30 * std.time.ns_per_ms);
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(0, r.h.t(.server).datagrams_sent);
+    // Whoever waited left word for the owner, to be told of room.
+    try testing.expect(askedForRoom(&r));
+    // With a minute the handler sleeps. Then there is room for one: the first leaves, and the sender is woken
+    // for it, long before its minute is over.
+    c.go.store(4, .release);
+    const w: rigs.Watchdog = .start();
+    while (true) {
+        try r.within(&w);
+        r.conn.gate.lock();
+        const parked = r.conn.gate.parked;
+        r.conn.gate.unlock();
+        if (parked != 0) break;
+        std.Thread.yield() catch {};
+    }
+    try testing.expectEqual(4, c.said.load(.acquire));
+    r.h.t(.server).datagram_room = 1;
+    try r.until(&c.said, 5);
+    try testing.expectEqual(0, c.result.load(.acquire));
+    try testing.expectEqualStrings("\x001st", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
+    r.h.t(.server).datagram_room = 1;
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqualStrings("\x002nd", r.h.t(.server).datagram_out[0..r.h.t(.server).datagram_out_len]);
+    try testing.expectEqual(2, r.h.t(.server).datagrams_sent);
+    // It was told once, and nobody waits now.
+    try testing.expect(!askedForRoom(&r));
+}
+
+/// A sender of some request of the connection found its queue full and waits to be told of room.
+fn askedForRoom(r: *Rig(StreamsTransport)) bool {
+    r.conn.gate.lock();
+    defer r.conn.gate.unlock();
+    for (r.conn.outs.items) |o| if (o.dg) |d| if (d.full) return true;
+    return false;
+}
+
+fn heldDatagrams(r: *Rig(StreamsTransport)) usize {
+    r.conn.gate.lock();
+    defer r.conn.gate.unlock();
+    return r.conn.dg_held;
+}
+
+test "a handler that listens is told what was queued inside the call and what comes after it by the owner; when it stops, the queue is back" {
+    var c: Chat = .{};
+    var r: Rig(StreamsTransport) = undefined;
+    try chatRig(&r, &c, .{});
+    defer r.deinit();
+    defer c.go.store(100, .release);
+    try r.run();
+    _ = try r.request(&chatTo("/listen"), false);
+    try r.until(&c.said, 1);
+    c.go.store(1, .release);
+    try r.until(&c.said, 2);
+    // Two come while nobody listens: they are queued, and held.
+    const q = r.h.t(.server);
+    q.datagrams_in = &.{ "\x00a", "\x00bc" };
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqual(3, heldDatagrams(&r));
+    c.go.store(2, .release);
+    try r.until(&c.said, 3);
+    try testing.expectEqualStrings("a|bc|", c.heardSoFar());
+    try testing.expectEqual(0, heldDatagrams(&r));
+    // The handler sits in its step, and the owner tells the next one: nothing is kept.
+    q.datagrams_in = &.{"\x00d"};
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqualStrings("a|bc|d|", c.heardSoFar());
+    try testing.expectEqual(0, heldDatagrams(&r));
+    // No listener: what comes waits for `receive` again.
+    c.go.store(3, .release);
+    try r.until(&c.said, 4);
+    q.datagrams_in = &.{"\x00ef"};
+    for (0..4) |_| _ = try r.turn();
+    try testing.expectEqualStrings("a|bc|d|", c.heardSoFar());
+    try testing.expectEqual(2, heldDatagrams(&r));
+    c.go.store(4, .release);
+    try r.until(&c.said, 5);
+    try testing.expectEqual(3, c.most.load(.acquire));
 }
 
 test "datagrams sent at the very end of a response go in front of it, with a body and without one" {

@@ -507,7 +507,7 @@ test "a datagram is bound to its request, and goes out behind the head of the re
     const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
     const s = h.ses(.server);
     const q = h.t(.server);
-    // Quarter stream id 0: this request. 5: a stream that may yet be opened, so it is dropped.
+    // Quarter stream id 0: this request. 5: a stream that may yet be opened; it waits for that, and here in vain.
     q.datagrams_in = &.{ "\x00one", "\x05lost", "\x00", "\x00two" };
     try h.run();
     try testing.expectEqualStrings("one||two|", h.seen(.server, id).datagrams.items);
@@ -661,6 +661,184 @@ test "a datagram that is there before the head of its request is read is given t
     h.t(.server).datagrams_in = &.{"\x00late"};
     try h.run();
     try testing.expectEqualStrings("early|", h.seen(.server, id).datagrams.items);
+}
+
+/// `datagramServer` with its own bounds for what comes ahead of a head.
+fn aheadServer(h: *Harness(StreamsTransport), ahead: session.Ahead) !void {
+    var limits = datagram_limits;
+    limits.datagrams_ahead = ahead;
+    try h.init(gpa, .{ .client = null, .server = limits, .config = .{} });
+    errdefer h.deinit();
+    _ = try h.uni(.client, takes_datagrams);
+    h.t(.server).datagram_max = 60;
+    try h.run();
+}
+
+test "a datagram that came before the stream of its request waits for the head, and is told before what came behind it" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    const s = h.ses(.server);
+    // Quarter stream ids 0 and 1: the first two requests, of which neither is there.
+    h.t(.server).datagrams_in = &.{ "\x00a", "\x01other", "\x00b" };
+    try h.run();
+    try testing.expectEqual(3, s.ahead.items.len);
+    try testing.expectEqual(7, s.ahead_octets);
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try h.open(.client, .bidi);
+    try h.write(.client, id, try message(&bytes, &chat_fields, null));
+    // The head and a datagram behind it are there in the same turn.
+    for (0..20) |_| _ = h.pair.step();
+    h.t(.server).datagrams_in = &.{"\x00c"};
+    try h.run();
+    try testing.expectEqualStrings("a|b|c|", h.seen(.server, id).datagrams.items);
+    // The other request's waits on, and not for ever.
+    try testing.expectEqual(1, s.ahead.items.len);
+    try testing.expectEqual(5, s.ahead_octets);
+    try h.wait(second);
+    try testing.expectEqual(0, s.ahead.items.len);
+    try testing.expectEqual(0, s.ahead_octets);
+    const later = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqualStrings("", h.seen(.server, later).datagrams.items);
+    try testing.expectEqual(null, h.end(.server).closed);
+}
+
+test "datagrams ahead of two requests go to each its own, in the order they came" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    const s = h.ses(.server);
+    // Quarter stream id 1 is the second request: stream 4.
+    h.t(.server).datagrams_in = &.{ "\x01y", "\x00x", "\x01z" };
+    try h.run();
+    try testing.expectEqual(3, s.ahead.items.len);
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const first = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqualStrings("x|", h.seen(.server, first).datagrams.items);
+    try testing.expectEqual(2, s.ahead.items.len);
+    try testing.expectEqual(2, s.ahead_octets);
+    const next = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqual(@as(u62, 4), @backingInt(next));
+    try testing.expectEqualStrings("y|z|", h.seen(.server, next).datagrams.items);
+    try testing.expectEqualStrings("x|", h.seen(.server, first).datagrams.items);
+    try testing.expectEqual(0, s.ahead.items.len);
+    try testing.expectEqual(0, s.ahead_octets);
+    try testing.expectEqual(null, h.end(.server).closed);
+}
+
+test "a datagram ahead of its head is kept for as long as the bound says, and no longer" {
+    const wait = 100 * std.time.ns_per_ms;
+    for ([_]struct { after: u64, given: []const u8 }{
+        .{ .after = wait, .given = "x|" },
+        .{ .after = wait + 1, .given = "" },
+    }) |case| {
+        var h: Harness(StreamsTransport) = undefined;
+        try aheadServer(&h, .{ .wait = wait });
+        defer h.deinit();
+        h.t(.server).datagrams_in = &.{"\x00x"};
+        // The clock stands while the server alone is served.
+        try h.only(.server);
+        try testing.expectEqual(1, h.ses(.server).ahead.items.len);
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try h.open(.client, .bidi);
+        try h.write(.client, id, try message(&bytes, &chat_fields, null));
+        h.now += case.after;
+        try h.only(.server);
+        try testing.expectEqual(@as(u32, 1), h.seen(.server, id).heads);
+        try testing.expectEqualStrings(case.given, h.seen(.server, id).datagrams.items);
+        try testing.expectEqual(0, h.ses(.server).ahead.items.len);
+    }
+}
+
+test "datagrams ahead of their heads are bounded in number and in octets: the oldest go, and one that is too long itself" {
+    var h: Harness(StreamsTransport) = undefined;
+    try aheadServer(&h, .{ .count = 2, .octets = 10 });
+    defer h.deinit();
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    // The third is one too many: the first goes.
+    q.datagrams_in = &.{ "\x00one", "\x00two", "\x00three" };
+    try h.run();
+    try testing.expectEqual(2, s.ahead.items.len);
+    try testing.expectEqual(8, s.ahead_octets);
+    // Six octets beside the eight are too many: both go, and with them the count is no matter.
+    q.datagrams_in = &.{"\x00123456"};
+    try h.run();
+    try testing.expectEqual(1, s.ahead.items.len);
+    try testing.expectEqual(6, s.ahead_octets);
+    // Eleven never fit, and nothing goes for them; ten fit beside nothing, so the one kept goes.
+    q.datagrams_in = &.{"\x0012345678901"};
+    try h.run();
+    try testing.expectEqual(1, s.ahead.items.len);
+    try testing.expectEqual(6, s.ahead_octets);
+    q.datagrams_in = &.{"\x000123456789"};
+    try h.run();
+    try testing.expectEqual(1, s.ahead.items.len);
+    try testing.expectEqual(10, s.ahead_octets);
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqualStrings("0123456789|", h.seen(.server, id).datagrams.items);
+
+    // With a count of none they are dropped, as before there was a wait.
+    var none: Harness(StreamsTransport) = undefined;
+    try aheadServer(&none, .{ .count = 0 });
+    defer none.deinit();
+    none.t(.server).datagrams_in = &.{"\x00x"};
+    try none.run();
+    try testing.expectEqual(0, none.ses(.server).ahead.items.len);
+    const lone = try rawRequest(StreamsTransport, &none, try message(&bytes, &chat_fields, null), false);
+    try testing.expectEqualStrings("", none.seen(.server, lone).datagrams.items);
+}
+
+test "a datagram ahead of a request that takes none ends it; one ahead of a request that was given up goes; a client keeps none" {
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    {
+        var h: Harness(StreamsTransport) = undefined;
+        try datagramServer(&h, takes_datagrams);
+        defer h.deinit();
+        h.t(.server).datagrams_in = &.{"\x00stray"};
+        try h.run();
+        const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &post, null), false);
+        try testing.expectEqual(code.datagram_error, h.seen(.server, id).failed.?);
+        try testing.expectEqualStrings("", h.seen(.server, id).datagrams.items);
+        try testing.expectEqual(0, h.ses(.server).ahead.items.len);
+        try testing.expectEqual(null, h.end(.server).closed);
+    }
+    {
+        var h: Harness(StreamsTransport) = undefined;
+        try datagramServer(&h, takes_datagrams);
+        defer h.deinit();
+        h.t(.server).datagrams_in = &.{"\x00x"};
+        try h.run();
+        // Two octets of a head, and then the client gives the request up.
+        const id = try h.open(.client, .bidi);
+        const whole = try message(&bytes, &chat_fields, null);
+        try h.write(.client, id, whole[0..2]);
+        try h.run();
+        try testing.expectEqual(1, h.ses(.server).ahead.items.len);
+        h.t(.client).reset(id, code.request_cancelled);
+        try h.run();
+        try testing.expectEqual(0, h.ses(.server).ahead.items.len);
+        try testing.expectEqual(0, h.ses(.server).ahead_octets);
+    }
+    {
+        // A client opens its requests itself: a datagram for one it has not sent is for nothing.
+        var h: Harness(StreamsTransport) = undefined;
+        try h.init(gpa, .{ .client = datagram_limits, .server = datagram_limits, .config = .{} });
+        defer h.deinit();
+        try h.run();
+        h.t(.client).datagrams_in = &.{"\x00x"};
+        try h.run();
+        try testing.expectEqual(0, h.ses(.client).ahead.items.len);
+        const id = try h.ses(.client).request(h.t(.client), &chat_fields, false, h.now);
+        try h.run();
+        try testing.expectEqualStrings("", h.seen(.client, id).datagrams.items);
+    }
 }
 
 test "a field section at the size decoded from the stack, one octet below and above it, whole and in two pieces" {

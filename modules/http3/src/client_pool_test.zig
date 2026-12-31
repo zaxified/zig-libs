@@ -628,45 +628,71 @@ const Lone = struct {
     }
 };
 
-test "datagrams the transport has no room for go in the next turn, in their order" {
-    var e: Lone = .{};
-    try e.pair.init(gpa, 0, .{});
-    defer e.pair.deinit();
-    var p: Lone.Wide = .init(gpa, testing.io, &e, .{ .connections = 1, .idle = 1 << 40, .limits = .{ .datagrams = true } }, nothing, &e, deaf, &e);
-    defer p.finish();
-    const fields = try gpa.dupe(@typeInfo(@FieldType(Exchange, "fields")).pointer.child, &.{
-        .{ .name = ":method", .value = "CONNECT" },
-        .{ .name = ":protocol", .value = "chat" },
-        .{ .name = ":scheme", .value = "https" },
-        .{ .name = ":authority", .value = "a" },
-        .{ .name = ":path", .value = "/" },
-    });
-    const x = try gpa.create(Exchange);
-    x.* = .{
-        .gpa = gpa,
-        .io = testing.io,
-        .route = .{ .key = "a:443>a:443", .name_len = 1, .name_port = 443, .port = 443 },
-        .fields = fields,
-        .early_ok = false,
-        .tunnel = true,
-        .has_body = true,
-        .datagrams = .{},
-    };
-    try testing.expect(x.submit(&p.mailbox));
-    p.look();
-    try located(&p, x, &.{443});
-    defer {
-        e.pair.client = e.place.carrier;
-        p.gone(e.place);
+/// A tunnel with datagrams over `Lone`: its request is sent, and the server has said that it takes them.
+const Tunnel = struct {
+    e: Lone = .{},
+    p: Lone.Wide = undefined,
+    x: *Exchange = undefined,
+
+    /// In place: the pool keeps the address of the engine.
+    fn init(t: *Tunnel, bounds: @import("datagram.zig").Options) !void {
+        const e = &t.e;
+        try e.pair.init(gpa, 0, .{});
+        errdefer e.pair.deinit();
+        t.p = .init(gpa, testing.io, e, .{ .connections = 1, .idle = 1 << 40, .limits = .{ .datagrams = true } }, nothing, e, deaf, e);
+        errdefer t.p.finish();
+        const fields = try gpa.dupe(@typeInfo(@FieldType(Exchange, "fields")).pointer.child, &.{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":protocol", .value = "chat" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = "a" },
+            .{ .name = ":path", .value = "/" },
+        });
+        const x = try gpa.create(Exchange);
+        x.* = .{
+            .gpa = gpa,
+            .io = testing.io,
+            .route = .{ .key = "a:443>a:443", .name_len = 1, .name_port = 443, .port = 443 },
+            .fields = fields,
+            .early_ok = false,
+            .tunnel = true,
+            .has_body = true,
+            .datagrams = bounds,
+        };
+        t.x = x;
+        try testing.expect(x.submit(&t.p.mailbox));
+        errdefer x.drop();
+        t.p.look();
+        try located(&t.p, x, &.{443});
+        errdefer {
+            e.pair.client = e.place.carrier;
+            t.p.gone(e.place);
+        }
+        t.p.connected(e.place, false, false);
+        // The server takes extended CONNECT and datagrams.
+        const control = try e.pair.server.openStream(.uni);
+        _ = try e.pair.server.write(control, "\x00\x04\x04\x08\x01\x33\x01");
+        e.cross();
+        _ = t.p.drive(e.place, 1);
+        try testing.expectEqual(.sent, x.stage);
     }
-    defer x.drop();
-    p.connected(e.place, false, false);
-    // The server takes extended CONNECT and datagrams.
-    const control = try e.pair.server.openStream(.uni);
-    _ = try e.pair.server.write(control, "\x00\x04\x04\x08\x01\x33\x01");
-    e.cross();
-    _ = p.drive(e.place, 1);
-    try testing.expectEqual(.sent, x.stage);
+
+    fn deinit(t: *Tunnel) void {
+        t.x.drop();
+        t.e.pair.client = t.e.place.carrier;
+        t.p.gone(t.e.place);
+        t.p.finish();
+        t.e.pair.deinit();
+    }
+};
+
+test "datagrams the transport has no room for go in the next turn, in their order" {
+    var t: Tunnel = .{};
+    try t.init(.{});
+    defer t.deinit();
+    const e = &t.e;
+    const p = &t.p;
+    const x = t.x;
 
     const d = x.datagramHandle().?;
     const q = &e.place.carrier;
@@ -681,4 +707,93 @@ test "datagrams the transport has no room for go in the next turn, in their orde
     }
     _ = p.drive(e.place, 1);
     try testing.expectEqual(3, q.datagrams_sent);
+}
+
+const Heard = struct {
+    log: [32]u8 = undefined,
+    len: usize = 0,
+
+    fn call(ctx: ?*anyopaque, payload: []const u8) void {
+        const h: *Heard = @ptrCast(@alignCast(ctx.?));
+        @memcpy(h.log[h.len..][0..payload.len], payload);
+        h.log[h.len + payload.len] = '|';
+        h.len += payload.len + 1;
+    }
+};
+
+test "a caller that listens is told what was queued inside the call and what comes after it by the owner; a datagram before the response is kept like any other" {
+    var t: Tunnel = .{};
+    try t.init(.{});
+    defer t.deinit();
+    const x = t.x;
+    const d = x.datagramHandle().?;
+    const q = &t.e.place.carrier;
+    // The server has not answered yet: its datagrams may overtake the head of its response.
+    try testing.expectEqual(.sent, x.stage);
+    q.datagrams_in = &.{ "\x00a", "\x00bc" };
+    _ = t.p.drive(t.e.place, 1);
+    try testing.expectEqual(2, x.datagrams_in.len());
+    var heard: Heard = .{};
+    d.listen(.{ .ctx = &heard, .call = Heard.call });
+    try testing.expectEqualStrings("a|bc|", heard.log[0..heard.len]);
+    try testing.expectEqual(0, x.datagrams_in.len());
+    q.datagrams_in = &.{"\x00d"};
+    _ = t.p.drive(t.e.place, 1);
+    try testing.expectEqualStrings("a|bc|d|", heard.log[0..heard.len]);
+    try testing.expectEqual(0, x.datagrams_in.len());
+    // Nobody listens: the queue has what comes.
+    d.listen(null);
+    q.datagrams_in = &.{"\x00ef"};
+    _ = t.p.drive(t.e.place, 1);
+    try testing.expectEqualStrings("a|bc|d|", heard.log[0..heard.len]);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("ef", (try d.tryReceive(&buf)).?);
+}
+
+fn sendWaiting(x: *Exchange, result: *?anyerror) void {
+    result.* = if (x.datagramHandle().?.sendBy("2nd", 60_000)) |_| null else |err| err;
+}
+
+test "a caller that waits for room in a full queue is woken when the owner has taken a datagram out" {
+    var t: Tunnel = .{};
+    try t.init(.{ .queue = 1 });
+    defer t.deinit();
+    const x = t.x;
+    const q = &t.e.place.carrier;
+    // The transport takes none: the first stays where it is, turn after turn.
+    q.datagram_room = 0;
+    try x.datagramHandle().?.send("1st");
+    t.p.look();
+    _ = t.p.drive(t.e.place, 1);
+    try testing.expectEqual(0, q.datagrams_sent);
+    try testing.expectEqual(1, x.datagrams_out.len());
+
+    var result: ?anyerror = error.NotRun;
+    const caller = try std.Thread.spawn(.{}, sendWaiting, .{ x, &result });
+    // Until it sleeps, with its wish noted.
+    while (true) {
+        x.acquire();
+        const asleep = x.parked and x.datagrams_full;
+        x.release();
+        if (asleep) break;
+        std.Thread.yield() catch {};
+    }
+    // A turn without room changes nothing for it.
+    _ = t.p.drive(t.e.place, 1);
+    x.acquire();
+    try testing.expect(x.parked and x.datagrams_full);
+    x.release();
+    // With room the first goes, and the caller has its place: no minute passes.
+    q.datagram_room = 1;
+    _ = t.p.drive(t.e.place, 1);
+    caller.join();
+    try testing.expectEqual(null, result);
+    try testing.expectEqualStrings("\x001st", q.datagram_out[0..q.datagram_out_len]);
+    try testing.expect(!x.datagrams_full);
+    try testing.expectEqual(1, x.datagrams_out.len());
+    q.datagram_room = 1;
+    t.p.look();
+    _ = t.p.drive(t.e.place, 1);
+    try testing.expectEqualStrings("\x002nd", q.datagram_out[0..q.datagram_out_len]);
+    try testing.expectEqual(2, q.datagrams_sent);
 }

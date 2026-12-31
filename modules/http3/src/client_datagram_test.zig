@@ -17,6 +17,8 @@ const Echo = struct {
     server: *serve.Server,
     /// The most a datagram was said to take.
     most: std.atomic.Value(usize) = .init(0),
+    /// Waits of `patient` that ended with nothing.
+    idle: std.atomic.Value(u32) = .init(0),
 
     fn handler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
         const name = req.connect_protocol orelse return Origin.answer(req, rw);
@@ -34,6 +36,27 @@ const Echo = struct {
                 try up.writer.print("{t}", .{err});
                 try up.writer.flush();
             };
+        }
+    }
+
+    /// The same echo by a handler that waits 20 ms at a time, and counts the waits that brought nothing.
+    fn patient(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+        const e: *Echo = @ptrCast(@alignCast(req.context.?));
+        try rw.upgrade(req.connect_protocol.?);
+        const up = req.upgraded(rw).?;
+        try up.writer.writeAll("h3dg ");
+        try up.writer.flush();
+        const datagrams = e.server.datagrams(req).?;
+        var buf: [1500]u8 = undefined;
+        while (true) {
+            const got = datagrams.receiveBy(&buf, 20) catch |err| switch (err) {
+                error.Timeout => {
+                    _ = e.idle.fetchAdd(1, .release);
+                    continue;
+                },
+                else => return err,
+            };
+            try datagrams.sendBy(got orelse return, 1000);
         }
     }
 
@@ -111,6 +134,46 @@ test "a side that does not ask for datagrams gets none, and capsules carry them 
     try run(false, false);
 }
 
+test "over the loopback: waits with a time end by themselves on both sides, and the tunnel goes on" {
+    var o: Origin = undefined;
+    var options = find.patient;
+    options.datagrams = .{};
+    try o.init(options, .{ .http2 = .alpn() }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    var echo: Echo = .{ .server = &s };
+    var served = h.plain(Echo.patient, &echo);
+    served.http.connect_protocols = &.{"chat"};
+    served.http.datagrams = .{};
+    try h.begin(&s, gpa, served);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.address().getPort()});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+    var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "chat" } });
+    defer res.deinit();
+    var up = res.upgraded().?;
+    try testing.expectEqualStrings("h3dg ", try up.reader().take(5));
+    const d = o.h3.datagrams(&res).?;
+    var buf: [64]u8 = undefined;
+    // Nothing was sent, so nothing comes back.
+    const began = std.Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.Timeout, d.receiveBy(&buf, 30));
+    try testing.expect(began.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() >= 30);
+    // The handler's waits end too, one after another.
+    while (echo.idle.load(.acquire) < 2) {
+        if (began.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() > 20_000) return error.HandlerNeverWaited;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    // And both are there for what comes after.
+    for ([_][]const u8{ "one", "two" }) |m| {
+        try d.sendBy(m, 1000);
+        try testing.expectEqualStrings(m, (try d.receiveBy(&buf, 10_000)).?);
+    }
+    try testing.expect(up.finish(10_000));
+}
+
 test "a WebSocket has no datagrams, whatever the client and the server allow" {
     var o: Origin = undefined;
     var options = find.patient;
@@ -160,7 +223,8 @@ test "sweep: a client's datagram options and handle with any lengths, before and
         var echo: Echo = .{ .server = &s };
         var served = h.plain(Echo.handler, &echo);
         served.http.connect_protocols = &.{"chat"};
-        served.http.datagrams = .{};
+        // What may wait ahead of a head, with the same extremes.
+        served.http.datagrams = .{ .ahead = @truncate(queue), .ahead_wait_ms = octets };
         try h.begin(&s, gpa, served);
         defer s.deinit();
         o.says("h3=\":{d}\"", .{s.address().getPort()});
@@ -188,6 +252,9 @@ test "sweep: a client's datagram options and handle with any lengths, before and
                 };
                 d.send(long[0..n]) catch {};
                 _ = d.tryReceive(buf[0..random.uintAtMost(usize, buf.len)]) catch {};
+                // The calls with a time, with none to wait and with a millisecond.
+                d.sendBy(long[0..n], random.uintLessThan(u32, 2)) catch {};
+                _ = d.receiveBy(buf[0..random.uintAtMost(usize, buf.len)], random.uintLessThan(u32, 2)) catch {};
             }
         }
     };

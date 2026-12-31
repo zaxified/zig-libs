@@ -532,6 +532,44 @@ pub const Gate = struct {
         if (g.gone.load(.acquire)) return error.Closed;
     }
 
+    /// The awake clock `waitUntil` reads, `ms` from now.
+    pub fn deadlineIn(g: *const Gate, ms: u32) std.Io.Timestamp {
+        const now = std.Io.Clock.awake.now(g.io orelse futexIo()).nanoseconds;
+        return .{ .nanoseconds = now + @as(i96, ms) * std.time.ns_per_ms };
+    }
+
+    /// `wait` with an end of the caller's choosing, for a wait that is the caller's own affair and
+    /// not a peer that stalls (a datagram that may never come): `error.Timeout` once `deadline`
+    /// (`deadlineIn`) has passed, also when it had passed before the call. `stall` does not bound it.
+    /// Like `wait` it may return for nothing, and the caller looks again. **Must not be called
+    /// holding the lock.**
+    pub fn waitUntil(g: *Gate, seen: u32, deadline: std.Io.Timestamp) error{ Closed, Canceled, Timeout }!void {
+        const timeout: std.Io.Timeout = .{ .deadline = .{ .raw = deadline, .clock = .awake } };
+        if (g.io) |io| {
+            g.io_mu.lockUncancelable(io);
+            defer g.io_mu.unlock(io);
+            while (g.progress.load(.monotonic) == seen and !g.gone.load(.acquire))
+                try g.moved.waitTimeout(io, &g.io_mu, timeout);
+            if (g.gone.load(.acquire)) return error.Closed;
+            return;
+        }
+        if (g.gone.load(.acquire)) return error.Closed;
+        const fio = futexIo();
+        if (std.Io.Clock.awake.now(fio).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        g.lock();
+        g.parked += 1;
+        g.release();
+        defer {
+            g.lock();
+            g.parked -= 1;
+            g.release();
+        }
+        // A wake that timed out returns as any other: the caller comes back, and the deadline is
+        // looked at first.
+        try fio.futexWaitTimeout(u32, &g.progress.raw, seen, timeout);
+        if (g.gone.load(.acquire)) return error.Closed;
+    }
+
     /// Wait until no handler runs or sends. **Caller holds the lock**; it is released
     /// while waiting. Parks like `wait` (a retiring handler announces),
     /// uncancelable: the session must not be freed under a handler still

@@ -299,6 +299,73 @@ func handshake() error {
 	return nil
 }
 
+// An extended CONNECT with HTTP datagrams (RFC 9297). The first datagram leaves before the request does, so it is
+// at the server ahead of the head it belongs to; the handler sends each one back.
+func datagrams() error {
+	config := trust()
+	config.NextProtos = []string{http3.NextProtoH3}
+	ctx, end := context.WithTimeout(context.Background(), 20*time.Second)
+	defer end()
+	conn, err := quic.DialAddr(ctx, strings.TrimPrefix(base, "https://"), config, &quic.Config{EnableDatagrams: true})
+	if err != nil {
+		return err
+	}
+	defer conn.CloseWithError(0x100, "")
+	c := (&http3.Transport{EnableDatagrams: true}).NewClientConn(conn)
+	select {
+	case <-c.ReceivedSettings():
+	case <-ctx.Done():
+		return errors.New("no SETTINGS")
+	}
+	if s := c.Settings(); !s.EnableDatagrams || !s.EnableExtendedConnect {
+		return fmt.Errorf("settings: %+v", s)
+	}
+	str, err := c.OpenRequestStream(ctx)
+	if err != nil {
+		return err
+	}
+	long := make([]byte, 1000)
+	for i := range long {
+		long[i] = octet(i)
+	}
+	all := [][]byte{[]byte("ahead"), []byte("one"), {}, long}
+	if err := str.SendDatagram(all[0]); err != nil {
+		return err
+	}
+	// In a packet of its own: one with the request in it too is not ahead of anything.
+	time.Sleep(50 * time.Millisecond)
+	req, _ := http.NewRequest(http.MethodConnect, base+"/chat", nil)
+	req.Proto = "chat"
+	if err := str.SendRequestHeader(req); err != nil {
+		return err
+	}
+	res, err := str.ReadResponse()
+	if err != nil {
+		return err
+	}
+	said := make([]byte, 5)
+	if _, err := io.ReadFull(str, said); err != nil || res.StatusCode != 200 || string(said) != "h3dg " {
+		return fmt.Errorf("%d %q %v", res.StatusCode, said, err)
+	}
+	for i, m := range all {
+		if i != 0 {
+			if err := str.SendDatagram(m); err != nil {
+				return err
+			}
+		}
+		got, err := str.ReceiveDatagram(ctx)
+		if err != nil || string(got) != string(m) {
+			return fmt.Errorf("datagram %d: %d octets, not %d: %v", i, len(got), len(m), err)
+		}
+	}
+	// Our side is over, and then so is the handler's.
+	str.Close()
+	if rest, err := io.ReadAll(str); err != nil || len(rest) != 0 {
+		return fmt.Errorf("the end: %q %v", rest, err)
+	}
+	return nil
+}
+
 func main() {
 	if os.Args[1] == "serve" {
 		if err := serve(os.Args[2:]); err != nil {
@@ -312,7 +379,7 @@ func main() {
 		"get":    func() error { return h3(trust()).want("GET", "/hello", nil, "hello h3") },
 		"large":  func() error { return download(h3(trust()), 20_000_000) },
 		"upload": upload, "many": many, "early": early, "hints": hints, "cancel": cancel, "events": events, "three": three,
-		"restart": restart, "handshake": handshake,
+		"restart": restart, "handshake": handshake, "datagrams": datagrams,
 	}
 	time.AfterFunc(35*time.Second, func() { fmt.Println("too late"); os.Exit(1) })
 	if err := cases[os.Args[2]](); err != nil {

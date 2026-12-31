@@ -31,6 +31,8 @@ const Case = struct {
     /// What the server must have counted when it is over.
     connections: u64 = 1,
     requests: u64 = 1,
+    /// The server takes HTTP datagrams (RFC 9297), and "chat" as a protocol of an extended CONNECT.
+    datagrams: bool = false,
 };
 
 /// Each is a case of `h3go` by the same name; the last two are ngtcp2's and curl's.
@@ -45,6 +47,8 @@ const cases = [_]Case{
     .{ .name = "cancel", .requests = 2 },
     .{ .name = "events" },
     .{ .name = "three" },
+    // The first datagram is here before its request is.
+    .{ .name = "datagrams", .datagrams = true },
     .{ .name = "ngtcp2", .requests = 3 },
     .{ .name = "curl", .requests = 3 },
 };
@@ -60,6 +64,18 @@ fn site(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!voi
             return std.mem.eql(u8, r.path, path);
         }
     }.f;
+    if (req.connect_protocol) |name| {
+        // Says whether it has datagrams, and sends each one back until the client ends its side.
+        const quick: *http3.Server = @ptrCast(@alignCast(req.context orelse return rw.setStatus(404)));
+        try rw.upgrade(name);
+        const up = req.upgraded(rw).?;
+        const datagrams = quick.datagrams(req);
+        try up.writer.writeAll(if (datagrams == null) "none " else "h3dg ");
+        try up.writer.flush();
+        var buf: [1500]u8 = undefined;
+        while (try (datagrams orelse return).receive(&buf)) |bytes| try datagrams.?.sendBy(bytes, 5_000);
+        return;
+    }
     if (is(req, "/hello")) return rw.writer().print("hello {t}", .{req.protocol});
     if (is(req, "/early")) return rw.writer().print("early {}", .{req.early_data});
     if (is(req, "/bytes")) {
@@ -123,7 +139,15 @@ const Lab = struct {
         // A port that is free for UDP is so for TCP too, mostly.
         for (0..10) |i| {
             try quick.init(l.gpa, l.io, .{
-                .http = .{ .handler = site, .stream_request = whole, .max_body_bytes = null, .goaway_grace = 50 * std.time.ns_per_ms },
+                .http = .{
+                    .handler = site,
+                    .context = &quick,
+                    .stream_request = whole,
+                    .max_body_bytes = null,
+                    .goaway_grace = 50 * std.time.ns_per_ms,
+                    .connect_protocols = if (c.datagrams) &.{"chat"} else &.{},
+                    .datagrams = if (c.datagrams) .{} else null,
+                },
                 .tls = l.tls,
                 .address = .{ .ip4 = .loopback(0) },
                 .workers = 2,

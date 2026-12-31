@@ -96,6 +96,8 @@ pub const Limits = struct {
     /// that are an extended CONNECT, WebSocket excepted. Needs a transport with `caps.datagrams`, set up to take
     /// DATAGRAM frames; without it nothing of this happens.
     datagrams: bool = false,
+    /// Server: datagrams that came before the head of their request was read.
+    datagrams_ahead: Ahead = .{},
     /// Server: from the stream's appearance to its complete head, blocked sections included. 0: none.
     head_timeout: u64 = 10 * second,
     /// Server: how long an unfinished request may bring nothing, waiting trailers included. 0: none.
@@ -117,6 +119,18 @@ pub const Limits = struct {
     resets: Rate = .{ .burst = 100, .per_second = 10 },
     /// Frames and streams that are allowed and of no use: empty, unknown, spare.
     glitches: Rate = .{ .burst = 1000, .per_second = 33 },
+};
+
+/// A datagram may overtake the head of its request: another packet carried it, or the head's was lost and comes
+/// again. RFC 9297 section 2.1 lets the receiver drop it or keep it for about a round trip; a session does not know
+/// the round trip, so the wait is a time. All the requests of a connection share the bound, and the oldest go first.
+pub const Ahead = struct {
+    /// Datagrams kept at once. 0: none, they are dropped.
+    count: u8 = 4,
+    /// Their payload octets at once; one longer than this is dropped.
+    octets: u32 = 16 * 1024,
+    /// How long one is kept, in nanoseconds. It is looked at when the owner next asks for events.
+    wait: u64 = second / 2,
 };
 
 /// Where a graceful shutdown stands (RFC 9114 section 5.2): first that no more is wanted, a round
@@ -158,7 +172,8 @@ pub const DatagramError = error{ UnknownStream, Stopped, Finished, InvalidMessag
 
 /// What a request is to datagrams.
 const Datagrams = enum {
-    /// Server: the head is not read yet. One that comes is dropped.
+    /// Server: the head is not read yet, or the stream is not there yet. One that comes waits a while
+    /// (`Limits.datagrams_ahead`).
     undecided,
     /// Not an extended CONNECT, or a WebSocket: they have none, and one that comes ends the request.
     none,
@@ -305,6 +320,9 @@ pub fn Session(comptime T: type) type {
 
         const Update = struct { index: u62, priority: Priority };
 
+        /// A datagram of the request stream `index` that waits for its head, since `at`.
+        const Early = struct { index: u62, at: u64, bytes: []u8 };
+
         const Bucket = struct {
             /// What is spent, in billionths of a token.
             spent: u64 = 0,
@@ -332,6 +350,9 @@ pub fn Session(comptime T: type) type {
         held: usize = 0,
         /// The datagram of the event `next` gave last.
         datagram_in: std.ArrayList(u8) = .empty,
+        /// Datagrams ahead of their heads, the oldest first, and their octets.
+        ahead: std.ArrayList(Early) = .empty,
+        ahead_octets: usize = 0,
 
         own: [3]Out = @splat(.{}),
         peer_control: In = .{},
@@ -391,6 +412,8 @@ pub fn Session(comptime T: type) type {
             s.unknown.deinit(s.gpa);
             s.control_payload.deinit(s.gpa);
             s.datagram_in.deinit(s.gpa);
+            while (s.ahead.items.len != 0) s.dropAhead(0);
+            s.ahead.deinit(s.gpa);
             s.updates.deinit(s.gpa);
             s.dropDecoder();
             s.dropEncoder();
@@ -765,6 +788,11 @@ pub fn Session(comptime T: type) type {
         fn takeDatagram(s: *Self, q: *T, which: enum { known, all }) Taken {
             if (comptime !T.caps.datagrams) return .none;
             if (!s.limits.datagrams or s.closed != null) return .none;
+            // What waited for a head that is read now is older than anything the transport still has.
+            switch (s.takeAhead(q)) {
+                .none => {},
+                else => |taken| return taken,
+            }
             while (q.peekDatagram()) |bytes| {
                 const r = varint.read(bytes) catch {
                     s.fatal(q, code.datagram_error);
@@ -781,7 +809,7 @@ pub fn Session(comptime T: type) type {
                 }
                 const id: StreamId = @fromBackingInt(@as(u62, @intCast(r.value)) * 4);
                 const st = s.find(id);
-                const kind: Datagrams = if (st) |x| (if (x.read_over) .refused else x.datagrams) else .refused;
+                const kind = s.datagramsFor(st, @intCast(r.value));
                 if (which == .known and kind != .open) return .none;
                 switch (kind) {
                     .open => {
@@ -797,7 +825,69 @@ pub fn Session(comptime T: type) type {
                         s.refuse(q, st.?, code.datagram_error);
                         return if (s.closed != null) .none else .again;
                     },
-                    .undecided, .refused => q.consumeDatagram(),
+                    .undecided => {
+                        s.keepAhead(@intCast(r.value), bytes[r.len..]);
+                        q.consumeDatagram();
+                    },
+                    .refused => q.consumeDatagram(),
+                }
+            }
+            return .none;
+        }
+
+        /// What the request stream `index` is to datagrams; `st` is the stream, if it is there.
+        fn datagramsFor(s: *const Self, st: ?*Stream, index: u62) Datagrams {
+            if (st) |x| return if (x.read_over) .refused else x.datagrams;
+            // A stream the peer has yet to open may come; one of ours, or one that was, is over.
+            return if (s.side == .server and index >= s.accepted) .undecided else .refused;
+        }
+
+        /// Keeps a datagram that is ahead of its head; the oldest make room. Without memory it is lost, as a
+        /// datagram may be.
+        fn keepAhead(s: *Self, index: u62, payload: []const u8) void {
+            const bounds = s.limits.datagrams_ahead;
+            if (bounds.count == 0 or payload.len > bounds.octets) return;
+            while (s.ahead.items.len >= bounds.count or s.ahead_octets > bounds.octets - payload.len) s.dropAhead(0);
+            const copy = s.gpa.dupe(u8, payload) catch return;
+            s.ahead.append(s.gpa, .{ .index = index, .at = s.now, .bytes = copy }) catch return s.gpa.free(copy);
+            s.ahead_octets += copy.len;
+        }
+
+        /// The octets are wiped, as those of a queue of datagrams are.
+        fn dropAhead(s: *Self, i: usize) void {
+            const item = s.ahead.orderedRemove(i);
+            s.ahead_octets -= item.bytes.len;
+            std.crypto.secureZero(u8, item.bytes);
+            s.gpa.free(item.bytes);
+        }
+
+        /// The oldest datagram whose head has been read since it came. What waited too long goes, and so does
+        /// what was for a request that is over or was refused; one for a request that takes none ends it, as it
+        /// would have behind the head.
+        fn takeAhead(s: *Self, q: *T) Taken {
+            var i: usize = 0;
+            while (i < s.ahead.items.len) {
+                const item = s.ahead.items[i];
+                const st = s.find(@fromBackingInt(item.index * 4));
+                const late = s.now -| item.at > s.limits.datagrams_ahead.wait;
+                const kind: Datagrams = if (late) .refused else s.datagramsFor(st, item.index);
+                switch (kind) {
+                    .undecided => {
+                        i += 1;
+                        continue;
+                    },
+                    .open => {
+                        s.datagram_in.clearRetainingCapacity();
+                        const kept = if (s.datagram_in.appendSlice(s.gpa, item.bytes)) true else |_| false;
+                        s.dropAhead(i);
+                        if (kept) return .{ .event = .{ .datagram = .{ .id = @fromBackingInt(item.index * 4), .payload = s.datagram_in.items } } };
+                    },
+                    .none => {
+                        s.dropAhead(i);
+                        s.refuse(q, st.?, code.datagram_error);
+                        return if (s.closed != null) .none else .again;
+                    },
+                    .refused => s.dropAhead(i),
                 }
             }
             return .none;
