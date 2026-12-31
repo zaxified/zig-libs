@@ -261,9 +261,21 @@ pub const Registry = struct {
         return .{ .entries = storage };
     }
 
+    /// The first entry for `(tok, resource)`, whoever registered it. Right for
+    /// a table filled by `register` alone, where every entry has source 0.
     fn find(self: *Registry, tok: []const u8, resource: u64) ?*Entry {
+        return self.findBy(null, tok, resource);
+    }
+
+    /// The entry of `source` for `(tok, resource)`; `null` matches any source.
+    /// RFC 7641 section 4.1: an observation is identified by the client's
+    /// endpoint and the token. Tokens are chosen by each client on its own
+    /// (an empty one is legal and common), so two clients collide on them.
+    fn findBy(self: *Registry, source: ?u64, tok: []const u8, resource: u64) ?*Entry {
         for (self.entries[0..self.len]) |*e| {
-            if (e.resource == resource and std.mem.eql(u8, e.token(), tok)) return e;
+            if (e.resource != resource or !std.mem.eql(u8, e.token(), tok)) continue;
+            if (source) |id| if (e.source_id != id) continue;
+            return e;
         }
         return null;
     }
@@ -296,11 +308,19 @@ pub const Registry = struct {
     /// Otherwise behaves like `register` (including FIFO eviction of some
     /// *other* source's oldest entry if the table is full — the cap bounds one
     /// source's share, it does not reserve table space).
+    ///
+    /// The subscription belongs to `source_id`: another source that registers
+    /// the same `(tok, resource)` gets an entry of its own. Until 2026-12-31
+    /// it was handed the first one's (one row for two observers), and its
+    /// deregistration removed the first one's subscription. Work on such an
+    /// entry with the `...From` functions, which take the source; the plain
+    /// ones (`cancel`, `notificationType`, `confirmableSent`, `acknowledged`)
+    /// take the first entry for `(tok, resource)` of any source.
     pub fn tryRegister(self: *Registry, source_id: u64, tok: []const u8, resource: u64, seq: u24, now_ms: u64) ?*Entry {
         if (self.admit_fn) |admit| {
             if (!admit(self.admit_ctx, source_id, tok, resource)) return null;
         }
-        if (self.max_per_source > 0 and self.find(tok, resource) == null) {
+        if (self.max_per_source > 0 and self.findBy(source_id, tok, resource) == null) {
             var live: usize = 0;
             for (self.entries[0..self.len]) |e| {
                 if (e.source_id == source_id) live += 1;
@@ -311,7 +331,7 @@ pub const Registry = struct {
     }
 
     fn registerRaw(self: *Registry, source_id: u64, tok: []const u8, resource: u64, seq: u24, now_ms: u64) *Entry {
-        if (self.find(tok, resource)) |e| {
+        if (self.findBy(source_id, tok, resource)) |e| {
             e.last_seq = seq;
             e.last_ms = now_ms;
             return e;
@@ -362,7 +382,16 @@ pub const Registry = struct {
     /// A CON notification that times out or draws a Reset still ends the
     /// subscription through `cancel` (module doc comment).
     pub fn notificationType(self: *Registry, tok: []const u8, resource: u64, now_ms: u64) ?coap.Type {
-        const e = self.find(tok, resource) orelse return null;
+        return self.typeFor(self.find(tok, resource) orelse return null, now_ms);
+    }
+
+    /// `notificationType` for the subscription `source_id` registered with
+    /// `tryRegister`.
+    pub fn notificationTypeFrom(self: *Registry, source_id: u64, tok: []const u8, resource: u64, now_ms: u64) ?coap.Type {
+        return self.typeFor(self.findBy(source_id, tok, resource) orelse return null, now_ms);
+    }
+
+    fn typeFor(self: *const Registry, e: *Entry, now_ms: u64) coap.Type {
         if (now_ms -| e.last_ack_ms >= max_con_interval_ms) return .confirmable;
         if (self.max_non_between_acks) |max| {
             if (e.non_since_ack >= max) return .confirmable;
@@ -382,6 +411,14 @@ pub const Registry = struct {
         return true;
     }
 
+    /// `confirmableSent` for the subscription `source_id` registered with
+    /// `tryRegister`.
+    pub fn confirmableSentFrom(self: *Registry, source_id: u64, tok: []const u8, resource: u64, mid: u16) bool {
+        const e = self.findBy(source_id, tok, resource) orelse return false;
+        e.con_mid = mid;
+        return true;
+    }
+
     /// The client acknowledged the confirmable notification with Message ID
     /// `mid` on `(tok, resource)` — its interest is confirmed, so the §7 budget
     /// and the §4.5 clock start over. Returns true only when a subscription
@@ -392,7 +429,17 @@ pub const Registry = struct {
     /// reset the budget. The id is also what keeps the stream unpredictable
     /// for a spoofer: seed `server.Server.init` from a CSPRNG.
     pub fn acknowledged(self: *Registry, tok: []const u8, resource: u64, mid: u16, now_ms: u64) bool {
-        const e = self.find(tok, resource) orelse return false;
+        return ackFor(self.find(tok, resource) orelse return false, mid, now_ms);
+    }
+
+    /// `acknowledged` for the subscription `source_id` registered with
+    /// `tryRegister`: an ACK from another source, with the same token and a
+    /// guessed Message ID, does not reach it.
+    pub fn acknowledgedFrom(self: *Registry, source_id: u64, tok: []const u8, resource: u64, mid: u16, now_ms: u64) bool {
+        return ackFor(self.findBy(source_id, tok, resource) orelse return false, mid, now_ms);
+    }
+
+    fn ackFor(e: *Entry, mid: u16, now_ms: u64) bool {
         const out = e.con_mid orelse return false;
         if (out != mid) return false;
         e.con_mid = null;
@@ -404,14 +451,21 @@ pub const Registry = struct {
     /// Cancel a subscription — a client Observe:1 (deregister) GET, or a
     /// RST/timeout on a CON notification. Returns whether an entry was removed.
     pub fn cancel(self: *Registry, tok: []const u8, resource: u64) bool {
-        for (self.entries[0..self.len], 0..) |*e, i| {
-            if (e.resource == resource and std.mem.eql(u8, e.token(), tok)) {
-                std.mem.copyForwards(Entry, self.entries[i .. self.len - 1], self.entries[i + 1 .. self.len]);
-                self.len -= 1;
-                return true;
-            }
-        }
-        return false;
+        return self.drop(self.find(tok, resource) orelse return false);
+    }
+
+    /// `cancel` for the subscription `source_id` registered with
+    /// `tryRegister`: a deregistration (or a Reset) from one source leaves
+    /// every other source's subscription with the same token alone.
+    pub fn cancelFrom(self: *Registry, source_id: u64, tok: []const u8, resource: u64) bool {
+        return self.drop(self.findBy(source_id, tok, resource) orelse return false);
+    }
+
+    fn drop(self: *Registry, e: *Entry) bool {
+        const i = (@intFromPtr(e) - @intFromPtr(self.entries.ptr)) / @sizeOf(Entry);
+        std.mem.copyForwards(Entry, self.entries[i .. self.len - 1], self.entries[i + 1 .. self.len]);
+        self.len -= 1;
+        return true;
     }
 
     /// Number of active subscriptions.
@@ -651,6 +705,54 @@ test "Registry.tryRegister: admitted source registers normally, even when the ta
     try testing.expect(reg.tryRegister(1, "y", 2, 0, t0) != null);
     try testing.expectEqual(@as(usize, 1), reg.count());
     try testing.expectEqual(Registry.Update.accepted, reg.notify("y", 2, 1, t0).?);
+}
+
+test "Registry.tryRegister: two sources with the same token are two subscriptions, and one's deregistration leaves the other's" {
+    // RFC 7641 section 4.1: endpoint and token identify an observation. Each
+    // client picks its tokens alone; the empty one is legal and common.
+    var storage: [4]Registry.Entry = undefined;
+    var reg = Registry.init(&storage);
+    reg.max_per_source = 1;
+
+    const a = reg.tryRegister(1, "", 7, 10, t0).?;
+    const b = reg.tryRegister(2, "", 7, 20, t0).?;
+    try testing.expect(a != b);
+    try testing.expectEqual(@as(usize, 2), reg.count());
+    try testing.expectEqual(@as(u24, 10), a.last_seq); // not overwritten by the second
+    try testing.expectEqual(@as(u64, 1), a.source_id);
+    try testing.expectEqual(@as(u64, 2), b.source_id);
+    // The cap counts a source's own entries: its refresh is not a new one, and
+    // another source's entry with the same key is not its own.
+    try testing.expect(reg.tryRegister(1, "", 7, 11, t0).? == a);
+    try testing.expectEqual(@as(?*Registry.Entry, null), reg.tryRegister(1, "x", 7, 0, t0));
+
+    // Each source's notification budget and outstanding Message ID are its own.
+    reg.max_non_between_acks = 0;
+    try testing.expectEqual(coap.Type.confirmable, reg.notificationTypeFrom(2, "", 7, t0).?);
+    try testing.expect(reg.confirmableSentFrom(2, "", 7, 0x1234));
+    try testing.expect(!reg.acknowledgedFrom(1, "", 7, 0x1234, t0 + 1)); // source 1 has none outstanding
+    try testing.expectEqual(@as(?u16, 0x1234), b.con_mid);
+    try testing.expect(reg.acknowledgedFrom(2, "", 7, 0x1234, t0 + 5));
+    try testing.expectEqual(t0 + 5, b.last_ack_ms);
+    try testing.expectEqual(t0, a.last_ack_ms);
+    try testing.expectEqual(@as(?coap.Type, null), reg.notificationTypeFrom(3, "", 7, t0));
+    try testing.expect(!reg.confirmableSentFrom(3, "", 7, 1));
+
+    // Source 2 deregisters: source 1 stays subscribed.
+    try testing.expect(reg.cancelFrom(2, "", 7));
+    try testing.expectEqual(@as(usize, 1), reg.count());
+    try testing.expectEqual(@as(u64, 1), reg.entries[0].source_id);
+    try testing.expect(!reg.cancelFrom(2, "", 7)); // gone
+    try testing.expect(!reg.cancelFrom(3, "", 7)); // never there
+    try testing.expect(reg.cancelFrom(1, "", 7));
+    try testing.expectEqual(@as(usize, 0), reg.count());
+
+    // The plain primitives belong to source 0: `register` does not take over
+    // an entry of `tryRegister`'s.
+    const c = reg.tryRegister(9, "t", 1, 0, t0).?;
+    const d = reg.register("t", 1, 5, t0);
+    try testing.expect(c != d);
+    try testing.expectEqual(@as(usize, 2), reg.count());
 }
 
 test "Registry.tryRegister: per-source cap bounds one source's share without evicting" {
