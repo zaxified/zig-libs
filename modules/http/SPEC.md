@@ -1673,14 +1673,19 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   runs the handler, nothing reads the wire meanwhile, and `start` returns `Unsupported`: a handler that waits for
   an event of its own holds the connection for as long as that event does not come. A reset of the stream cannot be
   seen there, but a closed connection can (the socket's `POLLRDHUP`, as on HTTP/1.1). Size: S.
-- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): with
-  `h2_dispatcher`, `max_streams_per_connection` is not enforced while any
-  handler runs (`h2_server.zig`, the check before a new stream); `ProxyHandler` walks the headers once per name
-  listed in `Connection`; flood kills and refused streams are not reported through `on_error`; there is one
+- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): flood kills and
+  refused streams are not reported through `on_error` (the connection that GOAWAY(ENHANCE_YOUR_CALM) ends for
+  streams above a GOAWAY included); there is one
   `on_connect` slot and no hook between the PROXY header and the TLS handshake. Closed 2027-01-01: the deadline of
   an HTTP/2 request head (`Limits.head_timeout`), the lifetime cap on writes, and the clocks of an upgraded
   connection (`Upgraded.setReadTimeout`, `setReadDeadline`; `websocket.accept` sets them, a handler of its own
-  still has to).
+  still has to); `max_streams_per_connection` with `h2_dispatcher` (said when reached, whatever runs); the fields
+  of a message against the names of its `Connection` in `ProxyHandler` (gathered once, 32 names at most).
+- **`ProxyHandler` looks for the other lines of a backend's field once a field** (2027-01-01, seen beside the
+  `Connection` names). `relayField` joins repeated lines and walks the whole answer for each field to find them:
+  the square of the number of lines in a backend's head, which the client's `max_head_bytes` bounds (16 KiB).
+  The backend is the operator's, so it is no exposure to a client; a set of the names already sent would make it
+  linear. Size: XS.
 - **An HTTP/2 connection has no least rate for its octets** (2027-01-01, from the review of the head deadline).
   `Limits.head_timeout` bounds a header block, `body_timeout` and `body_rate` a body. Octets that are neither keep
   a connection with no stream open for as long as each comes inside `read_timeout_ms`: a frame of another type an

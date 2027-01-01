@@ -1160,6 +1160,72 @@ test "priorities: a response without room asks again when the client says someth
     try testing.expect(waits.starved.load(.monotonic) -% before <= 2 * questions);
 }
 
+test "max_streams_per_connection: with a handler at work the cap is said at once, streams above it are refused, and the connection ends with the handler" {
+    const T = struct {
+        const Case = enum {
+            /// The peer opens no more than it may have had on their way.
+            stops,
+            /// It goes on opening streams.
+            goes_on,
+        };
+        var case: Case = .stops;
+
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                // One handler that stays.
+                0 => _ = try p.open("GET", "/idle", true),
+                // The second and the third stream: the cap.
+                1 => {
+                    _ = try p.open("GET", "/first", true);
+                    _ = try p.open("GET", "/first", true);
+                },
+                2 => {
+                    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), p.goaway);
+                    try testing.expectEqual(@as(u16, 200), p.on(3).status);
+                    try testing.expectEqual(@as(u16, 200), p.on(5).status);
+                    try testing.expectEqual(@as(u16, 0), p.on(1).status);
+                    // As many more as it may have open at once.
+                    for (0..4) |_| _ = try p.open("GET", "/first", true);
+                },
+                3 => {
+                    for ([_]u31{ 7, 9, 11, 13 }) |id| {
+                        try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(id).reset);
+                        try testing.expectEqual(@as(u16, 0), p.on(id).status);
+                    }
+                    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), p.goaway);
+                    if (case == .goes_on) _ = try p.open("GET", "/first", true);
+                    // The handler that stayed may go: in the one case the
+                    // connection ends with it, in the other it has ended.
+                    p.go.post(p.co.io());
+                },
+                // The handler ends while the server reads; what the read
+                // brings (a PING) is the last thing this connection takes.
+                4 => if (case == .goes_on) return error.ReadAfterTheEnd,
+                else => return error.ReadAfterTheEnd,
+            }
+        }
+    };
+    for ([_]T.Case{ .stops, .goes_on }) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        T.case = case;
+        var p: Play = undefined;
+        try p.run(.{ .handler = site, .limits = .{ .max_streams_per_connection = 3, .max_concurrent_streams = 4 } }, 4, T.script);
+        // The session ended by itself: the script never said `done`.
+        try testing.expect(!p.done);
+        try testing.expectEqual(@as(usize, if (case == .stops) 5 else 4), p.step);
+        switch (case) {
+            .stops => {
+                try testing.expectEqual(@as(?h2.ErrorCode, .no_error), p.goaway);
+                try testing.expectEqual(@as(u16, 200), p.on(1).status);
+            },
+            .goes_on => {
+                try testing.expectEqual(@as(?h2.ErrorCode, .enhance_your_calm), p.goaway);
+                try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(15).reset);
+            },
+        }
+    }
+}
+
 test "head_timeout: a header block that comes an octet at a time ends the connection, and only the time reads waited for that block counts" {
     const T = struct {
         const Case = enum {

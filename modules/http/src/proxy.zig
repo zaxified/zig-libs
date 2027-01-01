@@ -136,6 +136,7 @@
 //! server already requires that for its per-connection slabs).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testkit = @import("testkit");
 const http = @import("root.zig");
 const h1 = @import("h1.zig");
@@ -296,6 +297,10 @@ pub const ForwardError = error{
     /// A WebSocket for an HTTP/2 backend asked for over HTTP/1.1 without a
     /// valid `Sec-WebSocket-Key`: 400, as the server it goes to would say.
     BadWebSocketKey,
+    /// The request's `Connection` lines list more than 32 different names:
+    /// 400. (Each field is compared with the names listed, so their number
+    /// has a bound; a response with as many is `ResponseNotRelayable`.)
+    TooManyConnectionNames,
 };
 
 /// The outbound request, as a `Rewrite` hook sees and edits it (Go's
@@ -484,7 +489,10 @@ pub const ProxyHandler = struct {
             .forwarded_proto = self.config.forwarded_proto,
             .xff_buf = &xff_buf,
         };
-        self.buildRequestHeaders(&pr) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
+        self.buildRequestHeaders(&pr) catch |err| return switch (err) {
+            error.TooManyHeaders => self.fail(rw, req, error.BadOutboundRequest, 502),
+            error.TooManyConnectionNames => self.fail(rw, req, error.TooManyConnectionNames, 400),
+        };
         // An upgrade (WebSocket, …) asked for: the two hop-by-hop fields
         // that carry it go on again (RFC 9110 §7.8; Go does the same).
         // One that came as an extended CONNECT is an Upgrade over HTTP/1.1
@@ -852,9 +860,10 @@ pub const ProxyHandler = struct {
         }
         rw.setStatus(head.status);
         const fields = head.headers.fields;
+        const listed = Listed.of(FieldIter{ .fields = fields }) catch return self.relayFailed(rw, req, up);
         for (fields, 0..) |f, at| {
             if (f.name.len != 0 and f.name[0] == ':') continue; // pseudo-headers (:status)
-            if (isHopByHop(f.name, null) or connectionLists(FieldIter{ .fields = fields }, f.name)) continue;
+            if (isHopByHop(f.name, null) or listed.has(f.name)) continue;
             if (std.ascii.eqlIgnoreCase(f.name, "connection") or
                 std.ascii.eqlIgnoreCase(f.name, "via") or
                 std.ascii.eqlIgnoreCase(f.name, "alt-svc")) continue;
@@ -1095,10 +1104,11 @@ pub const ProxyHandler = struct {
     /// drop hop-by-hop + client-managed framing, add the forwarding headers
     /// (Go's `Director` shape; with a `Rewrite` hook, Go's `Rewrite` shape —
     /// see `Config.rewrite`). `Via` is added by the caller, after the hook.
-    fn buildRequestHeaders(self: *ProxyHandler, pr: *ProxyRequest) error{TooManyHeaders}!void {
+    fn buildRequestHeaders(self: *ProxyHandler, pr: *ProxyRequest) error{ TooManyHeaders, TooManyConnectionNames }!void {
         const req = pr.in;
         const h = &pr.headers;
         const rewriting = self.config.rewrite != null;
+        const listed: Listed = try .of(req.head.iterate());
         var it = req.head.iterate();
         while (it.next()) |entry| {
             const name = entry.name;
@@ -1116,7 +1126,7 @@ pub const ProxyHandler = struct {
                 std.ascii.eqlIgnoreCase(name, "x-forwarded-proto")) continue;
             // `Early-Data` is end to end whatever `Connection` says of it
             // (RFC 8470 section 5.1 forbids listing it there).
-            if (isHopByHop(name, null) or (connectionLists(req.head.iterate(), name) and
+            if (isHopByHop(name, null) or (listed.has(name) and
                 !std.ascii.eqlIgnoreCase(name, "early-data"))) continue;
             // Go's `Rewrite`: the client's `Forwarded` does not pass either.
             if (rewriting and std.ascii.eqlIgnoreCase(name, "forwarded")) continue;
@@ -1612,10 +1622,11 @@ fn relayInterim(rw: *Server.ResponseWriter, status: u16, fields: anytype) void {
     if (status == 100) return;
     var store: [max_interim_fields]http.Header = undefined;
     var n: usize = 0;
+    const listed = Listed.of(fields) catch return;
     var it = fields;
     while (it.next()) |f| {
         if (f.name.len == 0 or f.name[0] == ':') continue;
-        if (isHopByHop(f.name, null) or connectionLists(fields, f.name) or
+        if (isHopByHop(f.name, null) or listed.has(f.name) or
             std.ascii.eqlIgnoreCase(f.name, "content-length") or std.ascii.eqlIgnoreCase(f.name, "alt-svc")) continue;
         if (n == store.len) return;
         store[n] = .{ .name = f.name, .value = f.value };
@@ -1683,9 +1694,52 @@ fn hasField(fields: []const http.Header, name: []const u8) bool {
     return false;
 }
 
+/// The names the `Connection` lines of one message list (RFC 9110 §7.6.1),
+/// gathered once for the message. Every line counts: `Connection: a` +
+/// `Connection: b` is the one list `a, b` (§5.3). Asking the lines again for
+/// every field compared each field with each name listed, which a head of
+/// 16 KiB makes millions of steps (a long list, and as many short fields as
+/// fit beside it); here a field is compared with `max` names at most.
+const Listed = struct {
+    names: [max][]const u8 = undefined,
+    len: usize = 0,
+
+    /// More different names than this in one message and the proxy does not
+    /// relay it. A name said again counts once.
+    const max = 32;
+
+    /// How many names were compared. Counted in tests only.
+    var compared: usize = 0;
+
+    fn of(fields: anytype) error{TooManyConnectionNames}!Listed {
+        var l: Listed = .{};
+        var it = fields;
+        while (it.next()) |e| {
+            if (!std.ascii.eqlIgnoreCase(e.name, "connection")) continue;
+            var names = std.mem.splitScalar(u8, e.value, ',');
+            while (names.next()) |raw| {
+                const name = std.mem.trim(u8, raw, " \t");
+                if (name.len == 0 or l.has(name)) continue;
+                if (l.len == max) return error.TooManyConnectionNames;
+                l.names[l.len] = name;
+                l.len += 1;
+            }
+        }
+        return l;
+    }
+
+    fn has(l: *const Listed, name: []const u8) bool {
+        for (l.names[0..l.len]) |listed| {
+            if (builtin.is_test) compared += 1;
+            if (std.ascii.eqlIgnoreCase(listed, name)) return true;
+        }
+        return false;
+    }
+};
+
 /// Whether any `Connection` field line in `fields` (an iterator yielding
-/// `.name`/`.value`) lists `name` (RFC 9110 §7.6.1). Every line counts:
-/// `Connection: a` + `Connection: b` is the one list `a, b` (§5.3).
+/// `.name`/`.value`) lists `name` (RFC 9110 §7.6.1), for one question about
+/// a message. For a question about each of its fields: `Listed`.
 fn connectionLists(fields: anytype, name: []const u8) bool {
     var it = fields;
     while (it.next()) |e| {
@@ -1701,10 +1755,11 @@ fn connectionLists(fields: anytype, name: []const u8) bool {
 /// re-frames identity with the exact length. The writer manages
 /// `Connection`/`Date`/`Server` itself.
 fn relayHead(rw: *Server.ResponseWriter, head: h1.ResponseHead) !void {
+    const listed: Listed = try .of(head.iterate());
     var it = head.iterate();
     var at: usize = 0;
     while (it.next()) |entry| : (at += 1) {
-        if (isHopByHop(entry.name, null) or connectionLists(head.iterate(), entry.name)) continue;
+        if (isHopByHop(entry.name, null) or listed.has(entry.name)) continue;
         if (std.ascii.eqlIgnoreCase(entry.name, "via")) continue;
         // The backend's alternative service is its own, not this proxy's.
         if (std.ascii.eqlIgnoreCase(entry.name, "alt-svc")) continue;
@@ -3554,6 +3609,82 @@ test "proxy: a rewrite hook that leaves a path that is not origin-form is BadOut
     // about an unparseable URL.
     try testing.expectEqualStrings("BadOutboundRequest", res.body);
     try testing.expectEqual(@as(usize, 0), out.seen_len);
+}
+
+test "proxy: the names Connection lists are gathered once for a message: a long list beside many fields costs a few comparisons a field, and more than 32 different names are not relayed" {
+    var wire: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer wire.deinit();
+    const w = &wire.writer;
+    var low: [16384]u8 = undefined;
+    {
+        // One name said thousands of times, a second one at the end, and as
+        // many fields of that name as fit beside the list: 12 KiB of head.
+        const said = 3000;
+        const fields = 1500;
+        try w.writeAll("GET /x HTTP/1.1\r\nHost: t\r\nConnection: ");
+        for (0..said) |_| try w.writeAll("x,");
+        try w.writeAll("a\r\n");
+        for (0..fields) |_| try w.writeAll("a:\r\n");
+        try w.writeAll("B: kept\r\n\r\n");
+        Listed.compared = 0;
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = wire.written() });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+        const seen = lowerSeen(&low, out.seenBytes());
+        try testing.expect(std.mem.find(u8, seen, "\r\nb: kept\r\n") != null);
+        try testing.expect(std.mem.find(u8, seen, "\r\na:") == null);
+        // Each name said and each field is compared with the two names that
+        // differ. Field by name said, that was 4.5 million comparisons.
+        try testing.expect(Listed.compared != 0);
+        try testing.expect(Listed.compared <= 2 * (said + fields) + 64);
+    }
+    // The request: 32 different names go on, with 33 it is the proxy's 400
+    // and no backend hears of it. A name said again counts once.
+    for ([_]usize{ 32, 33 }) |names| {
+        wire.clearRetainingCapacity();
+        try w.writeAll("GET /x HTTP/1.1\r\nHost: t\r\n");
+        for (0..names) |i| try w.print("Connection: n{d}, N{d}\r\n", .{ i, i });
+        try w.writeAll("N31: listed\r\nN32: listed by the 33rd\r\n\r\n");
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = wire.written(), .error_handler = .{ .func = echoFailure } });
+        defer out.rec.deinit();
+        const res = try out.rec.only();
+        const seen = lowerSeen(&low, out.seenBytes());
+        if (names == 32) {
+            try testing.expectEqual(@as(u16, 200), res.status);
+            try testing.expect(std.mem.find(u8, seen, "\r\nn31:") == null);
+            try testing.expect(std.mem.find(u8, seen, "\r\nn32: listed by the 33rd\r\n") != null);
+        } else {
+            try testing.expectEqual(@as(u16, 400), res.status);
+            try testing.expectEqualStrings("TooManyConnectionNames", res.body);
+            try testing.expectEqual(@as(usize, 0), out.seen_len);
+        }
+    }
+    // The answer of a backend: with 33 it cannot be relayed.
+    for ([_]usize{ 32, 33 }) |names| {
+        wire.clearRetainingCapacity();
+        try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n");
+        for (1..names) |i| try w.print("Connection: n{d}\r\n", .{i});
+        try w.writeAll("N31: listed\r\nN32: listed by the 33rd\r\n\r\nok");
+        var out: HopOut = .{};
+        try freeHop(&out, .{
+            .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n",
+            .reply = wire.written(),
+            .error_handler = .{ .func = echoFailure },
+        });
+        defer out.rec.deinit();
+        const res = try out.rec.only();
+        if (names == 32) {
+            try testing.expectEqual(@as(u16, 200), res.status);
+            try testing.expectEqualStrings("ok", res.body);
+            try testing.expect(res.header("n31") == null);
+            try testing.expectEqualStrings("listed by the 33rd", res.header("n32").?);
+        } else {
+            try testing.expectEqual(@as(u16, 502), res.status);
+            try testing.expectEqualStrings("ResponseNotRelayable", res.body);
+        }
+    }
 }
 
 test "proxy: the client's Content-Length is the proxy's framing, not a second line; an over-long Via is omitted, never forwarded as the client's own" {

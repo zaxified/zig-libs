@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **BEHAVIOURAL:** two bounds that did not hold (exposure audit of 2026-12-31). **The cap on the
+  streams of an HTTP/2 connection (`Limits.max_streams_per_connection`) is said when it is reached.** The server
+  waited with its GOAWAY until no handler ran, and with `h2_dispatcher` one nearly always does: a connection with
+  one long request took streams without end. Now GOAWAY(NO_ERROR) goes out at once, the streams taken by then
+  finish (a request whose body was still arriving included: it was cut), later ones are refused with
+  REFUSED_STREAM, and the connection closes when the last one is done. A peer that opens more than
+  `max_concurrent_streams` streams above a GOAWAY of ours (this one, a shutdown's) loses the connection with
+  GOAWAY(ENHANCE_YOUR_CALM); such streams were refused one by one for as long as it liked. A connection that
+  has said GOAWAY already (a shutdown) does not say it again at the cap. **`ProxyHandler` compares a field with at most 32 names of `Connection`.** It asked
+  every `Connection` line again for every field of a message, so one request of 12 KiB (a long list, and as many
+  short fields as fit) cost 4.5 million comparisons; the names are now gathered once a message, a name said again
+  counts once, and a message that lists more than 32 different names is not relayed: a request is answered 400
+  (`error.TooManyConnectionNames`, a new member of `ForwardError`), a backend's answer 502
+  (`ResponseNotRelayable`), an interim response with as many is left out. **To migrate:** nothing, unless a client
+  of yours lists more than 32 names in `Connection`, or counts on requests being taken above the cap.
 - **2027-01-01** — **BEHAVIOURAL, not breaking:** how the three clocks below are reported, and where the cap holds
   (from their review). `ConnSummary` says `.timed_out` with `timeout_phase == .head` for an HTTP/2 connection that
   `head_timeout` ended (it said nothing: only `on_error` heard it). A read of an upgraded connection that one of

@@ -85,6 +85,14 @@ const F = hpack.Field;
 /// then reset with NO_ERROR. Before, 105 of them reset it for a body shorter than declared, 27
 /// answered from a handler that did not read, and 18 answered 413 when the octets came, 12 of
 /// those with a GOAWAY that no session has now.
+/// Then the cap on the streams of a connection and the streams above a GOAWAY of ours: 5
+/// sessions of `limits`, 395 of `resets` and 101 of `random`, all with
+/// `max_streams_per_connection = 5` but 3 of `random`, where a handler or a shutdown said the
+/// GOAWAY. With handlers beside the reading the cap is said when it is reached: in 395 sessions
+/// it was never said, in the others later. Requests still arriving at the cap are served, where
+/// the connection ended at once; a GOAWAY said before the cap is not said again at it (4); streams
+/// above the GOAWAY are refused, and the third of them ends the connection with
+/// GOAWAY(ENHANCE_YOUR_CALM) (30 sessions; `max_concurrent_streams` is 2 there).
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
     .{ .group = "malformed", .sessions = 756, .all = 0x5d32bb5334d6ebbc, .part = 0x896143dc8af557f5 },
@@ -92,11 +100,11 @@ const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u
     .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
     .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },
     .{ .group = "coding", .sessions = 3696, .all = 0x27c7ff56aefe8504, .part = 0x1bb0c5b10f6ebbe8 },
-    .{ .group = "resets", .sessions = 2304, .all = 0x27ff393e0f3cc17b, .part = 0x9d950013873fc1f1 },
+    .{ .group = "resets", .sessions = 2304, .all = 0x9aa74bc3137ec37f, .part = 0xbd874cd3ecf13bd8 },
     .{ .group = "ends", .sessions = 444, .all = 0x7225ebdad55202bd, .part = 0xb8409b261d0838d3 },
-    .{ .group = "limits", .sessions = 852, .all = 0x84b2ea38dfcde97b, .part = 0x2b210eea26c0d7a1 },
+    .{ .group = "limits", .sessions = 852, .all = 0xbf564ea8fc9d3645, .part = 0x2b210eea26c0d7a1 },
     .{ .group = "detached", .sessions = 2112, .all = 0x273174f4045a7b98, .part = 0xa653e1584e9ef6ab },
-    .{ .group = "random", .sessions = 3000, .all = 0x5f04061b303a42ad, .part = 0x79fbbf92b809ab87 },
+    .{ .group = "random", .sessions = 3000, .all = 0x3a89676a3bb83896, .part = 0x89a39cd5d4820c8a },
     .{ .group = "threads", .sessions = 400, .all = 0x9267883f1d6cfaa9, .part = 0x864ff2b8e1bb3052 },
 };
 

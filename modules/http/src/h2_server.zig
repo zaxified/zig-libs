@@ -89,8 +89,9 @@
 //!   the limit are refused with RST_STREAM(REFUSED_STREAM) — safely
 //!   retryable per §8.7 — and the connection keeps serving the rest.
 //! - **`max_streams_per_connection`** bounds total streams on one
-//!   connection; once reached, ready requests finish and the connection
-//!   closes with a graceful GOAWAY(NO_ERROR) so the client reconnects.
+//!   connection; once reached, GOAWAY(NO_ERROR) is said at once, the
+//!   streams taken finish, later ones are refused, and the connection
+//!   closes so the client reconnects.
 //!
 //! ## Concurrent handlers (`Options.dispatcher`)
 //!
@@ -530,8 +531,16 @@ pub const Limits = struct {
     /// made progress and freeing them would be strictly more disruptive
     /// than the exhaustion this closes.
     evict_idle_streams_on_capacity: bool = false,
-    /// Total request streams allowed on one connection; once reached the
-    /// server finishes what is ready and closes with GOAWAY(NO_ERROR).
+    /// Total request streams allowed on one connection. Once reached the
+    /// server says GOAWAY(NO_ERROR) at once, whatever still runs, finishes
+    /// the streams it took (a handler at work and a tunnel included) and
+    /// closes; a stream above the GOAWAY's last one is refused
+    /// (REFUSED_STREAM, to be sent again on another connection). A batch of
+    /// frames that brings streams past the number is served whole, so the
+    /// count can be over by what one read holds. A peer that opens more than
+    /// `max_concurrent_streams` streams above a GOAWAY of ours, this one or
+    /// a shutdown's, loses the connection (GOAWAY(ENHANCE_YOUR_CALM)): one
+    /// that read the GOAWAY opens none.
     max_streams_per_connection: u32 = 10_000,
     /// CVE-2023-44487 (rapid reset): streams reset before completion
     /// (peer RST_STREAMs + server-side error resets) allowed before
@@ -871,6 +880,9 @@ const Session = struct {
     /// We sent GOAWAY because the server drains (`Options.control`,
     /// `Options.draining`).
     local_goaway: bool = false,
+    /// Streams the peer opened above the last one our GOAWAY named, each
+    /// refused (`pump` ends a connection that has too many of them).
+    refused_after_goaway: u32 = 0,
     /// Streams a handler detached (`ResponseWriter.detach`): response open,
     /// request state already freed, DATA pushed through `Detached` between
     /// pumps. Single-task mode only; the dispatcher path never fills it.
@@ -1037,21 +1049,16 @@ const Session = struct {
                 if (disp == .close) return;
             }
             s.gate.lock();
-            // Total-streams cap: enough streams for one connection — what
-            // was ready has been served; close gracefully (NO_ERROR) so a
-            // legitimate client just reconnects.
-            const over_total =
-                s.conn.remote_streams_total >= s.opts.limits.max_streams_per_connection and
-                s.gate.inflight == 0;
-            if (over_total) {
-                s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
-                s.flushWire() catch {};
-            }
-            // Our own graceful shutdown (`Server.shutdownGraceful`, or the
-            // caller's `Options.draining`): say GOAWAY once, with the last
-            // stream we took (§6.8), then finish what is open exactly as for
-            // the peer's GOAWAY below.
-            if (!s.local_goaway and s.isDraining()) {
+            // Total-streams cap: enough streams for one connection. Said the
+            // moment it is reached, whatever still runs: a handler at work or
+            // a tunnel does not put it off (with a dispatcher one of them is
+            // nearly always there, and the cap was never said). Then as for
+            // our own graceful shutdown (`Server.shutdownGraceful`, or the
+            // caller's `Options.draining`): GOAWAY once, with the last stream
+            // we took (§6.8), what is open finishes exactly as for the
+            // peer's GOAWAY below, and a legitimate client reconnects.
+            const over_total = s.conn.remote_streams_total >= s.opts.limits.max_streams_per_connection;
+            if (!s.local_goaway and (over_total or s.isDraining())) {
                 s.local_goaway = true;
                 s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                 s.flushWire() catch {};
@@ -1064,13 +1071,13 @@ const Session = struct {
             // Answer the peer's GOAWAY with ours before closing (§6.8: an
             // endpoint SHOULD send one before it closes), so a client that
             // races a request against the close learns none was processed.
-            if (drained and !over_total and !s.local_goaway) {
+            if (drained and !s.local_goaway) {
                 s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                 s.flushWire() catch {};
             }
             s.publishIdle();
             s.unlockOwner();
-            if (over_total or drained) return;
+            if (drained) return;
             // The embedder's turn, before the loop blocks on the peer: with
             // detached streams live (or their resets unreported) the next
             // bytes may have to ORIGINATE here rather than answer anything.
@@ -1467,6 +1474,16 @@ const Session = struct {
                     s.flushWire() catch {};
                     return error.Closed;
                 }
+                // A peer that read our GOAWAY opens nothing more, and the
+                // streams it had on their way by then are at most what it
+                // may have open at once. More than that above the GOAWAY's
+                // last stream is a peer that goes on, for as long as a
+                // handler or a tunnel keeps the connection.
+                if (s.refused_after_goaway > s.opts.limits.max_concurrent_streams) {
+                    s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
+                    s.flushWire() catch {};
+                    return error.Closed;
+                }
                 return;
             } else |_| {
                 if (s.conn.recoverStreamError()) |v| {
@@ -1526,6 +1543,7 @@ const Session = struct {
         if (s.conn.goaway_sent) |last| if (hd.stream_id > last) {
             hd.headers.deinit(s.gpa);
             s.conn.sendRstStream(&s.wire, hd.stream_id, .refused_stream) catch {};
+            s.refused_after_goaway +|= 1;
             return;
         };
         // Enforce our advertised SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2):
