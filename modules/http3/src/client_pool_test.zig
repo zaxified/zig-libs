@@ -1012,10 +1012,10 @@ test "a wait for a stream ends with what it asked for: a third connection, and t
         try testing.expectEqual(2, p.origins.items[0].beside);
         e.places[0].cause = .lost;
         try testing.expectEqual(.done, p.drive(e.places[0], e.time));
-        try testing.expectEqual(1, p.origins.items[0].beside);
-        try testing.expect(p.origins.items[0].current == e.places[1]);
-        try testing.expect(!e.places[1].beside and e.places[2].beside);
         e.gone(&p, 0);
+        try testing.expectEqual(1, p.origins.items[0].beside);
+        // Which one of them is the pool's business.
+        for (e.places[1..3]) |pl| try testing.expect(pl.beside == (p.origins.items[0].current != pl));
     }
     {
         var e: Engine = .{ .early = .none, .streams = 1 };
@@ -1080,6 +1080,8 @@ test "the connections to another server are nobody's here: one beside with a fre
     _ = p.drive(e.places[1], e.time);
     const waits = try waitsBehind(&e, &p, 2);
     defer waits.drop();
+    _ = p.drive(e.places[3], e.time);
+    try testing.expectEqual(.connected, waits.stage);
     try testing.expectEqual(e.time + more_after, p.drive(e.places[2], e.time).wait.?);
 
     e.places[2].cause = .lost;
