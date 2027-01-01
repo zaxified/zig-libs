@@ -29,6 +29,28 @@ pub fn silent(dev: Device, ms: i32) bool {
     return !readable(dev.fd, ms);
 }
 
+/// How many descriptors this process has open, among the first few thousand.
+pub fn openDescriptors() usize {
+    var n: usize = 0;
+    var fd: linux.fd_t = 0;
+    while (fd < 4096) : (fd += 1) {
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) == .SUCCESS) n += 1;
+    }
+    return n;
+}
+
+/// The descriptor of this process that is a TCP connection to `port` of the loopback, if there is one.
+pub fn connectedTo(port: u16) ?linux.fd_t {
+    var fd: linux.fd_t = 0;
+    while (fd < 4096) : (fd += 1) {
+        var addr: linux.sockaddr.in = undefined;
+        var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        if (linux.errno(linux.getpeername(fd, @ptrCast(&addr), &len)) != .SUCCESS) continue;
+        if (addr.family == linux.AF.INET and std.mem.bigToNative(u16, addr.port) == port) return fd;
+    }
+    return null;
+}
+
 /// One request of raw octets to a server of the loopback, and the status of its answer.
 pub fn rawStatus(port: u16, request: []const u8) !u16 {
     const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);

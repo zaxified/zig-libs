@@ -68,6 +68,8 @@ pub const Rig = struct {
     authorization: [32]u8,
     authorization_len: usize,
     said_capsules: bool,
+    /// The QUIC datagrams of the last request, for a test that plays a proxy which sends something else there.
+    handle: ?http3.Datagrams,
     /// How many requests `Proxy.serve` has come back from, and with which error the last one did (0: with none).
     returned: std.atomic.Value(u32),
     failure: std.atomic.Value(u16),
@@ -90,6 +92,7 @@ pub const Rig = struct {
         rig.give_routes = null;
         rig.authorization_len = 0;
         rig.said_capsules = false;
+        rig.handle = null;
         rig.returned = .init(0);
         rig.failure = .init(0);
         rig.threaded = .init(gpa, .{});
@@ -197,8 +200,9 @@ pub const Rig = struct {
         rig.authorization_len = @min(authorization.len, rig.authorization.len);
         @memcpy(rig.authorization[0..rig.authorization_len], authorization[0..rig.authorization_len]);
         rig.said_capsules = if (req.header(stream.header_name)) |v| std.mem.eql(u8, v, "?1") else false;
+        rig.handle = if (rig.how.over == .h3) rig.server3.datagrams(req) else null;
         const result = rig.proxy.serve(req, rw, .{
-            .datagrams = if (rig.how.over == .h3) rig.server3.datagrams(req) else null,
+            .datagrams = rig.handle,
             .addresses = rig.give,
             .routes = rig.give_routes,
         });
@@ -385,6 +389,9 @@ test "over HTTP/3 with datagrams on both sides a packet is a QUIC datagram each 
 
     try testing.expect(t.finish(10_000));
     try rig.settles("open", 0);
+    // Nothing is sent through a tunnel that is over, and the caller is told which it is.
+    var late: [64]u8 = undefined;
+    try testing.expectError(error.Closed, t.send(make.udp4(&late, client4, host4, 4000, 53, "too late")));
     s = rig.proxy.stats();
     try testing.expectEqual(0, rig.dropped() + s.ended_idle + s.ended_stalled);
     try testing.expectEqual(1, rig.client3.stats().connections_opened);
@@ -418,11 +425,17 @@ test "over HTTP/3 where a side has no datagrams the same packets go in capsules 
         try testing.expectEqualSlices(u8, back, try take(&t, &got));
         try rig.arrives(make.udp4(&out, host4, client4, 53, 4000, long[0..1473]));
         try rig.settles("too_long", 2);
+        // The longest packet there is goes out whole, and the proxy reads through it; one octet more is no packet.
+        var longest: [65536]u8 = undefined;
+        @memset(&longest, 0);
+        try t.send(longest[0..65535]);
+        try rig.settles("too_long", 3);
+        try testing.expectError(error.TooLarge, t.send(&longest));
         try rig.settles("to_device", 4);
         try rig.settles("to_client", 4);
         try testing.expect(t.finish(10_000));
         try rig.settles("open", 0);
-        try testing.expectEqual(2, rig.dropped());
+        try testing.expectEqual(3, rig.dropped());
     }
 }
 
@@ -820,6 +833,12 @@ test "a proxy without a device, or whose device is gone, refuses with 503 and sa
         try testing.expect(t.finish(10_000));
         try rig.settles("open", 0);
     }
+    // Stopped, it is without a device again, and started once more it serves.
+    rig.proxy.stop();
+    a = try rig.ask(path, root.token);
+    try testing.expectEqual(503, a.status);
+    try testing.expectEqualStrings("edge-7; error=proxy_internal_error", a.proxyStatus());
+    try rig.proxy.start(try .init(rig.wire[0]));
     // The network behind the device goes away: the next packet for it finds that out.
     try testing.expect(!rig.proxy.stats().device_gone);
     _ = linux.close(rig.wire[1]);
@@ -837,7 +856,7 @@ test "a proxy without a device, or whose device is gone, refuses with 503 and sa
     a = try rig.ask(path, root.token);
     try testing.expectEqual(503, a.status);
     try testing.expectEqualStrings("edge-7; error=proxy_internal_error", a.proxyStatus());
-    try testing.expectEqual(2, rig.proxy.stats().refused);
+    try testing.expectEqual(3, rig.proxy.stats().refused);
     try testing.expectEqual(2, rig.proxy.stats().opened);
 }
 
@@ -900,6 +919,10 @@ test "the tunnels of a proxy are bounded: one more is refused until one ends; an
     _ = try t.request(&.{p("::/128")});
     try testing.expect((try t.next(&buf)).? == .assigned);
     try expectAssigned(t.assigned(), &.{ .{ .prefix = p("10.9.0.2/32") }, .{ .request_id = 1, .prefix = p("::/128") } });
+    // Also when it asks for a prefix as long as the address the tunnel has: that one is of the other family.
+    _ = try t.request(&.{p("::/32")});
+    try testing.expect((try t.next(&buf)).? == .assigned);
+    try expectAssigned(t.assigned(), &.{ .{ .prefix = p("10.9.0.2/32") }, .{ .request_id = 2, .prefix = p("::/128") } });
     try testing.expectEqual(1, rig.proxy.stats().refused);
     try testing.expectEqual(2, rig.proxy.stats().opened);
 }
@@ -912,11 +935,16 @@ test "a proxy with no pool and a handler that gives nothing has no address to gi
     try testing.expectEqual(503, a.status);
     try testing.expectEqualStrings("connectip; error=proxy_internal_error", a.proxyStatus());
     // The handler's list is then all a tunnel has.
-    rig.give = &.{p("10.77.0.5/32")};
+    rig.give = &.{ p("10.77.0.5/32"), p("10.77.0.6/32") };
     var t = try rig.open(.{}, .{});
     defer t.deinit();
     try greeted(&t);
-    try expectAssigned(t.assigned(), &.{.{ .prefix = p("10.77.0.5/32") }});
+    try expectAssigned(t.assigned(), &.{ .{ .prefix = p("10.77.0.5/32") }, .{ .prefix = p("10.77.0.6/32") } });
+    // A request for any one address is answered with the first, once: the other stays what it was, unasked.
+    var buf: [64]u8 = undefined;
+    _ = try t.request(&.{p("0.0.0.0/32")});
+    try testing.expect((try t.next(&buf)).? == .assigned);
+    try expectAssigned(t.assigned(), &.{ .{ .prefix = p("10.77.0.6/32") }, .{ .request_id = 1, .prefix = p("10.77.0.5/32") } });
 }
 
 test "a request for a tunnel that says it has content is malformed, whichever field says so" {
@@ -993,7 +1021,22 @@ test "a capsule of the client that breaks a rule resets its tunnel; what is soun
         defer t.deinit();
         try greeted(&t);
         try t.assign(&.{ .{ .prefix = p("172.16.0.0/16") }, .refusal(7, .v6) });
+        // As many addresses as one capsule may say, and no more.
+        const seventeen_said: [capsule.max_addresses + 1]root.Address = @splat(.{ .prefix = p("172.16.0.0/16") });
+        try t.assign(seventeen_said[0..capsule.max_addresses]);
+        try testing.expectError(error.Invalid, t.assign(&seventeen_said));
         const w = t.up.writer();
+        // Routes to sixty networks of IPv6: a capsule longer than a packet may be here, and no longer than is kept.
+        var sixty: [60]root.Route = undefined;
+        for (&sixty, 0..) |*r, i| {
+            var network = ip6("2001:db8::");
+            network[5] = @intCast(i);
+            r.* = .of(.{ .addr = .{ .v6 = network }, .bits = 48 }, 0);
+        }
+        var sixty_buf: [capsule.max_value_len]u8 = undefined;
+        const sixty_value = try capsule.writeRoutes(&sixty_buf, &sixty);
+        try testing.expect(sixty_value.len > 8 + @as(usize, Rig.defaults.max_packet));
+        try capsule.write(w, capsule.route_advertisement, sixty_value);
         try w.writeAll(routes_one ++ "\x17\x03abc" ++ "\x01\x40\x77");
         for (0..17) |_| try w.writeAll("\x00\x04\x0a\x09\x00\x02\x20");
         try t.up.flush();
@@ -1303,6 +1346,9 @@ test "a packet that no QUIC datagram of the path takes is dropped either way, an
     var longest: [65536]u8 = undefined;
     @memset(&longest, 0);
     try testing.expectError(error.TooLarge, t.send(&longest));
+    // One between the two: longer than what is usual on a path, and a packet by its length.
+    var between: [2000]u8 = undefined;
+    try testing.expectError(error.TooLarge, t.send(make.ip4(&between, client4, host4, 17, long[0..1980])));
     try rig.arrives(make.udp4(&out, host4, client4, 53, 4000, long[0..1472]));
     try rig.settles("too_long", 1);
     // The next one is the next the client gets.
@@ -1317,6 +1363,26 @@ test "a packet that no QUIC datagram of the path takes is dropped either way, an
     var small: [40]u8 = undefined;
     try testing.expectError(error.BufferTooSmall, take(&t, &small));
     try testing.expectEqualSlices(u8, back, try take(&t, &small));
+    // The same through `receive`, which waits for as long as it takes.
+    try rig.arrives(make.udp4(&got, host4, client4, 53, 4000, "more than eight octets"));
+    try rig.arrives(back);
+    try testing.expectError(error.BufferTooSmall, t.receive(&small));
+    try testing.expectEqualSlices(u8, back, (try t.receive(&small)) orelse return error.TunnelEnded);
+    // A datagram of a Context ID that nobody registered is passed over, and the tunnel goes on behind it.
+    try rig.handle.?.send(&.{ 5, 'x', 'y' });
+    try rig.arrives(back);
+    try testing.expectEqualSlices(u8, back, (try t.receive(&small)) orelse return error.TunnelEnded);
+    // More at once than the connection queues for one request: the rest is refused, and said to be that.
+    const burst = make.udp4(&out, client4, host4, 4000, 53, long[0..900]);
+    var refused = false;
+    for (0..100_000) |_| {
+        t.send(burst) catch |err| {
+            try testing.expectEqual(error.QueueFull, err);
+            refused = true;
+            break;
+        };
+    }
+    try testing.expect(refused);
 }
 
 test "the client takes a 101 only when it switches to connect-ip, and never an answer that says it has content" {
@@ -1463,6 +1529,11 @@ const Uplink = struct {
     said: [3]std.atomic.Value(u32),
 
     fn start(u: *Uplink, io: Io, t: *root.Tunnel) !void {
+        return u.startOn(io, t, null);
+    }
+
+    /// `device`: what the link reads and writes in place of its end of the pair.
+    fn startOn(u: *Uplink, io: Io, t: *root.Tunnel, device: ?linux.fd_t) !void {
         // The link reads the stream for as long as it runs, with nothing on it for most of that.
         t.up.setReadTimeout(0);
         u.io = io;
@@ -1475,7 +1546,7 @@ const Uplink = struct {
         u.result = {};
         u.joined = false;
         u.returned = .init(false);
-        u.link = try .init(io, t, try .init(u.wire[0]), .{ .on_change = .{ .ctx = u, .call = changed } });
+        u.link = try .init(io, t, try .init(device orelse u.wire[0]), .{ .on_change = .{ .ctx = u, .call = changed } });
         errdefer u.link.deinit();
         u.thread = try std.Thread.spawn(.{}, run, .{u});
     }
@@ -1590,13 +1661,20 @@ test "a link carries packets between a device and its tunnel both ways, tells wh
         try u.settles("malformed", 1);
         _ = u.host.write(make.udp4(&out, client4, host4, 4000, 53, long[0..1473]));
         try u.settles("too_long", 1);
+        var more: u64 = 0;
         if (t.datagrams != null) {
             // Within the device's limit and beyond what a QUIC datagram of the path takes.
             _ = u.host.write(make.udp4(&out, client4, host4, 4000, 53, long[0..1472]));
             try u.settles("too_long", 2);
+        } else {
+            // In capsules the longest packet of the device goes whole.
+            const most = make.udp4(&out, client4, host4, 4000, 53, long[0..1472]);
+            try testing.expectEqual(.sent, u.host.write(most));
+            try testing.expectEqualSlices(u8, most, try rig.forwarded(&got));
+            more = 1;
         }
         try testing.expectEqual(0, rig.dropped());
-        try testing.expectEqual(2, rig.proxy.stats().to_device);
+        try testing.expectEqual(2 + more, rig.proxy.stats().to_device);
 
         // A request beside the running link: the answer is told, and a refusal is no address.
         try testing.expectEqual(1, try u.link.request(&.{p("10.9.0.77/32")}));
@@ -1612,7 +1690,7 @@ test "a link carries packets between a device and its tunnel both ways, tells wh
         u.link.stop();
         try u.join();
         try rig.settles("open", 0);
-        try testing.expectEqual(3, u.link.stats().to_proxy);
+        try testing.expectEqual(3 + more, u.link.stats().to_proxy);
     }
 }
 
@@ -1793,4 +1871,488 @@ test "what is of one link does not go into a tunnel, and a tunnel carries nothin
     const back = make.udp4(&out, .{ 8, 8, 8, 8 }, client4, 53, 4000, "and back");
     try rig.arrives(back);
     try testing.expectEqualSlices(u8, back, try take(&t, &got));
+}
+
+test "a proxy of longer packets carries them whole in capsules: to the last octet of its limit, and behind the longest Context ID" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1, .proxy = with(.{ .max_packet = 4000 }) });
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try greeted(&t);
+    var payload: [3981]u8 = undefined;
+    @memset(&payload, 'y');
+    var out: [4100]u8 = undefined;
+    var got: [4100]u8 = undefined;
+    const most = make.ip4(&out, client4, host4, 17, payload[0..3980]);
+    try testing.expectEqual(4000, most.len);
+    try t.send(most);
+    try testing.expectEqualSlices(u8, most, try rig.forwarded(&got));
+    // The same behind Context ID 0 written in eight octets: the longest capsule that is a packet here.
+    var raw: [8 + 4001]u8 = undefined;
+    raw[0..8].* = .{ 0xc0, 0, 0, 0, 0, 0, 0, 0 };
+    @memcpy(raw[8..][0..4000], most);
+    try sendRaw(&t, raw[0 .. 8 + 4000]);
+    try testing.expectEqualSlices(u8, most, try rig.forwarded(&got));
+    // One octet more is read through and counted, behind that Context ID and behind the shortest.
+    const longer = make.ip4(&out, client4, host4, 17, &payload);
+    @memcpy(raw[8..], longer);
+    try sendRaw(&t, &raw);
+    try rig.settles("too_long", 1);
+    try t.send(longer);
+    try rig.settles("too_long", 2);
+    // And the other way.
+    const back = make.ip4(&out, host4, client4, 17, payload[0..3980]);
+    try rig.arrives(back);
+    try testing.expectEqualSlices(u8, back, try take(&t, &got));
+    try rig.arrives(make.ip4(&out, host4, client4, 17, &payload));
+    try rig.settles("too_long", 3);
+    try testing.expectEqual(2, rig.proxy.stats().to_device);
+    try testing.expectEqual(1, rig.proxy.stats().to_client);
+}
+
+test "over HTTP/1.1 under TLS a write to a client that takes nothing does not hold what that client sends" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1s, .proxy = with(.{ .stall_ms = 0 }) });
+    defer rig.stop();
+    const io = rig.threaded.io();
+    var out: [1500]u8 = undefined;
+    const flood = make.udp4(&out, host4, client4, 53, 4000, long[0..1400]);
+    // A few tunnels, one after the other: which of the two threads of a tunnel gets to the connection first is
+    // not the same every time (without `share`, one tunnel in three still carried the client's packet).
+    for (0..6) |round| {
+        errdefer std.debug.print("  tunnel {d}\n", .{round});
+        // The one before is gone with its connection.
+        try rig.settles("open", 0);
+        var t = try rig.open(.{}, .{});
+        defer t.deinit();
+        try greeted(&t);
+        // The client reads no more, and the network sends until the write of the stream's thread stands.
+        const began = Io.Clock.awake.now(io);
+        const before = rig.proxy.stats().to_client;
+        const no_room = rig.proxy.stats().no_room;
+        var last = before;
+        var still: u32 = 0;
+        while (still < 150) {
+            if (rig.elapsedMs(began) > 20_000) return error.NeverFull;
+            for (0..64) |_| _ = rig.net.write(flood);
+            try io.sleep(.fromMilliseconds(1), .awake);
+            const now = rig.proxy.stats().to_client;
+            still = if (now == last) still + 1 else 0;
+            last = now;
+        }
+        // Something was written before the write stood: the stream's thread is the one that stands, in a write.
+        try testing.expect(last > before);
+        try testing.expect(rig.proxy.stats().no_room > no_room);
+        try testing.expectEqual(1, rig.proxy.stats().open);
+        // What the client sends is read beside that write, and goes to the network.
+        var small: [64]u8 = undefined;
+        var got: [64]u8 = undefined;
+        const sent = make.udp4(&small, client4, host4, 4000, 53, "past the write");
+        try t.send(sent);
+        try testing.expectEqualSlices(u8, sent, try rig.forwarded(&got));
+    }
+}
+
+test "a place that a tunnel holds is not given to the next, whatever addresses that tunnel has" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    // The first place goes to a tunnel with an address of the handler's own; the second to one that was given
+    // what the first place of the pool would give.
+    rig.give = &.{p("10.77.0.5/32")};
+    var a = try rig.open(.{}, .{});
+    var a_open = true;
+    defer if (a_open) a.deinit();
+    try greeted(&a);
+    rig.give = &.{p("10.9.0.2/32")};
+    var b = try rig.open(.{}, .{});
+    defer b.deinit();
+    try greeted(&b);
+    rig.give = null;
+    // The first leaves. Its place is free, and the pool's address of that place is the second tunnel's: the next
+    // tunnel gets neither that address nor the second one's place.
+    try testing.expect(a.finish(10_000));
+    a.deinit();
+    a_open = false;
+    try rig.settles("open", 1);
+    var c = try rig.open(.{}, .{});
+    defer c.deinit();
+    try greeted(&c);
+    try expectAssigned(c.assigned(), &.{ .{ .prefix = p("10.9.0.4/32") }, .{ .prefix = p("fd00:9::4/128") } });
+    var out: [64]u8 = undefined;
+    var got: [64 + root.client.max_prefix_len]u8 = undefined;
+    const to_b = make.udp4(&out, host4, client4, 53, 4000, "second");
+    try rig.arrives(to_b);
+    try testing.expectEqualSlices(u8, to_b, try take(&b, &got));
+    const to_c = make.udp4(&out, host4, .{ 10, 9, 0, 4 }, 53, 4000, "third");
+    try rig.arrives(to_c);
+    try testing.expectEqualSlices(u8, to_c, try take(&c, &got));
+    try testing.expectEqual(0, rig.proxy.stats().no_tunnel);
+}
+
+test "packets of one side alone keep a tunnel from the idle limit, whichever side sends them and whatever carries them" {
+    const Case = struct { how: Rig.How, inward: bool };
+    for ([_]Case{
+        .{ .how = .{ .proxy = with(.{ .idle_ms = 300 }) }, .inward = false },
+        .{ .how = .{ .proxy = with(.{ .idle_ms = 300 }) }, .inward = true },
+        .{ .how = .{ .over = .h1, .proxy = with(.{ .idle_ms = 300 }) }, .inward = true },
+    }) |c| {
+        var rig: Rig = undefined;
+        try rig.start(c.how);
+        defer rig.stop();
+        errdefer std.debug.print("  over {s}, to the client: {}\n", .{ carrierName(c.how), c.inward });
+        var t = try rig.open(.{}, .{});
+        defer t.deinit();
+        try greeted(&t);
+        const io = rig.threaded.io();
+        var out: [128]u8 = undefined;
+        var got: [128 + root.client.max_prefix_len]u8 = undefined;
+        // Three idle times.
+        const began = Io.Clock.awake.now(io);
+        while (rig.elapsedMs(began) < 900) {
+            if (c.inward) {
+                try rig.arrives(make.udp4(&out, host4, client4, 53, 4000, "in use"));
+                _ = try take(&t, &got);
+            } else {
+                try t.send(make.udp4(&out, client4, host4, 4000, 53, "in use"));
+                _ = try rig.forwarded(&got);
+            }
+            try io.sleep(.fromMilliseconds(40), .awake);
+        }
+        try testing.expectEqual(1, rig.proxy.stats().open);
+        try testing.expectEqual(0, rig.proxy.stats().ended_idle);
+    }
+}
+
+test "what a client sends to a network that takes nothing finds no room, and is counted as that" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1 });
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try greeted(&t);
+    var out: [64]u8 = undefined;
+    const sent = make.udp4(&out, client4, host4, 4000, 53, "is anybody there");
+    // Nobody reads the far end of the device: it holds what it holds, and the rest is dropped.
+    const n = 2000;
+    for (0..n) |_| try t.send(sent);
+    const io = rig.threaded.io();
+    const began = Io.Clock.awake.now(io);
+    while (rig.proxy.stats().to_device + rig.proxy.stats().no_room != n) {
+        if (rig.elapsedMs(began) > 10_000) return error.NeverSettled;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const s = rig.proxy.stats();
+    try testing.expect(s.no_room > 0 and s.to_device > 0);
+    try testing.expect(!s.device_gone);
+    try testing.expectEqual(1, s.open);
+}
+
+test "over HTTP/1.1 a tunnel ended for a client that took nothing is no error, though that client's stream stood inside a capsule" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1, .proxy = with(.{ .stall_ms = 200 }) });
+    defer rig.stop();
+    const fd = try peers.rawTunnel(rig.server1.boundAddress().getPort(), "GET /.well-known/masque/ip/*/*/ HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n");
+    defer _ = linux.close(fd);
+    try rig.settles("open", 1);
+    // A capsule of five octets, and three of them.
+    const half = "\x00\x05\x00ab";
+    try testing.expectEqual(half.len, linux.sendto(fd, half.ptr, half.len, linux.MSG.NOSIGNAL, null, 0));
+    var out: [1500]u8 = undefined;
+    const flood = make.udp4(&out, host4, client4, 53, 4000, long[0..1400]);
+    const io = rig.threaded.io();
+    const began = Io.Clock.awake.now(io);
+    while (rig.proxy.stats().open != 0) {
+        if (rig.elapsedMs(began) > 15_000) return error.TunnelHeld;
+        for (0..64) |_| _ = rig.net.write(flood);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(1, rig.proxy.stats().ended_stalled);
+    // The proxy cut the stream itself: where the client's side stood then is not the client's fault.
+    try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+}
+
+test "a tunnel ended for being idle is no error either, though its client's stream stood inside a capsule" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1, .proxy = with(.{ .idle_ms = 150 }) });
+    defer rig.stop();
+    const fd = try peers.rawTunnel(rig.server1.boundAddress().getPort(), "GET /.well-known/masque/ip/*/*/ HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n");
+    defer _ = linux.close(fd);
+    const half = "\x00\x05\x00ab";
+    try testing.expectEqual(half.len, linux.sendto(fd, half.ptr, half.len, linux.MSG.NOSIGNAL, null, 0));
+    try rig.settles("ended_idle", 1);
+    try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+    try testing.expectEqual(0, rig.proxy.stats().ended_stalled);
+}
+
+/// One tunnel with a link on it, a packet through both, and everything taken down again.
+fn wholeLife() !void {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1 });
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    var u: Uplink = undefined;
+    try u.start(rig.threaded.io(), &t);
+    defer u.stop();
+    try u.told(.routes, 1);
+    var out: [64]u8 = undefined;
+    var got: [64]u8 = undefined;
+    const sent = make.udp4(&out, client4, host4, 4000, 53, "once");
+    try testing.expectEqual(.sent, u.host.write(sent));
+    try testing.expectEqualSlices(u8, sent, try rig.forwarded(&got));
+    u.link.stop();
+    try u.join();
+    try rig.settles("open", 0);
+    try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+}
+
+test "what a proxy, a tunnel and a link opened is closed when they are over" {
+    // Once so that whatever the first use of anything opens and keeps is there, and once to count.
+    try wholeLife();
+    const before = peers.openDescriptors();
+    try wholeLife();
+    try testing.expectEqual(before, peers.openDescriptors());
+}
+
+test "a tunnel of QUIC datagrams whose request the proxy reset says so to who waits for a packet" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try greeted(&t);
+    try testing.expect(t.datagrams != null);
+    // An ADDRESS_REQUEST without an entry: the proxy resets the stream.
+    try t.up.writer().writeAll("\x02\x00");
+    try t.up.flush();
+    try testing.expectEqual(@as(?anyerror, error.Malformed), try rig.served(1));
+    var buf: [64]u8 = undefined;
+    try testing.expectError(error.Closed, t.receive(&buf));
+}
+
+const switching = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n";
+
+test "the client keeps as many ranges as a proxy may say, from the longest capsule that is kept" {
+    const io = testing.io;
+    var list: [capsule.max_routes]root.Route = undefined;
+    for (&list, 0..) |*r, i| {
+        var network = ip6("2001:db8::");
+        network[5] = @intCast(i);
+        r.* = .of(.{ .addr = .{ .v6 = network }, .bits = 48 }, 0);
+    }
+    var value: [capsule.max_value_len]u8 = undefined;
+    const bytes = try capsule.writeRoutes(&value, &list);
+    try testing.expectEqual(capsule.max_value_len, bytes.len);
+    var answer_buf: [switching.len + 8 + capsule.max_value_len]u8 = undefined;
+    var w: Io.Writer = .fixed(&answer_buf);
+    try w.writeAll(switching);
+    try capsule.write(&w, capsule.route_advertisement, bytes);
+    var canned: peers.Canned = undefined;
+    try canned.start(w.buffered(), true);
+    defer canned.stop();
+    var client: http.Client = .init(io, gpa, .{});
+    defer client.deinit();
+    var template_buf: [128]u8 = undefined;
+    const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+    var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
+    defer t.deinit();
+    var buf: [8]u8 = undefined;
+    try testing.expect((try t.next(&buf)).? == .routes);
+    try expectRoutes(t.routes(), &list);
+    try testing.expectEqual(null, try t.next(&buf));
+}
+
+fn never(_: ?*anyopaque, _: http.Url, _: http.Url) bool {
+    return false;
+}
+
+fn always(_: ?*anyopaque, _: http.Url, _: http.Url) bool {
+    return true;
+}
+
+test "the client asks its filter before the proxy is dialed: one that says no sends nothing" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1 });
+    defer rig.stop();
+    try testing.expectError(error.RedirectRefused, rig.open(.{}, .{ .destination_filter = .{ .allow = never } }));
+    try testing.expectEqual(0, rig.client.dialCount());
+    var t = try rig.open(.{}, .{ .destination_filter = .{ .allow = always } });
+    defer t.deinit();
+    try greeted(&t);
+    try testing.expectEqual(1, rig.proxy.stats().opened);
+    try testing.expectEqual(0, rig.proxy.stats().refused);
+}
+
+test "a link whose packets the stream takes no more ends with that as its error, wherever the proxy's side of the stream stood" {
+    const io = testing.io;
+    // The second answer ends inside a capsule.
+    for ([_][]const u8{ switching ++ assign_one ++ routes_one, switching ++ assign_one ++ routes_one ++ "\x00\x05\x00ab" }) |answer| {
+        var canned: peers.Canned = undefined;
+        try canned.startDeaf(answer);
+        defer {
+            canned.release();
+            canned.stop();
+        }
+        var client: http.Client = .init(io, gpa, .{});
+        defer client.deinit();
+        var template_buf: [128]u8 = undefined;
+        const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+        var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
+        defer t.deinit();
+        var u: Uplink = undefined;
+        try u.start(io, &t);
+        defer u.stop();
+        try u.told(.routes, 1);
+        // This side of the connection takes no more writes, and the proxy is told nothing of it: the next packet
+        // of the host finds that out, while the proxy's side of the stream is as it was.
+        const fd = peers.connectedTo(canned.port) orelse return error.NoConnection;
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.shutdown(fd, linux.SHUT.WR)));
+        var out: [64]u8 = undefined;
+        try testing.expectEqual(.sent, u.host.write(make.udp4(&out, .{ 10, 9, 0, 2 }, .{ 192, 0, 2, 1 }, 4000, 53, "to nobody")));
+        try testing.expectError(error.Closed, u.join());
+        try testing.expectEqual(0, u.link.stats().to_proxy);
+    }
+}
+
+test "a link tells that the proxy asks for addresses, and counts a packet of the proxy's that no buffer holds" {
+    const io = testing.io;
+    // A DATAGRAM capsule one octet longer than the longest packet behind the longest Context ID, and a packet.
+    const too_long = root.client.max_prefix_len + root.packet.max_len + 1;
+    var out: [64]u8 = undefined;
+    const ours = make.udp4(&out, .{ 192, 0, 2, 1 }, .{ 10, 9, 0, 2 }, 53, 4000, "the next one");
+    var answer_buf: [switching.len + 128 + too_long]u8 = undefined;
+    var w: Io.Writer = .fixed(&answer_buf);
+    try w.writeAll(switching ++ assign_one ++ routes_one ++ request_one);
+    var header: [stream.max_header_len]u8 = undefined;
+    try w.writeAll(stream.writeHeader(&header, stream.datagram, too_long));
+    try w.splatByteAll(0, too_long);
+    try w.writeAll(stream.writeHeader(&header, stream.datagram, @intCast(1 + ours.len)));
+    try w.writeByte(0);
+    try w.writeAll(ours);
+    var canned: peers.Canned = undefined;
+    try canned.start(w.buffered(), false);
+    defer canned.stop();
+    var client: http.Client = .init(io, gpa, .{});
+    defer client.deinit();
+    var template_buf: [128]u8 = undefined;
+    const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+    var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
+    defer t.deinit();
+    var u: Uplink = undefined;
+    try u.start(io, &t);
+    defer u.stop();
+    try u.told(.requested, 1);
+    try u.settles("too_long", 1);
+    var got: [64]u8 = undefined;
+    try testing.expectEqualSlices(u8, ours, try peers.hears(u.host, &got));
+    try u.settles("to_device", 1);
+    try expectAssigned(t.requested(), &.{.{ .request_id = 1, .prefix = p("0.0.0.0/32") }});
+}
+
+test "a link ends with the proxy's breach of a rule as its error" {
+    const io = testing.io;
+    const cases = [_]struct { answer: []const u8, fails: anyerror }{
+        .{ .answer = switching ++ assign_one ++ routes_unordered, .fails = error.Malformed },
+        // A ROUTE_ADVERTISEMENT longer than any that is kept, by its length alone.
+        .{ .answer = switching ++ assign_one ++ "\x03\x48\x81", .fails = error.TooMany },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("  wants {t}\n", .{c.fails});
+        var canned: peers.Canned = undefined;
+        try canned.start(c.answer, false);
+        defer canned.stop();
+        var client: http.Client = .init(io, gpa, .{});
+        defer client.deinit();
+        var template_buf: [128]u8 = undefined;
+        const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+        var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
+        defer t.deinit();
+        var u: Uplink = undefined;
+        try u.start(io, &t);
+        defer u.stop();
+        try testing.expectError(c.fails, u.join());
+        try testing.expectEqual(1, u.link.assigned().len);
+    }
+}
+
+test "what finds no room is counted as that by a link: at a device nobody reads, and in the queue of its connection" {
+    // To a host that takes nothing of its device.
+    {
+        var rig: Rig = undefined;
+        try rig.start(.{ .over = .h1 });
+        defer rig.stop();
+        var t = try rig.open(.{}, .{});
+        defer t.deinit();
+        var u: Uplink = undefined;
+        try u.start(rig.threaded.io(), &t);
+        defer u.stop();
+        try u.told(.assigned, 1);
+        var out: [64]u8 = undefined;
+        const for_host = make.udp4(&out, host4, client4, 53, 4000, "is anybody there");
+        const io = rig.threaded.io();
+        const began = Io.Clock.awake.now(io);
+        while (u.link.stats().no_room == 0) {
+            if (rig.elapsedMs(began) > 10_000) return error.NeverDropped;
+            for (0..64) |_| _ = rig.net.write(for_host);
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        const s = u.link.stats();
+        try testing.expect(s.to_device > 0);
+        try testing.expectEqual(0, s.too_long + s.malformed + s.bad_destination);
+    }
+    // From a host that sends more at once than the connection queues for one request.
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try testing.expect(t.datagrams != null);
+    var u: Uplink = undefined;
+    try u.start(rig.threaded.io(), &t);
+    defer u.stop();
+    try u.told(.routes, 1);
+    var out: [1000]u8 = undefined;
+    const burst = make.udp4(&out, client4, host4, 4000, 53, long[0..900]);
+    const io = rig.threaded.io();
+    const began = Io.Clock.awake.now(io);
+    while (u.link.stats().no_room == 0) {
+        if (rig.elapsedMs(began) > 10_000) return error.NeverDropped;
+        while (u.host.write(burst) == .sent) {}
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const s = u.link.stats();
+    try testing.expect(s.to_proxy > 0);
+    try testing.expectEqual(0, s.too_long + s.malformed + s.bad_source + s.bad_destination);
+}
+
+test "a link whose device gives nothing more ends with that as its error" {
+    // A pipe of packets: what is written to its one end is a packet at the other, and that end ends with it.
+    var fds: [2]linux.fd_t = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .DIRECT = true, .CLOEXEC = true })));
+    defer _ = linux.close(fds[0]);
+    var writer_open = true;
+    defer if (writer_open) {
+        _ = linux.close(fds[1]);
+    };
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1 });
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    var u: Uplink = undefined;
+    try u.startOn(rig.threaded.io(), &t, fds[0]);
+    defer u.stop();
+    try u.told(.routes, 1);
+    // It is a device that works: a packet goes through.
+    var out: [64]u8 = undefined;
+    var got: [64]u8 = undefined;
+    const sent = make.udp4(&out, client4, host4, 4000, 53, "from the pipe");
+    try testing.expectEqual(sent.len, linux.write(fds[1], sent.ptr, sent.len));
+    try testing.expectEqualSlices(u8, sent, try rig.forwarded(&got));
+    _ = linux.close(fds[1]);
+    writer_open = false;
+    try testing.expectError(error.DeviceGone, u.join());
+    try rig.settles("open", 0);
 }

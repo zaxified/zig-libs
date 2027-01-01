@@ -174,6 +174,17 @@ test "an IPv6 packet gives its ends and its hop limit, and its protocol through 
     // Authentication counts in words of four: 12 octets are (1 + 2) * 4.
     const auth = make.ip6(&buf, src, dst, 58, &.{.{ .kind = 51, .len = 12 }}, "echo");
     try testing.expectEqual(58, (try parse(auth)).protocol);
+    // And it is walked past by that length: what follows it is found.
+    const auth_then = make.ip6(&buf, src, dst, 17, &.{ .{ .kind = 51, .len = 12 }, .{ .kind = 60, .len = 8 } }, "behind");
+    try testing.expectEqual(17, (try parse(auth_then)).protocol);
+    // Mobility, HIP and Shim6 have the form of the options headers.
+    const newer = make.ip6(&buf, src, dst, 17, &.{ .{ .kind = 135, .len = 8 }, .{ .kind = 139, .len = 16 }, .{ .kind = 140, .len = 8 } }, "x");
+    try testing.expectEqual(17, (try parse(newer)).protocol);
+    // Only a fragment header has an offset: the same two octets of an options header are options.
+    const options = make.ip6(&buf, src, dst, 17, &.{ .{ .kind = 0, .len = 8 }, .{ .kind = 43, .len = 8 } }, "x");
+    options[42] = 0x01; // PadN
+    options[43] = 0x04;
+    try testing.expectEqual(17, (try parse(options)).protocol);
     // The first fragment holds what it names; a later one does not, and the walk ends at what it names.
     const first = make.ip6(&buf, src, dst, 17, &.{ .{ .kind = 44, .len = 8 }, .{ .kind = 60, .len = 8 } }, "x");
     try testing.expectEqual(17, (try parse(first)).protocol);

@@ -505,6 +505,15 @@ test "a route lets a packet through by its address and its protocol, and ICMP of
     try testing.expect(Route.all6.allows(six, 47) and !Route.all6.allows(ip, 47));
 }
 
+test "as many ranges as are kept are read, and one more is too many" {
+    var list: [max_routes + 1]Route = undefined;
+    for (&list, 0..) |*r, i| r.* = .of(.{ .addr = .{ .v4 = .{ 10, @intCast(i), 0, 0 } }, .bits = 16 }, 0);
+    var value: [(max_routes + 1) * route_len_max]u8 = undefined;
+    var out: [max_routes]Route = undefined;
+    try testing.expectEqual(max_routes, (try readRoutes(try writeRoutes(&value, list[0..max_routes]), &out)).len);
+    try testing.expectError(error.TooMany, readRoutes(try writeRoutes(&value, &list), &out));
+}
+
 test "the limits fit the longest entries" {
     try testing.expectEqual(26, address_len_max);
     try testing.expectEqual(34, route_len_max);

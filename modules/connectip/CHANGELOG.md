@@ -5,6 +5,22 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — Mutation audit of the whole module (489 mutants: 457 killed, 32 equivalent or not observable
+  from a test, none open). What it changed beside the tests:
+  - **`Proxy.serve` could return `error.Truncated` for a tunnel the proxy had ended itself**: when a write to a
+    client that took nothing was given up, the bound cut the stream, and a handler whose read ended inside a capsule
+    looked at the reason before the tunnel's other thread had recorded it. `serve` now decides after that thread
+    is gone, and a write that failed stands over what the read found.
+  - A target whose last label is `0x` and nothing is refused like every other label that an old reader of
+    addresses takes for a number (`host.0x`).
+  - The stream's thread had a branch for a wake that nothing sends any more; it is gone.
+  - Tests that the audit asked for, by what they hold: a proxy of longer packets to the octet of its limit; a read
+    beside a write that stands, under TLS; a place in the table that is held; packets of one side alone against
+    the idle limit; `no_room` at the proxy and at a link, and `error.QueueFull`; descriptors counted before and
+    after a tunnel's whole life; the errors a `Link` ends with (`Closed`, `Malformed`, `TooMany`, `DeviceGone` at
+    a read); the client's filter, its longest capsule, a datagram of another Context ID; on a TUN interface the
+    bound of sixteen addresses, the metric and the scope of a route, a `clear` that could take nothing away.
+
 - **2027-01-01** — Review before the first merge (two independent read-only reviews; the three HIGH findings were
   each reproduced by a failing test first, then fixed):
   - **`Routing.apply` lost the tunnel's routes when the proxy replaced the interface's only IPv4 address**: the

@@ -333,21 +333,20 @@ pub const Proxy = struct {
         if (how.datagrams) |d| d.listen(.{ .ctx = &tunnel, .call = Tunnel.heard });
         defer if (how.datagrams) |d| d.listen(null);
         const thread = try std.Thread.spawn(.{}, Tunnel.toStream, .{&tunnel});
-        defer {
-            _ = tunnel.end.cmpxchgStrong(.running, .stopping, .acq_rel, .acquire);
-            // The other thread may stand in a write that the client takes nothing of: over HTTP/1.1 this ends
-            // it, and otherwise the server's own bound does.
-            up.shutdown();
-            waker.wake();
-            thread.join();
-            // Counted here and not where the write failed: the server's bound cuts the stream itself, so the
-            // handler's read may end before the other thread knows why.
-            if (tunnel.stalled.load(.acquire)) p.count(.ended_stalled);
-        }
-        tunnel.fromStream(buffers[out_len..][0..in_len]) catch |err| switch (err) {
+        const read = tunnel.fromStream(buffers[out_len..][0..in_len]);
+        _ = tunnel.end.cmpxchgStrong(.running, .stopping, .acq_rel, .acquire);
+        // The other thread may stand in a write that the client takes nothing of: over HTTP/1.1 this ends it,
+        // and otherwise the server's own bound does.
+        up.shutdown();
+        waker.wake();
+        thread.join();
+        // Both looked at here, with the other thread gone, and not where the write failed: a bound that ends a
+        // write cuts the stream itself, so the handler's read may end before the other thread knows why.
+        if (tunnel.stalled.load(.acquire)) p.count(.ended_stalled);
+        read catch |err| switch (err) {
             error.Malformed, error.TooMany => return err,
             // A tunnel the proxy ended itself was cut wherever the client's stream happened to be.
-            error.Truncated => if (tunnel.end.load(.acquire) == .running) return err,
+            error.Truncated => if (tunnel.end.load(.acquire) == .stopping) return err,
         };
     }
 
@@ -525,14 +524,9 @@ const Tunnel = struct {
         /// The handler leaves: the client ended the request, or its connection is gone.
         stopping,
         idle,
-        /// The stream takes no more.
+        /// The stream takes no more. This one stands over `stopping`.
         failed,
     };
-
-    fn ends(t: *Tunnel, why: End) void {
-        if (t.end.cmpxchgStrong(.running, why, .acq_rel, .acquire) != null) return;
-        if (why == .idle) t.proxy.count(.ended_idle);
-    }
 
     fn has(t: *const Tunnel, ip: netaddr.Ip) bool {
         for (t.assigned) |prefix| if (prefix.contains(ip)) return true;
@@ -733,21 +727,20 @@ const Tunnel = struct {
                     since = now;
                 }
                 if (now - since >= idle_ms) {
-                    // RFC 9484 section 4.1: the stream is closed with the tunnel.
-                    t.ends(.idle);
+                    // RFC 9484 section 4.1: the stream is closed with the tunnel. A handler that left in this
+                    // moment was first, and the tunnel did not end for being idle.
+                    if (t.end.cmpxchgStrong(.running, .idle, .acq_rel, .acquire) == null) t.proxy.count(.ended_idle);
                     return t.up.shutdown();
                 }
                 limit = @intCast(idle_ms - (now - since));
             }
             switch (device.wait(t.pipe[0], t.waker, limit)) {
-                .woken => {
-                    // By the handler, which leaves; or for a reason to end, with the handler still in its read.
-                    if (t.end.load(.acquire) != .stopping) t.up.shutdown();
-                    return;
-                },
+                // By the handler, which leaves and has cut the stream.
+                .woken => return,
                 .timeout => {},
                 .readable => if (!t.drain()) {
-                    t.ends(.failed);
+                    // Whatever the handler has found meanwhile: it may have seen the stream end first.
+                    t.end.store(.failed, .release);
                     return t.up.shutdown();
                 },
             }
@@ -841,7 +834,11 @@ test "options that cannot be served are refused at the start" {
     with_origin.deinit();
 
     const backwards = [_]capsule.Route{ .all6, .all4 };
-    const many: [capsule.max_routes + 1]capsule.Route = @splat(.all4);
+    // One more than there may be, in their order: without the last it is a list that is served.
+    var many: [capsule.max_routes + 1]capsule.Route = undefined;
+    for (&many, 0..) |*route, i| route.* = .of(.{ .addr = .{ .v4 = .{ 10, @intCast(i), 0, 0 } }, .bits = 16 }, 0);
+    var most = try Proxy.init(gpa, io, .{ .routes = many[0..capsule.max_routes] });
+    most.deinit();
     for ([_]Options{
         .{ .routes = &routes, .max_tunnels = 0 },
         .{ .routes = &routes, .max_packet = 0 },

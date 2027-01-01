@@ -143,6 +143,10 @@ test "a pair of descriptors carries packets one by one, both ways, and never wai
     defer for (fds) |fd| {
         _ = linux.close(fd);
     };
+    // Neither end waits as it comes, before anything is made of it.
+    var first: [9]u8 = undefined;
+    try testing.expectEqual(.AGAIN, linux.errno(linux.read(fds[0], &first, first.len)));
+    try testing.expectEqual(.AGAIN, linux.errno(linux.read(fds[1], &first, first.len)));
     const a: Device = try .init(fds[0]);
     const b: Device = try .init(fds[1]);
     var buf: [9]u8 = undefined;

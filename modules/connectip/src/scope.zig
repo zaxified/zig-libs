@@ -90,7 +90,8 @@ fn parseName(text: []const u8) ScopeError![]const u8 {
 }
 
 fn looksNumeric(label: []const u8) bool {
-    if (label.len > 2 and label[0] == '0' and (label[1] == 'x' or label[1] == 'X')) {
+    // "0x" alone too: an `inet_aton` of old reads it as 0.
+    if (label.len >= 2 and label[0] == '0' and (label[1] == 'x' or label[1] == 'X')) {
         for (label[2..]) |c| if (!std.ascii.isHex(c)) return false;
         return true;
     }
@@ -466,6 +467,8 @@ test "a target is a wildcard, an address, a prefix with nothing behind it, or a 
     try testing.expectEqualStrings("vpn.example", (try parseTarget("vpn.example")).name);
     try testing.expectEqualStrings("vpn.example", (try parseTarget("vpn.example.")).name);
     try testing.expectEqualStrings("a_b-c", (try parseTarget("a_b-c")).name);
+    // A last label that begins like a hexadecimal number and is none.
+    try testing.expectEqualStrings("host.0xzz", (try parseTarget("host.0xzz")).name);
 
     // Bits behind the prefix, a length beyond the family's, more digits than Figure 6 has, no digits, signs.
     for ([_][]const u8{
@@ -475,6 +478,10 @@ test "a target is a wildcard, an address, a prefix with nothing behind it, or a 
         // as an address.
         "",               ".",              "a..b",            "a b",        "fe80::1%eth0", "127.1",
         "0x7f.1",         "2130706433",     "exa$mple",        "**",
+        // A length with a sign or an underscore, which a reader of numbers would take; a last label that is
+        // hexadecimal in either case, or "0x" and nothing.
+                "10.0.0.0/+8",  "2001:db8::/3_2",
+        "host.0x7f",      "host.0X7F",      "host.0x",
     }) |text| {
         errdefer std.debug.print("  {s}\n", .{text});
         try testing.expectError(error.InvalidTarget, parseTarget(text));
@@ -588,6 +595,8 @@ test "what a target expands to: one address without a length, a name with its od
     try testing.expectEqualStrings("/ip/2001%3Adb8%3A%3A42/0", try t.expand(&out, .{ .target = .{ .prefix = pfx("2001:db8::42/128") }, .protocol = 0 }));
     try testing.expectEqualStrings("/ip/0.0.0.0%2F0/255", try t.expand(&out, .{ .target = .{ .prefix = pfx("0.0.0.0/0") }, .protocol = 255 }));
     try testing.expectEqualStrings("/ip/vpn.example/*", try t.expand(&out, .{ .target = .{ .name = "vpn.example" } }));
+    // Every sign a name may have is written as it is.
+    try testing.expectEqualStrings("/ip/a_b-c.example/*", try t.expand(&out, .{ .target = .{ .name = "a_b-c.example" } }));
     // Never a name by the rules, and still written so that it cannot change the path.
     try testing.expectEqualStrings("/ip/a%2Fb%3Fc/*", try t.expand(&out, .{ .target = .{ .name = "a/b?c" } }));
     try testing.expectError(error.NoSpaceLeft, t.expand(out[0..14], .{ .target = .{ .prefix = pfx("192.0.2.7/32") } }));
@@ -630,6 +639,8 @@ test "a request is read to the octet: wildcards plain or encoded, colons plain o
     try testing.expectError(error.NoMatch, t.match(base ++ "*/*/", "x=1", &name_buf));
     try testing.expectError(error.InvalidTarget, t.match(base ++ "192.0.2.7%2F24/*/", "", &name_buf));
     try testing.expectError(error.InvalidTarget, t.match(base ++ "127.1/*/", "", &name_buf));
+    // A tilde is of a value, as every unreserved octet is, and of no target: the value is read whole and refused.
+    try testing.expectError(error.InvalidTarget, t.match(base ++ "a~b/*/", "", &name_buf));
     try testing.expectError(error.InvalidProtocol, t.match(base ++ "*/256/", "", &name_buf));
     try testing.expectError(error.InvalidProtocol, t.match(base ++ "*/0017/", "", &name_buf));
     try testing.expectError(error.InvalidEncoding, t.match(base ++ "%2/*/", "", &name_buf));
@@ -692,6 +703,8 @@ test "templates that break a rule of section 3 are refused" {
         "https://proxy.example/ip/`",         "https://proxy.example/ip/a|b",               "https://proxy.exa|mple/ip",                    "https://proxy.exa\x7fmple/ip",
         "https://proxy.example%2f/ip",        "https://proxy.example/ip/%",                 "https://proxy.example/ip/%4",                  "https://proxy.example/ip/%4g",
         "https://proxy.example/ip/%g4/",
+        // An authority that a query or a fragment ends before the path.
+             "https://proxy.example?x/ip",                 "https://proxy.example#x/ip",
     }) |text| {
         errdefer std.debug.print("  {s}\n", .{text});
         try testing.expectError(error.InvalidTemplate, Template.parse(text));
@@ -702,6 +715,7 @@ test "templates that break a rule of section 3 are refused" {
     _ = try Template.parse("HTTPS://proxy.example:8443/");
     _ = try Template.parse("http://proxy.example/ip/{ipproto}");
     _ = try Template.parse("https://proxy.example/ip/{target}/{other}");
+    _ = try Template.parse("https://proxy.example/ip/{target}/{other_name_2}");
     try testing.expectEqualStrings("https://proxy.example:8443", (try Template.parse("https://proxy.example:8443/vpn")).origin());
     try testing.expectEqualStrings("", (try Template.parsePath("/vpn")).origin());
     // An encoded octet in the path, an address of IPv6 and a user in the authority.
@@ -725,6 +739,8 @@ test "a template whose values cannot be told from what follows is not readable" 
         "/ip/{target}/{ipproto}", "/ip/{target},{ipproto}", "/ip/{target,ipproto}", "/ip{?target,ipproto}", "/ip/{target}{?ipproto}",
         "/ip/{target}?x=1",       "/ip?x=1{&target}",       "/ip/{target}{other}/", "/ip",                  "/ip?a={ipproto}",
         "/ip/{other}x",
+        // A question mark that is not the expansion's last octet, or not its only one.
+                  "/ip?{other}x=1",         "/ip{?target}&x=?",
     }) |text| {
         errdefer std.debug.print("  {s}\n", .{text});
         try testing.expect((try Template.parsePath(text)).readable());

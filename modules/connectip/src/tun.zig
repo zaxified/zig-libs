@@ -422,6 +422,14 @@ fn nextV4(dev: Device, buf: []u8) ?[]u8 {
     };
 }
 
+/// The lowest descriptor that is free: the one the next to be opened gets.
+fn lowestFree() linux.fd_t {
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS) return -1;
+    _ = linux.close(@intCast(rc));
+    return @intCast(rc);
+}
+
 /// The interface the system would send a packet to `ip` through.
 fn wayTo(nl: *netlink.Socket, ip: [4]u8) !u32 {
     return (try nl.routeGet(.{ .dst = &ip })).oif;
@@ -450,10 +458,20 @@ fn interfaceBody() anyerror!void {
     try must(std.mem.eql(u8, second.name(), "cip1"));
     try must(second.index != tun.index);
     second.close();
+    // Closed, its name is free again; and a name may have fifteen octets, and not one more.
+    const again: Tun = try .open("cip1");
+    again.close();
+    const longest: Tun = try .open("fifteen-octets-");
+    try must(std.mem.eql(u8, longest.name(), "fifteen-octets-"));
+    longest.close();
+    try must(Tun.open("sixteen-octets--") == error.InvalidName);
+    // A refusal leaves nothing open behind it.
+    const free = lowestFree();
     try must(Tun.open("cip0") == error.NameInUse);
     try must(Tun.open("lo") == error.NameInUse);
     try must(Tun.open("a-name-too-long-for-it") == error.InvalidName);
     try must(Tun.open("ci/p") == error.InvalidName);
+    try must(lowestFree() == free);
 
     at(4);
     // An address of the tunnel and a route: what the system sends there is read from the device.
@@ -663,6 +681,71 @@ fn replacedAddressBody() anyerror!void {
     const next = nextV4(dev, &buf) orelse return error.Unmet;
     try must((try packet.parse(next)).src.eql(.{ .v4 = .{ 10, 9, 0, 4 } }));
     routing.clear(&nl);
+}
+
+fn boundsBody() anyerror!void {
+    at(1);
+    const tun: Tun = try .open("cip%d");
+    defer tun.close();
+    var nl = try netlink.Socket.open(child_gpa);
+    defer nl.close();
+    try tun.up(&nl, 1400);
+    // Eighteen entries, the first of them twice, so seventeen that differ: the first sixteen become addresses.
+    var list: [18]capsule.Address = undefined;
+    list[0] = assigned("10.9.0.1/32");
+    list[1] = list[0];
+    for (list[2..], 2..) |*a, i| a.* = .{ .prefix = .{ .addr = .{ .v4 = .{ 10, 9, 0, @intCast(i) } }, .bits = 32 } };
+    var routing: Routing = .{ .index = tun.index, .metric = 77 };
+    const three = [_]capsule.Route{ .of(prefixOf("10.9.1.0/24"), 0), .of(prefixOf("10.9.2.0/24"), 0), .of(prefixOf("10.9.3.0/24"), 0) };
+    try routing.apply(&nl, child_gpa, &list, &three);
+    try must(routing.n_addresses == 16 and routing.n_routes == 3);
+    const on = try nl.addresses(.{ .ifindex = tun.index, .family = netlink.AF.INET });
+    defer child_gpa.free(on);
+    try must(on.len == 16);
+    at(2);
+    // The routes have the metric that was asked for, and are of the link, as `ip route add … dev` makes them.
+    const routes = try nl.routes(.{ .family = netlink.AF.INET });
+    defer child_gpa.free(routes);
+    var found: usize = 0;
+    for (routes) |*route| {
+        if (route.oif != tun.index or route.dst_prefixlen != 24 or route.table != netlink.RT_TABLE.MAIN) continue;
+        try must(route.priority == 77 and route.scope == netlink.RT_SCOPE.LINK);
+        found += 1;
+    }
+    try must(found == 3);
+    at(3);
+    // The first of the three goes: the two behind it are kept as what they are, and nothing is put twice.
+    try routing.apply(&nl, child_gpa, &list, three[1..]);
+    try must(routing.n_routes == 2);
+    try must(try wayTo(&nl, .{ 10, 9, 2, 5 }) == tun.index);
+    try must(try wayTo(&nl, .{ 10, 9, 3, 5 }) == tun.index);
+    at(4);
+    // What could not be taken away stays remembered, for a `clear` that can.
+    var deaf = try netlink.Socket.open(child_gpa);
+    _ = linux.close(deaf.fd);
+    deaf.fd = -1;
+    routing.clear(&deaf);
+    try must(routing.n_routes == 2 and routing.n_addresses == 16);
+    routing.clear(&nl);
+    try must(routing.n_routes == 0 and routing.n_addresses == 0);
+    const left = try nl.addresses(.{ .ifindex = tun.index, .family = netlink.AF.INET });
+    defer child_gpa.free(left);
+    try must(left.len == 0);
+}
+
+test "the lists of a tunnel on an interface: sixteen addresses that differ, routes with their metric, and what stays when one goes" {
+    try inNamespace(boundsBody);
+}
+
+test "who may not make an interface is told that, and not something else" {
+    if (linux.geteuid() == 0) return testkit.skip("connectip tun: root may make an interface", .{});
+    if (Tun.open("cip%d")) |tun| {
+        tun.close();
+        return testkit.skip("connectip tun: this user may make an interface", .{});
+    } else |err| switch (err) {
+        error.NoTunDriver => return testkit.skip("connectip tun: no TUN driver here", .{}),
+        else => try testing.expectEqual(error.AccessDenied, err),
+    }
 }
 
 test "an interface whose only address the proxy replaces, or takes away, keeps the tunnel's routes" {
