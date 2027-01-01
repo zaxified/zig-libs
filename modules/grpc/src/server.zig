@@ -139,20 +139,28 @@ pub const Options = struct {
     /// How long the request of a unary or server-streaming call may take to
     /// arrive whole, its end of stream included, counted from the moment the
     /// method begins (nanoseconds; 0 = for ever). Such a call has one request
-    /// message, so nothing honest needs long for it: a client that sends it a
-    /// few octets at a time, or never ends its stream, is answered
-    /// `DEADLINE_EXCEEDED` and gives its handler back. Looked at between two
-    /// reads of the request, so it ends a client that keeps sending; one that
-    /// sends nothing is ended by `http` (`h2_limits`, the dispatcher's
-    /// `stall_timeout_ms`). A method that reads a stream of requests has no
-    /// such clock unless it sets one (`Call.setReceiveDeadline`).
+    /// message: a client that sends it a few octets at a time, or never ends
+    /// its stream, is answered `DEADLINE_EXCEEDED` and gives its handler
+    /// back. The whole message has to come in this time, whatever the
+    /// client's own `grpc-timeout`: one of `max_recv_message_size` (4 MiB)
+    /// needs about 70 kB/s at the default, so raise this with that limit, or
+    /// for clients on slower links. Looked at between two reads of the
+    /// request, so it ends a client that keeps sending; a read that waits
+    /// for one that sends nothing is ended by `http`, with a failed read and
+    /// not this status (`h2_limits`, the dispatcher's `stall_timeout_ms`; a
+    /// dispatcher on fibers, `Dispatcher.io`, has no such clock). A method
+    /// that reads a stream of requests has no clock unless it sets one
+    /// (`Call.setReceiveDeadline`).
     request_timeout_ns: u64 = 60 * std.time.ns_per_s,
     /// The longest a call may last, whatever its client asked for
     /// (nanoseconds; 0 = no limit of the server's). A call's deadline is the
     /// earlier of this and its `grpc-timeout`: `Call.remaining` reports it
     /// and `enforce_deadline` decides who acts on it, as for the client's
-    /// own. Off by default, because a stream that is meant to stay open
-    /// (`Watch`, a subscription) would end with it.
+    /// own. It is looked at before the handler runs and at each `receive`
+    /// and `send`: a handler that computes, or waits for an event of its
+    /// own, is not interrupted and asks `Call.remaining` itself. Off by
+    /// default, because a stream that is meant to stay open (`Watch`, a
+    /// subscription) would end with it.
     max_call_ns: u64 = 0,
     /// The most messages one call may receive; the one after it fails the
     /// call `RESOURCE_EXHAUSTED`. 0 = any number.

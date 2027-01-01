@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **BEHAVIOURAL, not breaking:** how the three clocks below are reported, and where the cap holds
+  (from their review). `ConnSummary` says `.timed_out` with `timeout_phase == .head` for an HTTP/2 connection that
+  `head_timeout` ended (it said nothing: only `on_error` heard it). A read of an upgraded connection that one of
+  the handler's clocks ended is `error.ReadTimeout` in the phase `.idle`, not `error.BodyTimeout` in `.body`. A
+  server with `tls` runs its clock for `max_h2c_connection_ms` alone, as one with `enable_h2c` always did: with
+  every `*_timeout_ms` at 0 its HTTP/2 connections had no lifetime cap. `Upgraded.setReadDeadline` no longer
+  asks whether the server runs a clock before it notes the deadline (nothing reads it without one).
+
 - **2027-01-01** — **BEHAVIOURAL, SECURITY:** an HTTP/2 request head has a deadline, `h2_server.Limits.head_timeout`
   (`Server.Options.h2_limits`), 60 s by default. It runs from the first octet of a header block (HEADERS with its
   CONTINUATION frames, trailers too, and the connection preface) to the frame that ends the block, and counts only
@@ -12,20 +20,30 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   is not whole by then ends the connection: GOAWAY(ENHANCE_YOUR_CALM), and `Options.on_error` hears `.timed_out`
   with `error.HeadTimeout`. Before, a client that sent a head an octet at a time inside `read_timeout_ms` held its
   connection, and the header storage it had filled, until the lifetime cap (4 h): HTTP/1.1 has had
-  `request_timeout_ms` for this all along. 0 is the old behaviour. Over TLS and cleartext alike, with and without
-  `h2_dispatcher`.
+  `request_timeout_ms` for this all along. 0 is the old behaviour. With and without `h2_dispatcher`. What it
+  counts is the octets the HTTP/2 engine has: over TLS a block begins once the record that carries its first octet is
+  whole, and a record that comes an octet at a time is under `read_timeout_ms` alone, as a frame that is no header
+  block is over any transport (a PING an octet at a time). Such a connection holds its place and no stream or header
+  storage, until the lifetime cap; a least rate for a connection's octets is in the SPEC's backlog. A connection
+  that ends this way has `ConnSummary.end == .timed_out` and `timeout_phase == .head`, and says one GOAWAY: a
+  server that begins to drain meanwhile adds no GOAWAY(NO_ERROR) after it.
 - **2027-01-01** — **BEHAVIOURAL, SECURITY:** the lifetime cap of an HTTP/2 connection (`max_h2c_connection_ms`, 4 h)
   ends writes too. It was looked at only when the connection read: a client that took a long response a little at
   a time, each piece inside `write_timeout_ms`, kept the connection past the cap for as long as the response
   lasted (an endless one, for ever). A write that begins or stands at the cap now fails as a write timeout does and
   the socket is shut down. The option's documentation said it bounds a cleartext connection; it is armed for every
-  HTTP/2 connection, over TLS too, and says so now.
+  HTTP/2 connection, over TLS too, and says so now. A server over TLS with `enable_h2c` off and every
+  `*_timeout_ms` at 0 ran no clock, so its HTTP/2 connections had no cap at all: the cap alone starts the clock
+  now, with `tls` as with `enable_h2c`.
 - **2027-01-01** — **NEW API:** `Server.Upgraded.setReadTimeout(ms)` and `setReadDeadline(ms)`, the read side of
   `setWriteTimeout`. An upgraded connection begins with no clock at all; the first makes a read fail when the client
   sent nothing for `ms` (every octet renews it: the idle bound of the new protocol), the second makes every read
   fail once `ms` from the call have passed, whatever the client sent (the end of an exchange, a closing handshake).
   `error.ReadFailed`, and the socket is shut down with it. Both do nothing after an extended CONNECT, socket-free,
-  and on a server that runs no clock. `websocket.accept` sets them by default from now on.
+  and on a server that runs no clock. A read they end reaches `Options.on_error` as `.timed_out` with
+  `error.ReadTimeout`, and the connection's summary as `timeout_phase == .idle`: no request is in hand by then. A
+  second `req.upgraded(rw)` takes every clock off again, as the first does. `websocket.accept` sets the idle bound
+  and the write timeout by default from now on, and `Accepted.close` the deadline.
 - **2027-01-01** — **TESTS:** `http2: a proxied upload that is answered while a write of it stands still leaves the
   shared connection to the others` hung the test binary in a tenth of its runs on a busy machine (32 copies side by
   side on two processors; found by running the whole suite as six copies there). The test's backend

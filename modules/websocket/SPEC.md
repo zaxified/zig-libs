@@ -214,8 +214,14 @@ and `Conn` has none (it does no I/O of its own). `accept` therefore sets the Web
 | `write_timeout_ms` | 10 s (`http`'s own) | a client that takes nothing of a write, a message or the pong `readMessage` owes: `error.WriteFailed` | `Upgraded.setWriteTimeout` |
 | `close_timeout_ms` | 5 s | a client that does not answer a close begun with `Accepted.close` in time, whatever it sends meanwhile (pings, a message it never ends): `error.ReadFailed` | `Upgraded.setReadDeadline` |
 
-Beside the clocks `Conn` counts: after its own close went out it takes `Options.max_frames_after_close` more frames
-(4096) and then fails with `error.TooManyFramesAfterClose`, on every transport and in both roles. 0 turns a clock off.
+Beside the clocks `Conn` counts: after its own close went out it takes `Options.max_octets_after_close` more octets
+of frames (64 MiB) and then fails with `error.TooManyFramesAfterClose`, on every transport and in both roles. It counts
+octets and not frames because what was on its way when the close left is still to be read, and on a fast stream of
+small messages that is megabytes in any number of frames: a count of frames small enough to mean something ended the
+honest close of such a stream with an error (review 2027-01-01). 0 turns a clock off. The three clocks need a server
+that runs one (any `*_timeout_ms` of `http.Server.Options` set, as by default) and are the handler's for as long as it
+does not call `req.upgraded(rw)` again, which takes them off as the first call took the request's. `Accepted.close` is
+for the task that reads: a read another task stands in keeps the deadline it began with.
 What these do not do is under Backlog: there is no ping schedule, no clock for one message, and over HTTP/2 and
 HTTP/3 the three options do nothing (the stream lives by its connection's clocks; `http` and `http3` SPEC).
 
@@ -438,9 +444,11 @@ The bench binary installs `fastmem`'s `memset` and `memcpy`, as this collection'
 
 - **What the clocks of an accepted WebSocket leave open** (2027-01-01; the idle, write and close clocks of the
   exposure audit of 2026-12-31 are in, "The clocks of an accepted WebSocket" above). (1) No ping schedule: nothing
-  pings a quiet client, so one that is alive and silent for `idle_timeout_ms` is cut unless the handler pings it
-  from the task that writes, or raises the option. A schedule needs a second task or a read that gives up and can
-  go on; `http`'s reaper can only end the connection. (2) No clock for one message: a client that sends a message
+  pings a quiet client, so one that is alive and silent for `idle_timeout_ms` is cut unless the handler raises the
+  option or pings it from a second task (which a handler with one task does not have, and which has to serialize
+  its writes against `readMessage`'s own). A schedule needs a second task or a read that gives up and can
+  go on; `http`'s reaper can only end the connection. (1a) `Accepted.close` from a task other than the reading one
+  does not bound the read in progress: the watch took its deadline when that read began. (2) No clock for one message: a client that sends a message
   an octet at a time, each within the idle time, is read for as long as it likes until a close begins (the
   message's size is bounded, its time is not). `Upgraded.setReadDeadline` is there for a handler that knows how long
   a message may take; `Conn` cannot set it, it has no clock. (3) `Conn.close` without `Accepted.close` (a handler

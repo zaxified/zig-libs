@@ -1459,7 +1459,11 @@ const Session = struct {
                 // so one that takes too long ends the connection, not a stream.
                 if (s.headIsLate()) {
                     if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, .timed_out, error.HeadTimeout, 0, s.opts.peer);
+                    if (s.opts.control) |c| c.head_late = true;
                     s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
+                    // The last word: a server that began to drain while this
+                    // read waited adds no GOAWAY of its own after it.
+                    s.local_goaway = true;
                     s.flushWire() catch {};
                     return error.Closed;
                 }
@@ -1944,8 +1948,9 @@ const Session = struct {
             if (now == null) now = s.awake();
             job.runs = now;
         }
-        // (After a read that failed it runs already, as a body's.)
-        if (s.head_runs == null and s.opts.limits.head_timeout != 0 and s.conn.blockBegun()) {
+        // (A read that failed is not counted: no other follows it on a real
+        // transport.)
+        if (s.opts.limits.head_timeout != 0 and s.conn.blockBegun()) {
             if (now == null) now = s.awake();
             s.head_runs = now;
         }

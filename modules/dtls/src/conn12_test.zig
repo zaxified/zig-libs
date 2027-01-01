@@ -446,6 +446,34 @@ test "dtls12: max_flight_retransmissions sets the count; 0 ends at the first exp
     try expectRetransmissionsThenTimeout(&once, 0, &.{}, 1_000);
 }
 
+test "dtls12: a client that has the ServerHello and no more of the server's flight goes on asking, six times, then error.HandshakeTimedOut" {
+    // The server's flight fills several datagrams and only the first, with
+    // the ServerHello, gets through; then the server is gone. (One forged
+    // ServerHello does the same to a client: it is not authenticated.) The
+    // ClientHello is the client's last flight until the server's is whole
+    // (RFC 6347 section 4.2.4), so its clock and its count go on.
+    var s = ecdsaServerConfig(&.{.ecdhe_ecdsa_with_aes_128_gcm_sha256});
+    s.max_datagram_len = 160;
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(23)));
+    const rnd = seeded(&csprng);
+    var client = try Connection12.clientInit(ecdsaClientConfig(&.{.ecdhe_ecdsa_with_aes_128_gcm_sha256}));
+    defer client.deinit();
+    var server = try Connection12.serverInit(s);
+    defer server.deinit();
+    var bufs: Bufs = .{};
+    const ch = try client.startHandshake(rnd, 0, &bufs.a);
+    const f4 = try server.handleFlight(ch, rnd, 0, &bufs.b);
+    var dg_buf: [64][]const u8 = undefined;
+    const dgs = try datagramsOf(f4.out, 160, &dg_buf);
+    try testing.expect(dgs.len > 2);
+    const r = try client.handleFlight(dgs[0], rnd, 500, &bufs.a);
+    try testing.expectEqual(@as(usize, 0), r.out.len);
+    try testing.expectEqual(c12.State.wait_server_hello_done, client.state);
+
+    try expectRetransmissionsThenTimeout(&client, 0, &default_retransmissions_at, default_handshake_timeout_at);
+    try testing.expect(!client.isConnected());
+}
+
 test "dtls12: a tampered epoch-1 Finished fails and leaves the connection as it was" {
     var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(8)));
     const rnd = seeded(&csprng);

@@ -195,8 +195,12 @@ pub const ServerAcceptOptions = struct {
     /// How long the client may send nothing at all before a read fails
     /// (`error.ReadFailed`) and the connection ends. Every octet renews it,
     /// a pong as well as a message, so a server whose clients are quiet for
-    /// longer either pings them (`Conn.ping`, from the task that writes) or
-    /// raises this. 0: no bound, a silent client holds its connection and the
+    /// longer raises this, or pings them. A ping needs a second task beside
+    /// the one in `readMessage`, and that one what `Conn` asks of a second
+    /// writer (its writes serialized against the pongs and the close
+    /// `readMessage` writes itself) and, over TLS, `Upgraded.share()` first:
+    /// a handler with one task, an echo or a request and its answer, cannot
+    /// ping and has this option only. 0: no bound, a silent client holds its connection and the
     /// task that serves it until TCP notices, which without keepalive it
     /// never does. The default is uWebSockets' `idleTimeout`; load balancers
     /// in front cut at 60 to 100 s (nginx `proxy_read_timeout`, AWS ALB,
@@ -210,7 +214,7 @@ pub const ServerAcceptOptions = struct {
     /// How long the client has for everything it still sends once the
     /// handler has begun to close through `over_http.Accepted.close`: its
     /// close frame, and whatever it sends before that. 0: no bound beyond the
-    /// two above and `conn.Options.max_frames_after_close`.
+    /// two above and `conn.Options.max_octets_after_close`.
     close_timeout_ms: u32 = 5_000,
 };
 

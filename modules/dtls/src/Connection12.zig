@@ -972,7 +972,11 @@ pub const Connection12 = struct {
                         try self.clientServerHello(body);
                         try self.appendTranscript(t, seq, body);
                         self.last_rank = 0;
-                        self.timer.reset();
+                        // The timer of the ClientHello goes on: it is our last
+                        // flight until the server's is whole (RFC 6347 section
+                        // 4.2.4), and a ServerHello is not authenticated. To
+                        // stop it here left a client without an end when the
+                        // rest of the flight never came.
                         if (self.abbreviated) {
                             // RFC 5246 §7.3: the session's master secret, new
                             // keys from the new randoms; the server's

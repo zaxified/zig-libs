@@ -158,13 +158,16 @@ library are not covered by a live test, and an HTTP/1.1 listener is the applicat
 ### The server's own clocks and counts for a request
 
 (2027-01-01.) `grpc-timeout` is the client's choice, and a client that wants to hold a handler sends none. Three
-things of the server's stand beside it, all in `Router.options`, all looked at in `Call.receive` between two reads
-of the request (a read that waits for a silent client is `http`'s to end: `h2_limits`, the dispatcher's
-`stall_timeout_ms`, `read_timeout_ms`):
+things of the server's stand beside it, all in `Router.options`. The two clocks of a request are looked at in
+`Call.receive` between two reads, `max_call_ns` wherever the client's deadline is (before the handler, in
+`receive`, in `send`), the count when a message is whole. None interrupts a handler that neither reads nor
+writes. A read that waits for a silent client is `http`'s to end, as a failed read and not as DEADLINE_EXCEEDED:
+`h2_limits`, the dispatcher's `stall_timeout_ms`, `read_timeout_ms`; with `Dispatcher.io` (fibers) there is no
+stall clock, and the connection's bounds are what is left.
 
 | what | default | answer | for |
 |---|---|---|---|
-| `request_timeout_ns` | 60 s | DEADLINE_EXCEEDED | the request of a unary or server-streaming call: one message and the end of the stream, from the moment the method begins. `Methods.unary` and `Methods.serverStreaming` set it with `Call.setReceiveDeadline` |
+| `request_timeout_ns` | 60 s | DEADLINE_EXCEEDED | the request of a unary or server-streaming call: one message and the end of the stream, from the moment the method begins, whatever the client's `grpc-timeout` (4 MiB, the default `max_recv_message_size`, in 60 s is about 70 kB/s: the two are raised together). `Methods.unary` and `Methods.serverStreaming` set it with `Call.setReceiveDeadline` |
 | `max_call_ns` | 0 (none) | DEADLINE_EXCEEDED | any call: its deadline is the earlier of this and the client's, `Call.remaining` reports it, `enforce_deadline` decides who acts on it |
 | `max_request_messages` | 0 (any) | RESOURCE_EXHAUSTED | any call: the message after the last one allowed |
 

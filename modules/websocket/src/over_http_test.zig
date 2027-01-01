@@ -934,13 +934,15 @@ test "clocks: over HTTP/1.1 a client that sends nothing for idle_timeout_ms is e
     try overEvery(.{ .handler = clockHandler }, struct {
         fn case(rig: *Rig) anyerror!void {
             const io = rig.threaded.io();
+            // Taken before the server can have set its clock: the first gap
+            // is from the opening to the first ping.
+            var last_ns = nowNs(io);
             var caller: Caller = undefined;
             try caller.open(rig, "/clock/idle", .{});
             defer caller.deinit();
             // 640 ms of a connection whose idle time is 400 ms, with a ping
             // every 80 ms. (A machine so busy that two pings are 300 ms apart
             // proves nothing about the renewal, and is not asked to.)
-            var last_ns = nowNs(io);
             var widest_ns: u64 = 0;
             for (0..8) |_| {
                 try io.sleep(.fromMilliseconds(80), .awake);

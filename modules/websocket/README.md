@@ -87,9 +87,14 @@ pub fn main(init: std.process.Init) !void {
 `ServerAcceptOptions` and all on by default: a client that sends nothing for `idle_timeout_ms` (two minutes) ends
 with `error.ReadFailed` from `readMessage`, one that takes nothing of a write for `write_timeout_ms` (ten seconds)
 with `error.WriteFailed`, and a close begun with `ws.close(&c, code, reason)` gives the client `close_timeout_ms`
-(five seconds) to answer, whatever else it sends. 0 turns one off. Nothing pings a client for you: where clients are
-alive and silent for longer than the idle time, ping them from the task that writes (`c.ping("")`; the pong is what
-renews the clock) or raise the option. Over HTTP/2 and HTTP/3 the stream lives by its connection's clocks and the
+(five seconds) to answer, whatever else it sends. 0 turns one off. Nothing pings a client for you, and browsers send
+no pings of their own: where clients are alive and silent for longer than the idle time, raise the option. A handler
+with one task (an echo, a request and its answer) has no other way. One with a second task that writes can ping from
+it (`c.ping("")`; the pong is what renews the clock), if that task's writes are serialized against the pongs and the
+close that `readMessage` writes itself, and over TLS after `ws.up.share()`, called before the second task exists.
+`ws.close` is for the task that reads: a read that another task stands in keeps the idle time it began with. The
+clocks need a server that runs one (any `*_timeout_ms` of `http.Server.Options`, as by default), and a second
+`req.upgraded(rw)` takes them off again. Over HTTP/2 and HTTP/3 the stream lives by its connection's clocks and the
 three options do nothing.
 
 ```zig

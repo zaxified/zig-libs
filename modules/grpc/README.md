@@ -311,14 +311,20 @@ What bounds a call, and what runs beside what:
   less, lower `max_recv_message_size` first, then `per_connection`.
 - **Time and count** (`Router.options`). The request of a unary or server-streaming call has
   `request_timeout_ns` (a minute, 0 for none) to arrive whole with its end of stream: a client that sends its one
-  message a few octets at a time is answered `DEADLINE_EXCEEDED` and gives the handler back. A method that reads a
+  message a few octets at a time is answered `DEADLINE_EXCEEDED` and gives the handler back. The whole message has
+  to come in that time, whatever the client's `grpc-timeout`: 4 MiB in a minute is about 70 kB/s, so raise it
+  together with `max_recv_message_size`, or for clients on slower links. A method that reads a
   stream of requests has no clock by default, since a stream may be meant to stay open: a client without
   `grpc-timeout` that sends an empty message now and then keeps its handler. Bound it with `max_call_ns` (the
   longest any call may last; the call's deadline is the earlier of it and the client's), with
   `max_request_messages` (`RESOURCE_EXHAUSTED` at the one after), or in the handler with
-  `c.setReceiveDeadline(ns)`, for the whole stream or again after each message for the wait for the next. All of
-  them are looked at between two reads of the request; a client that sends nothing at all is ended by `http`
-  (`h2_limits`, the dispatcher's `stall_timeout_ms`, `read_timeout_ms`).
+  `c.setReceiveDeadline(ns)`, for the whole stream or again after each message for the wait for the next. The
+  two receive clocks are looked at between two reads of the request, `max_call_ns` there, before the handler and
+  at each `send`, the count at each message. None of them interrupts: a handler that computes or waits for an
+  event of its own runs on (it asks `c.remaining()`), and a read that waits for a client that sends nothing at all
+  is ended by `http` with a failed read, not with `DEADLINE_EXCEEDED` (`h2_limits`, the dispatcher's
+  `stall_timeout_ms`, `read_timeout_ms`; a dispatcher on fibers, `Dispatcher.io`, has no stall clock, and the
+  connection's own bounds are what is left there).
 - **Handlers.** Without `Router.pool` a connection's calls run one after another; with a `grpc.HandlerPool`,
   `per_connection` of them at once. Calls beyond that wait and hold up nobody.
 

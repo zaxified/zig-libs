@@ -37,6 +37,9 @@ const Play = struct {
     wire: std.ArrayList(u8) = .empty,
     /// Of `wire`, what the server has.
     gone: usize = 0,
+    /// With `hold_start`: the client's preface and SETTINGS, which the script
+    /// then gives as it likes.
+    start: std.ArrayList(u8) = .empty,
     events: std.ArrayList(h2.Event) = .empty,
     seen: [32]Seen = @splat(.{}),
     goaway: ?h2.ErrorCode = null,
@@ -55,6 +58,8 @@ const Play = struct {
     var clock_reads: usize = 0;
     /// The next wait of a handler for its peer is canceled, that one alone.
     var cancel_next: bool = false;
+    /// The next connection's script sends the preface itself (`start`).
+    var hold_start: bool = false;
     var inner: std.Io.VTable = undefined;
 
     const Seen = struct {
@@ -95,6 +100,10 @@ const Play = struct {
         };
         defer p.deinit();
         try p.conn.sendPreface(&p.wire);
+        if (hold_start) {
+            hold_start = false;
+            std.mem.swap(std.ArrayList(u8), &p.wire, &p.start);
+        }
         p.options.context = p;
         clock_ns = 0;
         clock_reads = 0;
@@ -122,6 +131,7 @@ const Play = struct {
         for (p.events.items) |*ev| ev.deinit(gpa);
         p.events.deinit(gpa);
         p.wire.deinit(gpa);
+        p.start.deinit(gpa);
         p.from_server.deinit();
         p.conn.deinit();
     }
@@ -1162,8 +1172,12 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
             in_time,
             /// No limit: ten times as long.
             off,
+            /// As `trickled`, and the server begins to drain while the read
+            /// that finds the head late waits.
+            draining,
         };
         var case: Case = .trickled;
+        var draining: std.atomic.Value(bool) = .init(false);
         /// What the client holds back: the head of stream 3, then that of 5.
         var held: std.ArrayList(u8) = .empty;
         var first_len: usize = 0;
@@ -1228,10 +1242,11 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
                 },
                 5 => switch (case) {
                     // The sixtieth second.
-                    .trickled, .continuation => {
+                    .trickled, .continuation, .draining => {
                         try testing.expectEqual(null, p.goaway);
                         Play.pass(second);
                         try give(p, 1);
+                        if (case == .draining) draining.store(true, .release);
                     },
                     // The rest of the first head and the beginning of the second, at once.
                     .in_time, .off => try give(p, first_len - at + 10),
@@ -1255,24 +1270,112 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
         }
     };
     defer T.held.deinit(gpa);
-    for ([_]T.Case{ .trickled, .continuation, .in_time, .off }) |case| {
+    for ([_]T.Case{ .trickled, .continuation, .in_time, .off, .draining }) |case| {
         errdefer std.debug.print("{t}\n", .{case});
         T.case = case;
         T.held.clearRetainingCapacity();
         T.at = 0;
         T.timeouts = 0;
         T.other_errors = 0;
+        T.draining.store(false, .release);
         var p: Play = undefined;
-        try p.run(.{ .handler = site, .on_error = T.onError, .limits = .{
+        try p.run(.{ .handler = site, .on_error = T.onError, .draining = &T.draining, .limits = .{
             .head_timeout = if (case == .off) 0 else 60 * second,
         } }, 1, T.script);
-        const late = case == .trickled or case == .continuation;
+        const late = case == .trickled or case == .continuation or case == .draining;
+        // The one GOAWAY, and the last: a server that drains says no NO_ERROR after it.
         try testing.expectEqual(@as(?h2.ErrorCode, if (late) .enhance_your_calm else null), p.goaway);
         try testing.expectEqual(@as(usize, @intFromBool(late)), T.timeouts);
         try testing.expectEqual(@as(usize, 0), T.other_errors);
+        // With no limit no read asks for the time.
+        if (case == .off) try testing.expectEqual(@as(usize, 0), Play.clock_reads);
         // The head that was never whole reached no handler.
         if (late) try testing.expectEqual(@as(u16, 0), p.on(3).status);
     }
+}
+
+test "head_timeout: the time a preface took is not a head's, and a frame that is no header block is not under this clock" {
+    const T = struct {
+        var held: std.ArrayList(u8) = .empty;
+        var at: usize = 0;
+        var errors: usize = 0;
+
+        fn onError(_: ?*anyopaque, _: Server.ErrorKind, _: ?anyerror, _: u16, _: ?std.Io.net.IpAddress) void {
+            errors += 1;
+        }
+
+        fn give(p: *Play, n: usize) !void {
+            try p.wire.appendSlice(gpa, held.items[at..][0..n]);
+            at += n;
+        }
+
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => {
+                    // What the client's engine said to the server's SETTINGS
+                    // goes behind its own preface.
+                    try held.appendSlice(gpa, p.start.items);
+                    try held.appendSlice(gpa, p.wire.items);
+                    p.wire.clearRetainingCapacity();
+                    try give(p, 10);
+                },
+                // All but a second of the limit for the preface.
+                1 => {
+                    Play.pass(59 * second);
+                    try give(p, held.items.len - at);
+                },
+                2 => {
+                    _ = try p.conn.startStream(&held, &.{
+                        .{ .name = ":method", .value = "GET" },
+                        .{ .name = ":scheme", .value = "http" },
+                        .{ .name = ":path", .value = "/a/path/long/enough/to/come/in/parts" },
+                        .{ .name = ":authority", .value = "t" },
+                    }, true);
+                    try testing.expect(held.items.len - at > 9 + 8);
+                    try give(p, 10);
+                },
+                // And all but a second of it for the head.
+                3 => {
+                    Play.pass(59 * second);
+                    try give(p, 1);
+                },
+                4 => {
+                    try testing.expectEqual(null, p.goaway);
+                    try give(p, held.items.len - at);
+                },
+                5 => {
+                    try testing.expectEqual(@as(u16, 200), p.on(1).status);
+                    // A PING, a part at a time, for many times the limit.
+                    try p.conn.sendPing(&held, @splat('q'));
+                    try testing.expectEqual(@as(usize, 9 + 8), held.items.len - at);
+                    try give(p, 5);
+                },
+                6, 7, 8 => {
+                    Play.pass(100 * second);
+                    try give(p, 1);
+                },
+                9 => {
+                    Play.pass(100 * second);
+                    try give(p, held.items.len - at);
+                },
+                else => {
+                    try testing.expectEqual(null, p.goaway);
+                    p.done = true;
+                },
+            }
+        }
+    };
+    defer T.held.deinit(gpa);
+    T.held.clearRetainingCapacity();
+    T.at = 0;
+    T.errors = 0;
+    Play.hold_start = true;
+    var p: Play = undefined;
+    try p.run(.{ .handler = site, .on_error = T.onError, .limits = .{ .head_timeout = 60 * second } }, 1, T.script);
+    try testing.expectEqual(null, p.goaway);
+    try testing.expectEqual(@as(usize, 0), T.errors);
+    // The script came to its end.
+    try testing.expect(p.done);
 }
 
 test "head_timeout: the default is a minute" {

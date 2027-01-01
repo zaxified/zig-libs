@@ -962,7 +962,13 @@ Hardened for direct internet exposure (no reverse proxy required):
   client's time. A block that is late ends the connection with GOAWAY(ENHANCE_YOUR_CALM) and `on_error` hears
   `error.HeadTimeout`. Without it a head sent an octet at a time inside `read_timeout_ms` held the connection and
   the header storage it had filled until the cap. Go's `net/http` (1.26, source read, not run) has `ReadHeaderTimeout`
-  for HTTP/1.1 only: its HTTP/2 server starts a stream's `ReadTimeout` once the head is whole.
+  for HTTP/1.1 only: its HTTP/2 server starts a stream's `ReadTimeout` once the head is whole. The clock counts
+  what the HTTP/2 engine has (`h2.Connection.blockBegun`): over TLS a block begins once the record with its first
+  octet is whole, and a frame that is no header block is not under it over any transport. A TLS record, or a PING,
+  that comes an octet at a time inside `read_timeout_ms` holds the connection's place, and no stream or header
+  storage, until the cap (see the backlog: a least rate for a connection). The connection's summary says
+  `.timed_out` in the phase `.head` (`ConnControl.head_late`), and the GOAWAY is the connection's last: a server
+  that began to drain while the late read waited adds no NO_ERROR after it.
 - **Credentials in memory and timing:** request bytes, raw h2 header blocks, decoded HPACK storage, dynamic-table
   entries and the proxy credentials are zeroed before every free (`zeroize`), so they do not survive a `free` in
   ReleaseFast; the h1 request head, request-body scratch and trailer buffer are wiped on every exit before a
@@ -1663,6 +1669,15 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   an HTTP/2 request head (`Limits.head_timeout`), the lifetime cap on writes, and the clocks of an upgraded
   connection (`Upgraded.setReadTimeout`, `setReadDeadline`; `websocket.accept` sets them, a handler of its own
   still has to).
+- **An HTTP/2 connection has no least rate for its octets** (2027-01-01, from the review of the head deadline).
+  `Limits.head_timeout` bounds a header block, `body_timeout` and `body_rate` a body. Octets that are neither keep
+  a connection with no stream open for as long as each comes inside `read_timeout_ms`: a frame of another type an
+  octet at a time (a PING: 17 octets), whole PINGs one per stall period (`max_unproductive_frames` ends that after
+  1024 of them), and over TLS a record an octet at a time, which the engine does not see before it is whole, so a
+  header block inside it is not under `head_timeout` until then. Each holds one connection's place and its buffers
+  (a TLS record: up to 16 KiB), no stream and no handler, and ends at `max_h2c_connection_ms` (4 h). A bound
+  would be a time for a connection with no stream open to bring a whole frame, or a rate over the octets the
+  socket reader sees, below TLS; it has to leave a quiet connection with open WebSocket tunnels alone.
 - **A response over HTTP/2 has no deadline of its own** (2027-01-01). HTTP/1.1 ends a response at
   `request_timeout_ms`; over HTTP/2 a response that its client takes slowly, each write inside `write_timeout_ms`,
   lasts until the connection's lifetime cap. A bound for one stream's response belongs beside `body_timeout`, as

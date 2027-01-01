@@ -50,7 +50,13 @@ pub const Accepted = struct {
     /// did not give one in time (pings, a message it never ends, nothing).
     /// `Conn.close` alone starts no clock: the idle time then holds as
     /// before, which a client that keeps sending renews for ever, up to
-    /// `conn.Options.max_frames_after_close` frames.
+    /// `conn.Options.max_octets_after_close`.
+    ///
+    /// Call it from the task that reads. A read that another task stands in
+    /// at that moment took its deadline before it began: it waits as long as
+    /// the idle time allows, and the close clock holds from the read after
+    /// it (`http.Server.Upgraded.setReadDeadline`). A server with a task
+    /// that writes lets that task ask the reading one to close.
     ///
     /// Over HTTP/2 and HTTP/3 it is `c.close` and nothing more.
     pub fn close(a: Accepted, c: *Conn, code: u16, reason: []const u8) (conn_mod.WriteError || error{ReasonTooLong})!void {
