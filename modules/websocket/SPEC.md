@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — RFC 6455 §8.1 makes invalid UTF-8 in a text message fail the connection (1007); coder/websocket v1.8.15 and gorilla/websocket v1.5.3 echo it back, whole or split across fragments, this module closes 1007 (rows `raw-utf8-*` of `zig build interop-websocket`) (measured 2026-10-26) · correctness — RFC 6455 §5.2 "the minimal number of bytes MUST be used to encode the length": both read a 16-bit or 64-bit length of 5, this module closes 1002 (rows `raw-length-nonminimal-*`) (measured 2026-10-26) · correctness — the opening handshake per RFC 6455 §4.1/§11.3.1/§11.3.5: both upgrade a request with two `Sec-WebSocket-Version` lines, gorilla also one with two `Sec-WebSocket-Key` lines and an HTTP/1.0 request; this module answers 400 (rows `raw-hs-duplicate-*`, `raw-hs-http-1.0`) (measured 2026-10-26) · correctness — RFC 7692 §6.1 and RFC 6455 §5.5.1: gorilla ignores RSV1 on a continuation or a ping and reads a 1-byte close body as a close without a code, coder accepts a close reason that is not UTF-8; this module fails each (rows `raw-deflate-rsv1-on-*`, `raw-close-1-byte-body`, `raw-close-reason-invalid-utf8`) (measured 2026-10-26)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-26 (547/598, 51 eq) · src 28580f661dd17de8
+**Audit:** review 2026-11-07 · mutation 2026-12-26 (547/598, 51 eq) · src ac5034882e1aac0a
 
 
 **Hardening:** fuzz 2026-10-26 (200,000 runs per harness clean, WEBSOCKET_FUZZ, ReleaseSafe; new `conn-direct`: random frame streams through `Conn` with a 140-byte and a 4 KiB reader buffer must agree -- its first seeds found the size/UTF-8 check order depending on the chop, fixed; the deflate harnesses `extensions`, `inflate`, `deflate-connection` since 2026-10-11) · ct n/a — framing; mask key not secret (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: no peer-reachable panic; four caller-contract `assert`s made checked panics (errors since 2026-11-07: `Conn.InitError`, `Conn.WriteMessageError`, `enableDeflate`/`inflate` `BufferTooSmall`), `receiveFrame` of an RSV1 frame without deflate an error, u32 frame counters saturating)
@@ -399,6 +399,9 @@ every frame byte) — no panics on malformed input anywhere; every rejection is 
   our Close in `conn.zig`): 36 mutants, 35 killed after new tests, 1 equivalent (the `:protocol` name check in
   `accept`: `http.Server` and `http3.Server` answer any other name 501 before the handler). Mutants were built
   in Debug.
+- **Source re-pin 2027-01-01 (no run, `28580f661dd17de8` → `ac5034882e1aac0a`):** tests only: the HTTP/3 server of
+  `over_http_test.zig` sets `handlers.per_address = 0`, since all its clients are the loopback address and
+  `http3` now gives one address a share of the handler threads by default.
 
 ## Performance
 

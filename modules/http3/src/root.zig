@@ -65,6 +65,8 @@ test {
     _ = @import("server_stress_test.zig");
     _ = @import("server_bench_test.zig");
     _ = serve;
+    _ = @import("host_share.zig");
+    _ = @import("serve_hosts_test.zig");
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
     _ = @import("serve_memory_test.zig");

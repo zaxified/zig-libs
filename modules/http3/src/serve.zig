@@ -12,6 +12,7 @@ const tlsserver = @import("tlsserver");
 const tlsresume = @import("tlsresume");
 const workerpool = @import("workerpool");
 const server = @import("server.zig");
+const host_share = @import("host_share.zig");
 const UserEngine = @import("user_engine.zig").Engine;
 
 const mux = http.mux;
@@ -102,12 +103,35 @@ pub const Options = struct {
         queued: u32 = 1024,
         /// Handlers of one connection at once; its other requests wait in the connection.
         per_connection: u32 = 8,
+        /// Handlers of one client address at once (an IPv4 address or an IPv6 /64, at any port), those that wait for a thread
+        /// among them, whatever worker its connections are at. Null: all `threads` but a quarter of them (24 of 32; one of
+        /// one), so that a host alone never holds the pool and the others have that quarter whatever it does. One more
+        /// is rejected with H3_REQUEST_REJECTED, and its client may send it again; a connection alone never comes to
+        /// that, because it has no more than this at once, whatever `per_connection` says. 0: no share, and four
+        /// connections of one host can hold a pool of 32 (with answers their client does not take, as long as
+        /// `http.write_rate` is 0).
+        ///
+        /// Counted for addresses that are proved (`Admission.Client.proved`, or the end of the handshake). Handlers of
+        /// early data begin before that, and those of all such clients together have one share of this size. For a server
+        /// behind a proxy of its own every client is one host: set 0 there.
+        per_address: ?u32 = null,
     };
 
     pub const Connections = struct {
         /// Of each worker. A new client then gets no answer (`stats().transport.no_room`); one that brings a
         /// token is refused. With `max_memory` there may be room for fewer: see there.
         max: u32 = 10_000,
+        /// Of each worker, for one client address (an IPv4 address or an IPv6 /64, at any port). Null: a quarter of `max`.
+        /// A client that proved its address with its first packet (`Admission.Client.proved`) and finds its host at the
+        /// bound is refused; one that proves it by its handshake is closed then with H3_EXCESSIVE_LOAD, before a request
+        /// of it is taken, and meanwhile it is one of the handshakes under way, of which `quic` gives a host its share.
+        /// `stats().refused_address` counts both. 0: no bound, and one host that keeps its connections alive with
+        /// PINGs can have all of `max`. For a server behind a proxy of its own every client is one host: set 0 there,
+        /// or what the proxy needs.
+        ///
+        /// The server's own, before `admission` is asked, which can keep a tighter one or one of another kind. The count
+        /// is by address as it was when it was proved: a client that goes on elsewhere stays with its first host.
+        per_address: ?u32 = null,
         /// Silence after which a connection is over. 0: none.
         idle_timeout_ms: u32 = 30_000,
         /// For a handshake, and once more for the first proof of an address by a client that changed its own on the way, so that
@@ -133,8 +157,10 @@ pub const Options = struct {
         /// that spreads datagrams by address. Another port of the same address, a NAT that forgot, is followed anyway.
         migration: bool = true,
         /// What all connections of a worker may hold together, in octets: their state, what clients sent and nobody read, what
-        /// they were sent and did not acknowledge, bodies that are collected, what handlers wrote. 0: no more than each of them may
-        /// (that is some 5 MiB of answers alone for a client that asks for much and takes little, times `max`). Below 1 MiB it is `InvalidOptions`.
+        /// they were sent and did not acknowledge, bodies that are collected, what handlers wrote. Null: 1 GiB divided by `workers`,
+        /// and 64 MiB at least (`memory`). 0: no more than each of them may (that is some 5 MiB of answers alone for a client that
+        /// asks for much and takes little, and 16 MiB of requests nobody reads, times `max`: more than a machine has), and nothing
+        /// is counted. Below 1 MiB it is `InvalidOptions`.
         ///
         /// Each may hold an eighth of what is free. Past it its requests begin one at a time and its answers get slower; from half of
         /// the whole on nothing is kept ready that cannot go soon. Requests that wait for a handler may have a quarter of that eighth,
@@ -144,10 +170,16 @@ pub const Options = struct {
         /// may go, and nobody for what he was sent. `Stats.transport` counts it; SPEC says by what it may be passed.
         ///
         /// An idle connection takes its state, some 12 KiB, and 16 KiB that are laid aside for it. So about 2300 of them for each 64 MiB
-        /// have a place, and whoever wants the 10 000 of `max` on a worker needs some 280 MiB for it.
+        /// have a place, and whoever wants the 10 000 of `max` on a worker needs some 280 MiB for it: what null gives to each of
+        /// up to three workers, and not to each of four or more.
         ///
         /// Not in it: the stacks of handlers and what they allocate themselves, the tables for `max` and the buffers of the sockets.
-        max_memory: u64 = 0,
+        max_memory: ?u64 = null,
+
+        /// `max_memory` for each of so many workers, 0: none.
+        pub fn memory(n: *const Connections, workers: u16) u64 {
+            return n.max_memory orelse @max(64 << 20, (1 << 30) / @as(u64, workers));
+        }
     };
 
     /// Requests in the first flight of a client that comes back (0-RTT). Whoever records them can send them again:
@@ -225,7 +257,7 @@ pub const Admission = struct {
     /// any other verdict it has forgotten it: the rest of its first flight (which is two datagrams with a
     /// post-quantum key share), what it sends again, and its return from a `.prove` are asked about anew. So
     /// count what you accept, not the questions. Not asked once the server stops, nor for clients the server turns
-    /// away itself (too many handshakes).
+    /// away itself (too many handshakes; a proved address that has `Connections.per_address` connections).
     admit: *const fn (ctx: ?*anyopaque, worker: usize, client: *const Client) Verdict,
     /// Exactly once for each `.accept`: neither the connection nor a handler of it is there any more, and
     /// nothing of the verdict is used from here on. Also when the client got no connection after all, which may be
@@ -239,7 +271,8 @@ pub const Admission = struct {
     /// handshakes are under way, or to everybody (`AddressCheck.retry_from`). So each accepted client is counted once, in
     /// `admit` when `proved` is true there, and here when it was not.
     ///
-    /// At most once for each `.accept`, before `gone`. As a rule it comes at the end of the handshake, before a request is taken
+    /// At most once for each `.accept`, before `gone`, and not for a client that the server closes at that moment because its
+    /// address has `Connections.per_address` connections. As a rule it comes at the end of the handshake, before a request is taken
     /// that was not early data. A client whose address changed during the handshake may have proved none by then: its requests are
     /// served, within the limit for such addresses, until it does, or its connection is over after another
     /// `Connections.handshake_timeout_ms`. One that goes elsewhere later is not told of again.
@@ -384,6 +417,12 @@ pub const Stats = struct {
     /// taken, or, with `Connections.max_memory`, more of them waiting than their connection may hold.
     requests: u64,
     rejected: u64,
+    /// Among `rejected`: those whose client address had `Handlers.per_address` handlers already.
+    rejected_address: u64,
+    /// First packets refused, and connections closed at the end of their handshake, because their address had
+    /// `Connections.per_address` connections at that worker. Of the first it counts what arrived, not clients: a first
+    /// flight of two datagrams is two.
+    refused_address: u64,
     /// Handlers that run, and requests that wait for a thread; 0 with the caller's dispatcher.
     running: usize,
     waiting: usize,
@@ -479,6 +518,10 @@ pub const Setup = struct {
     /// Complete: what each connection gets, but for `wake` and `wake_ctx`.
     http: *const server.Options,
     replay: ?tlsserver.server.ReplayGuard,
+    /// `Handlers.per_address` of the server's own pool, or null: no such pool, or no share.
+    shares: ?*host_share.Handlers,
+    /// For `host_share.hostOf`: one for all workers, so that a host has one name in `shares`.
+    host_names: *const [host_share.key_length]u8,
 };
 
 pub const Server = struct {
@@ -494,6 +537,9 @@ pub const Server = struct {
     draining: std.atomic.Value(bool) = .init(false),
     requests: std.atomic.Value(u64) = .init(0),
     rejected: std.atomic.Value(u64) = .init(0),
+    /// With the pool and `Handlers.per_address`: what each host has of it.
+    shares: ?host_share.Handlers = null,
+    host_names: [host_share.key_length]u8 = undefined,
     engine: union(enum) { user: UserEngine },
 
     const Seat = struct {
@@ -538,9 +584,12 @@ pub const Server = struct {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.ThreadsUnavailable,
             };
+            const share = h.per_address orelse @max(1, h.threads - @max(1, h.threads / 4));
+            if (share != 0) s.shares = .{ .most = share };
             break :blk .{ .ctx = s.pool.?, .spawn = submit, .max_concurrent_handlers = h.per_connection };
         };
         errdefer if (s.pool) |p| p.deinit();
+        io.randomSecure(&s.host_names) catch return error.EntropyUnavailable;
         s.http.dispatcher = s.dispatcher;
         s.http.dispatcher.?.ctx = s;
         s.http.dispatcher.?.spawn = spawn;
@@ -550,6 +599,8 @@ pub const Server = struct {
             .options = &s.options,
             .http = &s.http,
             .replay = if (options.early_data) |e| e.replay orelse s.replay.?.guard() else null,
+            .shares = if (s.shares) |*x| x else null,
+            .host_names = &s.host_names,
         };
         switch (options.engine) {
             .user => {
@@ -563,7 +614,7 @@ pub const Server = struct {
     fn check(o: *const Options) error{InvalidOptions}!void {
         const h = &o.http;
         if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
-        if (o.connections.max_memory != 0 and o.connections.max_memory < 1 << 20) return error.InvalidOptions;
+        if (o.connections.max_memory) |m| if (m != 0 and m < 1 << 20) return error.InvalidOptions;
         if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.ceiling != null or h.own != null or h.rejected != null or
             o.address_check.unproved_factor == 0 or o.address_check.unproved_factor > 3 or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
@@ -732,6 +783,8 @@ pub const Server = struct {
             .connections_opened = c.opened,
             .requests = s.requests.load(.monotonic),
             .rejected = s.rejected.load(.monotonic),
+            .rejected_address = c.rejected_address,
+            .refused_address = c.refused_address,
             .running = if (s.pool) |p| p.workingCount() else 0,
             .waiting = if (s.pool) |p| p.queuedCount() else 0,
         };

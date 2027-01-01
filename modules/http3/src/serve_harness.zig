@@ -114,14 +114,15 @@ pub fn begin(s: *serve.Server, gpa: Allocator, options: serve.Options) !void {
     try s.start();
 }
 
-/// The options most tests change something of. A drain does not take two seconds here.
+/// The options most tests change something of. A drain does not take two seconds here. All clients of a test are one
+/// host, the loopback address, so a host has no share here: `serve_hosts_test.zig` has the tests of that.
 pub fn plain(handler: http.Server.Handler, context: ?*anyopaque) serve.Options {
     return .{
         .http = .{ .handler = handler, .context = context, .goaway_grace = 20 * ms },
         .tls = &server_tls,
         .address = .{ .ip4 = .loopback(0) },
-        .handlers = .{ .threads = 8 },
-        .connections = .{ .max = 256 },
+        .handlers = .{ .threads = 8, .per_address = 0 },
+        .connections = .{ .max = 256, .per_address = 0 },
     };
 }
 
