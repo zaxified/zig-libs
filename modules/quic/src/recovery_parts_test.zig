@@ -813,9 +813,11 @@ test "RTT: the peer's delay is taken off down to the minimum and not below" {
     const Rtt = recovery_path.Rtt;
     for ([_][2]u64{ .{ 10, 50 }, .{ 11, 60 }, .{ 9, 51 } }) |c| {
         var r: Rtt = .init(333 * ms);
-        r.update(0, 50 * ms, 0);
+        r.update(0, 50 * ms, 20 * ms);
+        try testing.expectEqual(50 * ms, r.latestWithout(20 * ms));
         r.update(0, 60 * ms, c[0] * ms);
         try testing.expectEqual((7 * 50 * ms + c[1] * ms) / 8, r.smoothed);
+        try testing.expect(r.latest == 60 * ms and r.latestWithout(c[0] * ms) == c[1] * ms);
     }
 }
 

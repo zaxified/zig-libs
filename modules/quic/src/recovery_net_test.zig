@@ -52,6 +52,9 @@ const End = struct {
     /// What the sender itself learnt of its spurious losses: packets, and windows taken back.
     late: usize = 0,
     undone: usize = 0,
+    /// Under BBR: ACK frames after `measure_from_us`, and those that came while the queue was judged classic.
+    asked: usize = 0,
+    judged: usize = 0,
     violation: bool = false,
 
     fn deinit(e: *End, gpa: std.mem.Allocator) void {
@@ -195,6 +198,13 @@ const World = struct {
                 if (sim.timeNow() >= w.s.measure_from_us and node == 1) f.counted += mss;
                 const rest = a.bytes[@sizeOf(Header)..];
                 if (rest.len > 0 and rest[0] != 0) {
+                    if (sim.timeNow() >= w.s.measure_from_us) switch (e.r.path().congestion) {
+                        .bbr => |*b| if (b.model) |m| {
+                            e.asked += 1;
+                            e.judged += @intFromBool(m.queue.classic);
+                        },
+                        else => {},
+                    };
                     const parsed = try frame.parse(rest);
                     const out = try e.r.ackReceived(w.gpa, now, .application, &parsed.frame.ack, &e.l);
                     e.late += out.spurious;
@@ -587,7 +597,10 @@ test "bottleneck: where the queue marks whatever waits, BBR with marks the L4S w
             // The packets left as ECT(1), the path took them, and the model went by the share.
             try testing.expectEqual(.ect1, r.ecnToSend());
             const m = r.path().congestion.bbr.model.?;
-            try testing.expect(m.by_share and m.mark_at == null and m.mark_share < 1024);
+            try testing.expect(m.by_share and m.mark_share < 1024);
+            // (20 packets are 24 ms of this link, which is no L4S queue: two flows let most of them stand, and it is
+            // judged classic for part of the time.)
+            if (c.p.up.mark_at.? != 20) try testing.expect(m.mark_at == null and !m.queue.classic);
             try testing.expect(m.full_bw_reached);
             try testing.expectEqual(@as(usize, 0), w.spurious(i));
         }
@@ -595,6 +608,48 @@ test "bottleneck: where the queue marks whatever waits, BBR with marks the L4S w
         try testing.expect(w.n.stats.marked > 0);
         try testing.expectEqual(@as(u64, 0), w.n.stats.drops(.queue));
     };
+}
+
+test "bottleneck: a classic ECN queue is told from one of the L4S kind, and the flow beside it keeps its share" {
+    // RFC 9331 §4.3 (3). Measured 2027-01-01 (share of the other flow in percent: judged, not judged, and beside BBR
+    // with classic marks; seed 2, the last 10 of 25 s):
+    //                          10 Mbit/s, 40 ms     50 Mbit/s, 20 ms
+    //   CoDel, CUBIC           36, 6, 31            40, 4, 41
+    //   CoDel, NewReno         34, 7, 34            43, 4, 37
+    //   CoDel, CUBIC 12 s late 39, 7, 30            44, 3, 44
+    //   RED, CUBIC             35, 10, 32           38, 4, 34
+    //   RED, NewReno           31, 12, 34           37, 4, 39
+    // and where the queue is of the L4S kind (a step at a millisecond, two datagrams at least) the judgement was never
+    // `classic`: 4 to 50 Mbit/s, 10 to 100 ms, one, two and four flows, 1 % loss, up to 3 ms of jitter. At 10 ms of
+    // jitter it was, for what the path adds looks like waiting: the flow then has what classic marks give it.
+    const Case = struct { name: []const u8, l: net.Link, other: ?congestion.Algorithm, late: u64 = 0, classic: bool };
+    for ([_]Case{
+        .{ .name = "l4s beside cubic, CoDel", .l = .{ .codel = .{} }, .other = .cubic, .classic = true },
+        .{ .name = "l4s beside new_reno, RED", .l = .{ .red = .{} }, .other = .new_reno, .classic = true },
+        .{ .name = "l4s beside a late cubic, CoDel", .l = .{ .codel = .{} }, .other = .cubic, .late = 12, .classic = true },
+        .{ .name = "l4s alone, a step at two datagrams", .l = .{ .mark_at = 2 }, .other = null, .classic = false },
+        .{ .name = "l4s beside l4s, a step at two datagrams", .l = .{ .mark_at = 2 }, .other = .bbr, .classic = false },
+        .{ .name = "l4s alone, a step at two datagrams, 3 ms of jitter", .l = .{ .mark_at = 2, .jitter_us = 3_000 }, .other = null, .classic = false },
+    }) |c| {
+        var l = c.l;
+        l.queue_limit = 1_000_000;
+        const profile = link(l);
+        const algorithms: []const congestion.Algorithm = if (c.other) |o| &.{ .bbr, o } else &.{.bbr};
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = algorithms, .seconds = 25, .second_starts_us = c.late * sec, .measure_from_us = 15 * sec, .marks = .l4s, .seed = 2 });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        const e = &w.flows[0].ends[0];
+        errdefer std.debug.print("{s}: judged classic for {d} of {d} ACK frames\n", .{ c.name, e.judged, e.asked });
+        try testing.expect(e.asked > 1000);
+        if (c.classic) {
+            try testing.expectEqual(e.asked, e.judged);
+            try testing.expect(w.utilization(1) >= 25);
+            try testing.expect(w.utilization(0) + w.utilization(1) >= 90);
+            // The answer changed, the codepoint did not (RFC 9331 §4.3).
+            try testing.expectEqual(.ect1, e.r.ecnToSend());
+        } else try testing.expectEqual(@as(usize, 0), e.judged);
+    }
 }
 
 /// 1 Mbit/s and 40 ms: a bandwidth delay product of four packets.

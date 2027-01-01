@@ -57,6 +57,8 @@ pub const Acked = struct {
     in_flight: u64 = 0,
     /// The shortest round trip seen on the path; `maxInt(u64)` while there is no sample.
     min_rtt: u64 = std.math.maxInt(u64),
+    /// `rtt` without the delay the peer reported: what the path took.
+    path_rtt: ?u64 = null,
 };
 
 /// What a reduction changes, kept to take it back when the loss behind it proves spurious (RFC 9438 §4.9.2: cwnd,
@@ -83,9 +85,9 @@ pub const Marks = enum {
     classic,
     /// With BBR only (another controller goes on as `classic`): packets leave as ECT(1), the L4S
     /// identifier of RFC 9331, the reduction follows the share of packets that came marked, and the pacer
-    /// lets no more than a millisecond of the rate leave at once. For networks known to mark the L4S
-    /// way: what RFC 9331 §4.3 asks of a sender on the open Internet, to notice a classic ECN queue
-    /// and answer its marks as `classic` does, is not here.
+    /// lets no more than a millisecond of the rate leave at once. A queue that lets packets wait long and
+    /// marks few of them is a classic one: its marks are answered as with `classic` while it is found to
+    /// be that (`classic_queue`), as RFC 9331 §4.3 asks of a sender on the open Internet.
     l4s,
 };
 

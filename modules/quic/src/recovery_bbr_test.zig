@@ -582,6 +582,29 @@ test "bbr, marks the L4S way: the counts of each frame reach the model, a mark b
     try check.invariants(&s.r, &s.l);
 }
 
+test "bbr, marks the L4S way: what a packet waited in the queue is told without the delay of the peer" {
+    for ([_]struct { delay_us: u62, score: i16 }{
+        // Four packets without a mark that waited long, and one mark, of five: three fifths.
+        .{ .delay_us = 0, .score = -2048 + 153 },
+        // The same round trip, and most of what it was longer the peer had kept the ACK back.
+        .{ .delay_us = 20_000, .score = -2048 },
+    }) |c| {
+        var s = l4s();
+        defer s.deinit();
+        for (0..5) |_| _ = try s.send(.application, .{});
+        const m = modelOf(&s);
+        s.now += 50 * ms;
+        _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 4 }}, counts(0, 5, 0));
+        try testing.expect(m.queue.packets == 0 and m.queue.score == -2048);
+        for (0..5) |_| _ = try s.send(.application, .{});
+        const packet_time = 1200 * @as(u64, std.time.ns_per_s) / m.bw;
+        s.now += 50 * ms + packet_time * 5 / 2 + 10 * ms;
+        _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 9 }}, .{ .delay = c.delay_us / 8, .ecn = .{ .ect0 = 0, .ect1 = 9, .ce = 1 } });
+        try testing.expectEqual(c.score, m.queue.score);
+        try check.invariants(&s.r, &s.l);
+    }
+}
+
 test "bbr: a larger datagram raises the least window of the model, and the size it counts in" {
     var s = subject(false);
     defer s.deinit();

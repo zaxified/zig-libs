@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NEW (a classic ECN queue is noticed, with `Config.marks = .l4s`):** a queue of RFC 3168 marks a
+  packet where it would have dropped it, and a sender that answers by the share of marks takes the link from the flows
+  beside it: 3 to 13 % were left to CUBIC or NewReno on the simulated link. BBR with marks the L4S way now counts the
+  packets that waited long and came without a mark against the marks (`classic_queue.zig`), and answers each mark with
+  70 % of the window while the first are more; the other flow then has 24 to 44 %, about what it has beside BBR with
+  classic marks. Packets go on as ECT(1). This is the detection RFC 9331 §4.3 requires on the open Internet, so the
+  option is no longer for known networks only; a path with 10 ms of jitter of its own falls back as well. The model
+  grew from 512 to 536 octets; `congestion.Acked` has `path_rtt`, `Rtt` has `latestWithout`. Without the option nothing
+  changes. SPEC, *Which kind of queue it is*.
 - **2027-01-01** — **NEW (a client's check of the server's chain, made elsewhere):** with
   `tlsclient.quic.Options.chain_elsewhere` in a client connection's TLS options, `Connection.notice` gives the new
   `Notice.chain_needed` when the server's flight is here and the path of its chain to a root is still owed.

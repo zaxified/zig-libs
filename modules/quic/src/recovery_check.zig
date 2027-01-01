@@ -141,6 +141,8 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
                 // Marks are answered by their share exactly where the packets leave as ECT(1).
                 if (m.by_share != (r.ect == .ect1)) return error.ModelAnswersMarksTheOtherWay;
                 if (m.mark_share > 1024) return error.ShareAboveOne;
+                // And only there is the queue judged.
+                if (!m.queue.valid() or !m.by_share and (m.queue.classic or m.queue.packets != 0)) return error.QueueJudgedWrong;
             } else if (n != 0) return error.InFlightWithoutModel,
             else => {},
         }

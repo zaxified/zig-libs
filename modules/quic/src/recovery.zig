@@ -705,7 +705,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             if (space == .handshake) r.peer_validated = true;
 
             // §5.1: only from the largest number, and only if something ack-eliciting is new.
-            var sampled: [2]bool = .{ false, false };
+            // For each path its sample without the peer's delay.
+            var sampled: [2]?u64 = .{ null, null };
             // Marks of two paths in one count, or of one that was given up: nobody can tell whose they are.
             const foreign = (tally[0].any and tally[1].any) or if (newest) |n| n.flags.ack_eliciting and !n.flags.in_flight else false;
             // What was sent on a path given up since then says nothing about the one in its place.
@@ -719,8 +720,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                         delay = @as(u64, ack.delay) *| (@as(u64, 1) << r.peer_ack_delay_exponent) *| std.time.ns_per_us;
                         if (r.confirmed) delay = @min(delay, r.peer_ack_delay);
                     }
-                    r.pathOf(n.flags.path).rtt.update(now, now -| n.time_sent, delay);
-                    sampled[n.flags.path] = true;
+                    const rtt = &r.pathOf(n.flags.path).rtt;
+                    rtt.update(now, now -| n.time_sent, delay);
+                    sampled[n.flags.path] = rtt.latestWithout(delay);
                 }
             }
 
@@ -747,7 +749,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     .sent = t.growing_sent,
                     .newest_sent = t.newest_sent,
                     .last_sent = p.last_sent,
-                    .rtt = if (sampled[i]) p.rtt.latest else null,
+                    .rtt = if (sampled[i] != null) p.rtt.latest else null,
                     .smoothed_rtt = p.rtt.smoothed,
                     .idle = p.in_flight == 0,
                     .max_datagram = p.max_datagram,
@@ -755,6 +757,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     .newest = t.newest,
                     .in_flight = p.in_flight,
                     .min_rtt = if (p.rtt.first_sample == null) std.math.maxInt(u64) else p.rtt.min,
+                    .path_rtt = sampled[i],
                 });
                 p.repace(now);
             }

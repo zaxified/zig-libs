@@ -36,10 +36,15 @@ pub const Rtt = struct {
             return;
         }
         r.min = @min(r.min, r.latest);
-        const adjusted = if (r.latest >= r.min +| ack_delay) r.latest - ack_delay else r.latest;
+        const adjusted = r.latestWithout(ack_delay);
         const off = if (adjusted > r.smoothed) adjusted - r.smoothed else r.smoothed - adjusted;
         r.variance = weigh(r.variance, off, 4);
         r.smoothed = weigh(r.smoothed, adjusted, 8);
+    }
+
+    /// The latest sample without the delay the peer reported with it, down to the minimum and not below.
+    pub fn latestWithout(r: *const Rtt, ack_delay: u64) u64 {
+        return if (r.latest >= r.min +| ack_delay) r.latest - ack_delay else r.latest;
     }
 
     /// (n - 1)/n of `old` plus 1/n of `new`, without overflow for any value.
