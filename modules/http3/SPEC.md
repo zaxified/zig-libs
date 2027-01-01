@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2060/2170, 110 eq) · src 66f44fb23a257e8b
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2138/2249, 111 eq) · src 14ee6484607d3cd3
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1281,14 +1281,15 @@ over TCP, as if it had not been early ("Sent or not").
   without room in the pool (nothing is closed, nobody is held), or for a server that took no request; one that does
   not come up says nothing of the address and is not tried again until another connection takes the requests; when
   the connection ends, the one beside it has the requests and who waits keeps its stage, and one still being made
-  takes them when it is up; at a move, in either order. What a round trip takes is passed on when a connection that
+  takes them when it is up; at a move, in either order; of two beside the one that ends, one takes over and the
+  other stays; the connections to another server in the same pool neither take over nor count as a free stream. What a round trip takes is passed on when a connection that
   serves comes up and at the end of one that answered, not by one that came second, ended without an answer,
   measured nothing or stayed behind. A request on a connection that ends is marked as cut, with or without a last
   turn of that connection.
 - The repeats (2027-01-01). `client_find_test` (`discover`): a server that breaks the connection at chosen requests;
   a GET and a POST with `Idempotency-Key` are answered by the next connection over HTTP/3, a GET whose second
   connection breaks too goes over TCP with the alternative left alone, and so does one on an alternative that never
-  answered, at once and without a repeat over HTTP/3; a POST and a PUT whose body is read from a reader fail with
+  answered, at once and without a repeat over HTTP/3, and one that broke two connections which both had answered; a POST and a PUT whose body is read from a reader fail with
   `error.ConnectionClosed` and are seen by the server once. `client_life_test` (`http3_only`): the same over a new
   connection, once, also where the first one had answered nobody, and the counts of `Stats.repeated`.
 - `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
@@ -1579,6 +1580,17 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Mutation 2027-01-01, second, delta of the client's connections beside a full one, the head start taken from the
+  path and the repeat on a lost connection (79 mutants: `client_pool`, `client_history`, and of `client` and
+  `client_engine` the options, the repeat and what joins them),** ReleaseSafe, schemata, the tests of the pool, of
+  the history, of a full connection, of the repeats, of the race to a visited server and of the options for each:
+  78 killed, 1 equivalent, 0 open. The first run (82) left 11 survivors. Seven were gaps in the tests, now closed: no
+  test had two servers in one pool, three connections to one server of which the first ends, more than one turn after
+  a connection beside had not come up, a second loss on a connection that had answered, or a `more_after_ms` that
+  could be told from its default. Three were code that did nothing (two resets of the wait, which every turn of a
+  connection that is being made does; a choice under `http3_only` between two words for one error): removed.
+  Equivalent: with `race_ms` 0 the history is not asked, and the head start is 0 whatever it says. Lines without a
+  mutant: defaults, declarations, and the lock given back while the history is asked.
 - **Mutation 2027-01-01, delta of the chain's check off the worker (5 mutants: the bound of `tls.chain_threads` in
   `client.zig`; in `client_engine.zig` the option on its way into the TLS options and into the group's threads, the
   bound of chains that are out, and the sum of `Stats.chains_elsewhere`; ReleaseSafe, schemata, the test of
