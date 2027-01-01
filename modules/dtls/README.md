@@ -152,7 +152,13 @@ server one HMAC rather than a flight. Everything needed to continue is in the
 cookie, so a *brand-new* `Connection` finishes the handshake from
 ClientHello2; that is how the live test is written, which makes statelessness
 structural rather than asserted. RFC 8446 §4.4.1's `message_hash` transcript
-rewrite is what makes it possible.
+rewrite is what makes it possible. A ClientHello in fragments is refused
+(`error.FragmentedClientHello`), in DTLS 1.3 and 1.2: putting it together
+would cost a connection kept for an address that has proved nothing. Such a
+server never answers `need_more_data` to its first datagram, so a server
+that gets an error from a fresh connection can forget it.
+`HelloRetryConfig.refuse_fragmented_client_hello = false` takes clients whose
+hello does not fit one datagram, at that price.
 
 The cookie is `HMAC-SHA256(cookie_secret, label || peer_binding ||
 version || cipher_suite || Hash(ClientHello1))`, the hash under the

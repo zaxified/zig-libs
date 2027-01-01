@@ -540,6 +540,14 @@ pub const Connection12 = struct {
             self.* = saved;
             return .{ .out = o.slice(), .done = false };
         }
+        if (self.role == .server and self.state == .start and conn13.HelloRetryConfig.keepsNothing(self.config.hello_retry)) {
+            // Neither a cookie nor a ClientHello to answer: a later message
+            // (queued), a record of epoch 1 (dropped), an empty datagram.
+            // "Send me more" would have the caller keep this connection for
+            // an address that has proved nothing.
+            self.* = saved;
+            return error.UnexpectedMessage;
+        }
         if (o.len == 0 and self.saw_duplicate and self.tx_len > 0 and self.state != .start and !was_connected) {
             // RFC 6347 §4.2.4: the peer retransmitted its previous flight,
             // so ours was lost — resend it.
@@ -814,6 +822,8 @@ pub const Connection12 = struct {
             const frag = plain[p + handshake.header_len ..][0..fl];
             p += handshake.header_len + fl;
             if (hh.length > max_message_len) return error.FlightTooLarge;
+            if (self.role == .server and self.state == .start and hh.msg_type == m12.HandshakeType.client_hello and
+                fl != hh.length and conn13.HelloRetryConfig.keepsNothing(self.config.hello_retry)) return error.FragmentedClientHello;
             // A stateless server (RFC 6347 §4.2.1) cannot know whether this
             // is ClientHello 0 or the post-cookie ClientHello 1.
             // At `.start` nothing is committed yet, so a WHOLE ClientHello

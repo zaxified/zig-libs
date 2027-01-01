@@ -323,7 +323,20 @@ pub const HelloRetryConfig = struct {
     /// Set `false` to reassemble (a server that must take fragmenting
     /// clients, and holds the reassembly state they cost: one live
     /// `Connection` per source address).
+    ///
+    /// Both engines follow it, DTLS 1.2 too. With it on, a datagram that
+    /// brings a server at its start no whole ClientHello is an error, never
+    /// `HandshakeResult.need_more_data`: a fragment of one is
+    /// `error.FragmentedClientHello`, anything else the engine would skip or
+    /// keep for later (an ACK, a later message, a record of a later epoch)
+    /// `error.UnexpectedMessage`.
     refuse_fragmented_client_hello: bool = true,
+
+    /// Whether `hr` has a server at its start keep nothing of a datagram
+    /// without a whole ClientHello.
+    pub fn keepsNothing(hr: ?HelloRetryConfig) bool {
+        return if (hr) |h| h.refuse_fragmented_client_hello else false;
+    }
 };
 
 /// This side's certificate identity for certificate-mode authentication
@@ -2657,6 +2670,14 @@ pub const Connection = struct {
             .client => self.handleFlightClient(input, entropy, now_ms, out),
         } catch |err| switch (err) {
             error.FlightIncomplete => {
+                // Nobody has proved an address yet, and "send me more" would
+                // have the caller keep this connection for it: an ACK alone
+                // (15 octets) was enough.
+                if (saved.role == .server and saved.state == .start and HelloRetryConfig.keepsNothing(saved.config.hello_retry)) {
+                    self.* = saved;
+                    self.rx_flight_len = 0;
+                    return error.UnexpectedMessage;
+                }
                 const acked = carriedFlightAcks(self, &saved);
                 const partial = self.partial_acks;
                 self.* = saved;
@@ -5128,9 +5149,7 @@ pub const Connection = struct {
     /// keys). Derives (but does not yet install) the application traffic
     /// secrets. Transitions `.start` -> `.wait_finished`.
     fn serverProcessClientHello(self: *Connection, datagram: []const u8, entropy: Entropy, now_ms: u64, out: []u8) HandshakeError!HandshakeResult {
-        if (self.config.hello_retry) |hr| {
-            if (hr.refuse_fragmented_client_hello) try checkWholeClientHello(datagram);
-        }
+        if (HelloRetryConfig.keepsNothing(self.config.hello_retry)) try checkWholeClientHello(datagram);
         var msg_buf: [max_client_hello_body]u8 = undefined;
         var received_buf: [max_client_hello_body]bool = undefined;
         var ch_pos: usize = 0;
@@ -6550,25 +6569,34 @@ fn decodeSingleFragmentMessage(
     return .{ .msg_type = hdr.msg_type, .body = complete, .message_seq = hdr.message_seq };
 }
 
+/// `HelloRetryConfig.refuse_fragmented_client_hello`: the first record of
+/// the datagram that the parse does not skip (it skips ACKs) must be an
+/// epoch-0 handshake record whose ClientHello fragment is the whole message.
+/// Anything else that is not a ClientHello is left to the normal parse
+/// (which refuses it on its own terms).
+fn checkWholeClientHello(datagram: []const u8) HandshakeError!void {
+    var rest = datagram;
+    while (true) {
+        const rec = record.decodePlaintext(rest) catch return;
+        const start = record.plaintext_header_len;
+        if (rest.len < start + rec.length) return;
+        if (rec.content_type == content_type_ack) {
+            rest = rest[start + rec.length ..];
+            continue;
+        }
+        if (rec.content_type != content_type_handshake) return;
+        const hh = handshake.decodeHeader(rest[start..][0..rec.length]) catch return;
+        if (hh.msg_type != @backingInt(messages.HandshakeType.client_hello)) return;
+        if (hh.fragment_offset != 0 or hh.fragment_length != hh.length) return error.FragmentedClientHello;
+        return;
+    }
+}
+
 /// The total on-wire length (header + explicit-length content) of ONE
 /// `record.UnifiedHeader` record starting at the front of `buf` — used to
 /// step a cursor over a datagram carrying several coalesced records. This
 /// engine always encodes an explicit `length` (never the
 /// "rest of the datagram" form), so a missing length is malformed input.
-/// `HelloRetryConfig.refuse_fragmented_client_hello`: the first record of
-/// the accumulation must be an epoch-0 handshake record whose ClientHello
-/// fragment is the whole message. Anything else that is not a ClientHello
-/// is left to the normal parse (which refuses it on its own terms).
-fn checkWholeClientHello(datagram: []const u8) HandshakeError!void {
-    const rec = record.decodePlaintext(datagram) catch return;
-    if (rec.content_type != content_type_handshake) return;
-    const start = record.plaintext_header_len;
-    if (datagram.len < start + rec.length) return;
-    const hh = handshake.decodeHeader(datagram[start..][0..rec.length]) catch return;
-    if (hh.msg_type != @backingInt(messages.HandshakeType.client_hello)) return;
-    if (hh.fragment_offset != 0 or hh.fragment_length != hh.length) return error.FragmentedClientHello;
-}
-
 fn recordWireLen(buf: []const u8) HandshakeError!usize {
     return recordWireLenCid(buf, 0);
 }
@@ -12540,6 +12568,55 @@ test "hello_retry.refuse_fragmented_client_hello (default true): a fragmented Cl
     var s3 = try Connection.serverInit(strict);
     defer s3.deinit();
     _ = try expectHelloRetryRequest((try s3.handleFlight(whole, rnd, 0, &b2)).out);
+}
+
+test "hello_retry.refuse_fragmented_client_hello: an ACK in front of the ClientHello changes nothing, and alone it leaves nothing" {
+    var cc = hrrClientConfig("hrr-psk");
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x8a)));
+    const rnd = seededForTest(&csprng);
+    var b1: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const ack = [_]u8{ content_type_ack, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 0, 0 };
+    const strict = hrrServerConfig("peer-a");
+    var loose = strict;
+    loose.hello_retry.?.refuse_fragmented_client_hello = false;
+    var open = strict;
+    open.hello_retry = null;
+
+    var whole_client = try Connection.clientInit(cc);
+    defer whole_client.deinit();
+    const whole = try whole_client.startHandshake(rnd, 0, &b1);
+    cc.max_datagram_len = min_max_datagram_len;
+    var small_client = try Connection.clientInit(cc);
+    defer small_client.deinit();
+    var b2: [4096]u8 = undefined;
+    const first = record.nextDatagram(try small_client.startHandshake(rnd, 0, &b2), min_max_datagram_len).datagram;
+
+    var dg: [4096]u8 = undefined;
+    for (0..3) |acks| {
+        for (0..acks) |i| @memcpy(dg[i * ack.len ..][0..ack.len], &ack);
+        const front = dg[0 .. acks * ack.len];
+        var server = try Connection.serverInit(strict);
+        defer server.deinit();
+        // Nothing but ACKs (or nothing at all): no connection to keep.
+        try testing.expectError(error.UnexpectedMessage, server.handleFlight(front, rnd, 0, &out));
+        try testing.expectEqual(@as(usize, 0), server.rx_flight_len);
+        try testing.expectEqual(State.start, server.state);
+        // Before a part of a ClientHello: refused as the part alone is.
+        @memcpy(dg[front.len..][0..first.len], first);
+        try testing.expectError(error.FragmentedClientHello, server.handleFlight(dg[0 .. front.len + first.len], rnd, 0, &out));
+        try testing.expectEqual(@as(usize, 0), server.rx_flight_len);
+        // Before a whole one: answered.
+        @memcpy(dg[front.len..][0..whole.len], whole);
+        _ = try expectHelloRetryRequest((try server.handleFlight(dg[0 .. front.len + whole.len], rnd, 0, &out)).out);
+    }
+    // Without the option, or without cookies, the rest is waited for.
+    for ([_]Config{ loose, open }) |cfg| {
+        var server = try Connection.serverInit(cfg);
+        defer server.deinit();
+        try testing.expect((try server.handleFlight(&ack, rnd, 0, &out)).need_more_data);
+        try testing.expectEqual(ack.len, server.rx_flight_len);
+    }
 }
 
 // ── use_srtp (RFC 5764) ──────────────────────────────────────────────────
