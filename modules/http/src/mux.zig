@@ -229,8 +229,9 @@ pub const BodyLimits = struct {
     /// connection that has a rate.
     rate: ?u32 = null,
     /// `Options.max_body_bytes` for this request, in octets.
-    /// `std.math.maxInt(u64)`: no limit. Held to the octets as they arrive, as
-    /// the connection's is; a `content-length` is not looked at.
+    /// `std.math.maxInt(u64)`: no limit. Held to a `content-length` when the
+    /// head is taken in (413 before a body octet is kept, and only that
+    /// stream ends), and to the octets as they arrive, as the connection's is.
     ///
     /// For a body the server collects (not `stream_request`) the sum over the
     /// connection still counts where the connection has a limit, against the
@@ -277,12 +278,41 @@ fn namesProtocol(fields: []const hpack.Field) bool {
 /// need no validation to read.
 pub const RequestPreview = struct {
     /// Decoded fields in wire order; h2 names are lowercase (§8.2.1) and
-    /// pseudo-headers come first (§8.3).
-    fields: []const hpack.Field,
+    /// pseudo-headers come first (§8.3). Empty for a request over HTTP/1.1,
+    /// which has none: `get`, `method` and `path` read `first` there.
+    fields: []const hpack.Field = &.{},
+    /// A request over HTTP/1.1 (`Server.StreamOptions.body_limits`).
+    first: ?Head1 = null,
+
+    /// The head of a request over HTTP/1.1, parsed and past the checks of its
+    /// framing.
+    pub const Head1 = struct {
+        head: *const h1.RequestHead,
+        /// The target in origin form, as sent: of an absolute form what
+        /// follows the authority, "" for a CONNECT's authority.
+        target: []const u8,
+        /// Its path as the handler will have it (`Request.path`): without the
+        /// query and with dot segments removed.
+        path: []const u8,
+        tls: bool = false,
+    };
 
     /// First value of `name` (exact match — h2 field names are lowercase
     /// on the wire, so pass them that way), or null.
+    ///
+    /// Over HTTP/1.1 the same names answer, whatever case the client wrote its
+    /// fields in: `:method`, `:path` (the target), `:authority` (the host) and
+    /// `:scheme` from the request line and the connection, the rest from the
+    /// header fields.
     pub fn get(p: RequestPreview, name: []const u8) ?[]const u8 {
+        if (p.first) |one| {
+            if (std.mem.eql(u8, name, ":method")) return one.head.method;
+            if (std.mem.eql(u8, name, ":path")) return one.target;
+            if (std.mem.eql(u8, name, ":authority")) return one.head.host;
+            if (std.mem.eql(u8, name, ":scheme")) return if (one.tls) "https" else "http";
+            // No field of a head that was parsed has a name with a colon.
+            return one.head.header(name);
+        }
         for (p.fields) |f| {
             if (std.mem.eql(u8, f.name, name)) return f.value;
         }
@@ -295,8 +325,10 @@ pub const RequestPreview = struct {
         return http.Method.fromToken(p.get(":method") orelse return null);
     }
 
-    /// `:path` up to the '?' ("" when absent).
+    /// `:path` up to the '?' ("" when absent), as sent. Over HTTP/1.1 the
+    /// path the handler is routed on, which has its dot segments removed.
     pub fn path(p: RequestPreview) []const u8 {
+        if (p.first) |one| return one.path;
         const target = p.get(":path") orelse return "";
         const i = std.mem.findScalar(u8, target, '?') orelse return target;
         return target[0..i];
@@ -614,6 +646,10 @@ pub const Job = struct {
     /// Body crossed `max_body_bytes` (or memory ran out) → 413 + close.
     /// Buffered surface only; the streaming one enforces the cap as it reads.
     over_cap: bool = false,
+    /// Its head declares more octets than its limit allows (`bodyCap`): it is
+    /// answered 413 before a body octet is kept or a handler runs, and only its
+    /// stream ends (`stopReading`). Set with `over_cap`, on either surface.
+    too_long: bool = false,
     /// `Options.stream_request` said yes: dispatch at HEADERS, hand the
     /// handler an incremental body reader, replenish on consumption.
     streaming: bool = false,
@@ -1481,7 +1517,11 @@ pub fn Mux(comptime Session: type) type {
                 ask(s.opts.context, .{ .fields = headers.fields })
             else
                 .{};
-            try s.jobs.put(s.gpa, id, .{
+            // What it says its body comes to, held to its limit here: the octets
+            // need not come for the answer. (One whose head ends it brings none,
+            // whatever it declares; that is `checkHead`'s.)
+            const declared = if (how.complete) null else declaredLength(headers.fields);
+            var job: Job = .{
                 .id = id,
                 .headers = headers,
                 .complete = how.complete,
@@ -1490,7 +1530,12 @@ pub fn Mux(comptime Session: type) type {
                 .early_data = how.early_data,
                 .limits = limits,
                 .remaining = if (streaming) declaredLength(headers.fields) else null,
-            });
+            };
+            if (declared) |length| if (job.bodyCap(s.opts.max_body_bytes)) |most| {
+                job.too_long = length > most;
+                job.over_cap = job.too_long;
+            };
+            try s.jobs.put(s.gpa, id, job);
             s.gate.tunnels += @intFromBool(tunnel);
         }
 
@@ -1534,6 +1579,8 @@ pub fn Mux(comptime Session: type) type {
         /// Body octets of a request arrived. False: they are more than declared,
         /// the request is malformed.
         pub fn takeBody(s: *Session, job: *Job, bytes: []const u8) bool {
+            // Refused at its head: nothing of it is kept, on either surface.
+            if (job.too_long) return true;
             if (job.streaming) {
                 // Given up. What is kept is still read, so nothing may follow a gap.
                 if (job.rst) return true;
@@ -1929,7 +1976,7 @@ pub fn Mux(comptime Session: type) type {
                 // and does nothing for the others.
                 if (job.rst) {
                     _ = s.abort(id, .internal);
-                } else if ((disp != .close or !Session.inline_handlers) and !job.complete and !job.over_cap) {
+                } else if ((disp != .close or !Session.inline_handlers) and !job.complete and (!job.over_cap or job.too_long)) {
                     // (HTTP/2 drops the connection at once for `.close`; any
                     // other owner has the open responses to finish first, and
                     // would wait for the end of an upload nobody reads.)
@@ -1964,6 +2011,7 @@ pub fn Mux(comptime Session: type) type {
             // not, and is re-derived under `mu` at every later use.
             const req_headers = job.headers;
             const over_cap = job.over_cap;
+            const too_long = job.too_long;
             const body_cap = job.bodyCap(s.opts.max_body_bytes);
             const short = job.complete and (job.remaining orelse 0) != 0; // the head ended it
             // Buffered surface only: the whole body is already in, and nothing
@@ -1976,7 +2024,11 @@ pub fn Mux(comptime Session: type) type {
             if (over_cap) {
                 // h1 parity: over-limit body → 413 (the rest of the body is
                 // unbounded — never drain it).
-                _ = respondError(s, id, 413);
+                const answered = respondError(s, id, 413);
+                // Refused by the length it declared: no octet of it holds the
+                // connection's window, so the connection goes on, and
+                // `finishJob` tells the peer to send no more of it.
+                if (too_long) return answered;
                 s.gate.lock();
                 defer s.gate.unlock();
                 return s.overCap(id);

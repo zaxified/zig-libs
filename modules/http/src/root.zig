@@ -692,6 +692,7 @@ test {
     _ = @import("interceptor_test.zig");
     _ = @import("roundtrip_test.zig");
     _ = @import("body_timeout_test.zig");
+    _ = @import("route_body_test.zig");
     _ = @import("wipe_buffers_test.zig");
     _ = @import("widen_test.zig");
     _ = @import("h2_corpus_test.zig");
