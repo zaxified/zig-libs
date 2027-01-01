@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3186/3565, 379 eq) · src bd66464f7b4bd249
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3226/3608, 382 eq) · src 75ed7ae96e2253b6
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -954,7 +954,21 @@ Hardened for direct internet exposure (no reverse proxy required):
   (default 4 h, armed once at connection start): `request_timeout_ms` is deliberately h1-only, so
   before this a connection kept "productive" by the protocol layer's own accounting — one stream
   fed an occasional single byte, which resets every no-progress and per-stall budget in its path —
-  ran unbounded (A1 http F7).
+  ran unbounded (A1 http F7). The cap is armed for every HTTP/2 connection, over TLS too, and since 2027-01-01 a
+  write ends at it as a read does (`TimeoutWriter.conn_deadline_ns`): before, a client that took an endless response
+  a little at a time, each piece inside `write_timeout_ms`, outlived it. A request head has a clock of its own,
+  `Limits.head_timeout` (60 s, 2027-01-01): from the first octet of a header block, the preface included, to the
+  frame that ends it, counted only while the connection's reads wait, so a handler that runs meanwhile is not the
+  client's time. A block that is late ends the connection with GOAWAY(ENHANCE_YOUR_CALM) and `on_error` hears
+  `error.HeadTimeout`. Without it a head sent an octet at a time inside `read_timeout_ms` held the connection and
+  the header storage it had filled until the cap. Go's `net/http` (1.26, source read, not run) has `ReadHeaderTimeout`
+  for HTTP/1.1 only: its HTTP/2 server starts a stream's `ReadTimeout` once the head is whole. The clock counts
+  what the HTTP/2 engine has (`h2.Connection.blockBegun`): over TLS a block begins once the record with its first
+  octet is whole, and a frame that is no header block is not under it over any transport. A TLS record, or a PING,
+  that comes an octet at a time inside `read_timeout_ms` holds the connection's place, and no stream or header
+  storage, until the cap (see the backlog: a least rate for a connection). The connection's summary says
+  `.timed_out` in the phase `.head` (`ConnControl.head_late`), and the GOAWAY is the connection's last: a server
+  that began to drain while the late read waited adds no NO_ERROR after it.
 - **Credentials in memory and timing:** request bytes, raw h2 header blocks, decoded HPACK storage, dynamic-table
   entries and the proxy credentials are zeroed before every free (`zeroize`), so they do not survive a `free` in
   ReleaseFast; the h1 request head, request-body scratch and trailer buffer are wiped on every exit before a
@@ -1105,6 +1119,18 @@ under *Anchoring*.
   nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
   since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
   and the peer counts its connection threads that ended and says how its acceptor ended.
+- **Delta mutation 2027-01-01 of the clocks of an HTTP/2 request head, of the lifetime cap on writes and of an
+  upgraded connection** (`h2_server.zig`: the late-head path of `pump`, `startClocks`, `stopClocks`, `headIsLate`;
+  `Server.zig`: `Upgraded.setReadTimeout` and `setReadDeadline`, `TimeoutWriter.earliestNs` and its use, the cap
+  handed to the writer, how a late head and an upgraded read are reported, `capsH2`): 43 mutants, ReleaseSafe,
+  schemata: 40 killed, 2 equivalent, 1 unobservable, 0 open. Equivalent: the guard of the two read clocks for a
+  stream with a field sink, whose `Request.control` is null, which the next line returns for. Unobservable: the
+  flush behind the GOAWAY of a late head, since the session's end flushes as well and only the moment differs. Eight
+  of a first round of 31 survived: the three above, and five that changed the code or the tests: two guards that nothing could observe are gone
+  (`head_runs == null`, `watch == null`), `head_timeout = 0` is asserted to read no clock, the time of a preface is
+  asserted not to be a head's, the deadline that was set is asserted to the nanosecond. One of the second round
+  survived (the session going on after the GOAWAY, which a session with nothing open does not show) and is killed
+  by the case of a handler at work.
 - **Delta mutation 2027-01-01 of the body limits of one route over HTTP/1.1 and of the refusal at the head** (the
   production lines of that change in `mux.zig` and `Server.zig`: `RequestPreview` for an HTTP/1.1 head, `too_long` in
   `admit`, `takeEnd`, `takeBody`, `finishJob` and `serveJob`, the two options handed on in `connMain`, `BodyClock`,
@@ -1647,13 +1673,27 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   runs the handler, nothing reads the wire meanwhile, and `start` returns `Unsupported`: a handler that waits for
   an event of its own holds the connection for as long as that event does not come. A reset of the stream cannot be
   seen there, but a closed connection can (the socket's `POLLRDHUP`, as on HTTP/1.1). Size: S.
-- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): HTTP/2 has no
-  deadline for a request head, only the connection's lifetime cap; a peer that reads a trickle outlives that cap,
-  which is armed for reads only; with `h2_dispatcher`, `max_streams_per_connection` is not enforced while any
+- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): with
+  `h2_dispatcher`, `max_streams_per_connection` is not enforced while any
   handler runs (`h2_server.zig`, the check before a new stream); `ProxyHandler` walks the headers once per name
-  listed in `Connection`; an upgraded connection (WebSocket) has no time bound of any kind after the 101 unless the
-  handler sets one; flood kills and refused streams are not reported through `on_error`; there is one `on_connect`
-  slot and no hook between the PROXY header and the TLS handshake.
+  listed in `Connection`; flood kills and refused streams are not reported through `on_error`; there is one
+  `on_connect` slot and no hook between the PROXY header and the TLS handshake. Closed 2027-01-01: the deadline of
+  an HTTP/2 request head (`Limits.head_timeout`), the lifetime cap on writes, and the clocks of an upgraded
+  connection (`Upgraded.setReadTimeout`, `setReadDeadline`; `websocket.accept` sets them, a handler of its own
+  still has to).
+- **An HTTP/2 connection has no least rate for its octets** (2027-01-01, from the review of the head deadline).
+  `Limits.head_timeout` bounds a header block, `body_timeout` and `body_rate` a body. Octets that are neither keep
+  a connection with no stream open for as long as each comes inside `read_timeout_ms`: a frame of another type an
+  octet at a time (a PING: 17 octets), whole PINGs one per stall period (`max_unproductive_frames` ends that after
+  1024 of them), and over TLS a record an octet at a time, which the engine does not see before it is whole, so a
+  header block inside it is not under `head_timeout` until then. Each holds one connection's place and its buffers
+  (a TLS record: up to 16 KiB), no stream and no handler, and ends at `max_h2c_connection_ms` (4 h). A bound
+  would be a time for a connection with no stream open to bring a whole frame, or a rate over the octets the
+  socket reader sees, below TLS; it has to leave a quiet connection with open WebSocket tunnels alone.
+- **A response over HTTP/2 has no deadline of its own** (2027-01-01). HTTP/1.1 ends a response at
+  `request_timeout_ms`; over HTTP/2 a response that its client takes slowly, each write inside `write_timeout_ms`,
+  lasts until the connection's lifetime cap. A bound for one stream's response belongs beside `body_timeout`, as
+  a rate or a time for the octets a client takes. Size: S.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

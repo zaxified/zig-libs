@@ -2602,3 +2602,187 @@ test "a status message with spaces around it arrives whole" {
         try testing.expectEqualStrings(text, got);
     }
 }
+
+// ── the server's own clocks and counts for a request ────────────────────────
+
+/// A raw method that sets the deadline the test names, takes it away again
+/// when told to, and counts the messages it was given.
+const ReceiveClock = struct {
+    var within: u64 = 0;
+    var then_off: bool = false;
+    var got: usize = 0;
+
+    fn run(c: *server.Call) anyerror!void {
+        got = 0;
+        c.setReceiveDeadline(within);
+        if (then_off) c.setReceiveDeadline(0);
+        while (try c.receive()) |_| got += 1;
+    }
+};
+
+const clock_service: server.Service = .{
+    .name = "clock.Svc",
+    .methods = &.{server.Method.raw("Within", ReceiveClock.run)},
+};
+
+const ClockedRun = struct {
+    /// `grpc-status` of the answer.
+    status: u8,
+    /// How often the server read the clock.
+    readings: u64,
+};
+
+/// One call without a `grpc-timeout`, on a clock that moves a second at
+/// every reading: what the server does at its n-th reading is what it does n
+/// seconds in. `joined` sends every message in one DATA frame.
+fn clockedCall(path: []const u8, msgs: []const []const u8, joined: bool, options: server.Options) !ClockedRun {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var fake: FakeClock = .{ .step = std.time.ns_per_s };
+    const began = fake.ns;
+    var router: server.Router = .{ .gpa = gpa, .services = &.{ echo_service, mut_service, clock_service } };
+    router.options = options;
+    router.options.clock = fake.clock();
+    try peer.conn.sendPreface(&peer.wire);
+    var sid: u31 = undefined;
+    if (joined) {
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        for (msgs) |m| {
+            const framed = try frame.encodeAlloc(gpa, m);
+            defer gpa.free(framed);
+            try all.appendSlice(gpa, framed);
+        }
+        sid = try peer.conn.startStream(&peer.wire, &grpcFields(path), false);
+        try peer.conn.sendData(&peer.wire, sid, all.items, true);
+    } else {
+        sid = try startCall(&peer, path, msgs);
+    }
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    const st = r.trailer("grpc-status") orelse r.header("grpc-status").?;
+    return .{
+        .status = try std.fmt.parseInt(u8, st, 10),
+        .readings = (fake.ns - began) / std.time.ns_per_s,
+    };
+}
+
+test "request_timeout_ns: the request of a unary or server-streaming call is late at the server's time for it, and a method that reads a stream has no such clock" {
+    const gpa = testing.allocator;
+    try testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), (server.Options{}).request_timeout_ns);
+
+    const blob: [300]u8 = @splat('a');
+    const req = try encodeReq(gpa, .{ .text = "slow", .blob = &blob });
+    defer gpa.free(req);
+
+    for ([_][]const u8{ "/echo.Echo/Unary", "/echo.Echo/ServerStream" }) |path| {
+        errdefer std.debug.print("path {s}\n", .{path});
+        // The request comes in reads of 64 octets. One reading of the clock
+        // sets the deadline, then each read of the request looks at it once.
+        var o: server.Options = .{ .read_chunk = 64, .request_timeout_ns = std.time.ns_per_hour };
+        const free = try clockedCall(path, &.{req}, false, o);
+        try testing.expectEqual(@as(u8, 0), free.status);
+        try testing.expect(free.readings >= 4);
+        const looks = free.readings - 1;
+
+        // The last look comes `looks` seconds after the deadline was set: a
+        // time of that many seconds is over then, one second more is not.
+        o.request_timeout_ns = looks * std.time.ns_per_s;
+        try testing.expectEqual(@as(u8, 4), (try clockedCall(path, &.{req}, false, o)).status); // DEADLINE_EXCEEDED
+        o.request_timeout_ns = (looks + 1) * std.time.ns_per_s;
+        try testing.expectEqual(@as(u8, 0), (try clockedCall(path, &.{req}, false, o)).status);
+
+        // 0: no clock, and none is read.
+        o.request_timeout_ns = 0;
+        const none = try clockedCall(path, &.{req}, false, o);
+        try testing.expectEqual(@as(u8, 0), none.status);
+        try testing.expectEqual(@as(u64, 0), none.readings);
+    }
+
+    for ([_][]const u8{ "/echo.Echo/ClientStream", "/echo.Echo/Bidi", "/echo.Echo/Raw" }) |path| {
+        errdefer std.debug.print("path {s}\n", .{path});
+        const r = try clockedCall(path, &.{ req, req }, false, .{ .read_chunk = 64, .request_timeout_ns = std.time.ns_per_s });
+        try testing.expectEqual(@as(u8, 0), r.status);
+        try testing.expectEqual(@as(u64, 0), r.readings);
+    }
+}
+
+test "Call.setReceiveDeadline: a read past it fails the call, a message that is here is still handed over, and 0 takes it away" {
+    // Both messages come in one DATA frame and one read. The deadline is set
+    // at the first reading of the clock, two seconds ahead; the first
+    // `receive` looks a second in and reads both, the second has its message
+    // already, the third looks two seconds in. Neither a `grpc-timeout` nor
+    // `enforce_deadline` has a say.
+    ReceiveClock.within = 2 * std.time.ns_per_s;
+    ReceiveClock.then_off = false;
+    const late = try clockedCall("/clock.Svc/Within", &.{ "one", "two" }, true, .{ .enforce_deadline = false });
+    try testing.expectEqual(@as(u8, 4), late.status);
+    try testing.expectEqual(@as(usize, 2), ReceiveClock.got);
+    try testing.expectEqual(@as(u64, 3), late.readings);
+
+    ReceiveClock.then_off = true;
+    const off = try clockedCall("/clock.Svc/Within", &.{ "one", "two" }, true, .{});
+    try testing.expectEqual(@as(u8, 0), off.status);
+    try testing.expectEqual(@as(usize, 2), ReceiveClock.got);
+    try testing.expectEqual(@as(u64, 1), off.readings);
+
+    ReceiveClock.within = 0;
+    ReceiveClock.then_off = false;
+    const never = try clockedCall("/clock.Svc/Within", &.{ "one", "two" }, true, .{});
+    try testing.expectEqual(@as(u8, 0), never.status);
+    try testing.expectEqual(@as(u64, 0), never.readings);
+}
+
+test "max_call_ns: a call's deadline is the earlier of its client's and the server's, and is enforced as the client's is" {
+    const gpa = testing.allocator;
+    try testing.expectEqual(@as(u64, 0), (server.Options{}).max_call_ns);
+
+    const req = try encodeReq(gpa, .{});
+    defer gpa.free(req);
+    const cases = [_]struct { timeout: ?[]const u8, max_s: u64, left_ms: i32 }{
+        .{ .timeout = null, .max_s = 0, .left_ms = -1 },
+        .{ .timeout = null, .max_s = 5, .left_ms = 5_000 },
+        .{ .timeout = "2S", .max_s = 5, .left_ms = 2_000 },
+        .{ .timeout = "5S", .max_s = 5, .left_ms = 5_000 },
+        .{ .timeout = "10S", .max_s = 5, .left_ms = 5_000 },
+        .{ .timeout = "10S", .max_s = 0, .left_ms = 10_000 },
+    };
+    for (cases) |cs| {
+        errdefer std.debug.print("timeout {?s}, max {d} s\n", .{ cs.timeout, cs.max_s });
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var fake: FakeClock = .{}; // stands still: what is left is exact
+        var router = defaultRouter();
+        router.options.clock = fake.clock();
+        router.options.max_call_ns = cs.max_s * std.time.ns_per_s;
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = if (cs.timeout) |t|
+            try timedCall(&peer, "/echo.Echo/Deadline", t, &.{req})
+        else
+            try startCall(&peer, "/echo.Echo/Deadline", &.{req});
+        try runOffline(&peer, &router);
+        try testing.expectEqual(cs.left_ms, try replyIndex(gpa, peer.resp(sid)));
+    }
+
+    // On a clock that moves a second at every reading: set at the first, not
+    // over at the second (before the handler), over at the third (its read).
+    const ended = try clockedCall("/mut.Svc/RecvOnly", &.{"a"}, false, .{ .max_call_ns = 2 * std.time.ns_per_s });
+    try testing.expectEqual(@as(u8, 4), ended.status);
+    try testing.expectEqual(@as(u64, 3), ended.readings);
+    // `enforce_deadline` off leaves it to the handler, as the client's.
+    const left = try clockedCall("/mut.Svc/RecvOnly", &.{"a"}, false, .{
+        .max_call_ns = 2 * std.time.ns_per_s,
+        .enforce_deadline = false,
+    });
+    try testing.expectEqual(@as(u8, 0), left.status);
+}
+
+test "max_request_messages: the message after the last one allowed fails the call RESOURCE_EXHAUSTED" {
+    try testing.expectEqual(@as(usize, 0), (server.Options{}).max_request_messages);
+    const three = [_][]const u8{ "a", "bb", "ccc" };
+    try testing.expectEqual(@as(u8, 0), (try clockedCall("/mut.Svc/Count", &three, false, .{})).status);
+    try testing.expectEqual(@as(u8, 0), (try clockedCall("/mut.Svc/Count", &three, false, .{ .max_request_messages = 3 })).status);
+    try testing.expectEqual(@as(u8, 8), (try clockedCall("/mut.Svc/Count", &three, false, .{ .max_request_messages = 2 })).status);
+    try testing.expectEqual(@as(u8, 8), (try clockedCall("/mut.Svc/Count", &three, true, .{ .max_request_messages = 1 })).status);
+}

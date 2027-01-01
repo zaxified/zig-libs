@@ -693,8 +693,11 @@ and of the answer only `max_bytes` is used.
   while its handler still runs: each holds 65 535 octets at most.
   A client that fills all of it and then says nothing loses the connection
   after `read_timeout_ms` (10 s). One that keeps sending a little does not,
-  only after `max_h2c_connection_ms` (4 h): count on the bound above for every
-  connection you admit.
+  only after `max_h2c_connection_ms` (4 h, for reads and writes alike): count
+  on the bound above for every connection you admit. A request head that
+  comes a little at a time is another matter: `h2_limits.head_timeout` (60 s)
+  ends the connection when a header block is not whole by then (over TLS
+  the time counts from the record that brings the block's first octet).
 - **Credit is coalesced either way** (like nghttp2, h2o and Go's
   `x/net/http2`): returned credit goes out as one WINDOW_UPDATE per window
   once it reaches half the window or at least what the peer may still send,

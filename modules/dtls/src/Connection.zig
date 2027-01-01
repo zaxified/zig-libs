@@ -818,6 +818,23 @@ pub const Config = struct {
     /// `error.SequenceNumberExhausted` stays the hard stop if it never does.
     key_update_after_records: ?u48 = 1 << 24,
 
+    /// How many times `poll` sends one handshake flight again before it
+    /// answers `error.HandshakeTimedOut`, in DTLS 1.3 and 1.2 alike. Neither
+    /// RFC 9147 §5.8 nor RFC 6347 §4.2.4 names a count; without one a server
+    /// with cookies off (`hello_retry` null, the default) sends its flight,
+    /// several times the size of the ClientHello that asked for it, to a
+    /// forged source address for as long as its caller polls.
+    ///
+    /// The timer starts at 1 s and doubles up to 60 s, so the default sends a
+    /// flight again 1, 3, 7, 15, 31 and 63 s after it first went out and ends
+    /// the handshake at 123 s. 0 sends every flight once and ends at the first
+    /// expiry. The count starts anew with each flight, and only `poll` counts:
+    /// what the peer asks for (a repeated flight in 1.2, a partial ACK in 1.3)
+    /// is answered as before. After the handshake the retransmission of a
+    /// KeyUpdate or a connection ID message has no count; a peer that went
+    /// silent there is the caller's idle timeout.
+    max_flight_retransmissions: u8 = 6,
+
     /// RFC 7301 ALPN, most-preferred first. Empty (the default) = no ALPN:
     /// a client offers none, a server ignores the client's offer. A CLIENT
     /// offers these in its ClientHello and accepts a server selection only
@@ -1238,6 +1255,13 @@ pub const CertModeError = certverify.SignError || error{
     /// able to steer this side into accepting a scheme it never offered,
     /// even one `certverify.zig` otherwise implements.
     SignatureSchemeNotAdvertised,
+    /// `poll` only: the current handshake flight went out
+    /// `Config.max_flight_retransmissions` times again, its timer ran out once
+    /// more, and the peer never answered. Nothing is sent and the connection
+    /// is left as it was: every later `poll` answers the same, and the caller
+    /// drops the connection. (A peer's flight that still arrives is handled;
+    /// the count belongs to the flight, not to the connection.)
+    HandshakeTimedOut,
 };
 
 pub const SendError = error{
@@ -2698,6 +2722,9 @@ pub const Connection = struct {
     /// verbatim (doubling the backoff) into `out` and returns it; `null`
     /// otherwise. Never blocks, never sleeps — `now_ms` is entirely
     /// caller-supplied, matching `flight.zig`'s fake-clock-testable style.
+    /// One flight is re-emitted at most `Config.max_flight_retransmissions`
+    /// times; the expiry after that is `error.HandshakeTimedOut`, and the
+    /// caller drops the connection.
     ///
     /// **Once connected** (RFC 9147 §7/§8) it returns the next control
     /// record this side owes the peer — ONE record per call, since `recv`
@@ -2720,6 +2747,14 @@ pub const Connection = struct {
         if (self.state == .start) return null;
         if (self.flight_rns_len == 0) return null;
         if (!self.retransmit_timer.isExpired(now_ms)) return null;
+        if (self.retransmit_timer.timeouts >= self.config.max_flight_retransmissions) return error.HandshakeTimedOut;
+        // An ACK of the whole flight ends the sending (RFC 9147 section 7.2),
+        // not the wait: the peer still owes its next flight, and a client
+        // that ACKs and then says nothing is not waited for without end.
+        if (self.flightAcked()) {
+            self.retransmit_timer.onTimeout(now_ms);
+            return null;
+        }
         const bytes = try self.retransmitFlight(out);
         self.retransmit_timer.onTimeout(now_ms);
         return bytes;
@@ -4569,10 +4604,17 @@ pub const Connection = struct {
     /// the NEW table, and OR-ing them onto the restored old one could cancel
     /// the wrong flight.
     fn keepFlightAcks(self: *Connection, acked: u64) void {
+        // The timer goes on when the whole flight is ACKed: it is the wait
+        // for the peer's next flight then (`pollHandshake`). Once connected
+        // no `poll` looks at it.
         self.flight_rns_acked |= acked;
-        if (self.flight_rns_len == 0) return;
+    }
+
+    /// Every record of the flight that is out was ACKed.
+    fn flightAcked(self: *const Connection) bool {
+        std.debug.assert(self.flight_rns_len != 0);
         const all: u64 = if (self.flight_rns_len == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(self.flight_rns_len)) - 1;
-        if (self.flight_rns_acked == all) self.retransmit_timer.reset();
+        return self.flight_rns_acked == all;
     }
 
     // ── certificate mode (RFC 8446 §4.4, layered on the psk_ke exchange) ──
@@ -8654,6 +8696,161 @@ test "handshake: dropped ClientHello retransmits via poll (fake clock), then com
     try testing.expectEqual(State.connected, server.state);
 }
 
+/// The default schedule of one flight, in ms after it first went out: 1 s,
+/// doubled up to 60 s, `Config.max_flight_retransmissions` (6) times.
+const default_retransmissions_at = [_]u64{ 1_000, 3_000, 7_000, 15_000, 31_000, 63_000 };
+/// The expiry after the last of them.
+const default_handshake_timeout_at = 123_000;
+
+/// Polls `conn` every 250 ms from `from_ms`. Its flight has to come out again
+/// at the times `at` (after `from_ms`) and at no other, and the poll at
+/// `end` is the first to answer `error.HandshakeTimedOut`; from then on every
+/// poll answers the same and sends nothing.
+fn expectRetransmissionsThenTimeout(conn: anytype, from_ms: u64, at: []const u64, end: u64) !void {
+    var out: [8192]u8 = undefined;
+    var sent: usize = 0;
+    var after: u64 = 0;
+    while (after < end) : (after += 250) {
+        if (try conn.poll(from_ms + after, &out)) |bytes| {
+            try testing.expect(bytes.len > 0);
+            try testing.expect(sent < at.len);
+            try testing.expectEqual(at[sent], after);
+            sent += 1;
+        }
+    }
+    try testing.expectEqual(at.len, sent);
+    try testing.expectError(error.HandshakeTimedOut, conn.poll(from_ms + end, &out));
+    try testing.expectError(error.HandshakeTimedOut, conn.poll(from_ms + end, &out));
+    try testing.expectError(error.HandshakeTimedOut, conn.poll(from_ms + end + 3_600_000, &out));
+}
+
+test "poll: a server's flight to an address that never answers goes out again six times, then error.HandshakeTimedOut" {
+    const cfg_client = Config{ .role = .client, .psk_identity = "device-1", .psk = "shared-secret", .cipher_suites = &.{.aes_128_gcm_sha256} };
+    const cfg_server = Config{ .role = .server, .psk_identity = "device-1", .psk = "shared-secret", .cipher_suites = &.{.aes_128_gcm_sha256} };
+    var client = try Connection.clientInit(cfg_client);
+    var server = try Connection.serverInit(cfg_server);
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x31)));
+    const rnd = seededForTest(&csprng);
+    var buf1: [1500]u8 = undefined;
+    var buf2: [1500]u8 = undefined;
+
+    // Cookies are off (the default), so one ClientHello is enough to make the
+    // server send its flight; whoever sent it says nothing more.
+    const ch = try client.startHandshake(rnd, 0, &buf1);
+    const flight2 = try server.handleFlight(ch, rnd, 0, &buf2);
+    try testing.expect(flight2.out.len > 0);
+    var flight2_copy: [1500]u8 = undefined;
+    @memcpy(flight2_copy[0..flight2.out.len], flight2.out);
+
+    try expectRetransmissionsThenTimeout(&server, 0, &default_retransmissions_at, default_handshake_timeout_at);
+    try testing.expectEqual(State.wait_finished, server.state);
+
+    // The error ended nothing inside the connection: a client that answers
+    // after all is still served.
+    const client_fin = try client.handleFlight(flight2_copy[0..flight2.out.len], rnd, 200_000, &buf1);
+    try testing.expect(client_fin.done);
+    const server_done = try server.handleFlight(client_fin.out, rnd, 200_000, &buf2);
+    try testing.expect(server_done.done);
+    try testing.expectEqual(State.connected, server.state);
+}
+
+test "poll: a client's ClientHello to a server that is gone ends the same way, and max_flight_retransmissions sets the count" {
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x32)));
+    const rnd = seededForTest(&csprng);
+    var buf: [1500]u8 = undefined;
+    var cfg = Config{ .role = .client, .psk_identity = "device-1", .psk = "shared-secret", .cipher_suites = &.{.aes_128_gcm_sha256} };
+
+    var by_default = try Connection.clientInit(cfg);
+    _ = try by_default.startHandshake(rnd, 5_000, &buf);
+    try expectRetransmissionsThenTimeout(&by_default, 5_000, &default_retransmissions_at, default_handshake_timeout_at);
+
+    cfg.max_flight_retransmissions = 2;
+    var twice = try Connection.clientInit(cfg);
+    _ = try twice.startHandshake(rnd, 0, &buf);
+    try expectRetransmissionsThenTimeout(&twice, 0, &.{ 1_000, 3_000 }, 7_000);
+
+    // 0: every flight goes out once, and the first expiry is the end.
+    cfg.max_flight_retransmissions = 0;
+    var once = try Connection.clientInit(cfg);
+    _ = try once.startHandshake(rnd, 0, &buf);
+    try expectRetransmissionsThenTimeout(&once, 0, &.{}, 1_000);
+}
+
+test "poll: the count belongs to the flight — a ClientHello2 after a spent ClientHello1 has all six again" {
+    const binding = "203.0.113.9:51000";
+    var client = try Connection.clientInit(hrrClientConfig(hrr_psk));
+    var server = try Connection.serverInit(hrrServerConfig(binding));
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x33)));
+    const rnd = seededForTest(&csprng);
+    var buf1: [1500]u8 = undefined;
+    var buf2: [1500]u8 = undefined;
+
+    const ch1 = try client.startHandshake(rnd, 0, &buf1);
+    var ch1_copy: [1500]u8 = undefined;
+    @memcpy(ch1_copy[0..ch1.len], ch1);
+    try expectRetransmissionsThenTimeout(&client, 0, &default_retransmissions_at, default_handshake_timeout_at);
+
+    // The HelloRetryRequest arrives late. The client answers with a new
+    // flight, and that flight starts from a count of zero and from 1 s.
+    const hrr = try server.handleFlight(ch1_copy[0..ch1.len], rnd, 0, &buf2);
+    _ = try expectHelloRetryRequest(hrr.out);
+    const ch2 = try client.handleFlight(hrr.out, rnd, 500_000, &buf1);
+    try testing.expect(ch2.out.len > 0);
+    try expectRetransmissionsThenTimeout(&client, 500_000, &default_retransmissions_at, default_handshake_timeout_at);
+}
+
+test "poll: a flight that was ACKed whole is not sent again, and the wait for the peer's next flight ends all the same" {
+    // The client has the server's flight, says so, and is gone before its
+    // Finished (any client can: the ACK needs the handshake keys only).
+    var client: Connection = undefined;
+    var server: Connection = undefined;
+    var b1: [1500]u8 = undefined;
+    var b2: [1500]u8 = undefined;
+    var ab: [200]u8 = undefined;
+    _ = try ackedFlightPair(0x3b, &client, &server, &b1, &b2);
+    defer client.deinit();
+    defer server.deinit();
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x3b)));
+    const rnd = seededForTest(&csprng);
+    const all = try ackRecordForTest(true, &client.hs_write_keys, 60, server.flight_rns[0..server.flight_rns_len], &ab);
+    _ = try server.handleFlight(all, rnd, 0, &b2);
+    try testing.expectEqual(State.wait_finished, server.state);
+
+    // Nothing goes out at any of the six times the flight would have, and
+    // the end comes when it would have come without the ACK.
+    try expectRetransmissionsThenTimeout(&server, 0, &.{}, default_handshake_timeout_at);
+    try testing.expectEqual(State.wait_finished, server.state);
+}
+
+test "poll: a client that has the ServerHello and no more of the server's flight goes on asking, then error.HandshakeTimedOut" {
+    // The server's flight fills several datagrams; the first, which holds the
+    // ServerHello, gets through and the server is gone.
+    var cfg_c = certDheClientConfig();
+    cfg_c.max_datagram_len = 256;
+    var cfg_s = certDheServerConfig();
+    cfg_s.max_datagram_len = 256;
+    var client = try Connection.clientInit(cfg_c);
+    defer client.deinit();
+    var server = try Connection.serverInit(cfg_s);
+    defer server.deinit();
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x3c)));
+    const rnd = seededForTest(&csprng);
+    var b1: [8192]u8 = undefined;
+    var b2: [8192]u8 = undefined;
+    var acks: usize = 0;
+
+    const ch = try client.startHandshake(rnd, 0, &b1);
+    const f2 = try deliverSplit(&server, ch, 256, rnd, &b2, &acks);
+    const first = record.nextDatagram(f2.out, 256);
+    try testing.expect(first.rest.len != 0);
+    // (A flight that is not whole leaves this engine where it was: the
+    // parse is rolled back and only the reassembly keeps what came.)
+    _ = try client.handleFlight(first.datagram, rnd, 500, &b1);
+
+    try expectRetransmissionsThenTimeout(&client, 0, &default_retransmissions_at, default_handshake_timeout_at);
+    try testing.expect(client.state != .connected);
+}
+
 // ── certificate mode: the mandatory oracle ───────────────────────────────
 //
 // Same proof shape as the PSK loopback tests above (two in-memory
@@ -12005,7 +12202,9 @@ test "handshake: RFC 9147 §7.2 — a flight whose every record is ACKed is no l
     const r = try server.handleFlight(try ackRecordForTest(true, &client.hs_write_keys, 52, rns[1..2], &ab), rnd, 5000, &b2);
     try testing.expect(r.need_more_data);
     try testing.expectEqual(@as(u64, 0b111), server.flight_rns_acked);
-    try testing.expect(!server.retransmit_timer.isArmed());
+    // (The timer goes on, for the wait for the client's Finished: see
+    // "poll: a flight that was ACKed whole".)
+    try testing.expect(server.retransmit_timer.isArmed());
     try testing.expectEqual(@as(?[]const u8, null), try server.poll(1_000_000, &pb));
     // The client's Finished still completes the handshake behind the ACKs.
     const sf = try server.handleFlight(cf, rnd, 1_000_000, &b2);

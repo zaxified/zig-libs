@@ -17,6 +17,8 @@ const std = @import("std");
 const http = @import("http");
 const handshake = @import("handshake.zig");
 const deflate = @import("deflate.zig");
+const conn_mod = @import("conn.zig");
+const Conn = conn_mod.Conn;
 
 pub const AcceptError = handshake.HandshakeError || http.Server.ResponseWriter.UpgradeError;
 
@@ -29,6 +31,8 @@ pub const Accepted = struct {
     protocol: ?[]const u8,
     /// Non-null when permessage-deflate was agreed on: `conn.Options.deflate`.
     deflate: ?deflate.Params,
+    /// `ServerAcceptOptions.close_timeout_ms`, for `close`.
+    close_timeout_ms: u32 = 0,
 
     /// The client's frames. It may hold the first one already.
     pub fn reader(a: Accepted) *std.Io.Reader {
@@ -38,11 +42,39 @@ pub const Accepted = struct {
     pub fn writer(a: Accepted) *std.Io.Writer {
         return a.up.writer;
     }
+
+    /// Begin the closing handshake with its clock: `c.close(code, reason)`,
+    /// and from then the client has `ServerAcceptOptions.close_timeout_ms` for
+    /// all it still sends. Go on calling `c.readMessage` until it fails:
+    /// `error.Closed` is the client's answer, `error.ReadFailed` a client that
+    /// did not give one in time (pings, a message it never ends, nothing).
+    /// `Conn.close` alone starts no clock: the idle time then holds as
+    /// before, which a client that keeps sending renews for ever, up to
+    /// `conn.Options.max_octets_after_close`.
+    ///
+    /// Call it from the task that reads. A read that another task stands in
+    /// at that moment took its deadline before it began: it waits as long as
+    /// the idle time allows, and the close clock holds from the read after
+    /// it (`http.Server.Upgraded.setReadDeadline`). A server with a task
+    /// that writes lets that task ask the reading one to close.
+    ///
+    /// Over HTTP/2 and HTTP/3 it is `c.close` and nothing more.
+    pub fn close(a: Accepted, c: *Conn, code: u16, reason: []const u8) (conn_mod.WriteError || error{ReasonTooLong})!void {
+        try c.close(code, reason);
+        a.up.setReadDeadline(a.close_timeout_ms);
+    }
 };
 
 /// Validate the request as a WebSocket handshake and accept it, whichever HTTP
 /// version it came over. The HTTP exchange is over then: the request's own time
 /// limits are lifted and the handler speaks frames.
+///
+/// Over HTTP/1.1 the connection gets the WebSocket's clocks in their place,
+/// from `options`: a client that sends nothing for `idle_timeout_ms` (two
+/// minutes), or takes nothing of a write for `write_timeout_ms` (ten seconds),
+/// ends with `error.ReadFailed` / `error.WriteFailed` from the `Conn`. See
+/// `ServerAcceptOptions` for what to do about clients that are quiet for
+/// longer, and `Accepted.close` for the clock of the closing handshake.
 ///
 /// On an error nothing was sent, and the handler answers as to any request:
 /// 403 to `error.OriginNotAllowed`, 400 to the rest is the usual choice.
@@ -60,10 +92,16 @@ pub fn accept(req: *http.Server.Request, rw: *http.Server.ResponseWriter, option
         agreed = .{ .protocol = got.protocol, .deflate = got.deflate };
         try handshake.respond(rw, got);
     }
+    const up = req.upgraded(rw) orelse return error.Unsupported;
+    // `upgraded` took every clock of the request off. These are the
+    // WebSocket's own; they do nothing where the stream has its connection's.
+    up.setReadTimeout(options.idle_timeout_ms);
+    up.setWriteTimeout(options.write_timeout_ms);
     return .{
-        .up = req.upgraded(rw) orelse return error.Unsupported,
+        .up = up,
         .protocol = agreed.protocol,
         .deflate = agreed.deflate,
+        .close_timeout_ms = options.close_timeout_ms,
     };
 }
 

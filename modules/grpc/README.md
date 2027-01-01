@@ -307,9 +307,24 @@ What bounds a call, and what runs beside what:
   `h2_limits.max_concurrent_streams` × 65 535 octets, 6.5 MB at the default of 100 (README of `http`, "What one HTTP/2
   connection can make the server hold"). The calls that run come on top: each may hold a message that is not
   whole yet, up to `max_recv_message_size` (4 MiB), and twice that if it is compressed. So count handlers for a
-  connection (`HandlerPool` `per_connection`, 8) × 4 MiB: 8 unfinished calls at the defaults held 35 MB, for as
-  long as the client liked, as no deadline applies unless it sends one. To hold less, lower
-  `max_recv_message_size` first, then `per_connection`.
+  connection (`HandlerPool` `per_connection`, 8) × 4 MiB: 8 unfinished calls at the defaults held 35 MB. To hold
+  less, lower `max_recv_message_size` first, then `per_connection`.
+- **Time and count** (`Router.options`). The request of a unary or server-streaming call has
+  `request_timeout_ns` (a minute, 0 for none) to arrive whole with its end of stream: a client that sends its one
+  message a few octets at a time is answered `DEADLINE_EXCEEDED` and gives the handler back. The whole message has
+  to come in that time, whatever the client's `grpc-timeout`: 4 MiB in a minute is about 70 kB/s, so raise it
+  together with `max_recv_message_size`, or for clients on slower links. A method that reads a
+  stream of requests has no clock by default, since a stream may be meant to stay open: a client without
+  `grpc-timeout` that sends an empty message now and then keeps its handler. Bound it with `max_call_ns` (the
+  longest any call may last; the call's deadline is the earlier of it and the client's), with
+  `max_request_messages` (`RESOURCE_EXHAUSTED` at the one after), or in the handler with
+  `c.setReceiveDeadline(ns)`, for the whole stream or again after each message for the wait for the next. The
+  two receive clocks are looked at between two reads of the request, `max_call_ns` there, before the handler and
+  at each `send`, the count at each message. None of them interrupts: a handler that computes or waits for an
+  event of its own runs on (it asks `c.remaining()`), and a read that waits for a client that sends nothing at all
+  is ended by `http` with a failed read, not with `DEADLINE_EXCEEDED` (`h2_limits`, the dispatcher's
+  `stall_timeout_ms`, `read_timeout_ms`; a dispatcher on fibers, `Dispatcher.io`, has no stall clock, and the
+  connection's own bounds are what is left there).
 - **Handlers.** Without `Router.pool` a connection's calls run one after another; with a `grpc.HandlerPool`,
   `per_connection` of them at once. Calls beyond that wait and hold up nobody.
 
@@ -359,6 +374,8 @@ section and went through it or does not and never did.
 | a corrupt compressed message | **13 INTERNAL** |
 | malformed `grpc-timeout` | **13 INTERNAL** — never silently ignored |
 | request message over `max_recv_message_size` | **8 RESOURCE_EXHAUSTED**, refused at the 5-byte header |
+| more request messages than `max_request_messages` | **8 RESOURCE_EXHAUSTED** |
+| the request of a unary or server-streaming call not whole after `request_timeout_ns` | **4 DEADLINE_EXCEEDED** |
 
 ### Deadlines
 
@@ -368,6 +385,11 @@ boundary — before dispatch, around each `receive`, before each `send`. It cann
 reader has no deadline hook, so `http`'s own `read_timeout_ms` / `request_timeout_ms` are the
 transport-level backstop. The clock is injected (`ServerOptions.clock`), so deadline tests are
 exact and never sleep.
+
+The server has deadlines of its own beside the client's: `max_call_ns` for a whole call (off by
+default; `c.remaining()` reports the earlier of the two), `request_timeout_ns` for the request of
+a unary or server-streaming call (a minute), and `c.setReceiveDeadline(ns)` for a handler that
+reads a stream. The last two do not ask `enforce_deadline`.
 
 ## Verify
 

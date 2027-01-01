@@ -186,6 +186,36 @@ pub const ServerAcceptOptions = struct {
     /// (`ServerAccept.deflate` says which); see the security note in
     /// `deflate.zig` before turning it on.
     deflate_takeover: deflate.Takeover = .{},
+    /// The three clocks of an accepted WebSocket over HTTP/1.1. They are read
+    /// by `over_http.accept` (`websocket.accept`) only: `acceptHandshake`
+    /// does no I/O and has no clock, and over HTTP/2 and HTTP/3 the
+    /// WebSocket is a stream of a connection that keeps its own
+    /// (`http.Server.Upgraded.setReadTimeout` says where they do nothing).
+    ///
+    /// How long the client may send nothing at all before a read fails
+    /// (`error.ReadFailed`) and the connection ends. Every octet renews it,
+    /// a pong as well as a message, so a server whose clients are quiet for
+    /// longer raises this, or pings them. A ping needs a second task beside
+    /// the one in `readMessage`, and that one what `Conn` asks of a second
+    /// writer (its writes serialized against the pongs and the close
+    /// `readMessage` writes itself) and, over TLS, `Upgraded.share()` first:
+    /// a handler with one task, an echo or a request and its answer, cannot
+    /// ping and has this option only. 0: no bound, a silent client holds its connection and the
+    /// task that serves it until TCP notices, which without keepalive it
+    /// never does. The default is uWebSockets' `idleTimeout`; load balancers
+    /// in front cut at 60 to 100 s (nginx `proxy_read_timeout`, AWS ALB,
+    /// Cloudflare).
+    idle_timeout_ms: u32 = 120_000,
+    /// How long a write may wait for a client that takes nothing before it
+    /// fails (`error.WriteFailed`): a message, and the pong `readMessage`
+    /// owes a ping. 0: no bound, a client that never reads holds the task in
+    /// its first full write. The default is `http.Server.Options.write_timeout_ms`'.
+    write_timeout_ms: u32 = 10_000,
+    /// How long the client has for everything it still sends once the
+    /// handler has begun to close through `over_http.Accepted.close`: its
+    /// close frame, and whatever it sends before that. 0: no bound beyond the
+    /// two above and `conn.Options.max_octets_after_close`.
+    close_timeout_ms: u32 = 5_000,
 };
 
 pub const ServerAccept = struct {

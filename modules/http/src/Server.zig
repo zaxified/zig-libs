@@ -276,10 +276,13 @@ pub const TimeoutPhase = enum {
     /// Nothing arrived while waiting for a request: the keep-alive idle wait
     /// (`error.IdleTimeout`) or a first request that never started
     /// (`error.NoRequestTimeout`). Also what an HTTP/2 connection that stalls
-    /// or exceeds its lifetime cap reports (`error.ReadTimeout`; h2 has no head
-    /// or body phase at the connection level).
+    /// or exceeds its lifetime cap reports (`error.ReadTimeout`; h2 has no
+    /// body phase at the connection level), and a connection handed to its
+    /// handler (`Request.upgraded`: a WebSocket) whose read ran into a clock
+    /// the handler set (`error.ReadTimeout` as well).
     idle,
-    /// The request head did not complete in time (`error.HeadTimeout`).
+    /// The request head did not complete in time (`error.HeadTimeout`). Over
+    /// HTTP/2: a header block that stayed open for `h2_limits.head_timeout`.
     head,
     /// The request body stalled or ran past its deadline (`error.BodyTimeout`).
     body,
@@ -711,7 +714,13 @@ pub const Options = struct {
     /// `Request.setWriteDeadline`. `write_timeout_ms` still bounds each
     /// stalled write. HTTP/1.1 only. 0 = no deadline.
     response_timeout_ms: u32 = 0,
-    /// Absolute lifetime cap for an `enable_h2c` connection; 0 = no cap.
+    /// Absolute lifetime cap for an HTTP/2 connection, over TLS as well as
+    /// `enable_h2c` (the name is older than HTTP/2 over TLS here); 0 = no
+    /// cap. It ends reads and writes alike: a client that takes a response a
+    /// little at a time holds the connection's task in a write, where the
+    /// cap was not looked at before 2027-01-01. A server with `tls` or
+    /// `enable_h2c` runs its clock for this cap alone, every other timeout
+    /// at 0 included.
     /// `request_timeout_ms` is deliberately h1-only (its doc says so) — a
     /// multiplexed h2 connection has no single "request" to time, and
     /// re-arming it per-stream would let one that never fully idles run
@@ -2070,6 +2079,10 @@ fn connMain(s: *Server, stream: net.Stream) void {
             served = true;
             tr.endAccept();
             tr.armConnection(o.max_h2c_connection_ms);
+            // The cap holds for what the connection writes as well: while its
+            // task stands in a write nothing reads, and nothing looks at the
+            // reader's deadline.
+            tw.conn_deadline_ns = tr.conn_deadline_ns;
             // h2 has no per-request deadlines: the control carries only the
             // drain state there.
             control.tr = null;
@@ -2114,6 +2127,12 @@ fn connMain(s: *Server, stream: net.Stream) void {
             reportTimeout(o, stream, &tr, &tw, true);
             sum_end = s.connEnd(&tr, &tw);
             sum_phase = timeoutPhase(&tr, &tw, true);
+            // The session's own clock, which it reported itself: what ended
+            // the connection, whatever became of the GOAWAY after it.
+            if (control.head_late) {
+                sum_end = .timed_out;
+                sum_phase = .head;
+            }
             sum_requests = control.requests.load(.monotonic);
             lingerClose(s.io, stream, &tr.reader);
             return;
@@ -2182,7 +2201,7 @@ fn connEnd(s: *const Server, tr: *const TimeoutReader, tw: *const TimeoutWriter)
 fn timeoutPhase(tr: *const TimeoutReader, tw: *const TimeoutWriter, is_h2: bool) ?TimeoutPhase {
     if (tw.timed_out) return .write;
     if (!tr.timed_out) return null;
-    if (is_h2) return .idle;
+    if (is_h2 or tr.upgraded) return .idle;
     return switch (tr.phase) {
         .idle => .idle,
         .head => .head,
@@ -2196,7 +2215,7 @@ fn reportTimeout(o: *const Options, stream: net.Stream, tr: *const TimeoutReader
     const phase = timeoutPhase(tr, tw, is_h2) orelse return;
     const err: anyerror = switch (phase) {
         .write => if (tw.response_deadline_ns != 0 and nowNs(tw.io) >= tw.response_deadline_ns) error.ResponseTimeout else error.WriteTimeout,
-        .idle => if (is_h2) error.ReadTimeout else if (tr.keep_alive_wait) error.IdleTimeout else error.NoRequestTimeout,
+        .idle => if (is_h2 or tr.upgraded) error.ReadTimeout else if (tr.keep_alive_wait) error.IdleTimeout else error.NoRequestTimeout,
         .head => error.HeadTimeout,
         .body => error.BodyTimeout,
     };
@@ -2371,14 +2390,21 @@ fn reaperTickMs(o: *const Options) u32 {
     for ([_]u32{ o.read_timeout_ms, o.request_timeout_ms, o.write_timeout_ms, o.read_header_timeout_ms, o.idle_timeout_ms, o.response_timeout_ms }) |t| {
         if (t != 0) shortest = @min(shortest, t);
     }
-    if (o.enable_h2c and o.max_h2c_connection_ms != 0) shortest = @min(shortest, o.max_h2c_connection_ms);
+    if (capsH2(o)) shortest = @min(shortest, o.max_h2c_connection_ms);
     return std.math.clamp(shortest / 10, 1, 100);
 }
 
 fn wantsReaper(o: *const Options) bool {
     return o.read_timeout_ms != 0 or o.request_timeout_ms != 0 or o.write_timeout_ms != 0 or
         o.read_header_timeout_ms != 0 or o.idle_timeout_ms != 0 or o.response_timeout_ms != 0 or
-        (o.enable_h2c and o.max_h2c_connection_ms != 0);
+        capsH2(o);
+}
+
+/// A connection of this server can be HTTP/2 (cleartext by the preface, or by
+/// ALPN over TLS) and has the lifetime cap then, which needs the clock as any
+/// timeout does.
+fn capsH2(o: *const Options) bool {
+    return o.max_h2c_connection_ms != 0 and (o.enable_h2c or o.tls != null);
 }
 
 /// Wraps the connection reader: before every refill that would block, arms
@@ -2431,6 +2457,10 @@ const TimeoutReader = struct {
     keep_alive_wait: bool = false,
     /// A request head has arrived on this connection.
     had_request: bool = false,
+    /// The connection was handed to its handler (`Request.upgraded`): what
+    /// ends a read from here on is a clock the handler set, and no phase of a
+    /// request.
+    upgraded: bool = false,
     /// What `Options.body_limits` said of the clocks of the request in hand.
     /// Set when its head is in (`bodyClocks`), gone when its handler is done
     /// (`bodyOver`): no connection waits for a next request with it.
@@ -2770,9 +2800,24 @@ const TimeoutWriter = struct {
     /// Absolute response deadline (`Options.response_timeout_ms`, or a
     /// handler's `Request.setWriteDeadline`); 0 = none.
     response_deadline_ns: u64 = 0,
+    /// The write side of `TimeoutReader.conn_deadline_ns`, an HTTP/2
+    /// connection's lifetime cap; 0 = none. A connection whose task stands in
+    /// a write is not read, so the reader's copy alone never ended a client
+    /// that takes a response a little at a time: each of its takes renews
+    /// the stall timeout.
+    conn_deadline_ns: u64 = 0,
     writer: Writer,
     timed_out: bool = false,
     canceled: bool = false,
+
+    /// The earlier of two absolute deadlines, 0 being "none". (One connection
+    /// has one of them at most today: HTTP/1.1 the response's, HTTP/2 the
+    /// connection's.)
+    fn earliestNs(a: u64, b: u64) u64 {
+        if (a == 0) return b;
+        if (b == 0) return a;
+        return @min(a, b);
+    }
 
     fn init(dst: *net.Stream.Writer, io: std.Io, watch: ?*Watch, timeout_ms: u32, buffer: []u8) TimeoutWriter {
         return .{
@@ -2811,15 +2856,16 @@ const TimeoutWriter = struct {
                 t.timed_out = true;
                 return error.WriteFailed;
             }
-            const watch: ?*Watch = if (t.timeout_ms != 0 or t.response_deadline_ns != 0) t.watch else null;
+            const deadline_ns = earliestNs(t.response_deadline_ns, t.conn_deadline_ns);
+            const watch: ?*Watch = if (t.timeout_ms != 0 or deadline_ns != 0) t.watch else null;
             if (watch) |w| {
                 const now = nowNs(t.io);
-                if (t.response_deadline_ns != 0 and now >= t.response_deadline_ns) {
+                if (deadline_ns != 0 and now >= deadline_ns) {
                     t.timed_out = true;
                     return error.WriteFailed;
                 }
                 var until: u64 = if (t.timeout_ms != 0) now + @as(u64, t.timeout_ms) * std.time.ns_per_ms else std.math.maxInt(u64);
-                if (t.response_deadline_ns != 0) until = @min(until, t.response_deadline_ns);
+                if (deadline_ns != 0) until = @min(until, deadline_ns);
                 w.write_deadline_ns.store(until, .release);
             }
             defer if (watch) |w| w.write_deadline_ns.store(0, .release);
@@ -2879,6 +2925,11 @@ pub const ConnControl = struct {
     /// open. Set by the session, and cleared before it ends. Read by the
     /// connection's own task.
     probe: ?Probe = null,
+    /// HTTP/2 only: the session ended the connection for a header block that
+    /// stayed open longer than `h2_limits.head_timeout`, and has told
+    /// `on_error`. Written by the session's reading loop, which is the
+    /// connection's own task, and read by that task after the session.
+    head_late: bool = false,
     /// The connection's TLS session, once its handshake is through
     /// (`Upgraded.share`).
     tls: ?*TlsSession = null,
@@ -4012,8 +4063,16 @@ pub const Request = struct {
     /// may already hold bytes the client sent behind its request; write to
     /// `writer` and flush it. The connection's HTTP timeouts (per-read and
     /// per-write stalls, the request, phase and response deadlines) are
-    /// lifted: the new protocol owns its liveness (a WebSocket ping, an
-    /// idle bound of the handler's own). The serving loop closes the
+    /// lifted: the new protocol owns its liveness, and until the handler says
+    /// otherwise a client that is silent, or reads nothing, holds the
+    /// connection and its task for as long as it likes. The handler's three
+    /// clocks are `Upgraded.setReadTimeout` (the idle bound),
+    /// `Upgraded.setReadDeadline` (the end of an exchange, a closing
+    /// handshake) and `Upgraded.setWriteTimeout`. Every call takes them all
+    /// off again, so one that comes after `websocket.accept` (for `share`,
+    /// for `shutdown`) leaves the connection with none: use the value the
+    /// first call gave (`websocket.Accepted.up`), or set them again. The
+    /// serving loop closes the
     /// connection when the handler returns. After an extended CONNECT it is the
     /// stream: only it ends with the handler, the deadlines of a request never
     /// held for it, and the connection keeps its own. Null before a successful
@@ -4027,6 +4086,7 @@ pub const Request = struct {
                 t.deadline_ns = 0;
                 t.phase = .body;
                 t.phase_deadline_ns = 0;
+                t.upgraded = true;
             }
             if (c.tw) |w| {
                 w.timeout_ms = 0;
@@ -4139,6 +4199,40 @@ pub const Upgraded = struct {
         }
         const c = u.control orelse return;
         c.stream.shutdown(c.server.io, .both) catch {};
+    }
+
+    /// From now on a read that gets nothing from the client for `ms` fails
+    /// (`error.ReadFailed`), and the socket is shut down with it: the idle
+    /// bound of the new protocol. Every octet renews it, so a protocol with
+    /// pings keeps a quiet client by asking it (its answer is what is read),
+    /// and a client that sends an octet at a time is not bounded by this but
+    /// by `setReadDeadline`. 0 is how an upgraded connection begins: a read
+    /// waits for as long as the client is silent. Not while another task
+    /// reads.
+    ///
+    /// Does nothing after an extended CONNECT (the connection asks a quiet
+    /// peer by itself while such streams are open), when served socket-free,
+    /// and on a server whose options name no timeout at all (it runs no
+    /// clock).
+    pub fn setReadTimeout(u: Upgraded, ms: u32) void {
+        if (u.sink != null) return;
+        const c = u.control orelse return;
+        if (c.tr) |t| t.timeout_ms = ms;
+    }
+
+    /// Every read that would wait fails (`error.ReadFailed`) once `ms` from
+    /// now have passed, whatever the client sent in between: the time an
+    /// exchange may take as a whole, the closing handshake of a WebSocket
+    /// above all. 0 takes the deadline away, which is how an upgraded
+    /// connection begins. Not while another task reads.
+    ///
+    /// Does nothing where `setReadTimeout` does nothing.
+    pub fn setReadDeadline(u: Upgraded, ms: u32) void {
+        if (u.sink != null) return;
+        const c = u.control orelse return;
+        const t = c.tr orelse return;
+        // (Without a watch nothing looks at it.)
+        t.deadline_ns = t.afterMs(ms);
     }
 
     /// From now on a write of which the client takes nothing for `ms` fails
@@ -11344,6 +11438,72 @@ test "on_error: a silent HTTP/2 connection is reported as ReadTimeout" {
     try expectOneTimeout(&log, error.ReadTimeout);
 }
 
+test "on_conn_closed, on_error: an HTTP/2 header block that stays open too long is timed_out in the head phase, once, as HeadTimeout" {
+    const Heard = struct {
+        heads: std.atomic.Value(u32) = .init(0),
+        others: std.atomic.Value(u32) = .init(0),
+
+        fn record(ctx: ?*anyopaque, kind: ErrorKind, err: ?anyerror, _: u16, _: ?net.IpAddress) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            const head = kind == .timed_out and err != null and err.? == error.HeadTimeout;
+            _ = (if (head) &h.heads else &h.others).fetchAdd(1, .release);
+        }
+    };
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var rec: SummaryRec = .{};
+    var heard: Heard = .{};
+    // The server's other clocks are far away.
+    var server = init(io, testing.allocator, .{
+        .handler = testHandler,
+        .enable_h2c = true,
+        .read_timeout_ms = 20_000,
+        .h2_limits = .{ .head_timeout = 200 * std.time.ns_per_ms },
+        .on_conn_closed = SummaryRec.record,
+        .on_conn_closed_ctx = &rec,
+        .on_error = Heard.record,
+        .on_error_ctx = &heard,
+    });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer stream.close(io);
+    var rbuf: [512]u8 = undefined;
+    var wbuf: [256]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    // The preface, SETTINGS, and of a HEADERS frame of 1000 octets on stream 1
+    // its nine of frame header and one more.
+    try sw.interface.writeAll("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++ "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x03\xe8\x01\x05\x00\x00\x00\x01" ++ "\x82");
+    try sw.interface.flush();
+    // Then an octet of it each 300 ms: the time reads waited for the block is
+    // added up, so the second of them is late at the latest, however slowly
+    // the server came to its first wait.
+    var sent: u32 = 0;
+    while (heard.heads.load(.acquire) == 0) : (sent += 1) {
+        if (sent > 40) return error.HeadNeverLate; // 12 s
+        try sleepMs(io, 300);
+        sw.interface.writeAll("\x82") catch break;
+        sw.interface.flush() catch break;
+    }
+    stream.shutdown(io, .send) catch {};
+    _ = sr.interface.discardRemaining() catch {};
+    try waitNoConns(io, &server);
+    try testing.expectEqual(@as(u32, 1), heard.heads.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), heard.others.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), rec.n.load(.acquire));
+    try testing.expectEqual(ConnEnd.timed_out, rec.sum.end);
+    try testing.expectEqual(@as(?TimeoutPhase, .head), rec.sum.timeout_phase);
+    try testing.expectEqual(@as(u64, 0), rec.sum.requests);
+}
+
 test "integration: a connection with no task to run on is dropped and reported, not served on the accept loop" {
     // One task slot, no timeouts (so no reaper takes it): the first client
     // holds it on a keep-alive connection, the second cannot get one.
@@ -14675,8 +14835,24 @@ test "wave3: reaperTickMs is a tenth of the shortest timeout; the h2c lifetime c
     o.max_h2c_connection_ms = 200;
     try testing.expectEqual(@as(u32, 20), reaperTickMs(&o));
 
-    o.enable_h2c = false; // the lifetime cap applies to h2c only
+    o.enable_h2c = false; // no HTTP/2 without it or TLS, so no cap either
     try testing.expectEqual(@as(u32, 100), reaperTickMs(&o));
+    try testing.expect(!wantsReaper(&o));
+    o.enable_h2c = true;
+    try testing.expect(wantsReaper(&o));
+    o.enable_h2c = false;
+
+    // Over TLS a connection can be HTTP/2 as well: the cap alone asks for the
+    // clock, and not a cap of 0.
+    if (comptime tls_enabled) {
+        o.tls = .{ .config = undefined };
+        try testing.expectEqual(@as(u32, 20), reaperTickMs(&o));
+        try testing.expect(wantsReaper(&o));
+        o.max_h2c_connection_ms = 0;
+        try testing.expectEqual(@as(u32, 100), reaperTickMs(&o));
+        try testing.expect(!wantsReaper(&o));
+        o.tls = null;
+    }
 
     o = w3NoTimeouts(testHandler);
     o.enable_h2c = true;
@@ -16259,6 +16435,18 @@ test "mutation-a: earliestDeadlineNs is the smallest armed deadline, and 0 only 
     }
 }
 
+test "TimeoutWriter.earliestNs: the earlier of a response's deadline and the connection's, 0 being none" {
+    const cases = [_]struct { a: u64, b: u64, want: u64 }{
+        .{ .a = 0, .b = 0, .want = 0 },
+        .{ .a = 100, .b = 0, .want = 100 },
+        .{ .a = 0, .b = 100, .want = 100 },
+        .{ .a = 100, .b = 200, .want = 100 },
+        .{ .a = 200, .b = 100, .want = 100 },
+        .{ .a = 100, .b = 100, .want = 100 },
+    };
+    for (cases) |c| try testing.expectEqual(c.want, TimeoutWriter.earliestNs(c.a, c.b));
+}
+
 test "body_limits over HTTP/1.1: what a route's timeout and rate set on the connection's reader, and the end of its handler takes back" {
     const ms = std.time.ns_per_ms;
     var watch: Watch = .{ .stream = undefined };
@@ -17011,6 +17199,194 @@ test "integration: an upgraded connection has a write stall timeout once its han
         total += n;
     }
     try testing.expect(total < 512 * 64 * 1024);
+}
+
+/// A handler that upgrades, sets one of the two read clocks and reads an octet
+/// at a time until a read fails.
+const UpRead = struct {
+    idle_ms: u32 = 0,
+    deadline_ms: u32 = 0,
+    /// Set the deadline, then take it away again before the first read.
+    deadline_off: bool = false,
+    octets: std.atomic.Value(u32) = .init(0),
+    /// `nowNs` when the read failed; 0 until then.
+    ended_ns: std.atomic.Value(u64) = .init(0),
+    /// The deadline that was set is `deadline_ms` from a moment inside the call.
+    deadline_exact: std.atomic.Value(bool) = .init(false),
+    /// Of `run`: the client was so late with an octet that the idle bound may
+    /// have passed meanwhile, and the run says nothing about its renewal.
+    late: bool = false,
+    /// What `on_error` heard: `.timed_out` with `error.ReadTimeout`, and
+    /// anything else.
+    read_timeouts: std.atomic.Value(u32) = .init(0),
+    other_errors: std.atomic.Value(u32) = .init(0),
+    /// The connection's summary says `.timed_out` in the phase `.idle`.
+    summed_idle: std.atomic.Value(bool) = .init(false),
+
+    fn heard(ctx: ?*anyopaque, kind: ErrorKind, err: ?anyerror, _: u16, _: ?net.IpAddress) void {
+        const state: *UpRead = @ptrCast(@alignCast(ctx.?));
+        const read = kind == .timed_out and err != null and err.? == error.ReadTimeout;
+        _ = (if (read) &state.read_timeouts else &state.other_errors).fetchAdd(1, .release);
+    }
+
+    fn closed(ctx: ?*anyopaque, summary: ConnSummary) void {
+        const state: *UpRead = @ptrCast(@alignCast(ctx.?));
+        const phase = summary.timeout_phase orelse return;
+        if (summary.end == .timed_out and phase == .idle) state.summed_idle.store(true, .release);
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const state: *UpRead = @ptrCast(@alignCast(req.context.?));
+        const io = req.control.?.server.io;
+        defer state.ended_ns.store(nowNs(io), .release);
+        try rw.upgrade("foo");
+        const conn = req.upgraded(rw) orelse return error.UpgradeLost;
+        try conn.writer.flush();
+        if (state.idle_ms != 0) conn.setReadTimeout(state.idle_ms);
+        if (state.deadline_ms != 0) {
+            const before = nowNs(io);
+            conn.setReadDeadline(state.deadline_ms);
+            const set = req.control.?.tr.?.deadline_ns;
+            const span = @as(u64, state.deadline_ms) * std.time.ns_per_ms;
+            state.deadline_exact.store(set >= before + span and set <= nowNs(io) + span, .release);
+        }
+        if (state.deadline_off) conn.setReadDeadline(0);
+        while (true) {
+            _ = conn.reader.takeByte() catch return;
+            _ = state.octets.fetchAdd(1, .monotonic);
+        }
+    }
+
+    /// Upgrades over a new connection, sends `octets` octets `gap_ms` apart
+    /// and then nothing. Returns how long after the last octet (the request
+    /// when there was none) the handler's read failed, in ms, or null when it
+    /// had not failed `wait_ms` after it.
+    fn run(state: *UpRead, octets: u32, gap_ms: u32, wait_ms: u32) !?u64 {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        // The server's own bounds are far away: what ends the read is the handler's.
+        var server = init(io, testing.allocator, .{
+            .handler = UpRead.handler,
+            .context = state,
+            .read_timeout_ms = 20_000,
+            .request_timeout_ms = 20_000,
+            .write_timeout_ms = 20_000,
+            .on_error = UpRead.heard,
+            .on_error_ctx = state,
+            .on_conn_closed = UpRead.closed,
+            .on_conn_closed_ctx = state,
+        });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [512]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        // Each time is taken before the octets go out, so what is measured is
+        // never shorter than what the server's clock saw, however late this
+        // thread runs.
+        var last_ns = nowNs(io);
+        try sw.interface.writeAll("GET /u HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
+        try sw.interface.flush();
+        _ = try sr.interface.takeDelimiterInclusive('\n'); // the 101 is out
+        for (0..octets) |_| {
+            try sleepMs(io, gap_ms);
+            const now = nowNs(io);
+            // Two thirds of the bound between two octets (the first: since
+            // before the request) is a machine too busy for this measure.
+            if (state.idle_ms != 0 and (now - last_ns) / std.time.ns_per_ms >= state.idle_ms * 2 / 3) state.late = true;
+            last_ns = now;
+            sw.interface.writeAll("x") catch break;
+            sw.interface.flush() catch break;
+        }
+        var waited_ms: u32 = 0;
+        while (state.ended_ns.load(.acquire) == 0) : (waited_ms += 5) {
+            if (waited_ms > wait_ms) return null;
+            try sleepMs(io, 5);
+        }
+        if (!state.late) try testing.expectEqual(octets, state.octets.load(.acquire));
+        return (state.ended_ns.load(.acquire) -| last_ns) / std.time.ns_per_ms;
+    }
+};
+
+test "integration: an upgraded connection has an idle bound once its handler sets one, and every octet renews it" {
+    // Five octets 120 ms apart: 600 ms of a connection whose bound is 300 ms.
+    // It ends 300 ms after the last of them (the reaper's tick is 100 ms here).
+    var state: UpRead = .{ .idle_ms = 300 };
+    const after_ms = (try state.run(5, 120, 10_000)) orelse return error.ReadNeverGivenUp;
+    // What ended it is told as a read that timed out on a connection with no
+    // request in hand: not as a request's body, which is long over.
+    try testing.expectEqual(@as(u32, 1), state.read_timeouts.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), state.other_errors.load(.acquire));
+    try testing.expect(state.summed_idle.load(.acquire));
+    if (state.late) return;
+    try testing.expect(after_ms >= 250);
+}
+
+test "integration: an upgraded connection's read deadline ends it whatever the client sends, and 0 takes it away" {
+    // Octets 60 ms apart would renew any idle bound; the deadline of 300 ms
+    // from the upgrade is not renewed. The client's sixth octet or so is
+    // never read, so the count is not looked at here.
+    {
+        var state: UpRead = .{ .deadline_ms = 300 };
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var server = init(io, testing.allocator, .{ .handler = UpRead.handler, .context = &state, .read_timeout_ms = 20_000, .request_timeout_ms = 20_000, .write_timeout_ms = 20_000 });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [512]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        // Taken before the request goes out: the deadline was set later.
+        const from_ns = nowNs(io);
+        try sw.interface.writeAll("GET /u HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
+        try sw.interface.flush();
+        _ = try sr.interface.takeDelimiterInclusive('\n');
+        var sent: u32 = 0;
+        while (state.ended_ns.load(.acquire) == 0) : (sent += 1) {
+            if (sent > 100) return error.ReadNeverGivenUp; // 6 s
+            sw.interface.writeAll("x") catch break;
+            sw.interface.flush() catch break;
+            try sleepMs(io, 60);
+        }
+        var waited_ms: u32 = 0;
+        while (state.ended_ns.load(.acquire) == 0) : (waited_ms += 5) {
+            if (waited_ms > 5_000) return error.ReadNeverGivenUp;
+            try sleepMs(io, 5);
+        }
+        const after_ms = (state.ended_ns.load(.acquire) -| from_ns) / std.time.ns_per_ms;
+        try testing.expect(after_ms >= 250);
+        // The deadline is 300 ms from the call, to the nanosecond of a moment
+        // inside it: no elapsed time is asked to have stayed short.
+        try testing.expect(state.deadline_exact.load(.acquire));
+    }
+    // Set and taken away again: nothing ends the read of a silent client.
+    {
+        var state: UpRead = .{ .deadline_ms = 100, .deadline_off = true };
+        try testing.expectEqual(@as(?u64, null), try state.run(1, 50, 600));
+        try testing.expectEqual(@as(u32, 0), state.read_timeouts.load(.acquire));
+        try testing.expect(!state.summed_idle.load(.acquire));
+    }
+    // And no clock at all is how an upgraded connection begins.
+    {
+        var state: UpRead = .{};
+        try testing.expectEqual(@as(?u64, null), try state.run(1, 50, 600));
+    }
 }
 
 // ── a response that lost something, and what it keeps (mutation 2026-12-28) ──

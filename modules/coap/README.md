@@ -204,7 +204,9 @@ server pushes a notification on each change (C7):
   is the caller's seam.
 - **`coap.echo`** — RFC 9175 server logic: `EchoVerifier` / `challenge` (the Echo
   freshness challenge, stateless) and `RequestTagTracker` (block-wise request
-  operations told apart by Request-Tag).
+  operations told apart by Request-Tag; `onBlock` takes the caller's clock and
+  an operation without a block for `lifetime_ms`, 247 s by default, is
+  forgotten).
 - **`coap.multicast`** — RFC 7252 §8: Non-confirmable requests, Leisure and the
   random answer delay, error suppression, the "All CoAP Nodes" addresses.
 

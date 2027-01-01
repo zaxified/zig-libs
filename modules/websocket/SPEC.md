@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — RFC 6455 §8.1 makes invalid UTF-8 in a text message fail the connection (1007); coder/websocket v1.8.15 and gorilla/websocket v1.5.3 echo it back, whole or split across fragments, this module closes 1007 (rows `raw-utf8-*` of `zig build interop-websocket`) (measured 2026-10-26) · correctness — RFC 6455 §5.2 "the minimal number of bytes MUST be used to encode the length": both read a 16-bit or 64-bit length of 5, this module closes 1002 (rows `raw-length-nonminimal-*`) (measured 2026-10-26) · correctness — the opening handshake per RFC 6455 §4.1/§11.3.1/§11.3.5: both upgrade a request with two `Sec-WebSocket-Version` lines, gorilla also one with two `Sec-WebSocket-Key` lines and an HTTP/1.0 request; this module answers 400 (rows `raw-hs-duplicate-*`, `raw-hs-http-1.0`) (measured 2026-10-26) · correctness — RFC 7692 §6.1 and RFC 6455 §5.5.1: gorilla ignores RSV1 on a continuation or a ping and reads a 1-byte close body as a close without a code, coder accepts a close reason that is not UTF-8; this module fails each (rows `raw-deflate-rsv1-on-*`, `raw-close-1-byte-body`, `raw-close-reason-invalid-utf8`) (measured 2026-10-26)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-26 (547/598, 51 eq) · src ac5034882e1aac0a
+**Audit:** review 2026-11-07 · mutation 2027-01-01 (566/617, 51 eq) · src f80d9b35d18304bb
 
 
 **Hardening:** fuzz 2026-10-26 (200,000 runs per harness clean, WEBSOCKET_FUZZ, ReleaseSafe; new `conn-direct`: random frame streams through `Conn` with a 140-byte and a 4 KiB reader buffer must agree -- its first seeds found the size/UTF-8 check order depending on the chop, fixed; the deflate harnesses `extensions`, `inflate`, `deflate-connection` since 2026-10-11) · ct n/a — framing; mask key not secret (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: no peer-reachable panic; four caller-contract `assert`s made checked panics (errors since 2026-11-07: `Conn.InitError`, `Conn.WriteMessageError`, `enableDeflate`/`inflate` `BufferTooSmall`), `receiveFrame` of an RSV1 frame without deflate an error, u32 frame counters saturating)
@@ -203,6 +203,27 @@ What bounds a tunnel, how a quiet one is told from a dead one and what a proxy d
 `http` SPEC ("Extended CONNECT for WebSockets") and `http3` SPEC ("WebSockets"). Of `Conn`'s one limit at the reader's buffer
 (next paragraph) this is what is left there: a stream's reader has 16 KiB, so a longer compressed frame needs a
 buffered reader of the caller's in between.
+
+**The clocks of an accepted WebSocket over HTTP/1.1.** After the 101 `http` takes every clock of the request off,
+and `Conn` has none (it does no I/O of its own). `accept` therefore sets the WebSocket's own from
+`ServerAcceptOptions`, on by default:
+
+| Clock | Default | What ends | Where |
+|---|---|---|---|
+| `idle_timeout_ms` | 120 s (uWebSockets' `idleTimeout`; proxies in front cut at 60 to 100 s) | a client that sends nothing at all: the read fails, `error.ReadFailed`. Every octet renews it, a pong too | `http.Server.Upgraded.setReadTimeout` |
+| `write_timeout_ms` | 10 s (`http`'s own) | a client that takes nothing of a write, a message or the pong `readMessage` owes: `error.WriteFailed` | `Upgraded.setWriteTimeout` |
+| `close_timeout_ms` | 5 s | a client that does not answer a close begun with `Accepted.close` in time, whatever it sends meanwhile (pings, a message it never ends): `error.ReadFailed` | `Upgraded.setReadDeadline` |
+
+Beside the clocks `Conn` counts: after its own close went out it takes `Options.max_octets_after_close` more octets
+of frames (64 MiB) and then fails with `error.TooManyFramesAfterClose`, on every transport and in both roles. It counts
+octets and not frames because what was on its way when the close left is still to be read, and on a fast stream of
+small messages that is megabytes in any number of frames: a count of frames small enough to mean something ended the
+honest close of such a stream with an error (review 2027-01-01). 0 turns a clock off. The three clocks need a server
+that runs one (any `*_timeout_ms` of `http.Server.Options` set, as by default) and are the handler's for as long as it
+does not call `req.upgraded(rw)` again, which takes them off as the first call took the request's. `Accepted.close` is
+for the task that reads: a read another task stands in keeps the deadline it began with.
+What these do not do is under Backlog: there is no ping schedule, no clock for one message, and over HTTP/2 and
+HTTP/3 the three options do nothing (the stream lives by its connection's clocks; `http` and `http3` SPEC).
 
 **Direct payload.** An uncompressed text/binary/continuation frame the reader's
 buffer cannot hold from where it starts is read without buffering the whole frame: its header is
@@ -399,6 +420,11 @@ every frame byte) — no panics on malformed input anywhere; every rejection is 
   our Close in `conn.zig`): 36 mutants, 35 killed after new tests, 1 equivalent (the `:protocol` name check in
   `accept`: `http.Server` and `http3.Server` answer any other name 501 before the handler). Mutants were built
   in Debug.
+- **Delta mutation 2027-01-01** (the octets counted after our close in `conn.zig`, `readMessage` and `readDirect`;
+  the clocks `accept` sets and `Accepted.close` in `over_http.zig`): 19 mutants, ReleaseSafe, schemata: 19 killed
+  (7 of them by hanging: a clock that is not set leaves the test's read or write standing), 0 open. Two survived
+  first and got an assertion each: the error that stays (the frame over the budget is counted once) and a frame
+  read straight into the message buffer before our close (it counts nothing).
 - **Source re-pin 2027-01-01 (no run, `28580f661dd17de8` → `ac5034882e1aac0a`):** tests only: the HTTP/3 server of
   `over_http_test.zig` sets `handlers.per_address = 0`, since all its clients are the loopback address and
   `http3` now gives one address a share of the handler threads by default.
@@ -421,14 +447,19 @@ The bench binary installs `fastmem`'s `memset` and `memcpy`, as this collection'
 
 ## Backlog / deferred
 
-- **An accepted WebSocket over HTTP/1.1 has no time bound of any kind** (2026-12-31, exposure audit; read from the
-  code, not run). After the 101 `http` lifts every deadline and says the new protocol owns its liveness; `Conn`
-  owns none: no idle time, no write time (a pong to a peer that never reads blocks for ever), no time for the close
-  handshake (a first fragment that is never finished, or our Close answered with pings only, keeps
-  `readMessage` going; `max_frames_after_close` counts only after the PEER's close), no ping schedule. A handler
-  can set `req.setReadDeadline` / `setWriteDeadline` after `accept`; nothing documents that, and it was not
-  tried. Wanted: an idle and a close deadline in `Accepted` / `Conn`, on by default, or at the least the sentence
-  and the recipe in README. Size: S to M.
+- **What the clocks of an accepted WebSocket leave open** (2027-01-01; the idle, write and close clocks of the
+  exposure audit of 2026-12-31 are in, "The clocks of an accepted WebSocket" above). (1) No ping schedule: nothing
+  pings a quiet client, so one that is alive and silent for `idle_timeout_ms` is cut unless the handler raises the
+  option or pings it from a second task (which a handler with one task does not have, and which has to serialize
+  its writes against `readMessage`'s own). A schedule needs a second task or a read that gives up and can
+  go on; `http`'s reaper can only end the connection. (1a) `Accepted.close` from a task other than the reading one
+  does not bound the read in progress: the watch took its deadline when that read began. (2) No clock for one message: a client that sends a message
+  an octet at a time, each within the idle time, is read for as long as it likes until a close begins (the
+  message's size is bounded, its time is not). `Upgraded.setReadDeadline` is there for a handler that knows how long
+  a message may take; `Conn` cannot set it, it has no clock. (3) `Conn.close` without `Accepted.close` (a handler
+  that calls it directly, the automatic close after a protocol error, the client side) has the count and the idle
+  time only. (4) Over HTTP/2 and HTTP/3 none of the three options applies; not tried what a silent client of such a
+  stream costs there beyond what `http` and `http3` say of their connections. Size: M for (1), S each for the rest.
 - *BOUNCED (waits-external):* **`Conn` reads sized to the frame** — `Conn` over a `std.Io.Reader` fills its buffer greedily, so a large frame straddling
   the buffer's end is copied twice (slower than the accumulator path on 64 KiB frames). fastwebsockets reserves
   `payload + 14` bytes and reads one frame. Doing that here needs a read of an exact length into the reader's buffer,
