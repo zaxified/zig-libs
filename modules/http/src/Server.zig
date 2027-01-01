@@ -4012,8 +4012,12 @@ pub const Request = struct {
     /// may already hold bytes the client sent behind its request; write to
     /// `writer` and flush it. The connection's HTTP timeouts (per-read and
     /// per-write stalls, the request, phase and response deadlines) are
-    /// lifted: the new protocol owns its liveness (a WebSocket ping, an
-    /// idle bound of the handler's own). The serving loop closes the
+    /// lifted: the new protocol owns its liveness, and until the handler says
+    /// otherwise a client that is silent, or reads nothing, holds the
+    /// connection and its task for as long as it likes. The handler's three
+    /// clocks are `Upgraded.setReadTimeout` (the idle bound),
+    /// `Upgraded.setReadDeadline` (the end of an exchange, a closing
+    /// handshake) and `Upgraded.setWriteTimeout`. The serving loop closes the
     /// connection when the handler returns. After an extended CONNECT it is the
     /// stream: only it ends with the handler, the deadlines of a request never
     /// held for it, and the connection keeps its own. Null before a successful
@@ -4139,6 +4143,40 @@ pub const Upgraded = struct {
         }
         const c = u.control orelse return;
         c.stream.shutdown(c.server.io, .both) catch {};
+    }
+
+    /// From now on a read that gets nothing from the client for `ms` fails
+    /// (`error.ReadFailed`), and the socket is shut down with it: the idle
+    /// bound of the new protocol. Every octet renews it, so a protocol with
+    /// pings keeps a quiet client by asking it (its answer is what is read),
+    /// and a client that sends an octet at a time is not bounded by this but
+    /// by `setReadDeadline`. 0 is how an upgraded connection begins: a read
+    /// waits for as long as the client is silent. Not while another task
+    /// reads.
+    ///
+    /// Does nothing after an extended CONNECT (the connection asks a quiet
+    /// peer by itself while such streams are open), when served socket-free,
+    /// and on a server whose options name no timeout at all (it runs no
+    /// clock).
+    pub fn setReadTimeout(u: Upgraded, ms: u32) void {
+        if (u.sink != null) return;
+        const c = u.control orelse return;
+        if (c.tr) |t| t.timeout_ms = ms;
+    }
+
+    /// Every read that would wait fails (`error.ReadFailed`) once `ms` from
+    /// now have passed, whatever the client sent in between: the time an
+    /// exchange may take as a whole, the closing handshake of a WebSocket
+    /// above all. 0 takes the deadline away, which is how an upgraded
+    /// connection begins. Not while another task reads.
+    ///
+    /// Does nothing where `setReadTimeout` does nothing.
+    pub fn setReadDeadline(u: Upgraded, ms: u32) void {
+        if (u.sink != null) return;
+        const c = u.control orelse return;
+        const t = c.tr orelse return;
+        if (t.watch == null) return;
+        t.deadline_ns = t.afterMs(ms);
     }
 
     /// From now on a write of which the client takes nothing for `ms` fails
@@ -17011,6 +17049,142 @@ test "integration: an upgraded connection has a write stall timeout once its han
         total += n;
     }
     try testing.expect(total < 512 * 64 * 1024);
+}
+
+/// A handler that upgrades, sets one of the two read clocks and reads an octet
+/// at a time until a read fails.
+const UpRead = struct {
+    idle_ms: u32 = 0,
+    deadline_ms: u32 = 0,
+    /// Set the deadline, then take it away again before the first read.
+    deadline_off: bool = false,
+    octets: std.atomic.Value(u32) = .init(0),
+    /// `nowNs` when the read failed; 0 until then.
+    ended_ns: std.atomic.Value(u64) = .init(0),
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const state: *UpRead = @ptrCast(@alignCast(req.context.?));
+        defer state.ended_ns.store(nowNs(req.control.?.server.io), .release);
+        try rw.upgrade("foo");
+        const conn = req.upgraded(rw) orelse return error.UpgradeLost;
+        try conn.writer.flush();
+        if (state.idle_ms != 0) conn.setReadTimeout(state.idle_ms);
+        if (state.deadline_ms != 0) conn.setReadDeadline(state.deadline_ms);
+        if (state.deadline_off) conn.setReadDeadline(0);
+        while (true) {
+            _ = conn.reader.takeByte() catch return;
+            _ = state.octets.fetchAdd(1, .monotonic);
+        }
+    }
+
+    /// Upgrades over a new connection, sends `octets` octets `gap_ms` apart
+    /// and then nothing. Returns how long after the last octet (the request
+    /// when there was none) the handler's read failed, in ms, or null when it
+    /// had not failed `wait_ms` after it.
+    fn run(state: *UpRead, octets: u32, gap_ms: u32, wait_ms: u32) !?u64 {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        // The server's own bounds are far away: what ends the read is the handler's.
+        var server = init(io, testing.allocator, .{ .handler = UpRead.handler, .context = state, .read_timeout_ms = 20_000, .request_timeout_ms = 20_000, .write_timeout_ms = 20_000 });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [512]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        // Each time is taken before the octets go out, so what is measured is
+        // never shorter than what the server's clock saw, however late this
+        // thread runs.
+        var last_ns = nowNs(io);
+        try sw.interface.writeAll("GET /u HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
+        try sw.interface.flush();
+        _ = try sr.interface.takeDelimiterInclusive('\n'); // the 101 is out
+        for (0..octets) |_| {
+            try sleepMs(io, gap_ms);
+            last_ns = nowNs(io);
+            try sw.interface.writeAll("x");
+            try sw.interface.flush();
+        }
+        var waited_ms: u32 = 0;
+        while (state.ended_ns.load(.acquire) == 0) : (waited_ms += 5) {
+            if (waited_ms > wait_ms) return null;
+            try sleepMs(io, 5);
+        }
+        try testing.expectEqual(octets, state.octets.load(.acquire));
+        return (state.ended_ns.load(.acquire) -| last_ns) / std.time.ns_per_ms;
+    }
+};
+
+test "integration: an upgraded connection has an idle bound once its handler sets one, and every octet renews it" {
+    // Five octets 120 ms apart: 600 ms of a connection whose bound is 300 ms.
+    // It ends 300 ms after the last of them (the reaper's tick is 100 ms here).
+    var state: UpRead = .{ .idle_ms = 300 };
+    const after_ms = (try state.run(5, 120, 10_000)) orelse return error.ReadNeverGivenUp;
+    try testing.expect(after_ms >= 250);
+    try testing.expect(after_ms < 5_000);
+}
+
+test "integration: an upgraded connection's read deadline ends it whatever the client sends, and 0 takes it away" {
+    // Octets 60 ms apart would renew any idle bound; the deadline of 300 ms
+    // from the upgrade is not renewed. The client's sixth octet or so is
+    // never read, so the count is not looked at here.
+    {
+        var state: UpRead = .{ .deadline_ms = 300 };
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var server = init(io, testing.allocator, .{ .handler = UpRead.handler, .context = &state, .read_timeout_ms = 20_000, .request_timeout_ms = 20_000, .write_timeout_ms = 20_000 });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [512]u8 = undefined;
+        var wbuf: [256]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        // Taken before the request goes out: the deadline was set later.
+        const from_ns = nowNs(io);
+        try sw.interface.writeAll("GET /u HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
+        try sw.interface.flush();
+        _ = try sr.interface.takeDelimiterInclusive('\n');
+        var sent: u32 = 0;
+        while (state.ended_ns.load(.acquire) == 0) : (sent += 1) {
+            if (sent > 100) return error.ReadNeverGivenUp; // 6 s
+            sw.interface.writeAll("x") catch break;
+            sw.interface.flush() catch break;
+            try sleepMs(io, 60);
+        }
+        var waited_ms: u32 = 0;
+        while (state.ended_ns.load(.acquire) == 0) : (waited_ms += 5) {
+            if (waited_ms > 5_000) return error.ReadNeverGivenUp;
+            try sleepMs(io, 5);
+        }
+        const after_ms = (state.ended_ns.load(.acquire) -| from_ns) / std.time.ns_per_ms;
+        try testing.expect(after_ms >= 250);
+        try testing.expect(after_ms < 5_000);
+        try testing.expect(state.octets.load(.acquire) >= 1);
+    }
+    // Set and taken away again: nothing ends the read of a silent client.
+    {
+        var state: UpRead = .{ .deadline_ms = 100, .deadline_off = true };
+        try testing.expectEqual(@as(?u64, null), try state.run(1, 50, 600));
+    }
+    // And no clock at all is how an upgraded connection begins.
+    {
+        var state: UpRead = .{};
+        try testing.expectEqual(@as(?u64, null), try state.run(1, 50, 600));
+    }
 }
 
 // ── a response that lost something, and what it keeps (mutation 2026-12-28) ──

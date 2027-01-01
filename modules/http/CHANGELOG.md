@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NEW API:** `Server.Upgraded.setReadTimeout(ms)` and `setReadDeadline(ms)`, the read side of
+  `setWriteTimeout`. An upgraded connection begins with no clock at all; the first makes a read fail when the client
+  sent nothing for `ms` (every octet renews it: the idle bound of the new protocol), the second makes every read
+  fail once `ms` from the call have passed, whatever the client sent (the end of an exchange, a closing handshake).
+  `error.ReadFailed`, and the socket is shut down with it. Both do nothing after an extended CONNECT, socket-free,
+  and on a server that runs no clock. `websocket.accept` sets them by default from now on.
 - **2027-01-01** — **TESTS:** `http2: a proxied upload that is answered while a write of it stands still leaves the
   shared connection to the others` hung the test binary in a tenth of its runs on a busy machine (32 copies side by
   side on two processors; found by running the whole suite as six copies there). The test's backend

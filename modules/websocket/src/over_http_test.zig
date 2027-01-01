@@ -39,6 +39,9 @@ const Rig = struct {
     go: std.Io.Event,
     taken: std.atomic.Value(usize),
     broken: std.atomic.Value(usize),
+    /// How `clockHandler` ended, and when (`nowNs`).
+    ended: std.atomic.Value(Ended),
+    ended_ns: std.atomic.Value(u64),
 
     const Options = struct {
         handler: http.Server.Handler = echoHandler,
@@ -57,6 +60,8 @@ const Rig = struct {
         rig.go = .unset;
         rig.taken = .init(0);
         rig.broken = .init(0);
+        rig.ended = .init(.not_yet);
+        rig.ended_ns = .init(0);
         rig.threaded = .init(gpa, .{});
         errdefer rig.threaded.deinit();
         const io = rig.threaded.io();
@@ -836,4 +841,185 @@ test "the program of the README: one handler and one pool behind both servers, a
         while (c.readMessage()) |_| {} else |err| if (err != error.Closed) return err;
         try testing.expect(ws.finish(10_000));
     }
+}
+
+// ── the clocks of an accepted WebSocket ─────────────────────────────────────
+
+const Ended = enum(u8) { not_yet, read_failed, write_failed, closed, other };
+
+fn nowNs(io: std.Io) u64 {
+    return @intCast(@max(0, std.Io.Timestamp.now(io, .awake).nanoseconds));
+}
+
+/// Accepts with the clocks its path names, then echoes until a read or a write
+/// fails, and says in `Rig.ended` which.
+fn clockHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    const rig: *Rig = @ptrCast(@alignCast(req.context.?));
+    const path = req.path;
+    if (!std.mem.startsWith(u8, path, "/clock")) return rw.writeAll("plain");
+    var options: handshake.ServerAcceptOptions = .{};
+    if (std.mem.eql(u8, path, "/clock/idle")) options.idle_timeout_ms = 400;
+    if (std.mem.eql(u8, path, "/clock/write")) options.write_timeout_ms = 200;
+    if (std.mem.eql(u8, path, "/clock/close")) options.close_timeout_ms = 300;
+    if (std.mem.eql(u8, path, "/clock/close-without")) options.close_timeout_ms = 0;
+    const ws = over_http.accept(req, rw, options) catch return rw.writeError(400, "not a WebSocket");
+    var message: [256]u8 = undefined;
+    var c = try conn.Conn.init(.server, ws.reader(), ws.writer(), &message, .{});
+    var how: Ended = .other;
+    defer {
+        rig.ended_ns.store(nowNs(rig.threaded.io()), .release);
+        rig.ended.store(how, .release);
+    }
+    if (std.mem.eql(u8, path, "/clock/write")) {
+        // More than the socket buffers of a loopback connection take.
+        const chunk: [64 * 1024]u8 = @splat('w');
+        for (0..4096) |_| c.writeMessage(.binary, &chunk) catch {
+            how = .write_failed;
+            return;
+        };
+        return;
+    }
+    if (std.mem.startsWith(u8, path, "/clock/close")) try ws.close(&c, 1000, "");
+    while (true) {
+        const m = c.readMessage() catch |err| {
+            how = switch (err) {
+                error.ReadFailed => .read_failed,
+                error.Closed => .closed,
+                else => .other,
+            };
+            return;
+        };
+        c.writeMessage(m.opcode, m.payload) catch {
+            how = .write_failed;
+            return;
+        };
+    }
+}
+
+/// How the handler ended, or null when it had not `within_ms` from now.
+fn awaitEnded(rig: *Rig, within_ms: u32) !?Ended {
+    var waited_ms: u32 = 0;
+    while (true) : (waited_ms += 5) {
+        const how = rig.ended.load(.acquire);
+        if (how != .not_yet) return how;
+        if (waited_ms >= within_ms) return null;
+        try rig.threaded.io().sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
+fn overHttp1(o: Rig.Options, case: *const fn (rig: *Rig) anyerror!void) !void {
+    for ([_]Transport{ .h1, .h1_tls }) |transport| {
+        const rig = try testing.allocator.create(Rig);
+        defer testing.allocator.destroy(rig);
+        rig.start(transport, o) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
+        defer rig.stop();
+        case(rig) catch |err| {
+            std.debug.print("over {t}: {t}\n", .{ transport, err });
+            return err;
+        };
+    }
+}
+
+test "clocks: the defaults of accept are two minutes of silence, ten seconds of a write that stands, five seconds to close" {
+    const o: handshake.ServerAcceptOptions = .{};
+    try testing.expectEqual(@as(u32, 120_000), o.idle_timeout_ms);
+    try testing.expectEqual(@as(u32, 10_000), o.write_timeout_ms);
+    try testing.expectEqual(@as(u32, 5_000), o.close_timeout_ms);
+}
+
+test "clocks: over HTTP/1.1 a client that sends nothing for idle_timeout_ms is ended and a ping renews it; over HTTP/2 and HTTP/3 the stream keeps its connection's" {
+    try overEvery(.{ .handler = clockHandler }, struct {
+        fn case(rig: *Rig) anyerror!void {
+            const io = rig.threaded.io();
+            var caller: Caller = undefined;
+            try caller.open(rig, "/clock/idle", .{});
+            defer caller.deinit();
+            // 640 ms of a connection whose idle time is 400 ms, with a ping
+            // every 80 ms. (A machine so busy that two pings are 300 ms apart
+            // proves nothing about the renewal, and is not asked to.)
+            var last_ns = nowNs(io);
+            var widest_ns: u64 = 0;
+            for (0..8) |_| {
+                try io.sleep(.fromMilliseconds(80), .awake);
+                const now = nowNs(io);
+                widest_ns = @max(widest_ns, now - last_ns);
+                last_ns = now;
+                caller.c.ping("") catch break;
+            }
+            const renewed = widest_ns < 300 * std.time.ns_per_ms;
+            if (renewed) try testing.expectEqual(Ended.not_yet, rig.ended.load(.acquire));
+            switch (rig.transport) {
+                .h1, .h1_tls => {
+                    const how = (try awaitEnded(rig, 10_000)) orelse return error.NeverEnded;
+                    try testing.expectEqual(Ended.read_failed, how);
+                    // `last_ns` was taken before the last ping went out.
+                    if (renewed) try testing.expect((rig.ended_ns.load(.acquire) -| last_ns) / std.time.ns_per_ms >= 350);
+                },
+                .h2, .h3 => {
+                    try io.sleep(.fromMilliseconds(900), .awake);
+                    try testing.expectEqual(Ended.not_yet, rig.ended.load(.acquire));
+                    try caller.echo(.text, "still here");
+                },
+            }
+        }
+    }.case);
+}
+
+test "clocks: over HTTP/1.1 a client that takes nothing of a write for write_timeout_ms is ended" {
+    try overHttp1(.{ .handler = clockHandler }, struct {
+        fn case(rig: *Rig) anyerror!void {
+            var caller: Caller = undefined;
+            try caller.open(rig, "/clock/write", .{});
+            defer caller.deinit();
+            // Nothing is read here: the handler's write stands, and is given up.
+            const how = (try awaitEnded(rig, 20_000)) orelse return error.NeverEnded;
+            try testing.expectEqual(Ended.write_failed, how);
+        }
+    }.case);
+}
+
+test "clocks: Accepted.close gives a client close_timeout_ms for all it still sends, pings included" {
+    try overHttp1(.{ .handler = clockHandler }, struct {
+        fn case(rig: *Rig) anyerror!void {
+            const io = rig.threaded.io();
+            // Taken before the handshake: the close, and its clock, come later.
+            const from_ns = nowNs(io);
+            var caller: Caller = undefined;
+            try caller.open(rig, "/clock/close", .{});
+            defer caller.deinit();
+            // The server's close is never read, so never answered: a ping
+            // every 50 ms instead, which renews every idle time there is.
+            for (0..200) |_| {
+                if (rig.ended.load(.acquire) != .not_yet) break;
+                caller.c.ping("") catch break;
+                try io.sleep(.fromMilliseconds(50), .awake);
+            }
+            const how = (try awaitEnded(rig, 10_000)) orelse return error.NeverEnded;
+            try testing.expectEqual(Ended.read_failed, how);
+            try testing.expect((rig.ended_ns.load(.acquire) -| from_ns) / std.time.ns_per_ms >= 250);
+        }
+    }.case);
+}
+
+test "clocks: with close_timeout_ms 0 the close has no clock, and the client's answer ends it in order" {
+    try overHttp1(.{ .handler = clockHandler }, struct {
+        fn case(rig: *Rig) anyerror!void {
+            const io = rig.threaded.io();
+            var caller: Caller = undefined;
+            try caller.open(rig, "/clock/close-without", .{});
+            defer caller.deinit();
+            for (0..14) |_| {
+                try caller.c.ping("");
+                try io.sleep(.fromMilliseconds(50), .awake);
+            }
+            try testing.expectEqual(Ended.not_yet, rig.ended.load(.acquire));
+            // Now the server's close is read, and answered by the `Conn`.
+            try testing.expectError(error.Closed, caller.c.readMessage());
+            const how = (try awaitEnded(rig, 10_000)) orelse return error.NeverEnded;
+            try testing.expectEqual(Ended.closed, how);
+        }
+    }.case);
 }

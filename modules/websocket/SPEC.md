@@ -204,6 +204,21 @@ What bounds a tunnel, how a quiet one is told from a dead one and what a proxy d
 (next paragraph) this is what is left there: a stream's reader has 16 KiB, so a longer compressed frame needs a
 buffered reader of the caller's in between.
 
+**The clocks of an accepted WebSocket over HTTP/1.1.** After the 101 `http` takes every clock of the request off,
+and `Conn` has none (it does no I/O of its own). `accept` therefore sets the WebSocket's own from
+`ServerAcceptOptions`, on by default:
+
+| Clock | Default | What ends | Where |
+|---|---|---|---|
+| `idle_timeout_ms` | 120 s (uWebSockets' `idleTimeout`; proxies in front cut at 60 to 100 s) | a client that sends nothing at all: the read fails, `error.ReadFailed`. Every octet renews it, a pong too | `http.Server.Upgraded.setReadTimeout` |
+| `write_timeout_ms` | 10 s (`http`'s own) | a client that takes nothing of a write, a message or the pong `readMessage` owes: `error.WriteFailed` | `Upgraded.setWriteTimeout` |
+| `close_timeout_ms` | 5 s | a client that does not answer a close begun with `Accepted.close` in time, whatever it sends meanwhile (pings, a message it never ends): `error.ReadFailed` | `Upgraded.setReadDeadline` |
+
+Beside the clocks `Conn` counts: after its own close went out it takes `Options.max_frames_after_close` more frames
+(4096) and then fails with `error.TooManyFramesAfterClose`, on every transport and in both roles. 0 turns a clock off.
+What these do not do is under Backlog: there is no ping schedule, no clock for one message, and over HTTP/2 and
+HTTP/3 the three options do nothing (the stream lives by its connection's clocks; `http` and `http3` SPEC).
+
 **Direct payload.** An uncompressed text/binary/continuation frame the reader's
 buffer cannot hold from where it starts is read without buffering the whole frame: its header is
 checked (`frame.parseHeaderWith`, every check `parseFrame` makes), `Connection.directPayload`
@@ -421,14 +436,17 @@ The bench binary installs `fastmem`'s `memset` and `memcpy`, as this collection'
 
 ## Backlog / deferred
 
-- **An accepted WebSocket over HTTP/1.1 has no time bound of any kind** (2026-12-31, exposure audit; read from the
-  code, not run). After the 101 `http` lifts every deadline and says the new protocol owns its liveness; `Conn`
-  owns none: no idle time, no write time (a pong to a peer that never reads blocks for ever), no time for the close
-  handshake (a first fragment that is never finished, or our Close answered with pings only, keeps
-  `readMessage` going; `max_frames_after_close` counts only after the PEER's close), no ping schedule. A handler
-  can set `req.setReadDeadline` / `setWriteDeadline` after `accept`; nothing documents that, and it was not
-  tried. Wanted: an idle and a close deadline in `Accepted` / `Conn`, on by default, or at the least the sentence
-  and the recipe in README. Size: S to M.
+- **What the clocks of an accepted WebSocket leave open** (2027-01-01; the idle, write and close clocks of the
+  exposure audit of 2026-12-31 are in, "The clocks of an accepted WebSocket" above). (1) No ping schedule: nothing
+  pings a quiet client, so one that is alive and silent for `idle_timeout_ms` is cut unless the handler pings it
+  from the task that writes, or raises the option. A schedule needs a second task or a read that gives up and can
+  go on; `http`'s reaper can only end the connection. (2) No clock for one message: a client that sends a message
+  an octet at a time, each within the idle time, is read for as long as it likes until a close begins (the
+  message's size is bounded, its time is not). `Upgraded.setReadDeadline` is there for a handler that knows how long
+  a message may take; `Conn` cannot set it, it has no clock. (3) `Conn.close` without `Accepted.close` (a handler
+  that calls it directly, the automatic close after a protocol error, the client side) has the count and the idle
+  time only. (4) Over HTTP/2 and HTTP/3 none of the three options applies; not tried what a silent client of such a
+  stream costs there beyond what `http` and `http3` say of their connections. Size: M for (1), S each for the rest.
 - *BOUNCED (waits-external):* **`Conn` reads sized to the frame** — `Conn` over a `std.Io.Reader` fills its buffer greedily, so a large frame straddling
   the buffer's end is copied twice (slower than the accumulator path on 64 KiB frames). fastwebsockets reserves
   `payload + 14` bytes and reads one frame. Doing that here needs a read of an exact length into the reader's buffer,
