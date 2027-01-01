@@ -1164,8 +1164,8 @@ pub const Transport = struct {
     /// canceled. Start it with `io.concurrent` once `Events.attach` ran, and
     /// cancel it before the server's `Events` goes away. Needs `listens`, or
     /// there is no stream to serve, and a real `lock`: this is a second thread
-    /// on `mcp.Server`, and the default `Lock.none` lets it race the requests
-    /// even of a server that has one thread.
+    /// on `mcp.Server`, and `Lock.none` lets it race the requests even of a
+    /// server that has one thread.
     pub fn runEvents(t: *const Transport, io: std.Io) std.Io.Cancelable!void {
         const events = t.server.events orelse return;
         while (true) {

@@ -41,7 +41,7 @@ const Play = struct {
     /// then gives as it likes.
     start: std.ArrayList(u8) = .empty,
     events: std.ArrayList(h2.Event) = .empty,
-    seen: [32]Seen = @splat(.{}),
+    seen: [64]Seen = @splat(.{}),
     goaway: ?h2.ErrorCode = null,
     from_server: Writer.Allocating,
     taken: usize = 0,
@@ -1184,11 +1184,12 @@ test "max_streams_per_connection: with a handler at work the cap is said at once
                     try testing.expectEqual(@as(u16, 200), p.on(3).status);
                     try testing.expectEqual(@as(u16, 200), p.on(5).status);
                     try testing.expectEqual(@as(u16, 0), p.on(1).status);
-                    // As many more as it may have open at once.
-                    for (0..4) |_| _ = try p.open("GET", "/first", true);
+                    // Ten times as many more as it may have open at once.
+                    for (0..40) |_| _ = try p.open("GET", "/first", true);
                 },
                 3 => {
-                    for ([_]u31{ 7, 9, 11, 13 }) |id| {
+                    for (0..40) |i| {
+                        const id: u31 = @intCast(7 + 2 * i);
                         try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(id).reset);
                         try testing.expectEqual(@as(u16, 0), p.on(id).status);
                     }
@@ -1220,10 +1221,42 @@ test "max_streams_per_connection: with a handler at work the cap is said at once
             },
             .goes_on => {
                 try testing.expectEqual(@as(?h2.ErrorCode, .enhance_your_calm), p.goaway);
-                try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(15).reset);
+                try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(87).reset);
             },
         }
     }
+}
+
+test "max_streams_per_connection without a dispatcher: a peer that always has the next request ready while a handler waits for its credit does not put the cap off" {
+    const T = struct {
+        fn script(p: *Play) !void {
+            // Every response waits for credit, and the octets that bring it
+            // bring the next request too: a handler reads the connection
+            // itself, so there is never a moment without a request to serve.
+            switch (p.step) {
+                0 => _ = try p.open("GET", "/first", true),
+                1...3 => {
+                    // The third stream is the cap, and its handler is at work.
+                    try testing.expectEqual(@as(?h2.ErrorCode, if (p.step == 3) .no_error else null), p.goaway);
+                    const before: u31 = @intCast(2 * p.step - 1);
+                    try testing.expectEqual(before + 2, try p.open("GET", "/first", true));
+                    try p.conn.sendWindowUpdate(&p.wire, before, 2);
+                },
+                else => return error.ReadAfterTheEnd,
+            }
+        }
+    };
+    var p: Play = undefined;
+    try p.runWith(.{ .handler = site, .limits = .{ .max_streams_per_connection = 3 } }, 0, T.script, 0);
+    try testing.expect(!p.done);
+    try testing.expectEqual(@as(usize, 4), p.step);
+    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), p.goaway);
+    for ([_]u31{ 1, 3, 5 }) |id| {
+        try testing.expectEqual(@as(u16, 200), p.on(id).status);
+        try testing.expectEqual(@as(usize, 2), p.on(id).octets);
+        try testing.expect(p.on(id).ended);
+    }
+    try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(7).reset);
 }
 
 test "head_timeout: a header block that comes an octet at a time ends the connection, and only the time reads waited for that block counts" {

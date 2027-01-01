@@ -457,6 +457,10 @@ never makes).
   about to finish, so nobody gets through; it would also need the listener to keep every pending socket. What a
   caller has today: `Incoming.peer()` before the handshake, to close a connection its own reputation source
   refuses, and a short `timeout_ms`. Revisit when a module that feeds such a source exists. Size: S.
+- **Buffered replies are bounded by count only** (2027-01-01, `Options.max_queued_replies`, 1024, each up to
+  `Limits.max_message`). Only replies to requests the caller has sent and not read are kept, so a caller that sends
+  one request at a time has none; one that pipelines many to a device that turns hostile has no bound in octets.
+  A bound like `max_queued_notification_bytes` needs the size of a parsed reply. Size: XS.
 - **The rule for what one address is** (an IPv4 address, the first 64 bits of an IPv6 address, IPv4-mapped IPv6
   as IPv4) is written here and in several other modules of the collection, each with its own table. One place
   for it is a task of its own.

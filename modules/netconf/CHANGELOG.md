@@ -9,7 +9,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   are bounded in octets too. New `Options.max_queued_notification_bytes` (64 MiB); past it `receiveReply`,
   `receiveAnyReply` and `call` fail with `error.NotificationQueueFull`, as they do past
   `max_queued_notifications`. The count alone (1024, each up to `Limits.max_message`, 16 MiB) let a device make
-  the client hold 16 GiB. **To migrate:** nothing, unless you let more than 64 MiB of notifications wait.
+  the client hold 16 GiB. The notification that either bound refuses is lost (it always was; documented now).
+  **To migrate:** nothing, unless you let more than 64 MiB of notifications wait.
 - **2027-01-01** — BEHAVIOURAL (security) and ADDITIVE: one address has a share of a Call Home listener's
   unfinished connections. Before, 16 connections that said nothing, from anywhere, took every place, and every
   device was turned away until they timed out. Now `ListenOptions.max_pending_per_address` (null = a quarter of

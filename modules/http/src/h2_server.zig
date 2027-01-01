@@ -538,9 +538,9 @@ pub const Limits = struct {
     /// (REFUSED_STREAM, to be sent again on another connection). A batch of
     /// frames that brings streams past the number is served whole, so the
     /// count can be over by what one read holds. A peer that opens more than
-    /// `max_concurrent_streams` streams above a GOAWAY of ours, this one or
-    /// a shutdown's, loses the connection (GOAWAY(ENHANCE_YOUR_CALM)): one
-    /// that read the GOAWAY opens none.
+    /// ten times `max_concurrent_streams` streams above a GOAWAY of ours, this
+    /// one or a shutdown's, loses the connection (GOAWAY(ENHANCE_YOUR_CALM)):
+    /// one that read the GOAWAY opens none.
     max_streams_per_connection: u32 = 10_000,
     /// CVE-2023-44487 (rapid reset): streams reset before completion
     /// (peer RST_STREAMs + server-side error resets) allowed before
@@ -877,8 +877,8 @@ const Session = struct {
     jobs: mux.Jobs(StreamId) = .empty,
     req_index: u32 = 0,
     peer_goaway: bool = false,
-    /// We sent GOAWAY because the server drains (`Options.control`,
-    /// `Options.draining`).
+    /// We said GOAWAY of our own accord (`takeNoMore`), or as the last word of
+    /// a connection that ends: no GOAWAY(NO_ERROR) follows.
     local_goaway: bool = false,
     /// Streams the peer opened above the last one our GOAWAY named, each
     /// refused (`pump` ends a connection that has too many of them).
@@ -959,6 +959,9 @@ const Session = struct {
     /// already waiting.
     pub fn publishIdle(s: *Session) void {
         const none = s.jobs.count() == 0 and s.detached.items.len == 0;
+        // The last stream of a connection that takes no more has ended, maybe
+        // in a worker: the connection ends with it, not with the next frame.
+        if (none and s.local_goaway and s.gate.threaded) s.wakeOwner();
         if (s.opts.idle) |flag| flag.store(none, .monotonic);
         const w = s.opts.waits orelse return;
         w.state.store(.{
@@ -1049,20 +1052,9 @@ const Session = struct {
                 if (disp == .close) return;
             }
             s.gate.lock();
-            // Total-streams cap: enough streams for one connection. Said the
-            // moment it is reached, whatever still runs: a handler at work or
-            // a tunnel does not put it off (with a dispatcher one of them is
-            // nearly always there, and the cap was never said). Then as for
-            // our own graceful shutdown (`Server.shutdownGraceful`, or the
-            // caller's `Options.draining`): GOAWAY once, with the last stream
-            // we took (§6.8), what is open finishes exactly as for the
-            // peer's GOAWAY below, and a legitimate client reconnects.
-            const over_total = s.conn.remote_streams_total >= s.opts.limits.max_streams_per_connection;
-            if (!s.local_goaway and (over_total or s.isDraining())) {
-                s.local_goaway = true;
-                s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
-                s.flushWire() catch {};
-            }
+            // (`pump` asks too. Here for a server that began to drain while
+            // no read was under way.)
+            if (s.takeNoMore()) s.flushWire() catch {};
             // Graceful shutdown: the peer said GOAWAY and nothing is left.
             // A GOAWAY forbids NEW streams; a live detached stream is an
             // existing one and keeps the connection open (§6.8).
@@ -1132,6 +1124,27 @@ const Session = struct {
             };
             if (idle and !s.opts.control.?.leaveIdle()) return;
         }
+    }
+
+    /// Says GOAWAY(NO_ERROR), once, when the connection is to take no more
+    /// streams: it has had `Limits.max_streams_per_connection` of them, or the
+    /// server drains (`Server.shutdownGraceful`, the caller's
+    /// `Options.draining`). With the last stream we took (§6.8); what is open
+    /// finishes, as after the peer's GOAWAY, and a legitimate client
+    /// reconnects.
+    ///
+    /// Said the moment it is so, whatever still runs. With a dispatcher a
+    /// handler or a tunnel nearly always does, and without one a handler that
+    /// waits for its peer reads the connection itself: a peer whose next
+    /// request is always there before the handler ends never lets `run` get
+    /// past its requests. True when it said so now. **Caller holds the lock,
+    /// and flushes.**
+    fn takeNoMore(s: *Session) bool {
+        if (s.local_goaway) return false;
+        if (s.conn.remote_streams_total < s.opts.limits.max_streams_per_connection and !s.isDraining()) return false;
+        s.local_goaway = true;
+        s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
+        return true;
     }
 
     /// The read side ended while we drain: a request still arriving will never
@@ -1460,6 +1473,11 @@ const Session = struct {
             // The octets of whatever was given up in this batch, by the peer or by
             // us, are room again (`aboveUnread`).
             _ = s.offerConn();
+            // (An error says a GOAWAY of its own, and a damaged stream leaves
+            // another round of this loop.)
+            if (res) |_| {
+                _ = s.takeNoMore();
+            } else |_| {}
             s.flushWire() catch return error.Closed;
             if (res) |_| {
                 // Every stream stands while a header block is open (§4.3),
@@ -1474,13 +1492,15 @@ const Session = struct {
                     s.flushWire() catch {};
                     return error.Closed;
                 }
-                // A peer that read our GOAWAY opens nothing more, and the
-                // streams it had on their way by then are at most what it
-                // may have open at once. More than that above the GOAWAY's
-                // last stream is a peer that goes on, for as long as a
-                // handler or a tunnel keeps the connection.
-                if (s.refused_after_goaway > s.opts.limits.max_concurrent_streams) {
+                // A peer that read our GOAWAY opens nothing more. What it had
+                // on its way by then is about what it may have open at once,
+                // some times that for one that cancels its requests and opens
+                // others before it reads. Far more above the GOAWAY's last
+                // stream is a peer that goes on, for as long as a handler or
+                // a tunnel keeps the connection.
+                if (s.refused_after_goaway > s.opts.limits.max_concurrent_streams *| 10) {
                     s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
+                    s.local_goaway = true; // the last word, as above
                     s.flushWire() catch {};
                     return error.Closed;
                 }
@@ -9687,6 +9707,76 @@ test "dispatcher: a worker's .close ends a connection whose peer stays silent (S
     }
     const elapsed_ms = @divFloor(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 5_000);
+}
+
+test "dispatcher: a connection at its cap of streams ends with the last of them, also when its peer says nothing more" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    _ = try stageGet(&peer, "/one");
+
+    const T = struct {
+        var end: std.atomic.Value(u8) = .init(0xff);
+        var go: std.atomic.Value(bool) = .init(false);
+
+        var clock: std.Io = undefined;
+
+        /// Ends after the client has read the GOAWAY: the connection task has
+        /// nothing to do but to read.
+        fn handler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try awaitFlag(clock, &go);
+            try rw.writeAll("one");
+        }
+        fn closed(_: ?*anyopaque, sum: Server.ConnSummary) void {
+            end.store(@backingInt(sum.end), .release);
+        }
+    };
+    T.end.store(0xff, .monotonic);
+    T.go.store(false, .monotonic);
+    T.clock = io;
+    var pd = try PoolDispatcher.init(gpa, io, 2, 8);
+    defer pd.deinit();
+    var server = Server.init(io, gpa, .{
+        .handler = T.handler,
+        .enable_h2c = true,
+        .h2_dispatcher = pd.iface(8),
+        .h2_limits = .{ .max_streams_per_connection = 1 },
+        .read_timeout_ms = 20_000,
+        .on_conn_closed = T.closed,
+    });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.serve() catch {};
+        }
+    }.run, .{&server});
+    {
+        defer thread.join();
+        defer server.shutdown();
+        defer T.go.store(true, .release);
+
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        defer stream.close(io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        try peer.sendWire(&sw.interface);
+        while (peer.goaway == null) try peer.pumpSocket(&sr.interface);
+        T.go.store(true, .release);
+        // To the end of the connection; not a word more from the client.
+        while (peer.pumpSocket(&sr.interface)) |_| {} else |_| {}
+        try testing.expectEqualStrings("one", peer.resp(1).body.items);
+    }
+    // Not the read's 20 s ended it.
+    try testing.expectEqual(@backingInt(@as(@FieldType(Server.ConnSummary, "end"), .normal)), T.end.load(.acquire));
 }
 
 // 19023: with a dispatcher, a worker that retires with `.close` sets

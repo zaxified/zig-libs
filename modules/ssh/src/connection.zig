@@ -1552,8 +1552,9 @@ const Server = struct {
     /// (`dispatch`, which also runs while the output of another channel waits
     /// for window: a client that keeps one channel's window shut and opens,
     /// fills and closes others would leave every one of them here, `stdin`
-    /// included, until the connection ends), and once more when a handler's
-    /// channel is let go.
+    /// included, until the connection ends), and by `run` before it waits for
+    /// the client, for the channel whose handler had not returned then. So at
+    /// most one closed channel is here longer than its close.
     fn sweep(srv: *Server) void {
         var i: usize = 0;
         while (i < srv.channels.items.len) {

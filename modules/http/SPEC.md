@@ -759,11 +759,19 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   answer; `Upgraded.setReadTimeout` bounds later reads.
 - *Dispatcher `.close`:* a worker whose handler returned `.close` shuts the socket's receive side down
   (`ConnControl.wakeRead`) so the connection task leaves its blocking read at once (Go closes after GOAWAY); a BYO
-  transport has no socket and keeps the old wait.
+  transport has no socket and keeps the old wait. The same when the last stream ends of a connection that has said
+  it takes no more (2027-01-01).
+- *No more streams (`Session.takeNoMore`, 2027-01-01):* the cap (`max_streams_per_connection`) and a shutdown are one
+  rule, asked in two places: after every batch of frames (`pump`) and at the top of the session loop. The first is
+  the one that holds: with a dispatcher something nearly always runs, and without one a handler that waits for its
+  peer pumps the connection itself, so a peer that sends its next request together with the credit the last response
+  waits for keeps the loop inside its handlers for good. Streams above the GOAWAY are refused one by one; ten times
+  `max_concurrent_streams` of them end the connection. That number alone would be too few for an honest peer: one
+  that cancels and opens again within a round trip has more on its way than it has open.
 - *Graceful stop over a BYO transport:* `StreamOptions.draining` and `h2_server.Options.draining`/`.idle`, the
   caller-owned counterpart of `ConnControl` (which only the socket server builds). `draining` is read where `control`
-  is: h1 when a response head is written (a streamed one included), h2 at the top of the session loop (GOAWAY
-  once, then the same `drained` test) and when a read ends. The module cannot end a blocked read on a transport it
+  is: h1 when a response head is written (a streamed one included), h2 after every batch of frames and at the top of the
+  session loop (GOAWAY once, then the same `drained` test) and when a read ends. The module cannot end a blocked read on a transport it
   does not own, so `idle` tells the caller when it may: `jobs` and `detached` both empty, stored under the session
   lock at the three places that change it while a read is or will be pending (the loop before it waits, after the
   events and `clocks` of a batch so that a handler on the connection's own task is never reported idle, a worker retiring its
@@ -1679,7 +1687,7 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   `on_connect` slot and no hook between the PROXY header and the TLS handshake. Closed 2027-01-01: the deadline of
   an HTTP/2 request head (`Limits.head_timeout`), the lifetime cap on writes, and the clocks of an upgraded
   connection (`Upgraded.setReadTimeout`, `setReadDeadline`; `websocket.accept` sets them, a handler of its own
-  still has to); `max_streams_per_connection` with `h2_dispatcher` (said when reached, whatever runs); the fields
+  still has to); `max_streams_per_connection` (said when reached, whatever runs, with and without `h2_dispatcher`); the fields
   of a message against the names of its `Connection` in `ProxyHandler` (gathered once, 32 names at most).
 - **`ProxyHandler` looks for the other lines of a backend's field once a field** (2027-01-01, seen beside the
   `Connection` names). `relayField` joins repeated lines and walks the whole answer for each field to find them:

@@ -127,7 +127,9 @@ pub const Options = struct {
     /// the same `error.NotificationQueueFull`. The count alone let a device
     /// make the client hold 16 GiB. Below `Limits.max_message` it also
     /// refuses a single notification larger than itself when one comes in
-    /// front of a reply.
+    /// front of a reply. The notification that is refused, by either bound,
+    /// is lost: after the error the queue can be read and `receiveReply`
+    /// called again, but that event does not come back.
     max_queued_notification_bytes: usize = 64 * 1024 * 1024,
     /// Refuse to buffer more than this many out-of-order replies (see
     /// `Client.receiveReply`'s reply queue); beyond it a `receiveReply` call
