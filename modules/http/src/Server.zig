@@ -2127,9 +2127,9 @@ fn connMain(s: *Server, stream: net.Stream) void {
             reportTimeout(o, stream, &tr, &tw, true);
             sum_end = s.connEnd(&tr, &tw);
             sum_phase = timeoutPhase(&tr, &tw, true);
-            // The session's own clock, which it reported itself. (A GOAWAY
-            // that then met a peer who reads nothing is the write's.)
-            if (control.head_late and sum_phase == null) {
+            // The session's own clock, which it reported itself: what ended
+            // the connection, whatever became of the GOAWAY after it.
+            if (control.head_late) {
                 sum_end = .timed_out;
                 sum_phase = .head;
             }

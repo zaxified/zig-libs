@@ -672,6 +672,9 @@ test "Conn: the octets of frames after our own close are counted -- a peer that 
         try testing.expectEqualStrings("x", (try server.readMessage()).payload);
         try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
         try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
+        // The error stays without another look at what came: the ping that
+        // was too much is counted once.
+        try testing.expectEqual(@as(u64, 28), server.octets_after_close);
         // The third ping reached no hook and got no pong.
         try testing.expectEqual(@as(usize, 2), log.pings);
         try testing.expectEqualSlices(u8, "\x88\x02\x03\xe8" ++ "\x8a\x011" ++ "\x8a\x012", out.written());
