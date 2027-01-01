@@ -184,6 +184,8 @@ const Override = struct {
     request_ocsp: bool = true,
     request_scts: bool = true,
     handshake_buffer: []u8 = &.{},
+    /// Early data for the session in `cache`.
+    early_data: ?Client.EarlyData = null,
 };
 var ov: Override = .{};
 
@@ -230,6 +232,7 @@ fn runClientHook(input: []const u8, out_copy: ?*Writer, hook: ?*const fn () void
         .request_ocsp = ov.request_ocsp,
         .request_scts = ov.request_scts,
         .handshake_buffer = ov.handshake_buffer,
+        .early_data = ov.early_data,
     };
     var o: Outcome = .{};
     if (Client.initInto(&sink, &reader, w, opts)) |_| {
@@ -386,14 +389,16 @@ const V12 = struct {
     cert_status: bool = false,
     /// A CertificateRequest (ecdsa_sign, ecdsa_secp256r1_sha256) before ServerHelloDone.
     cert_request: bool = false,
+    /// As `V13.leaf`.
+    leaf: bool = false,
 };
 
 fn buildFlight12(out: []u8, v: V12) !usize {
     var body: [2048]u8 = undefined;
-    const der = server_cert_der;
+    const der = if (v.leaf) leaf_cert_der else server_cert_der;
     const client_rand = tm.entropy[0..32];
     const srv_pub = X25519.recoverPublicKey(@as([32]u8, @splat(0x5c)));
-    const kp = try Es256.KeyPair.fromSecretKey(try Es256.SecretKey.fromBytes(server_key_der[7..39].*));
+    const kp = try Es256.KeyPair.fromSecretKey(try Es256.SecretKey.fromBytes(if (v.leaf) pkcs8Scalar(leaf_key_der) else server_key_der[7..39].*));
     var sig_der: [Es256.Signature.der_encoded_length_max]u8 = undefined;
     var w12 = Writer.fixed(out);
     var m12: [1024]u8 = undefined;
@@ -482,6 +487,9 @@ const V13 = struct {
     long_cert: bool = false,
     /// A cleartext handshake record between those two.
     cleartext_inside: bool = false,
+    /// The PSK that the ServerHello takes. (The certificate comes all the
+    /// same, which the client refuses: to here, the flight was good.)
+    psk: ?[32]u8 = null,
 };
 
 /// mutation 2026-11-28: handshake bytes waiting for the next encrypted record.
@@ -518,7 +526,7 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
     const hello_hash = th.peek();
     const shared = try X25519.scalarmult(srv_sk, client_x25519_pub);
     const zeroes = @as([32]u8, @splat(0));
-    const early = Hkdf.extract(&[1]u8{0}, &zeroes);
+    const early = Hkdf.extract(&[1]u8{0}, &(v.psk orelse zeroes));
     const empty = tls.emptyHash(Sha256);
     const hs_derived = tls.hkdfExpandLabel(Hkdf, early, "derived", &empty, 32);
     const hs = Hkdf.extract(&hs_derived, &shared);
@@ -1334,6 +1342,11 @@ test "a full record with the caller's plaintext still buffered is record_overflo
 /// `runClient` over the TLS 1.3 flight `v` with the ServerHello `sh`, for the
 /// ClientHello the options in `ov` make.
 fn runFlight13(sh: []const u8, v: V13) !Outcome {
+    return runFlight13Copy(sh, v, null);
+}
+
+/// The same; `out_copy` as `runClient` has it.
+fn runFlight13Copy(sh: []const u8, v: V13, out_copy: ?*Writer) !Outcome {
     const S = struct {
         var flight: [24 * 1024]u8 = undefined;
     };
@@ -1344,9 +1357,330 @@ fn runFlight13(sh: []const u8, v: V13) !Outcome {
     var sent: Writer = undefined;
     _ = runClient("", &sent);
     var th0 = Sha256.init(.{});
-    th0.update(sent.buffered()[tls.record_header_len..]);
+    th0.update(wireRecord(sent.buffered(), 0).?.body);
     const n = try buildFlight13(&S.flight, "", th0, sh, @splat(0x5c), client_x25519.public_key, v);
-    return runClient(S.flight[0..n], null);
+    // The second run is to make the same hello: with its early data, if any.
+    if (ov.early_data != null) ov.cache.?.entries[0].max_early_data = early_max;
+    return runClient(S.flight[0..n], out_copy);
+}
+
+const WireRecord = struct { type: tls.ContentType, body: []const u8 };
+
+/// The record number `index` of what the client wrote.
+fn wireRecord(wire: []const u8, index: usize) ?WireRecord {
+    var rest = wire;
+    var i: usize = 0;
+    while (rest.len >= tls.record_header_len) : (i += 1) {
+        const len = std.mem.readInt(u16, rest[3..5], .big);
+        if (i == index) return .{ .type = @fromBackingInt(rest[0]), .body = rest[tls.record_header_len..][0..len] };
+        rest = rest[tls.record_header_len + len ..];
+    }
+    return null;
+}
+
+// ── early data (0-RTT over TCP) against servers that answer it wrongly ───
+// (The whole round trip is in `tlsserver`'s handshake tests and, against
+// OpenSSL, in `interop_test.zig`.)
+
+const early_max = 100;
+
+/// Gives `text` and notes what it was asked for.
+const EarlyGiver = struct {
+    text: []const u8 = "early octets",
+    asked: usize = 0,
+    offer: Client.EarlyData.Offer = undefined,
+
+    fn hook(g: *EarlyGiver) Client.EarlyData {
+        return .{ .context = g, .give = give };
+    }
+
+    fn give(ctx: ?*anyopaque, offer: Client.EarlyData.Offer) []const u8 {
+        const g: *EarlyGiver = @ptrCast(@alignCast(ctx.?));
+        g.asked += 1;
+        g.offer = offer;
+        return g.text;
+    }
+};
+
+/// The name in `leaf.pem`: some of these handshakes are full ones.
+const early_host = "good.example.test";
+
+/// A session of `early_host` in `cache` whose ticket takes early data.
+fn earlySession(cache: *Client.SessionCache) *Client.ClientSession {
+    const e = cache.reserve(early_host).?;
+    e.hash = .sha256;
+    e.psk = @splat(0x11);
+    @memcpy(e.ticket_buf[0..4], "tkt!");
+    e.ticket_len = 4;
+    e.ticket_lifetime_s = 3600;
+    e.received_ms = 0;
+    e.usable = true;
+    _ = e.setEarly(@backingInt(tls.CipherSuite.AES_128_GCM_SHA256), early_max, "");
+    return e;
+}
+
+fn offersEarly(hello_record: []const u8) bool {
+    return ech.findExt(hello_record, @backingInt(tls.ExtensionType.early_data)) != null;
+}
+
+test "early data: behind the ClientHello, under the session's key, once per ticket; refused by a full handshake that then goes on" {
+    try ensureTemplates();
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    const e = earlySession(&cache);
+    var g: EarlyGiver = .{};
+    ov = .{ .host = early_host, .cache = &cache, .early_data = g.hook() };
+    defer ov = .{};
+    var sent: Writer = undefined;
+    const o = try runFlight13Copy(tm.server_hello[0..tm.server_hello_len], .{ .leaf = true }, &sent);
+    try testing.expectEqual(@as(?anyerror, null), o.init_err);
+    try testing.expectEqual(@as(?anyerror, null), o.read_err);
+    try testing.expectEqual(@as(u64, 8), o.app_octets);
+    try testing.expectEqual(Client.EarlyDataStatus.rejected, sink.early_data);
+    try testing.expect(!sink.did_resume);
+    try testing.expectEqual(@as(usize, 2), g.asked); // one per run
+    try testing.expectEqual(@as(u32, early_max), g.offer.max_len);
+    try testing.expectEqual(@as(?[]const u8, null), g.offer.alpn_protocol);
+
+    // ClientHello, ChangeCipherSpec, the data, and then the Finished: no second
+    // ChangeCipherSpec and no EndOfEarlyData.
+    const wire = sent.buffered();
+    const first = wireRecord(wire, 0).?;
+    try testing.expectEqual(tls.ContentType.handshake, first.type);
+    try testing.expect(offersEarly(first.body));
+    try testing.expectEqual(tls.ContentType.change_cipher_spec, wireRecord(wire, 1).?.type);
+    const data = wireRecord(wire, 2).?;
+    try testing.expectEqual(tls.ContentType.application_data, data.type);
+    var th: [32]u8 = undefined;
+    Sha256.hash(first.body, &th, .{});
+    const es = Hkdf.extract(&[1]u8{0}, &@as([32]u8, @splat(0x11)));
+    const ts = tls.hkdfExpandLabel(Hkdf, es, "c e traffic", &th, 32);
+    var inner: [64]u8 = undefined;
+    const n = data.body.len - 16;
+    const header = [5]u8{ 23, 3, 3, 0, @intCast(data.body.len) };
+    try Aead.decrypt(inner[0..n], data.body[0..n], data.body[n..][0..16].*, &header, tls.hkdfExpandLabel(Hkdf, ts, "iv", "", 12), tls.hkdfExpandLabel(Hkdf, ts, "key", "", 16));
+    try testing.expectEqualStrings("early octets" ++ "\x17", inner[0..n]);
+    const fin = wireRecord(wire, 3).?;
+    try testing.expectEqual(tls.ContentType.application_data, fin.type);
+    try testing.expectEqual(@as(usize, 4 + 32 + 1 + 16), fin.body.len);
+    try testing.expectEqual(null, wireRecord(wire, 4));
+
+    // The full handshake took the entry over, without a ticket so far. A
+    // ticket that served once is not asked for again.
+    const again = earlySession(&cache);
+    try testing.expectEqual(e, again);
+    g.asked = 0;
+    _ = runClient("", &sent);
+    try testing.expect(offersEarly(wireRecord(sent.buffered(), 0).?.body));
+    _ = runClient("", &sent);
+    try testing.expectEqual(@as(usize, 1), g.asked);
+    try testing.expect(!offersEarly(wireRecord(sent.buffered(), 0).?.body));
+    try testing.expect(ech.findExt(wireRecord(sent.buffered(), 0).?.body, @backingInt(tls.ExtensionType.pre_shared_key)) != null);
+    try testing.expectEqual(null, wireRecord(sent.buffered(), 1));
+    // A ticket that is offered once has its early data with it.
+    _ = earlySession(&cache);
+    cache.offer_once = true;
+    _ = runClient("", &sent);
+    try testing.expect(offersEarly(wireRecord(sent.buffered(), 0).?.body));
+    _ = runClient("", &sent);
+    try testing.expect(ech.findExt(wireRecord(sent.buffered(), 0).?.body, @backingInt(tls.ExtensionType.pre_shared_key)) == null);
+    try testing.expect(!offersEarly(wireRecord(sent.buffered(), 0).?.body));
+}
+
+test "early data: none goes out when none is given, too much is, or the ticket was used while the caller was asked" {
+    try ensureTemplates();
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    const e = earlySession(&cache);
+    const long: [early_max + 1]u8 = @splat('x');
+    var g: EarlyGiver = .{};
+    ov = .{ .host = early_host, .cache = &cache, .early_data = g.hook() };
+    defer ov = .{};
+    var sent: Writer = undefined;
+    for ([_][]const u8{ "", &long }) |text| {
+        g.text = text;
+        _ = runClient("", &sent);
+        try testing.expect(!offersEarly(wireRecord(sent.buffered(), 0).?.body));
+        try testing.expectEqual(null, wireRecord(sent.buffered(), 1));
+        try testing.expectEqual(@as(u32, early_max), e.max_early_data); // still to be had
+    }
+    // The most the ticket takes goes.
+    g.text = long[0..early_max];
+    _ = runClient("", &sent);
+    try testing.expectEqual(@as(usize, early_max + 1 + 16), wireRecord(sent.buffered(), 2).?.body.len);
+
+    const Race = struct {
+        var how: enum { used, next_ticket, taken } = .used;
+        fn give(ctx: ?*anyopaque, _: Client.EarlyData.Offer) []const u8 {
+            const c: *Client.SessionCache = @ptrCast(@alignCast(ctx.?));
+            switch (how) {
+                .used => c.entries[0].max_early_data = 0,
+                .next_ticket => c.entries[0].ticket_buf[3] = '?',
+                .taken => _ = c.reserve(early_host),
+            }
+            return "early";
+        }
+    };
+    ov.early_data = .{ .context = &cache, .give = Race.give };
+    for ([_]@TypeOf(Race.how){ .used, .next_ticket, .taken }) |how| {
+        _ = earlySession(&cache);
+        Race.how = how;
+        _ = runClient("", &sent);
+        try testing.expect(!offersEarly(wireRecord(sent.buffered(), 0).?.body));
+        try testing.expectEqual(null, wireRecord(sent.buffered(), 1));
+        // The other ticket's use is not taken for this one's.
+        if (how == .next_ticket) try testing.expectEqual(@as(u32, early_max), e.max_early_data);
+    }
+}
+
+test "early data: the caller is not asked with ECH, for a session of another protocol, or for a suite that is not its hash's" {
+    try ensureTemplates();
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    var g: EarlyGiver = .{};
+    var lb: [256]u8 = undefined;
+    defer ov = .{};
+    for (0..3) |case| {
+        const e = earlySession(&cache);
+        ov = .{ .host = early_host, .cache = &cache, .early_data = g.hook() };
+        switch (case) {
+            0 => ov.ech = echList(&lb, "public.example"),
+            1 => ov.alpn = &.{"h2"},
+            else => e.suite13 = @backingInt(tls.CipherSuite.AES_256_GCM_SHA384),
+        }
+        var sent: Writer = undefined;
+        _ = runClient("", &sent);
+        try testing.expectEqual(@as(usize, 0), g.asked);
+        try testing.expectEqual(null, wireRecord(sent.buffered(), 1));
+    }
+}
+
+test "early data: a server that answers it without the PSK, unasked or after a HelloRetryRequest, or with TLS 1.2, is refused" {
+    try ensureTemplates();
+    const taken = [_]u8{ 0, 4, 0, 42, 0, 0 };
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    // Nobody offered any.
+    try testing.expectEqual(@as(?anyerror, error.TlsUnsupportedExtension), (try runFlight13(sh, .{ .ee = &taken })).init_err);
+
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    _ = earlySession(&cache);
+    var g: EarlyGiver = .{};
+    ov = .{ .host = early_host, .cache = &cache, .early_data = g.hook() };
+    defer ov = .{};
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), (try runFlight13(sh, .{ .ee = &taken })).init_err);
+
+    // After a HelloRetryRequest the second hello offers none (and stands
+    // directly behind the early data: no second ChangeCipherSpec).
+    _ = earlySession(&cache);
+    var rec: [300]u8 = undefined;
+    var sent: Writer = undefined;
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(hrr(&rec, .AES_128_GCM_SHA256), &sent).init_err);
+    try testing.expect(offersEarly(wireRecord(sent.buffered(), 0).?.body));
+    const second = wireRecord(sent.buffered(), 3).?;
+    try testing.expectEqual(tls.ContentType.handshake, second.type);
+    try testing.expect(!offersEarly(second.body));
+    try testing.expect(ech.findExt(second.body, @backingInt(tls.ExtensionType.pre_shared_key)) != null);
+
+    // TLS 1.2: fails at the ServerHello; the next connection is taken to the
+    // flight's end, since the ticket has no early data any more.
+    _ = earlySession(&cache);
+    var flight12: [4096]u8 = undefined;
+    const f12 = flight12[0..try buildFlight12(&flight12, .{ .leaf = true })];
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), runClient(f12, null).init_err);
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(f12, null).init_err);
+}
+
+test "early data: a server that takes the PSK, and the early data for another suite or protocol, or after a HelloRetryRequest, is refused" {
+    try ensureTemplates();
+    defer restoreRecords();
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    var g: EarlyGiver = .{};
+    defer ov = .{};
+    var sh_buf: [256]u8 = undefined;
+    const sh = serverHello13(&sh_buf, .AES_128_GCM_SHA256, &.{ 0, 41, 0, 2, 0, 0 }); // identity 0
+    const client_x25519 = X25519.KeyPair.generateDeterministic(tm.entropy[208..240].*);
+    const psk: [32]u8 = @splat(0x11); // `earlySession`'s
+    const taken = [_]u8{ 0, 4, 0, 42, 0, 0 };
+    const h2_taken = [_]u8{ 0, 13, 0, 16, 0, 5, 0, 3, 2, 'h', '2', 0, 42, 0, 0 };
+    const h1_taken = [_]u8{ 0, 13, 0, 16, 0, 5, 0, 3, 2, 'h', '1', 0, 42, 0, 0 };
+    const Case = struct {
+        ee: []const u8,
+        suite: tls.CipherSuite = .AES_128_GCM_SHA256,
+        alpn: []const []const u8 = &.{},
+        retry: bool = false,
+        /// `TlsUnexpectedMessage`: the answer was taken, and the certificate
+        /// behind it refused.
+        err: anyerror = error.TlsIllegalParameter,
+    };
+    for ([_]Case{
+        .{ .ee = &taken, .err = error.TlsUnexpectedMessage },
+        .{ .ee = &taken, .suite = .CHACHA20_POLY1305_SHA256 },
+        .{ .ee = &.{ 0, 0 }, .suite = .CHACHA20_POLY1305_SHA256, .err = error.TlsUnexpectedMessage },
+        .{ .ee = &h2_taken, .alpn = &.{ "h1", "h2" }, .err = error.TlsUnexpectedMessage },
+        .{ .ee = &h1_taken, .alpn = &.{ "h1", "h2" } },
+        .{ .ee = &taken, .alpn = &.{ "h1", "h2" } },
+        .{ .ee = &taken, .retry = true },
+        .{ .ee = &.{ 0, 0 }, .retry = true, .err = error.TlsUnexpectedMessage },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const protocol = if (case.alpn.len != 0) "h2" else "";
+        ov = .{ .host = early_host, .cache = &cache, .early_data = g.hook(), .alpn = case.alpn };
+        _ = earlySession(&cache).setEarly(@backingInt(case.suite), early_max, protocol);
+        var rec: [300]u8 = undefined;
+        const first = if (case.retry) hrr(&rec, .AES_128_GCM_SHA256) else "";
+        var sent: Writer = undefined;
+        _ = runClient(first, &sent);
+        try testing.expect(offersEarly(wireRecord(sent.buffered(), 0).?.body));
+        var th0 = Sha256.init(.{});
+        if (case.retry) {
+            // RFC 8446 §4.4.1: the first hello as its hash.
+            var h: [32]u8 = undefined;
+            Sha256.hash(wireRecord(sent.buffered(), 0).?.body, &h, .{});
+            th0.update(&[_]u8{ 254, 0, 0, 32 });
+            th0.update(&h);
+            th0.update(first[tls.record_header_len..]);
+            th0.update(wireRecord(sent.buffered(), 3).?.body);
+        } else th0.update(wireRecord(sent.buffered(), 0).?.body);
+        var flight: [8192]u8 = undefined;
+        scratchRecords();
+        const n = try buildFlight13(&flight, first, th0, sh, @splat(0x5c), client_x25519.public_key, .{ .ee = case.ee, .psk = psk });
+        entries[0].max_early_data = early_max; // the same hello again
+        try testing.expectEqual(@as(?anyerror, case.err), runClient(flight[0..n], null).init_err);
+    }
+}
+
+test "early data refused by a server that asks for a client certificate: one ChangeCipherSpec all the same" {
+    try ensureTemplates();
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    _ = earlySession(&cache);
+    var g: EarlyGiver = .{};
+    defer ov = .{};
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    for ([_]bool{ true, false }) |early| {
+        ov = .{ .host = early_host, .select = .{ .select = selectP256 } };
+        if (early) {
+            ov.cache = &cache;
+            ov.early_data = g.hook();
+        }
+        var sent: Writer = undefined;
+        const o = try runFlight13Copy(sh, .{ .leaf = true, .cr_before_cert = true }, &sent);
+        try testing.expectEqual(@as(?anyerror, null), o.init_err);
+        var ccs: usize = 0;
+        var records: usize = 0;
+        while (wireRecord(sent.buffered(), records)) |r| : (records += 1) ccs += @intFromBool(r.type == .change_cipher_spec);
+        try testing.expectEqual(@as(usize, 1), ccs);
+        // The hello, it, and the client's flight; with early data, that too.
+        try testing.expect(records >= @as(usize, if (early) 4 else 3));
+    }
 }
 
 test "TLS 1.3 comes only from supported_versions, and only beside legacy_version 0x0303" {

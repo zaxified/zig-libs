@@ -413,6 +413,9 @@ pub const Http2 = struct {
 
     const VTable = struct {
         start: *const fn (conn: *Conn) Error!void,
+        /// `start` during the handshake, with the request `conn` is made for
+        /// on the session, all of it written to `w`.
+        start_early: *const fn (conn: *Conn, w: *std.Io.Writer, req: *const EarlyRequest) Error!void,
         /// `pooled`: the connection comes out of the pool, and is looked at
         /// first if nothing runs on it (`h2glue.lookIdle`).
         open_stream: *const fn (phys: *Conn, pooled: bool) Error!?*Conn,
@@ -548,6 +551,30 @@ pub const TlsOptions = struct {
     /// `Options.shared_ca`, so `anchors` are all it trusts (none: every
     /// strict dial fails). `loadCaBundle` then loads nothing.
     system_roots: bool = true,
+    /// Where the sessions of `https://` servers are kept, so that the next
+    /// connection to one resumes: no certificates, no signature, and the same
+    /// round trips. Null, the default: every connection makes a full
+    /// handshake. Borrowed for as long as the Client lives; give the cache its
+    /// lock when requests run on several tasks or other clients share it.
+    /// One entry (some 20 KB) per host name; a cache kept between TLS clients
+    /// that trust different roots is safe, each judges the kept chain by its
+    /// own. Nothing is kept with `insecure_no_verify`.
+    sessions: ?*SessionCache = null,
+    /// Send a request with the ClientHello of a resumed connection (TLS 1.3
+    /// early data, 0-RTT; RFC 8470), which saves it a round trip. **Whoever
+    /// records it can send it to the server again**, so it is off unless asked
+    /// for, and only for a request of a safe method (GET, HEAD, OPTIONS,
+    /// TRACE, QUERY) without a body and without an upgrade, for which a new
+    /// connection is made; `RequestOptions.no_early_data` takes one out. Needs
+    /// `sessions` (`error.InvalidOptions` without).
+    ///
+    /// The server decides. When it does not take the early data the request
+    /// goes after the handshake on the same connection; when it answers 425
+    /// (Too Early), or ends the connection, the request is made once more
+    /// without; when the handshake fails, the connection is made once more
+    /// without. A ticket is used for early data once. `Response.sentEarly`
+    /// tells what happened.
+    early_data: bool = false,
 
     pub const Verify = enum {
         /// Verify the certificate chain against the system CA bundle (loaded
@@ -558,6 +585,11 @@ pub const TlsOptions = struct {
         insecure_no_verify,
     };
 };
+
+/// The sessions of TLS servers (`TlsOptions.sessions`): `SessionCache.init`
+/// takes the storage, an array of `TlsSession`, and a lock.
+pub const SessionCache = tls.Client.SessionCache;
+pub const TlsSession = tls.Client.ClientSession;
 
 /// A request body read from a `std.Io.Reader` while it is sent
 /// (`RequestOptions.body_stream`), Go's `Request.Body` with `ContentLength`.
@@ -664,6 +696,10 @@ pub const RequestOptions = struct {
     /// (`error.BadUrl`). Only with `.options` (`error.InvalidHeader`). A
     /// redirect is returned, not followed: it has no resource to lead from.
     whole_server: bool = false,
+    /// Keep this request out of `TlsOptions.early_data`: for one that must not
+    /// be replayed though its method is safe, and for an intermediary, which
+    /// must not send early what its own client did not (RFC 8470 §5.2).
+    no_early_data: bool = false,
     /// When not empty, the connection is made to these addresses in place of a
     /// lookup of the URL's host: for a caller that resolved the name itself, or
     /// that pins addresses it has checked (SSRF, DNS rebinding). Borrowed until
@@ -1000,6 +1036,9 @@ pub const RoundTripRequest = struct {
     upgrade: ?Upgrade = null,
     /// `RequestOptions.interim`. A round tripper that ignores it drops them.
     interim: ?Interim = null,
+    /// `RequestOptions.no_early_data`. A round tripper that sends early data
+    /// (0-RTT) leaves this request out of it.
+    no_early_data: bool = false,
     /// `RequestOptions.addresses` for this hop: empty on another origin than
     /// the first, at most `max_addresses`. Only a round tripper with
     /// `RoundTripper.takes_addresses` sees a non-empty one.
@@ -1258,6 +1297,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .body_read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
             .upgrade = options.upgrade,
             .interim = options.interim,
+            .no_early_data = options.no_early_data,
             .addresses = hopWhere(&options, original_url, url).pin,
         });
         errdefer res.deinit();
@@ -1446,6 +1486,7 @@ fn requestIntercepted(
 fn checkOptions(c: *const Client) Error!void {
     if (c.options.read_buffer_size == 0) return error.InvalidOptions;
     if (c.options.pool.max_idle_total > Pool.max_reap_batch) return error.InvalidOptions;
+    if (c.options.tls.early_data and c.options.tls.sessions == null) return error.InvalidOptions;
 }
 
 pub fn request(c: *Client, method: http.Method, url_text: []const u8, options: RequestOptions) Error!Response {
@@ -1535,6 +1576,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     var url_owned: ?[]u8 = null;
     defer if (url_owned) |s| c.mem().free(s);
     const h1_only = needsHttp1(options.headers);
+    var no_early = !c.options.tls.early_data or options.no_early_data or options.upgrade != null or h1_only;
 
     var redirects: u8 = 0;
     while (true) {
@@ -1548,7 +1590,18 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
         const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
-        const to = &hopWhere(&options, original_url, url);
+        var where = hopWhere(&options, original_url, url);
+        const early: EarlyRequest = .{
+            .method = current_method,
+            .url = url,
+            .headers = options.headers,
+            .strip_sensitive = strip_sensitive,
+            .ask_gzip = ask_gzip,
+            .interim = options.interim != null,
+            .deadline = deadline,
+        };
+        if (!no_early and plan == .none and current_method.isSafe()) where.early = &early;
+        const to = &where;
 
         var reused = false;
         var conn = if (options.upgrade != null)
@@ -1589,6 +1642,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             try c.checkDeadline(deadline);
             conn.destroy();
             owned = false;
+            where.early = null; // the second attempt takes no chances
             conn = if (options.upgrade != null)
                 try c.acquireUpgradable(url, &reused, deadline, false, to)
             else
@@ -1597,6 +1651,15 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             conn.interim = options.interim;
             break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
         };
+
+        // Too Early (RFC 8470 §5.2): the server wants it after the handshake.
+        // A 425 to a request that was not early is the caller's.
+        if (head.status == 425 and conn.went_early) {
+            conn.destroy(); // over HTTP/2 the stream alone: the pool has the connection
+            owned = false;
+            no_early = true;
+            continue;
+        }
 
         redirect: {
             if (!options.follow_redirects or options.whole_server) break :redirect;
@@ -1661,6 +1724,22 @@ fn firstAddresses(options: *const RequestOptions) []const net.IpAddress {
 const Where = struct {
     pin: []const net.IpAddress = &.{},
     hint: []const net.IpAddress = &.{},
+    /// The request the connection is made for, when it may go with the
+    /// ClientHello (`TlsOptions.early_data`).
+    early: ?*const EarlyRequest = null,
+};
+
+/// A request without a body, before there is a connection for it. Names
+/// nothing of TLS (`dialPlain`'s contract).
+const EarlyRequest = struct {
+    method: http.Method,
+    url: http.Url,
+    headers: []const http.Header,
+    strip_sensitive: bool,
+    ask_gzip: bool,
+    interim: bool,
+    /// The request's own: no second dial after it.
+    deadline: ?std.Io.Clock.Timestamp,
 };
 
 /// `RequestOptions.addresses` and `address_hint`, each cut to
@@ -2039,6 +2118,13 @@ pub const Response = struct {
         return .{ .conn = res.conn };
     }
 
+    /// Whether the request that this answers went with the ClientHello and the
+    /// server took it there (`TlsOptions.early_data`). False also for one that
+    /// was sent early, refused and sent again.
+    pub fn sentEarly(res: *const Response) bool {
+        return res.conn.went_early;
+    }
+
     /// Return the connection to the pool when it left the exchange in a
     /// clean, fully-drained, keep-alive-eligible state (see
     /// `Conn.keep_alive_eligible` / `isBodyDrained`); otherwise close it.
@@ -2072,6 +2158,7 @@ fn retire(c: *Client, conn: *Conn) void {
         conn.keep_alive_eligible and !conn.upload_open and isBodyDrained(conn) and !hasUnsolicited(conn);
     // A pooled connection reads its next head untimed again.
     if (conn.h2 == null) conn.disarmBodyTimeout();
+    conn.went_early = false;
     if (c.options.pool.enabled and reusable) {
         if (c.options.wipe_buffers and conn.h2 == null) conn.wipeUsed();
         c.pool.release(conn, c.nowMs());
@@ -3264,6 +3351,12 @@ const Conn = struct {
     nothing_sent: bool = false,
     /// It came from the pool, over HTTP/1.1.
     pooled: bool = false,
+    /// The server has the request this connection was made for: it took it as
+    /// early data (`dialTls`; over HTTP/2 said of the exchange). The next
+    /// `sendAndReadHead`, which is that request's, only reads.
+    request_sent: bool = false,
+    /// The same of the exchange in progress (`Response.sentEarly`).
+    went_early: bool = false,
     sw_vtable: *const std.Io.Writer.VTable = undefined,
     /// Set when this plaintext connection goes to a forwarding proxy rather
     /// than the origin: requests on it carry an absolute-form target and
@@ -3646,6 +3739,11 @@ const H2Conn = struct {
     /// server's concurrent-stream limit.
     accepting: std.atomic.Value(bool) = .init(true),
     limit: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+    /// Where `out` goes while the handshake runs (`h2glue.startEarly`).
+    early: ?*std.Io.Writer = null,
+    /// The stream of the request the server took as early data, until the
+    /// first exchange takes it over (`h2glue.openStream`).
+    early_sid: ?u31 = null,
 };
 
 /// One exchange on a shared h2 connection (`H2Conn`), beside the `Conn`
@@ -3708,6 +3806,7 @@ const H2Stream = struct {
 const h2glue = struct {
     const vtable: Http2.VTable = .{
         .start = start,
+        .start_early = startEarly,
         .open_stream = openStream,
         .exchange = exchange,
         .offers_connect = offersConnect,
@@ -3733,6 +3832,28 @@ const h2glue = struct {
 
     /// ALPN chose h2 on a fresh `conn`: send the connection preface.
     fn start(conn: *Conn) Error!void {
+        return begun(conn, null);
+    }
+
+    /// The session keeps nothing of `w` once `H2Conn.early` is null again. If
+    /// the server does not take the early data, `destroy` ends the session: for
+    /// it none of this was said.
+    fn startEarly(conn: *Conn, w: *std.Io.Writer, req: *const EarlyRequest) Error!void {
+        try begun(conn, w);
+        const h = conn.h2.?;
+        var head: Rendered = try .init(conn, req.method, "", req.url, req.headers, .none, req.strip_sensitive, req.ask_gzip);
+        defer head.deinit();
+        h.sync.lock();
+        defer unlock(h);
+        h.early_sid = h.session.request(req.method, head.target, .{
+            .scheme = @tagName(req.url.scheme),
+            .authority = head.authority,
+            .headers = head.fields,
+            .interim = req.interim,
+        }) catch |err| return mapError(conn, err);
+    }
+
+    fn begun(conn: *Conn, early: ?*std.Io.Writer) Error!void {
         const gpa = conn.client.mem();
         const h = try gpa.create(H2Conn);
         errdefer gpa.destroy(h);
@@ -3741,6 +3862,7 @@ const h2glue = struct {
             .session = undefined,
             .sync = .init(conn.client.io),
             .out = .{ .vtable = &.{ .drain = outDrain, .flush = outFlush }, .buffer = &.{} },
+            .early = early,
         };
         // No session `user_agent`: the rendered head carries it.
         h.session = h2_client.Session.init(gpa, conn.plainReader(), &h.out, .{}) catch |err|
@@ -3913,6 +4035,12 @@ const h2glue = struct {
             .body = .{ .vtable = &.{ .stream = bodyStream }, .buffer = conn.body_buf, .seek = 0, .end = 0 },
             .upload = .{ .vtable = &.{ .drain = uploadDrain, .flush = uploadFlush }, .buffer = conn.body_buf },
         };
+        // Right after the dial, so nobody else has the connection yet.
+        if (!pooled) if (h.early_sid) |sid| {
+            h.early_sid = null;
+            st.sid = sid;
+            conn.request_sent = true;
+        };
         _ = h.refs.fetchAdd(1, .monotonic);
         _ = h.streams.fetchAdd(1, .monotonic);
         return conn;
@@ -3955,10 +4083,12 @@ const h2glue = struct {
 
     fn exchange(conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, body: ?[]const u8, strip_sensitive: bool, ask_gzip: bool) Error!h1.ResponseHead {
         const st = conn.h2_stream.?;
+        const twice = method.isRepeatable(headers);
+        // `st.sid`, a new stream, has it.
+        if (conn.went_early) return awaitHead(st, twice);
         var head: Rendered = try .init(conn, method, method_token, url, headers, plan, strip_sensitive, ask_gzip);
         defer head.deinit();
         begin(st);
-        const twice = method.isRepeatable(headers);
         // An empty or absent body: END_STREAM on the HEADERS frame.
         {
             var written = true;
@@ -4344,11 +4474,12 @@ const h2glue = struct {
 
     fn outDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const h: *H2Conn = @alignCast(@fieldParentPtr("out", w));
-        return h.conn.plainWriter().writeSplat(data, splat);
+        return (h.early orelse h.conn.plainWriter()).writeSplat(data, splat);
     }
 
     fn outFlush(w: *std.Io.Writer) std.Io.Writer.Error!void {
         const h: *H2Conn = @alignCast(@fieldParentPtr("out", w));
+        if (h.early != null) return;
         h.conn.flushAll() catch return error.WriteFailed;
     }
 
@@ -5014,6 +5145,8 @@ fn sendAndReadHead(
     upgrade: ?Upgrade,
 ) Error!h1.ResponseHead {
     const body = payload.bytes();
+    conn.went_early = conn.request_sent;
+    conn.request_sent = false;
     // `writeRequestHead`'s own `w: *std.Io.Writer` parameter has nowhere to
     // carry `Canceled` — like every other `std.Io.Writer` call, it can only
     // ever report the bare `error.WriteFailed` — so a cancelation reaching
@@ -5030,6 +5163,8 @@ fn sendAndReadHead(
         try c.options.http2.?.vt.connect(conn, url, headers, upgrade.?.protocol, strip_sensitive)
     else if (conn.h2 != null)
         try c.options.http2.?.vt.exchange(conn, method, method_token, url, headers, plan, body, strip_sensitive, ask_gzip)
+    else if (conn.went_early)
+        try readResponseHead(conn)
     else h: {
         const fields = if (upgrade) |up| try upgradeFields(c.mem(), up, headers) else headers;
         defer if (upgrade != null) c.mem().free(fields);
@@ -5090,13 +5225,14 @@ fn isStaleConnError(err: anyerror) bool {
 /// new connection; an error, the one for the caller, when not. It does when
 /// `conn` came from the pool or speaks HTTP/2 (an HTTP/1.1 connection that fails
 /// when it is new is a problem of the server; over HTTP/2 the server can say
-/// that it did not look at the request), its transport failed before a response
-/// head (`isStaleConnError`), no streamed body was read, and the server cannot
-/// have the request or may get it twice (RFC 9110 §9.2.2).
+/// that it did not look at the request) or took the request as early data (which
+/// rests on what an earlier connection left, as a pooled one does), its transport
+/// failed before a response head (`isStaleConnError`), no streamed body was read,
+/// and the server cannot have the request or may get it twice (RFC 9110 §9.2.2).
 fn judgeRetry(conn: *const Conn, reused: bool, err: Error, payload: *const Payload, method: http.Method, headers: []const http.Header) Error!void {
     // h2 has judged it (`h2glue.failSent`): another error than `RequestLost`
     // allows it, on a new connection, too.
-    if ((!reused and conn.h2 == null) or !isStaleConnError(err) or payload.started()) return err;
+    if ((!reused and conn.h2 == null and !conn.went_early) or !isStaleConnError(err) or payload.started()) return err;
     if (conn.h2 != null or conn.nothing_sent or method.isRepeatable(headers)) return;
     return error.RequestLost;
 }
@@ -5253,7 +5389,51 @@ fn writeProxyAuthorization(w: *std.Io.Writer, ep: client_proxy.Endpoint) std.Io.
 /// Never called except through `dialConn`'s dispatch — see that decl and
 /// `dialPlain`'s doc comment for why that indirection matters for the
 /// plaintext-only entry points.
+///
+/// `Where.early` goes with the ClientHello when there is a session for it
+/// (`Conn.request_sent`, `H2Conn.early_sid`). If the connection then cannot be
+/// made, it is made once more without: the server may be another one by now,
+/// or one that fails at early data (RFC 8446 appendix D.3).
 fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Conn {
+    var early: ?EarlySend = if (to.early) |req| .{ .request = req, .octets = .init(c.mem()) } else null;
+    defer if (early) |*y| y.octets.deinit();
+    return c.dialTlsOnce(url, h1_only, to, if (early) |*y| y else null) catch |err| {
+        if (err == error.Canceled or early == null or !early.?.given) return err;
+        try c.checkDeadline(early.?.request.deadline);
+        return c.dialTlsOnce(url, h1_only, to, null);
+    };
+}
+
+/// `tls.Client.EarlyData` for one dial: the request, in the octets of the
+/// protocol the session was for.
+const EarlySend = struct {
+    request: *const EarlyRequest,
+    conn: *Conn = undefined,
+    octets: std.Io.Writer.Allocating,
+    /// It was handed to the TLS client.
+    given: bool = false,
+
+    fn give(ctx: ?*anyopaque, offer: tls.Client.EarlyData.Offer) []const u8 {
+        const y: *EarlySend = @ptrCast(@alignCast(ctx.?));
+        y.render(offer.alpn_protocol) catch return "";
+        const octets = y.octets.written();
+        if (octets.len > offer.max_len) return "";
+        y.given = true;
+        return octets;
+    }
+
+    fn render(y: *EarlySend, alpn_protocol: ?[]const u8) Error!void {
+        const conn = y.conn;
+        const o = &conn.client.options;
+        const w = &y.octets.writer;
+        const q = y.request;
+        if (alpn_protocol) |p| if (http.protocolFromAlpn(p) == .h2) return o.http2.?.vt.start_early(conn, w, q);
+        // As `sendAndReadHead` writes it; an https origin has no forwarding proxy.
+        return writeRequestHeadVia(w, null, o.cookie_jar, q.method, "", q.url, q.headers, o.user_agent, .none, q.strip_sensitive, !o.pool.enabled, q.ask_gzip) catch error.OutOfMemory;
+    }
+};
+
+fn dialTlsOnce(c: *Client, url: http.Url, h1_only: bool, to: *const Where, early: ?*EarlySend) Error!*Conn {
     const o = &c.options;
     const io = c.io;
     if (o.tls.verify == .strict) try c.ensureCaBundle();
@@ -5328,6 +5508,11 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Co
     // `initInto`, not `init`: the session (application traffic keys) is
     // written in place, with no by-value copy left on the dead stack.
     conn.tls_client = @as(tls.Client, undefined);
+    // `EarlySend.render` makes the session before the handshake is over.
+    errdefer if (conn.h2 != null) {
+        _ = o.http2.?.vt.destroy(conn);
+    };
+    if (early) |y| y.conn = conn;
     tls.Client.initInto(&conn.tls_client.?, &conn.sr.interface, &conn.sw.interface, .{
         .host = switch (o.tls.verify) {
             .strict => .{ .explicit = url.host },
@@ -5359,14 +5544,25 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: *const Where) Error!*Co
         // truncation at the layer above.
         .allow_truncation_attacks = true,
         .alpn_protocols = if (o.http2 != null and !h1_only) &http.alpn_offer else &.{},
+        .session_cache = o.tls.sessions,
+        .early_data = if (early) |y| .{ .context = y, .give = EarlySend.give } else null,
     }) catch |err| {
         conn.tls_client = null;
         return switch (err) {
-            error.ReadFailed, error.WriteFailed => error.ConnectFailed,
+            // A cancelation is parked in the stream; the error does not say so,
+            // and `dialTls` must not dial again on it: it came once.
+            error.ReadFailed => if (conn.readFailure() == error.Canceled) error.Canceled else error.ConnectFailed,
+            error.WriteFailed => if (conn.writeFailure() == error.Canceled) error.Canceled else error.ConnectFailed,
             error.Canceled => error.Canceled,
             else => error.TlsFailed,
         };
     };
+    if (conn.tls_client.?.early_data == .accepted) {
+        // Taken, so in the protocol it was written for.
+        if (conn.h2) |h| h.early = null else conn.request_sent = true;
+        return conn;
+    }
+    if (conn.h2 != null) _ = o.http2.?.vt.destroy(conn);
     // Only what we offered can come back (tlsclient refuses anything else).
     if (conn.tls_client.?.alpn_protocol) |chosen| {
         if (http.protocolFromAlpn(chosen) == .h2) try o.http2.?.vt.start(conn);

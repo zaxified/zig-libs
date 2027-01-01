@@ -583,6 +583,7 @@ pub const ProxyHandler = struct {
             .follow_redirects = false, // a proxy relays 3xx, never chases them
             .interim = interim,
             .whole_server = whole_server,
+            .no_early_data = true, // the client did not ask for the risk (RFC 8470 §5.2)
         }) catch |err| return self.onBackendError(rw, req, err);
         defer res.deinit();
         // Before that `deinit`: the task still has the connection.

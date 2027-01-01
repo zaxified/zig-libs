@@ -265,6 +265,15 @@ pub const Method = enum {
         };
     }
 
+    /// Whether the request asks for nothing but an answer (RFC 9110 §9.2.1,
+    /// RFC 10008 for QUERY). Not known, so false, for `.other`.
+    pub fn isSafe(m: Method) bool {
+        return switch (m) {
+            .get, .head, .options, .trace, .query => true,
+            .post, .put, .delete, .patch, .connect, .other => false,
+        };
+    }
+
     /// Whether the same request twice has the effect of one (RFC 9110 §9.2.2,
     /// RFC 10008 for QUERY). Not known, so false, for `.other`.
     pub fn isIdempotent(m: Method) bool {
@@ -708,6 +717,7 @@ test {
     _ = @import("h2_dialed_test.zig");
     _ = @import("h2_slow_peer_test.zig");
     _ = @import("early_answer_test.zig");
+    _ = @import("early_data_test.zig");
     _ = @import("loss_test.zig");
     _ = @import("credit_test.zig");
     _ = @import("priority.zig");

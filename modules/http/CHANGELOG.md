@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **ADDITIVE:** TLS resumption and early data in the client, both off by default.
+  `Client.TlsOptions.sessions` takes a session cache (`Client.SessionCache` over `Client.TlsSession` entries), so a new
+  connection to a server seen before resumes. `TlsOptions.early_data` (needs `sessions`, else
+  `error.InvalidOptions`) sends a request of a safe method without a body together with the ClientHello of such a
+  connection (TLS 1.3 0-RTT, RFC 8470), over HTTP/1.1 and HTTP/2. Such a request can be replayed by whoever records
+  it. When the server refuses it, answers 425, or the connection fails, the request goes once more without early data.
+  `RequestOptions.no_early_data` keeps one request out (`ProxyHandler` sets it on all of its own),
+  `RoundTripRequest.no_early_data` tells a round tripper, `Response.sentEarly` says what happened, and
+  `Method.isSafe` is new.
+  **FIX:** a request canceled by its caller during the TLS handshake fails with `error.Canceled`; it was
+  `error.ConnectFailed`.
 - **2027-01-01** — **BEHAVIOURAL:** two bounds that did not hold (exposure audit of 2026-12-31). **The cap on the
   streams of an HTTP/2 connection (`Limits.max_streams_per_connection`) is said when it is reached.** The server
   waited with its GOAWAY until no handler ran, and with `h2_dispatcher` one nearly always does: a connection with

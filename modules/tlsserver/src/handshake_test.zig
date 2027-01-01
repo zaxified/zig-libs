@@ -44,6 +44,9 @@ const Pipe = struct {
     server_in_len: usize = 0,
     server: *Server,
     handshake_done: bool = false,
+    /// 0-RTT: the server took it, and how many octets of `received` were it.
+    early_accepted: bool = false,
+    early_len: usize = 0,
     /// Application data the server received.
     received: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
@@ -82,8 +85,13 @@ const Pipe = struct {
                 .need_more => {},
                 .handshake_done => p.handshake_done = true,
                 .app_data => |d| try p.received.appendSlice(p.gpa, d),
-                // tlsclient sends no early data.
-                .early_data_accepted, .early_data => return error.UnexpectedEarlyData,
+                .early_data_accepted => p.early_accepted = true,
+                // Before the client's Finished, and only after the acceptance.
+                .early_data => |d| {
+                    if (!p.early_accepted or p.handshake_done) return error.UnexpectedEarlyData;
+                    try p.received.appendSlice(p.gpa, d);
+                    p.early_len += d.len;
+                },
                 .peer_closed => {},
                 .signature_needed => {
                     const key = p.offload_key orelse return error.UnexpectedSignatureRequest;
@@ -150,6 +158,8 @@ const Outcome = struct {
     signed: usize = 0,
     /// The server accepted the client's ECH offer.
     ech: bool = false,
+    /// What the client says became of its early data.
+    early: ZlClient.EarlyDataStatus = .not_sent,
 
     fn deinit(o: Outcome, gpa: std.mem.Allocator) void {
         gpa.free(o.echoed);
@@ -174,9 +184,17 @@ const ClientOffer = struct {
     clock_ms: i64 = 0,
     /// Encrypted Client Hello (`tlsclient` only).
     ech_config_list: ?[]const u8 = null,
+    /// Early data for a resumed connection ("": none; `tlsclient` only).
+    early: []const u8 = "",
+
+    fn give(ctx: ?*anyopaque, _: ZlClient.EarlyData.Offer) []const u8 {
+        const o: *const ClientOffer = @ptrCast(@alignCast(ctx.?));
+        return o.early;
+    }
 };
 
 const ServerSide = struct {
+    early_data: ?*const server_mod.EarlyData = null,
     suites: []const record.CipherSuite = &server_mod.default_cipher_suites,
     groups: []const u16 = &server_mod.default_groups,
     alpn: []const []const u8 = &.{},
@@ -204,6 +222,7 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
         .client_auth = srv.client_auth,
         .ech = srv.ech,
         .key_log = srv.key_log,
+        .early_data = srv.early_data,
     };
     const joiner = try gpa.alloc(u8, inbound.Joiner.bufferLen(inbound.default_max_message));
     defer gpa.free(joiner);
@@ -251,6 +270,7 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
         .request_ocsp = offer.request_ocsp,
         .request_scts = offer.request_scts,
         .ech_config_list = offer.ech_config_list,
+        .early_data = if (offer.early.len != 0) .{ .context = @constCast(&offer), .give = ClientOffer.give } else null,
         .ssl_key_log = srv.client_key_log,
     }) else StdClient.init(&pipe.reader, &pipe.client_out, .{
         .host = .{ .explicit = "localhost" },
@@ -269,9 +289,13 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
         return err;
     };
     // The server learns the handshake is done from the client's Finished,
-    // which the client sends with its first write.
+    // which the client sends with its first write. (A server that took early
+    // data writes, and exports, before that.)
     var exported: [100]u8 = undefined;
-    try testing.expectError(error.HandshakeNotComplete, server.exportKeyingMaterial(&exported, "EXPERIMENTAL-tlsserver", "ctx"));
+    if (server.earlyDataAccepted())
+        try testing.expect(server.canWrite())
+    else
+        try testing.expectError(error.HandshakeNotComplete, server.exportKeyingMaterial(&exported, "EXPERIMENTAL-tlsserver", "ctx"));
     try client.writer.writeAll("GET / HTTP/1.1\r\n\r\n");
     try client.writer.flush();
     try pipe.pump();
@@ -279,7 +303,12 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
     try testing.expect(pipe.handshake_done);
     try testing.expect(server.isConnected());
     try testing.expectEqualStrings("localhost", server.serverName().?);
-    try testing.expectEqualStrings("GET / HTTP/1.1\r\n\r\n", pipe.received.items);
+    // Both sides agree on the early data, and it comes before the rest.
+    const early: ZlClient.EarlyDataStatus = if (C == ZlClient) client.early_data else .not_sent;
+    try testing.expectEqual(early == .accepted, server.earlyDataAccepted());
+    try testing.expectEqual(early == .accepted, pipe.early_accepted);
+    try testing.expectEqualStrings(if (early == .accepted) offer.early else "", pipe.received.items[0..pipe.early_len]);
+    try testing.expectEqualStrings("GET / HTTP/1.1\r\n\r\n", pipe.received.items[pipe.early_len..]);
 
     // The exporter: the client's (tlsclient's own RFC 8446 §7.5 code) over
     // more than one HKDF block, with and without a context.
@@ -323,6 +352,7 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
         .peer = if (server.peerCertificate()) |p| try gpa.dupe(u8, p) else null,
         .signed = pipe.signed,
         .ech = server.echAccepted(),
+        .early = early,
     };
 }
 
@@ -1165,6 +1195,93 @@ test "tlsclient ↔ Server: tickets, then resumed handshakes, every suite" {
             // The client shows the chain it kept with the ticket.
             try testing.expectEqualSlices(u8, &certs.p256_cert, info.peerCertificates()[0]);
         }
+    }
+}
+
+test "tlsclient ↔ Server: early data over TCP, every suite, in one record and in several, and the secret both sides log" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    var tf: TicketFixture = undefined;
+    tf.init();
+    var strikes: tlsresume.replay.StrikeRegister = .init(testing.allocator, 16, 3600 * 1000);
+    defer strikes.deinit();
+    const early: server_mod.EarlyData = .{ .max_size = 20_000, .replay = server_mod.strikeRegisterGuard(&strikes) };
+    const long: [20_000]u8 = @splat('e');
+    for ([_]record.CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| {
+        errdefer std.debug.print("suite {t}\n", .{suite});
+        const entries = try testing.allocator.alloc(ZlClient.ClientSession, 1);
+        defer testing.allocator.free(entries);
+        var cache: ZlClient.SessionCache = .init(entries, null);
+        defer cache.deinit();
+        var sink: LogSink = .{};
+        // A full handshake, then twice with the ticket of the one before.
+        for ([_][]const u8{ "GET /early HTTP/1.1\r\n\r\n", "GET /early HTTP/1.1\r\n\r\n", &long }, 0..) |text, round| {
+            sink.clear();
+            var client_buf: [8 * KeyLog.max_line_len]u8 = undefined;
+            var client_w: std.Io.Writer = .fixed(&client_buf);
+            var client_log: ZlClient.SslKeyLog = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &client_w };
+            const srv: ServerSide = .{ .suites = &.{suite}, .tickets = &tf.tickets, .alpn = &.{"h2"}, .early_data = &early, .key_log = sink.keyLog(), .client_key_log = &client_log };
+            const o = try handshake(ZlClient, testing.allocator, &ck, srv, .{ .session_cache = &cache, .alpn = &.{ "h2", "http/1.1" }, .early = text });
+            defer testing.allocator.free(o.echoed);
+            try testing.expectEqualStrings("hello there", o.echoed);
+            try testing.expectEqual(round != 0, o.resumed);
+            try testing.expectEqual(if (round == 0) ZlClient.EarlyDataStatus.not_sent else .accepted, o.early);
+            try sink.expectOnce(round != 0);
+            var theirs = std.mem.tokenizeScalar(u8, client_w.buffered(), '\n');
+            while (theirs.next()) |line| if (std.mem.startsWith(u8, line, "CLIENT_EARLY_TRAFFIC_SECRET ")) {
+                try testing.expect(round != 0);
+                try testing.expect(std.mem.find(u8, sink.text(), line) != null);
+                break;
+            } else try testing.expectEqual(@as(usize, 0), round);
+        }
+    }
+}
+
+test "tlsclient ↔ Server: early data refused -- a replay guard, a retry, a lost key, another protocol or suite, no early data any more -- and the connection goes on" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    const Guard = struct {
+        fn admit(ctx: ?*anyopaque, _: []const u8, _: i64) bool {
+            const yes: *const bool = @ptrCast(@alignCast(ctx.?));
+            return yes.*;
+        }
+    };
+    const Case = enum { none, guard, retry, lost_key, protocol, suite, turned_off };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var tf: TicketFixture = undefined;
+        tf.init();
+        var admit = true;
+        const early: server_mod.EarlyData = .{ .replay = .{ .ctx = &admit, .admit = Guard.admit } };
+        const entries = try testing.allocator.alloc(ZlClient.ClientSession, 1);
+        defer testing.allocator.free(entries);
+        var cache: ZlClient.SessionCache = .init(entries, null);
+        defer cache.deinit();
+        var srv: ServerSide = .{ .suites = &.{.aes_128_gcm_sha256}, .tickets = &tf.tickets, .alpn = &.{"h2"}, .early_data = &early };
+        const offer: ClientOffer = .{ .session_cache = &cache, .alpn = &.{ "h2", "http/1.1" }, .early = "GET /early HTTP/1.1\r\n\r\n" };
+        const first = try handshake(ZlClient, testing.allocator, &ck, srv, offer);
+        testing.allocator.free(first.echoed);
+        switch (case) {
+            .none => {},
+            .guard => admit = false,
+            .retry => srv.groups = &.{@backingInt(std.crypto.tls.NamedGroup.secp521r1)},
+            .lost_key => {
+                tf.ring = .init();
+                tf.ring.rotate(2, &@as([32]u8, @splat(0x4d)), 1_900_000_000);
+            },
+            .protocol => srv.alpn = &.{"http/1.1"},
+            .suite => srv.suites = &.{.chacha20_poly1305_sha256},
+            .turned_off => srv.early_data = null,
+        }
+        const o = try handshake(ZlClient, testing.allocator, &ck, srv, offer);
+        defer testing.allocator.free(o.echoed);
+        try testing.expectEqualStrings("hello there", o.echoed);
+        try testing.expectEqual(if (case == .none) ZlClient.EarlyDataStatus.accepted else .rejected, o.early);
+        try testing.expectEqual(case != .lost_key and case != .suite, o.resumed);
+        try testing.expectEqual(case == .retry, o.retried);
+        try testing.expectEqualStrings(if (case == .protocol) "http/1.1" else "h2", o.alpn.?);
     }
 }
 
