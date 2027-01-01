@@ -480,11 +480,11 @@ test "over HTTP/3 where a side has no datagrams the same packets go in capsules 
 }
 
 test "over HTTP/1.1 the request is an Upgrade, the answer a 101, and the packets go in capsules" {
-    for ([_]@FieldType(Rig.How, "over"){ .h1, .h1s }) |over| {
+    for (comptime built(&.{ .{ .over = .h1 }, .{ .over = .h1s } })) |how| {
         var rig: Rig = undefined;
-        try rig.start(.{ .over = over });
+        try rig.start(how);
         defer rig.stop();
-        errdefer std.debug.print("  over {t}\n", .{over});
+        errdefer std.debug.print("  over {t}\n", .{how.over});
         var status: u16 = 0;
         // As many fields of its own as a request may have.
         const fields: [root.client.max_headers]http.Header = @splat(.{ .name = "X-A", .value = "b" });
@@ -510,7 +510,20 @@ test "over HTTP/1.1 the request is an Upgrade, the answer a 101, and the packets
 }
 
 /// What carries a tunnel's packets: QUIC datagrams, capsules over HTTP/3, over HTTP/1.1 and over HTTP/2.
-const carriers = [_]Rig.How{ .{}, .{ .client_datagrams = false }, .{ .over = .h1 }, .{ .over = .h2 } };
+const carriers = built(&.{ .{}, .{ .client_datagrams = false }, .{ .over = .h1 }, .{ .over = .h2 } });
+
+/// Those of `all` that this build has: with TLS left out of it (`-Dprofile=small`) HTTP/1.1 in the clear alone. A rig of
+/// another one skips the whole test, and with it the ones behind it in the list.
+fn built(comptime all: []const Rig.How) []const Rig.How {
+    if (http.Server.tls_enabled) return all;
+    comptime {
+        var some: []const Rig.How = &.{};
+        for (all) |how| {
+            if (how.over == .h1) some = some ++ [_]Rig.How{how};
+        }
+        return some;
+    }
+}
 
 fn carrierName(how: Rig.How) []const u8 {
     return if (how.over == .h2) "HTTP/2" else if (how.over != .h3) "HTTP/1.1" else if (how.client_datagrams) "HTTP/3, datagrams" else "HTTP/3, capsules";
@@ -666,7 +679,7 @@ test "a request for one target and one protocol limits its tunnel to them both w
 }
 
 test "each tunnel has its own address: what comes for one goes to it alone, none sends as another, and a place that is free is given again" {
-    for ([_]Rig.How{ .{}, .{ .over = .h1 }, .{ .over = .h2 } }) |how| {
+    for (comptime built(&.{ .{}, .{ .over = .h1 }, .{ .over = .h2 } })) |how| {
         var rig: Rig = undefined;
         try rig.start(how);
         defer rig.stop();
@@ -715,7 +728,7 @@ test "each tunnel has its own address: what comes for one goes to it alone, none
 }
 
 test "a request for addresses is answered entry by entry: the address the tunnel has, or a refusal" {
-    for ([_]Rig.How{ .{}, .{ .over = .h1 }, .{ .over = .h2 } }) |how| {
+    for (comptime built(&.{ .{}, .{ .over = .h1 }, .{ .over = .h2 } })) |how| {
         var rig: Rig = undefined;
         try rig.start(how);
         defer rig.stop();
@@ -757,6 +770,7 @@ test "a request for addresses is answered entry by entry: the address the tunnel
 }
 
 test "a handler gives a client its own prefixes and routes, and the proxy holds them against its packets" {
+    if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
     for ([_]Rig.How{ .{}, .{ .over = .h2 } }) |how| {
         errdefer std.debug.print("  over {s}\n", .{carrierName(how)});
         try givenByTheHandler(how);
@@ -872,6 +886,7 @@ test "a request that is not one for a tunnel, or that asks for what cannot be on
 }
 
 test "a proxy without a device, or whose device is gone, refuses with 503 and says that the failure is its own" {
+    if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
     for ([_]Rig.How{ .{}, .{ .over = .h2 } }) |how| {
         errdefer std.debug.print("  over {s}\n", .{carrierName(how)});
         try withoutADevice(how);
@@ -956,6 +971,7 @@ test "a device that gives nothing more is said in the counts, and a proxy that r
 }
 
 test "the tunnels of a proxy are bounded: one more is refused until one ends; and a proxy gives only the addresses it has" {
+    if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
     for ([_]Rig.How{ .{}, .{ .over = .h2 } }) |how| {
         errdefer std.debug.print("  over {s}\n", .{carrierName(how)});
         try oneTunnel(how);
@@ -1066,7 +1082,7 @@ test "a capsule of the client that breaks a rule resets its tunnel; what is soun
         .{ .bytes = &seventeen, .fails = error.TooMany },
         .{ .bytes = "\x02\x48\x81", .fails = error.TooMany },
     };
-    for ([_]Rig.How{ .{}, .{ .over = .h1 }, .{ .over = .h2 } }) |how| {
+    for (comptime built(&.{ .{}, .{ .over = .h1 }, .{ .over = .h2 } })) |how| {
         var rig: Rig = undefined;
         try rig.start(how);
         defer rig.stop();
@@ -1790,7 +1806,7 @@ test "a link ends with an error when its device fails, over datagrams and over c
 }
 
 test "a link whose tunnel the proxy ends returns, and without an error" {
-    for ([_]Rig.How{ .{ .proxy = with(.{ .idle_ms = 150 }) }, .{ .over = .h1, .proxy = with(.{ .idle_ms = 150 }) } }) |how| {
+    for (comptime built(&.{ .{ .proxy = with(.{ .idle_ms = 150 }) }, .{ .over = .h1, .proxy = with(.{ .idle_ms = 150 }) } })) |how| {
         var rig: Rig = undefined;
         try rig.start(how);
         defer rig.stop();

@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src e8b883f388f88511
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src 15baccbf537f25ef
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1604,6 +1604,8 @@ over a kernel's QUIC sockets has to answer these.
 - **Source re-pin 2027-01-01, third (no run, `7b8d6e0bb29327bc` → `66f44fb23a257e8b`):** tests only: a new file,
   `server_declared_test.zig` (a request whose head declares more than its route's limit is answered 413 at the head
   and its stream is not reset), and its import in `root.zig`.
+- **Source re-pin 2027-01-01, third (no run, `e8b883f388f88511` → `15baccbf537f25ef`):** tests only: the page of 100 requests stands beside 12
+  slow clients, not 24, which were more than its ceiling of 2 MiB has room for.
 - **Source re-pin 2027-01-01, second (no run, `0b1a084b58aba3c5` → `b067b86c7d2e7278`):** tests only: the test client
   of `serve_harness.zig` says how a visit stands when a wait for it runs out (`Client.stuck`, `report`, `watch`, and what
   a turn leaves for it in `Visit.seen`), with a test of that report; `begin` asks for a stack trace at a crash.
@@ -1668,16 +1670,11 @@ over a kernel's QUIC sockets has to answer these.
   than the bound allows; the figures were not printed). It was a run that compiled the module first; four runs after
   it passed, three of them beside the same suite of another tree, and so did that tree. Cause not known: on a repeat
   run with `HTTP3_STATS=1`, which prints ceiling, held, closed and connections. Size: S.
-- **Two more tests of `serve_memory_test` failed once each, on a loaded machine** (2026-12-31). "max_memory: a page
-  of 100 requests at once is served beside 100 slow clients …" beside three other jobs: 96 of 100 left after 768
-  visits, 767 of them refused, in 60 s (15 handlers running, 18 connections); the 25 `max_memory` tests alone passed
-  right after it. "max_memory: what handlers hold for clients that have gone …" in the ReleaseSafe lane on arm64 of
-  the full CI, without a figure printed. Both tests wait fixed times (300 and 700 ms) for a state of the server.
-  The first one failed a second time the same day with nothing else running, and with the same figure: 96 of 100
-  left after 756 visits, 755 of them refused, in 60 s. Four answers and then refusals for a minute, twice, is a state
-  that does not end and not a slow machine: either the test's slow clients hold what the page waits for, or the
-  server keeps refusing after what was held is free. Wanted: find which, with the server's figures printed at the
-  failure; the waits ask those figures instead of the clock. Size: S to M.
+- **One more test of `serve_memory_test` failed once** (2026-12-31): "max_memory: what handlers hold for clients that have gone
+  …" in the ReleaseSafe lane on arm64 of the full CI, without a figure printed. It waits fixed times (300 and 700 ms) for a
+  state of the server. Wanted: the server's figures printed at the failure; the waits ask those figures instead of the clock.
+  Size: S. (Its neighbour "a page of 100 requests at once …", which failed three times, is explained since 2027-01-01: its
+  24 slow clients were more than 2 MiB have room for, so the page could find the server full for good. It has 12 now.)
 - **Test `client_test` "moveIfChanged: the same address through another router or interface is a move …" failed
   once beside two other suites** (2026-12-31): at the move to another address right after a move, `moved` was 0 where
   1 is expected; the eight `moveIfChanged` tests alone passed right after it. Not looked into. A guess to check

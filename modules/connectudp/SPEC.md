@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2027-01-01 · mutation 2027-01-01 (378/396, 18 eq) · src a550fb76ae3fa2e0
+**Audit:** review 2027-01-01 · mutation 2027-01-01 (378/396, 18 eq) · src 239c034cdddc35dd
 
 **Hardening:** fuzz 2026-12-31 (CONNECTUDP_FUZZ, ReleaseSafe: targets through templates and back, requests with one octet changed, templates of drawn pieces, any octets as a datagram, the default policy on drawn addresses; 400,000 seeds, every label reached; the proxy's and the client's reading of a stream is not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and already encrypted by whoever cares
 
@@ -288,6 +288,9 @@ was understood and will not be served for this client, and a 502 reads as a faul
 
 `zig build interop-connectudp` needs Go and the network once (`tools/README.md`). The card's `**Audit:**` line is the
 current review and mutation score.
+
+**Source re-pin 2027-01-01** (no run, `a550fb76ae3fa2e0` → `239c034cdddc35dd`): tests only: a build without TLS runs the
+loops over carriers with HTTP/1.1 alone, where a rig of another one skipped the whole test.
 
 **Review 2026-12-31** (read-only, an independent reader, before the first merge): 3 HIGH, 8 MEDIUM, 8 LOW; all
 answered in the same change. The HIGH ones: an HTTP/1.1 client that stops reading held its tunnel for as long as it
