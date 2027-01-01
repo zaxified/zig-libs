@@ -7,6 +7,7 @@ const std = @import("std");
 const testing = std.testing;
 const quic = @import("root.zig");
 const endpoint = @import("endpoint.zig");
+const token = @import("token.zig");
 const town = @import("sim/town.zig");
 const Rig = @import("endpoint_rules_test.zig").Rig;
 const Address = quic.Address;
@@ -214,7 +215,6 @@ test "each kind of answer has its own rate: one that is used up leaves the other
 }
 
 test "one host: Retries are not counted" {
-    const always_retry: endpoint.Load = .{ .handshakes = 0, .octets = 1 << 30 };
     var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .retries_per_second = 1000, .answers_per_address = 1 }) });
     defer r.deinit();
     const e = r.server();
@@ -261,4 +261,258 @@ test "one host: refusals have the share too, and a number above a thousand milli
     try c.check();
     c.answers_per_address = 1_000_000_001;
     try testing.expectError(error.InvalidConfig, c.check());
+}
+
+// ── handshakes ──────────────────────────────────────────────────────────────
+
+const always_retry: endpoint.Load = .{ .handshakes = 0, .octets = 1 << 30 };
+const sixteen: endpoint.Load = .{ .handshakes = 16, .octets = 1 << 30 };
+
+/// A new client at `who` that does what a Retry asks: what the server makes of the Initial it comes back with.
+fn knock(r: *Rig, who: Address) !?endpoint.Outcome {
+    const n = try r.t.connect(0, .{});
+    const o = r.hit(r.server(), who, (try r.transmit(n)).?) orelse return null;
+    if (o != .reply) return o;
+    r.clientOf(n).receive(r.t.now, .{ .local = r.t.hosts[1].address, .remote = r.t.hosts[0].address, .bytes = r.reply[0..o.reply.len] });
+    return r.hit(r.server(), who, (try r.transmit(n)).?);
+}
+
+/// It comes in, or it is not answered. All tables are looked at after each.
+fn enters(r: *Rig, who: Address) !?endpoint.Handle {
+    defer town.audit(r.server()) catch unreachable;
+    const o = (try knock(r, who)) orelse return null;
+    return try r.server().accept(r.t.now, o.incoming, .{ .tls = &r.t.tls });
+}
+
+/// Where the handshakes of a host are counted: worked out here, not asked of the endpoint.
+fn placesOf(e: *const endpoint.Endpoint, who: Address) [2]u16 {
+    var host: [17]u8 = undefined;
+    token.hostOctets(&host, &who);
+    const h = e.routes.ofHost(0x80, &host);
+    return .{ @intCast(h % 512), @intCast(h / 65536 % 512) };
+}
+
+fn heldBy(e: *const endpoint.Endpoint, who: Address) [2]endpoint.Load {
+    const at = placesOf(e, who);
+    return .{ e.host_loads[0][at[0]], e.host_loads[1][at[1]] };
+}
+
+/// Two hosts that have the same place in `row` and different ones in the other row.
+fn pairIn(e: *const endpoint.Endpoint, row: usize) ![2]u16 {
+    for (100..1100) |i| for (i + 1..1100) |j| {
+        const a = placesOf(e, from(@intCast(i)));
+        const b = placesOf(e, from(@intCast(j)));
+        if (a[row] == b[row] and a[1 - row] != b[1 - row]) return .{ @intCast(i), @intCast(j) };
+    };
+    return error.NoSuchPair;
+}
+
+fn nothingCounted(e: *const endpoint.Endpoint) !void {
+    for (&e.host_loads) |*row| for (row) |x| try testing.expectEqual(endpoint.Load{ .handshakes = 0, .octets = 0 }, x);
+}
+
+fn port(who: Address, p: u16) Address {
+    var x = who;
+    x.setPort(p);
+    return x;
+}
+
+test "one host: a host that answers every Retry has a quarter of the handshakes under way, and the others come in" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .drop_from = sixteen }) });
+    defer r.deinit();
+    const e = r.server();
+    // Sixteen clients of one host, each at a port of its own, fill the server's handshakes, or would.
+    var in: [16]?endpoint.Handle = undefined;
+    for (&in, 0..) |*h, i| h.* = try enters(&r, port(from(1), @intCast(5000 + i)));
+    for (in, 0..) |h, i| try testing.expectEqual(i < 4, h != null);
+    var s = e.stats();
+    try testing.expectEqual([3]u64{ 4, 12, 12 }, [3]u64{ s.half_open.handshakes, s.dropped_full, s.dropped_address });
+    // Counted where this test says the host has its places, with every octet the four hold.
+    for (heldBy(e, from(1))) |x| try testing.expectEqual(endpoint.Load{ .handshakes = 4, .octets = s.half_open.octets }, x);
+    try testing.expect(s.half_open.octets > 4 * 20_000);
+    // Somebody else comes in, as if the first host were not there.
+    const other = (try enters(&r, from(2))).?;
+    try testing.expect((try enters(&r, from(1))) == null);
+    for (heldBy(e, from(2))) |x| try testing.expectEqual(@as(u32, 1), x.handshakes);
+    // A handshake of the host that is over, by whatever end, makes room for its next client, and for one.
+    e.release(in[0].?);
+    try testing.expect((try enters(&r, from(1))) != null);
+    try testing.expect((try enters(&r, from(1))) == null);
+    s = e.stats();
+    try testing.expectEqual([3]u64{ 5, 14, 14 }, [3]u64{ s.half_open.handshakes, s.dropped_full, s.dropped_address });
+    // Everything goes back.
+    e.release(other);
+    for (e.slots, 0..) |*x, i| if (x.c != null) e.release(.{ .index = @intCast(i), .generation = x.generation });
+    try town.audit(e);
+    try nothingCounted(e);
+}
+
+test "one host: clients that wait are counted, and the place of one that is ignored, refused or released comes back" {
+    const two: endpoint.Load = .{ .handshakes = 2, .octets = 1 << 30 };
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .handshakes_per_address = two }) });
+    defer r.deinit();
+    const e = r.server();
+    const a = (try knock(&r, from(1))).?.incoming;
+    const b = (try knock(&r, from(1))).?.incoming;
+    try town.audit(e);
+    for (heldBy(e, from(1))) |x| try testing.expectEqual(endpoint.Load{ .handshakes = 2, .octets = 0 }, x);
+    try testing.expect((try knock(&r, from(1))) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_address);
+    e.ignore(a);
+    try town.audit(e);
+    const c = (try knock(&r, from(1))).?.incoming;
+    try testing.expect((try knock(&r, from(1))) == null);
+    _ = e.refuse(r.t.now, b, &r.reply);
+    try town.audit(e);
+    const d = (try knock(&r, from(1))).?.incoming;
+    try testing.expect((try knock(&r, from(1))) == null);
+    // One that is accepted keeps its place, now with what it holds.
+    const h = try e.accept(r.t.now, c, .{ .tls = &r.t.tls });
+    try town.audit(e);
+    for (heldBy(e, from(1))) |x| try testing.expectEqual(endpoint.Load{ .handshakes = 2, .octets = e.stats().half_open.octets }, x);
+    try testing.expect((try knock(&r, from(1))) == null);
+    e.release(h);
+    try town.audit(e);
+    const f = (try knock(&r, from(1))).?.incoming;
+    try testing.expectEqual(@as(u64, 4), e.stats().dropped_address);
+    e.ignore(d);
+    e.ignore(f);
+    try town.audit(e);
+    try nothingCounted(e);
+    // What comes back from a Retry with its token and is no Initial packet after all (an octet of what is
+    // encrypted is changed) is junk: counted while it waits, as nobody has looked into it yet, and not after.
+    const n = try r.t.connect(0, .{});
+    const o = r.hit(e, from(1), (try r.transmit(n)).?).?;
+    r.clientOf(n).receive(r.t.now, .{ .local = r.t.hosts[1].address, .remote = r.t.hosts[0].address, .bytes = r.reply[0..o.reply.len] });
+    const back = r.copy((try r.transmit(n)).?);
+    back[900] ^= 1;
+    const id = r.hit(e, from(1), back).?.incoming;
+    try testing.expect(e.incoming(id).?.validated == .retry);
+    for (heldBy(e, from(1))) |x| try testing.expectEqual(endpoint.Load{ .handshakes = 1, .octets = 0 }, x);
+    try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+    try town.audit(e);
+    try nothingCounted(e);
+}
+
+test "one host: what its handshakes hold has a share too, which can end before their number does" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    const e = r.server();
+    const cfg = &r.t.server().cfg;
+    // What one handshake holds depends on the build (three times as much without AES instructions), and every one
+    // that is accepted here holds the same but for some octets: the shares are set by it.
+    const first = (try enters(&r, from(1))).?;
+    const each = e.stats().half_open.octets;
+    try testing.expect(each > 20_000);
+    // Exactly what the host holds: the share is reached, as `drop_from` is by what all hold.
+    cfg.handshakes_per_address = .{ .handshakes = 100, .octets = each };
+    try testing.expect((try enters(&r, from(1))) == null);
+    // Half as much again: a second one, and no third.
+    cfg.handshakes_per_address = .{ .handshakes = 100, .octets = each + each / 2 };
+    const second_one = (try enters(&r, from(1))).?;
+    try testing.expect((try enters(&r, from(1))) == null);
+    try testing.expectEqual(@as(u64, 2), e.stats().dropped_address);
+    for (heldBy(e, from(1))) |x| try testing.expectEqual(endpoint.Load{ .handshakes = 2, .octets = e.stats().half_open.octets }, x);
+    // The others are not asked what that host holds.
+    try testing.expect((try enters(&r, from(2))) != null);
+    // Without a value the share is a quarter of the octets of `drop_from` too: here again one handshake and a half.
+    cfg.handshakes_per_address = null;
+    cfg.drop_from.octets = 6 * each;
+    try testing.expect((try enters(&r, from(1))) == null);
+    e.release(first);
+    try testing.expect((try enters(&r, from(1))) != null);
+    try testing.expect((try enters(&r, from(1))) == null);
+    e.release(second_one);
+    for (e.slots, 0..) |*x, i| if (x.c != null) e.release(.{ .index = @intCast(i), .generation = x.generation });
+    try nothingCounted(e);
+}
+
+test "one host: an address that proved nothing is not counted, so nobody uses up a host's share under its name" {
+    const eight: endpoint.Load = .{ .handshakes = 8, .octets = 1 << 30 };
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = eight, .drop_from = sixteen }) });
+    defer r.deinit();
+    const e = r.server();
+    // Eight Initials that name the host, maybe forged: no Retry is asked yet, and twice its share comes in.
+    for (0..8) |_| {
+        const sent = try r.initial(.{});
+        _ = try e.accept(r.t.now, r.hit(e, from(1), sent).?.incoming, .{ .tls = &r.t.tls });
+    }
+    try town.audit(e);
+    try nothingCounted(e);
+    try testing.expectEqual(@as(u64, 0), e.stats().retries);
+    // The host itself, which answers the Retry that is asked from now on, has all of its share left.
+    for (0..6) |i| try testing.expectEqual(i < 4, (try enters(&r, from(1))) != null);
+    const s = e.stats();
+    try testing.expectEqual([4]u64{ 12, 6, 2, 2 }, [4]u64{ s.half_open.handshakes, s.retries, s.dropped_full, s.dropped_address });
+}
+
+test "one host: two hosts that meet in one row do not share what they may have; an IPv6 host is a /64; 0 is no share" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .drop_from = sixteen }) });
+    defer r.deinit();
+    const e = r.server();
+    const measured = (try enters(&r, from(9))).?;
+    const each = e.stats().half_open.octets;
+    e.release(measured);
+    // In each row a pair that has the same place there and different ones in the other row. Once the share ends by
+    // the number of handshakes, a quarter of sixteen, and once by what two and a half of them hold.
+    for ([_]bool{ false, true }) |by_octets| for (0..2) |row| {
+        const pair = try pairIn(e, row);
+        r.t.server().cfg.handshakes_per_address = if (by_octets) .{ .handshakes = 100, .octets = 2 * each + each / 2 } else null;
+        const most: usize = if (by_octets) 3 else 4;
+        for (0..6) |i| try testing.expectEqual(i < most, (try enters(&r, from(pair[0]))) != null);
+        for (0..6) |i| try testing.expectEqual(i < most, (try enters(&r, from(pair[1]))) != null);
+        // Both are counted in the place they share, which so has all there is.
+        try testing.expectEqual(endpoint.Load{ .handshakes = @intCast(2 * most), .octets = e.stats().half_open.octets }, e.host_loads[row][placesOf(e, from(pair[0]))[row]]);
+        for (e.slots, 0..) |*x, i| if (x.c != null) e.release(.{ .index = @intCast(i), .generation = x.generation });
+        try nothingCounted(e);
+    };
+    r.t.server().cfg.handshakes_per_address = null;
+    // The last 64 bits of an IPv6 address are its owner's to choose, the port also.
+    var six: Address = .{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 4433 } };
+    for (0..6) |i| {
+        six.ip6.bytes[15] = @intCast(i + 1);
+        six.ip6.bytes[8] = @intCast(i * 40);
+        try testing.expectEqual(i < 4, (try enters(&r, port(six, @intCast(6000 + i)))) != null);
+    }
+    six.ip6.bytes[7] = 2;
+    try testing.expect((try enters(&r, six)) != null);
+    for (e.slots, 0..) |*x, i| if (x.c != null) e.release(.{ .index = @intCast(i), .generation = x.generation });
+
+    // No share: one host may have all there is, and nothing is counted for it.
+    var q: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .drop_from = sixteen, .handshakes_per_address = endpoint.Load{ .handshakes = 0, .octets = 0 } }) });
+    defer q.deinit();
+    for (0..18) |i| try testing.expectEqual(i < 16, (try enters(&q, from(1))) != null);
+    try testing.expectEqual([2]u64{ 2, 0 }, [2]u64{ q.server().stats().dropped_full, q.server().stats().dropped_address });
+    try nothingCounted(q.server());
+    // A number of the caller's own, and of a quarter of one handshake one is left.
+    const six_of: endpoint.Load = .{ .handshakes = 6, .octets = 1 << 30 };
+    var p: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .drop_from = sixteen, .handshakes_per_address = six_of }) });
+    defer p.deinit();
+    for (0..8) |i| try testing.expectEqual(i < 6, (try enters(&p, from(1))) != null);
+    var o: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .drop_from = endpoint.Load{ .handshakes = 3, .octets = 1 << 30 } }) });
+    defer o.deinit();
+    for (0..3) |i| try testing.expectEqual(i < 1, (try enters(&o, from(1))) != null);
+    try testing.expect((try enters(&o, from(2))) != null);
+}
+
+test "one host: handshakes that run to their end give back what was counted for them, octet by octet" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    const e = r.server();
+    const t = r.t;
+    var clients: [6]u32 = undefined;
+    var most: endpoint.Load = .{ .handshakes = 0, .octets = 0 };
+    for (0..400) |step| {
+        if (step % 3 == 0 and step / 3 < clients.len) clients[step / 3] = try t.connect(0, .{});
+        try t.run(ms / 4);
+        try town.audit(e);
+        // All of them are that host's and came back from a Retry: what it has is all there is, at every step.
+        const s = e.stats();
+        for (heldBy(e, t.hosts[1].address)) |x| try testing.expectEqual(endpoint.Load{ .handshakes = s.half_open.handshakes + s.waiting, .octets = s.half_open.octets }, x);
+        most = .{ .handshakes = @max(most.handshakes, s.half_open.handshakes), .octets = @max(most.octets, s.half_open.octets) };
+    }
+    try testing.expect(most.handshakes >= 2 and most.octets > 40_000);
+    for (clients) |n| try testing.expectEqual(End.done, t.ends.items[n]);
+    try testing.expectEqual([3]u64{ 6, 6, 0 }, [3]u64{ e.stats().retry_clients, e.stats().established, e.stats().dropped_address });
+    try nothingCounted(e);
 }

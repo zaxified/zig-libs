@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (3917/4077, 160 eq) · src d2d0cc1e28b8f3e3
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (3950/4110, 160 eq) · src fc6474840122063a
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -1603,6 +1603,7 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 2 | real addresses that ask for much and take little, or send what nobody reads | each connection within its flow control and `send_conn_cap`; all together only with `Config.ceiling`, see "The ceiling" | slower, then refused, then closed |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than anything that causes one, so one in a row at most; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
+| 2 | one host that answers every Retry and says nothing after it | `handshakes_per_address`: a quarter of `drop_from` for one host, 1,000 handshakes or 32 MiB; the rest is the others'. Hosts that proved nothing are not counted and stop at `retry_from` | silence for that host, `Stats.dropped_address`; several hosts have a share each |
 | — | one host that asks for answers without end (junk for connections nobody has, versions nobody speaks, Initials for a server that is full) | `answers_per_address`: of each kind a quarter of `answers_per_second` for one host, so 25 a second; the rest is the others' | silence for that host, `Stats.unsaid_address` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
 | — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
@@ -1622,6 +1623,23 @@ A host has one place for each kind, found by the routes' keyed hash of kind and 
 with the key drawn for each endpoint nobody can arrange that, and by chance it is one host in 512 for each place in use (a test counts them among 4,000 hosts).
 The share was made a part of the kind's rate and not a number of its own after a note of the session that holds `quic`'s recovery: a fixed ten a second is too little for resets to a host with many connections,
 and a part follows what the operator set.
+
+**The share of one host of the handshakes** (`Config.handshakes_per_address`, since 2027-01-01; exposure audit of 2026-12-31). `drop_from` is the endpoint's, and until then one host could have all of it:
+one that answered every Retry and then said nothing, some 400 Initials a second, held 4,000 handshakes within their time of 10 s, and no new client was answered any more, whoever it was.
+Now a host (as above: an IPv4 address or an IPv6 /64, at any port) has a share of the handshakes under way, clients that wait for `accept` included, and of the octets they hold:
+null, the default, is a quarter of `drop_from` (1,000 handshakes and 32 MiB, one handshake at least), a value is that value, 0 handshakes is no share. From there on the host's new clients are not answered,
+as past `drop_from` (`Stats.dropped_address`, counted in `dropped_full` too): a client that is turned away so sends its Initial again, and comes in when one of its host's handshakes is over.
+Like `drop_from` it says when no more are taken in: those that are in may still grow by what a handshake needs.
+*Who is counted:* a client whose Initial brought a token, of a Retry or of an earlier visit (NEW_TOKEN, at any use). An address that proved nothing can be forged, so a count of those would let
+anybody use up the share of somebody else's host under its name; such clients are bounded by `retry_from` as before, which is half of `drop_from` at most in handshakes. A token proves where its client is, but for
+one read on the way and used again from a forged address, which only somebody on the path can do.
+*What it does not do:* somebody with several hosts has a share for each, so four hosts at the default fill `drop_from` as one did, and an IPv6 /56 holds 256 of them: the share takes the attack from one
+address, not from a network. The octets that 0-RTT may add are bounded for all together (`retry_from.octets`), not for a host. Clients behind one address share it, and are turned away together when it is full.
+*Where it is kept:* two rows of 512 places of 16 octets in the endpoint itself (16 KiB, `Endpoint.host_loads`; nothing is allocated), each the handshakes and octets of the hosts that fall into it. A host has one place in each
+row, both from one keyed hash of the host (the routes' key, drawn for each endpoint), and what it is held to is the smaller of the two: a host that meets a busy one in one row is not held to less for it,
+only one that meets busy hosts in both, which by chance is one pair of hosts in 262,144 and cannot be arranged without the key. A connection and a client that waits remember their two places (5 octets, in
+room their records had), so what is counted goes back exactly: the town's audit of every table, which the fuzz driver of the endpoint calls at every step, compares both rows with what the slots and the waiting clients say.
+*Cost:* one SipHash of 19 octets for each Initial that brings a token, and two sums for each change of what a counted handshake holds; not measured.
 
 **What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`, and since 2026-12-30 `retries_per_second` in 24 bits: one word of 64, so one atomic load) that endpoints of all threads share and
 its owner may store anew at any time. With it the three are the value's and not the configuration's, so a `store` that leaves one out sets its default. The rate of Retries is each endpoint's own, read with the value: a lower one holds from the next datagram on. It is loaded once for each `Endpoint.receive`; a client's factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
@@ -2042,6 +2060,13 @@ and a test was added that holds it, also where the 32 bits wrap. No defect behin
 **Mutation 2027-01-01, delta of `accept`'s rule for Initials without a ClientHello (2 mutants, ReleaseSafe, of
 `endpoint.zig`; the tests of `endpoint_rules_test` for each):** 2 killed, 0 open.
 
+**Mutation 2027-01-01, delta of the share of one host of the handshakes (33 mutants, ReleaseSafe, of `endpoint.zig`:
+who is counted, the two bounds and their defaults, the two places of a host and the smaller of them, and every place
+where a count begins, moves and ends; the tests of `endpoint_hosts_test`, `endpoint_attack_test`,
+`endpoint_rules_test` and `endpoint_load_test` for each):** 33 killed, 0 open. Twelve of them by the town's audit
+of the two rows, which the new tests call after every step, or by the count going below zero; the others by what
+the tests expect of who comes in.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -2229,14 +2254,11 @@ not change.
   over a round trip of 300 ms its 4 MB arrived half a second before ours (5.0 to 5.3 s against 5.6 to 5.7 s), which
   is 1.7 doublings (reckoned). To decide with it: what a server may send to an address it has only just proved,
   and whether a resumed connection may begin where the last one was. Size: S for the option.
-- **A share of half-open handshakes for each host** (2026-12-31, exposure audit; read from the code, not run). One
-  address that answers Retries (an Initial, the Retry, the Initial again with the token, then silence; about 400 a
-  second) fills `drop_from` (4000 handshakes, or its octets first) within the handshake timeout, and from then on
-  `endpoint.zig` drops every new client's Initial without a reply, validated or not. The attacker pays about
-  1 MB/s; the server a signature per handshake and up to its handshake memory. `quicio` and `http3` give `incoming`
-  and `Admission` to build a share from; nothing does by default. The failing test: `drop_from.handshakes = 16`, one
-  address completes Retry 16 times and stops; an Initial from a second address must still get `.incoming` or a
-  Retry. Size: M.
+- **A share of half-open handshakes for each host** — done 2027-01-01 (`Config.handshakes_per_address`, "The share
+  of one host of the handshakes" under *Bounds*). What is left, none of it begun: **several hosts** have a share
+  each, so four at the default, or one IPv6 /56, fill `drop_from` as one host did; a share for a wider prefix (a /56,
+  an IPv4 /24) would take a network's attack as this takes a host's, and turn away neighbours who did nothing. The
+  octets of 0-RTT have no share for a host. What the count costs an Initial is not measured. Size: S to M.
 - **Packets later than 128 packets behind** — done 2026-12-30: the memory of scattered packets and the time
   threshold that adapts (see *Rules chosen where the RFCs leave one*). What is left: on a fast path a late packet is more than 128 numbers
   behind (at 500 Mbit/s that is 2.5 ms), the packet threshold gives it up at its cap, and no clock helps: with
