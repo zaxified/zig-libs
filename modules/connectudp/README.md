@@ -9,8 +9,9 @@ request. From outside it is HTTPS traffic to an HTTPS server. Both sides are her
 - **`connect`**: one call through an `http.Client`, and the `Tunnel` it opens (`send`, `receive`, `finish`).
 
 Over HTTP/3 with datagrams on both sides a payload is one QUIC datagram (RFC 9297): unreliable and unordered, as UDP
-is. Otherwise (HTTP/1.1, or a side without datagrams) it is a DATAGRAM capsule on the request's stream, which arrives
-and in order. The module chooses by what the connection has; the caller's code is the same.
+is. Otherwise (HTTP/2, HTTP/1.1, or a side without datagrams) it is a DATAGRAM capsule on the request's stream, which
+arrives in order. The module chooses by what the connection has; the caller's code is the same. HTTP/2 is the way
+where UDP does not pass, and many tunnels then share one connection and one thread.
 
 **Status:** new (2026-12-31). **Model-after:** quic-go/masque-go (Go), which is also the peer of the interop program.
 Linux only: the proxy's socket is made with system calls. Templates, targets, the policy and the frames are pure.
@@ -30,9 +31,23 @@ fn handler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!
 ```
 
 Behind an `http3.Server` the server's options need `.connect_protocols = &.{connectudp.token}` and `.datagrams = .{}`;
-`server.datagrams(req)` is then the request's datagrams. Behind an `http.Server` over HTTP/1.1 there is nothing to set,
-and `Serve.datagrams` stays null. `serve` answers every request it is given, and stays for as long as an accepted
-tunnel lasts:
+`server.datagrams(req)` is then the request's datagrams. Behind an `http.Server`, `Serve.datagrams` stays null: over
+HTTP/1.1 there is nothing to set, and for HTTP/2 the server's options need
+`.h2_connect_protocols = &.{connectudp.token}` and a dispatcher (`.h2_dispatcher`), as every tunnel over HTTP/2 does.
+
+**Many tunnels on few threads.** Over HTTP/1.1 and HTTP/3 `serve` stays for as long as an accepted tunnel lasts. Over
+HTTP/2 it does so too, until the proxy is started:
+
+```zig
+try proxy.start();   // one thread for the sockets of all tunnels over HTTP/2
+defer proxy.stop();  // ends those tunnels; not from a handler
+```
+
+`serve` then returns as soon as the tunnel is open, and the tunnel lives on without a handler and without a thread of
+its own. `start` needs a dispatcher whose tasks are threads (`http.Server`'s `Dispatcher.io` left null, or
+`std.Io.Threaded`), not fibers of an event loop: the proxy's thread calls into the connection.
+
+`serve` answers every request it is given:
 
 | Answer | When | `Proxy-Status` (RFC 9209) |
 |---|---|---|
@@ -65,12 +80,13 @@ address that a NAT in front of the host holds, and on a host with `ip_nonlocal_b
 neighbour is public, and keeping it out is your `allow`.
 
 **What a tunnel costs and when it ends.** A socket connected to the target, the handler's thread and one more, and
-two buffers of `max_payload` (1500 by default; a longer payload is dropped, either way). `max_tunnels` (64) bounds how
-many there are. A tunnel ends when the client ends the request or goes, when the socket reports that the target is
+two buffers of `max_payload` (1500 by default; a longer payload is dropped, either way). Over HTTP/2 after `start`: the
+socket and one such buffer. `max_tunnels` (64) bounds how many there are. A tunnel ends when the client ends the request or goes, when the socket reports that the target is
 not there (an ICMP error), when nothing passed either way for `idle_ms` (two minutes, which RFC 9298 asks for as
 the least; it may take up to twice as long, and what was dropped did not pass), and when the client takes nothing
-of what the target sends: over HTTP/1.1 after `stall_ms` (10 s), over HTTP/3 in capsules after the server's own
-`write_timeout`. `stats()` counts what was opened, refused, carried and dropped, and why tunnels were ended.
+of what the target sends: over HTTP/1.1 after `stall_ms` (10 s), over HTTP/2 and over HTTP/3 in capsules after the
+server's own `write_timeout`. A tunnel over HTTP/2 after `start` never waits for its client: a payload the client's
+stream window has no room for is dropped, so that window has to hold at least one payload. `stats()` counts what was opened, refused, carried and dropped, and why tunnels were ended.
 
 Names are resolved by the system's resolver through the `Io` the proxy was given, which has to be able to run two
 things at once (`std.Io.Threaded` can), or by `Options.resolver`.
@@ -116,8 +132,7 @@ last label is a number or `0x…` is refused: a resolver may read `127.1` or `0x
 
 ## What is not here
 
-- HTTP/2 at the proxy: `http`'s HTTP/2 server accepts an extended CONNECT for WebSockets only. `connect` goes through
-  `http.Client`, which sends an extended CONNECT over HTTP/2 too, but no test here has a proxy that speaks it.
+- Tunnels without a handler over HTTP/3 and HTTP/1.1: those still hold one each (`SPEC.md`, *Backlog*).
 - CONNECT-IP (RFC 9484; that is [`connectip`](../connectip/README.md)), listening for UDP from any peer
   (`connect-udp-listen`), and the extensions that register
   Context IDs: payloads of a Context ID other than 0 are dropped, as RFC 9298 section 5 says.

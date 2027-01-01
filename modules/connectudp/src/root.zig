@@ -3,10 +3,11 @@
 //! UDP through an HTTP server (CONNECT-UDP, RFC 9298): a client asks a proxy for a tunnel to a host and a port with
 //! one request, and from then on what it sends in HTTP Datagrams leaves the proxy as UDP, and what comes back from
 //! there comes back to it. Over HTTP/3 the datagrams are QUIC's (RFC 9297), so nothing is delivered twice or made
-//! to wait in order; over HTTP/1.1, and where one side has no datagrams, they go in capsules on the request's
-//! stream.
+//! to wait in order; over HTTP/2 and HTTP/1.1, and where one side has no datagrams, they go in capsules on the
+//! request's stream.
 //!
-//! - `Proxy`: the server's side. `Proxy.serve` is called from a handler of `http.Server` or `http3.Server`.
+//! - `Proxy`: the server's side. `Proxy.serve` is called from a handler of `http.Server` or `http3.Server`; after
+//!   `Proxy.start` a tunnel over HTTP/2 holds neither the handler nor a thread.
 //! - `connect`: the client's side, through an `http.Client`; it gives a `Tunnel`.
 //! - `Template`, `Target`: the URI Template that names the proxy, and where a tunnel goes.
 //! - `Policy`, `isPublic`: who a proxy lets its clients reach. The default is the public Internet only.
@@ -15,7 +16,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "CONNECT-UDP (RFC 9298): UDP tunnels through an HTTP/3 or HTTP/1.1 server, proxy and client; URI templates, target policy against SSRF",
+    .doc = "CONNECT-UDP (RFC 9298): UDP tunnels through an HTTP/3, HTTP/2 or HTTP/1.1 server, proxy and client; URI templates, target policy against SSRF",
     .platform_note = "linux (the proxy's socket); templates, targets and frames are pure",
     .targets = .{.linux64},
     .platform = .linux,

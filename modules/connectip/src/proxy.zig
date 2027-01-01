@@ -9,6 +9,9 @@
 //! thread reads the device for all tunnels. A tunnel takes the handler's thread, which reads the client's side of
 //! the stream, and one more that writes what has to go there; what the client sends in QUIC datagrams goes to the
 //! device on the task that drives the connection.
+//!
+//! Over HTTP/2 a tunnel takes neither (`Held`): the handler returns once it is open, what the client sends goes to
+//! the device on the connection's task, and the thread of the device sends the other way.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -63,7 +66,8 @@ pub const Options = struct {
     /// The name of this proxy in the `Proxy-Status` of a refusal (RFC 9209): a token of 64 octets at the most
     /// that begins with a letter or `*`.
     name: []const u8 = "connectip",
-    /// Tunnels at once. One more is refused with 503. Each holds three descriptors, a thread and its buffers.
+    /// Tunnels at once. One more is refused with 503. Each holds its handler's thread and another, three descriptors
+    /// and two buffers; over HTTP/2 a buffer and nothing else.
     max_tunnels: u32 = 64,
     /// The longest IP packet carried, either way; a longer one is dropped. Give the device the same (`Tun.up`).
     max_packet: u16 = 1500,
@@ -72,9 +76,10 @@ pub const Options = struct {
     idle_ms: u32 = 0,
     /// Over HTTP/1.1: a client that takes nothing of the stream for this long loses its tunnel
     /// (`http.Server.Upgraded.setWriteTimeout`, which needs a server whose options name a timeout of some kind:
-    /// one that runs no clock bounds nothing). 0: never. Over HTTP/2 and HTTP/3 the server's own bound for an
-    /// answer nobody takes holds instead (`write_timeout`), and without one such a client keeps its tunnel's
-    /// place for as long as its connection lasts.
+    /// one that runs no clock bounds nothing). 0: never. Over HTTP/3 the server's own bound for an answer nobody
+    /// takes holds instead (`write_timeout`), and without one such a client keeps its tunnel's place for as long
+    /// as its connection lasts. Over HTTP/2 a tunnel never waits for its client: what the client has no room for
+    /// is dropped, and the tunnel stays until it is idle or its connection ends.
     stall_ms: u32 = 10_000,
     hops: Hops = .keep,
 };
@@ -239,8 +244,8 @@ pub const Proxy = struct {
         _ = p.counts[@backingInt(what)].fetchAdd(1, .monotonic);
     }
 
-    /// Answers one request, whatever it is, and when it accepts stays for as long as the tunnel lasts. Call it
-    /// from the handler, on its task, as the last thing it does:
+    /// Answers one request, whatever it is, and when it accepts stays for as long as the tunnel lasts, or over
+    /// HTTP/2 leaves it to the proxy and returns. Call it from the handler, on its task, as the last thing it does:
     ///
     /// - 400 for a request that is not one for a tunnel (`isRequest`), that says it has content, or whose target
     ///   or protocol cannot be one; 404 for another path than the template's; 501 for a target that is a name;
@@ -280,6 +285,7 @@ pub const Proxy = struct {
                 if (a.bits > a.width() or !a.masked().addr.eql(a.addr)) return p.refuse(rw, 500, "proxy_internal_error", "an address with bits behind its prefix");
             }
         }
+        if (req.protocol == .h2) return p.serveHeld(req, rw, how, asked, dev);
 
         const pipe = device.pair() catch return p.refuse(rw, 503, "proxy_internal_error", "out of descriptors");
         defer for (pipe) |fd| {
@@ -306,11 +312,7 @@ pub const Proxy = struct {
             .waker = waker,
             .out = buffers[0..out_len],
         };
-        const slot = p.register(&tunnel, how.addresses, &assigned_buf) catch |err| return switch (err) {
-            error.Full => p.refuse(rw, 503, "connection_limit_reached", "too many tunnels"),
-            error.InUse => p.refuse(rw, 503, null, "an address of this tunnel is another's now"),
-            error.NoAddress => p.refuse(rw, 503, "proxy_internal_error", "no address to give"),
-        };
+        const slot = p.register(&tunnel, how.addresses, &assigned_buf) catch |err| return p.unplaced(rw, err);
         // From here the device's thread may hand packets to the tunnel: they wait in the pipe, or go out as QUIC
         // datagrams ahead of the answer.
         defer p.unregister(slot);
@@ -350,6 +352,93 @@ pub const Proxy = struct {
         };
     }
 
+    /// The answer when `register` had no place.
+    fn unplaced(p: *Proxy, rw: *ResponseWriter, err: RegisterError) ServeError!void {
+        return switch (err) {
+            error.Full => p.refuse(rw, 503, "connection_limit_reached", "too many tunnels"),
+            error.InUse => p.refuse(rw, 503, null, "an address of this tunnel is another's now"),
+            error.NoAddress => p.refuse(rw, 503, "proxy_internal_error", "no address to give"),
+        };
+    }
+
+    // ── tunnels without a thread ─────────────────────────────────────────
+
+    /// The tunnel, the answer and what stands first on its stream; then it is left to the connection and to the
+    /// thread of the device.
+    fn serveHeld(p: *Proxy, req: *Request, rw: *ResponseWriter, how: Serve, asked: scope.Scope, dev: Device) ServeError!void {
+        const h = Held.create(p, how.routes, asked, dev) catch return p.refuse(rw, 503, "proxy_internal_error", "out of memory");
+        h.slot = p.register(&h.tunnel, how.addresses, &h.assigned) catch |err| {
+            h.destroy();
+            return p.unplaced(rw, err);
+        };
+        errdefer p.drop(h);
+        try rw.addHeader(stream.header_name, stream.header_value);
+        try rw.upgrade(token);
+        const up = req.upgraded(rw) orelse return error.Unsupported;
+        h.tunnel.up = up;
+        p.count(.opened);
+        // What the client may send from, and where to, before anything else is on the stream.
+        try h.tunnel.sayAssigned(&.{});
+        try h.tunnel.sayRoutes();
+        up.leave(&h.left) catch |err| switch (err) {
+            error.Unsupported => return error.Unsupported,
+            // The client is gone already.
+            error.Closed, error.WriteFailed => return p.drop(h),
+        };
+        // The handler is still there, so nobody else has freed it.
+        p.lock.lockUncancelable(p.io);
+        defer p.lock.unlock(p.io);
+        h.since = device.nowMs();
+        h.armed = true;
+        p.waker.wake();
+    }
+
+    fn drop(p: *Proxy, h: *Held) void {
+        p.lock.lockUncancelable(p.io);
+        defer p.lock.unlock(p.io);
+        p.release(h);
+    }
+
+    /// Under `lock`.
+    fn release(p: *Proxy, h: *Held) void {
+        p.slots[h.slot] = null;
+        _ = p.open.fetchSub(1, .release);
+        h.destroy();
+    }
+
+    /// What the tunnels without a thread need now and then, on the thread of the device: an answer that found no
+    /// room, and an end to the idle. In how many milliseconds to ask again; null: not before a wake.
+    fn tend(p: *Proxy, now: u64) ?u32 {
+        const idle_ms = p.options.idle_ms;
+        var again: ?u32 = null;
+        p.lock.lockUncancelable(p.io);
+        defer p.lock.unlock(p.io);
+        for (p.slots) |s| {
+            const t = s orelse continue;
+            const h = t.held orelse continue;
+            if (!h.armed) continue;
+            if (!h.pay()) again = @min(again orelse owed_ms, owed_ms);
+            if (idle_ms == 0) continue;
+            const passed = t.passed.load(.monotonic);
+            if (passed != h.seen) {
+                h.seen = passed;
+                h.since = now;
+            }
+            const quiet = now -| h.since;
+            if (quiet < idle_ms) {
+                const left: u32 = @intCast(idle_ms - quiet);
+                again = @min(again orelse left, left);
+            } else if (h.left.end()) {
+                p.count(.ended_idle);
+                p.release(h);
+            } else h.armed = false; // over before; `Held.onEnd` comes for it
+        }
+        return again;
+    }
+
+    /// How long an answer that found no room waits for the next try.
+    const owed_ms = 20;
+
     /// An answer that is not the tunnel. `kind` is the Proxy Error Type of RFC 9209 section 2.3.
     fn refuse(p: *Proxy, rw: *ResponseWriter, status: u16, comptime kind: ?[]const u8, message: []const u8) ServeError!void {
         p.count(.refused);
@@ -362,9 +451,11 @@ pub const Proxy = struct {
         return rw.writeError(status, message);
     }
 
+    const RegisterError = error{ Full, InUse, NoAddress };
+
     /// Finds a place for `t`, gives it its addresses (`given`, or one of each pool by the place), and makes it
     /// one the device's thread knows.
-    fn register(p: *Proxy, t: *Tunnel, given: ?[]const netaddr.Prefix, buf: *[max_assigned]netaddr.Prefix) error{ Full, InUse, NoAddress }!usize {
+    fn register(p: *Proxy, t: *Tunnel, given: ?[]const netaddr.Prefix, buf: *[max_assigned]netaddr.Prefix) RegisterError!usize {
         p.lock.lockUncancelable(p.io);
         defer p.lock.unlock(p.io);
         const free = for (p.slots, 0..) |s, i| {
@@ -415,32 +506,53 @@ pub const Proxy = struct {
         _ = p.open.fetchSub(1, .release);
     }
 
-    /// The thread of the device: every packet it gives goes to the tunnel that has its destination.
+    /// What stands in front of a packet of the device: room for the header of a capsule, then the Context ID.
+    const head_room = stream.max_header_len + 1;
+
+    /// The thread of the device: every packet it gives goes to the tunnel that has its destination. It looks after
+    /// the tunnels without a thread too, also once the device is gone.
     fn fromDevice(p: *Proxy) void {
         const dev = p.dev.?;
-        // The Context ID in front of each packet, and one octet behind the longest to tell a longer one.
-        var buf: [1 + packet.max_len + 1]u8 = undefined;
-        const room = buf[0 .. 1 + @as(usize, p.options.max_packet) + 1];
-        room[0] = 0;
+        // One octet behind the longest to tell a longer one.
+        var buf: [head_room + packet.max_len + 1]u8 = undefined;
+        const room = buf[0 .. head_room + @as(usize, p.options.max_packet) + 1];
+        room[head_room - 1] = 0;
+        // When `tend` is to be asked next.
+        var due: ?u64 = null;
         while (true) {
-            switch (device.wait(dev.fd, p.waker, null)) {
-                // By `stop`, or by a tunnel that found the device gone at a write.
-                .woken => if (p.stopping.load(.acquire) or p.device_gone.load(.acquire)) return,
+            var limit: ?u32 = null;
+            if (due) |at| {
+                const now = device.nowMs();
+                if (now >= at) {
+                    limit = p.tend(now);
+                    due = if (limit) |ms| now + ms else null;
+                } else limit = @intCast(at - now);
+            }
+            const fd = if (p.device_gone.load(.acquire)) -1 else dev.fd;
+            switch (device.wait(fd, p.waker, limit)) {
+                // By `stop`, by a tunnel that found the device gone at a write, or by one that wants to be tended.
+                .woken => {
+                    if (p.stopping.load(.acquire)) return;
+                    due = 0;
+                },
                 .timeout => {},
                 // A few at a time, so that a device that never stops does not keep a wake waiting.
-                .readable => for (0..64) |_| switch (dev.read(room[1..])) {
+                .readable => for (0..64) |_| switch (dev.read(room[head_room..])) {
                     .none => break,
                     .too_long => p.count(.too_long),
-                    .failed => return p.device_gone.store(true, .release),
-                    .packet => |ip| p.toTunnel(room[0 .. 1 + ip.len]),
+                    .failed => {
+                        p.device_gone.store(true, .release);
+                        break;
+                    },
+                    .packet => |ip| p.toTunnel(room[0 .. head_room + ip.len]),
                 },
             }
         }
     }
 
-    /// One packet of the device, with Context ID 0 in front: to the tunnel of its destination, or nowhere.
-    fn toTunnel(p: *Proxy, datagram: []u8) void {
-        const ip = datagram[1..];
+    /// One packet of the device, behind `head_room`: to the tunnel of its destination, or nowhere.
+    fn toTunnel(p: *Proxy, room: []u8) void {
+        const ip = room[head_room..];
         const h = packet.parse(ip) catch return p.count(.malformed);
         // Section 7.2: what is of one link is not forwarded beyond it.
         if (packet.staysOnLink(h.src)) return p.count(.bad_source);
@@ -453,7 +565,7 @@ pub const Proxy = struct {
         // ICMP comes from wherever a router stands (RFC 9484 section 7.2.1), whatever the request asked for.
         if (h.protocol != capsule.icmpOf(h.dst) and !t.scope.holds(h.src, h.protocol)) return p.count(.out_of_scope);
         if (p.options.hops == .take and !packet.takeHop(ip)) return p.count(.no_hops);
-        t.toClient(datagram);
+        if (t.held) |held| held.toClient(room) else t.toClient(room[head_room - 1 ..]);
     }
 };
 
@@ -491,10 +603,132 @@ fn offset(base: netaddr.Ip, n: u32) netaddr.Ip {
     return ip;
 }
 
+/// One tunnel whose handler has returned, or will once it is open.
+const Held = struct {
+    tunnel: Tunnel,
+    left: http.Server.LeftTunnel = .{ .on_data = onData, .on_end = onEnd },
+    capsules: stream.Assembler,
+    slot: usize = 0,
+    assigned: [max_assigned]netaddr.Prefix = undefined,
+    /// The handler's routes: what it gave may be gone with it.
+    routes: ?[]capsule.Route,
+    /// The handler is done with it, and the thread of the device sends into it and ends it. Under `Proxy.lock`, as
+    /// the two below. That lock is held around every call of `left` that sends or ends; the connection's own is
+    /// taken under it, so what runs under that one (`onData`) never takes it.
+    armed: bool = false,
+    /// How many packets had passed when that was last looked at, and when it was last found to have grown.
+    seen: u64 = 0,
+    since: u64 = 0,
+    /// The last answer to an ADDRESS_REQUEST, a whole capsule. `onData` writes it while `owes` is false, and the
+    /// thread of the device reads it while that is true: it had no room when it was made.
+    answer: [stream.max_header_len + Tunnel.assigned_len]u8 = undefined,
+    answer_len: usize = 0,
+    owes: std.atomic.Value(bool) = .init(false),
+
+    fn create(p: *Proxy, routes: ?[]const capsule.Route, asked: scope.Scope, dev: Device) Allocator.Error!*Held {
+        const h = try p.gpa.create(Held);
+        errdefer p.gpa.destroy(h);
+        const own: ?[]capsule.Route = if (routes) |list| try p.gpa.dupe(capsule.Route, list) else null;
+        errdefer if (own) |list| p.gpa.free(list);
+        h.* = .{
+            .tunnel = .{
+                .proxy = p,
+                .dev = dev,
+                .datagrams = null,
+                .routes = own orelse p.options.routes,
+                .scope = asked,
+                .held = h,
+            },
+            .capsules = .{ .buf = try p.gpa.alloc(u8, @max(8 + @as(usize, p.options.max_packet), capsule.max_value_len)) },
+            .routes = own,
+        };
+        return h;
+    }
+
+    fn destroy(h: *Held) void {
+        const gpa = h.tunnel.proxy.gpa;
+        gpa.free(h.capsules.buf);
+        if (h.routes) |list| gpa.free(list);
+        gpa.destroy(h);
+    }
+
+    fn of(l: *http.Server.LeftTunnel) *Held {
+        return @alignCast(@fieldParentPtr("left", l));
+    }
+
+    /// On the connection's task, with its lock held: the capsules of the client.
+    fn onData(l: *http.Server.LeftTunnel, bytes: []const u8) http.Server.LeftTunnel.Next {
+        const h = of(l);
+        const t = &h.tunnel;
+        var rest = bytes;
+        while (h.capsules.take(&rest)) |c| {
+            switch (t.judge(c.type, c.len) catch return .reset) {
+                .skip => continue,
+                .keep => {},
+            }
+            var requests: [capsule.max_addresses]capsule.Address = undefined;
+            const asked = (t.heed(c.type, c.value, &requests) catch return .reset) orelse continue;
+            // One that asks again and has not taken the last answer yet takes nothing.
+            if (h.owes.load(.acquire)) {
+                t.proxy.count(.ended_stalled);
+                return .end;
+            }
+            var value: [Tunnel.assigned_len]u8 = undefined;
+            var w: Io.Writer = .fixed(&h.answer);
+            capsule.write(&w, capsule.address_assign, t.assignedValue(asked, &value)) catch unreachable; // it fits
+            h.answer_len = w.end;
+            l.reply(h.answer[0..h.answer_len]) catch |err| switch (err) {
+                error.WouldBlock => {
+                    h.owes.store(true, .release);
+                    t.proxy.waker.wake();
+                },
+                error.Closed => {},
+            };
+        }
+        // A request too long to be answered is known by its header, whether more of it comes or not.
+        if (h.capsules.header) |c| if (c.type == capsule.address_request and c.len > capsule.max_value_len) return .reset;
+        // RFC 9297 section 3.3: a stream that ends inside a capsule is no stream that ended well.
+        l.midway = !h.capsules.between();
+        return .proceed;
+    }
+
+    fn onEnd(l: *http.Server.LeftTunnel, _: http.Server.LeftTunnel.End) void {
+        const h = of(l);
+        h.tunnel.proxy.drop(h);
+    }
+
+    /// The answer that is owed, if there is one. False: there is still no room for it.
+    fn pay(h: *Held) bool {
+        if (!h.owes.load(.acquire)) return true;
+        h.left.send(h.answer[0..h.answer_len]) catch |err| return err != error.WouldBlock;
+        h.owes.store(false, .release);
+        return true;
+    }
+
+    /// One packet of the device for this client, behind `Proxy.head_room`. It never waits.
+    fn toClient(h: *Held, room: []u8) void {
+        const p = h.tunnel.proxy;
+        if (!h.armed or !h.pay()) return p.count(.no_room);
+        var buf: [stream.max_header_len]u8 = undefined;
+        const header = stream.writeHeader(&buf, stream.datagram, @intCast(room.len - stream.max_header_len));
+        const from = stream.max_header_len - header.len;
+        @memcpy(room[from..stream.max_header_len], header);
+        if (h.left.send(room[from..])) |_| {
+            _ = h.tunnel.passed.fetchAdd(1, .monotonic);
+            p.count(.to_client);
+        } else |err| {
+            p.count(.no_room);
+            if (err == error.Closed) h.armed = false; // `onEnd` comes for it
+        }
+    }
+};
+
 /// One tunnel, for as long as `Proxy.serve` stays in it.
 const Tunnel = struct {
     proxy: *Proxy,
     dev: Device,
+    /// Set for one that outlives its handler. Then there is no pipe, no waker and no `out`.
+    held: ?*Held = null,
     up: http.Server.Upgraded = undefined,
     datagrams: ?http3.Datagrams,
     /// What the client may send from. Set by `Proxy.register`, and the same for as long as the tunnel lasts.
@@ -505,10 +739,10 @@ const Tunnel = struct {
     scope: scope.Scope,
     /// Packets for the client's stream wait here, each with its Context ID in front: the device's thread writes
     /// to the second end and never waits, the stream's thread reads the first.
-    pipe: [2]linux.fd_t,
-    waker: device.Waker,
+    pipe: [2]linux.fd_t = .{ -1, -1 },
+    waker: device.Waker = .{ .fd = -1 },
     /// One packet out of the pipe. The stream's thread alone uses it.
-    out: []u8,
+    out: []u8 = &.{},
     /// Who writes to the stream holds it: the stream's thread for its packets, the handler for an answer.
     writing: Io.Mutex = .init,
     /// Why the tunnel ends; the first reason stays.
@@ -598,10 +832,18 @@ const Tunnel = struct {
         }
     }
 
-    /// An ADDRESS_ASSIGN with what the tunnel has, and with an answer to each of `requests` (RFC 9484 section
-    /// 4.7.2): the address it has, where the request asks for that one or for any of its kind, and a refusal
-    /// otherwise.
+    /// The most `assignedValue` writes: an entry has 26 octets at the most.
+    const assigned_len = (max_assigned + capsule.max_addresses) * 26;
+
     fn sayAssigned(t: *Tunnel, requests: []const capsule.Address) error{WriteFailed}!void {
+        var value: [assigned_len]u8 = undefined;
+        return t.say(capsule.address_assign, t.assignedValue(requests, &value));
+    }
+
+    /// The value of an ADDRESS_ASSIGN with what the tunnel has, and with an answer to each of `requests` (RFC 9484
+    /// section 4.7.2): the address it has, where the request asks for that one or for any of its kind, and a
+    /// refusal otherwise.
+    fn assignedValue(t: *const Tunnel, requests: []const capsule.Address, value: *[assigned_len]u8) []const u8 {
         var list: [max_assigned + capsule.max_addresses]capsule.Address = undefined;
         var answered: [max_assigned]bool = @splat(false);
         var n: usize = t.assigned.len;
@@ -626,9 +868,8 @@ const Tunnel = struct {
             first -= 1;
             list[first] = .{ .prefix = t.assigned[i] };
         }
-        var value: [(max_assigned + capsule.max_addresses) * 26]u8 = undefined;
         // The addresses are sound: `Proxy.serve` saw to the handler's, and the pools give whole ones.
-        return t.say(capsule.address_assign, capsule.writeAddresses(&value, list[first..n]) catch unreachable);
+        return capsule.writeAddresses(value, list[first..n]) catch unreachable;
     }
 
     fn sayRoutes(t: *Tunnel) error{WriteFailed}!void {
@@ -655,6 +896,46 @@ const Tunnel = struct {
         if (stall_ms != 0 and device.nowMs() - began >= stall_ms) t.stalled.store(true, .release);
     }
 
+    /// What is to be done with a capsule of the client, by its header. RFC 9297 section 3.2: an unknown one is
+    /// skipped; one too long to keep is read through. A request that long cannot be answered entry by entry, as
+    /// section 4.7.2 asks.
+    fn judge(t: *Tunnel, kind: u62, len: u62) error{TooMany}!enum { keep, skip } {
+        const limit: usize = switch (kind) {
+            stream.datagram => 8 + @as(usize, t.proxy.options.max_packet),
+            capsule.address_request, capsule.address_assign, capsule.route_advertisement => capsule.max_value_len,
+            else => return .skip,
+        };
+        if (len <= limit) return .keep;
+        if (kind == capsule.address_request) return error.TooMany;
+        if (kind == stream.datagram) t.proxy.count(.too_long);
+        return .skip;
+    }
+
+    /// One capsule of the client that `judge` keeps. What it asks for and is to be answered (`assignedValue`), in
+    /// `requests`; null for every other.
+    fn heed(t: *Tunnel, kind: u62, value: []const u8, requests: *[capsule.max_addresses]capsule.Address) error{ Malformed, TooMany }!?[]const capsule.Address {
+        switch (kind) {
+            stream.datagram => t.fromClient(value),
+            capsule.address_request => return try capsule.readRequest(value, requests),
+            // A client that assigns addresses or advertises routes wants a network behind it reached: nothing
+            // here routes to one. What it sends is read for its form (section 4.7), and has no effect.
+            capsule.address_assign => {
+                _ = capsule.readAddresses(value, requests) catch |err| switch (err) {
+                    error.Malformed => return error.Malformed,
+                    error.TooMany => {},
+                };
+            },
+            else => {
+                var routes: [capsule.max_routes]capsule.Route = undefined;
+                _ = capsule.readRoutes(value, &routes) catch |err| switch (err) {
+                    error.Malformed => return error.Malformed,
+                    error.TooMany => {},
+                };
+            },
+        }
+        return null;
+    }
+
     /// The handler's part: the capsules of the client's side of the stream, until it ends or is cut.
     fn fromStream(t: *Tunnel, buf: []u8) error{ Truncated, Malformed, TooMany }!void {
         const r = t.up.reader;
@@ -664,14 +945,7 @@ const Tunnel = struct {
                 // Reset by the client, gone with its connection, or cut by the stream's thread.
                 error.ReadFailed => return,
             }) orelse return;
-            const known = h.type == stream.datagram or h.type == capsule.address_request or
-                h.type == capsule.address_assign or h.type == capsule.route_advertisement;
-            const limit: usize = if (h.type == stream.datagram) 8 + @as(usize, t.proxy.options.max_packet) else capsule.max_value_len;
-            if (!known or h.len > limit) {
-                // RFC 9297 section 3.2: an unknown capsule is skipped; one too long to keep is read through. A
-                // request that long cannot be answered entry by entry, as section 4.7.2 asks.
-                if (h.type == capsule.address_request) return error.TooMany;
-                if (h.type == stream.datagram) t.proxy.count(.too_long);
+            if (try t.judge(h.type, h.len) == .skip) {
                 stream.skip(r, h.len) catch |err| switch (err) {
                     error.Truncated => return error.Truncated,
                     error.ReadFailed => return,
@@ -683,30 +957,9 @@ const Tunnel = struct {
                 error.EndOfStream => return error.Truncated,
                 error.ReadFailed => return,
             };
-            switch (h.type) {
-                stream.datagram => t.fromClient(value),
-                capsule.address_request => {
-                    var requests: [capsule.max_addresses]capsule.Address = undefined;
-                    // A stream that takes no answer ends the tunnel by itself.
-                    t.sayAssigned(try capsule.readRequest(value, &requests)) catch return;
-                },
-                // A client that assigns addresses or advertises routes wants a network behind it reached: nothing
-                // here routes to one. What it sends is read for its form (section 4.7), and has no effect.
-                capsule.address_assign => {
-                    var addresses: [capsule.max_addresses]capsule.Address = undefined;
-                    _ = capsule.readAddresses(value, &addresses) catch |err| switch (err) {
-                        error.Malformed => return error.Malformed,
-                        error.TooMany => {},
-                    };
-                },
-                else => {
-                    var routes: [capsule.max_routes]capsule.Route = undefined;
-                    _ = capsule.readRoutes(value, &routes) catch |err| switch (err) {
-                        error.Malformed => return error.Malformed,
-                        error.TooMany => {},
-                    };
-                },
-            }
+            var requests: [capsule.max_addresses]capsule.Address = undefined;
+            // A stream that takes no answer ends the tunnel by itself.
+            if (try t.heed(h.type, value, &requests)) |asked| t.sayAssigned(asked) catch return;
         }
     }
 

@@ -13,8 +13,9 @@ it routes to; from then on whole IP packets travel both ways inside the request.
   through `netlink`.
 
 Over HTTP/3 with datagrams on both sides a packet is one QUIC datagram (RFC 9297): no packet waits for another, as on
-any link. Otherwise (HTTP/1.1, or a side without datagrams) it is a DATAGRAM capsule on the request's stream, which
-arrives and in order. The module chooses by what the connection has; the caller's code is the same.
+any link. Otherwise (HTTP/2, HTTP/1.1, or a side without datagrams) it is a DATAGRAM capsule on the request's stream,
+which arrives in order. The module chooses by what the connection has; the caller's code is the same. HTTP/2 is the
+way where UDP does not pass, and there a tunnel holds no handler and no thread at the proxy.
 
 **Status:** new (2027-01-01). **Model-after:** quic-go/connect-ip-go (Go), which is also the peer of the interop
 program. Linux only: the device is a descriptor, the interface is TUN and netlink. Capsules, templates, scopes and the
@@ -46,11 +47,15 @@ fn handler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!
 ```
 
 Behind an `http3.Server` the server's options need `.connect_protocols = &.{connectip.token}` and `.datagrams = .{}`;
-`server.datagrams(req)` is then the request's datagrams. Behind an `http.Server` over HTTP/1.1 there is nothing to set,
-and `Serve.datagrams` stays null. **The server has to be one of TLS or QUIC** (RFC 9484 section 4 allows no tunnel in
+`server.datagrams(req)` is then the request's datagrams. Behind an `http.Server`, `Serve.datagrams` stays null: over
+HTTP/1.1 there is nothing to set, and for HTTP/2 the server's options need
+`.h2_connect_protocols = &.{connectip.token}` and a dispatcher (`.h2_dispatcher`) whose tasks are threads (its `io`
+left null, or `std.Io.Threaded`), not fibers of an event loop: the thread that reads the device calls into the
+connection. **The server has to be one of TLS or QUIC** (RFC 9484 section 4 allows no tunnel in
 the clear): a request does not say how it came, so `serve` cannot check that, and the handler's server is where it is
 decided. `Options.template`, `Options.routes` and `Options.name` are not copied and have to outlive the proxy.
-`serve` answers every request it is given, and stays for as long as an accepted tunnel lasts:
+`serve` answers every request it is given. It stays for as long as an accepted tunnel lasts, except over HTTP/2: there
+it returns as soon as the tunnel is open, and the tunnel lives on without it. Stop the server before the proxy.
 
 | Answer | When | `Proxy-Status` (RFC 9209) |
 |---|---|---|
@@ -86,11 +91,13 @@ it goes into a tunnel, and drops one that has none to give; what comes out of a 
 came (section 7.2: on encapsulation, not on decapsulation).
 
 **What a tunnel costs and when it ends.** The handler's thread and one more, three descriptors, and buffers of
-`max_packet` (1500; a longer packet is dropped, either way: give the interface the same MTU). `max_tunnels` (64)
-bounds how many there are. A tunnel ends when the client ends the request or goes; when nothing passed for `idle_ms`
-(0 by default: never, which is what a VPN wants); and when the client takes nothing of its stream: over HTTP/1.1
-after `stall_ms` (10 s; the server's options have to name a timeout of some kind), over HTTP/3 after the server's own `write_timeout`,
-and with neither only when the client goes. A device that fails, at a read or at a write, is read no more: it is
+`max_packet` (1500; a longer packet is dropped, either way: give the interface the same MTU). Over HTTP/2: a buffer,
+and neither thread nor descriptor. `max_tunnels` (64) bounds how many there are. A tunnel ends when the client ends
+the request or goes; when nothing passed for `idle_ms` (0 by default: never, which is what a VPN wants); and when the
+client takes nothing of its stream: over HTTP/1.1 after `stall_ms` (10 s; the server's options have to name a timeout
+of some kind), over HTTP/3 after the server's own `write_timeout`, and with neither only when the client goes. Over
+HTTP/2 the proxy never waits for a client: a packet its stream window has no room for is dropped (so that window has
+to hold at least one packet), and the tunnel stays. A device that fails, at a read or at a write, is read no more: it is
 reported in `stats().device_gone`, and new requests are refused from then on.
 
 ## The client
@@ -168,7 +175,7 @@ is a name is read and refused with 501: nothing here resolves it.
 
 ## What is not here
 
-- HTTP/2 at the proxy: `http`'s HTTP/2 server accepts an extended CONNECT for WebSockets only.
+- Tunnels without a handler over HTTP/3 and HTTP/1.1: those still hold one each (`SPEC.md`, *Backlog*).
 - A network behind the client (RFC 9484 section 8.2, site to site): a client's ADDRESS_ASSIGN and
   ROUTE_ADVERTISEMENT are read for their form and have no effect; the proxy asks for no addresses itself.
 - ICMP errors of the proxy's own (section 7.2.1): a packet that is not forwarded is dropped and counted. With a
