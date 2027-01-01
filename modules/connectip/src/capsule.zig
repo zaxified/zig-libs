@@ -51,9 +51,17 @@ pub const Address = struct {
         } };
     }
 
-    /// In an assignment: nothing was assigned for this request. In a request: any address of the family will do.
+    /// In a request: any address or prefix of the family will do, of the length that `prefix.bits` says. In an
+    /// assignment the unspecified address is a refusal only in its full length (`isRefusal`): 0.0.0.0/0 is the
+    /// whole of IPv4, assigned.
     pub fn isUnspecified(a: Address) bool {
         return a.prefix.addr.isUnspecified();
+    }
+
+    /// In an assignment: nothing was assigned for this request (section 4.7.1: the unspecified address with the
+    /// longest prefix its family has).
+    pub fn isRefusal(a: Address) bool {
+        return a.prefix.addr.isUnspecified() and a.prefix.bits == a.prefix.width();
     }
 
     fn sound(a: Address) bool {
@@ -110,8 +118,13 @@ fn takeIp(v: u8, rest: *[]const u8) error{Malformed}!Ip {
 }
 
 /// The entries of an ADDRESS_ASSIGN or an ADDRESS_REQUEST value, in `out`. An ADDRESS_REQUEST has one at the
-/// least, and none of its Request IDs is 0: `readRequest`.
+/// least, and none of its Request IDs is 0: `readRequest`. The whole value is read before the count is looked
+/// at: what breaks a rule is malformed however long the list is.
 pub fn readAddresses(value: []const u8, out: []Address) ReadError![]Address {
+    return readEntries(value, out, false);
+}
+
+fn readEntries(value: []const u8, out: []Address, comptime request: bool) ReadError![]Address {
     var rest = value;
     var n: usize = 0;
     while (rest.len != 0) : (n += 1) {
@@ -125,17 +138,22 @@ pub fn readAddresses(value: []const u8, out: []Address) ReadError![]Address {
         const a: Address = .{ .request_id = id.value, .prefix = .{ .addr = ip, .bits = rest[0] } };
         rest = rest[1..];
         if (!a.sound()) return error.Malformed;
-        if (n == out.len) return error.TooMany;
-        out[n] = a;
+        if (request) {
+            if (a.request_id == 0) return error.Malformed;
+            for (out[0..@min(n, out.len)]) |before| if (before.request_id == a.request_id) return error.Malformed;
+        }
+        if (n < out.len) out[n] = a;
     }
+    if (n > out.len) return error.TooMany;
     return out[0..n];
 }
 
-/// `readAddresses` with the two rules an ADDRESS_REQUEST has beyond it (section 4.7.2).
+/// `readAddresses` with the rules an ADDRESS_REQUEST has beyond it (section 4.7.2): one entry at the least, no
+/// Request ID that is 0, and none twice in the capsule (held against the entries that are kept). Whether an ID
+/// was used in an earlier capsule is not known here.
 pub fn readRequest(value: []const u8, out: []Address) ReadError![]Address {
-    const list = try readAddresses(value, out);
+    const list = try readEntries(value, out, true);
     if (list.len == 0) return error.Malformed;
-    for (list) |a| if (a.request_id == 0) return error.Malformed;
     return list;
 }
 
@@ -167,14 +185,7 @@ pub fn writeAddresses(out: []u8, list: []const Address) WriteError![]u8 {
 pub fn routesInOrder(list: []const Route) bool {
     for (list, 0..) |b, i| {
         if (!b.range.isValid()) return false;
-        if (i == 0) continue;
-        const a = list[i - 1];
-        const va = version(a.range.from);
-        const vb = version(b.range.from);
-        if (va > vb) return false;
-        if (va != vb) continue;
-        if (a.protocol > b.protocol) return false;
-        if (a.protocol == b.protocol and a.range.to.compare(b.range.from) != .lt) return false;
+        if (i != 0 and !follows(list[i - 1], b)) return false;
     }
     // Those of protocol 0 come first in their family, so the first of them is where the others are compared from.
     for (list, 0..) |a, i| {
@@ -186,10 +197,22 @@ pub fn routesInOrder(list: []const Route) bool {
     return true;
 }
 
-/// The ranges of a ROUTE_ADVERTISEMENT value, in `out`.
+/// True when `b` may stand right behind `a`: the order of section 4.7.3 between two neighbours.
+fn follows(a: Route, b: Route) bool {
+    const va = version(a.range.from);
+    const vb = version(b.range.from);
+    if (va != vb) return va < vb;
+    if (a.protocol != b.protocol) return a.protocol < b.protocol;
+    return a.range.to.compare(b.range.from) == .lt;
+}
+
+/// The ranges of a ROUTE_ADVERTISEMENT value, in `out`. The whole value is read before the count is looked at:
+/// a range that is none, and two neighbours out of their order, are malformed however long the list is. What
+/// protocol 0 may not share with another protocol is looked at in the ranges that are kept.
 pub fn readRoutes(value: []const u8, out: []Route) ReadError![]Route {
     var rest = value;
     var n: usize = 0;
+    var last: ?Route = null;
     while (rest.len != 0) : (n += 1) {
         const v = rest[0];
         rest = rest[1..];
@@ -198,12 +221,13 @@ pub fn readRoutes(value: []const u8, out: []Route) ReadError![]Route {
         if (rest.len == 0) return error.Malformed;
         const r: Route = .{ .range = .{ .from = from, .to = to }, .protocol = rest[0] };
         rest = rest[1..];
-        // Before the count: what breaks a rule is malformed however long the list is.
         if (!r.range.isValid()) return error.Malformed;
-        if (n == out.len) return error.TooMany;
-        out[n] = r;
+        if (last) |before| if (!follows(before, r)) return error.Malformed;
+        last = r;
+        if (n < out.len) out[n] = r;
     }
-    if (!routesInOrder(out[0..n])) return error.Malformed;
+    if (!routesInOrder(out[0..@min(n, out.len)])) return error.Malformed;
+    if (n > out.len) return error.TooMany;
     return out[0..n];
 }
 
@@ -318,8 +342,12 @@ test "more addresses than are kept is its own answer, and comes only for a list 
     const three = one ++ one ++ one;
     try testing.expectEqual(2, (try readAddresses(three[0..14], &out)).len);
     try testing.expectError(error.TooMany, readAddresses(&three, &out));
-    // The third is malformed: that is said, not the count.
+    // The third is malformed: that is said, not the count. And so is one further behind, and a cut at the end.
     try testing.expectError(error.Malformed, readAddresses(&(one ++ one ++ [_]u8{ 0, 4, 10, 0, 0, 1, 40 }), &out));
+    try testing.expectError(error.Malformed, readAddresses(&(three ++ one ++ [_]u8{ 0, 7, 10, 0, 0, 1, 32 }), &out));
+    try testing.expectError(error.Malformed, readAddresses(&(three ++ [_]u8{ 0, 4, 10 }), &out));
+    // What was kept of a list too long is its front.
+    try testing.expect(out[0].prefix.eql(prefix("10.0.0.1/32")) and out[1].prefix.eql(prefix("10.0.0.1/32")));
     var buf: [13]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, writeAddresses(&buf, &.{ .{ .prefix = prefix("10.0.0.1/32") }, .{ .prefix = prefix("10.0.0.2/32") } }));
     try testing.expectError(error.NoSpaceLeft, writeAddresses(buf[0..0], &.{.{ .prefix = prefix("10.0.0.1/32") }}));
@@ -330,7 +358,7 @@ test "more addresses than are kept is its own answer, and comes only for a list 
     try testing.expectError(error.Invalid, writeAddresses(&buf, &.{.{ .prefix = .{ .addr = .{ .v4 = .{ 10, 0, 0, 0 } }, .bits = 33 } }}));
 }
 
-test "a request has an entry at the least and no Request ID 0; a refusal is the unspecified address in full length" {
+test "a request has an entry at the least, no Request ID 0 and none twice; a refusal is the unspecified address in full length" {
     var out: [4]Address = undefined;
     try testing.expectError(error.Malformed, readRequest("", &out));
     try testing.expectError(error.Malformed, readRequest(&.{ 0, 4, 0, 0, 0, 0, 32 }, &out));
@@ -338,11 +366,28 @@ test "a request has an entry at the least and no Request ID 0; a refusal is the 
     const any = try readRequest(&.{ 1, 4, 0, 0, 0, 0, 32 }, &out);
     try testing.expect(any[0].isUnspecified());
     try testing.expect(!(Address{ .prefix = prefix("10.0.0.1/32") }).isUnspecified());
+    // Two entries of one number; the same two with numbers of their own; and an assignment, where a number
+    // stands as often as the request it answers had entries granted.
+    const twice = [_]u8{ 1, 4, 0, 0, 0, 0, 32, 2, 4, 10, 0, 0, 1, 32, 1, 4, 10, 0, 0, 2, 32 };
+    try testing.expectError(error.Malformed, readRequest(&twice, &out));
+    try testing.expectEqual(3, (try readAddresses(&twice, &out)).len);
+    try testing.expectEqual(2, (try readRequest(twice[0..14], &out)).len);
+    // Too many of them is said for a request that is sound; a number 0 behind what is kept is malformed first.
+    var two: [2]Address = undefined;
+    try testing.expectError(error.TooMany, readRequest(&.{ 1, 4, 0, 0, 0, 0, 32, 2, 4, 0, 0, 0, 0, 32, 3, 4, 0, 0, 0, 0, 32 }, &two));
+    try testing.expectError(error.Malformed, readRequest(&.{ 1, 4, 0, 0, 0, 0, 32, 2, 4, 0, 0, 0, 0, 32, 0, 4, 0, 0, 0, 0, 32 }, &two));
+    try testing.expectError(error.Malformed, readRequest(&.{ 1, 4, 0, 0, 0, 0, 32, 2, 4, 0, 0, 0, 0, 32, 2, 4, 0, 0, 0, 0, 32 }, &two));
 
     var buf: [64]u8 = undefined;
     try testing.expectEqualSlices(u8, &.{ 9, 4, 0, 0, 0, 0, 32 }, try writeAddresses(&buf, &.{.refusal(9, .v4)}));
     try testing.expectEqualSlices(u8, &([_]u8{ 9, 6 } ++ zeros ++ [_]u8{128}), try writeAddresses(&buf, &.{.refusal(9, .v6)}));
     try testing.expect(Address.refusal(9, .v6).isUnspecified());
+    // Only in its full length is the unspecified address a refusal: shorter, it is a prefix that was assigned.
+    try testing.expect(Address.refusal(9, .v4).isRefusal() and Address.refusal(9, .v6).isRefusal());
+    try testing.expect(!(Address{ .prefix = prefix("0.0.0.0/0") }).isRefusal());
+    try testing.expect(!(Address{ .prefix = prefix("::/64") }).isRefusal());
+    try testing.expect(!(Address{ .prefix = prefix("10.0.0.1/32") }).isRefusal());
+    try testing.expect((Address{ .prefix = prefix("0.0.0.0/0") }).isUnspecified());
 }
 
 test "routes are written as Figure 12 has them and read back" {
@@ -422,6 +467,17 @@ test "routes that break a rule are malformed for the reader and not written by t
     var small: [1]Route = undefined;
     try testing.expectError(error.TooMany, readRoutes(&good, &small));
     try testing.expectError(error.Malformed, readRoutes(&(good[0..10].* ++ [_]u8{ 4, 10, 0, 1, 9, 10, 0, 1, 0, 0 }), &small));
+    // So is what breaks a rule further behind than is kept: a range that is none, a neighbour out of its order,
+    // a cut.
+    try testing.expectError(error.Malformed, readRoutes(&(good ++ [_]u8{ 4, 10, 0, 3, 9, 10, 0, 3, 0, 0 }), &small));
+    try testing.expectError(error.Malformed, readRoutes(&(good ++ good[0..10].*), &small));
+    try testing.expectError(error.Malformed, readRoutes(&(good ++ [_]u8{ 4, 10, 0, 3 }), &small));
+    try testing.expectError(error.TooMany, readRoutes(&(good ++ [_]u8{ 4, 10, 0, 3, 0, 10, 0, 3, 9, 0 }), &small));
+    // The rule on protocol 0 is held against the ranges that are kept.
+    var pair: [2]Route = undefined;
+    const shared = good ++ [_]u8{ 4, 10, 0, 0, 7, 10, 0, 0, 7, 17 };
+    try testing.expectError(error.Malformed, readRoutes(&shared, out[0..3]));
+    try testing.expectError(error.TooMany, readRoutes(&shared, &pair));
     try testing.expectError(error.NoSpaceLeft, writeRoutes(buf[0..9], &.{.all4}));
     try testing.expectError(error.NoSpaceLeft, writeRoutes(buf[0..0], &.{.all4}));
     try testing.expectEqual(10, (try writeRoutes(buf[0..10], &.{.all4})).len);

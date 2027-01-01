@@ -136,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // The proxy: each client gets an address of the pool, and may send to one network. Nothing behind this device
-    // counts hops, so the proxy takes one each way, as a router does.
+    // counts hops, so the proxy takes one from each packet that goes into a tunnel (RFC 9484 section 7.2).
     const served = comptime netaddr.parsePrefix("192.0.2.0/24").?;
     var app: App = .{ .proxy = try .init(gpa, io, .{
         .pool4 = comptime netaddr.parsePrefix("10.9.0.0/24").?,
@@ -161,8 +161,10 @@ pub fn main(init: std.process.Init) !void {
     const template: connectip.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{
         server.boundAddress().getPort(), connectip.default_path,
     }));
+    // An `http` template has to be allowed: RFC 9484 wants TLS or QUIC under a tunnel, and a real client gives an
+    // `https` one. Here both ends are this process.
     var status: u16 = 0;
-    var t = try connectip.connect(&client, template, .{}, .{ .status = &status });
+    var t = try connectip.connect(&client, template, .{}, .{ .status = &status, .cleartext = true });
     defer t.deinit();
     std.debug.print("the tunnel is open ({d}), packets up to {d} octets\n", .{ status, t.maxPacket() });
 

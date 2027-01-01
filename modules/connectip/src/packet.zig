@@ -78,7 +78,7 @@ fn parse6(p: []const u8) Error!Header {
 }
 
 /// Takes one hop from a packet that `parse` took, as a router does before it sends a packet on (RFC 9484 section
-/// 7.2: before it goes into the tunnel). False when it has none to give: such a packet is not forwarded. The header
+/// 7.2: before it goes into the tunnel, and not when it comes out of one). False when it has none to give: such a packet is not forwarded. The header
 /// checksum of IPv4 follows (RFC 1624).
 pub fn takeHop(packet: []u8) bool {
     if (packet[0] >> 4 == 6) {
@@ -98,8 +98,26 @@ pub fn takeHop(packet: []u8) bool {
     return true;
 }
 
+/// True for an address that no packet is forwarded from or to, whatever the routes say (RFC 9484 section 7.2:
+/// what is of one link is not forwarded beyond it): link-local and multicast addresses, the broadcast address of
+/// IPv4, and the loopback and unspecified addresses, which are of no link at all.
+pub fn staysOnLink(ip: Ip) bool {
+    return ip.isLinkLocalUnicast() or ip.isMulticast() or ip.isLoopback() or ip.isUnspecified() or ip.eql(.{ .v4 = @splat(0xff) });
+}
+
 const testing = std.testing;
 const make = @import("packets_test.zig");
+
+test "link-local, multicast, broadcast, loopback and unspecified addresses stay where they are" {
+    for ([_][]const u8{ "169.254.1.1", "224.0.0.1", "239.255.255.250", "255.255.255.255", "127.0.0.1", "127.255.0.9", "0.0.0.0", "fe80::1", "ff02::1", "ff0e::1", "::1", "::" }) |text| {
+        errdefer std.debug.print("  {s}\n", .{text});
+        try testing.expect(staysOnLink(netaddr.parseIp(text).?));
+    }
+    for ([_][]const u8{ "10.0.0.1", "192.0.2.255", "169.253.255.255", "223.255.255.255", "255.255.255.254", "126.255.255.255", "128.0.0.1", "0.0.0.1", "2001:db8::1", "fec0::1", "::2" }) |text| {
+        errdefer std.debug.print("  {s}\n", .{text});
+        try testing.expect(!staysOnLink(netaddr.parseIp(text).?));
+    }
+}
 
 test "an IPv4 packet gives its ends, its protocol and its TTL; the length it says is the length it has" {
     var buf: [128]u8 = undefined;

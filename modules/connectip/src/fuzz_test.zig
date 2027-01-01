@@ -83,8 +83,18 @@ fn expectSameAddresses(want: []const Address, got: []const Address) !void {
     }
 }
 
+/// True when an entry of `list` has the number of one before it that a reader with room for `kept` entries still
+/// holds: what `capsule.readRequest` can see of a number used twice.
+fn numberedTwice(list: []const Address, kept: usize) bool {
+    for (list, 0..) |a, i| {
+        for (list[0..@min(i, kept)]) |before_it| if (before_it.request_id == a.request_id) return true;
+    }
+    return false;
+}
+
 /// A list of entries, rules or no rules, written by hand: read exactly when every prefix is one, and as a request
-/// exactly when it also has an entry and no number 0. Then the same octets with one of them changed.
+/// exactly when it also has an entry, no number 0 and no number twice. Then the same octets with one of them
+/// changed.
 fn anyAddresses(tape: *Tape) !void {
     var list: [capsule.max_assigned + 1]Address = undefined;
     // Mostly a few; sometimes around the two limits.
@@ -133,17 +143,18 @@ fn anyAddresses(tape: *Tape) !void {
         },
     }
     var wanted: [capsule.max_addresses]Address = undefined;
+    const twice = numberedTwice(list[0..n], wanted.len);
     if (capsule.readRequest(value, &wanted)) |got| {
-        try testing.expect(sound and numbered and n <= capsule.max_addresses);
+        try testing.expect(sound and numbered and !twice and n <= capsule.max_addresses);
         try expectSameAddresses(list[0..n], got);
         hit("a request read");
     } else |err| switch (err) {
         error.Malformed => {
-            try testing.expect(!sound or !numbered);
-            hit("a request against a rule");
+            try testing.expect(!sound or !numbered or twice);
+            if (sound and numbered) hit("a request with a number twice") else hit("a request against a rule");
         },
         error.TooMany => {
-            try testing.expect(n > capsule.max_addresses);
+            try testing.expect(sound and numbered and !twice and n > capsule.max_addresses);
             hit("a request for more than is answered");
         },
     }
@@ -284,6 +295,8 @@ fn before(_: void, a: Route, b: Route) bool {
 fn anyPacket4(tape: *Tape) !void {
     var buf: [96]u8 = undefined;
     const payload_len = tape.below(24);
+    // Drawn, because a header that says it is longer takes the front of the payload for its options.
+    for (buf[64..][0..payload_len]) |*b| b.* = tape.byte();
     const p = make.ip4(&buf, .{ 10, 0, 0, tape.byte() }, .{ 192, 0, 2, tape.byte() }, tape.byte(), buf[64..][0..payload_len]);
     p[8] = switch (tape.below(4)) {
         0 => 0,
@@ -392,12 +405,191 @@ fn anyPacket6(tape: *Tape) !void {
     // One octet less, and one more, than the packet says it has.
     try testing.expectError(error.Malformed, packet.parse(p[0 .. p.len - 1]));
     try testing.expectError(error.Malformed, packet.parse(buf[0 .. p.len + 1]));
-    // Cut inside its chain, with the length it then has written into it: refused, or read up to a header that
-    // still stands whole before the cut.
+    // Cut somewhere, with the length it then has written into it: read, and as the same, exactly when every
+    // header that is walked still stands whole before the cut.
     if (n == 0) return;
     const cut = 40 + tape.below(p.len - 40);
     std.mem.writeInt(u16, p[4..6], @intCast(cut - 40), .big);
-    if (packet.parse(p[0..cut])) |_| hit("IPv6: cut behind its chain") else |_| hit("IPv6: cut inside its chain");
+    var chain_end: usize = 40;
+    for (extensions[0..counted]) |e| chain_end += e.len;
+    if (packet.parse(p[0..cut])) |h| {
+        try testing.expect(cut >= chain_end and counted <= 8);
+        try testing.expectEqual(expected, h.protocol);
+        hit("IPv6: cut behind its chain");
+    } else |_| {
+        try testing.expect(cut < chain_end or counted > 8);
+        hit("IPv6: cut inside its chain");
+    }
+}
+
+/// The entries of an ADDRESS_ASSIGN value, walked by hand; null for what is none.
+fn walkAddresses(value: []const u8, out: []Address) ?[]Address {
+    var at: usize = 0;
+    var n: usize = 0;
+    while (at < value.len) : (n += 1) {
+        const id_len = @as(usize, 1) << @intCast(value[at] >> 6);
+        if (value.len - at < id_len + 1) return null;
+        var id: u64 = value[at] & 0x3f;
+        for (value[at + 1 ..][0 .. id_len - 1]) |b| id = id << 8 | b;
+        at += id_len;
+        const ip_len: usize = switch (value[at]) {
+            4 => 4,
+            6 => 16,
+            else => return null,
+        };
+        if (value.len - at < 2 + ip_len) return null;
+        const octets = value[at + 1 ..][0..ip_len];
+        const bits = value[at + 1 + ip_len];
+        at += 2 + ip_len;
+        if (bits > ip_len * 8) return null;
+        // No bit stands behind the prefix.
+        for (octets, 0..) |octet, i| {
+            const of_prefix: usize = if (bits >= (i + 1) * 8) 8 else if (bits <= i * 8) 0 else bits - i * 8;
+            if (of_prefix < 8 and octet & (@as(u8, 0xff) >> @intCast(of_prefix)) != 0) return null;
+        }
+        out[n] = .{ .request_id = @intCast(id), .prefix = .{ .addr = netaddr.Ip.fromSlice(octets).?, .bits = bits } };
+    }
+    return out[0..n];
+}
+
+/// The ranges of a ROUTE_ADVERTISEMENT value, walked by hand, each with its start not behind its end; null for
+/// what is none. Their order is not looked at.
+fn walkRoutes(value: []const u8, out: []Route) ?[]Route {
+    var at: usize = 0;
+    var n: usize = 0;
+    while (at < value.len) : (n += 1) {
+        const ip_len: usize = switch (value[at]) {
+            4 => 4,
+            6 => 16,
+            else => return null,
+        };
+        if (value.len - at < 2 + 2 * ip_len) return null;
+        const from = value[at + 1 ..][0..ip_len];
+        const to = value[at + 1 + ip_len ..][0..ip_len];
+        if (std.mem.order(u8, from, to) == .gt) return null;
+        out[n] = .{ .range = .{ .from = netaddr.Ip.fromSlice(from).?, .to = netaddr.Ip.fromSlice(to).? }, .protocol = value[at + 1 + 2 * ip_len] };
+        at += 2 + 2 * ip_len;
+    }
+    return out[0..n];
+}
+
+/// What section 4.7.3 asks of two ranges that stand one behind the other.
+fn neighbours(a: Route, b: Route) bool {
+    if (version(a.range.from) != version(b.range.from)) return version(a.range.from) < version(b.range.from);
+    if (a.protocol != b.protocol) return a.protocol < b.protocol;
+    return std.mem.order(u8, a.range.to.asSlice(), b.range.from.asSlice()) == .lt;
+}
+
+/// Any octets as the value of each of the three capsules: octets as they are drawn, or a list in its form with
+/// drawn octets over some of it, behind it, or with its end cut off. Each reader says what a walk by hand says,
+/// into a buffer of few entries so that a list too long is one of the answers, and reads nothing beyond the value.
+fn anyValue(tape: *Tape) !void {
+    var buf: [240]u8 = undefined;
+    var len: usize = 0;
+    if (tape.below(2) == 0) {
+        len = tape.below(64);
+        for (buf[0..len]) |*b| b.* = tape.byte();
+    } else {
+        if (tape.below(2) == 0) {
+            var list: [5]Address = undefined;
+            const n = tape.below(list.len + 1);
+            for (list[0..n]) |*a| {
+                const ip = drawIp(tape);
+                a.* = .{ .request_id = @intCast(tape.below(4)), .prefix = .{ .addr = ip, .bits = ip.bitLen() } };
+            }
+            len = encodeAddresses(&buf, list[0..n], 1).len;
+        } else {
+            var list: [5]Route = undefined;
+            const n = tape.below(list.len + 1);
+            for (list[0..n]) |*r| {
+                const ip = drawIp(tape);
+                r.* = .{ .range = .{ .from = ip, .to = ip }, .protocol = ([_]u8{ 0, 6, 17 })[tape.below(3)] };
+            }
+            if (tape.below(4) != 0) std.mem.sort(Route, list[0..n], {}, before);
+            len = encodeRoutes(&buf, list[0..n]).len;
+        }
+        if (len != 0) for (0..tape.below(3)) |_| {
+            buf[tape.below(len)] = tape.byte();
+        };
+        switch (tape.below(4)) {
+            0 => for (0..tape.below(12)) |_| {
+                buf[len] = tape.byte();
+                len += 1;
+            },
+            1 => len -= tape.below(@min(len, 8) + 1),
+            else => {},
+        }
+    }
+    // In a buffer of its own length, so that a read past its end is caught.
+    const value = try testing.allocator.dupe(u8, buf[0..len]);
+    defer testing.allocator.free(value);
+
+    var walked_buf: [40]Address = undefined;
+    const walked = walkAddresses(value, &walked_buf);
+    var kept: [3]Address = undefined;
+    if (capsule.readAddresses(value, &kept)) |got| {
+        try expectSameAddresses(walked orelse return error.ReadWhatIsNoList, got);
+        hit("any value: addresses");
+    } else |err| switch (err) {
+        error.Malformed => {
+            try testing.expect(walked == null);
+            hit("any value: no addresses");
+        },
+        error.TooMany => {
+            try testing.expect(walked.?.len > kept.len);
+            hit("any value: more addresses than are kept");
+        },
+    }
+    var wanted: [2]Address = undefined;
+    const no_request = no: {
+        const list = walked orelse break :no true;
+        if (list.len == 0 or numberedTwice(list, wanted.len)) break :no true;
+        for (list) |a| if (a.request_id == 0) break :no true;
+        break :no false;
+    };
+    if (capsule.readRequest(value, &wanted)) |got| {
+        try testing.expect(!no_request);
+        try expectSameAddresses(walked.?, got);
+        hit("any value: a request");
+    } else |err| switch (err) {
+        error.Malformed => {
+            try testing.expect(no_request);
+            hit("any value: no request");
+        },
+        error.TooMany => {
+            try testing.expect(!no_request and walked.?.len > wanted.len);
+            hit("any value: a request for more than is kept");
+        },
+    }
+
+    var ranges_buf: [40]Route = undefined;
+    const ranges = walkRoutes(value, &ranges_buf);
+    var kept_routes: [3]Route = undefined;
+    const no_routes = no: {
+        const list = ranges orelse break :no true;
+        var i: usize = 1;
+        while (i < list.len) : (i += 1) if (!neighbours(list[i - 1], list[i])) break :no true;
+        // What one for every protocol may not share is held against the ranges that are kept.
+        break :no !inOrder(list[0..@min(list.len, kept_routes.len)]);
+    };
+    if (capsule.readRoutes(value, &kept_routes)) |got| {
+        try testing.expect(!no_routes);
+        try testing.expectEqual(ranges.?.len, got.len);
+        for (ranges.?, got) |w, g| {
+            try testing.expect(w.range.from.eql(g.range.from) and w.range.to.eql(g.range.to));
+            try testing.expectEqual(w.protocol, g.protocol);
+        }
+        hit("any value: routes");
+    } else |err| switch (err) {
+        error.Malformed => {
+            try testing.expect(no_routes);
+            hit("any value: no routes");
+        },
+        error.TooMany => {
+            try testing.expect(!no_routes and ranges.?.len > kept_routes.len);
+            hit("any value: more routes than are kept");
+        },
+    }
 }
 
 /// Any octets as a packet: refused or read, and never read beyond what is there.
@@ -595,10 +787,11 @@ const pieces = [_][]const u8{
     "t=",                "{target}", "{ipproto}", "{&ipproto}",    "{?target}", "{target,ipproto}",
     "{?target,ipproto}", "{foo}",    "{?foo}",    "{?foo,target}", "{+target}", "{target:3}",
     "{}",                "{",        "}",         "#",             " ",         ":",
+    "%2F",               "%",        "|",
 };
 
-/// A template of any pieces: refused, or one that expands; and what it expands to is read back as the same scope
-/// exactly when the template says it is readable.
+/// A template of any pieces: refused, or one that expands; and what one that says it is readable expands to is
+/// read back as the same scope. One that says it is not is left at that.
 fn anyTemplate(tape: *Tape) !void {
     var text_buf: [160]u8 = undefined;
     var n: usize = 0;
@@ -635,13 +828,14 @@ fn anyTemplate(tape: *Tape) !void {
 fn harness(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
     var raw: [160]u8 = undefined;
     var tape: Tape = .{ .bytes = raw[0..src.slice(&raw)] };
-    switch (tape.below(7)) {
+    switch (tape.below(8)) {
         0 => try anyAddresses(&tape),
         1 => try anyRoutes(&tape),
         2 => try anyPacket4(&tape),
         3 => try anyPacket6(&tape),
         4 => try anyOctets(&tape),
         5 => try roundTrip(&tape),
+        6 => try anyValue(&tape),
         else => try anyTemplate(&tape),
     }
 }

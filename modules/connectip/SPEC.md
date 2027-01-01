@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz 2027-01-01 (CONNECTIP_FUZZ, ReleaseSafe: any octets as each of the three capsules against rules checked by hand, drawn lists written and read back, IPv4 and IPv6 packets of drawn headers and extension chains against a second reading, any octets as a datagram, scopes through templates and back, templates of drawn pieces; 2,000,000 inputs, every label reached; the proxy's and the client's reading of a stream, the device and netlink are not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and the connection under it is encrypted by `http`
+**Hardening:** fuzz 2027-01-01 (CONNECTIP_FUZZ, ReleaseSafe: any octets and changed lists as each of the three capsules against a walk by hand, with fewer entries kept than read, drawn lists written and read back, IPv4 and IPv6 packets of drawn headers and extension chains against a second reading, any octets as a datagram, scopes through templates and back, templates of drawn pieces; 2,000,000 inputs, every label reached; the proxy's and the client's reading of a stream, the device and netlink are not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and the connection under it is encrypted by `http`
 
 **Performance:** not measured
 
@@ -42,9 +42,17 @@ over HTTP/2 and HTTP/3 an extended CONNECT with `:protocol` `connect-ip`, answer
 `Transfer-Encoding`: the proxy answers such a request 400, and the client takes such an answer for malformed. The
 client takes a 101 only with `Upgrade: connect-ip` and `upgrade` in `Connection` (section 4.3).
 
+**Encryption** (section 4: over TLS or QUIC, or an equivalent). The client asks a template of `https` only
+(`error.NotEncrypted`; `ConnectOptions.cleartext` for a test on the loopback). The proxy cannot check it: a request
+does not say how it came, so the handler's server is where it is decided.
+
 **The template** (section 3; RFC 6570 up to level 3). `target` and `ipproto` each once at the most, in the path or
-the query, as `{var}`, `{a,b}`, `{?a,b}` or `{&a,b}`; a template may have neither. A variable of another name has no
-value and expands to nothing. The default is `/.well-known/masque/ip/{target}/{ipproto}/`.
+the query, as `{var}`, `{a,b}`, `{?a,b}` or `{&a,b}`; a template may have neither. A variable of another name (of
+letters, digits and `_`) has no value and expands to nothing. What stands outside the variables is of the
+characters RFC 6570 lets stand for themselves (no space or control, none of `"'<>\^{|}` and the backtick), and a
+`%` begins a percent-encoded octet; the authority has none of `%`, `?` and `#`. The default is
+`/.well-known/masque/ip/{target}/{ipproto}/`. A request is a template's when it has the template's own text octet
+for octet and in its order; a value may come in whichever percent-encoding.
 
 **The scope** (section 4.6). `target` is `*`, an IPv4 or IPv6 address, a prefix (`192.0.2.0/24`, its slash
 percent-encoded in a request, as every octet is that is no letter, digit, `-`, `.`, `_` or `~`), or the name of a
@@ -56,13 +64,17 @@ three of them at the most. A variable the template does not have is a wildcard.
 | Capsule | Type | Entry | Rules read and written |
 |---|---|---|---|
 | ADDRESS_ASSIGN | 0x01 | Request ID (a QUIC integer), IP version (4 or 6), address, prefix length | a version that is 4 or 6; a length within the family; no bit set behind the prefix |
-| ADDRESS_REQUEST | 0x02 | the same | those, and: one entry at the least; no Request ID of 0 |
+| ADDRESS_REQUEST | 0x02 | the same | those, and: one entry at the least; no Request ID of 0; no Request ID twice in one capsule |
 | ROUTE_ADVERTISEMENT | 0x03 | IP version, start, end, IP protocol | start not above end; ranges sorted by version, then protocol, then address; no two ranges of one protocol share an address; none of protocol 0 shares one with a range of another protocol |
 
 A capsule that breaks a rule, or ends inside an entry, ends the tunnel: the stream is reset (RFC 9297 section 3.3).
-The last rule of ROUTE_ADVERTISEMENT is one the RFC lets a receiver check or not; it is checked. A refusal of a
-request is the unspecified address of the family in its full length (`0.0.0.0/32`, `::/128`) under the Request ID.
-Capsules of other types are skipped.
+The last rule of ROUTE_ADVERTISEMENT is one the RFC lets a receiver check or not; it is checked. A capsule with
+more entries than a reader keeps is read to its end all the same: every entry's own rules and the order of
+neighbouring ranges hold for all of it, so a capsule that is both too long and malformed is malformed. The two
+rules that compare entries far apart (a Request ID twice, protocol 0 against another protocol) are held against
+the entries kept. A refusal of a request is the unspecified address of the family in its full length (`0.0.0.0/32`,
+`::/128`) under the Request ID (`Address.isRefusal`); the unspecified address with a shorter prefix is an
+assignment like any other. Capsules of other types are skipped.
 
 **The packet** (section 6). An HTTP Datagram with Context ID 0 holds one IP packet, from its version to the last
 octet of its payload. Datagrams of another Context ID are dropped, and so is one without a whole Context ID. Over
@@ -99,19 +111,29 @@ writes to the device from the connection's task. A hook is told when the proxy s
 the stream, and that is where an interface gets its addresses and routes.
 
 **The interface.** `Tun.open` makes a TUN interface without the four octets of packet information, so a read is a
-packet. `Routing.apply` turns a tunnel's lists into addresses and routes of the interface through `netlink`: an
+packet. It always makes a new one: a name that an interface has already is `error.NameInUse`, so a program never
+attaches itself to a device another one reads. `Routing.apply` turns a tunnel's lists into addresses and routes of the interface through `netlink`: an
 assigned address of full length becomes an address (the first sixteen that differ); a wider assigned prefix does
 not, because which of its addresses this host has is not the proxy's to say; a route for every protocol becomes
 routes (a range is split into the prefixes that cover it, 256 at the most); a route for one protocol is left out,
 because the system routes by address. A route for a whole family is installed as its two halves, which win over the
-default route without replacing it; `Routing.pin` first keeps the way to the proxy as it is. `Routing` remembers what
-it put there: the next list takes away what is no longer in it, and `clear` takes away all of it, and nothing that
-was there before.
+default route without replacing it; `Routing.pin` first keeps the way to the proxy as it is, with a route to that
+one address, and refuses when the way there is the tunnel's interface already (`error.ThroughTheTunnel`: it was
+called after the routes went in). With `Routing.table` the tunnel's routes and the pin go into a table of the
+caller's, looked up by a rule of the caller's. `Routing` remembers what it put there: the next list takes away what
+is no longer in it, and `clear` takes away all of it, and nothing that was there before; what the system would not
+take away stays in the list for another `clear`.
+
+A new list is applied in an order that never leaves the interface without an address: new addresses go on before
+old ones come off. The system drops an interface's IPv4 routes when its last IPv4 address goes, without a word, so
+after an address was taken away `apply` puts every route it remembers there again.
 
 **Addresses of the pools** go by a tunnel's place in the table: place `n` has the address `n + 2` behind the pool's
 first. The first is the network's, the second is left for the proxy's interface, and of IPv4 the last (the
 broadcast address) is never reached, because `init` refuses a pool that does not hold `max_tunnels` beside those. A
-place that is free again gives the same address to the next tunnel.
+place that is free again gives the same address to the next tunnel. A place whose address a handler gave to
+another tunnel is passed over, so a handler may give addresses of a pool; when every free place is such a one the
+request is answered 503.
 
 **A request for addresses** (section 4.7.2) is answered at once with a whole ADDRESS_ASSIGN: first what the tunnel
 has that answers no entry, then one entry for each requested one under its Request ID. An entry is granted when it
@@ -119,9 +141,11 @@ names a prefix the tunnel has, or asks for any address of a family and length th
 proxy gives nothing new on request: what a client has is decided when its tunnel opens.
 
 **Hops** (section 7.2). `Hops.keep` leaves TTL and Hop Limit alone: behind a TUN interface the system is the router,
-takes the hop and answers a packet that has none. `Hops.take` takes one before a packet goes into a tunnel and before
-it goes to the device, rewrites the IPv4 header's checksum by the difference, and drops a packet that has one hop or
-none.
+takes the hop and answers a packet that has none. `Hops.take` takes one from a packet of the device before it goes
+into a tunnel (on encapsulation), rewrites the IPv4 header's checksum by the difference, and drops a packet that has
+one hop or none; what comes out of a tunnel goes to the device as it came (not on decapsulation). So a client's
+packet to the network loses no hop here and the answer to it loses one.
+The client's `Link` takes none: its packets are its own host's (section 7.2 exempts what an endpoint makes itself).
 
 ## Who may send what
 
@@ -131,20 +155,25 @@ ingress filtering as in BCP 38), and reach whatever the host reaches. The rules,
 1. **From a client, the source is an address the client was given.** Not one of another tunnel, not the proxy's.
 2. **From a client, the destination lies in a route the client was told**, for the packet's protocol (ICMP passes a
    route for one protocol), **and in what its request asked for** (`target`, `ipproto`).
-3. **Nothing link-local, multicast or broadcast is forwarded** (section 7.2: such traffic stays on its link),
-   whatever the routes say.
+3. **Nothing that is of one link is forwarded, either way** (section 7.2: such traffic stays on its link),
+   whatever the routes say: not to a link-local, multicast, loopback or unspecified address or the IPv4 broadcast
+   address from a client, and not from one of those from the device (`packet.staysOnLink`).
 4. **From the device, a packet goes to the one tunnel that has its destination**, and only when its source and
-   protocol are inside what that tunnel's request asked for; ICMP from any source passes, because a router on the
-   way answers from its own address (section 7.2.1).
-5. **An address has one tunnel.** A handler's address that overlaps one in use is refused with 503.
+   protocol are inside what that tunnel's request asked for; ICMP passes from any source, whatever the request
+   asked for, because a router on the way answers from its own address (section 7.2.1). A tunnel asked for one
+   target can so be sent ICMP by anyone the proxy's network lets through: the firewall in front of the device is
+   what limits that.
+5. **An address has one tunnel.** A handler's address that overlaps one in use is refused with 503, and a pool
+   passes over an address a handler gave.
 
 What the rules do not do: they do not judge the routes. `Route.all4` lets a client send to the proxy's host, its
 private network and a cloud's metadata address as far as the host's routing and firewall allow; the routes and the
 firewall are the operator's statement of what the VPN is for. And who gets a tunnel at all is the handler's check
 before `serve`.
 
-The client's `Link` applies the mirror of rules 1, 2 and 4 to its own device, so that a host does not send into the
-tunnel what the proxy drops, and does not take from it what is not for this end.
+The client's `Link` applies the mirror of rules 1 to 4 to its own device, so that a host does not send into the
+tunnel what the proxy drops (a source that was not assigned, a destination that is not routed or is of one link),
+and does not take from it what is not for this end.
 
 ## Limits and refusals
 
@@ -163,21 +192,30 @@ tunnel what the proxy drops, and does not take from it what is not for this end.
 | URL a client's template expands to | 4096 octets | ours |
 | the proxy's name in `Proxy-Status` | a token of 64 octets that begins with a letter or `*` | RFC 9209 section 2 (an sf-token) |
 | idle time | none by default | ours: a VPN is idle for hours; the connection's own idle time ends a client that is gone |
-| a stream the client takes nothing of, HTTP/1.1 | `stall_ms`, 10 s by default, 0 for no limit | ours |
+| a stream the client takes nothing of, HTTP/1.1 | `stall_ms`, 10 s by default, 0 for no limit; the server's options have to name a timeout of some kind | ours |
+| a stream the client takes nothing of, HTTP/3 | the server's `write_timeout`; none without it | `http3` |
 | routes `Routing` keeps, as prefixes | 256 | ours |
 | addresses `Routing` keeps pinned | 4 | ours |
+| stack of the task that calls `Link.run` | 80 KiB | ours: a buffer for the longest packet, and what reads the stream beneath it |
 
 **A tunnel holds a handler.** Over `http3.Server` that is one of the connection's handler threads (8 by default)
 and one of its streams for as long as the tunnel lasts, plus the tunnel's own thread.
 
+**The end of a tunnel's two threads.** When the handler's thread is done it cuts the stream both ways before it
+waits for the tunnel's other thread, so a write of that thread that stands in the stream ends with it (over
+HTTP/1.1; after an extended CONNECT only the reading ends, and the server's `write_timeout` is the bound). A write
+that failed after it had stood for `stall_ms` counts the tunnel in `ended_stalled`, whichever thread it was: the
+one that carries packets, or the handler's own with an answer to a request for addresses.
+
 **A device that fails** (a read or a write that reports an error other than "nothing now" or "no room") is not
-read again: `stats().device_gone`, and every request from then on is answered 503. The tunnels that are open stay
-until their clients go; they carry nothing.
+read again: the thread that reads it ends, `stats().device_gone`, and every request from then on is answered 503.
+The tunnels that are open stay until their clients go; they carry nothing.
 
 **More entries than are kept.** The proxy resets the stream of a client whose ADDRESS_REQUEST has more than 16
 entries, because it could not answer each; a client's ADDRESS_ASSIGN or ROUTE_ADVERTISEMENT with more than is kept is
 read through and has no effect, as the others. The client's side ends a tunnel whose proxy says more than 32
-addresses or 64 routes (`error.TooMany`): it could no longer know what the tunnel is.
+addresses or 64 routes, or asks for more than 16 addresses (`error.TooMany`): it could no longer know what the
+tunnel is.
 
 ## Anchoring
 
@@ -203,37 +241,48 @@ addresses or 64 routes (`error.TooMany`): it could no longer know what the tunne
 `scripts/modtest connectip` runs everything but the interop program. By area:
 
 - `capsule.zig`: each capsule written and read back, the RFC's layouts octet by octet, every rule of section 4.7
-  broken in turn, lists at and over the limits;
+  broken in turn, lists at and over the limits, a rule broken behind the entries that are kept, a refusal against
+  the unspecified address with a shorter prefix;
 - `packet.zig`: IPv4 and IPv6 headers at their edges, lengths that disagree, extension chains (each kind, the
   longest, one past it, a later fragment at each place), a hop taken with the checksum checked against a sum of the
-  whole header;
+  whole header, the addresses that stay on their link;
 - `scope.zig`: targets and protocols that are and are not, templates expanded and read back, templates that break a
-  rule, readable and unreadable templates, requests that are not a template's;
+  rule (characters that are no literal, a `%` that begins nothing), readable and unreadable templates, requests
+  that are not a template's;
+- `link.zig`: what a `Link` lets out, case by case (source, route, the destinations of one link);
 - `device.zig`, `tun.zig`: a pair of descriptors as a device; a TUN interface made, brought up, read and written in
-  a network namespace of the test's own (a forked child; skipped where the system does not allow one): addresses
-  and routes applied, changed, found to exist already, cleared; a route for a whole family beside a pinned way to
-  the proxy;
+  a network namespace of the test's own (a forked child; skipped where the system does not allow one): a name that
+  is taken; addresses and routes applied, changed, found to exist already, cleared; a route for a whole family
+  beside a pinned way to the proxy, a pin that comes too late, both in a table of the caller's; an interface whose
+  only address is replaced or taken away and keeps its routes;
 - `tunnel_test.zig`: whole tunnels over HTTP/3 with datagrams, HTTP/3 with capsules, HTTP/1.1 and HTTP/1.1 under
-  TLS; every drop by its count (source, destination, scope, link-local, multicast, broadcast, malformed, another
-  Context ID, no tunnel, too long, no hop); two tunnels and a place that is used again; requests for addresses;
-  addresses and routes of the handler's, and the ones that are refused; every refusal with its status and
-  `Proxy-Status`; no device, a device that fails on a write and one that ends on a read; the bounds on tunnels and
-  pools; raw requests that say they have content; client capsules that break a rule, that are too many, and that
-  are harmless; idle; a client that takes nothing, over HTTP/1.1 and over HTTP/3, and one that goes away under a
-  write; the client's reading of answers that are no switch to `connect-ip`, of a redirect, and of a stream cut
-  inside a capsule; a `Link` that carries, filters, asks for an address, is stopped, loses its device, and whose
-  proxy ends the tunnel;
-- `fuzz_test.zig`, driver prefix `CONNECTIP_FUZZ`: any octets as each capsule against the rules checked a second
-  way (the order of routes pair by pair); drawn lists written and read back; drawn IPv4 and IPv6 packets against a
-  reading by hand; any octets as a datagram; a drawn scope through a template and back; templates of drawn pieces.
+  TLS; every drop by its count (source, destination, scope, what is of one link in both directions, malformed,
+  another Context ID, no tunnel, too long, no hop); hops taken on the way into a tunnel only; two tunnels and a
+  place that is used again; a pool that passes over what a handler gave; requests for addresses; addresses and
+  routes of the handler's, and the ones that are refused; every refusal with its status and `Proxy-Status`; no
+  device, a device that fails on a write and one that ends on a read; the bounds on tunnels and pools; raw requests
+  that say they have content; client capsules that break a rule, that are too many, and that are harmless; idle; a
+  client that takes nothing, over HTTP/1.1 (with a bound on a write, with none and the client's side ended, and
+  with an answer to a request for addresses standing) and over HTTP/3, and one that goes away under a write; the
+  client's reading of answers that are no switch to `connect-ip`, of a redirect, of a template in the clear, of an
+  answer over HTTP/3 with no HTTP/3 client named, and of a stream cut inside a capsule; a `Link` that carries,
+  filters, asks for an address, is stopped, loses its device, whose proxy ends the tunnel, and whose proxy ends it
+  while the link's thread stands in a write;
+- `fuzz_test.zig`, driver prefix `CONNECTIP_FUZZ`: any octets and changed lists as each capsule, with fewer entries
+  kept than read, against a walk by hand (the order of routes pair by pair); drawn lists written and read back;
+  drawn IPv4 and IPv6 packets against a reading by hand; any octets as a datagram; a drawn scope through a template
+  and back; templates of drawn pieces.
 
 `zig build interop-connectip` needs Go and the network once (`tools/README.md`). The card's `**Audit:**` line is the
 current review and mutation score.
 
 ## What is deliberately not done
 
-- **Loose matching of the request** (parameters in any order, extra ones ignored): a request is the template's
-  expansion to the octet, or it is another resource (404).
+- **Loose matching of the request** (parameters in any order, extra ones ignored): a request has the template's
+  own text octet for octet and in its order, or it is another resource (404). Only a value may be encoded in more
+  than one way.
+- **A tunnel in the clear by default:** `connect` wants `https`, and says so (`error.NotEncrypted`).
+- **Taking a hop from what comes out of a tunnel:** section 7.2 takes it on encapsulation only.
 - **A capsule for a packet too large for a QUIC datagram:** RFC 9484 section 10.1 says drop. The sender learns the
   size from `Tunnel.maxPacket`, and an interface from its MTU.
 - **Following a redirect to another proxy:** the client was told which proxy to use.
@@ -252,7 +301,25 @@ current review and mutation score.
 - `Tunnel.next` reports `BufferTooSmall` for a DATAGRAM capsule longer than the buffer whatever its Context ID is;
   one of another Context ID should be skipped in silence.
 - A handler's list of addresses with the same prefix twice is accepted and assigned twice.
-- `Link`'s end after a failed send in a tunnel of capsules (`error.Closed`) is not reached by a test.
+- `Link`'s end after a failed send in a tunnel of capsules is reached by a test, but which of its ends it is
+  (`error.Closed`, or the stream's end first) is not held.
+- The proxy cannot tell whether a request came over TLS: a handler behind a plain `http.Server` opens tunnels in
+  the clear, and nothing here says so.
+- Over HTTP/3 a client that takes nothing of its capsules is ended only by the server's
+  `write_timeout`; a server without one keeps such a tunnel until the client goes. `stall_ms` and `ended_stalled`
+  are HTTP/1.1's, and need a server whose options name a timeout of some kind.
+- The proxy holds the table's lock across the write of a packet towards a client (a write that never waits: a
+  pair of sockets, or a QUIC datagram handed over). Not measured.
+- A later fragment of IPv6 that names an extension header as what it continues is reported with that header's
+  number as its protocol, and passes or fails a limit on protocols by it.
+- The two rules of a capsule that compare entries far apart (a Request ID twice, protocol 0 against another
+  protocol) are held against the entries kept only; a Request ID used again in a later capsule is not noticed
+  (section 4.7.2 forbids the reuse).
+- A client with a network behind it forwards other hosts' packets into the tunnel without taking a hop; `Link`
+  has no `Hops`.
+- A handler can assign an address that `packet.staysOnLink` names (a link-local one); the tunnel then sends from
+  it and is sent to it: rule 3 is held on the destination of what a client sends and on the source of what the
+  device gives, not on the other two.
 - The proxy's side was not run against a TUN interface with a real client behind it in a test of this repository:
   the proxy's tests have a pair of sockets as the device, the TUN tests have no proxy. The example and the interop
   program have a piece of program as the network.
@@ -273,8 +340,15 @@ current review and mutation score.
 - **The rule for IPv6 and a path under 1280 octets** (section 7.2), and an answer to packets for the link-local
   all-nodes address.
 - **One reader of URI Templates** for this module and `connectudp`: the two differ in their variables only.
+- **One home for what this module and `connectudp` both have:** the waker, the wait on two descriptors and the
+  clock of `device.zig`, and the logic of a tunnel's idle time and of a write that stands.
 - **The test helpers `rawStatus` and `Canned`** (a request written by hand, a server with one fixed answer) are
   copies of `connectudp`'s: into `testkit`.
+- **`Hops` at a `Link`**, for a client that forwards for a network behind it.
+- **Request IDs remembered across capsules**, and the two far-apart rules of a capsule held against every entry
+  read, not the kept ones.
+- **A way for a handler to know that its request came encrypted** (`http.Server.Request`), so that `serve` can
+  refuse one that did not.
 - **Tunnels that do not hold a handler's thread.** Waits for `http3`'s "a tunnel that outlives its handler".
 - **A lookup by destination** (a trie of `netaddr`) once a proxy holds thousands of tunnels.
 - **Name servers and domains for the tunnel** once the draft is an RFC.

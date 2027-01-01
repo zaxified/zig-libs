@@ -11,6 +11,10 @@
 //! Only what the tunnel is for passes: out, a packet from an address the proxy assigned to a destination the proxy
 //! routes to; in, a packet to an address the proxy assigned. The proxy checks the first itself (RFC 9484 sections
 //! 4.7.1 and 4.7.3), so what is dropped here is what would be dropped there, a datagram later.
+//!
+//! No hop is taken from a packet here (section 7.2 takes one upon encapsulation). That is right for a device that
+//! is an interface of this host: what the host sends itself loses none, and what the host forwards for others
+//! lost one when the system routed it to the interface.
 
 const std = @import("std");
 const Io = std.Io;
@@ -54,7 +58,8 @@ pub const Stats = struct {
     malformed: u64 = 0,
     /// Dropped on the way out: not from an assigned address.
     bad_source: u64 = 0,
-    /// Dropped: out, to where the proxy does not route; in, not to an assigned address.
+    /// Dropped: out, to where the proxy does not route, or to an address no packet is forwarded to
+    /// (`packet.staysOnLink`); in, not to an assigned address.
     bad_destination: u64 = 0,
     /// Dropped: longer than `Options.max_packet`, or than the tunnel carries now (`Tunnel.maxPacket`).
     too_long: u64 = 0,
@@ -159,7 +164,11 @@ pub const Link = struct {
     }
 
     /// Carries packets both ways until the proxy ends the tunnel, `stop`, or a failure of either side. Needs
-    /// 64 KiB of stack.
+    /// 80 KiB of stack: a buffer for the longest packet, and what reads the stream beneath it.
+    ///
+    /// When it returns the tunnel is over: in a tunnel of capsules the stream is cut on the way out
+    /// (`Upgraded.shutdown`), because the thread of the device may stand in a write that the proxy takes nothing
+    /// of. `error.Closed` is also what a proxy that went while a packet was on its way out gives.
     pub fn run(l: *Link) RunError!void {
         const d = l.tunnel.datagrams;
         if (d) |handle| handle.listen(.{ .ctx = l, .call = heard });
@@ -167,6 +176,8 @@ pub const Link = struct {
         const thread = try std.Thread.spawn(.{}, fromDevice, .{l});
         defer {
             _ = l.end.cmpxchgStrong(.running, .stopped, .acq_rel, .acquire);
+            // A QUIC datagram never waits; a write to the stream does, for as long as the proxy reads nothing.
+            if (d == null) l.tunnel.up.shutdown();
             l.waker.wake();
             thread.join();
         }
@@ -195,7 +206,7 @@ pub const Link = struct {
                     l.state.lockUncancelable(l.io);
                     l.n_assigned = 0;
                     for (l.tunnel.assigned()) |a| {
-                        if (a.isUnspecified()) continue; // a refusal
+                        if (a.isRefusal()) continue;
                         l.assigned_buf[l.n_assigned] = a.prefix;
                         l.n_assigned += 1;
                     }
@@ -256,13 +267,17 @@ pub const Link = struct {
         return false;
     }
 
-    fn mayGo(l: *Link, h: packet.Header) enum { yes, bad_source, bad_destination } {
+    const Go = enum { yes, bad_source, bad_destination };
+
+    fn mayGo(l: *Link, h: packet.Header) Go {
         l.state.lockUncancelable(l.io);
         defer l.state.unlock(l.io);
         const from = for (l.assigned()) |prefix| {
             if (prefix.contains(h.src)) break true;
         } else false;
         if (!from) return .bad_source;
+        // RFC 9484 section 7.2: what is of one link is not forwarded beyond it, whatever the routes say.
+        if (packet.staysOnLink(h.dst)) return .bad_destination;
         for (l.routes()) |route| if (route.allows(h.dst, h.protocol)) return .yes;
         return .bad_destination;
     }
@@ -343,6 +358,42 @@ test "what comes for an address the tunnel does not have is not written to the d
     try testing.expectEqual(2, s.bad_destination);
     try testing.expectEqual(1, s.malformed);
     try testing.expectEqual(0, s.to_proxy + s.bad_source + s.too_long + s.no_room);
+}
+
+test "what leaves is from an assigned address and for a routed destination that is of no one link" {
+    var tunnel: Tunnel = undefined;
+    var l: Link = try .init(testing.io, &tunnel, .{ .fd = -1 }, .{});
+    defer l.deinit();
+    l.assigned_buf[0] = netaddr.parsePrefix("10.9.0.2/32").?;
+    l.assigned_buf[1] = netaddr.parsePrefix("fd00:9::2/128").?;
+    l.n_assigned = 2;
+    l.routes_buf[0] = .all4;
+    l.routes_buf[1] = .all6;
+    l.n_routes = 2;
+    const from4: netaddr.Ip = .{ .v4 = .{ 10, 9, 0, 2 } };
+    const from6 = netaddr.parseIp("fd00:9::2").?;
+    const Case = struct { src: netaddr.Ip, dst: []const u8, want: Link.Go };
+    for ([_]Case{
+        .{ .src = from4, .dst = "8.8.8.8", .want = .yes },
+        .{ .src = from6, .dst = "2001:db8::1", .want = .yes },
+        .{ .src = .{ .v4 = .{ 10, 9, 0, 3 } }, .dst = "8.8.8.8", .want = .bad_source },
+        // With a route for everything: what stays on its link, and what is of none.
+        .{ .src = from4, .dst = "224.0.0.251", .want = .bad_destination },
+        .{ .src = from4, .dst = "169.254.1.1", .want = .bad_destination },
+        .{ .src = from4, .dst = "255.255.255.255", .want = .bad_destination },
+        .{ .src = from4, .dst = "127.0.0.1", .want = .bad_destination },
+        .{ .src = from4, .dst = "0.0.0.0", .want = .bad_destination },
+        .{ .src = from6, .dst = "ff02::1", .want = .bad_destination },
+        .{ .src = from6, .dst = "fe80::1", .want = .bad_destination },
+        .{ .src = from6, .dst = "::1", .want = .bad_destination },
+    }) |c| {
+        errdefer std.debug.print("  to {s}\n", .{c.dst});
+        const h: packet.Header = .{ .src = c.src, .dst = netaddr.parseIp(c.dst).?, .protocol = 17, .hops = 64 };
+        try testing.expectEqual(c.want, l.mayGo(h));
+    }
+    // Without the routes nothing is routed.
+    l.n_routes = 0;
+    try testing.expectEqual(.bad_destination, l.mayGo(.{ .src = from4, .dst = .{ .v4 = .{ 8, 8, 8, 8 } }, .protocol = 17, .hops = 64 }));
 }
 
 test "a link takes no device whose packets are shorter than IPv4 asks of a link" {

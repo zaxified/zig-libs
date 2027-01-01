@@ -279,7 +279,8 @@ const Lab = struct {
         network.thread = try std.Thread.spawn(.{}, Network.run, .{&network});
         defer network.end();
 
-        // Hops are taken, as connect-ip-go takes them: its client counts what is left of the 64 it sent.
+        // A hop is taken from what goes into the tunnel, as connect-ip-go takes one: its client counts what is
+        // left of the 64 it sent.
         l.proxy = try .init(l.gpa, l.io, .{ .pool4 = prefix("10.9.0.0/24"), .pool6 = prefix("fd00:9::/64"), .routes = &routes, .hops = .take });
         defer l.proxy.deinit();
         try l.proxy.start(try .init(wire[0]));
@@ -311,9 +312,11 @@ const Lab = struct {
             if (began.durationTo(Io.Clock.awake.now(l.io)).toMilliseconds() > 10_000) return error.TunnelStays;
             try l.io.sleep(.fromMilliseconds(5), .awake);
         }
-        // Each payload in both families, and one packet after the request for addresses: all of them both ways,
-        // and nothing dropped.
-        const carried = 2 * payloads.len + 1;
+        // Each payload in both families, one packet by the route for UDP alone, and one after the request for
+        // addresses: all of them both ways, and nothing dropped. (connect-ip-go holds a packet against its own
+        // addresses and routes before it sends, so what this proxy drops is not seen here: `src/tunnel_test.zig`
+        // has that.)
+        const carried = 2 * payloads.len + 2;
         const s = l.proxy.stats();
         if (s.opened != 1 or s.refused != 1 or s.to_device != carried or s.to_client != carried or
             s.malformed != 0 or s.other_context != 0 or s.bad_source != 0 or s.bad_destination != 0 or s.no_tunnel != 0 or

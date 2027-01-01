@@ -21,7 +21,7 @@ pub const OpenError = error{
     AccessDenied,
     /// Longer than an interface's name may be (15 octets), or one the system refuses.
     InvalidName,
-    /// An interface of that name exists and is not a TUN device this process may share.
+    /// An interface of that name exists, of whatever kind: `open` makes one and joins none.
     NameInUse,
     SystemResources,
     Unexpected,
@@ -38,6 +38,8 @@ const SIOCGIFINDEX = 0x8933;
 const IFF_TUN = 0x0001;
 /// No four octets of flags and protocol in front of each packet: a read gives an IP packet as it is.
 const IFF_NO_PI = 0x1000;
+/// Only a new interface: one of the name that exists already, a persistent TUN device too, is refused.
+const IFF_TUN_EXCL = 0x8000;
 
 pub const Tun = struct {
     fd: linux.fd_t,
@@ -62,7 +64,8 @@ pub const Tun = struct {
         errdefer _ = linux.close(fd);
         var request: Ifreq = .{};
         @memcpy(request.name[0..wanted.len], wanted);
-        request.value.flags = IFF_TUN | IFF_NO_PI;
+        // The field has sixteen bits and the flag is its highest.
+        request.value.flags = @bitCast(@as(u16, IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL));
         switch (linux.errno(linux.ioctl(fd, TUNSETIFF, @intFromPtr(&request)))) {
             .SUCCESS => {},
             .PERM, .ACCES => return error.AccessDenied,
@@ -127,8 +130,12 @@ pub const Routing = struct {
     table: u32 = netlink.RT_TABLE.MAIN,
     /// The metric of the routes; null for the system's.
     metric: ?u32 = null,
-    addresses: [capsule.max_addresses]netaddr.Prefix = undefined,
+    /// What this value put there and has not taken away: nothing is left when the three counts are 0. Twice
+    /// the addresses of one list, because the new ones are put there before the old ones go.
+    addresses: [2 * capsule.max_addresses]netaddr.Prefix = undefined,
     n_addresses: usize = 0,
+    /// An address went, and the routes that are kept have not been put again since (see `apply`).
+    reassert: bool = false,
     routes: [max_routes]netaddr.Prefix = undefined,
     n_routes: usize = 0,
     pinned: [max_pinned]Pinned = undefined,
@@ -136,14 +143,16 @@ pub const Routing = struct {
 
     pub const max_pinned = 4;
 
-    const Pinned = struct { to: netaddr.Ip, gateway: ?netaddr.Ip, oif: u32 };
+    const Pinned = struct { to: netaddr.Ip, gateway: ?netaddr.Ip, oif: u32, table: u32 };
 
     /// Makes the interface's addresses and routes those of a tunnel, as its ADDRESS_ASSIGN and its
     /// ROUTE_ADVERTISEMENT have them now. The interface has to be up (`Tun.up`).
     ///
     /// - An assigned address of full length becomes an address of the interface, the first sixteen of them that
     ///   differ. A wider prefix is not put there:
-    ///   which of its addresses this host has is not the proxy's to say. A refusal is no address.
+    ///   which of its addresses this host has is not the proxy's to say. A refusal is no address. A new address
+    ///   is put there before an old one goes, and the routes that stay are put again behind an address that
+    ///   went: the system drops an interface's IPv4 routes with its last IPv4 address.
     /// - A route for every protocol becomes routes through the interface. One for a single protocol is left out:
     ///   the system routes by address, and would send every protocol there.
     /// - A route for a whole family is installed as its two halves, which win over the host's default route
@@ -156,7 +165,7 @@ pub const Routing = struct {
         var want_addresses: [capsule.max_addresses]netaddr.Prefix = undefined;
         var n_want_addresses: usize = 0;
         for (addresses) |a| {
-            if (a.isUnspecified() or !a.prefix.isSingleIp()) continue;
+            if (a.isRefusal() or !a.prefix.isSingleIp()) continue;
             if (n_want_addresses == want_addresses.len) break;
             if (indexOfPrefix(want_addresses[0..n_want_addresses], a.prefix) != null) continue;
             want_addresses[n_want_addresses] = a.prefix;
@@ -186,7 +195,7 @@ pub const Routing = struct {
             }
         }
 
-        // Away first what is no longer wanted: routes, then addresses.
+        // Away first the routes that are no longer wanted.
         var i: usize = 0;
         while (i < r.n_routes) {
             if (indexOfPrefix(want_routes[0..n_want_routes], r.routes[i]) != null) {
@@ -197,23 +206,36 @@ pub const Routing = struct {
             r.n_routes -= 1;
             r.routes[i] = r.routes[r.n_routes];
         }
-        i = 0;
-        while (i < r.n_addresses) {
-            if (indexOfPrefix(want_addresses[0..n_want_addresses], r.addresses[i]) != null) {
-                i += 1;
-                continue;
-            }
-            try gone(nl.addressDel(r.addressSpec(&r.addresses[i])));
-            r.n_addresses -= 1;
-            r.addresses[i] = r.addresses[r.n_addresses];
-        }
-        // Then what is new: addresses, then routes, which may need an address to send from.
+        // The new addresses before the old ones go, so that an interface whose only address changes is never
+        // without one.
         for (want_addresses[0..n_want_addresses]) |*p| {
             if (indexOfPrefix(r.addresses[0..r.n_addresses], p.*) != null) continue;
             try nl.addressAdd(r.addressSpec(p), .{});
             r.addresses[r.n_addresses] = p.*;
             r.n_addresses += 1;
         }
+        i = 0;
+        while (i < r.n_addresses) {
+            if (indexOfPrefix(want_addresses[0..n_want_addresses], r.addresses[i]) != null) {
+                i += 1;
+                continue;
+            }
+            // Before the call: whatever it says, the address may be gone behind it.
+            r.reassert = true;
+            try gone(nl.addressDel(r.addressSpec(&r.addresses[i])));
+            r.n_addresses -= 1;
+            r.addresses[i] = r.addresses[r.n_addresses];
+        }
+        // With the last IPv4 address of an interface the system takes its IPv4 routes away, and says nothing:
+        // what is kept is put again, and is there already where the system left it.
+        if (r.reassert) {
+            for (r.routes[0..r.n_routes]) |*p| nl.routeAdd(r.routeSpec(p), .{}) catch |err| switch (err) {
+                error.Exists => {},
+                else => return err,
+            };
+            r.reassert = false;
+        }
+        // Then the routes that are new, which may need an address to send from.
         for (want_routes[0..n_want_routes]) |*p| {
             if (indexOfPrefix(r.routes[0..r.n_routes], p.*) != null) continue;
             try nl.routeAdd(r.routeSpec(p), .{});
@@ -224,15 +246,22 @@ pub const Routing = struct {
 
     /// Keeps the way to `ip` as it is now: a route to that one address by the gateway and the interface the
     /// system uses for it today, which no route of the tunnel can then take over. For the proxy's own address,
-    /// before `apply` puts routes on the interface that cover it. `clear` takes it away.
-    pub fn pin(r: *Routing, nl: *netlink.Socket, ip: netaddr.Ip) (netlink.WriteError || error{TooManyPinned})!void {
+    /// before `apply` puts routes on the interface that cover it. The route goes where the tunnel's go
+    /// (`table`), so that it is looked up beside them. `clear` takes it away: a process that ends without it
+    /// leaves the route behind, and `pin` of its next run finds it there (`error.Exists`).
+    ///
+    /// `error.ThroughTheTunnel`: the way to `ip` is the tunnel's interface already, which would pin the proxy
+    /// into its own tunnel. It was called too late.
+    pub fn pin(r: *Routing, nl: *netlink.Socket, ip: netaddr.Ip) (netlink.WriteError || error{ TooManyPinned, ThroughTheTunnel })!void {
         for (r.pinned[0..r.n_pinned]) |p| if (p.to.eql(ip)) return;
         if (r.n_pinned == max_pinned) return error.TooManyPinned;
         const now = try nl.routeGet(.{ .dst = ip.asSlice() });
+        if (now.oif == r.index) return error.ThroughTheTunnel;
         const entry: Pinned = .{
             .to = ip,
             .gateway = netaddr.Ip.fromSlice(now.gateway[0..now.gateway_len]),
             .oif = now.oif,
+            .table = r.table,
         };
         try nl.routeAdd(pinSpec(&entry), .{});
         r.pinned[r.n_pinned] = entry;
@@ -240,14 +269,28 @@ pub const Routing = struct {
     }
 
     /// Takes away everything `apply` and `pin` put there, as far as it is still there. Closing the TUN device
-    /// takes its addresses and routes with it, but not what `pin` put on another interface.
+    /// takes its addresses and routes with it, but not what `pin` put on another interface. What the system
+    /// would not take away stays remembered, for another `clear`: the three counts say whether anything is left.
     pub fn clear(r: *Routing, nl: *netlink.Socket) void {
-        for (r.routes[0..r.n_routes]) |*p| nl.routeDel(r.routeSpec(p)) catch {};
-        for (r.addresses[0..r.n_addresses]) |*p| nl.addressDel(r.addressSpec(p)) catch {};
-        for (r.pinned[0..r.n_pinned]) |*p| nl.routeDel(pinSpec(p)) catch {};
-        r.n_routes = 0;
-        r.n_addresses = 0;
-        r.n_pinned = 0;
+        var left: usize = 0;
+        for (r.routes[0..r.n_routes]) |p| gone(nl.routeDel(r.routeSpec(&p))) catch {
+            r.routes[left] = p;
+            left += 1;
+        };
+        r.n_routes = left;
+        left = 0;
+        for (r.addresses[0..r.n_addresses]) |p| gone(nl.addressDel(r.addressSpec(&p))) catch {
+            r.addresses[left] = p;
+            left += 1;
+        };
+        r.n_addresses = left;
+        left = 0;
+        for (r.pinned[0..r.n_pinned]) |p| gone(nl.routeDel(pinSpec(&p))) catch {
+            r.pinned[left] = p;
+            left += 1;
+        };
+        r.n_pinned = left;
+        r.reassert = false;
     }
 
     fn addressSpec(r: *const Routing, p: *const netaddr.Prefix) netlink.AddressSpec {
@@ -272,6 +315,7 @@ pub const Routing = struct {
             .dst_prefixlen = p.to.bitLen(),
             .gateway = if (p.gateway) |*g| g.asSlice() else null,
             .oif = p.oif,
+            .table = p.table,
             .scope = if (p.gateway == null and p.to == .v4) netlink.RT_SCOPE.LINK else netlink.RT_SCOPE.UNIVERSE,
         };
     }
@@ -347,7 +391,7 @@ fn inNamespace(body: *const fn () anyerror!void) !void {
     }
 }
 
-const child_gpa = std.heap.page_allocator;
+const child_gpa = std.heap.page_allocator; // global-alloc-ok: tests only, in the forked child of a test, where the test's allocator is the parent's and the child ends with `exit`
 
 fn udpSocket() !linux.fd_t {
     const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
@@ -401,11 +445,13 @@ fn interfaceBody() anyerror!void {
     try must(link.flags & netlink.IFF.UP != 0);
     try must(link.mtu == 1400);
     at(3);
-    // A second one of the pattern gets the next number; the same name again is taken.
+    // A second one of the pattern gets the next number; a name that an interface has, of whatever kind, is taken.
     const second: Tun = try .open("cip%d");
     try must(std.mem.eql(u8, second.name(), "cip1"));
     try must(second.index != tun.index);
     second.close();
+    try must(Tun.open("cip0") == error.NameInUse);
+    try must(Tun.open("lo") == error.NameInUse);
     try must(Tun.open("a-name-too-long-for-it") == error.InvalidName);
     try must(Tun.open("ci/p") == error.InvalidName);
 
@@ -463,13 +509,17 @@ fn interfaceBody() anyerror!void {
     try routing.apply(&nl, child_gpa, &.{ assigned("10.9.0.2/32"), assigned("10.9.0.3/32") }, &.{.of(prefixOf("10.9.3.0/24"), 0)});
     try must(routing.n_addresses == 2 and routing.n_routes == 1);
     at(9);
-    // An address that is there already and is not this value's: said, and the call again goes on.
+    // An address that is there already and is not this value's: said, before an address of its own went, and
+    // the call again goes on.
     try nl.addressAdd(.{ .ifindex = tun.index, .local = &.{ 10, 9, 0, 9 }, .prefixlen = 32 }, .{});
-    try must(routing.apply(&nl, child_gpa, &.{ assigned("10.9.0.9/32"), assigned("10.9.0.4/32") }, &.{}) == error.Exists);
-    try must(routing.n_addresses == 0 and routing.n_routes == 0);
+    try must(routing.apply(&nl, child_gpa, &.{ assigned("10.9.0.4/32"), assigned("10.9.0.9/32") }, &.{}) == error.Exists);
+    try must(routing.n_addresses == 3 and routing.n_routes == 0);
     try nl.addressDel(.{ .ifindex = tun.index, .local = &.{ 10, 9, 0, 9 }, .prefixlen = 32 });
-    try routing.apply(&nl, child_gpa, &.{ assigned("10.9.0.9/32"), assigned("10.9.0.4/32") }, &.{});
+    try routing.apply(&nl, child_gpa, &.{ assigned("10.9.0.4/32"), assigned("10.9.0.9/32") }, &.{});
     try must(routing.n_addresses == 2);
+    const now = try nl.addresses(.{ .ifindex = tun.index, .family = netlink.AF.INET });
+    defer child_gpa.free(now);
+    try must(now.len == 2);
     at(10);
     // Ranges that are no prefixes are many prefixes each: more of them than are kept is said, and nothing changes.
     var many: [6]capsule.Route = undefined;
@@ -519,8 +569,10 @@ fn fullTunnelBody() anyerror!void {
     const kept = try nl.routeGet(.{ .dst = &.{ 198, 51, 100, 1 } });
     try must(kept.oif == uplink.index);
     try must(std.mem.eql(u8, kept.gateway[0..kept.gateway_len], &.{ 192, 0, 2, 1 }));
-    // Its neighbour is not the proxy, and goes into the tunnel.
+    // Its neighbour is not the proxy, and goes into the tunnel: to pin it now would keep it there.
     try must(try wayTo(&nl, .{ 198, 51, 100, 2 }) == tun.index);
+    try must(routing.pin(&nl, .{ .v4 = .{ 198, 51, 100, 2 } }) == error.ThroughTheTunnel);
+    try must(routing.n_pinned == 1);
     at(4);
     // The host's own default route was not touched: with the tunnel's routes gone it is the way again.
     routing.clear(&nl);
@@ -535,13 +587,86 @@ fn fullTunnelBody() anyerror!void {
     at(5);
     // An address on the link itself is pinned without a gateway.
     try routing.pin(&nl, .{ .v4 = .{ 192, 0, 2, 77 } });
-    try routing.apply(&nl, child_gpa, &.{}, &.{.all4});
-    const direct = try nl.routeGet(.{ .dst = &.{ 192, 0, 2, 77 } });
-    try must(direct.oif == uplink.index and direct.gateway_len == 0);
     // No more than four are kept.
     for ([_]u8{ 1, 2, 3 }) |last| try routing.pin(&nl, .{ .v4 = .{ 203, 0, 113, last } });
     try must(routing.pin(&nl, .{ .v4 = .{ 203, 0, 113, 4 } }) == error.TooManyPinned);
+    try routing.apply(&nl, child_gpa, &.{}, &.{.all4});
+    const direct = try nl.routeGet(.{ .dst = &.{ 192, 0, 2, 77 } });
+    try must(direct.oif == uplink.index and direct.gateway_len == 0);
+    try must(try wayTo(&nl, .{ 203, 0, 113, 3 }) == uplink.index);
+    try must(try wayTo(&nl, .{ 203, 0, 113, 4 }) == tun.index);
     routing.clear(&nl);
+    try must(routing.n_pinned == 0 and routing.n_routes == 0 and routing.n_addresses == 0);
+    at(6);
+    // With a table of its own the tunnel's routes are there, and the proxy's way beside them.
+    var other: Routing = .{ .index = tun.index, .table = 100 };
+    try other.pin(&nl, .{ .v4 = .{ 198, 51, 100, 1 } });
+    try other.apply(&nl, child_gpa, &.{assigned("10.9.0.2/32")}, &.{.all4});
+    const in_table = try nl.routes(.{ .family = netlink.AF.INET });
+    defer child_gpa.free(in_table);
+    var pins: usize = 0;
+    var halves: usize = 0;
+    for (in_table) |*route| {
+        if (route.dst_prefixlen == 32 and std.mem.eql(u8, route.dstBytes(), &.{ 198, 51, 100, 1 })) {
+            try must(route.table == 100 and route.oif == uplink.index);
+            pins += 1;
+        }
+        if (route.dst_prefixlen == 1) {
+            try must(route.table == 100 and route.oif == tun.index);
+            halves += 1;
+        }
+    }
+    try must(pins == 1 and halves == 2);
+    // No rule sends a lookup there, so the main table still decides.
+    try must(try wayTo(&nl, .{ 8, 8, 8, 8 }) == uplink.index);
+    other.clear(&nl);
+    const after = try nl.routes(.{ .family = netlink.AF.INET });
+    defer child_gpa.free(after);
+    for (after) |*route| try must(route.table != 100);
+}
+
+fn replacedAddressBody() anyerror!void {
+    at(1);
+    const tun: Tun = try .open("cip%d");
+    defer tun.close();
+    var nl = try netlink.Socket.open(child_gpa);
+    defer nl.close();
+    try tun.up(&nl, 1400);
+    const routes: []const capsule.Route = &.{.of(prefixOf("10.9.3.0/24"), 0)};
+    var routing: Routing = .{ .index = tun.index };
+    try routing.apply(&nl, child_gpa, &.{assigned("10.9.0.2/32")}, routes);
+    try must(try wayTo(&nl, .{ 10, 9, 3, 5 }) == tun.index);
+    at(2);
+    // The proxy gives another address in place of the only one. The system drops an interface's IPv4 routes
+    // with its last IPv4 address, so the route has to be there still, or again.
+    try routing.apply(&nl, child_gpa, &.{assigned("10.9.0.3/32")}, routes);
+    try must(routing.n_addresses == 1 and routing.n_routes == 1);
+    try must(try wayTo(&nl, .{ 10, 9, 3, 5 }) == tun.index);
+    at(3);
+    const sock = try udpSocket();
+    defer _ = linux.close(sock);
+    const dev = tun.device();
+    var buf: [1401]u8 = undefined;
+    try must(sendTo(sock, .{ 10, 9, 3, 5 }, 7, "from the new one") == .SUCCESS);
+    const sent = nextV4(dev, &buf) orelse return error.Unmet;
+    try must((try packet.parse(sent)).src.eql(.{ .v4 = .{ 10, 9, 0, 3 } }));
+    at(4);
+    // No address at all for a while, as after an ADDRESS_ASSIGN that is empty: the route stays the tunnel's,
+    // so that nothing for it goes another way in between; and with an address again packets leave from it.
+    try routing.apply(&nl, child_gpa, &.{}, routes);
+    try must(routing.n_addresses == 0 and routing.n_routes == 1);
+    try must(try wayTo(&nl, .{ 10, 9, 3, 5 }) == tun.index);
+    try routing.apply(&nl, child_gpa, &.{assigned("10.9.0.4/32")}, routes);
+    try must(try wayTo(&nl, .{ 10, 9, 3, 5 }) == tun.index);
+    _ = nextV4(dev, &buf);
+    try must(sendTo(sock, .{ 10, 9, 3, 6 }, 7, "and on") == .SUCCESS);
+    const next = nextV4(dev, &buf) orelse return error.Unmet;
+    try must((try packet.parse(next)).src.eql(.{ .v4 = .{ 10, 9, 0, 4 } }));
+    routing.clear(&nl);
+}
+
+test "an interface whose only address the proxy replaces, or takes away, keeps the tunnel's routes" {
+    try inNamespace(replacedAddressBody);
 }
 
 test "a TUN device is an interface: what the system routes to it is read, what is written the system receives" {

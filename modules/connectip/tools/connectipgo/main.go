@@ -12,10 +12,11 @@
 // request for an address is granted when it asks for one address of 10.9.0.0/24, and refused otherwise.
 //
 // `client` asks the proxy at the default template of RFC 9484 for a tunnel to everything, waits for its addresses
-// and its routes, sends UDP packets of both families to a routed address and expects each back turned around, three
-// hops poorer (its own, and the proxy's either way); asks for the address it has and for one it cannot have; then
-// asks for a tunnel of protocol 300, which the proxy has to refuse. It prints "ok", its two addresses, the count
-// of routes and the status of that refusal.
+// and its routes, which have to be the three above, field by field; sends UDP packets of both families to routed
+// addresses and expects each back turned around, two hops poorer (its own as the packet goes into the tunnel, and
+// the proxy's as the answer does: RFC 9484 section 7.2 takes none on the way out of one); asks for the address it
+// has and for one it cannot have; then asks for a tunnel of protocol 300, which the proxy has to refuse. It prints
+// "ok", its two addresses, the count of routes and the status of that refusal.
 package main
 
 import (
@@ -265,6 +266,14 @@ func client(args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(reached) != len(routes) {
+		return fmt.Errorf("routes %v", reached)
+	}
+	for i, r := range reached {
+		if r != routes[i] {
+			return fmt.Errorf("route %d is %v, not %v", i, r, routes[i])
+		}
+	}
 
 	far4, far6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")
 	buf := make([]byte, 2000)
@@ -276,7 +285,7 @@ func client(args []string) error {
 		if err != nil {
 			return err
 		}
-		if want := udp(dst, src, 7, 4000, 61, m); !bytes.Equal(buf[:n], want) {
+		if want := udp(dst, src, 7, 4000, 62, m); !bytes.Equal(buf[:n], want) {
 			return fmt.Errorf("%d octets came back from %s, not the packet expected:\n%x\n%x", n, dst, buf[:n], want)
 		}
 		return nil
@@ -288,6 +297,10 @@ func client(args []string) error {
 		if err := exchange(mine6, far6, m); err != nil {
 			return fmt.Errorf("payload %d: %w", i, err)
 		}
+	}
+	// The route for one protocol carries that protocol.
+	if err := exchange(mine4, netip.MustParseAddr("198.51.100.1"), payloads[0]); err != nil {
+		return fmt.Errorf("by the route for UDP: %w", err)
 	}
 
 	ids, err := conn.RequestAddresses([]netip.Prefix{netip.PrefixFrom(mine4, 32), netip.MustParsePrefix("10.200.0.1/32")})

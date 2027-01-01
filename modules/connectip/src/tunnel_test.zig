@@ -223,7 +223,8 @@ pub const Rig = struct {
     /// A tunnel limited to `to` through the rig's client.
     fn open(rig: *Rig, to: root.Scope, o: root.ConnectOptions) !root.Tunnel {
         var options = o;
-        if (rig.how.over == .h3 and rig.how.client_datagrams) options.http3 = &rig.client3;
+        if (rig.how.over == .h3) options.http3 = &rig.client3;
+        options.cleartext = rig.how.over == .h1;
         const t = try root.connect(&rig.client, rig.template, to, options);
         // No test waits for the stream without an end.
         t.up.setReadTimeout(10_000);
@@ -317,7 +318,8 @@ pub fn expectRoutes(got: []const root.Route, want: []const root.Route) !void {
     }
 }
 
-/// The next packet for the client, as `Tunnel.receive` gives it, but with an end to the wait: ten seconds.
+/// The next packet for the client, as `Tunnel.receive` gives it, but with an end to the wait: ten seconds, which
+/// for a tunnel of capsules is the bound `Rig.open` put on the stream's reads.
 pub fn take(t: *root.Tunnel, buf: []u8) ![]u8 {
     const d = t.datagrams orelse return (try t.receive(buf)) orelse error.TunnelEnded;
     const datagram = (try d.receiveBy(buf, 10_000)) orelse return error.TunnelEnded;
@@ -1094,6 +1096,95 @@ test "over HTTP/1.1 a client that takes nothing does not hold its tunnel: a writ
     try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
 }
 
+test "over HTTP/1.1 a client that takes nothing and then ends its side gives its place back, with no bound on a write at all" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1, .proxy = with(.{ .stall_ms = 0 }) });
+    defer rig.stop();
+    const fd = try peers.rawTunnel(rig.server1.boundAddress().getPort(), "GET /.well-known/masque/ip/*/*/ HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n");
+    defer _ = linux.close(fd);
+    try rig.settles("open", 1);
+    // The network sends until the connection is full and the write of the stream's thread stands: nothing more
+    // reaches the client then, and the tunnel is still there, because nothing bounds the write.
+    var out: [1500]u8 = undefined;
+    const flood = make.udp4(&out, host4, client4, 53, 4000, long[0..1400]);
+    const io = rig.threaded.io();
+    const began = Io.Clock.awake.now(io);
+    var last: u64 = 0;
+    var still: u32 = 0;
+    while (still < 150) {
+        if (rig.elapsedMs(began) > 20_000) return error.NeverFull;
+        for (0..64) |_| _ = rig.net.write(flood);
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const now = rig.proxy.stats().to_client;
+        still = if (now == last) still + 1 else 0;
+        last = now;
+    }
+    try testing.expect(rig.proxy.stats().no_room > 0);
+    try testing.expectEqual(1, rig.proxy.stats().open);
+    // The client ends its side, still without a read: the handler leaves, and takes the standing write with it.
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.shutdown(fd, linux.SHUT.WR)));
+    try rig.settles("open", 0);
+    try testing.expectEqual(0, rig.proxy.stats().ended_stalled + rig.proxy.stats().ended_idle);
+    try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+}
+
+test "over HTTP/1.1 a client that asks for addresses and takes no answer is ended as one that took nothing" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h1, .proxy = with(.{ .stall_ms = 200 }) });
+    defer rig.stop();
+    const fd = try peers.rawTunnel(rig.server1.boundAddress().getPort(), "GET /.well-known/masque/ip/*/*/ HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n");
+    defer _ = linux.close(fd);
+    // The same request over and over: each is answered on the handler's own thread, until an answer stands.
+    var many: [256 * request_one.len]u8 = undefined;
+    for (0..256) |i| @memcpy(many[i * request_one.len ..][0..request_one.len], request_one);
+    const io = rig.threaded.io();
+    const began = Io.Clock.awake.now(io);
+    var at: usize = 0;
+    while (rig.proxy.stats().open != 0 or rig.proxy.stats().opened == 0) {
+        if (rig.elapsedMs(began) > 20_000) return error.TunnelHeld;
+        const n = linux.sendto(fd, many[at..].ptr, many.len - at, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(n)) {
+            .SUCCESS => at = (at + n) % many.len,
+            .AGAIN => try io.sleep(.fromMilliseconds(1), .awake),
+            // The proxy cut the connection.
+            else => break,
+        }
+    }
+    try rig.settles("open", 0);
+    const s = rig.proxy.stats();
+    try testing.expectEqual(1, s.ended_stalled);
+    try testing.expectEqual(0, s.ended_idle + s.to_client);
+}
+
+test "a device that fails at a write is read no more, and no request is accepted" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try greeted(&t);
+    var out: [128]u8 = undefined;
+    var got: [128 + root.client.max_prefix_len]u8 = undefined;
+    const back = make.udp4(&out, host4, client4, 53, 4000, "to the client");
+    try rig.arrives(back);
+    try testing.expectEqualSlices(u8, back, try take(&t, &got));
+    // The proxy's end of the device takes no more writes; what the network sends could still be read from it.
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.shutdown(rig.wire[0], linux.SHUT.WR)));
+    try t.send(make.udp4(&out, client4, host4, 4000, 53, "to the network"));
+    try rig.gone();
+    try rig.settles("no_room", 1);
+    // The thread of the device was told and is gone: what comes now goes to nobody.
+    const io = rig.threaded.io();
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try rig.arrives(make.udp4(&out, host4, client4, 53, 4000, "to nobody"));
+    try io.sleep(.fromMilliseconds(150), .awake);
+    const s = rig.proxy.stats();
+    try testing.expectEqual(1, s.to_client);
+    try testing.expectEqual(0, s.to_device + rig.dropped() - s.no_room);
+    const a = try rig.ask(path, root.token);
+    try testing.expectEqual(503, a.status);
+}
+
 test "a client that goes away under a write is not one that took nothing: its tunnel is not counted as stalled" {
     var rig: Rig = undefined;
     try rig.start(.{ .over = .h1 });
@@ -1143,7 +1234,7 @@ test "over HTTP/3 a client that takes nothing of its capsules is ended by the se
     try testing.expect(rig.proxy.stats().to_client > 0);
 }
 
-test "a proxy that takes hops takes one from every packet it carries, either way, and carries none that has no hop left" {
+test "a proxy that takes hops takes one from a packet that goes into a tunnel and none from one that comes out" {
     for ([_]Rig.How{ .{ .proxy = with(.{ .hops = .take }) }, .{ .client_datagrams = false, .proxy = with(.{ .hops = .take }) } }) |how| {
         var rig: Rig = undefined;
         try rig.start(how);
@@ -1154,30 +1245,23 @@ test "a proxy that takes hops takes one from every packet it carries, either way
         try greeted(&t);
         var out: [128]u8 = undefined;
         var got: [128]u8 = undefined;
-        // Out: the TTL is one less, the checksum is right again, and nothing else is other.
+        // Out of the tunnel (RFC 9484 section 7.2: not upon decapsulation): to the network as it came, with its
+        // last hop too, which whoever routes behind the device takes or does not.
         const sent = make.udp4(&out, client4, host4, 4000, 53, "outwards");
         sent[8] = 9;
         make.seal4(sent);
         try t.send(sent);
-        const there = try rig.forwarded(&got);
-        try testing.expectEqual(8, there[8]);
-        try testing.expectEqual(0, make.checksum(there[0..20]));
-        there[8] = 9;
-        make.seal4(there);
-        try testing.expectEqualSlices(u8, sent, there);
-        // The last hop is not one to take.
+        try testing.expectEqualSlices(u8, sent, try rig.forwarded(&got));
         sent[8] = 1;
         make.seal4(sent);
         try t.send(sent);
-        try rig.settles("no_hops", 1);
+        try testing.expectEqualSlices(u8, sent, try rig.forwarded(&got));
         const sent6 = make.ip6(&out, client6, host6, 17, &.{}, "outwards");
-        try t.send(sent6);
-        try testing.expectEqual(63, (try rig.forwarded(&got))[7]);
         sent6[7] = 1;
         try t.send(sent6);
-        try rig.settles("no_hops", 2);
+        try testing.expectEqualSlices(u8, sent6, try rig.forwarded(&got));
 
-        // In: the same.
+        // Into the tunnel: the TTL is one less, the checksum is right again, and nothing else is other.
         const back = make.udp4(&out, host4, client4, 53, 4000, "inwards");
         back[8] = 2;
         make.seal4(back);
@@ -1185,18 +1269,22 @@ test "a proxy that takes hops takes one from every packet it carries, either way
         const here = try take(&t, &got);
         try testing.expectEqual(1, here[8]);
         try testing.expectEqual(0, make.checksum(here[0..20]));
+        here[8] = 2;
+        make.seal4(here);
+        try testing.expectEqualSlices(u8, back, here);
+        // The last hop is not one to take.
         back[8] = 1;
         make.seal4(back);
         try rig.arrives(back);
-        try rig.settles("no_hops", 3);
+        try rig.settles("no_hops", 1);
         const back6 = make.ip6(&out, host6, client6, 17, &.{}, "inwards");
         back6[7] = 0;
         try rig.arrives(back6);
-        try rig.settles("no_hops", 4);
+        try rig.settles("no_hops", 2);
         back6[7] = 2;
         try rig.arrives(back6);
         try testing.expectEqual(1, (try take(&t, &got))[7]);
-        try testing.expectEqual(2, rig.proxy.stats().to_device);
+        try rig.settles("to_device", 3);
         try rig.settles("to_client", 2);
     }
 }
@@ -1257,7 +1345,7 @@ test "the client takes a 101 only when it switches to connect-ip, and never an a
         var template_buf: [128]u8 = undefined;
         const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
         var status: u16 = 0;
-        if (root.connect(&client, template, .{}, .{ .status = &status })) |tunnel| {
+        if (root.connect(&client, template, .{}, .{ .status = &status, .cleartext = true })) |tunnel| {
             var t = tunnel;
             defer t.deinit();
             try testing.expect(c.opens);
@@ -1269,7 +1357,7 @@ test "the client takes a 101 only when it switches to connect-ip, and never an a
     }
 }
 
-test "the client follows no redirect, asks nobody without an origin, and sends no more fields than it holds" {
+test "the client follows no redirect, asks nobody without an origin or in the clear unasked, and sends no more fields than it holds" {
     const io = testing.io;
     var canned: peers.Canned = undefined;
     try canned.start("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\n\r\n", false);
@@ -1279,10 +1367,14 @@ test "the client follows no redirect, asks nobody without an origin, and sends n
     var template_buf: [128]u8 = undefined;
     const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
     const fields: [root.client.max_headers + 1]http.Header = @splat(.{ .name = "X-A", .value = "b" });
-    try testing.expectError(error.InvalidHeader, root.connect(&client, template, .{}, .{ .headers = &fields }));
-    try testing.expectError(error.InvalidTemplate, root.connect(&client, try .parsePath(root.default_path), .{}, .{}));
+    try testing.expectError(error.InvalidHeader, root.connect(&client, template, .{}, .{ .headers = &fields, .cleartext = true }));
+    try testing.expectError(error.InvalidTemplate, root.connect(&client, try .parsePath(root.default_path), .{}, .{ .cleartext = true }));
+    // An `http` template is one that has to be allowed: nothing is sent, and the server's one connection stays
+    // for the request behind.
     var status: u16 = 0;
-    try testing.expectError(error.UnexpectedStatus, root.connect(&client, template, .{}, .{ .status = &status }));
+    try testing.expectError(error.NotEncrypted, root.connect(&client, template, .{}, .{ .status = &status }));
+    try testing.expectEqual(0, status);
+    try testing.expectError(error.UnexpectedStatus, root.connect(&client, template, .{}, .{ .status = &status, .cleartext = true }));
     try testing.expectEqual(302, status);
 }
 
@@ -1323,7 +1415,7 @@ test "the client's reading of the stream: what the proxy says, packets, what is 
         defer client.deinit();
         var template_buf: [128]u8 = undefined;
         const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
-        var t = try root.connect(&client, template, .{}, .{});
+        var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
         defer t.deinit();
         var buf: [8]u8 = undefined;
         for (c.steps) |step| switch (step) {
@@ -1346,7 +1438,7 @@ test "the client's reading of the stream: what the proxy says, packets, what is 
     defer client.deinit();
     var template_buf: [128]u8 = undefined;
     const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
-    var t = try root.connect(&client, template, .{}, .{});
+    var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
     defer t.deinit();
     var buf: [8]u8 = undefined;
     try testing.expectEqualStrings("ab", (try t.receive(&buf)).?);
@@ -1359,19 +1451,21 @@ test "the client's reading of the stream: what the proxy says, packets, what is 
 
 /// A `Link` on a tunnel, run on a thread of its own, and the host's end of its device. It stays where it is.
 const Uplink = struct {
-    rig: *Rig,
+    io: Io,
     wire: [2]linux.fd_t,
     host: root.Device,
     link: root.Link,
     thread: std.Thread,
     joined: bool,
+    /// True once `run` has returned.
+    returned: std.atomic.Value(bool),
     result: root.link.RunError!void,
     said: [3]std.atomic.Value(u32),
 
-    fn start(u: *Uplink, rig: *Rig, t: *root.Tunnel) !void {
+    fn start(u: *Uplink, io: Io, t: *root.Tunnel) !void {
         // The link reads the stream for as long as it runs, with nothing on it for most of that.
         t.up.setReadTimeout(0);
-        u.rig = rig;
+        u.io = io;
         u.wire = try root.device.pair();
         errdefer for (u.wire) |fd| {
             _ = linux.close(fd);
@@ -1380,13 +1474,15 @@ const Uplink = struct {
         u.said = @splat(.init(0));
         u.result = {};
         u.joined = false;
-        u.link = try .init(rig.threaded.io(), t, try .init(u.wire[0]), .{ .on_change = .{ .ctx = u, .call = changed } });
+        u.returned = .init(false);
+        u.link = try .init(io, t, try .init(u.wire[0]), .{ .on_change = .{ .ctx = u, .call = changed } });
         errdefer u.link.deinit();
         u.thread = try std.Thread.spawn(.{}, run, .{u});
     }
 
     fn run(u: *Uplink) void {
         u.result = u.link.run();
+        u.returned.store(true, .release);
     }
 
     fn changed(ctx: ?*anyopaque, _: *root.Link, what: root.link.Change) void {
@@ -1394,8 +1490,13 @@ const Uplink = struct {
         _ = u.said[@backingInt(what)].fetchAdd(1, .acq_rel);
     }
 
-    /// Waits for `run` to return, and gives what it returned.
-    fn join(u: *Uplink) root.link.RunError!void {
+    /// Waits for `run` to return, ten seconds at the most, and gives what it returned.
+    fn join(u: *Uplink) !void {
+        const began = Io.Clock.awake.now(u.io);
+        while (!u.returned.load(.acquire)) {
+            if (u.elapsedMs(began) > 10_000) return error.NeverReturned;
+            try u.io.sleep(.fromMilliseconds(2), .awake);
+        }
         u.thread.join();
         u.joined = true;
         return u.result;
@@ -1412,22 +1513,26 @@ const Uplink = struct {
         }
     }
 
+    fn elapsedMs(u: *Uplink, since: Io.Timestamp) i64 {
+        return since.durationTo(Io.Clock.awake.now(u.io)).toMilliseconds();
+    }
+
     /// Waits until the hook was told `what` for the `n`th time.
     fn told(u: *Uplink, what: root.link.Change, n: u32) !void {
-        const io = u.rig.threaded.io();
+        const io = u.io;
         const began = Io.Clock.awake.now(io);
         while (u.said[@backingInt(what)].load(.acquire) < n) {
-            if (u.rig.elapsedMs(began) > 10_000) return error.NeverTold;
+            if (u.elapsedMs(began) > 10_000) return error.NeverTold;
             try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 
     /// Waits until the link's count `field` is `want`.
     fn settles(u: *Uplink, comptime field: []const u8, want: u64) !void {
-        const io = u.rig.threaded.io();
+        const io = u.io;
         const began = Io.Clock.awake.now(io);
         while (@field(u.link.stats(), field) != want) {
-            if (u.rig.elapsedMs(began) > 10_000) {
+            if (u.elapsedMs(began) > 10_000) {
                 std.debug.print("  the link's {s} is {d}, not {d}\n", .{ field, @field(u.link.stats(), field), want });
                 return error.NeverSettled;
             }
@@ -1445,7 +1550,7 @@ test "a link carries packets between a device and its tunnel both ways, tells wh
         var t = try rig.open(.{}, .{});
         defer t.deinit();
         var u: Uplink = undefined;
-        try u.start(&rig, &t);
+        try u.start(rig.threaded.io(), &t);
         defer u.stop();
         try u.told(.assigned, 1);
         try u.told(.routes, 1);
@@ -1520,7 +1625,7 @@ test "a link ends with an error when its device fails, over datagrams and over c
         var t = try rig.open(.{}, .{});
         defer t.deinit();
         var u: Uplink = undefined;
-        try u.start(&rig, &t);
+        try u.start(rig.threaded.io(), &t);
         defer u.stop();
         try u.told(.assigned, 1);
         // The host's end goes: the next packet for it finds the device of no use.
@@ -1534,7 +1639,7 @@ test "a link ends with an error when its device fails, over datagrams and over c
     }
 }
 
-test "a link whose tunnel the proxy ends returns, and says that the stream was cut" {
+test "a link whose tunnel the proxy ends returns, and without an error" {
     for ([_]Rig.How{ .{ .proxy = with(.{ .idle_ms = 150 }) }, .{ .over = .h1, .proxy = with(.{ .idle_ms = 150 }) } }) |how| {
         var rig: Rig = undefined;
         try rig.start(how);
@@ -1543,12 +1648,149 @@ test "a link whose tunnel the proxy ends returns, and says that the stream was c
         var t = try rig.open(.{}, .{});
         defer t.deinit();
         var u: Uplink = undefined;
-        try u.start(&rig, &t);
+        try u.start(rig.threaded.io(), &t);
         defer u.stop();
         try rig.settles("ended_idle", 1);
-        if (u.join()) |_| {} else |err| {
-            errdefer std.debug.print("  {t}\n", .{err});
-            try testing.expect(err == error.ReadFailed or err == error.Closed);
-        }
+        // The proxy's end of the stream is the tunnel's end, and no failure.
+        try u.join();
+        try rig.settles("open", 0);
     }
+}
+
+test "a link returns when the proxy ends a tunnel of capsules that it took no more packets of" {
+    const io = testing.io;
+    const head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n";
+    var canned: peers.Canned = undefined;
+    try canned.startDeaf(head ++ assign_one ++ routes_one);
+    defer canned.stop();
+    var client: http.Client = .init(io, gpa, .{});
+    defer client.deinit();
+    var template_buf: [128]u8 = undefined;
+    const template: root.Template = try .parse(try std.mem.print(&template_buf, "http://127.0.0.1:{d}{s}", .{ canned.port, root.default_path }));
+    var t = try root.connect(&client, template, .{}, .{ .cleartext = true });
+    defer t.deinit();
+    var u: Uplink = undefined;
+    try u.start(io, &t);
+    defer u.stop();
+    try u.told(.routes, 1);
+
+    // Packets of the host until the stream takes no more of them: the thread of the device then stands in a
+    // write, with the device's own queue full behind it.
+    var out: [1500]u8 = undefined;
+    const ip = make.udp4(&out, .{ 10, 9, 0, 2 }, .{ 192, 0, 2, 1 }, 4000, 53, long[0..1400]);
+    const began = Io.Clock.awake.now(io);
+    var last: u64 = 0;
+    var still: u32 = 0;
+    while (still < 150) {
+        if (u.elapsedMs(began) > 20_000) return error.NeverFull;
+        while (u.host.write(ip) == .sent) {}
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const now = u.link.stats().to_proxy;
+        still = if (now == last) still + 1 else 0;
+        last = now;
+    }
+    try testing.expect(last > 0);
+    // The proxy ends the tunnel without having read: the link is over, whatever its thread was doing.
+    canned.release();
+    try u.join();
+}
+
+test "an address of a pool that the handler gave to one client is passed over when the pool gives the next" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    // What the second place of the pool would give.
+    rig.give = &.{p("10.9.0.3/32")};
+    var first = try rig.open(.{}, .{});
+    defer first.deinit();
+    try greeted(&first);
+    try expectAssigned(first.assigned(), &.{.{ .prefix = p("10.9.0.3/32") }});
+    rig.give = null;
+    var second = try rig.open(.{}, .{});
+    defer second.deinit();
+    try greeted(&second);
+    try expectAssigned(second.assigned(), &.{ .{ .prefix = p("10.9.0.4/32") }, .{ .prefix = p("fd00:9::4/128") } });
+    // The place that was passed over is free for a tunnel whose addresses collide with nobody's, and the next of
+    // the pool goes on behind.
+    var third = try rig.open(.{}, .{});
+    defer third.deinit();
+    try greeted(&third);
+    try expectAssigned(third.assigned(), &.{ .{ .prefix = p("10.9.0.5/32") }, .{ .prefix = p("fd00:9::5/128") } });
+    try testing.expectEqual(0, rig.proxy.stats().refused);
+    // Each is reached at what it was given.
+    var out: [64]u8 = undefined;
+    var got: [64 + root.client.max_prefix_len]u8 = undefined;
+    const to_first = make.udp4(&out, host4, .{ 10, 9, 0, 3 }, 53, 4000, "first");
+    try rig.arrives(to_first);
+    try testing.expectEqualSlices(u8, to_first, try take(&first, &got));
+    const to_second = make.udp4(&out, host4, .{ 10, 9, 0, 4 }, 53, 4000, "second");
+    try rig.arrives(to_second);
+    try testing.expectEqualSlices(u8, to_second, try take(&second, &got));
+
+    // A handler that gave the whole pool away leaves it nothing to give.
+    var all: Rig = undefined;
+    try all.start(.{ .proxy = with(.{ .pool6 = null }) });
+    defer all.stop();
+    all.give = &.{p("10.9.0.0/24")};
+    var wide = try all.open(.{}, .{});
+    defer wide.deinit();
+    try greeted(&wide);
+    all.give = null;
+    const a = try all.ask(path, root.token);
+    try testing.expectEqual(503, a.status);
+    try testing.expectEqualStrings("connectip; error=proxy_internal_error", a.proxyStatus());
+}
+
+test "over HTTP/3 the client wants its HTTP/3 client named: nobody would hear the proxy's QUIC datagrams without it" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    var status: u16 = 0;
+    try testing.expectError(error.Http3ClientNeeded, root.connect(&rig.client, rig.template, .{}, .{ .status = &status }));
+    // The proxy had accepted: its tunnel ends with the reset.
+    try testing.expectEqual(200, status);
+    try rig.settles("opened", 1);
+    try rig.settles("open", 0);
+    // Named, the same client has its tunnel, and in QUIC datagrams.
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try greeted(&t);
+    try testing.expect(t.datagrams != null);
+    try exchange(&rig, &t);
+}
+
+test "what is of one link does not go into a tunnel, and a tunnel carries nothing to it" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.stop();
+    rig.give_routes = &.{ .all4, .all6 };
+    var t = try rig.open(.{}, .{});
+    defer t.deinit();
+    try greeted(&t);
+    var out: [128]u8 = undefined;
+    var got: [128 + root.client.max_prefix_len]u8 = undefined;
+    // From the device: sources that no router forwards from, to an address the client has.
+    try rig.arrives(make.udp4(&out, .{ 169, 254, 7, 7 }, client4, 53, 4000, "link-local"));
+    try rig.arrives(make.udp4(&out, .{ 127, 0, 0, 1 }, client4, 53, 4000, "loopback"));
+    try rig.arrives(make.udp4(&out, .{ 0, 0, 0, 0 }, client4, 68, 67, "unspecified"));
+    try rig.arrives(make.udp4(&out, .{ 224, 0, 0, 1 }, client4, 53, 4000, "multicast"));
+    try rig.arrives(make.ip6(&out, ip6("fe80::1"), client6, 17, &.{}, "link-local"));
+    try rig.settles("bad_source", 5);
+    // From the client, with routes for everything: destinations that stay where they are.
+    try t.send(make.udp4(&out, client4, .{ 169, 254, 7, 7 }, 4000, 53, "link-local"));
+    try t.send(make.udp4(&out, client4, .{ 255, 255, 255, 255 }, 4000, 53, "broadcast"));
+    try t.send(make.udp4(&out, client4, .{ 224, 0, 0, 251 }, 4000, 5353, "multicast"));
+    try t.send(make.udp4(&out, client4, .{ 127, 0, 0, 1 }, 4000, 53, "loopback"));
+    try t.send(make.udp4(&out, client4, .{ 0, 0, 0, 0 }, 4000, 53, "unspecified"));
+    try t.send(make.ip6(&out, client6, ip6("ff02::1"), 17, &.{}, "multicast"));
+    try t.send(make.ip6(&out, client6, ip6("::1"), 17, &.{}, "loopback"));
+    try rig.settles("bad_destination", 7);
+    try testing.expectEqual(0, rig.proxy.stats().to_device + rig.proxy.stats().to_client);
+    // What is of no one link passes both ways.
+    const sent = make.udp4(&out, client4, .{ 8, 8, 8, 8 }, 4000, 53, "anywhere");
+    try t.send(sent);
+    try testing.expectEqualSlices(u8, sent, try rig.forwarded(&got));
+    const back = make.udp4(&out, .{ 8, 8, 8, 8 }, client4, 53, 4000, "and back");
+    try rig.arrives(back);
+    try testing.expectEqualSlices(u8, back, try take(&t, &got));
 }

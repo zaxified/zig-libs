@@ -38,11 +38,13 @@ pub const max_assigned = 8;
 pub const Hops = enum {
     /// Nothing. For a device whose other side routes: a TUN interface, where the system takes the hop.
     keep,
-    /// One is taken before a packet goes into a tunnel and before it goes to the device, and a packet that has
-    /// none left is dropped. For a device behind which nothing counts hops.
+    /// One is taken before a packet of the device goes into a tunnel, and a packet that has none left is
+    /// dropped; what comes out of a tunnel goes to the device as it came (the section: upon encapsulation, not
+    /// upon decapsulation). For a device behind which nothing counts hops.
     take,
 };
 
+/// `template`, `routes` and `name` are not copied: they have to last as long as the proxy.
 pub const Options = struct {
     /// Where the service is: the path and the query of a URI Template that may have `target` and `ipproto`
     /// (`scope.Template`). A template with an origin is taken too, and its origin is not looked at. A request
@@ -69,8 +71,10 @@ pub const Options = struct {
     /// 0: never, which is what a VPN wants; a connection that is gone ends its tunnels by itself.
     idle_ms: u32 = 0,
     /// Over HTTP/1.1: a client that takes nothing of the stream for this long loses its tunnel
-    /// (`http.Server.Upgraded.setWriteTimeout`). 0: never. Over HTTP/3 the server's own bound for an answer
-    /// nobody takes holds instead.
+    /// (`http.Server.Upgraded.setWriteTimeout`, which needs a server whose options name a timeout of some kind:
+    /// one that runs no clock bounds nothing). 0: never. Over HTTP/2 and HTTP/3 the server's own bound for an
+    /// answer nobody takes holds instead (`write_timeout`), and without one such a client keeps its tunnel's
+    /// place for as long as its connection lasts.
     stall_ms: u32 = 10_000,
     hops: Hops = .keep,
 };
@@ -82,7 +86,7 @@ pub const Serve = struct {
     datagrams: ?http3.Datagrams = null,
     /// In place of the pools, for a handler that knows who asks: what this client is given, addresses and whole
     /// prefixes, `max_assigned` at the most, with nothing set behind a prefix. What another tunnel has now is
-    /// refused.
+    /// refused. An address of a pool may be given: the pool then passes it over for as long as that tunnel lasts.
     addresses: ?[]const netaddr.Prefix = null,
     /// In place of `Options.routes`, under the same rules.
     routes: ?[]const capsule.Route = null,
@@ -92,7 +96,8 @@ pub const Serve = struct {
 pub const Stats = struct {
     /// Tunnels that are open now.
     open: u32,
-    /// The device failed: nothing is read from it any more.
+    /// The device failed, at a read or at a write: nothing is read from it any more, requests are refused, and
+    /// the tunnels that are open carry nothing. A `stop` and a `start` with a device that works begin again.
     device_gone: bool,
     /// Requests that were accepted, and refused.
     opened: u64,
@@ -104,7 +109,8 @@ pub const Stats = struct {
     malformed: u64,
     /// a datagram of a Context ID nobody registered (RFC 9484 section 6);
     other_context: u64,
-    /// from a client, with a source it was not given (section 11: BCP 38);
+    /// from a client, with a source it was not given (section 11: BCP 38); from the device, with a source that
+    /// no packet leaves its link with (`packet.staysOnLink`);
     bad_source: u64,
     /// from a client, to where the proxy does not route for it, or outside what its request asked for;
     bad_destination: u64,
@@ -245,7 +251,9 @@ pub const Proxy = struct {
     ///   ROUTE_ADVERTISEMENT, and the tunnel.
     ///
     /// Who may use the proxy at all is the handler's to decide before the call: whoever gets a tunnel sends
-    /// packets with the proxy's network behind them (RFC 9484 section 11).
+    /// packets with the proxy's network behind them (RFC 9484 section 11). So is what carries the request:
+    /// section 4 wants TLS or QUIC under a tunnel, and a request does not say whether it came that way (a
+    /// gateway in front may have ended TLS), so a server that listens in the clear serves tunnels in the clear.
     ///
     /// An error means that the tunnel was reset or never answered; a tunnel that ended, whoever ended it, is no
     /// error.
@@ -279,13 +287,11 @@ pub const Proxy = struct {
         };
         const waker = device.Waker.init() catch return p.refuse(rw, 503, "proxy_internal_error", "out of descriptors");
         defer waker.deinit();
-        // What the thread of the stream reads from the pipe; a capsule's value; and, where hops are taken, a
-        // packet of a QUIC datagram, which is not this side's to change.
+        // What the thread of the stream reads from the pipe, and a capsule's value.
         const max_packet: usize = p.options.max_packet;
         const out_len = 1 + max_packet;
         const in_len = @max(8 + max_packet, capsule.max_value_len);
-        const hop_len = if (p.options.hops == .take) max_packet else 0;
-        const buffers = p.gpa.alloc(u8, out_len + in_len + hop_len) catch
+        const buffers = p.gpa.alloc(u8, out_len + in_len) catch
             return p.refuse(rw, 503, "proxy_internal_error", "out of memory");
         defer p.gpa.free(buffers);
 
@@ -299,7 +305,6 @@ pub const Proxy = struct {
             .pipe = pipe,
             .waker = waker,
             .out = buffers[0..out_len],
-            .hop_buf = buffers[out_len + in_len ..],
         };
         const slot = p.register(&tunnel, how.addresses, &assigned_buf) catch |err| return switch (err) {
             error.Full => p.refuse(rw, 503, "connection_limit_reached", "too many tunnels"),
@@ -330,11 +335,14 @@ pub const Proxy = struct {
         const thread = try std.Thread.spawn(.{}, Tunnel.toStream, .{&tunnel});
         defer {
             _ = tunnel.end.cmpxchgStrong(.running, .stopping, .acq_rel, .acquire);
+            // The other thread may stand in a write that the client takes nothing of: over HTTP/1.1 this ends
+            // it, and otherwise the server's own bound does.
+            up.shutdown();
             waker.wake();
             thread.join();
             // Counted here and not where the write failed: the server's bound cuts the stream itself, so the
             // handler's read may end before the other thread knows why.
-            if (tunnel.stalled) p.count(.ended_stalled);
+            if (tunnel.stalled.load(.acquire)) p.count(.ended_stalled);
         }
         tunnel.fromStream(buffers[out_len..][0..in_len]) catch |err| switch (err) {
             error.Malformed, error.TooMany => return err,
@@ -360,33 +368,45 @@ pub const Proxy = struct {
     fn register(p: *Proxy, t: *Tunnel, given: ?[]const netaddr.Prefix, buf: *[max_assigned]netaddr.Prefix) error{ Full, InUse, NoAddress }!usize {
         p.lock.lockUncancelable(p.io);
         defer p.lock.unlock(p.io);
-        const slot = for (p.slots, 0..) |s, i| {
+        const free = for (p.slots, 0..) |s, i| {
             if (s == null) break i;
         } else return error.Full;
         var n: usize = 0;
-        if (given) |list| {
+        const slot = if (given) |list| slot: {
             @memcpy(buf[0..list.len], list);
             n = list.len;
-        } else {
+            if (n == 0) return error.NoAddress;
+            if (p.taken(buf[0..n])) return error.InUse;
+            break :slot free;
+        } else for (p.slots[free..], free..) |s, i| {
+            if (s != null) continue;
+            n = 0;
             for ([_]?netaddr.Prefix{ p.options.pool4, p.options.pool6 }) |maybe| {
                 const pool = maybe orelse continue;
-                const ip = offset(pool.addr, @intCast(slot + 2));
+                const ip = offset(pool.addr, @intCast(i + 2));
                 buf[n] = .{ .addr = ip, .bits = ip.bitLen() };
                 n += 1;
             }
-        }
-        if (n == 0) return error.NoAddress;
-        // An address has one tunnel: a packet for it has to go to one place.
-        for (p.slots) |s| {
-            const other = s orelse continue;
-            for (other.assigned) |theirs| {
-                for (buf[0..n]) |mine| if (theirs.overlaps(mine)) return error.InUse;
-            }
-        }
+            if (n == 0) return error.NoAddress;
+            // A handler may have given a tunnel an address of a pool: the place that has it is passed over.
+            if (!p.taken(buf[0..n])) break i;
+        } else return error.NoAddress;
         t.assigned = buf[0..n];
         p.slots[slot] = t;
         _ = p.open.fetchAdd(1, .release);
         return slot;
+    }
+
+    /// True when a tunnel has an address of `list`: an address has one tunnel, because a packet for it has to go
+    /// to one place. Under `lock`.
+    fn taken(p: *const Proxy, list: []const netaddr.Prefix) bool {
+        for (p.slots) |s| {
+            const other = s orelse continue;
+            for (other.assigned) |theirs| {
+                for (list) |mine| if (theirs.overlaps(mine)) return true;
+            }
+        }
+        return false;
     }
 
     fn unregister(p: *Proxy, slot: usize) void {
@@ -405,7 +425,8 @@ pub const Proxy = struct {
         room[0] = 0;
         while (true) {
             switch (device.wait(dev.fd, p.waker, null)) {
-                .woken => if (p.stopping.load(.acquire)) return,
+                // By `stop`, or by a tunnel that found the device gone at a write.
+                .woken => if (p.stopping.load(.acquire) or p.device_gone.load(.acquire)) return,
                 .timeout => {},
                 // A few at a time, so that a device that never stops does not keep a wake waiting.
                 .readable => for (0..64) |_| switch (dev.read(room[1..])) {
@@ -422,6 +443,8 @@ pub const Proxy = struct {
     fn toTunnel(p: *Proxy, datagram: []u8) void {
         const ip = datagram[1..];
         const h = packet.parse(ip) catch return p.count(.malformed);
+        // Section 7.2: what is of one link is not forwarded beyond it.
+        if (packet.staysOnLink(h.src)) return p.count(.bad_source);
         p.lock.lockUncancelable(p.io);
         defer p.lock.unlock(p.io);
         const t = for (p.slots) |s| {
@@ -469,12 +492,6 @@ fn offset(base: netaddr.Ip, n: u32) netaddr.Ip {
     return ip;
 }
 
-/// Where no tunnel forwards to, whatever the routes say (RFC 9484 section 7.2: link-local traffic stays on its
-/// link): link-local and multicast addresses, and the broadcast address of IPv4.
-fn staysOnLink(ip: netaddr.Ip) bool {
-    return ip.isLinkLocalUnicast() or ip.isMulticast() or ip.eql(.{ .v4 = @splat(0xff) });
-}
-
 /// One tunnel, for as long as `Proxy.serve` stays in it.
 const Tunnel = struct {
     proxy: *Proxy,
@@ -493,17 +510,15 @@ const Tunnel = struct {
     waker: device.Waker,
     /// One packet out of the pipe. The stream's thread alone uses it.
     out: []u8,
-    /// A copy of a packet that came in a QUIC datagram, to take its hop from. The connection's task alone uses it.
-    hop_buf: []u8,
     /// Who writes to the stream holds it: the stream's thread for its packets, the handler for an answer.
     writing: Io.Mutex = .init,
     /// Why the tunnel ends; the first reason stays.
     end: std.atomic.Value(End) = .init(.running),
     /// Packets that passed, either way: what the idle limit watches.
     passed: std.atomic.Value(u64) = .init(0),
-    /// A write to the client's stream failed after it had stood for `stall_ms`. The stream's thread writes it,
-    /// the handler reads it once that thread is gone.
-    stalled: bool = false,
+    /// A write to the client's stream failed after it had stood for `stall_ms`: of the stream's thread, or of
+    /// the handler with an answer.
+    stalled: std.atomic.Value(bool) = .init(false),
 
     const End = enum(u8) {
         running,
@@ -525,7 +540,7 @@ const Tunnel = struct {
     }
 
     fn routesTo(t: *const Tunnel, ip: netaddr.Ip, protocol: u8) bool {
-        if (staysOnLink(ip) or !t.scope.holds(ip, protocol)) return false;
+        if (packet.staysOnLink(ip) or !t.scope.holds(ip, protocol)) return false;
         for (t.routes) |route| if (route.allows(ip, protocol)) return true;
         return false;
     }
@@ -533,29 +548,20 @@ const Tunnel = struct {
     /// `http3.datagram.Listener.call`: on the task that drives the connection, with its lock held.
     fn heard(ctx: ?*anyopaque, datagram: []const u8) void {
         const t: *Tunnel = @ptrCast(@alignCast(ctx.?));
-        t.fromClient(datagram, null);
+        t.fromClient(datagram);
     }
 
-    /// One HTTP Datagram of the client, from a QUIC datagram or a capsule: to the device, or nowhere. `own` is
-    /// the same octets where they are this side's to change.
-    fn fromClient(t: *Tunnel, datagram: []const u8, own: ?[]u8) void {
+    /// One HTTP Datagram of the client, from a QUIC datagram or a capsule: to the device as it came, or nowhere.
+    fn fromClient(t: *Tunnel, datagram: []const u8) void {
         const p = t.proxy;
         const id = quic.varint.read(datagram) catch return p.count(.malformed);
         // Section 6: one of a Context ID that nobody registered is dropped.
         if (id.value != 0) return p.count(.other_context);
-        var ip = datagram[id.len..];
+        const ip = datagram[id.len..];
         const h = packet.parse(ip) catch return p.count(.malformed);
         if (ip.len > p.options.max_packet) return p.count(.too_long);
         if (!t.has(h.src)) return p.count(.bad_source);
         if (!t.routesTo(h.dst, h.protocol)) return p.count(.bad_destination);
-        if (p.options.hops == .take) {
-            const mine = if (own) |bytes| bytes[id.len..] else copy: {
-                @memcpy(t.hop_buf[0..ip.len], ip);
-                break :copy t.hop_buf[0..ip.len];
-            };
-            if (!packet.takeHop(mine)) return p.count(.no_hops);
-            ip = mine;
-        }
         switch (t.dev.write(ip)) {
             .sent => {
                 _ = t.passed.fetchAdd(1, .monotonic);
@@ -563,7 +569,9 @@ const Tunnel = struct {
             },
             .dropped => p.count(.no_room),
             .failed => {
+                // The thread of the device is told, and reads no more.
                 p.device_gone.store(true, .release);
+                p.waker.wake();
                 p.count(.no_room);
             },
         }
@@ -639,8 +647,18 @@ const Tunnel = struct {
         const io = t.proxy.io;
         t.writing.lockUncancelable(io);
         defer t.writing.unlock(io);
+        const began = device.nowMs();
+        errdefer t.stood(began);
         try capsule.write(t.up.writer, kind, value);
         try t.up.writer.flush();
+    }
+
+    /// After a write that failed: one that had stood since `began` for as long as a client may take nothing
+    /// failed for that reason. A connection that broke fails at once; one whose client takes nothing fails when a
+    /// bound ends the wait, the proxy's own or the server's.
+    fn stood(t: *Tunnel, began: u64) void {
+        const stall_ms = t.proxy.options.stall_ms;
+        if (stall_ms != 0 and device.nowMs() - began >= stall_ms) t.stalled.store(true, .release);
     }
 
     /// The handler's part: the capsules of the client's side of the stream, until it ends or is cut.
@@ -672,7 +690,7 @@ const Tunnel = struct {
                 error.ReadFailed => return,
             };
             switch (h.type) {
-                stream.datagram => t.fromClient(value, value),
+                stream.datagram => t.fromClient(value),
                 capsule.address_request => {
                     var requests: [capsule.max_addresses]capsule.Address = undefined;
                     // A stream that takes no answer ends the tunnel by itself.
@@ -759,10 +777,7 @@ const Tunnel = struct {
             break :written true;
         };
         if (!written) {
-            // A connection that broke fails at once; one whose client takes nothing fails when a bound ends the
-            // wait, the proxy's own or the server's.
-            const stall_ms = p.options.stall_ms;
-            if (stall_ms != 0 and device.nowMs() - began >= stall_ms) t.stalled = true;
+            t.stood(began);
             return false;
         }
         _ = t.passed.fetchAdd(carried, .monotonic);
@@ -807,17 +822,6 @@ test "the address at a place in a pool carries over the octets" {
     try testing.expect(offset(.{ .v4 = .{ 0, 0, 0, 0 } }, 0xffff_ffff).eql(.{ .v4 = .{ 255, 255, 255, 255 } }));
     try testing.expect(offset(netaddr.parseIp("2001:db8::").?, 0x1_0002).eql(netaddr.parseIp("2001:db8::1:2").?));
     try testing.expect(offset(netaddr.parseIp("2001:db8::ffff:ffff").?, 1).eql(netaddr.parseIp("2001:db8::1:0:0").?));
-}
-
-test "link-local, multicast and broadcast addresses stay on their link" {
-    for ([_][]const u8{ "169.254.1.1", "224.0.0.1", "239.255.255.250", "255.255.255.255", "fe80::1", "ff02::1", "ff0e::1" }) |text| {
-        errdefer std.debug.print("  {s}\n", .{text});
-        try testing.expect(staysOnLink(netaddr.parseIp(text).?));
-    }
-    for ([_][]const u8{ "10.0.0.1", "192.0.2.255", "169.253.255.255", "223.255.255.255", "255.255.255.254", "2001:db8::1", "fec0::1" }) |text| {
-        errdefer std.debug.print("  {s}\n", .{text});
-        try testing.expect(!staysOnLink(netaddr.parseIp(text).?));
-    }
 }
 
 test "options that cannot be served are refused at the start" {

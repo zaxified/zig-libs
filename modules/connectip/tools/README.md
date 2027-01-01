@@ -12,8 +12,11 @@ Nothing here is compiled into the module or its tests.
     must not come back; asks for two more addresses (ADDRESS_REQUEST), of which the proxy grants one and refuses
     one, and sends from the new one.
   - `proxy` is connect-ip-go's client to `connectip.Proxy` behind `http3.Server`, with `Hops.take`. The Go program
-    checks the addresses and routes it is told, the packets that come back (three hops poorer) and the answer to its
-    own ADDRESS_REQUEST, then asks for protocol 300 and expects a 400; this program then checks the proxy's counts.
+    checks the addresses it is told and its routes field by field, the packets that come back (two hops poorer: its
+    own as a packet goes into the tunnel, ours as the answer does) to an address of each route, and the answer to
+    its own ADDRESS_REQUEST, then asks for protocol 300 and expects a 400; this program then checks the proxy's
+    counts. connect-ip-go holds its own packets against its addresses and routes before it sends, so what our
+    proxy drops is not seen in this case: `src/tunnel_test.zig` has every drop.
 
   It needs `openssl` on the path (a certificate for the loopback, made into `.zig-cache/interop-connectip/`) and the
   Go program below.

@@ -31,9 +31,15 @@ pub const max_prefix_len = 8;
 pub const ConnectOptions = struct {
     /// More fields of the request, for instance `Authorization`.
     headers: []const http.Header = &.{},
-    /// The HTTP/3 client whose round tripper `client` has, with `datagrams` in its options: the tunnel then uses
-    /// QUIC datagrams when the proxy takes them. Null: capsules on the stream, over whatever version.
+    /// The HTTP/3 client whose round tripper `client` has: needed whenever the answer comes over HTTP/3
+    /// (`error.Http3ClientNeeded` without it). With `datagrams` in its options the tunnel uses QUIC datagrams
+    /// when the proxy takes them, and capsules on the stream otherwise. Null: a client that speaks HTTP/1.1 or
+    /// HTTP/2, where capsules are the only way.
     http3: ?*const http3.Client = null,
+    /// True lets the template be of the scheme "http": the request, its `Authorization` and every packet then
+    /// go in the clear. RFC 9484 section 4 wants TLS or QUIC under a tunnel, or what protects as well: for a
+    /// path that is protected otherwise, and for tests.
+    cleartext: bool = false,
     /// `http.Client.RequestOptions.redirect_filter`: asked before the proxy is dialed.
     destination_filter: ?http.Client.RedirectFilter = null,
     /// Where to put the status of the answer, also of a refusal (`error.UnexpectedStatus`).
@@ -43,6 +49,12 @@ pub const ConnectOptions = struct {
 pub const ConnectError = http.Client.Error || error{
     /// The template has no origin (`Template.parsePath`): there is nobody to ask.
     InvalidTemplate,
+    /// The template is of the scheme "http", and `ConnectOptions.cleartext` does not allow it. Nothing was sent.
+    NotEncrypted,
+    /// The answer came over HTTP/3 and `ConnectOptions.http3` is null. Whether the two sides agreed on QUIC
+    /// datagrams cannot be known without it, and a proxy that sends them would be heard by nobody. The tunnel
+    /// that was opened is reset.
+    Http3ClientNeeded,
     /// The proxy did not accept: any answer but a 101 or a 2xx that opens the tunnel. A redirect is not followed.
     /// An answer with such a status that is no tunnel by the rules is `error.MalformedResponse`: a 101 that
     /// does not switch to "connect-ip" (RFC 9484 section 4.3), or one that says it has content (RFC 9297
@@ -98,7 +110,8 @@ pub const Event = union(enum) {
 };
 
 /// A tunnel that `connect` opened. One task may send while another reads the stream, and in a tunnel of QUIC
-/// datagrams a third may receive. `deinit` it.
+/// datagrams a third may receive. What writes to the stream is one at a time, and the caller sees to it: `request`
+/// and `assign` always, `send` in a tunnel of capsules (a `Link` holds a lock for the three). `deinit` it.
 pub const Tunnel = struct {
     res: http.Client.Response,
     up: http.Client.Upgraded,
@@ -116,7 +129,7 @@ pub const Tunnel = struct {
     next_request: u62 = 1,
 
     /// The addresses and prefixes the proxy assigned, as its last ADDRESS_ASSIGN has them; a refusal of a request
-    /// is among them once, with its Request ID (`capsule.Address.isUnspecified`). Valid until the next `next` or
+    /// is among them once, with its Request ID (`capsule.Address.isRefusal`). Valid until the next `next` or
     /// `receive` of a tunnel of capsules. For the task that reads the stream.
     pub fn assigned(t: *const Tunnel) []const capsule.Address {
         return t.assigned_buf[0..t.n_assigned];
@@ -325,9 +338,11 @@ fn unwrapOwn(datagram: []u8) ?[]u8 {
 /// Asks the proxy of `template` for a tunnel limited to `to` (`.{}`: to nothing). The template is one with an
 /// origin (`Template.parse`): the request goes to its expansion, as an upgrade to "connect-ip" in the form the
 /// connection's HTTP version has (RFC 9484 sections 4.2 and 4.4), with `Capsule-Protocol: ?1`. The client's own
-/// options hold as for any request. RFC 9484 section 4 asks for TLS or QUIC under it: use an `https` template.
+/// options hold as for any request. RFC 9484 section 4 asks for TLS or QUIC under it: the template is an `https`
+/// one, unless `ConnectOptions.cleartext` says otherwise.
 pub fn connect(client: *http.Client, template: scope.Template, to: scope.Scope, options: ConnectOptions) ConnectError!Tunnel {
     if (template.path_at == 0) return error.InvalidTemplate;
+    if (!template.encrypted() and !options.cleartext) return error.NotEncrypted;
     if (options.headers.len > max_headers) return error.InvalidHeader;
     var fields: [max_headers + 1]http.Header = undefined;
     @memcpy(fields[0..options.headers.len], options.headers);
@@ -358,6 +373,9 @@ pub fn connect(client: *http.Client, template: scope.Template, to: scope.Scope, 
         if (!std.ascii.eqlIgnoreCase(upgrade, token)) return error.MalformedResponse;
         if (!http.h1.tokenListContains(connection, "upgrade")) return error.MalformedResponse;
     }
+    // Only the HTTP/3 client knows whether this request has QUIC datagrams: its own options offered them to the
+    // proxy or did not, and a proxy that was offered them sends packets that way.
+    if (res.proto() == .http3 and options.http3 == null) return error.Http3ClientNeeded;
     const d: ?http3.Datagrams = if (options.http3) |h| h.datagrams(&res) else null;
     // A handle that can send nothing: the proxy takes no QUIC datagrams.
     const usable = if (d) |handle| handle.maxSize() != null else false;

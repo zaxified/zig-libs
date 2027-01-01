@@ -163,7 +163,9 @@ pub const MatchError = ScopeError || error{
 
 /// A URI Template (RFC 6570) as RFC 9484 section 3 allows it: of level 3 at the most, with `target` and `ipproto`
 /// each once at the most, in its path or its query. `{var}`, `{a,b}`, `{?a,b}` and `{&a,b}` are what it may hold;
-/// a variable of another name is one that has no value, and expands to nothing.
+/// a variable of another name is one that has no value, and expands to nothing. A name is letters, digits and
+/// "_" (no "." and no percent-encoding, which RFC 6570 would take). Outside an expression stands what RFC 6570
+/// lets a literal be, of the octets of ASCII.
 pub const Template = struct {
     /// Borrowed.
     text: []const u8,
@@ -179,9 +181,25 @@ pub const Template = struct {
         const path_at = std.mem.findScalarPos(u8, text, authority_at, '/') orelse return error.InvalidTemplate;
         const authority = text[authority_at..path_at];
         if (authority.len == 0) return error.InvalidTemplate;
-        for (authority) |c| if (c == '{' or c == '}' or c == '?' or c == '#') return error.InvalidTemplate;
+        // No variable in it (section 3), and nothing that ends it early or that no URI holds.
+        for (authority) |c| if (!literal(c) or c == '%' or c == '?' or c == '#') return error.InvalidTemplate;
         try check(text[path_at..]);
         return .{ .text = text, .path_at = path_at };
+    }
+
+    /// True for a template of the scheme "https". RFC 9484 section 4 wants TLS or QUIC under a tunnel, or what
+    /// protects as well as they do.
+    pub fn encrypted(t: Template) bool {
+        return t.path_at > 8 and std.ascii.eqlIgnoreCase(t.text[0..8], "https://");
+    }
+
+    /// What RFC 6570 section 2.1 lets stand in a template outside an expression, of the octets a URI has: not a
+    /// space or a control, and none of `"`, `'`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|`, `}`.
+    fn literal(c: u8) bool {
+        return switch (c) {
+            0x21...0x7e => std.mem.findScalar(u8, "\"'<>\\^`{|}", c) == null,
+            else => false,
+        };
     }
 
     /// The path and the query of a template alone, as a proxy names where it serves: `default_path`.
@@ -197,9 +215,13 @@ pub const Template = struct {
         var i: usize = 0;
         while (i < path.len) : (i += 1) {
             const c = path[i];
-            // No fragment: nothing of it is sent, and a variable in it is against the rules.
-            if (c < 0x21 or c > 0x7e or c == '#' or c == '}') return error.InvalidTemplate;
-            if (c != '{') continue;
+            if (c != '{') {
+                // No fragment: nothing of it is sent, and a variable in it is against the rules.
+                if (!literal(c) or c == '#') return error.InvalidTemplate;
+                // A "%" begins an encoded octet and nothing else.
+                if (c == '%' and (path.len - i < 3 or !std.ascii.isHex(path[i + 1]) or !std.ascii.isHex(path[i + 2]))) return error.InvalidTemplate;
+                continue;
+            }
             const end = std.mem.findScalarPos(u8, path, i, '}') orelse return error.InvalidTemplate;
             var names = path[i + 1 .. end];
             // "+", "#", ".", "/" and ";" are the operators section 3 refuses; the rest are not of level 3.
@@ -310,8 +332,10 @@ pub const Template = struct {
     }
 
     /// The scope out of the path and the query of a request (`path`, then "?" and `query` when there is one), which
-    /// has to be this template's expansion to the octet. A variable the template does not have is a wildcard. A
-    /// name of a host is copied into `name_buf`, and the scope borrows it.
+    /// has to be this template's expansion: what the template has outside its variables octet for octet and in
+    /// its order, and a value where a variable stands, in whichever percent-encoding the client chose (a colon
+    /// as it is, or "%3A"). A variable the template does not have is a wildcard. A name of a host is copied into
+    /// `name_buf`, and the scope borrows it.
     pub fn match(t: Template, path: []const u8, query: []const u8, name_buf: *[max_name + 1]u8) MatchError!Scope {
         var in: Input = .{ .path = path, .query = query };
         var target: ?[]const u8 = null;
@@ -662,6 +686,12 @@ test "templates that break a rule of section 3 are refused" {
         "https://proxy.example/ip/{target,}",
         // A variable twice.
         "https://proxy.example/ip/{target}/{target}", "https://proxy.example/ip/{ipproto}{?ipproto}",
+        // What RFC 6570 lets no literal be, in the path and in the authority; a "%" that encodes nothing.
+        "https://proxy.example/ip/\"x\"",
+        "https://proxy.example/ip/'x",        "https://proxy.example/ip/<x>",               "https://proxy.example/ip\\x",                  "https://proxy.example/ip/^",
+        "https://proxy.example/ip/`",         "https://proxy.example/ip/a|b",               "https://proxy.exa|mple/ip",                    "https://proxy.exa\x7fmple/ip",
+        "https://proxy.example%2f/ip",        "https://proxy.example/ip/%",                 "https://proxy.example/ip/%4",                  "https://proxy.example/ip/%4g",
+        "https://proxy.example/ip/%g4/",
     }) |text| {
         errdefer std.debug.print("  {s}\n", .{text});
         try testing.expectError(error.InvalidTemplate, Template.parse(text));
@@ -674,6 +704,12 @@ test "templates that break a rule of section 3 are refused" {
     _ = try Template.parse("https://proxy.example/ip/{target}/{other}");
     try testing.expectEqualStrings("https://proxy.example:8443", (try Template.parse("https://proxy.example:8443/vpn")).origin());
     try testing.expectEqualStrings("", (try Template.parsePath("/vpn")).origin());
+    // An encoded octet in the path, an address of IPv6 and a user in the authority.
+    _ = try Template.parse("https://user@[2001:db8::1]:443/v%2Fpn/%7e{?target}");
+    // Which of them TLS protects.
+    try testing.expect((try Template.parse("HTTPS://proxy.example/")).encrypted());
+    try testing.expect(!(try Template.parse("http://proxy.example/")).encrypted());
+    try testing.expect(!(try Template.parsePath("/https://x")).encrypted());
 }
 
 test "a template whose values cannot be told from what follows is not readable" {
