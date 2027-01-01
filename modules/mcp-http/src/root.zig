@@ -180,6 +180,40 @@ fn monoNs() u64 {
     return clock_lib.monotonicNs();
 }
 
+/// One client address as the shares of `Sessions` and `Listens` count it: an
+/// IPv4 address, or the /64 of an IPv6 one (what one subscriber line is given
+/// to number itself in), at any port; an IPv4-mapped IPv6 address is the IPv4
+/// address. A host is named by a keyed hash of that, under a key each table
+/// draws for itself, so a client cannot choose addresses that meet in it.
+const Host = u64;
+
+const HostNames = struct {
+    const Sip = std.crypto.auth.siphash.SipHash64(1, 3);
+
+    key: [Sip.key_length]u8 = undefined,
+    drawn: bool = false,
+
+    /// The name of the host of `address`. Caller holds the table's lock.
+    fn of(n: *HostNames, address: std.Io.net.IpAddress) Host {
+        if (!n.drawn) {
+            fillRandom(&n.key);
+            n.drawn = true;
+        }
+        var octets: [9]u8 = @splat(0);
+        switch (netaddr.Ip.fromStd(address).unmap()) {
+            .v4 => |q| {
+                octets[0] = 4;
+                octets[1..5].* = q;
+            },
+            .v6 => |b| {
+                octets[0] = 6;
+                octets[1..9].* = b[0..8].*;
+            },
+        }
+        return Sip.toInt(&octets, &n.key);
+    }
+};
+
 /// Server-side session registry for the Streamable HTTP transport. Optional —
 /// leave `Transport.sessions` null for a **stateless** server (no session id;
 /// `GET`/`DELETE` → 405). When set, the transport assigns an `Mcp-Session-Id`
@@ -236,6 +270,31 @@ pub const Sessions = struct {
     /// Only consulted when `create` would otherwise refuse, so an idle session
     /// on a quiet server is never taken away from a client that comes back.
     max_idle_ns: u64 = 30 * std.time.ns_per_min,
+    /// The most sessions one client address may have (an IPv4 address or an
+    /// IPv6 /64; the address of the request that made the session). null, the
+    /// default: a quarter of `max_sessions`, at least 1. 0: no bound. Past it
+    /// a new session takes the place of the address's own least recently used
+    /// one if that has been idle for `max_idle_ns`, and is refused otherwise
+    /// (429), so one client cannot hold the whole table by keeping its
+    /// sessions alive. Not counted where the request has no address
+    /// (socket-free serving).
+    /// ⚠ Behind a proxy that does not pass the client's address on (`http`'s
+    /// `proxy_protocol` does), all clients are one address: set it to what
+    /// that address is to have, or to 0.
+    max_sessions_per_address: ?usize = null,
+    /// The sessions of each address that has one.
+    hosts: std.AutoArrayHashMapUnmanaged(Host, HostSessions) = .empty,
+    host_names: HostNames = .{},
+    /// `create` calls refused because the address had its share.
+    refused_address: u64 = 0,
+
+    /// One address's sessions: how many, and their touch-order list
+    /// (`Session.host_older`/`host_newer`).
+    const HostSessions = struct {
+        count: usize = 0,
+        oldest: ?*Session = null,
+        newest: ?*Session = null,
+    };
 
     const Session = struct {
         id: []const u8, // gpa-owned, stable for the session's life
@@ -261,6 +320,12 @@ pub const Sessions = struct {
         /// least-recently-touched session is found in O(1) (`evictIdle`).
         older: ?*Session = null,
         newer: ?*Session = null,
+        /// The address that made it, when it is counted
+        /// (`max_sessions_per_address`), and its place in that address's
+        /// touch-order list.
+        host: ?Host = null,
+        host_older: ?*Session = null,
+        host_newer: ?*Session = null,
     };
     const StoredEvent = struct { id: u64, data: []const u8 }; // data gpa-owned
 
@@ -273,8 +338,31 @@ pub const Sessions = struct {
         for (self.map.values()) |s| self.freeSession(s);
         self.map.deinit(self.gpa);
         self.by_tag.deinit(self.gpa);
+        self.hosts.deinit(self.gpa);
         self.lock.unlock();
         self.* = undefined;
+    }
+
+    /// What `max_sessions_per_address` comes to; 0 = no bound.
+    pub fn perAddress(self: *const Sessions) usize {
+        return self.max_sessions_per_address orelse @max(1, self.max_sessions / 4);
+    }
+
+    /// How many sessions `address` has now, as `max_sessions_per_address`
+    /// counts them.
+    pub fn sessionsOf(self: *Sessions, address: std.Io.net.IpAddress) usize {
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        const hs = self.hosts.get(self.host_names.of(address)) orelse return 0;
+        return hs.count;
+    }
+
+    /// How many `initialize` requests were refused because their address had
+    /// its share of sessions, all of them in use.
+    pub fn refusedForAddress(self: *Sessions) u64 {
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        return self.refused_address;
     }
 
     fn freeSession(self: *Sessions, s: *Session) void {
@@ -282,6 +370,13 @@ pub const Sessions = struct {
         if (s.held) |h| h.finish();
         _ = self.by_tag.swapRemove(s.tag);
         self.lruUnlink(s);
+        if (s.host) |host| {
+            const hs = self.hosts.getPtr(host).?;
+            hostUnlink(hs, s);
+            hs.count -= 1;
+            // As large as the addresses that have a session, not as those that ever had.
+            if (hs.count == 0) _ = self.hosts.swapRemove(host);
+        }
         for (s.events.items) |e| self.gpa.free(e.data);
         s.events.deinit(self.gpa);
         self.gpa.free(s.id);
@@ -295,14 +390,30 @@ pub const Sessions = struct {
         s.newer = null;
     }
 
+    fn hostUnlink(hs: *HostSessions, s: *Session) void {
+        if (s.host_older) |o| o.host_newer = s.host_newer else if (hs.oldest == s) hs.oldest = s.host_newer;
+        if (s.host_newer) |n| n.host_older = s.host_older else if (hs.newest == s) hs.newest = s.host_older;
+        s.host_older = null;
+        s.host_newer = null;
+    }
+
     /// Mark `s` as the most recently touched. Caller holds the lock.
     fn touch(self: *Sessions, s: *Session) void {
         s.last_seen_ns = monoNs();
+        // The newest of all is the newest of its address too.
         if (self.lru_newest == s) return;
         self.lruUnlink(s);
         s.older = self.lru_newest;
         if (self.lru_newest) |n| n.newer = s else self.lru_oldest = s;
         self.lru_newest = s;
+        if (s.host) |host| {
+            const hs = self.hosts.getPtr(host).?;
+            if (hs.newest == s) return;
+            hostUnlink(hs, s);
+            s.host_older = hs.newest;
+            if (hs.newest) |n| n.host_newer = s else hs.oldest = s;
+            hs.newest = s;
+        }
     }
 
     /// A freshly created session: its id (store-owned, stable — the caller
@@ -321,7 +432,7 @@ pub const Sessions = struct {
 
     /// Create a session; returns its id and peer handle (see `Created`).
     fn create(self: *Sessions) error{ OutOfMemory, TooManySessions }!Created {
-        return self.createFor(false);
+        return self.createFor(false, null);
     }
 
     /// `create`, with `make_room` set when the `mcp.Server` has no place for
@@ -330,13 +441,27 @@ pub const Sessions = struct {
     /// server whose `max_peers` (4096) is below `max_sessions` (10,000)
     /// refused every `initialize` for good once that many sessions had been
     /// abandoned: this table never filled, so nothing was ever evicted.
-    fn createFor(self: *Sessions, make_room: bool) error{ OutOfMemory, TooManySessions }!Created {
+    ///
+    /// `address` is the client's, for `max_sessions_per_address`; null where
+    /// there is none, and the session is then counted for nobody.
+    fn createFor(self: *Sessions, make_room: bool, address: ?std.Io.net.IpAddress) error{ OutOfMemory, TooManySessions }!Created {
         lockSpin(&self.lock);
         defer self.lock.unlock();
+        const share = self.perAddress();
+        const host: ?Host = if (share == 0) null else if (address) |a| self.host_names.of(a) else null;
+        // An address that has its share makes room among its own: another
+        // client's idle session is not its to take, and its own busy ones
+        // are not given up for one more.
+        const own_full = if (host) |h| if (self.hosts.get(h)) |hs| hs.count >= share else false else false;
         const full = make_room or self.map.count() >= self.max_sessions;
         // A full table refuses before any work (no id, no allocation); the
         // eviction itself happens only after every allocation below succeeded.
-        if (full and !self.canEvictIdle())
+        if (own_full) {
+            if (!self.canEvictIdleOf(host.?)) {
+                self.refused_address += 1;
+                return error.TooManySessions;
+            }
+        } else if (full and !self.canEvictIdle())
             return error.TooManySessions;
         self.seq += 1;
         // ⚠ 128 bits from the CSPRNG, and it has to be: possession of this id
@@ -376,11 +501,16 @@ pub const Sessions = struct {
         s.* = .{ .id = id, .tag = self.seq, .last_seen_ns = monoNs() };
         try self.by_tag.ensureUnusedCapacity(self.gpa, 1);
         try self.map.ensureUnusedCapacity(self.gpa, 1);
+        if (host != null) try self.hosts.ensureUnusedCapacity(self.gpa, 1);
         // Nothing below can fail. Evicting only now keeps an OOM above from
         // freeing a session whose peer handle nobody would then see, so
         // `forgetPeer` would never run for it (2026-11-25 no-panic sweep).
         var evicted: ?u64 = null;
-        if (full) {
+        if (own_full) {
+            // One of its own goes, which is room in the whole table and in
+            // the server's peer table as well.
+            evicted = self.evictIdleOf(host.?) orelse return error.TooManySessions;
+        } else if (full) {
             // A full table used to be permanent: nothing but an explicit
             // DELETE ever freed a session, so `max_sessions` abandoned
             // `initialize`s locked every later client out forever. The cap
@@ -393,6 +523,13 @@ pub const Sessions = struct {
         }
         self.by_tag.putAssumeCapacityNoClobber(s.tag, s);
         self.map.putAssumeCapacityNoClobber(id, s);
+        if (host) |h| {
+            const at = self.hosts.getOrPutAssumeCapacity(h);
+            if (!at.found_existing) at.value_ptr.* = .{};
+            at.value_ptr.count += 1;
+            s.host = h;
+        }
+        // Links it into both touch-order lists.
         self.touch(s);
         return .{ .id = id, .tag = s.tag, .evicted = evicted };
     }
@@ -401,6 +538,25 @@ pub const Sessions = struct {
     fn canEvictIdle(self: *const Sessions) bool {
         const oldest = self.lru_oldest orelse return false;
         return monoNs() -| oldest.last_seen_ns >= self.max_idle_ns;
+    }
+
+    /// Whether `evictIdleOf` would free a session of `host` now. Caller holds
+    /// the lock.
+    fn canEvictIdleOf(self: *const Sessions, host: Host) bool {
+        const hs = self.hosts.get(host) orelse return false;
+        const oldest = hs.oldest orelse return false;
+        return monoNs() -| oldest.last_seen_ns >= self.max_idle_ns;
+    }
+
+    /// `evictIdle` among the sessions of `host`: its least recently touched
+    /// one, if that has been idle for `max_idle_ns`. Caller holds the lock.
+    fn evictIdleOf(self: *Sessions, host: Host) ?u64 {
+        if (!self.canEvictIdleOf(host)) return null;
+        const oldest = self.hosts.get(host).?.oldest.?;
+        const kv = self.map.fetchSwapRemove(oldest.id) orelse return null;
+        const tag = kv.value.tag;
+        self.freeSession(kv.value);
+        return tag;
     }
 
     /// Drop the least-recently-touched session **if** it has been idle longer
@@ -627,6 +783,22 @@ pub const Listens = struct {
     line: std.ArrayList(u8) = .empty,
     cur_peer: u64 = 0,
     cur_sessions: ?*Sessions = null,
+    /// The most listen streams one client address may have open at once (an
+    /// IPv4 address or an IPv6 /64). null, the default: a quarter of
+    /// `mcp.max_listens` (1024). 0: no bound. Each held listen is a peer of
+    /// its own to `mcp`, so its bound for one peer never met them, and one
+    /// client could open all `mcp.max_listens` of the server. A request past
+    /// it is answered 429 before `mcp` sees it. Not counted where the request
+    /// has no address (socket-free serving).
+    /// ⚠ Behind a proxy that does not pass the client's address on, all
+    /// clients are one address: set it to what that address is to have, or
+    /// to 0.
+    max_per_address: ?usize = null,
+    /// The listens of each address that has one.
+    hosts: std.AutoArrayHashMapUnmanaged(Host, usize) = .empty,
+    host_names: HostNames = .{},
+    /// Requests refused because the address had its share.
+    refused_address: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Listens {
         return .{ .gpa = gpa };
@@ -635,8 +807,65 @@ pub const Listens = struct {
     /// Call only once no listen is held any more (after the server stopped).
     pub fn deinit(self: *Listens) void {
         self.map.deinit(self.gpa);
+        self.hosts.deinit(self.gpa);
         self.line.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    /// What `max_per_address` comes to; 0 = no bound.
+    pub fn perAddress(self: *const Listens) usize {
+        return self.max_per_address orelse mcp.max_listens / 4;
+    }
+
+    /// How many listen requests of `address` are being served now, as
+    /// `max_per_address` counts them.
+    pub fn listensOf(self: *Listens, address: std.Io.net.IpAddress) usize {
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        return self.hosts.get(self.host_names.of(address)) orelse 0;
+    }
+
+    /// How many listen requests were refused because their address had its
+    /// share.
+    pub fn refusedForAddress(self: *Listens) u64 {
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        return self.refused_address;
+    }
+
+    const Entered = union(enum) {
+        /// Given back with `leave`; null where nothing is counted.
+        in: ?Host,
+        full,
+        no_memory,
+    };
+
+    /// One more listen of `address`, if it has fewer than its share.
+    fn enter(self: *Listens, address: ?std.Io.net.IpAddress) Entered {
+        const share = self.perAddress();
+        const a = address orelse return .{ .in = null };
+        if (share == 0) return .{ .in = null };
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        const host = self.host_names.of(a);
+        const at = self.hosts.getOrPut(self.gpa, host) catch return .no_memory;
+        if (!at.found_existing) at.value_ptr.* = 0;
+        if (at.value_ptr.* >= share) {
+            self.refused_address += 1;
+            return .full;
+        }
+        at.value_ptr.* += 1;
+        return .{ .in = host };
+    }
+
+    fn leave(self: *Listens, place: ?Host) void {
+        const host = place orelse return;
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        const n = self.hosts.getPtr(host).?;
+        n.* -= 1;
+        // As large as the addresses that have a listen, not as those that ever had.
+        if (n.* == 0) _ = self.hosts.swapRemove(host);
     }
 
     /// Listen streams held open now.
@@ -1437,7 +1666,7 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
             t.lock.acquire();
             const peers_full = t.server.peersFull();
             t.lock.release();
-            const created = sessions.createFor(peers_full) catch |err| switch (err) {
+            const created = sessions.createFor(peers_full, ctx.req.peerAddress()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.TooManySessions => {
                     ctx.res.setStatus(429);
@@ -1785,6 +2014,20 @@ fn modernStreamTail(t: *const Transport, ctx: *router.Ctx, adapter: *SseAdapter,
 /// An `events/stream` (`mcp.events`) is held the same way, but a full queue
 /// does not end it: `mcp` keeps its place and writes on when there is room.
 fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!void {
+    // The address's share first: past it `mcp` is not asked, and none of its
+    // places for listens is taken. Held for as long as this request is served.
+    var place: ?Host = null;
+    if (t.listens) |l| switch (l.enter(ctx.req.peerAddress())) {
+        .in => |host| place = host,
+        .full => {
+            ctx.res.setStatus(429);
+            try ctx.res.setHeader("Content-Type", "text/plain");
+            try ctx.res.writeAll("Too Many Listens\n");
+            return;
+        },
+        .no_memory => return error.OutOfMemory,
+    };
+    defer if (t.listens) |l| l.leave(place);
     const peer = privatePeer();
     var buf: [4096]u8 = undefined;
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
@@ -8200,4 +8443,310 @@ test "mutation 2026-12-28: a second progress wakes the feeder that wrote the fir
 test "mutation 2026-12-28: the keep-alive interval counts from the last write" {
     try Stepwise.run(false, 300, 500);
     try testing.expect(Stepwise.first_at.?.durationTo(Stepwise.comment_at.?).toMilliseconds() >= 500);
+}
+
+// ── the share of one client address ────────────────────────────────────────
+
+test "max_sessions_per_address: an address has so many sessions and is refused the next while they are in use; another address is served; a session that ends gives its place back" {
+    const gpa = testing.allocator;
+    const parse = std.Io.net.IpAddress.parse;
+    var s = Sessions.init(gpa);
+    defer s.deinit();
+    s.max_sessions = 8;
+    try testing.expectEqual(@as(usize, 2), s.perAddress());
+    const a = try parse("192.0.2.1", 1000);
+    const b = try parse("192.0.2.2", 1000);
+
+    const first = try s.createFor(false, a);
+    // Another port is the same client.
+    const second = try s.createFor(false, try parse("192.0.2.1", 2000));
+    try testing.expectEqual(@as(usize, 2), s.sessionsOf(a));
+    try testing.expectError(error.TooManySessions, s.createFor(false, a));
+    try testing.expectEqual(@as(u64, 1), s.refusedForAddress());
+    // Nothing was made for it, and nothing taken away.
+    try testing.expectEqual(@as(usize, 2), s.map.count());
+    try testing.expect(s.hasTag(first.tag) and s.hasTag(second.tag));
+
+    const other = try s.createFor(false, b);
+    try testing.expectEqual(@as(?u64, null), other.evicted);
+    try testing.expectEqual(@as(usize, 1), s.sessionsOf(b));
+    try testing.expectEqual(@as(usize, 2), s.sessionsOf(a));
+
+    try testing.expectEqual(@as(?u64, first.tag), s.destroy(first.id));
+    try testing.expectEqual(@as(usize, 1), s.sessionsOf(a));
+    const again = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, null), again.evicted);
+    try testing.expectEqual(@as(usize, 2), s.sessionsOf(a));
+    try testing.expectError(error.TooManySessions, s.createFor(false, a));
+    try testing.expectEqual(@as(u64, 2), s.refusedForAddress());
+
+    // The table of addresses is as large as those that have a session.
+    try testing.expectEqual(@as(usize, 2), s.hosts.count());
+    _ = s.destroy(other.id);
+    try testing.expectEqual(@as(usize, 1), s.hosts.count());
+    _ = s.destroy(second.id);
+    _ = s.destroy(again.id);
+    try testing.expectEqual(@as(usize, 0), s.hosts.count());
+    try testing.expectEqual(@as(usize, 0), s.sessionsOf(a));
+}
+
+test "max_sessions_per_address: past its share an address gets the place of its own least recently used idle session, and nobody else's" {
+    const gpa = testing.allocator;
+    const parse = std.Io.net.IpAddress.parse;
+    var s = Sessions.init(gpa);
+    defer s.deinit();
+    s.max_sessions = 8;
+    s.max_sessions_per_address = 2;
+    s.max_idle_ns = 0; // every session is idle at once
+    const a = try parse("192.0.2.1", 1000);
+    const b = try parse("192.0.2.2", 1000);
+    const c = try parse("192.0.2.3", 1000);
+
+    // The least recently used of all is another client's.
+    const b1 = try s.createFor(false, b);
+    const a1 = try s.createFor(false, a);
+    const a2 = try s.createFor(false, a);
+    // `a1` is used again, so `a2` is the address's least recently used.
+    try testing.expectEqual(@as(?u64, a1.tag), s.tagOf(a1.id));
+    const a3 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, a2.tag), a3.evicted);
+    try testing.expect(s.hasTag(b1.tag) and s.hasTag(a1.tag) and !s.hasTag(a2.tag));
+    try testing.expectEqual(@as(usize, 2), s.sessionsOf(a));
+    try testing.expectEqual(@as(u64, 0), s.refusedForAddress());
+
+    const a4 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, a1.tag), a4.evicted);
+    try testing.expect(s.hasTag(b1.tag));
+
+    // The server's peer table is full: an address at its share still gives up one of its own,
+    const a5 = try s.createFor(true, a);
+    try testing.expectEqual(@as(?u64, a3.tag), a5.evicted);
+    try testing.expect(s.hasTag(b1.tag));
+    // and one under its share the least recently used of all, as before.
+    const c1 = try s.createFor(true, c);
+    try testing.expectEqual(@as(?u64, b1.tag), c1.evicted);
+    try testing.expectEqual(@as(usize, 0), s.sessionsOf(b));
+    try testing.expectEqual(@as(usize, 2), s.sessionsOf(a));
+    try testing.expectEqual(@as(usize, 1), s.sessionsOf(c));
+
+    // Sessions that are in use are not given up: the address is refused.
+    s.max_idle_ns = std.math.maxInt(u64);
+    try testing.expectError(error.TooManySessions, s.createFor(false, a));
+    try testing.expectError(error.TooManySessions, s.createFor(true, a));
+    try testing.expectEqual(@as(u64, 2), s.refusedForAddress());
+    try testing.expect(s.hasTag(a4.tag) and s.hasTag(a5.tag));
+}
+
+test "max_sessions_per_address: null is a quarter of `max_sessions` and at least 1; 0 counts nothing; a request without an address is counted for nobody; an IPv6 address is its /64" {
+    const gpa = testing.allocator;
+    const parse = std.Io.net.IpAddress.parse;
+    for ([_]struct { max: usize, given: ?usize, share: usize }{
+        .{ .max = 10_000, .given = null, .share = 2500 },
+        .{ .max = 8, .given = null, .share = 2 },
+        .{ .max = 7, .given = null, .share = 1 },
+        .{ .max = 3, .given = null, .share = 1 },
+        .{ .max = 0, .given = null, .share = 1 },
+        .{ .max = 8, .given = 5, .share = 5 },
+        .{ .max = 8, .given = 0, .share = 0 },
+    }) |case| {
+        var s = Sessions.init(gpa);
+        defer s.deinit();
+        s.max_sessions = case.max;
+        s.max_sessions_per_address = case.given;
+        try testing.expectEqual(case.share, s.perAddress());
+    }
+
+    const a = try parse("192.0.2.1", 1000);
+    {
+        var s = Sessions.init(gpa);
+        defer s.deinit();
+        s.max_sessions_per_address = 0;
+        for (0..5) |_| _ = try s.createFor(false, a);
+        try testing.expectEqual(@as(usize, 0), s.sessionsOf(a));
+        try testing.expectEqual(@as(usize, 0), s.hosts.count());
+    }
+    {
+        var s = Sessions.init(gpa);
+        defer s.deinit();
+        s.max_sessions_per_address = 1;
+        for (0..3) |_| _ = try s.createFor(false, null);
+        try testing.expectEqual(@as(usize, 0), s.hosts.count());
+        // And the counted one beside them has its share.
+        _ = try s.createFor(false, a);
+        try testing.expectError(error.TooManySessions, s.createFor(false, a));
+    }
+    {
+        var s = Sessions.init(gpa);
+        defer s.deinit();
+        s.max_sessions_per_address = 1;
+        _ = try s.createFor(false, try parse("2001:db8:0:1::1", 1));
+        try testing.expectError(error.TooManySessions, s.createFor(false, try parse("2001:db8:0:1:ffff::2", 2)));
+        _ = try s.createFor(false, try parse("2001:db8:0:2::1", 1));
+        // An IPv4 client written the IPv6 way is that IPv4 client.
+        _ = try s.createFor(false, try parse("::ffff:192.0.2.9", 1));
+        try testing.expectError(error.TooManySessions, s.createFor(false, try parse("192.0.2.9", 1)));
+        // The same four octets at the front of an IPv6 address are another client.
+        _ = try s.createFor(false, try parse("c000:209::", 1));
+        try testing.expectEqual(@as(usize, 4), s.hosts.count());
+    }
+}
+
+test "max_sessions_per_address over the transport: the address of the `initialize` is the one counted; its next is 429, another address is served, and after DELETE it is served again" {
+    const gpa = testing.allocator;
+    const parse = std.Io.net.IpAddress.parse;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    sessions.max_sessions_per_address = 1;
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    const a = try parse("192.0.2.1", 40000);
+    const b = try parse("192.0.2.2", 40000);
+
+    var rbuf: [1024]u8 = undefined;
+    var out1: [4096]u8 = undefined;
+    const first = runWireFrom(&r, a, postWithSession(&rbuf, "", init_body), &out1);
+    try testing.expect(std.mem.startsWith(u8, first, "HTTP/1.1 200"));
+    const sid = headerValue(first, "mcp-session-id").?;
+    try testing.expectEqual(@as(usize, 1), sessions.sessionsOf(a));
+
+    var out2: [4096]u8 = undefined;
+    const second = runWireFrom(&r, a, postWithSession(&rbuf, "", init_body), &out2);
+    try testing.expect(std.mem.startsWith(u8, second, "HTTP/1.1 429"));
+    try testing.expect(std.mem.endsWith(u8, second, "Too Many Sessions\n"));
+    try testing.expectEqual(@as(u64, 1), sessions.refusedForAddress());
+
+    var out3: [4096]u8 = undefined;
+    const third = runWireFrom(&r, b, postWithSession(&rbuf, "", init_body), &out3);
+    try testing.expect(std.mem.startsWith(u8, third, "HTTP/1.1 200"));
+
+    var out4: [1024]u8 = undefined;
+    const gone = runWireFrom(&r, a, deleteWithSession(&rbuf, sid), &out4);
+    try testing.expect(std.mem.startsWith(u8, gone, "HTTP/1.1 204"));
+    try testing.expectEqual(@as(usize, 0), sessions.sessionsOf(a));
+    var out5: [4096]u8 = undefined;
+    const again = runWireFrom(&r, a, postWithSession(&rbuf, "", init_body), &out5);
+    try testing.expect(std.mem.startsWith(u8, again, "HTTP/1.1 200"));
+    try testing.expectEqual(@as(u64, 1), sessions.refusedForAddress());
+}
+
+test "Listens.max_per_address: null is a quarter of `mcp.max_listens`; an address has so many and the next is full; a place given back is one more; nothing is counted without an address or a bound" {
+    const gpa = testing.allocator;
+    const parse = std.Io.net.IpAddress.parse;
+    var l = Listens.init(gpa);
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, mcp.max_listens / 4), l.perAddress());
+    try testing.expectEqual(@as(usize, 1024), l.perAddress());
+    l.max_per_address = 2;
+    const a = try parse("2001:db8:0:1::1", 1);
+    const b = try parse("2001:db8:0:2::1", 1);
+
+    const first = l.enter(a);
+    try testing.expect(first == .in and first.in != null);
+    const second = l.enter(try parse("2001:db8:0:1:ffff::2", 9));
+    try testing.expect(second == .in);
+    try testing.expectEqual(first.in, second.in);
+    try testing.expect(l.enter(a) == .full);
+    try testing.expectEqual(@as(usize, 2), l.listensOf(a));
+    try testing.expectEqual(@as(u64, 1), l.refusedForAddress());
+    const other = l.enter(b);
+    try testing.expect(other == .in and other.in != first.in);
+    try testing.expectEqual(@as(usize, 2), l.hosts.count());
+
+    l.leave(first.in);
+    try testing.expectEqual(@as(usize, 1), l.listensOf(a));
+    try testing.expect(l.enter(a) == .in);
+    try testing.expect(l.enter(a) == .full);
+    l.leave(first.in);
+    l.leave(first.in);
+    l.leave(other.in);
+    try testing.expectEqual(@as(usize, 0), l.hosts.count());
+    try testing.expectEqual(@as(u64, 2), l.refusedForAddress());
+
+    // No address, or no bound: let in, and nothing to give back.
+    const nobody = l.enter(null);
+    try testing.expect(nobody == .in and nobody.in == null);
+    l.leave(nobody.in);
+    l.max_per_address = 0;
+    for (0..5) |_| {
+        const e = l.enter(a);
+        try testing.expect(e == .in and e.in == null);
+    }
+    try testing.expectEqual(@as(usize, 0), l.hosts.count());
+
+    // Without memory to count an address it is not let in.
+    var none = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var dry = Listens.init(none.allocator());
+    dry.max_per_address = 1;
+    try testing.expect(dry.enter(a) == .no_memory);
+    try testing.expectEqual(@as(usize, 0), dry.hosts.count());
+}
+
+const ListenShare = struct {
+    l: *Listens,
+    address: std.Io.net.IpAddress,
+
+    fn none(p: ListenShare) bool {
+        return p.l.listensOf(p.address) == 0;
+    }
+};
+
+test "Listens.max_per_address over a socket: the second listen of an address is 429 and `mcp` is not asked; when the first has ended the next is held" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    listens.max_per_address = 1;
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    const local = try std.Io.net.IpAddress.parse("127.0.0.1", 1);
+
+    const first = try live.connect();
+    defer first.close(io);
+    try sendAll(io, first, listen_wire);
+    try waitFor(io, &listens, oneListen);
+    try testing.expectEqual(@as(usize, 1), listens.listensOf(local));
+
+    const second = try live.connect();
+    defer second.close(io);
+    try sendAll(io, second, listen_wire);
+    var buf2: [2048]u8 = undefined;
+    const refused = readToEnd(io, second, &buf2);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 429"));
+    try testing.expect(std.mem.find(u8, refused, "Too Many Listens") != null);
+    try testing.expectEqual(@as(u64, 1), listens.refusedForAddress());
+    try testing.expectEqual(@as(usize, 1), listens.count());
+    // `mcp` has the one listen, and no second one to forget.
+    transport.lock.acquire();
+    const held_by_mcp = server.listens.items.len;
+    transport.lock.release();
+    try testing.expectEqual(@as(usize, 1), held_by_mcp);
+
+    listens.finishAll();
+    var buf1: [8192]u8 = undefined;
+    const got = readToEnd(io, first, &buf1);
+    try testing.expect(std.mem.find(u8, got, "\"id\":\"listen-1\",\"result\"") != null);
+    try waitFor(io, ListenShare{ .l = &listens, .address = local }, ListenShare.none);
+
+    const third = try live.connect();
+    defer third.close(io);
+    try sendAll(io, third, listen_wire);
+    try waitFor(io, &listens, oneListen);
+    try testing.expectEqual(@as(u64, 1), listens.refusedForAddress());
+    listens.finishAll();
+    var buf3: [8192]u8 = undefined;
+    _ = readToEnd(io, third, &buf3);
+    try waitFor(io, ListenShare{ .l = &listens, .address = local }, ListenShare.none);
 }

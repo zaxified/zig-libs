@@ -211,6 +211,26 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   A session minted for an `initialize` that fails is released at once: on the JSON path it announces no id;
   on the SSE path (headers committed before the answer) the announced id is unknown from then on (404, the
   client re-initializes; since 2026-12-08).
+- **One client address has a share of the sessions and of the held listens** (2027-01-01, exposure audit). Both
+  tables were bounded as a whole only: one client keeping 10 000 sessions alive with a request each half hour
+  (about 6 requests a second) had 429 answered to everybody else, which the healing above does not cover, because
+  none of them is idle; and each held `subscriptions/listen` is a peer of its own to `mcp`, so
+  `mcp.max_subscriptions_per_peer` never met them and one client could open all `mcp.max_listens` (4096).
+  An address is an IPv4 address or the /64 of an IPv6 one, at any port (`HostNames`; an IPv4-mapped IPv6 address
+  is the IPv4 address), taken from `Request.peerAddress`, and named in each table by a keyed hash under a key the
+  table draws, so nobody can choose addresses that meet there. A request with no address (socket-free serving) is
+  counted for nobody.
+  - `Sessions.max_sessions_per_address`: null is a quarter of `max_sessions` (2500), 0 no bound. An address that
+    has its share makes room among its own sessions: its least recently used one goes if it has been idle past
+    `max_idle_ns`, else the `initialize` is 429 (`refusedForAddress`). Another client's idle session is not its
+    to take, and its own busy ones are not given up for one more. Each address has its own touch-ordered list
+    beside the table's (`Session.host_older`/`host_newer`), so that candidate is O(1) too.
+  - `Listens.max_per_address`: null is a quarter of `mcp.max_listens` (1024), 0 no bound. The place is taken
+    before `mcp` sees the request and held until the request is over; past it the answer is 429 and none of
+    `mcp`'s places for listens is used.
+  - Both defaults bite where many clients are one address: behind a proxy that does not pass the client's
+    address on (`http`'s `proxy_protocol` does; a `Forwarded` header is not read here). That is said at the
+    options and in the README.
 - **Hostile bodies.** The body is capped (`max_body`, default 4 MiB, exactly that many bytes
   accepted, one more is **413**). The pre-parse scanners (`isInitialize`, `correlatableResponse`)
   run on unauthenticated bytes and are fuzzed: a member with no value (`{"a":}`) is "not a body",
@@ -429,10 +449,17 @@ keep-alive off changes only how often the feeder wakes.
 
 ## Backlog / deferred
 
-- **No share per client in the tables all clients use** (2026-12-31, exposure audit; read from the code, not run):
-  sessions, held `subscriptions/listen` streams and resource subscriptions are bounded as a whole only, so one
-  client can take all of each. And `Transport.lock` defaults to `.none`, which is unsafe under `http`'s threaded
-  server (documented): a default that is wrong for the usual deployment.
+- **A share per client in the tables all clients use** (2026-12-31, exposure audit): done 2027-01-01 for sessions
+  and held listens, by address ("Threat model / limits"). What is left:
+  (a) resource subscriptions of sessions (`resources/subscribe`, 2025 revisions): 64 sessions with 1024 URIs each
+  take all of `mcp.max_session_subscriptions`. The bound is in `mcp`, which knows peers and no addresses; it needs
+  `mcp` to be told which peers are one client (its SPEC's backlog has the entry). With the default share an address
+  can still have 2500 sessions, so this one is open. Size: M.
+  (b) The share is of an address. A share by authenticated principal (`mcp.AuthInfo`) would serve a deployment
+  behind a proxy better; nothing counts by it today.
+  (c) The rule for what one address is, is written here, in `mqtt`, `quic` and `http3`.
+- **`Transport.lock` defaults to `.none`**, which is unsafe under `http`'s threaded server (documented): a default
+  that is wrong for the usual deployment (2026-12-31, exposure audit).
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.
