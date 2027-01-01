@@ -69,8 +69,9 @@ pub const Options = struct {
     /// (`http.Server.Upgraded.setWriteTimeout`). 0: never, and then such a client holds its tunnel, with the
     /// socket and both threads, for as long as it keeps its connection. Over HTTP/3 the server's own bound for
     /// an answer nobody takes holds instead (`http3.Server`: `write_timeout` in its `http` options), and over
-    /// HTTP/2 the server's too. A tunnel without a thread (`Proxy.start`) never waits for its client: what the
-    /// client has no room for is dropped, and a client that only ever takes nothing leaves its tunnel idle.
+    /// HTTP/2 the dispatcher's (`stall_timeout_ms` of `http.Server`'s `h2_dispatcher`). A tunnel without a thread
+    /// (`Proxy.start`) never waits for its client: what the client has no room for is dropped, and a client that
+    /// only ever takes nothing leaves its tunnel idle.
     stall_ms: u32 = 10_000,
 };
 
@@ -362,9 +363,9 @@ pub const Proxy = struct {
         // `serve` counted this one among `max_tunnels` at the most, and `release` gives the place back first.
         const place = s.free;
         const at = &s.places[place];
-        // Here, where it can still be refused. (Its errors are told from now on, asked for or not; it has none
-        // before something is sent.)
-        var event: linux.epoll_event = .{ .events = 0, .data = .{ .u64 = Shared.name(place, at.turn) } };
+        // Here, where it can still be refused. Its errors are told from now on, asked for or not, but once only
+        // before `arm`: nobody takes them yet.
+        var event: linux.epoll_event = .{ .events = linux.EPOLL.ONESHOT, .data = .{ .u64 = Shared.name(place, at.turn) } };
         if (linux.errno(linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_ADD, sock.fd, &event)) != .SUCCESS) return error.SystemResources;
         h.* = .{ .proxy = p, .sock = sock, .capsules = .{ .buf = buf }, .place = place };
         s.free = at.next;
@@ -456,7 +457,7 @@ pub const Proxy = struct {
                 defer s.lock.unlock(p.io);
                 if (s.state != .running) return;
                 s.sleeps = idle_ms != 0 and s.used == 0;
-                break :timeout if (idle_ms == 0 or s.sleeps) -1 else @intCast(tick);
+                break :timeout if (idle_ms == 0 or s.sleeps) -1 else @intCast(tick -| (socket.nowMs() - asked));
             };
             const rc = linux.epoll_wait(s.epoll, &events, events.len, timeout);
             const n = if (linux.errno(rc) == .SUCCESS) rc else 0; // INTR

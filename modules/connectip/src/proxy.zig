@@ -619,11 +619,25 @@ const Held = struct {
     /// How many packets had passed when that was last looked at, and when it was last found to have grown.
     seen: u64 = 0,
     since: u64 = 0,
-    /// The last answer to an ADDRESS_REQUEST, a whole capsule. `onData` writes it while `owes` is false, and the
-    /// thread of the device reads it while that is true: it had no room when it was made.
-    answer: [stream.max_header_len + Tunnel.assigned_len]u8 = undefined,
-    answer_len: usize = 0,
-    owes: std.atomic.Value(bool) = .init(false),
+    /// Answers to ADDRESS_REQUESTs that found no room when they were made, in their order: those from `paid` up to
+    /// `made`, each in the place of its number. `onData` alone adds one, and the thread of the device alone takes
+    /// one away.
+    answers: [max_owed]Answer = undefined,
+    made: std.atomic.Value(u32) = .init(0),
+    paid: std.atomic.Value(u32) = .init(0),
+
+    /// A client that has as many to come and asks again takes nothing.
+    const max_owed = 4;
+
+    /// A whole capsule.
+    const Answer = struct {
+        buf: [stream.max_header_len + Tunnel.assigned_len]u8,
+        len: usize,
+
+        fn bytes(a: *const Answer) []const u8 {
+            return a.buf[0..a.len];
+        }
+    };
 
     fn create(p: *Proxy, routes: ?[]const capsule.Route, asked: scope.Scope, dev: Device) Allocator.Error!*Held {
         const h = try p.gpa.create(Held);
@@ -668,22 +682,24 @@ const Held = struct {
             }
             var requests: [capsule.max_addresses]capsule.Address = undefined;
             const asked = (t.heed(c.type, c.value, &requests) catch return .reset) orelse continue;
-            // One that asks again and has not taken the last answer yet takes nothing.
-            if (h.owes.load(.acquire)) {
+            const made = h.made.load(.monotonic);
+            const owed = made -% h.paid.load(.acquire);
+            if (owed == max_owed) {
                 t.proxy.count(.ended_stalled);
                 return .end;
             }
+            const answer = &h.answers[made % max_owed];
             var value: [Tunnel.assigned_len]u8 = undefined;
-            var w: Io.Writer = .fixed(&h.answer);
+            var w: Io.Writer = .fixed(&answer.buf);
             capsule.write(&w, capsule.address_assign, t.assignedValue(asked, &value)) catch unreachable; // it fits
-            h.answer_len = w.end;
-            l.reply(h.answer[0..h.answer_len]) catch |err| switch (err) {
-                error.WouldBlock => {
-                    h.owes.store(true, .release);
-                    t.proxy.waker.wake();
-                },
-                error.Closed => {},
+            answer.len = w.end;
+            // Behind those that wait, or now.
+            if (owed == 0) if (l.reply(answer.bytes())) |_| continue else |err| switch (err) {
+                error.WouldBlock => {},
+                error.Closed => continue,
             };
+            h.made.store(made +% 1, .release);
+            t.proxy.waker.wake();
         }
         // A request too long to be answered is known by its header, whether more of it comes or not.
         if (h.capsules.header) |c| if (c.type == capsule.address_request and c.len > capsule.max_value_len) return .reset;
@@ -697,12 +713,14 @@ const Held = struct {
         h.tunnel.proxy.drop(h);
     }
 
-    /// The answer that is owed, if there is one. False: there is still no room for it.
+    /// The answers that are owed. False: there is still no room for all of them.
     fn pay(h: *Held) bool {
-        if (!h.owes.load(.acquire)) return true;
-        h.left.send(h.answer[0..h.answer_len]) catch |err| return err != error.WouldBlock;
-        h.owes.store(false, .release);
-        return true;
+        while (true) {
+            const paid = h.paid.load(.monotonic);
+            if (paid == h.made.load(.acquire)) return true;
+            h.left.send(h.answers[paid % max_owed].bytes()) catch |err| return err != error.WouldBlock;
+            h.paid.store(paid +% 1, .release);
+        }
     }
 
     /// One packet of the device for this client, behind `Proxy.head_room`. It never waits.

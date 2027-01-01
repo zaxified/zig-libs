@@ -1444,7 +1444,8 @@ const Session = struct {
     // something to write.
 
     /// What may be staged for a connection when a tunnel adds to it. Beyond it a
-    /// send finds no room: the peer takes less than the tunnels bring.
+    /// send finds no room: the peer takes less than the tunnels bring. With
+    /// nothing staged one send is taken whole, whatever its length.
     const left_backlog_max = 128 * 1024;
 
     /// `mux`: all of `bytes` as DATA of a tunnel, or nothing. **Caller holds the
@@ -1462,10 +1463,14 @@ const Session = struct {
         if (s.wire.items.len != 0 and s.wire.items.len + bytes.len > left_backlog_max) return error.WouldBlock;
         // First, so that nothing is taken that nobody would send.
         if (!s.callCarrier()) return error.WouldBlock;
+        const before = s.wire.items.len;
         s.conn.sendData(&s.wire, id, bytes, false) catch |err| return switch (err) {
             error.OutOfMemory, error.WindowExhausted => error.WouldBlock,
             else => error.Closed,
         };
+        // Said in `on_data` it is none of what the connection's own task may owe
+        // (`owner_staged`), or a client that does not read would not be read.
+        s.counted += s.wire.items.len - before;
         s.countSent(bytes.len);
     }
 

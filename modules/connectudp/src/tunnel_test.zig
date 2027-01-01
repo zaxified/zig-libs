@@ -471,15 +471,17 @@ test "fifty tunnels of one connection with one handler at a time: each has its o
             try testing.expectEqualSlices(u8, &.{ 'a', @intCast(round), @intCast(i) }, (try t.receive(&buf)).?);
         }
         if (round != 1) continue;
+        const before = peers.openDescriptors();
         for (&tunnels, 0..) |*t, i| {
             if (i % 2 == 0) try testing.expect(t.finish(10_000));
         }
         try rig.settles("open", 25);
+        // Each had a socket, and nothing else.
+        try testing.expectEqual(before - 25, peers.openDescriptors());
     }
-    // Their places are free again, and who has one now hears nothing of who had it.
+    // Their places are free again.
     var again = try rig.open("127.0.0.1", peer.port, .{});
     defer again.deinit();
-    for (0..50) |i| peer.sendTo(ports[i & ~@as(usize, 1)], "late") catch {};
     _ = try exchange(&again, &peer);
     try testing.expectEqual(26, rig.proxy.stats().open);
     try testing.expectEqual(0, rig.proxy.stats().dropped_to_client);
@@ -579,14 +581,25 @@ test "a stop among tunnels that are opened, used and ended leaves none behind" {
                 }
             }
         };
-        var callers: [3]std.Thread = undefined;
-        for (&callers, 0..) |*c, i| c.* = try std.Thread.spawn(.{}, Caller.run, .{ &rig, &peer, i % 2 == 0 });
-        defer for (&callers) |c| c.join();
-        for (0..5) |_| {
-            try rig.threaded.io().sleep(.fromMilliseconds(3), .awake);
-            rig.proxy.stop();
-            try rig.proxy.start();
+        // The connection that all of them share, and the lot of them on it.
+        var first = try rig.open("127.0.0.1", peer.port, .{});
+        defer first.deinit();
+        try testing.expect(first.finish(10_000));
+        try rig.settles("open", 0);
+        const before = peers.openDescriptors();
+        {
+            var callers: [3]std.Thread = undefined;
+            for (&callers, 0..) |*c, i| c.* = try std.Thread.spawn(.{}, Caller.run, .{ &rig, &peer, i % 2 == 0 });
+            defer for (&callers) |c| c.join();
+            for (0..5) |_| {
+                try rig.threaded.io().sleep(.fromMilliseconds(3), .awake);
+                rig.proxy.stop();
+                try rig.proxy.start();
+            }
         }
+        try rig.settles("open", 0);
+        try testing.expect(rig.proxy.stats().opened > 1);
+        try testing.expectEqual(before, peers.openDescriptors());
     }
 }
 

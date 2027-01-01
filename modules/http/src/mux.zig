@@ -145,6 +145,11 @@ pub const Dispatcher = struct {
     /// not queue", so a saturated pool sheds load instead of growing a
     /// backlog behind it.
     ///
+    /// A connection with tunnels that have no handler (`Server.LeftTunnel`)
+    /// asks for one task more now and then, beside `max_concurrent_handlers`
+    /// and from whatever task sends into a tunnel: it writes what they sent.
+    /// Refused, such a send finds no room (`error.WouldBlock`).
+    ///
     /// ⚠ Calling `task.func` inline, on the caller's own stack, self-deadlocks
     /// in either mode: the caller holds the session lock, which the task needs.
     spawn: *const fn (ctx: ?*anyopaque, task: Task) bool,
@@ -1529,6 +1534,7 @@ pub fn Mux(comptime Session: type) type {
             var at = list;
             while (at) |t| {
                 at = t.next; // the memory is the owner's once it is told
+                t.over.store(true, .release);
                 t.on_end(t, t.why);
             }
         }
@@ -1568,7 +1574,9 @@ pub fn Mux(comptime Session: type) type {
             if (s.gate.gone.load(.acquire)) return error.Closed;
             const sid: StreamId = @intCast(id);
             const job = s.jobs.getPtr(sid) orelse return error.Closed;
-            if (job.left == null or job.rst or job.complete) return error.Closed;
+            // From inside `on_data` also when the client has ended its side: what it
+            // said before `leave` is told after that, and our end is still to come.
+            if (job.left == null or job.rst or (job.complete and !held_already)) return error.Closed;
             return s.stageLeft(sid, bytes);
         }
 
@@ -2772,7 +2780,9 @@ pub fn Mux(comptime Session: type) type {
                 t.vtable = &left_vtable;
                 t.id = f.id;
                 t.ended = false;
+                t.midway = false;
                 t.next = null;
+                t.over.store(false, .release);
                 job.left = t;
                 s.gate.left += 1;
                 f.left = true;
@@ -2780,11 +2790,14 @@ pub fn Mux(comptime Session: type) type {
                 // had taken already, then what waits here.
                 if (pending.len != 0) giveLeft(s, f.id, t, pending);
                 const unread = job.unread();
-                if (unread.len == 0) return;
-                if (!job.rst) giveLeft(s, f.id, t, unread);
                 const n = unread.len;
-                job.consume(n);
-                s.credit(f.id, n);
+                if (n != 0) {
+                    if (!job.rst) giveLeft(s, f.id, t, unread);
+                    job.consume(n);
+                    s.credit(f.id, n);
+                }
+                // Nothing waits there any more, and a tunnel lives long.
+                job.body.clearAndFree(s.gpa);
             }
 
             fn sinkCommit(ctx: *anyopaque) void {

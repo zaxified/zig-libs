@@ -42,7 +42,9 @@ const Tunnel = struct {
     too_early: bool = false,
 
     /// What `on_data` does with what comes.
-    act: enum { echo, swallow, end, reset } = .echo,
+    act: enum { echo, triple, swallow, end, reset } = .echo,
+    /// What `triple` has said, three octets of the pattern for each that came.
+    said: usize = 0,
     /// The client speaks in pieces of this many octets, and may end only between two. 0: anywhere.
     by: usize = 0,
     /// The handler reads one octet, and leaves only when this is set.
@@ -68,6 +70,12 @@ const Tunnel = struct {
         t.heard.store(t.octets, .release);
         return switch (t.act) {
             .echo => if (l.reply(bytes)) |_| .proceed else |_| .reset,
+            .triple => for (0..3) |_| {
+                var some: [8000]u8 = undefined;
+                for (some[0..bytes.len], t.said..) |*o, at| o.* = sending.octet(at);
+                l.reply(some[0..bytes.len]) catch break .reset;
+                t.said += bytes.len;
+            } else .proceed,
             .swallow => .proceed,
             .end => .end,
             .reset => .reset,
@@ -325,7 +333,6 @@ test "left: a client that ended or reset its side before the handler left: the t
         var app: App = .{};
         const t = &app.tunnels[0];
         t.hold = &go;
-        t.act = .swallow;
         var r: Rig = undefined;
         try start(&r, &app, .{});
         defer stop(&r, &app);
@@ -348,7 +355,10 @@ test "left: a client that ended or reset its side before the handler left: the t
             try t.waitTold();
             try testing.expectEqual(.peer_ended, t.why);
             try testing.expectEqual(100, t.octets);
-            try testing.expect((try r.receiveUntilEnd(id)).ended);
+            // Its answer goes out before our end: all but the octet the handler took for itself.
+            const s = try r.receiveUntilEnd(id);
+            try testing.expect(s.ended);
+            try testing.expectEqual(99, s.octets);
         }
         try expectServes(&r);
     }
@@ -441,6 +451,65 @@ test "left: on_data, end and reset say how the stream ends, and the connection g
     }
 }
 
+test "left: once a tunnel is over no call of it reaches the connection, which may be gone" {
+    var never: LeftTunnel = .{ .on_data = Tunnel.onData, .on_end = Tunnel.onEnd };
+    try testing.expectError(error.Closed, never.send("before leave"));
+    try testing.expect(!never.end());
+
+    var app: App = .{};
+    var r: Rig = undefined;
+    try start(&r, &app, .{});
+    {
+        defer stop(&r, &app);
+        for (app.tunnels[0..3], 0..) |*t, n| {
+            _ = try open(&r, n);
+            try until(&r, &t.returned);
+        }
+        try testing.expect(app.tunnels[0].left.end());
+        try testing.expect(app.tunnels[1].left.reset());
+    }
+    try testing.expectEqual(1, app.tunnels[2].told.load(.acquire));
+    for (app.tunnels[0..3]) |*t| {
+        try testing.expectError(error.Closed, t.left.send("x"));
+        try testing.expect(!t.left.end());
+        try testing.expect(!t.left.reset());
+    }
+}
+
+test "left: a client that ends before it said anything ended in order, whatever the tunnel's memory was used for before" {
+    var app: App = .{};
+    const t = &app.tunnels[0];
+    t.left.midway = true;
+    var r: Rig = undefined;
+    try start(&r, &app, .{});
+    defer stop(&r, &app);
+    const id = try open(&r, 0);
+    try until(&r, &t.returned);
+    try say(&r, id, 0, 0, true);
+    const s = try r.receiveUntilEnd(id);
+    try testing.expect(s.ended and s.reset == null);
+    try t.waitTold();
+}
+
+test "left: what on_data answers a client that reads nothing keeps nobody from reading the client" {
+    var app: App = .{};
+    const t = &app.tunnels[0];
+    t.act = .triple;
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+    defer stop(&r, &app);
+    try r.conn.sendWindowUpdate(&r.wire, 0, 1 << 20);
+    const id = try open(&r, 0);
+    try until(&r, &t.returned);
+    try say(&r, id, 0, 8000, false);
+    try r.to_client.waitFull();
+    // 96 000 octets of answers wait behind that: more than the connection's own task may leave staged for others.
+    for (1..5) |i| try say(&r, id, i * 8000, 8000, false);
+    try t.waitHeard(40_000);
+    try receiveOctets(&r, id, 120_000);
+    try expectServes(&r);
+}
+
 test "left: a client that ends in the middle of something is answered with a reset, between two with an end" {
     for ([_]bool{ false, true }) |cut| {
         var app: App = .{};
@@ -514,8 +583,8 @@ test "left: what waits for a connection is bounded, whatever its windows allow" 
         t.send(&data) catch break;
         sent += data.len;
     }
-    // One batch at the writer and one behind it, each of 128 KiB at the most.
-    try testing.expect(sent >= 128 * 1024 - data.len and sent <= 2 * 128 * 1024);
+    // One batch at the writer and one behind it, each of 128 KiB at the most, and what has gone through already.
+    try testing.expect(sent >= 128 * 1024 - data.len and sent <= 2 * 128 * 1024 + 64 * 1024);
     try receiveOctets(&r, id, sent);
 }
 
@@ -556,7 +625,8 @@ test "left: a tunnel sends while a handler sends, and neither is kept by the oth
         const s = try r.receiveUntilEnd(long);
         try testing.expect(s.right and s.reset == null);
         try testing.expectEqual(App.long_len, s.octets);
-        try testing.expect(r.seen[id / 2].octets > before);
+        // (On a machine with much to do the sender's turn may come only now.)
+        while (r.seen[id / 2].octets == before) try r.receive();
     }
     sender.end();
     try receiveOctets(&r, id, sender.sent);

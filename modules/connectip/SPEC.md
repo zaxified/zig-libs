@@ -112,9 +112,12 @@ handler's routes and addresses, because what the handler gave may be gone with i
 
 - *Locks.* The table's lock is taken before the connection's, and never by `onData`, which runs under the
   connection's. A tunnel is freed by the proxy when `LeftTunnel.end` said that it was first, otherwise in `onEnd`.
-- *An answer to a request for addresses* is not a packet and is not dropped. When the client has no room for it, it is
-  kept, and the device's thread tries again every 20 ms and before the next packet for that client. A client that
-  asks again meanwhile takes nothing of what it asked for: its tunnel ends (`ended_stalled`).
+- *An answer to a request for addresses* is not a packet and is not dropped. When there is no room for it, the
+  client's window or what waits for the connection as a whole, it is kept, and the device's thread tries again every
+  20 ms and before the next packet for that client. Four are kept, in their order; a client that asks once more
+  while four wait takes nothing of what it asked for, and its tunnel ends (`ended_stalled`).
+- *The opening* waits: the two capsules are written by the handler, as any response, and a client without a window
+  holds the handler and its place for the dispatcher's `stall_timeout_ms`.
 - *The idle time* is watched by the device's thread too, which therefore goes on when the device is gone.
 - *Threads, not fibers.* The device's thread calls into the connection from outside, so the server's dispatcher has
   to have threads for tasks (`http` SPEC, the left tunnels).
@@ -210,7 +213,7 @@ and does not take from it what is not for this end.
 | idle time | none by default | ours: a VPN is idle for hours; the connection's own idle time ends a client that is gone |
 | a stream the client takes nothing of, HTTP/1.1 | `stall_ms`, 10 s by default, 0 for no limit; the server's options have to name a timeout of some kind | ours |
 | a stream the client takes nothing of, HTTP/3 | the server's `write_timeout`; none without it | `http3` |
-| a stream the client takes nothing of, HTTP/2 | no limit: packets are dropped, and a second question ends the tunnel | ours |
+| a stream the client takes nothing of, HTTP/2 | no limit: packets are dropped; a question while four answers wait ends the tunnel | ours |
 | routes `Routing` keeps, as prefixes | 256 | ours |
 | addresses `Routing` keeps pinned | 4 | ours |
 | stack of the task that calls `Link.run` | 80 KiB | ours: a buffer for the longest packet, and what reads the stream beneath it |

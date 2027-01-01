@@ -4,6 +4,8 @@
 //! (`Server.Upgraded.leave`). The connection's task brings what the client sends, any task sends the other way, and
 //! nothing stands in between, so that thousands of tunnels cost their memory and no thread.
 
+const std = @import("std");
+
 /// Embed it in what the tunnel has of its own, and come back to that with `@fieldParentPtr`. It stays where it is from
 /// `leave` until the tunnel is over: until `on_end` has returned, or `end` or `reset` has answered true.
 pub const LeftTunnel = struct {
@@ -17,17 +19,20 @@ pub const LeftTunnel = struct {
     /// the lock, and never before the handler has returned. Afterwards the memory is the caller's. Not called after
     /// an `end` or `reset` that answered true.
     ///
-    /// `send` may not run any more once this has returned. Who sends from another task holds a lock of its own around
-    /// the call, and takes the same lock here.
+    /// No `send`, `end` or `reset` may be inside once this has returned, since the connection may be gone then. Who
+    /// calls them from another task holds a lock of its own around each call, and takes the same lock here.
     on_end: *const fn (t: *LeftTunnel, why: End) void,
     /// For `on_data` to say: the client is in the middle of something and may not end its side here. If it does, the
-    /// stream is reset and not ended in order. `on_end` is told `peer_ended` all the same.
+    /// stream is reset and not ended in order. `on_end` is told `peer_ended` all the same. `leave` begins with false.
     midway: bool = false,
 
     // ── the connection's, from `leave` on ────────────────────────────────
     session: *anyopaque = undefined,
     vtable: *const VTable = undefined,
     id: u62 = 0,
+    /// Nothing of `session` is touched: before `leave`, once `on_end` is called, and after an `end` or `reset` that
+    /// answered true.
+    over: std.atomic.Value(bool) = .init(true),
     /// `on_data` ended it.
     ended: bool = false,
     why: End = .closed,
@@ -54,9 +59,11 @@ pub const LeftTunnel = struct {
     };
 
     pub const SendError = error{
-        /// There is no room now: the client's window, or what waits for the connection already. Nothing was taken.
+        /// There is no room now: the client's window, what waits for the connection already, or no task of the
+        /// dispatcher to carry it. Nothing was taken, and nobody tells when there is room again: drop it, or try
+        /// again later.
         WouldBlock,
-        /// The tunnel takes nothing more. `on_end` comes, or has come.
+        /// The tunnel takes nothing more: it is over, or about to be told so.
         Closed,
     };
 
@@ -76,7 +83,11 @@ pub const LeftTunnel = struct {
     /// `bytes` to the client, all of them or none. From any task but not from `on_data` or `on_end`, and it never
     /// waits for the client: a task of the connection's dispatcher carries the octets to the socket, one for all
     /// tunnels of a connection and only while there is something to carry.
+    ///
+    /// After a true `end` or `reset` it is `Closed`, like every call once the tunnel is over, as long as the memory is
+    /// still this tunnel's and the calls are made one at a time (the lock that `on_end` speaks of).
     pub fn send(t: *LeftTunnel, bytes: []const u8) SendError!void {
+        if (t.over.load(.acquire)) return error.Closed;
         return t.vtable.send(t.session, t.id, bytes, false);
     }
 
@@ -86,14 +97,21 @@ pub const LeftTunnel = struct {
     }
 
     /// Ends our side in order and tells the client to send no more. True: the tunnel is over, no call for it runs
-    /// or comes, and the memory is the caller's again. False: it was over before, and `on_end` comes, or runs.
-    /// Not from `on_data` or `on_end`.
+    /// or comes, and the memory is the caller's again. False: it was over before, and `on_end` comes, runs or has
+    /// come, unless an `end` or `reset` before this one was told true. Not from `on_data` or `on_end`.
     pub fn end(t: *LeftTunnel) bool {
-        return t.vtable.finish(t.session, t.id, .end);
+        return t.finish(.end);
     }
 
     /// As `end`, and the client sees a tunnel that broke off.
     pub fn reset(t: *LeftTunnel) bool {
-        return t.vtable.finish(t.session, t.id, .reset);
+        return t.finish(.reset);
+    }
+
+    fn finish(t: *LeftTunnel, how: Next) bool {
+        if (t.over.load(.acquire) or !t.vtable.finish(t.session, t.id, how)) return false;
+        // The connection knows nothing of it any more and may go without a word.
+        t.over.store(true, .release);
+        return true;
     }
 };

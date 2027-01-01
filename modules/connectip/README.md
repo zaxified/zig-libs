@@ -96,8 +96,9 @@ and neither thread nor descriptor. `max_tunnels` (64) bounds how many there are.
 the request or goes; when nothing passed for `idle_ms` (0 by default: never, which is what a VPN wants); and when the
 client takes nothing of its stream: over HTTP/1.1 after `stall_ms` (10 s; the server's options have to name a timeout
 of some kind), over HTTP/3 after the server's own `write_timeout`, and with neither only when the client goes. Over
-HTTP/2 the proxy never waits for a client: a packet its stream window has no room for is dropped (so that window has
-to hold at least one packet), and the tunnel stays. A device that fails, at a read or at a write, is read no more: it is
+HTTP/2 an open tunnel never waits for its client: a packet the client's stream window has no room for is dropped (so
+that window has to hold at least one packet), and the tunnel stays. Only the two capsules that open it wait, for the
+dispatcher's `stall_timeout_ms` at the most. A device that fails, at a read or at a write, is read no more: it is
 reported in `stats().device_gone`, and new requests are refused from then on.
 
 ## The client

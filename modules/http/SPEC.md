@@ -763,10 +763,14 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | the job stays where it is with `dispatched` set, so nobody takes it for one without a handler; `finishJob` only notes that the handler returned | `mux` | `twelve tunnels hold no handler…` |
   | the client's octets go to `on_data` on the task that reads the connection, under the gate, in their order; what came before `leave` is told inside it; the window is given back at once | `mux.takeBody`, `Framer.sinkLeave` | `what the client sent before comes first…` |
   | `on_end` is called once, without the gate, never before the handler returned, and not after an `end` or `reset` that answered true | `mux.takeLeft`, `endLeft`, `leftFinish` | `the end comes only after the handler…`, `on_data, end and reset say how…` |
-  | nobody sends into a session that is gone: a sender holds a lock of its own around `send` and `on_end` takes the same one, so once `drain` has told every tunnel no sender is inside. Order of locks: the owner's, then the gate; therefore `on_data`, which runs under the gate, may not take the owner's | `mux.drain` | `the end of the connection is told to every tunnel, while others send` |
-  | `send` never waits for the client and takes all or nothing: octets are staged, and a task of the dispatcher, one for the connection and only while something is staged, writes them. 128 KiB are staged at the most (`left_backlog_max`), and never more than the client's windows; beyond it, and when the dispatcher has no task to give, `WouldBlock` | `h2_server.stageLeft`, `callCarrier`, `carryLeft` | `a send takes all of its octets or none…`, `what waits for a connection is bounded…`, `a dispatcher that is full…` |
+  | nobody sends into a session that is gone: a sender holds a lock of its own around `send` and `on_end` takes the same one, so once `drain` has told every tunnel no sender is inside. Order of locks: the owner's, then the gate; therefore `on_data`, which runs under the gate, may not take the owner's. A tunnel that is over by its owner's own `end` or `reset` is not told of the connection's end, so the tunnel itself notes that it is over (`LeftTunnel.over`), and a later call looks there first | `mux.drain`, `LeftTunnel.finish` | `the end of the connection is told to every tunnel, while others send`, `once a tunnel is over no call of it reaches the connection…` |
+  | `send` never waits for the client and takes all or nothing: octets are staged, and a task of the dispatcher, one for the connection and only while something is staged, writes them. A send that would bring what is staged over 128 KiB (`left_backlog_max`) finds no room, but with nothing staged one send is taken whole; never more than the client's windows; beyond it, and when the dispatcher has no task to give, `WouldBlock`, and nobody tells when there is room again. What `on_data` answers (`reply`) is the carrier's too and none of the octets the connection's own task may owe, so a client that does not read is still read | `h2_server.stageLeft`, `callCarrier`, `carryLeft` | `a send takes all of its octets or none…`, `what waits for a connection is bounded…`, `what on_data answers a client that reads nothing…`, `a dispatcher that is full…` |
   | the carrier counts in `Gate.leaving`, which the session waits for, and takes turns with handlers that send | `h2_server.carryLeft` | `a tunnel sends while a handler sends…` |
   | the client ends its side: ours ends. In the middle of something (`midway`, said by `on_data`): CANCEL, since an end there is a message cut short (RFC 9297 §3.3 for capsules) | `mux.takeLeft` | `a client that ends in the middle…` |
+
+  The carrier is a task of the dispatcher like a handler's (`spawn`, `finished`), one for a connection at the most and
+  beside `max_concurrent_handlers`. A client that reads slowly keeps it in a write for as long as the write timeout
+  allows, so a pool of threads needs one for each connection whose tunnels may have such a client.
 
   One `send` is one DATA frame or more on the wire and one unit for its owner; it has to fit the client's window for the
   stream, so what is longer than that window ever gets is never taken. The bounds of a tunnel above hold for it, but
@@ -1792,7 +1796,8 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   hijacked connection, tokio `select!` over a read and a channel. Size: (a) S, (b) M, (c) L. **(c) is there over HTTP/2
   since 2027-01-01** (`Upgraded.leave`, `LeftTunnel`); over HTTP/3 it waits for `http3`'s two session hooks, and
   `websocket` has no form of it yet (its reader pulls octets, and frames would have to be put together from what is
-  pushed).
+  pushed). What a tunnel without a handler lacks for anything that may not drop: word that a `WouldBlock` is over (an
+  optional `on_room`, from `onWindowUpdate` and the carrier's end). Size: S.
 - **`Options.alt_svc` costs 270 instructions an answer over HTTP/1.1 and 430 over HTTP/2** (2026-12-29, measured by a
   consumer: 11.73 → 12.00 and 15.25 → 15.68 thousand user instructions a request). Every answer scans its fields
   for one of that name (`ResponseWriter.altSvcToAdd`, `eqlIgnoreCase` on each) and prints the line (h1) or codes the

@@ -44,8 +44,9 @@ defer proxy.stop();  // ends those tunnels; not from a handler
 ```
 
 `serve` then returns as soon as the tunnel is open, and the tunnel lives on without a handler and without a thread of
-its own. `start` needs a dispatcher whose tasks are threads (`http.Server`'s `Dispatcher.io` left null, or
-`std.Io.Threaded`), not fibers of an event loop: the proxy's thread calls into the connection.
+its own. Over HTTP/2, with `start` or without, the dispatcher's tasks have to be threads (`http.Server`'s
+`Dispatcher.io` left null, or `std.Io.Threaded`), not fibers of an event loop: a thread of the proxy's calls into the
+connection.
 
 `serve` answers every request it is given:
 
@@ -81,12 +82,14 @@ neighbour is public, and keeping it out is your `allow`.
 
 **What a tunnel costs and when it ends.** A socket connected to the target, the handler's thread and one more, and
 two buffers of `max_payload` (1500 by default; a longer payload is dropped, either way). Over HTTP/2 after `start`: the
-socket and one such buffer. `max_tunnels` (64) bounds how many there are. A tunnel ends when the client ends the request or goes, when the socket reports that the target is
-not there (an ICMP error), when nothing passed either way for `idle_ms` (two minutes, which RFC 9298 asks for as
-the least; it may take up to twice as long, and what was dropped did not pass), and when the client takes nothing
-of what the target sends: over HTTP/1.1 after `stall_ms` (10 s), over HTTP/2 and over HTTP/3 in capsules after the
-server's own `write_timeout`. A tunnel over HTTP/2 after `start` never waits for its client: a payload the client's
-stream window has no room for is dropped, so that window has to hold at least one payload. `stats()` counts what was opened, refused, carried and dropped, and why tunnels were ended.
+socket and one such buffer. `max_tunnels` (64) bounds how many there are. A tunnel ends when the client ends the
+request or goes, when the socket reports that the target is not there (an ICMP error), when nothing passed either way
+for `idle_ms` (two minutes, which RFC 9298 asks for as the least; it may take up to twice as long, and what was
+dropped did not pass), and when the client takes nothing of what the target sends: over HTTP/1.1 after `stall_ms`
+(10 s), over HTTP/3 in capsules after the server's own `write_timeout`, over HTTP/2 after the dispatcher's
+`stall_timeout_ms`. A tunnel over HTTP/2 after `start` never waits for its client: a payload the client's stream window
+has no room for is dropped, so that window has to hold at least one payload. `stats()` counts what was opened,
+refused, carried and dropped, and why tunnels were ended.
 
 Names are resolved by the system's resolver through the `Io` the proxy was given, which has to be able to run two
 things at once (`std.Io.Threaded` can), or by `Options.resolver`.

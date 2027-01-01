@@ -318,8 +318,13 @@ pub const Rig = struct {
         return peers.hears(rig.net, buf);
     }
 
-    /// A packet of the network for the proxy.
+    /// A packet of the network for the proxy. Over HTTP/2 a client may know its addresses a moment before the
+    /// handler is done with the tunnel, and what comes in that moment is dropped.
     fn arrives(rig: *Rig, ip: []const u8) !void {
+        if (rig.how.over == .h2) {
+            const s = rig.proxy.stats();
+            _ = try rig.served(@intCast(s.opened + s.refused));
+        }
         try testing.expectEqual(.sent, rig.net.write(ip));
     }
 
@@ -2254,7 +2259,7 @@ test "over HTTP/2 a client that takes nothing loses packets and holds nobody up,
     try fill(&rig);
     // Longer as an answer than the smallest packet was as a capsule.
     const three = [_]netaddr.Prefix{ p("0.0.0.0/32"), p("10.9.0.77/32"), p("::/128") };
-    _ = try deaf.request(&three);
+    for (0..3) |_| _ = try deaf.request(&three);
     var out: [128]u8 = undefined;
     var got: [2048]u8 = undefined;
     const sent = make.udp4(&out, client4, host4, 4000, 53, "behind the question");
@@ -2263,22 +2268,29 @@ test "over HTTP/2 a client that takes nothing loses packets and holds nobody up,
     const back = make.udp4(&out, host4, .{ 10, 9, 0, 3 }, 53, 4000, "for the other");
     try rig.arrives(back);
     try testing.expectEqualSlices(u8, back, try take(&other, &got));
-    // Every packet that was carried is whole, and the answer comes by itself: nothing else is sent meanwhile.
-    while (true) switch ((try deaf.next(&got)).?) {
-        .packet => |ip| try testing.expect(ip.len == 1428 or ip.len == 29),
-        .assigned => break,
-        else => return error.NotAsked,
-    };
-    try testing.expectEqual(3, deaf.assigned().len);
-    try testing.expectEqual(1, deaf.assigned()[0].request_id);
+    // Every packet that was carried is whole, and the answers come by themselves, in their order: nothing else is
+    // sent meanwhile.
+    for ([_]u62{ 1, 4, 7 }) |first| {
+        while (true) switch ((try deaf.next(&got)).?) {
+            .packet => |ip| try testing.expect(ip.len == 1428 or ip.len == 29),
+            .assigned => break,
+            else => return error.NotAsked,
+        };
+        try testing.expectEqual(3, deaf.assigned().len);
+        try testing.expectEqual(first, deaf.assigned()[0].request_id);
+    }
     const again = make.udp4(&out, host4, client4, 53, 4000, "once more");
     try rig.arrives(again);
     try testing.expectEqualSlices(u8, again, try take(&deaf, &got));
     try testing.expectEqual(2, rig.proxy.stats().open);
 
-    // One that asks twice and takes no answer at all is given up.
+    // Four answers wait for it. One that asks once more and takes none at all is given up.
     try fill(&rig);
-    _ = try deaf.request(&three);
+    for (0..4) |_| _ = try deaf.request(&three);
+    const behind = make.udp4(&out, client4, host4, 4000, 53, "behind four");
+    try deaf.send(behind);
+    try testing.expectEqualSlices(u8, behind, try rig.forwarded(&got));
+    try testing.expectEqual(0, rig.proxy.stats().ended_stalled);
     _ = try deaf.request(&three);
     try rig.settles("open", 1);
     try testing.expectEqual(1, rig.proxy.stats().ended_stalled);
@@ -2343,6 +2355,11 @@ test "over HTTP/2 clients come and go while the network sends to all of them, an
         network.join();
     }
     while (n < callers.len) : (n += 1) callers[n] = try std.Thread.spawn(.{}, Caller.run, .{ &rig, n });
+    while (n > 0) : (n -= 1) callers[n - 1].join();
+    // All of them had a tunnel, and every place is free again.
+    try rig.settles("open", 0);
+    try testing.expectEqual(75, rig.proxy.stats().opened);
+    for (rig.proxy.slots) |s| try testing.expectEqual(null, s);
 }
 
 test "a tunnel of QUIC datagrams whose request the proxy reset says so to who waits for a packet" {

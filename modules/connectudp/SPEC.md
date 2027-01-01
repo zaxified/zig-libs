@@ -112,8 +112,9 @@ was first, otherwise in `onEnd`, which the connection calls once. And a place ca
 repeats: an event of a socket whose tunnel is gone names a turn that is over, and is passed by.
 
 The thread calls into the connection from outside, so the connection's tasks have to be threads: with a dispatcher
-whose `io` is an engine of fibers, `send` and `end` belong to tasks of that engine (`http` SPEC, the left tunnels),
-and `start` is not for such a server. The handler may be a fiber while there is no `start`.
+whose `io` is an engine of fibers, `send` and `end` belong to tasks of that engine (`http` SPEC, the left tunnels).
+Without `start` it is no different: the tunnel's own second thread writes to the stream. Over HTTP/2 this proxy is
+therefore not for a server of fibers, and nothing here can see that it stands behind one.
 
 **When a tunnel ends.**
 
@@ -142,7 +143,8 @@ A client that takes nothing: over HTTP/1.1 `http.Server` lifts its timeouts from
 proxy sets its own on the write (`Upgraded.setWriteTimeout`, `stall_ms`, 10 s by default); a capsule the client
 takes nothing of for that long fails, and the tunnel ends. Over HTTP/3 the stream's writes stay under
 `http3.Server`'s `write_timeout` (60 s by default), which resets an answer nobody takes; `stall_ms` sets no bound
-there, nor over HTTP/2, where the server's `write_timeout` holds too. With QUIC datagrams nothing ever waits for the client. `ended_stalled` counts a tunnel whose write to the
+there, nor over HTTP/2, where a tunnel with a handler has the dispatcher's `stall_timeout_ms` (60 s by default). With
+QUIC datagrams nothing ever waits for the client. `ended_stalled` counts a tunnel whose write to the
 client failed after it had stood for `stall_ms` or longer, whichever bound ended it; a connection that breaks
 under a write fails at once and is the client's leaving. It is counted by the handler once the socket's thread is
 gone, because the bound cuts the stream itself and the handler's read may end before that thread knows why.
@@ -223,7 +225,8 @@ one of its streams for as long as the tunnel lasts, plus the tunnel's own thread
 HTTP/2 after `start` they are one thread, however many they are.
 
 **A client that does not read a tunnel of capsules** holds the socket's thread in a write for `stall_ms` over
-HTTP/1.1 and for `http3.Server`'s `write_timeout` over HTTP/3 (see *When a tunnel ends*). Until then payloads of the
+HTTP/1.1, for `http3.Server`'s `write_timeout` over HTTP/3, and for the dispatcher's `stall_timeout_ms` over HTTP/2
+without `start` (see *When a tunnel ends*), also when the client ended its own side meanwhile. Until then payloads of the
 target wait in the socket's buffer and are dropped by the kernel when it is full. With `stall_ms` 0 such a client
 holds its tunnel for as long as it keeps its connection.
 
@@ -352,7 +355,7 @@ count now (`settles`), as the other tests do. No code of the module changed.
 - **Tunnels that hold no handler and no thread over HTTP/3.** There over HTTP/2 since 2027-01-01 (`Proxy.start`);
   the same thread can read the sockets of tunnels over HTTP/3 once `http3` has "a tunnel that outlives its handler".
   HTTP/1.1 stays as it is: there a tunnel is a whole connection, which has its thread.
-- **`start` behind a dispatcher of fibers:** the sockets read by a task of that `Io` in place of a thread.
+- **HTTP/2 behind a dispatcher of fibers:** the sockets read by a task of that `Io` in place of a thread.
 - **`Tunnel.receive` with a time** in a tunnel of capsules, and reading capsules beside QUIC datagrams at the client.
 - **Trying the next allowed address** when the first is unroutable at `connect`.
 - **A source address or interface for the proxy's socket** (a host with several uplinks).

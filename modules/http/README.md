@@ -834,6 +834,8 @@ and of the answer only `max_bytes` is used.
   };
   // From any other task, under `lock`, which `onEnd` takes too: all of `bytes`, or WouldBlock and none. Never waits.
   mine.left.send(bytes) catch |err| ...;
+  // Under `lock` too. True: it is over, `onEnd` does not come, and the memory is yours.
+  if (mine.left.end()) ...;
   ```
 
   Over HTTP/1.1 and HTTP/3 `leave` is `error.Unsupported` with nothing changed, and the handler stays in the tunnel as
