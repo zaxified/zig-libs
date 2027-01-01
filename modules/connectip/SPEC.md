@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2027-01-01 · mutation 2027-01-01 (501/537, 36 eq) · src 872e585db94be65d
+**Audit:** review 2027-01-01 · mutation 2027-01-01 (501/537, 36 eq) · src b8b8bc93bb9917f7
 
 **Hardening:** fuzz 2027-01-01 (CONNECTIP_FUZZ, ReleaseSafe: any octets and changed lists as each of the three capsules against a walk by hand, with fewer entries kept than read, drawn lists written and read back, IPv4 and IPv6 packets of drawn headers and extension chains against a second reading, any octets as a datagram, scopes through templates and back, templates of drawn pieces; 2,000,000 inputs, every label reached; the proxy's and the client's reading of a stream, the device and netlink are not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and the connection under it is encrypted by `http`
 
@@ -312,6 +312,9 @@ tunnel is.
 
 `zig build interop-connectip` needs Go and the network once (`tools/README.md`). The card's `**Audit:**` line is the
 current review and mutation score.
+
+**Source re-pin 2027-01-01** (no run, `872e585db94be65d` → `b8b8bc93bb9917f7`): tests only: a build without TLS runs the
+loops over carriers with HTTP/1.1 alone, where a rig of another one skipped the whole test.
 
 **Review 2027-01-01** of the tunnels over HTTP/2 (read-only, an independent reader, this module and `connectudp`
 together): 0 HIGH, 1 MEDIUM, 8 LOW, all answered; the MEDIUM one is `connectudp`'s. Here a tunnel was ended as

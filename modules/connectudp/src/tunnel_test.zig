@@ -37,9 +37,14 @@ const Way = struct {
     /// `Proxy.start`: over HTTP/2 the handler returns.
     held: bool = false,
 
-    /// In datagrams, and in capsules by each of the proxy's ways to carry them.
-    const all = [_]Way{ .{}, .{ .over = .h1 }, .{ .over = .h2 }, .{ .over = .h2, .held = true } };
-    const streams = all[1..];
+    /// In datagrams, and in capsules by each of the proxy's ways to carry them. With TLS left out of the build
+    /// (`-Dprofile=small`) HTTP/1.1 in the clear alone: a rig of another one skips the whole test, and with it the
+    /// ones behind it in the list.
+    const all: []const Way = if (http.Server.tls_enabled)
+        &.{ .{}, .{ .over = .h1 }, .{ .over = .h2 }, .{ .over = .h2, .held = true } }
+    else
+        &.{.{ .over = .h1 }};
+    const streams = if (http.Server.tls_enabled) all[1..] else all;
 
     fn told(w: Way) void {
         std.debug.print("  over {t}, held {}\n", .{ w.over, w.held });
@@ -1670,6 +1675,7 @@ test "the client is told of a payload longer than UDP has whether or not its buf
 }
 
 test "the tunnels of a proxy are bounded: one more is refused until one ends" {
+    if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
     for ([_]Way{ .{}, .{ .over = .h2, .held = true } }) |way| {
         errdefer way.told();
         try tunnelsAreBounded(way);
