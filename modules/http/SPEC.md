@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3186/3565, 379 eq) · src 8e9fc59b81ce536a
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3186/3565, 379 eq) · src 162328a1ead627a0
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -1092,6 +1092,13 @@ under *Anchoring*.
   that line removed the four HTTP/2 early connections fail and the eleven others pass (run by hand, 2027-01-01),
   and the test lane stays green (the recording has no ALPN). With the listener's probe made to answer false, every
   early connection fails.
+- **Source re-pin 2027-01-01 (no run, `8e9fc59b81ce536a` → `162328a1ead627a0`):** tests only. `fillSocket` of
+  `h2_turns_test.zig` takes a socket for full once its peer has announced a window of 0 and nothing sent is
+  unacknowledged (`staysFull`, `peerWindow`): 50 refused writes in a row were not it on a busy machine, where the
+  window was open and only smaller than the segment queued, and `turns: a full socket holds neither a canceled call
+  nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
+  since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
+  and the peer counts its connection threads that ended and says how its acceptor ended.
 - **Delta mutation 2027-01-01 of the body limits of one route over HTTP/1.1 and of the refusal at the head** (the
   production lines of that change in `mux.zig` and `Server.zig`: `RequestPreview` for an HTTP/1.1 head, `too_long` in
   `admit`, `takeEnd`, `takeBody`, `finishJob` and `serveJob`, the two options handed on in `connMain`, `BodyClock`,
