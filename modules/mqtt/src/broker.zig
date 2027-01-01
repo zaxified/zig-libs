@@ -5649,6 +5649,7 @@ pub const TcpServer = struct {
     }
 
     /// What `max_connections_per_address` comes to; 0 = no bound.
+    // secret-api-ok: reads two numbers of the configuration; `Broker.config` holds hooks and limits, no credential
     pub fn perAddress(s: *const TcpServer) u32 {
         return s.max_connections_per_address orelse
             @intCast(@max(1, @min(s.broker.config.max_connections / 4, std.math.maxInt(u32))));

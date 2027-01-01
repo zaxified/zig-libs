@@ -329,6 +329,7 @@ pub const Sessions = struct {
     };
     const StoredEvent = struct { id: u64, data: []const u8 }; // data gpa-owned
 
+    // secret-api-ok: `host_names.key` is not drawn yet, and once drawn it keys the names of client addresses against chosen collisions; it guards no data and is no credential
     pub fn init(gpa: std.mem.Allocator) Sessions {
         return .{ .gpa = gpa };
     }
@@ -350,6 +351,7 @@ pub const Sessions = struct {
 
     /// How many sessions `address` has now, as `max_sessions_per_address`
     /// counts them.
+    // secret-api-ok: `host_names.key` keys the names of client addresses against chosen collisions; it guards no data and is no credential
     pub fn sessionsOf(self: *Sessions, address: std.Io.net.IpAddress) usize {
         lockSpin(&self.lock);
         defer self.lock.unlock();
@@ -800,6 +802,7 @@ pub const Listens = struct {
     /// Requests refused because the address had its share.
     refused_address: u64 = 0,
 
+    // secret-api-ok: `host_names.key` is not drawn yet, and once drawn it keys the names of client addresses against chosen collisions; it guards no data and is no credential
     pub fn init(gpa: std.mem.Allocator) Listens {
         return .{ .gpa = gpa };
     }
@@ -819,6 +822,7 @@ pub const Listens = struct {
 
     /// How many listen requests of `address` are being served now, as
     /// `max_per_address` counts them.
+    // secret-api-ok: `host_names.key` keys the names of client addresses against chosen collisions; it guards no data and is no credential
     pub fn listensOf(self: *Listens, address: std.Io.net.IpAddress) usize {
         lockSpin(&self.lock);
         defer self.lock.unlock();
