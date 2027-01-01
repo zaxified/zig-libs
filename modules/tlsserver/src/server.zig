@@ -27,8 +27,9 @@
 //!   first that the client offers);
 //! - **group** an enabled hybrid the client sent a share for
 //!   (`Config.prefer_hybrid`), else the client's first `supported_groups`
-//!   entry the server enables (`Config.server_order`: the server's first the client
-//!   supports; no `supported_groups` or no `key_share` at all is
+//!   entry the server enables, or a P-384 share of the client where that is a
+//!   256-bit curve (`Config.prefer_p384`; `Config.server_order`: the server's
+//!   first the client supports; no `supported_groups` or no `key_share` at all is
 //!   `missing_extension`, RFC 8446 §9.2); without a share for it the
 //!   server sends a HelloRetryRequest naming it (no cookie, RFC 8446
 //!   §4.1.4); a key_share entry for a group the client does not list, or
@@ -526,7 +527,8 @@ pub const Config = struct {
     /// `server_order`).
     cipher_suites: []const record.CipherSuite = &default_cipher_suites,
     /// The groups the server enables, any of `supported_groups` (the
-    /// client's order decides, unless `prefer_hybrid` or `server_order`).
+    /// client's order decides, unless `prefer_hybrid`, `prefer_p384` or
+    /// `server_order`).
     groups: []const u16 = &default_groups,
     /// Take an enabled hybrid post-quantum group (`hybrid_groups`) the
     /// client sent a share for ahead of the client's own order, so a client
@@ -535,6 +537,13 @@ pub const Config = struct {
     /// HelloRetryRequest. `false`: the client's order alone. `server_order`
     /// goes before it.
     prefer_hybrid: bool = true,
+    /// When the client's order leads to X25519 or P-256, take an enabled group
+    /// of `large_curve_groups` (P-384 in the defaults) the client sent a share
+    /// for instead: NIST deprecated the curves below 384 bits on 2026-12-30.
+    /// Never asks for a share, so it costs no HelloRetryRequest; a client with
+    /// an X25519 share alone still gets X25519. To serve no 256-bit curve at
+    /// all leave them out of `groups`. `server_order` goes before it.
+    prefer_p384: bool = true,
     /// Choose the cipher suite and the group in the order of
     /// `cipher_suites` and `groups` instead of the client's (BoringSSL
     /// `SSL_OP_CIPHER_SERVER_PREFERENCE`, which covers both; rustls
@@ -1433,6 +1442,9 @@ pub const extra_groups = [_]u16{ kex.mlkem1024_group, kex.secp521r1_group, kex.s
 /// The groups that pair a classical exchange with ML-KEM: what
 /// `Config.prefer_hybrid` looks for among the client's shares.
 pub const hybrid_groups = [_]u16{ kex.x25519_mlkem768_group, kex.secp256r1_mlkem768_group, kex.secp384r1_mlkem1024_group };
+/// The curves of 384 bits and more, without a hybrid: what
+/// `Config.prefer_p384` looks for among the client's shares.
+pub const large_curve_groups = [_]u16{ kex.secp384r1_group, kex.secp521r1_group };
 /// The RFC 7919 groups, smallest first. Not in `default_groups`.
 pub const ffdhe_groups = [_]u16{ kex.ffdhe2048_group, kex.ffdhe3072_group, kex.ffdhe4096_group, kex.ffdhe6144_group, kex.ffdhe8192_group };
 
@@ -3504,15 +3516,23 @@ pub const Server = struct {
         // Among several hybrid shares the client's first one. A share for a
         // group the client does not list is refused by `findShare`, whatever
         // is chosen here.
-        if (cfg.prefer_hybrid) if (shares) |s| {
-            var si = s;
-            while (si.next()) |e| {
-                if (std.mem.indexOfScalar(u16, &hybrid_groups, e.group) != null and
-                    std.mem.indexOfScalar(u16, cfg.groups, e.group) != null) return e.group;
-            }
-        };
+        if (cfg.prefer_hybrid) if (enabledShare(cfg, shares, &hybrid_groups)) |g| return g;
         var it = theirs;
-        while (it.next()) |g| if (std.mem.indexOfScalar(u16, cfg.groups, g) != null) return g;
+        const first = while (it.next()) |g| {
+            if (std.mem.indexOfScalar(u16, cfg.groups, g) != null) break g;
+        } else return null;
+        if (cfg.prefer_p384 and (first == kex.x25519_group or first == kex.secp256r1_group))
+            return enabledShare(cfg, shares, &large_curve_groups) orelse first;
+        return first;
+    }
+
+    /// The client's first share for an enabled group of `wanted`.
+    fn enabledShare(cfg: *const Config, shares: ?hello.KeyShareIter, wanted: []const u16) ?u16 {
+        var it = shares orelse return null;
+        while (it.next()) |e| {
+            if (std.mem.indexOfScalar(u16, wanted, e.group) != null and
+                std.mem.indexOfScalar(u16, cfg.groups, e.group) != null) return e.group;
+        }
         return null;
     }
 
@@ -5234,6 +5254,69 @@ test "prefer_hybrid: a hybrid the client sent a share for goes before the client
     }
     // A hybrid share for a group the client does not list is still refused.
     const r = try refuse(.{ .groups = &.{x25519}, .shares = &.{ .{ x25519, "" }, .{ hybrid, hybrid_share } } }, base);
+    try testing.expectEqual(error.IllegalParameter, r.err);
+}
+
+test "prefer_p384: a P-384 share goes before X25519 and P-256, and never costs a HelloRetryRequest" {
+    const x25519 = kex.x25519_group;
+    const p256 = kex.secp256r1_group;
+    const p384 = kex.secp384r1_group;
+    const p521 = kex.secp521r1_group;
+    const hybrid = kex.x25519_mlkem768_group;
+    const mlkem = kex.mlkem768_group;
+    var prng = std.Random.DefaultPrng.init(1);
+    var kps: [4]kex.KeyPair = undefined;
+    for (&kps, [_]u16{ p384, p521, hybrid, mlkem }) |*kp, g| try kex.generate(g, prng.random(), kp);
+    const s384 = .{ p384, kps[0].public[0..kps[0].public_len] };
+    const s521 = .{ p521, kps[1].public[0..kps[1].public_len] };
+    const s_hybrid = .{ hybrid, kps[2].public[0..kps[2].public_len] };
+    const s_mlkem = .{ mlkem, kps[3].public[0..kps[3].public_len] };
+
+    const Case = struct { cfg: Config, h: Hello, group: u16, hrr: bool = false };
+    const base: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
+    var off = base;
+    off.prefer_p384 = false;
+    var without = base;
+    without.groups = &.{ x25519, p256 };
+    var ordered = base;
+    ordered.groups = &.{ x25519, p384 };
+    ordered.server_order = true;
+    var every = base;
+    every.groups = &supported_groups;
+    var classical = base;
+    classical.prefer_hybrid = false;
+    const both: Hello = .{ .groups = &.{ x25519, p256, p384 }, .shares = &.{ .{ x25519, "" }, s384 } };
+    for ([_]Case{
+        .{ .cfg = base, .h = both, .group = p384 },
+        .{ .cfg = base, .h = .{ .groups = &.{ p256, p384 }, .shares = &.{ .{ p256, "" }, s384 } }, .group = p384 },
+        .{ .cfg = off, .h = both, .group = x25519 },
+        // Not enabled by the server; the server's own order goes first.
+        .{ .cfg = without, .h = both, .group = x25519 },
+        .{ .cfg = ordered, .h = both, .group = x25519 },
+        // Listed without a share: not asked for.
+        .{ .cfg = base, .h = .{ .groups = &.{ x25519, p384 } }, .group = x25519 },
+        // The client's first group has no share, P-384 has one.
+        .{ .cfg = base, .h = .{ .groups = &.{ x25519, p384 }, .shares = &.{s384} }, .group = p384 },
+        .{ .cfg = off, .h = .{ .groups = &.{ x25519, p384 }, .shares = &.{s384} }, .group = x25519, .hrr = true },
+        // P-521 counts when the server enables it, which the defaults do not.
+        .{ .cfg = every, .h = .{ .groups = &.{ x25519, p521 }, .shares = &.{ .{ x25519, "" }, s521 } }, .group = p521 },
+        .{ .cfg = base, .h = .{ .groups = &.{ x25519, p521 }, .shares = &.{ .{ x25519, "" }, s521 } }, .group = x25519 },
+        // Ahead of 256-bit curves only: not of a hybrid, nor of ML-KEM alone.
+        .{ .cfg = base, .h = .{ .groups = &.{ x25519, p384, hybrid }, .shares = &.{ s384, s_hybrid } }, .group = hybrid },
+        .{ .cfg = classical, .h = .{ .groups = &.{ hybrid, p384 }, .shares = &.{ s384, s_hybrid } }, .group = hybrid },
+        .{ .cfg = every, .h = .{ .groups = &.{ mlkem, p384 }, .shares = &.{ s384, s_mlkem } }, .group = mlkem },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+        var out: [32 * 1024]u8 = undefined;
+        var s: Server = undefined;
+        try accept(&s, &c.cfg, &joiner, &out, c.h);
+        defer s.deinit();
+        try testing.expectEqual(c.group, s.group);
+        try testing.expectEqual(c.hrr, s.usedHelloRetryRequest());
+    }
+    // A P-384 share for a group the client does not list is still refused.
+    const r = try refuse(.{ .groups = &.{x25519}, .shares = &.{ .{ x25519, "" }, s384 } }, base);
     try testing.expectEqual(error.IllegalParameter, r.err);
 }
 

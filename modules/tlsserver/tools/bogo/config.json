@@ -93,6 +93,7 @@
     "Resume-Server-NoTickets-TLS12-TLS1-TLS": "TLS 1.2 and older: out of scope (TLS 1.3-only server; rustls parity excludes TLS 1.2)",
     "Resume-Server-NoTickets-TLS12-TLS11-TLS": "TLS 1.2 and older: out of scope (TLS 1.3-only server; rustls parity excludes TLS 1.2)",
     "Resume-Server-NoTickets-TLS12-TLS12-TLS": "TLS 1.2 and older: out of scope (TLS 1.3-only server; rustls parity excludes TLS 1.2)",
+    "Server-JDK11-NoWorkaround-9": "the runner replaces only the first ClientHello by a recorded one and answers the HelloRetryRequest with its own: RFC 8446 §4.1.2 wants the second equal to the first, and the server checks it since 2026-11-21",
     "Resume-Server-OmitAllPSKsOnSecondClientHello": "rustls behaviour, kept: RFC 8446 §4.1.2 lets the second ClientHello drop PSKs (the extension with the last one), and the server then does a full handshake; BoringSSL, having decided resumption on the first ClientHello, wants missing_extension",
     "Resume-Server-TLS1-*": "TLS 1.2 and older: out of scope (TLS 1.3-only server; rustls parity excludes TLS 1.2)",
     "Resume-Server-TLS11-*": "TLS 1.2 and older: out of scope (TLS 1.3-only server; rustls parity excludes TLS 1.2)",
