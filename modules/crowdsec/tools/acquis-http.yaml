@@ -1,0 +1,11 @@
+# CrowdSec acquisition for `crowdsec.Events`: /etc/crowdsec/acquis.d/http.yaml on the daemon's machine.
+# Whoever can write here can have any address banned. The header is all that keeps others out: choose a long random value
+# (`openssl rand -hex 24`) in place of CHANGE ME, which `crowdsec.Events` refuses.
+source: http
+listen_addr: 127.0.0.1:8081
+path: /logs
+auth_type: headers
+headers:
+  X-Log-Key: CHANGE ME
+labels:
+  type: nginx
