@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **BEHAVIOURAL (security), ADDITIVE:** `Guard.middleware()` answers `403 Forbidden` to a request
+  whose client is banned (its key or a `banPrefix` range) or greylisted, before the rest of the chain runs; the
+  refusal is no strike. Before, a ban or greylist was asked only at accept, of the socket's peer: behind a proxy
+  (`middleware_key = .forwarded_ip_trusted` / `.forwarded_ip`, or a PROXY header) every connection is the
+  proxy's, so a client's strikes reached a ban that nothing enforced, and a client that connected itself kept a
+  connection it had open when it was greylisted. New: `Guard.refuses(ip) ?AdmitVerdict` (the question itself:
+  `.banned`, `.greylisted` or null; no entry made, `allow` members never refused) and `Guard.refusedRequests()`.
+  In a dry run the request is served and reported as `dry_run_reject`. **For callers:** a handler behind the
+  middleware no longer sees requests of banned or greylisted clients; `default_deny` and the connection caps are
+  not asked per request.
 - **2026-12-31** — **Fix, SECURITY:** the entry of a key with nothing to remember (no ban, no offense, no greylist, no strike left) is dropped when its last connection closes. It stayed, as the most recent idle entry, in front of every older entry that does hold something; the sweep on insert stops at the first such entry, so the leftovers were never swept, and a store full of them evicted the oldest offender: one connection from each of `max_tracked_ips` (4096) other addresses, or /64s of one IPv6 allocation, made the store forget a greylist and its offense count. `trackedCount()` is smaller by those entries; a key that holds a strike or a verdict keeps its entry over the close, as before.
 - **2026-12-28** — **NO CONSUMER-VISIBLE CHANGE:** a panic sweep of the keyed peer store: calls in any order, any options,
   allocations that fail.

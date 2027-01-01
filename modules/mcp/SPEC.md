@@ -701,6 +701,13 @@ over a socket, see `mcp-http`'s SPEC (28 checks, 0 failed, 2026-12-25). Not anch
 
 ## Backlog / deferred
 
+- **Which peers are one client** (2027-01-01, from the exposure audit of 2026-12-31). `max_subscriptions_per_peer`
+  (1024) and `max_session_subscriptions` (65536) bound one peer and all peers: 64 sessions of one client take every
+  `resources/subscribe` place. A transport knows which peers are one client (`mcp-http` counts sessions and held
+  listens by address since 2027-01-01) and this core does not. Ideal: the transport names a group for a peer when
+  it first serves it (`handleMessageAs` options, or `setPeerGroup(peer, group: u64)`), and `session_subs` has a
+  bound for a group (a quarter of the whole) next to the one for a peer; `forgetPeer` takes the peer out of its
+  group. Size: M.
 - *BOUNCED (waits-external):* **The tasks extension: wait until the reference stops calling it experimental** (owner 2026-12-26). SEP-2663 is final and typescript-sdk 2.6.0 (2026-12-17) ships it as experimental
   `ext/tasks` (a tool returns a task the client polls). Without it a long tool call here needs the request held open.
   Size M.

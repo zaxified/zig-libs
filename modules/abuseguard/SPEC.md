@@ -8,7 +8,7 @@
 
 **Ahead:** feature — the per-IP cap holds a socket from accept, so connections parked mid-header (slowloris) fill it: nginx 1.28.3 `limit_conn perip 1` counts a connection only once its whole header is read — with 20 sockets parked on an unfinished header a full request on a 21st still gets 200, while a second request during one being served gets 503 (`tools/nginx_probe/run.sh`); here the parked socket alone takes the slot and the next connection is refused at accept (test "integration: a socket with an unfinished request header holds its per-IP slot") (measured 2026-10-23)
 
-**Audit:** review 2026-12-27 · mutation 2026-12-31 (520/537, 17 eq) · src 11a824ba57c5d2a8
+**Audit:** review 2026-12-27 · mutation 2027-01-01 (540/557, 17 eq) · src 414449a13f16eb89
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — abuse counters only (keyword review, 2026-10-07) · panic 2026-10-28 (sweep of every pub entry point: no data-reachable panic; `admit` refuses at `maxInt(u32)` live connections of one key, the server hooks check their context; 2026-12-28, the keyed store: 300 seeded walks of every call, any options, instants at both ends and allocations that fail, clean)
 
@@ -45,6 +45,14 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   per-IP slot on `.closed` (cannot be maintained from `on_connect` alone). `Guard.middleware()` —
   optional `router.Middleware`, auto-strike on 4xx/429, registered first so it observes inner
   denials + the router's own 404/405.
+- **A ban is enforced where the client can be seen.** Admission sees the socket's peer, once, at accept. The
+  middleware sees the client of each request (`middleware_key`), asks `Guard.refuses` and answers 403 without
+  running the chain when the client is banned (its key or a range) or greylisted; a refusal is no strike and is
+  counted (`refusedRequests`). So a client behind a proxy is refused although every connection is the proxy's, and
+  a client greylisted while its connection is open is refused on it. `refuses` gives the answer `admit` gives
+  before its caps: `allow` members are never refused; `default_deny` and the caps are about connections and are
+  not asked per request (a `default_deny` list that holds only the proxy keeps working). In a dry run the request
+  is served and reported (`dry_run_reject`).
 - **Strikes (fail2ban shape):** `record(ip, weight)` decays as a leaky bucket (one strike per
   `strike_decay_ms` ≈ findtime; whole strikes drain, the sub-interval remainder is kept while strikes
   are left, and a balance that drained out restarts its interval at the next strike); reaching `ban_threshold` (≈ maxretry) resets the balance and
@@ -131,9 +139,11 @@ exempts from reputation, not from caps). With `middleware_key = .forwarded_ip` b
 that does not sanitise `X-Forwarded-For`, a client can claim an allowlisted address and make its
 own auto-strikes no-ops; admission (keyed on the socket peer) is unaffected. `Options.allow`
 entries are canonicalised like ban prefixes (a `::ffff:a.b.c.d/1xx` entry covers those v4 peers),
-but `::/0` is IPv6 only — list `0.0.0.0/0` for IPv4. Admission-time only — a ban/greylist affects new admissions; already-admitted connections run
-until close (pair with the server's read/write/request timeouts; the guard cannot kill a live
-connection). Known edge: if `http.Server` drops an admitted connection before serving starts
+but `::/0` is IPv6 only — list `0.0.0.0/0` for IPv4. A ban/greylist affects new admissions and, with the middleware, every later request; an already-admitted connection
+itself runs until close (pair with the server's read/write/request timeouts; the guard cannot kill a live
+connection), and without the middleware (a protocol that is not HTTP, or a router the guard is not registered in)
+nothing is asked after accept unless the caller asks `refuses`. The 403 costs a response: a banned client behind
+a proxy still reaches the server with every request, where a direct one is dropped at accept. Known edge: if `http.Server` drops an admitted connection before serving starts
 (per-connection buffer OOM), `.closed` never fires and that IP's slot leaks by one (the guard's own
 memory stays bounded regardless). Not encryption or authentication — complements but does not replace
 TLS/auth; does not inspect request bodies or protocol content.
@@ -172,7 +182,9 @@ deterministic (injected clock) except the loopback integrations and the thread r
   greylist expiry at the exact instant, rounded up), every malformed line, invalid-record and bound case,
   `StoreFull` on `restore`.
 - **Middleware:** goldens over the socket-free `http.Server.serveStream` (4xx/429 weights, the exact 400..499
-  range, zero-weight opt-out, forwarded-IP and trusted-proxy keying).
+  range, zero-weight opt-out, forwarded-IP and trusted-proxy keying; the 403 of a greylisted or banned client
+  behind a trusted proxy and on a direct client's open connection, with the proxy's other clients served, `allow`
+  members served, refusals that are no strikes, the dry run's report, and `refuses` itself).
 - **Loopback integrations:** concurrent keep-alive connections with the next one refused at accept, close then
   re-admit, manual ban/unban, greylist TTL re-admit, record-driven escalation; the router auto-strike
   middleware escalating a 404 path scanner to accept-time rejection; a socket parked on an unfinished request
@@ -191,6 +203,9 @@ deterministic (injected clock) except the loopback integrations and the thread r
   only while it has no strike, and the first strike restarts it.
 - **Delta mutation 2026-12-31** (`connClosed` removes an entry that holds nothing any more), ReleaseSafe, schemata:
   7 mutants, 7 killed, 0 open, by the suite as it was.
+- **Delta mutation 2027-01-01** (`Guard.refuses`, `refusedRequests` and the middleware's refusal of a request,
+  with its dry run), ReleaseSafe, schemata: 20 mutants, 20 killed, 0 open. One assertion was added before the run
+  (the refusal's content type).
 
 ## What is deliberately not done
 
@@ -208,12 +223,12 @@ deterministic (injected clock) except the loopback integrations and the thread r
 
 ## Backlog / deferred
 
-- **Behind a proxy a ban is recorded and never enforced** (2026-12-31, exposure audit; read from the code, not
-  run). Admission (`http`'s `on_connect`) is keyed on the socket peer, which is the proxy; the middleware records
-  strikes for the client (the PROXY header's source, or the trusted forwarded address). So the client's entry
-  reaches a greylist or a ban, and no connection is ever refused for it, because every connection comes from the
-  proxy's address. README does not say so. Wanted: a check of the client's address per request in the middleware
-  (a 403 or a closed connection) when the address is not the socket's. Size: S.
+- **What is left of "behind a proxy a ban is recorded and never enforced"** (exposure audit of 2026-12-31; the
+  refusal per request is done, 2027-01-01, see *Design & invariants*). (a) The refusal is always `403` with the
+  body `Forbidden`: no option for another status, a `Retry-After` for a greylist, or closing the connection of a
+  client that connected itself. (b) The client is told apart per request only by the middleware's key; the
+  connection caps (`max_conns_per_ip`) still count the proxy, so behind a proxy they need `per_ip_cap_exempt`
+  and there is no cap per forwarded client. Both wait for a consumer that asks. Size: S each.
 - **No store for many expiring prefixes** (2026-12-31, from the research of outside verdict feeds): prefix bans are
   capped (`max_prefix_bans`), scanned linearly and take no duration, so a feed of a hundred thousand expiring
   addresses and ranges has no place here or in `netaddr.IpSet`.
