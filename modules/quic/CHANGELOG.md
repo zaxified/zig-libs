@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NEW (a client's check of the server's chain, made elsewhere):** with
+  `tlsclient.quic.Options.chain_elsewhere` in a client connection's TLS options, `Connection.notice` gives the new
+  `Notice.chain_needed` when the server's flight is here and the path of its chain to a root is still owed.
+  `Connection.chainRequest()` gives what is to be judged, `tlsclient.quic.checkChain` judges it on any thread, and
+  `Connection.provideChain(&verdict)` (or `chainFailed()`) goes on: `connected`, or a close with the alert the check
+  in the handshake gives. Nothing of the client's last flight goes out before the verdict; the handshake timeout
+  holds meanwhile, and the TLS state stays until the answer. Also `handshake.Progress.chain_needed`,
+  `Handshake.chainRequest`, `chainOwed`, `provideChain`. Without the option nothing changes. **BREAKING only for** an
+  exhaustive `switch` over `connection.Notice` (one new member; a caller that never sets the option can leave its
+  arm empty). SPEC, "A chain that is judged elsewhere".
 - **2027-01-01** — **NEW (a share of the handshakes for one host; CHANGED default):** one host that answered every
   Retry and then said nothing (some 400 Initials a second) filled `drop_from` within the handshake timeout, and from
   then on no new client was answered, whoever it was (exposure audit of 2026-12-31). New

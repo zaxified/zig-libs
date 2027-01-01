@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (3950/4110, 160 eq) · src fc6474840122063a
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (3965/4126, 161 eq) · src 8f00dda189a1fa8c
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -792,7 +792,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
 | `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does. A `close` after `closed` was taken frees what is left |
 
-**The order of news.** `notice` gives `signature_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
+**The order of news.** `notice` gives `signature_needed`, `chain_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
 each: a newer one replaces an older one that nobody took. `event` gives `early_data_rejected`, then
 `streams_available`, then the events of the streams, then `closed`, once and last. Whoever drives the connection
 takes the notices before it runs the session: then `connected` (with the ALPN, whether a session was resumed, and whether 0-RTT was accepted) comes
@@ -807,6 +807,18 @@ nothing is awaited or the connection is over, so an answer that comes late is ha
 carries the answer across threads names the connection by `endpoint.Handle` and not by its address: the place may be
 another connection's by then, which waits for a signature of its own (`quicio` does so). Checked by `connection_unit_test`
 "a key the server holds is signed with on another thread".
+**A chain that is judged elsewhere** (2027-01-01). The same for a client, whose expensive step is the check of the
+server's chain: with `tlsclient.quic.Options.chain_elsewhere` in the connection's TLS options, `chain_needed` comes when
+the server's whole flight is here and the path of its chain to a root is still owed. `chainRequest()` gives what is to be
+judged (the chain where it lies in the handshake's buffer, and the trust), `tlsclient.quic.checkChain` judges it on any
+thread, and `provideChain(&verdict)` on the thread that drives the connection goes on: `connected` follows, or the
+connection closes with the alert the check in the handshake would have given (a verdict for another chain included).
+`chainFailed()` is the answer of a caller that could not ask anybody. Until then nothing of the client's last flight has
+gone out; the connection answers, times out by `handshake_timeout_ms`, and may be closed, and its TLS state (with the
+buffer the request points into) stays until the answer or `deinit`, also when the connection is over. A checker on
+another thread therefore copies the request (`ChainRequest.copyInto`) and names the connection by `endpoint.Handle`, as
+for a signature. A caller that never sets the option never sees the notice. Checked by `connection_unit_test` "the path
+of the server's chain is judged elsewhere, and its verdict is right, refuses, is another chain's, is none, or never comes".
 **One exception: a server that accepts 0-RTT** gives `streams_available` and the streams of the peer, which can be read
 and answered, while the handshake goes on. Then `earlyData()` is true and `alpn()` is known; `connected` with `early`
 follows, or `closed` without it. So a server makes its session at `connected` or at the first event, whichever comes
@@ -2067,6 +2079,15 @@ where a count begins, moves and ends; the tests of `endpoint_hosts_test`, `endpo
 of the two rows, which the new tests call after every step, or by the count going below zero; the others by what
 the tests expect of who comes in.
 
+**Mutation 2027-01-01, delta of a chain that is judged elsewhere (16 mutants, ReleaseSafe: 8 of `handshake.zig`, the
+notice on its way up, what is owed and the verdict's way down; 7 of `connection.zig`, the notice, the request, the
+answer of a connection that is over and the release of TLS; 1 of `connection_receive.zig`; the tests of
+`connection_unit_test` and of the handshake for each):** 15 killed, 1 equivalent, 0 open. The first run left three.
+Two were gaps in the test and are cases of it now: a verdict given to a server's connection, and a client whose
+verdict is in and whose connection ends before the handshake is confirmed, which releases its TLS state at the next
+turn. Equivalent: `Handshake.chainRequest` without its look at the handshake's own failure. A client's handshake is
+marked failed only where its TLS has failed, and that has no request then; the look was removed after the run.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -2246,9 +2267,6 @@ not change.
 
 ## Backlog / deferred
 
-- **A client's chain check made elsewhere** (2026-12-31, a design, not built): `Notice.chain_needed` with
-  `Connection.chainRequest`, `provideChain` and `chainFailed`, as `signature_needed` is for a server. It waits for the hook
-  in `tlsclient` (its SPEC, Backlog, "Chain check off the caller's thread"). Size: S.
 - **The first congestion window as an option** (2026-12-31, from the links of `quicio`'s `tools/link.zig`). It is
   the 10 datagrams of RFC 9002 §7.2 (12,000 octets), and nothing sets another. quic-go begins with 32 packets, and
   over a round trip of 300 ms its 4 MB arrived half a second before ours (5.0 to 5.3 s against 5.6 to 5.7 s), which

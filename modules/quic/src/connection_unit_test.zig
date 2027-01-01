@@ -226,6 +226,127 @@ test "conn: a key the server holds is signed with on another thread, and a signe
     try d.connect();
 }
 
+test "conn: the path of the server's chain is judged elsewhere, and its verdict is right, refuses, is another chain's, is none, or never comes" {
+    const tlsclient = @import("tlsclient");
+    const Elsewhere = struct {
+        verdict: ?tlsclient.quic.ChainVerdict = null,
+
+        fn run(x: *@This(), req: tlsclient.quic.ChainRequest) void {
+            x.verdict = tlsclient.quic.checkChain(&req);
+        }
+    };
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    for ([_]enum { right, right_then_closed, refuses, foreign, none, never }{ .right, .right_then_closed, .refuses, .foreign, .none, .never }) |answer| {
+        const d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(d);
+        try d.init(testing.allocator, .{ .client = .{ .world = w, .chain_elsewhere = true }, .server = .{ .world = w } });
+        defer d.deinit();
+        const c = d.client();
+        const s = d.server();
+        // Nobody was asked.
+        c.chainFailed();
+        try testing.expect(c.chainRequest() == null and !c.isOver());
+        _ = try d.send(0);
+        try d.deliver(1);
+        _ = try d.send(1);
+        try d.deliver(0);
+        try testing.expect(c.notice().? == .chain_needed);
+        try testing.expectEqual(null, c.notice());
+        // The server has said all it had to and waits for the client's Finished; the client believes nothing of
+        // it yet: no key of the application, no stream.
+        try d.wait(300 * ms);
+        try testing.expect(c.state == .handshaking and s.state == .handshaking);
+        try testing.expect(!c.keys.has(.read, .application) and !c.keys.has(.write, .application));
+        try testing.expectError(error.StreamLimit, c.openStream(.bidi));
+        try testing.expectEqual(null, c.notice());
+        const wanted = c.chainRequest().?;
+        try testing.expectEqual(@as(usize, 1), wanted.chain().len);
+        try testing.expectEqualSlices(u8, w.ck.chain[0], wanted.chain()[0]);
+        var right: Elsewhere = .{};
+        const t = try std.Thread.spawn(.{}, Elsewhere.run, .{ &right, wanted });
+        t.join();
+        var v = right.verdict.?;
+        try testing.expectEqual(null, v.err);
+        // A server judges no chain: a verdict given to it is nothing.
+        s.provideChain(&v);
+        s.chainFailed();
+        try testing.expect(s.state == .handshaking and s.chainRequest() == null);
+        switch (answer) {
+            .right_then_closed => {
+                // The answer is in and nothing is owed: when the connection ends before the handshake is
+                // confirmed, what TLS held goes at the next turn, as without the option.
+                c.provideChain(&v);
+                try testing.expect(c.tls != null and c.chainRequest() == null);
+                c.close(3, "");
+                _ = try d.send(0);
+                try testing.expect(c.tls == null);
+            },
+            .right => {
+                c.provideChain(&v);
+                try testing.expectEqual(null, c.chainRequest());
+                try testing.expect(c.keys.has(.write, .application));
+                try d.connect();
+                try testing.expectEqualStrings("sim", c.notice().?.connected.alpn);
+                // A second answer is none.
+                c.provideChain(&v);
+                c.chainFailed();
+                try testing.expect(!c.isOver() and c.notice().? == .handshake_confirmed);
+            },
+            .refuses => {
+                v.err = error.CertificateExpired;
+                c.provideChain(&v);
+                try testing.expectEqual(@as(?quic.TransportError, .fromAlert(45)), d.fault(0));
+                v.err = null;
+                c.provideChain(&v);
+                try testing.expectEqual(@as(?quic.TransportError, .fromAlert(45)), d.fault(0));
+            },
+            .foreign => {
+                v.of[0] ^= 1;
+                c.provideChain(&v);
+                try testing.expectEqual(@as(?quic.TransportError, .fromAlert(42)), d.fault(0));
+            },
+            .none => {
+                c.chainFailed();
+                try testing.expectEqual(@as(?quic.TransportError, .fromAlert(42)), d.fault(0));
+                c.chainFailed();
+                c.provideChain(&v);
+                try testing.expectEqual(@as(?quic.TransportError, .fromAlert(42)), d.fault(0));
+            },
+            .never => {
+                try d.wait(10_000 * ms);
+                try testing.expect(c.closed == .handshake_timeout and c.finished());
+                try testing.expectEqual(null, c.chainRequest());
+                // Somebody may still be reading the chain: it stays where it was, until the answer or `deinit`.
+                try testing.expect(c.tls != null);
+                try testing.expectEqualSlices(u8, w.ck.chain[0], wanted.chain()[0]);
+                if (d.now % 2 == 0) {
+                    c.provideChain(&v);
+                    try testing.expect(c.tls == null and c.closed == .handshake_timeout);
+                }
+            },
+        }
+        if (answer != .right and answer != .right_then_closed) {
+            // No connection: the server never saw a Finished.
+            try d.wait(300 * ms);
+            try testing.expect(c.isOver() and s.state != .connected and s.state != .confirmed);
+            while (c.notice()) |n| try testing.expect(n != .connected);
+        }
+    }
+    // Without the option the chain is judged where it arrives, and nothing is asked.
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .server = .{ .world = w } });
+    defer d.deinit();
+    _ = try d.send(0);
+    try d.deliver(1);
+    _ = try d.send(1);
+    try d.deliver(0);
+    try testing.expectEqual(null, d.client().chainRequest());
+    try d.connect();
+    while (d.client().notice()) |n| try testing.expect(n != .chain_needed);
+}
+
 test "conn: a server sends three times what it got and no more, close and timers included" {
     var b: Bench = try .init(plain, null);
     defer b.deinit();

@@ -150,6 +150,27 @@ pub const Options = struct {
     /// As `Client.Options.entropy`; octets 32..64 (TCP's session id) are not
     /// used.
     entropy: *const [Client.Options.entropy_len]u8,
+    /// The path of the server's chain to a trust anchor is judged by the
+    /// caller, on a thread of its choice, in place of inside the `feed` that
+    /// brings the Certificate: some hundreds of microseconds to milliseconds
+    /// of signature checks (ML-DSA and RSA chains most), during which a
+    /// thread that drives many connections does nothing else.
+    ///
+    /// The `feed` that brings the server's Finished then stops before it with
+    /// `Result.chain_needed`: `chainRequest` says what to judge, `checkChain`
+    /// judges it (any thread), `provideChain` takes the verdict and finishes
+    /// the handshake. Until the verdict nothing of the server is believed: no
+    /// application secret exists, and further input is refused. The leaf's
+    /// form, the host name and the CertificateVerify are checked in `feed` as
+    /// without this.
+    ///
+    /// Where it does not apply, the check is made in `feed` as without it and
+    /// `chain_needed` never comes: `ca` is `.no_verification`; a
+    /// `connection_info` is set (it wants the path while the handshake runs);
+    /// `Buffers.in` has no room to keep the chain until the Finished; a
+    /// resumption, which has no Certificate (the chain kept with the session
+    /// is checked in `initInto`, on the caller's thread, as before).
+    chain_elsewhere: bool = false,
 };
 
 /// `initInto`'s errors, and `feed`'s: `alert` and `errorCode` say what to
@@ -192,7 +213,111 @@ pub const Result = struct {
     handshake_done: bool = false,
     /// A ticket went into the session cache.
     ticket_stored: bool = false,
+    /// With `Options.chain_elsewhere`: the server's Finished is here and is
+    /// held; the handshake goes on in `provideChain`.
+    chain_needed: bool = false,
 };
+
+/// What `QuicClient.chainRequest` gives and `checkChain` judges. Everything in
+/// it is lent. The chain lies in the connection's `Buffers.in`, which the
+/// client does not write to before `provideChain`, whatever else is called
+/// (`deinit` included: the buffer is the caller's then); a checker that may
+/// outlive that buffer takes a copy (`copyInto`). The trust (`ca`, `anchors`)
+/// is the `Options`' own and is read by `checkChain`, under the bundle's lock.
+pub const ChainRequest = struct {
+    chain_buf: [verify.max_chain_len][]const u8,
+    chain_len: usize,
+    /// Never `.no_verification`.
+    ca: @FieldType(Client.Options, "ca"),
+    anchors: []const []const u8,
+    now_sec: i64,
+    /// A session cache is set: the verdict carries what it keeps of the path.
+    record: bool,
+
+    /// The server's certificates as sent, leaf first, each well-formed.
+    pub fn chain(req: *const ChainRequest) []const []const u8 {
+        return req.chain_buf[0..@min(req.chain_len, req.chain_buf.len)];
+    }
+
+    /// Octets of all certificates: what a copy of the chain takes.
+    pub fn octets(req: *const ChainRequest) usize {
+        var n: usize = 0;
+        for (req.chain()) |der| n += der.len;
+        return n;
+    }
+
+    /// The same request with its chain in `buf`, which has `octets()` at
+    /// least: its verdict is this one's.
+    pub fn copyInto(req: *const ChainRequest, buf: []u8) ChainRequest {
+        var copy = req.*;
+        var at: usize = 0;
+        for (req.chain(), 0..) |der, i| {
+            @memcpy(buf[at..][0..der.len], der);
+            copy.chain_buf[i] = buf[at..][0..der.len];
+            at += der.len;
+        }
+        return copy;
+    }
+};
+
+/// `checkChain`'s answer. A plain value: it may be copied and may outlive the
+/// request, the connection and the bundle.
+pub const ChainVerdict = struct {
+    /// Null: the chain leads to a trust anchor. Otherwise what `feed` would
+    /// have returned.
+    err: ?Error = null,
+    path: session.VerifiedPath = .{},
+    /// Which chain was judged, under which kind of trust: `provideChain`
+    /// takes a verdict only for the chain it holds, so one that went to the
+    /// wrong connection closes it and opens nothing.
+    of: [sha2.Sha256.digest_length]u8,
+};
+
+fn chainMark(req: *const ChainRequest, out: *[sha2.Sha256.digest_length]u8) void {
+    var h = sha2.Sha256.init(.{});
+    h.update("zig-libs tlsclient chain verdict");
+    h.update(&.{@as(u8, switch (req.ca) {
+        .no_verification => 0,
+        .self_signed => 1,
+        .bundle => 2,
+    })});
+    for (req.chain()) |der| {
+        var len: [8]u8 = undefined;
+        mem.writeInt(u64, &len, der.len, .big);
+        h.update(&len);
+        h.update(der);
+    }
+    h.final(out);
+}
+
+/// The verdict of a caller that could not have the chain judged (no thread,
+/// no memory for the job): the connection ends with
+/// `error.TlsCertificateNotVerified`.
+pub fn refused(req: *const ChainRequest) ChainVerdict {
+    var v: ChainVerdict = .{ .err = error.TlsCertificateNotVerified, .of = undefined };
+    chainMark(req, &v.of);
+    return v;
+}
+
+/// Judge the path of a server's chain to a trust anchor
+/// (`Options.chain_elsewhere`). Any thread, and not the connection's if that
+/// is the point; it reads the request and the trust bundle (under the
+/// bundle's lock, shared) and no secret. Stack: some 400 KiB, as the `feed`
+/// of a Certificate needs without `chain_elsewhere`.
+pub fn checkChain(req: *const ChainRequest) ChainVerdict {
+    var v: ChainVerdict = .{ .of = undefined };
+    chainMark(req, &v.of);
+    // An answer to a request that should not exist opens nothing.
+    if (req.ca == .no_verification or req.chain_len == 0 or req.chain_len > req.chain_buf.len) {
+        v.err = error.TlsCertificateNotVerified;
+        return v;
+    }
+    shared.checkServerPath(&v.path, req.chain(), req.ca, req.anchors, req.now_sec, null, req.record) catch |e| {
+        v.err = e;
+        v.path = .{};
+    };
+    return v;
+}
 
 /// The session 0-RTT data goes out under (`earlyOffer`).
 pub const EarlyOffer = struct {
@@ -247,6 +372,8 @@ const State = enum {
     certificate,
     certificate_verify,
     finished,
+    /// The Finished is held; `provideChain` goes on (`Options.chain_elsewhere`).
+    chain,
     connected,
 };
 
@@ -267,6 +394,12 @@ pub const QuicClient = struct {
     kept: usize,
     msg_len: usize,
     params_len: ?usize,
+    /// `Options.chain_elsewhere`; the path of this connection's chain is still
+    /// owed (set at the Certificate, cleared by a verdict that trusts it); and
+    /// the length of the Finished held at `in[kept..]` while `state` is `.chain`.
+    chain_elsewhere: bool,
+    chain_owed: bool,
+    held: usize,
 
     // Output: `out[out_start..out_end]` is still to be sent.
     out_level: Level,
@@ -411,6 +544,9 @@ pub const QuicClient = struct {
         c.kept = 0;
         c.msg_len = 0;
         c.params_len = null;
+        c.chain_elsewhere = o.chain_elsewhere;
+        c.chain_owed = false;
+        c.held = 0;
         c.out_level = .initial;
         c.out_start = 0;
         c.out_end = 0;
@@ -646,10 +782,61 @@ pub const QuicClient = struct {
         return r;
     }
 
+    /// What to judge after `Result.chain_needed`, until `provideChain`; null
+    /// at every other time. The time is the client's own (`setTime`).
+    pub fn chainRequest(c: *const QuicClient) ?ChainRequest {
+        if (c.failed != null or c.state != .chain) return null;
+        return .{
+            .chain_buf = c.server_cert.chain,
+            .chain_len = c.server_cert.chain_len,
+            .ca = c.opts.ca,
+            .anchors = c.opts.anchors,
+            .now_sec = c.opts.realtime_now.toSeconds(),
+            .record = c.opts.session_cache != null,
+        };
+    }
+
+    /// The verdict on what `chainRequest` gave (`checkChain`): the handshake
+    /// goes on from the held Finished, and the `Result` is what that `feed`
+    /// would have brought, `handshake_done` with the last output. A verdict
+    /// that refuses, or one for another chain, ends the connection with its
+    /// error, as an error from `feed` does. At any other time than after
+    /// `chain_needed` nothing happens.
+    ///
+    /// A caller that cannot get a verdict (its checker is gone, no memory for
+    /// the job) gives one with `err` set: `refused(request)`.
+    pub fn provideChain(c: *QuicClient, verdict: *const ChainVerdict) Error!Result {
+        if (c.failed) |e| return e;
+        var r: Result = .{};
+        if (c.state != .chain) return r;
+        c.takeVerdict(verdict, &r) catch |e| {
+            c.fail(e);
+            return e;
+        };
+        return r;
+    }
+
+    fn takeVerdict(c: *QuicClient, verdict: *const ChainVerdict, r: *Result) Error!void {
+        const req = c.chainRequest().?;
+        var of: [sha2.Sha256.digest_length]u8 = undefined;
+        chainMark(&req, &of);
+        // No secret on either side: what was judged is what the server sent.
+        if (!mem.eql(u8, &of, &verdict.of)) return error.TlsCertificateNotVerified;
+        if (verdict.err) |e| return e;
+        if (req.record) c.server_cert.path = verdict.path;
+        c.chain_owed = false;
+        c.state = .finished;
+        const n = c.held;
+        c.held = 0;
+        try c.message(c.buffers.in[c.kept..][0..n], r);
+    }
+
     fn feedInner(c: *QuicClient, level: Level, data: []const u8, r: *Result) Error!void {
         var rest = data;
         while (rest.len != 0) {
             if (level != c.read_level) return if (@backingInt(level) < @backingInt(c.read_level) and level != .early) error.QuicDataAfterKeyChange else error.TlsUnexpectedMessage;
+            // The Finished was the last message of its level, held or not.
+            if (c.state == .chain) return error.QuicDataAfterKeyChange;
             if (c.state == .server_hello and c.out_start != c.out_end) return error.TlsUnexpectedMessage;
             const room = c.buffers.in[c.kept..];
             if (c.msg_len == 0) try c.expected(@fromBackingInt(rest[0]));
@@ -681,6 +868,8 @@ pub const QuicClient = struct {
             .certificate => t == .certificate,
             .certificate_verify => t == .certificate_verify,
             .finished => t == .finished,
+            // `feedInner` has refused the input before it asks.
+            .chain => false,
             // KeyUpdate (RFC 9001 §6) is as unexpected as any other.
             .connected => t == .new_session_ticket,
         };
@@ -705,9 +894,18 @@ pub const QuicClient = struct {
                 try c.onCertificateRequest(msg),
             .certificate_verify => try c.onCertificateVerify(msg),
             .finished => {
+                if (c.chain_owed) {
+                    // Nothing of it is read before the verdict: it stays where
+                    // it was put together, behind the chain.
+                    c.held = msg.len;
+                    c.state = .chain;
+                    r.chain_needed = true;
+                    return;
+                }
                 try burn.run(burn.quic_finished_burn, Error!void, onFinished, .{ c, msg });
                 r.handshake_done = true;
             },
+            .chain => unreachable, // `feedInner` refuses input in this state
             .connected => r.ticket_stored = try c.onTicket(msg[4..]),
         }
     }
@@ -1041,13 +1239,19 @@ pub const QuicClient = struct {
         c.transcript.update(msg);
         var d: tls.Decoder = .fromTheirSlice(msg[4..]);
         const host = if (c.ech_rejected) c.ech_picked.?.public_name else c.explicitHost();
-        _ = try shared.acceptServerCertificate(&c.server_cert, &c.opts, .tls_1_3, &d, host, c.ech_rejected, c.opts.realtime_now.toSeconds());
+        // The chain's octets can stay in front of the next messages if a
+        // CertificateVerify fits after them (a Finished is shorter).
+        const room = c.buffers.in.len - c.kept - msg.len >= verify_room;
+        // The path elsewhere: only with a chain that stays until the verdict,
+        // and without a session view, which wants the path now.
+        const later = c.chain_elsewhere and c.opts.ca != .no_verification and c.opts.connection_info == null and room;
+        _ = try shared.acceptServerCertificate(&c.server_cert, &c.opts, .tls_1_3, &d, host, c.ech_rejected, c.opts.realtime_now.toSeconds(), if (later) .later else .here);
         if (!d.eof()) return error.TlsDecodeError;
-        // The chain goes into the session cache at Finished: its octets stay
-        // in front of the next messages, if a CertificateVerify fits after
-        // them. If not, this connection makes no session.
-        const keep = c.opts.session_cache != null and c.buffers.in.len - c.kept - msg.len >= verify_room;
+        // The chain goes into the session cache at Finished. Without room for
+        // it this connection makes no session.
+        const keep = later or (c.opts.session_cache != null and room);
         if (keep) c.kept += msg.len else c.server_cert.chain_len = 0;
+        c.chain_owed = later;
         c.state = .certificate_verify;
     }
 

@@ -1042,8 +1042,10 @@ const ServerCertificate = struct {
 /// OCSP response and SCTs. `hsd`: the message body. `ech_rejected`:
 /// `cert_host` is the ECH public name, checked whatever `options.host` says.
 /// Returns the certificate_list. The one place a server's chain is accepted,
-/// for every transport.
-fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, version: tls.ProtocolVersion, hsd: *tls.Decoder, cert_host: []const u8, ech_rejected: bool, now_sec: i64) InitError!tls.Decoder {
+/// for every transport. With `path` `.later` everything but the path to a
+/// trust anchor is judged here (`checkServerPath`, which the caller owes
+/// before it believes the server); `options.connection_info` must be null then.
+fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, version: tls.ProtocolVersion, hsd: *tls.Decoder, cert_host: []const u8, ech_rejected: bool, now_sec: i64, path: PathCheck) InitError!tls.Decoder {
     const info = options.connection_info;
     switch (version) {
         .tls_1_3 => {
@@ -1060,9 +1062,6 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
     const peer_chain = &out.chain;
     var peer_chain_len: usize = 0;
     var cert_index: usize = 0;
-    // The leaf as std parses it; null when std cannot (a certificate whose
-    // own signature is RSASSA-PSS), whose key and expiry come from x509.
-    var prev_cert: ?Certificate.Parsed = null;
     var leaf_expiry: u64 = 0;
     var certs_decoder = certs;
     while (!certs_decoder.eof()) {
@@ -1098,6 +1097,9 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
                 error.CertificateHasUnrecognizedObjectId => null,
                 else => return e,
             };
+            // (`parsed` is null when std cannot read the leaf, a certificate
+            // whose own signature is RSASSA-PSS: key and expiry come from
+            // x509 then.)
             // Verify the host on the first certificate.
             // zig-libs tlsclient: Go's rules via `x509.hostname`
             // (RFC 9525): SAN only -- no commonName fallback,
@@ -1132,7 +1134,6 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
                 try out.public_key.init(algo, spki.key_bits);
                 leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
             }
-            prev_cert = parsed;
         }
         cert_index += 1;
     }
@@ -1147,26 +1148,49 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
         ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
         ci.peer_certificates_len += 1;
     };
-    switch (options.ca) {
+    switch (path) {
+        .here => try checkServerPath(&out.path, peer_chain[0..peer_chain_len], options.ca, options.anchors, now_sec, info, options.session_cache != null),
+        // The session view would want the path now: the caller's rule, and
+        // closed if it is broken.
+        .later => if (info != null) return error.TlsCertificateNotVerified,
+    }
+    return certs;
+}
+
+/// zig-libs tlsclient: where the path of a server's chain to a trust anchor is
+/// judged (`acceptServerCertificate`).
+const PathCheck = enum { here, later };
+
+/// zig-libs tlsclient: the path of `sent` (the server's certificates, leaf
+/// first, each through `verify.checkWellFormed`) to what `ca` trusts, at
+/// `now_sec`. The expensive half of accepting a server's chain, and the one
+/// that needs nothing of the connection: `acceptServerCertificate` calls it
+/// where it stands, `quic.checkChain` on whatever thread its caller chose.
+/// `record`: leave in `out` what a session cache keeps of the path. `info`:
+/// the session view takes the path.
+fn checkServerPath(out: *session.VerifiedPath, sent: []const []const u8, ca: @FieldType(Options, "ca"), anchors: []const []const u8, now_sec: i64, info: ?*ConnectionInfo, record: bool) InitError!void {
+    switch (ca) {
         .no_verification => {},
         .self_signed => {
             // The leaf against its own key. A certificate
             // std cannot read is checked by x509 when it
             // is ML-DSA, and refused otherwise (RSASSA-PSS).
-            try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
-            if (options.session_cache != null) out.path = verify.recordSelfSigned(peer_chain[0]);
+            const parsed: ?Certificate.Parsed = (Certificate{ .buffer = sent[0], .index = 0 }).parse() catch |e| switch (e) {
+                error.CertificateHasUnrecognizedObjectId => null,
+                else => return e,
+            };
+            try verify.verifySelfSigned(sent[0], parsed, now_sec);
+            if (record) out.* = verify.recordSelfSigned(sent[0]);
         },
-        .bundle => |ca| {
-            try ca.lock.lockShared(ca.io);
-            defer ca.lock.unlockShared(ca.io);
-            const sent = peer_chain[0..peer_chain_len];
+        .bundle => |b| {
+            try b.lock.lockShared(b.io);
+            defer b.lock.unlockShared(b.io);
             var path_buf: [verify.max_path_len][]const u8 = undefined;
-            const path = try verify.verifyPathWith(sent, ca.bundle, options.anchors, now_sec, if (info != null or options.session_cache != null) &path_buf else null);
+            const path = try verify.verifyPathWith(sent, b.bundle, anchors, now_sec, if (info != null or record) &path_buf else null);
             if (info) |ci| try ci.keepPath(path, sent);
-            if (options.session_cache != null) out.path = verify.recordPath(sent, path);
+            if (record) out.* = verify.recordPath(sent, path);
         },
     }
-    return certs;
 }
 
 /// zig-libs tlsclient: TLS 1.2 resumption -- as Go does, a handshake that
@@ -2181,7 +2205,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             inline else => |*p| p.transcript_hash.update(wrapped_handshake),
                         }
 
-                        const certs = try acceptServerCertificate(&server_cert, &options, tls_version, &hsd, cert_host, ech_rejected, now_sec);
+                        const certs = try acceptServerCertificate(&server_cert, &options, tls_version, &hsd, cert_host, ech_rejected, now_sec, .here);
                         handshake_state = .trust_chain_established;
 
                         // zig-libs tlsclient: a server that will issue a TLS 1.2
@@ -2953,6 +2977,7 @@ pub const internal = struct {
     pub const ServerCertificate = Client.ServerCertificate;
     pub const ResumeOffer = Client.ResumeOffer;
     pub const acceptServerCertificate = Client.acceptServerCertificate;
+    pub const checkServerPath = Client.checkServerPath;
     pub const readCertRequest = Client.readCertRequest;
     pub const clientAuthMessages = Client.clientAuthMessages;
     pub const resetInfo = ConnectionInfo.reset;

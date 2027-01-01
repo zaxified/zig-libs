@@ -215,6 +215,8 @@ pub const Engine = struct {
                 .client_auth_select = o.tls.client_auth_select,
                 .session_cache = setup.sessions,
                 .early_data = o.tls.early_data,
+                // The group's threads answer it (`listen`), and the worker itself where they cannot.
+                .chain_elsewhere = o.tls.chain_threads != 0,
                 // The driver fills them in.
                 .realtime_now = undefined,
                 .entropy = undefined,
@@ -267,6 +269,9 @@ pub const Engine = struct {
             .close_code = code.no_error,
             // An address where nobody is says so, and the next one need not wait for `attempt_delay_ms`.
             .icmp = true,
+            // `tls.chain_threads`. A connection has one chain out at the most, so the bound sends none back to
+            // the worker. What these threads read (the trust, `tls.anchors`) lives longer than the group.
+            .signers = .{ .threads = o.tls.chain_threads, .waiting = @max(1, o.connections.max) },
         });
     }
 
@@ -428,6 +433,7 @@ pub const Engine = struct {
             t.octets_sent += w.octets_sent;
             t.octets_received += w.octets_received;
             t.kernel_drops += w.kernel_drops;
+            s.chains_elsewhere += w.chains;
         }
         return s;
     }

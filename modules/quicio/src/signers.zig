@@ -2,7 +2,9 @@
 
 //! Threads that compute the signature of a handshake, so that the worker whose connection it is goes on with
 //! its other connections meanwhile. No sockets and no connections here: a job comes in with a key, a scheme
-//! and what to sign, and goes back to whoever gave it through `Job.done`, on the signer's thread.
+//! and what to sign, and goes back to whoever gave it through `Job.done`, on the signer's thread. The other
+//! kind of job is the other side's half of the same wait: the chain of a server's certificates, which a
+//! client's handshake has judged here (`tlsclient.quic.checkChain`).
 //!
 //! A worker never waits here: `submit` is a push on a list without a lock, and a wake if a signer sleeps. The
 //! signers take from that list one after the other, under a lock that only they share, so the jobs are signed
@@ -18,6 +20,7 @@ const linux = std.os.linux;
 const Value = std.atomic.Value;
 const Allocator = std.mem.Allocator;
 const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
 const signal_mod = @import("signal.zig");
 const certverify = tlsserver.certverify;
 
@@ -31,28 +34,49 @@ pub const Options = struct {
     waiting: u32 = 1024,
 };
 
-/// One signature. The memory is the giver's, also `message` and `out`, and nobody else's while it is here.
+/// One piece of work: a signature, or a verdict on a chain. The memory is the giver's, also what `what` points
+/// to, and nobody else's while it is here.
 pub const Job = struct {
     /// The list's.
     next: ?*Job = null,
-    /// On a signer's thread, once `result` says how it ended, or on that of `stop` for one nobody signed.
+    /// On a signer's thread, once `result` says how it ended, or on that of `stop` for one nobody took.
     /// From this call on the job is the giver's again.
     done: *const fn (*Job) void,
-    /// A `certverify.SignatureScheme`.
-    scheme: u16,
-    /// Borrowed, as `tlsserver.CertifiedKey.key` is.
-    key: certverify.SecretKey,
-    message: []const u8,
-    /// Room for the signature: `certverify.maxSignatureLen` of the scheme.
-    out: []u8,
-    /// In `out`.
-    signature: []const u8 = &.{},
-    result: Result = .unsigned,
+    what: What,
+    result: Result = .untaken,
+
+    pub const What = union(enum) {
+        /// A server's CertificateVerify.
+        signature: Signature,
+        /// The path of a server's certificate chain to what a client trusts.
+        chain: Chain,
+    };
+
+    pub const Signature = struct {
+        /// A `certverify.SignatureScheme`.
+        scheme: u16,
+        /// Borrowed, as `tlsserver.CertifiedKey.key` is.
+        key: certverify.SecretKey,
+        message: []const u8,
+        /// Room for the signature: `certverify.maxSignatureLen` of the scheme.
+        out: []u8,
+        /// In `out`.
+        made: []const u8 = &.{},
+    };
+
+    pub const Chain = struct {
+        /// The chain in it is the giver's. The trust in it is read where the connection's TLS options keep it,
+        /// under the bundle's lock.
+        request: tlsclient.quic.ChainRequest,
+        /// Whatever it says, the result is `.done`.
+        verdict: tlsclient.quic.ChainVerdict = undefined,
+    };
 
     pub const Result = enum {
         /// The pool stopped before a signer took it.
-        unsigned,
-        signed,
+        untaken,
+        /// The signature, or the verdict, is there.
+        done,
         /// The key cannot sign this.
         refused,
     };
@@ -160,7 +184,7 @@ pub const Pool = struct {
         while (next) |job| {
             next = job.next;
             job.next = null;
-            job.result = .unsigned;
+            job.result = .untaken;
             job.done(job);
         }
     }
@@ -180,7 +204,7 @@ pub const Pool = struct {
         const p = s.pool;
         while (p.take()) |job| {
             if (builtin.is_test) if (p.hold) |f| f(job);
-            sign(job, s.random.random());
+            work(job, s.random.random());
             job.done(job);
         }
     }
@@ -209,13 +233,15 @@ pub const Pool = struct {
         return job;
     }
 
-    fn sign(job: *Job, random: std.Random) void {
-        const made = certverify.signContent(@fromBackingInt(job.scheme), job.key, job.message, random, job.out) catch {
-            job.result = .refused;
-            return;
-        };
-        job.signature = made;
-        job.result = .signed;
+    fn work(job: *Job, random: std.Random) void {
+        switch (job.what) {
+            .signature => |*x| x.made = certverify.signContent(@fromBackingInt(x.scheme), x.key, x.message, random, x.out) catch {
+                job.result = .refused;
+                return;
+            },
+            .chain => |*x| x.verdict = tlsclient.quic.checkChain(&x.request),
+        }
+        job.result = .done;
     }
 };
 

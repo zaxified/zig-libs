@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NEW** (`Options.signers`, a client's side): the signers judge the chain of a server's
+  certificate for a client connection whose TLS options say `tlsclient.quic.Options.chain_elsewhere`. The worker
+  answers `quic`'s `Notice.chain_needed` itself and the App is never told: with signers, a place among the worker's
+  `waiting` jobs and memory it hands a copy of the chain to them and goes on, and the verdict comes back as a task
+  for the connection with the same handle; otherwise it checks the chain itself, as without the option. No
+  handshake is refused for it. **`Stats.chains`** (judged by a signer), **`chains_late`** (the connection had ended)
+  and **`chains_here`** (judged by the worker); `Stats.signatures_out` counts signatures and chains that are out,
+  and `waiting` bounds both together. The trust of such options (the bundle, `anchors`) is read by a signer and
+  lives until `Group.deinit`. A group whose connections never set the option is unchanged. SPEC, "Signatures on
+  other threads", "A client's chain".
 - **2026-12-31** — **FIXED** (in `Options.signers`, before any release had it): a signer with nothing to do sleeps.
   Its wait gave the kernel no time limit of its own (`futex_3arg` with `WAIT` leaves the fourth argument to whatever
   the register held), so after its first signature a signer could return from the wait at once, again and again, and

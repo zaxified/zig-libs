@@ -155,7 +155,7 @@ c.receive(now, .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = d
 // then always the same four:
 while (c.transmit(now, &buf, 16)) |t| send(t.remote, buf[0..t.len], t.segment_size, t.ecn); // GSO: one size, last shorter
 const deadline = c.nextTimeout(); // call `handleTimeout` then
-while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed, migrated, probed
+while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, chain_needed, new_token, path_changed, migrated, probed
 while (c.event()) |e| ...         // streams, then `closed`, the last one
 ```
 

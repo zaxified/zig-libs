@@ -283,7 +283,7 @@ pub const Worker = struct {
                 w.host.token_len = x.len;
             },
             .handshake_confirmed, .path_changed, .datagram_room, .migrated, .probed => {},
-            .signature_needed => return error.Unexpected,
+            .signature_needed, .chain_needed => return error.Unexpected,
         };
         while (c.event()) |x| switch (x) {
             .early_data_rejected => for (&a.streams) |*s| {

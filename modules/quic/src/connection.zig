@@ -18,6 +18,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const quic_crypto = @import("quic-crypto");
 const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
 const types = @import("types.zig");
 const packet = @import("packet.zig");
 const congestion = @import("congestion.zig");
@@ -327,6 +328,9 @@ pub const Notice = union(enum) {
     handshake_confirmed,
     /// Server: the certificate key is elsewhere; see `signatureRequest`.
     signature_needed,
+    /// Client whose TLS options say `chain_elsewhere`: the server's whole flight is here and the path of its
+    /// certificate chain waits for a verdict; see `chainRequest`. Nothing of the server is believed until then.
+    chain_needed,
     /// Client: for `Options.token` of a later connection to this server. Valid until the next
     /// `receive`.
     new_token: []const u8,
@@ -626,7 +630,7 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, probed: bool = false } = .{},
+    notices: packed struct(u16) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, probed: bool = false, chain: bool = false, _: u7 = 0 } = .{},
     /// DATAGRAM payloads that wait to be sent and to be taken.
     datagram_out: datagram.Queue = .{},
     datagram_in: datagram.Queue = .{},
@@ -934,11 +938,12 @@ pub const Connection = struct {
 
     /// The connection is over, and what its handshake would still need is not wanted for the three probe timeouts that it stays: of a
     /// server with a small certificate 17 KB. Not in the calls that end it, for TLS may be on the stack there. While somebody may
-    /// still read what he is to sign (`signatureRequest`) it stays, until `deinit`.
+    /// still read what he is to sign (`signatureRequest`) or the chain he is to judge (`chainRequest`) it stays, until
+    /// `deinit`.
     pub fn tlsOver(c: *Connection) void {
         c.dropTickets();
         const t = c.tls orelse return;
-        if (t.signatureRequest() == null) c.releaseTls();
+        if (t.signatureRequest() == null and !t.chainOwed()) c.releaseTls();
     }
 
     /// Copies what is asked for after the TLS object has gone.
@@ -1261,6 +1266,10 @@ pub const Connection = struct {
             c.notices.signature = false;
             return .signature_needed;
         }
+        if (c.notices.chain) {
+            c.notices.chain = false;
+            return .chain_needed;
+        }
         if (c.notices.connected) {
             c.notices.connected = false;
             return .{ .connected = .{ .alpn = c.alpn(), .resumed = c.facts.resumed, .early = c.early == .accepted } };
@@ -1557,6 +1566,40 @@ pub const Connection = struct {
     pub fn signatureFailed(c: *Connection) void {
         if (c.isOver() or c.signatureRequest() == null) return;
         c.fail(.fromAlert(80), null);
+    }
+
+    /// What to judge after `Notice.chain_needed`: give it to `tlsclient.quic.checkChain`, on whatever thread, and
+    /// the verdict to `provideChain`, on the connection's. Null when nothing waits. The chain in it is this
+    /// connection's memory and stays as it is until `provideChain` or `deinit`, whichever is first, also when the
+    /// connection has ended meanwhile; a checker that may run after `deinit` takes a copy (`ChainRequest.copyInto`).
+    /// The trust in it is what the TLS options lent.
+    pub fn chainRequest(c: *const Connection) ?tlsclient.quic.ChainRequest {
+        if (c.isOver()) return null;
+        return if (c.tls) |t| t.chainRequest() else null;
+    }
+
+    /// The verdict on `chainRequest`: the handshake goes on (`Notice.connected` follows, and the client's last
+    /// flight with the next `transmit`), or ends with the alert of a chain that is not trusted. One for another
+    /// chain ends it too. Nothing was asked for, or the connection is over: nothing happens.
+    ///
+    /// Whoever cannot get a verdict gives `tlsclient.quic.refused(&request)`.
+    pub fn provideChain(c: *Connection, verdict: *const tlsclient.quic.ChainVerdict) void {
+        const t = c.tls orelse return;
+        if (c.isOver()) {
+            // Nobody reads the chain any more.
+            if (t.chainOwed()) c.releaseTls();
+            return;
+        }
+        const sink: inbound.Sink = .{ .c = c };
+        const p = t.provideChain(verdict, &sink) catch return c.fail(.internal_error, null);
+        inbound.progress(c, p);
+    }
+
+    /// Whoever was to judge the chain cannot: the handshake ends with the alert bad_certificate, as after a verdict
+    /// that refuses. Nothing was asked for, or the connection is over: nothing happens.
+    pub fn chainFailed(c: *Connection) void {
+        const req = c.chainRequest() orelse return;
+        c.provideChain(&tlsclient.quic.refused(&req));
     }
 
     // ── for the endpoint ────────────────────────────────────────────────────

@@ -84,6 +84,13 @@ pub const Options = struct {
         /// Requests of a safe method without a body may go before the handshake is done, to a server that was visited
         /// before. **Whoever records them can send them again** (RFC 8470), so it is off unless asked for.
         early_data: bool = false,
+        /// Threads that check the chain of a server's certificate (its path to a root, with every signature on
+        /// it) in place of the workers, 0 to 256: a worker goes on with its other connections meanwhile, and the
+        /// handshake goes on when the verdict is back. For a client that opens many connections to many servers
+        /// (a crawler, a proxy): such a check costs a worker as much as hundreds of packets. 0: the worker that
+        /// has the connection checks, in the handshake. What is judged, and how, is the same either way, and a
+        /// connection that comes back with a ticket has no chain to check. `Stats.chains_elsewhere` counts.
+        chain_threads: u16 = 0,
     };
 
     pub const Trust = union(enum) {
@@ -244,6 +251,9 @@ pub const Stats = struct {
     /// returned with a connection moved or retired (a call that failed in one worker is not among them).
     network_checks: u64 = 0,
     network_moves: u64 = 0,
+    /// With `tls.chain_threads`: chains of servers that one of those threads judged, trusted or not, for a
+    /// connection that was still there to hear it.
+    chains_elsewhere: u64 = 0,
     transport: Traffic = .{},
 };
 
@@ -359,7 +369,7 @@ pub const Client = struct {
         if (o.datagrams) |d| if (d.queue == 0) return error.InvalidOptions;
         const n = &o.connections;
         if (o.workers == 0 or o.workers > 256 or o.buffer == 0 or n.max == 0 or n.max_stream_window == 0 or
-            n.max_connection_window == 0 or n.attempt_delay_ms < 10) return error.InvalidOptions;
+            n.max_connection_window == 0 or n.attempt_delay_ms < 10 or o.tls.chain_threads > 256) return error.InvalidOptions;
         if (o.mode == .discover) {
             const tcp = &o.mode.discover.options;
             if (tcp.round_tripper != null or tcp.cookie_jar != null) return error.InvalidOptions;
