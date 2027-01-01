@@ -14,6 +14,14 @@ semantic version.
 
 ## Unreleased
 
+- **2027-01-01** — The example apps travel in the package without their `build.zig.zon` (every
+  other entry of each app is listed in `.paths` by name). An app's manifest holds the hash of this
+  package, written by the commit under a release tag; while the manifests were inside the package
+  (since 2026-12-29) no value written there could be the hash of the package that held it, and the
+  release of 2027-01-01 was withdrawn on the downloader's path with "hash mismatch". The commit
+  that moves the pins now takes the hash from the tree as it leaves it (the apps' READMEs name the
+  tag and are in the package), hashes its own export again and refuses a difference before
+  anything is tagged; `zig build check-package` keeps the manifests out and the rest in.
 - **2026-12-23** — New module `quic` (the wire codecs of QUIC); "HTTP/3 transport" is no longer a
   non-goal: the transport is built here.
 

@@ -1735,7 +1735,7 @@ pub fn build(b: *std.Build) void {
     // `zig build check-package` — see `checkPackagePaths`.
     {
         const st = gateRun(b, "check-package", &.{});
-        b.step("check-package", "Verify build.zig.zon's .paths ships LICENSE and NOTICE").dependOn(st);
+        b.step("check-package", "Verify build.zig.zon's .paths ships LICENSE, NOTICE and the example apps without their manifests").dependOn(st);
     }
 
     // `zig build check-scripts-doc` — see `checkScriptsDoc`.

@@ -143,6 +143,7 @@ const Rig = struct {
         try h.begin(&r.server, gpa, o);
         errdefer r.server.deinit();
         try r.client.init(o.address);
+        r.client.watch(&r.server);
     }
 
     fn deinit(r: *Rig) void {
@@ -1733,6 +1734,53 @@ test "server: with a token file the first use of a token of before a restart pro
     try testing.expectError(error.InvalidOptions, h.begin(&s, testing.allocator, options));
     var buf: [32]u8 = undefined;
     try testing.expectEqualStrings("not a table", try tmp.dir.readFile(testing.io, "notes", &buf));
+}
+
+test "harness: a visit that stands still says how its connection, the client's worker and the server stand, and does not wait for a lock that is held" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v = r.visit(&calls);
+    v.stay = true;
+    defer v.deinit();
+    var text: [4096]u8 = undefined;
+
+    // Before it was sent: no turn, and nothing that is not there is read.
+    var before: std.Io.Writer = .fixed(&text);
+    try r.client.report(&v, &before);
+    try testing.expect(std.mem.find(u8, before.buffered(), "stuck: visit waiting, its link none, closed no, 0 octets of streams out, frozen false, calls: open\n") != null);
+    try testing.expect(std.mem.find(u8, before.buffered(), "stuck: its connection had no turn\n") != null);
+    try testing.expect(std.mem.find(u8, before.buffered(), "stuck: the server: 0 connections now of 0 opened, 0 requests,") != null);
+
+    try r.client.send(&v);
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.calls[0].end == .whole;
+        }
+    }.f);
+    // Open, its call answered: the turns and packets of its connection, and that it waits for a time or for none.
+    var open: std.Io.Writer = .fixed(&text);
+    try r.client.report(&v, &open);
+    try testing.expect(std.mem.find(u8, open.buffered(), "stuck: visit open, its link there, closed no, ") != null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "calls: whole\n") != null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "stuck: its connection after ") != null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "stuck: its connection after 0 turns") == null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "packets 0 sent, 0 received") == null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "it asked ") != null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "stuck: the server: 1 connections now of 1 opened, 1 requests, 0 rejected,") != null);
+    try testing.expect(std.mem.find(u8, open.buffered(), "the client's lock is held") == null);
+
+    // With the lock held by somebody who does not give it back, which is one way to stand still: it says so and ends.
+    r.client.lock.lockUncancelable(h.io);
+    var held: std.Io.Writer = .fixed(&text);
+    const said = r.client.report(&v, &held);
+    r.client.lock.unlock(h.io);
+    try said;
+    try testing.expect(std.mem.startsWith(u8, held.buffered(), "stuck: the client's lock is held; the visit is read without it\nstuck: visit open,"));
+
+    r.client.leave(&v);
+    try r.client.join(&v);
 }
 
 test "server: a client that finds no place shows in the figures" {

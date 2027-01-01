@@ -108,6 +108,11 @@ the collection already has them under
 `src/` and the module list of its `build.zig` into your project; your own
 `build.zig.zon` keeps the dependency entry that `zig fetch --save` wrote. The
 source in the package is written against that very version of the modules.
+An app's own `build.zig.zon` is the one file the package copy does not have: it
+holds the hash of this very package, and a file cannot be inside what it holds
+the hash of (`build.zig.zon` in the root lists what ships; `zig build
+check-package` keeps the manifests out and everything else in). It is on GitHub
+at the tag, beside the rest.
 For one module at a time, `modules/<name>/example/main.zig` is the smaller
 place to look.
 
@@ -164,9 +169,13 @@ customer's:
    On a tag the pin and the commit under test are the same content, so this is
    not a comparison of two versions — it is the only check that goes through
    `.paths`, and therefore the only one that can notice the package omitting a
-   file the apps import. `check-package` covers `LICENSE` and `NOTICE` by name
-   and nothing else, and the package having shipped without either is why that
-   check exists. `--pinned` refuses to run where the pin does not resolve to
+   file the apps import, or the hash in the manifests not being the hash of the
+   package at the tag (the release of 2027-01-01 was withdrawn for that: the
+   manifests were inside the package then). `check-package` covers `LICENSE`,
+   `NOTICE` and the apps' entries by name and nothing else, and the package
+   having shipped without the first two is why that check exists; the commit
+   that moves the pins hashes its own export again and refuses a difference
+   before there is a tag. `--pinned` refuses to run where the pin does not resolve to
    `HEAD`, rather than quietly answering a different question. A tag from the
    scheduled CI run gets this check from the run that cut it (`release-pinned`).
 

@@ -24,8 +24,9 @@
 #              compile the exported package. Answers: does the artifact the
 #              customer actually downloads build? This is the only check that
 #              goes through `.paths`, so it is the only one that can notice the
-#              package omitting a file the apps need (`check-package` covers
-#              LICENSE and NOTICE by name and nothing else).
+#              package omitting a file the apps need, or the manifests' hash
+#              not being the package's (`check-package` covers LICENSE, NOTICE
+#              and the apps' entries by name and nothing else).
 #
 #              FAIL-CLOSED: refuses to run unless every pinned tag resolves to
 #              HEAD. That is true on a tag ref and nowhere else. Off a tag it
