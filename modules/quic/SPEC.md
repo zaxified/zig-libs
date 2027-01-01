@@ -1514,7 +1514,15 @@ one deadline that is due into the line, so neither traffic nor timers can hold u
 | the endpoint | open; *closing* after `close`: all connections closed, no new ones | `closed`: every connection released, or the time over; then `deinit` |
 
 `accept` feeds the connection what waited. If nothing of it was an Initial that authenticates, the connection is undone and the
-client forgotten (`Junk`): that is how junk leaves nothing behind without being decrypted twice.
+client forgotten (`Junk`): that is how junk leaves nothing behind without being decrypted twice. The same holds, since
+2027-01-01, when the Initials authenticate but bring no octet of a ClientHello: a client's first Initial always holds
+the start of one (RFC 9000 §17.2.2), so what has none is late or forged. The late case is an honest client's: the
+server gave its handshake up (the first flight arrived after the handshake timeout), and the client's answer, an ACK
+and padding under the Initial keys with the Retry's token still good, came to a server that no longer knew it. Until
+then a connection was made for it, found an ACK of packets it never sent, said PROTOCOL_VIOLATION and was kept through
+its closing period; the endpoint's fuzz driver found it as a server that finds fault in an honest client (seed 8899).
+Now nothing is made and nothing is said; a client that has gone on to Handshake packets has discarded its Initial
+keys (RFC 9001 §4.9.1) and could not have read the answer anyway, and it ends by its idle timeout as before.
 
 ### How a datagram finds its connection
 
