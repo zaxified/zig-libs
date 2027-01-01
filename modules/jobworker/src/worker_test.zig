@@ -212,8 +212,13 @@ test "stop: a handler that obeys gives its job back; one that does not is left, 
     try b.started.until(2);
     w.stopWithin(0);
     try b.ended.until(1);
-    // The clock moves only now, so the worker saw the obedient one end first
-    // or together with the end of the grace; both give the job back.
+    // The handler says so a moment before it returns, and what the worker
+    // knows of is the return: a grace that ended in between would count the
+    // obedient one as stuck too, which is true of that moment (seen once
+    // under load, 2027-01-01).
+    while (w.stats().running != 1) try io.sleep(.fromMilliseconds(1), .awake);
+    // The clock moves only now, so the worker saw the obedient one end
+    // first; that gives the job back.
     world.advance(50);
     w.poke();
     const report = try run.await(io);
