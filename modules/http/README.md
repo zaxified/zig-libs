@@ -650,8 +650,11 @@ body is read, `rate` for the second: with a rate the body may take as long as
 it brings that many octets over each `timeout` of waiting, with `rate = 0` as
 long as one read never stands for `timeout`, and `timeout = 0` takes every
 clock off it. So an upload route says a rate (or 0): `timeout` and `max_bytes`
-alone leave it under the server's 60 s. A server driven through `serveStream`
-has the caller's clocks, and of the answer only `max_bytes` is used.
+alone leave it under the server's 60 s. The rate counts what the connection
+brings (chunk framing and TLS records included). The route's clocks hold while
+its handler has the request: what a handler leaves unread is read under the
+server's again. A server driven through `serveStream` has the caller's clocks,
+and of the answer only `max_bytes` is used.
 
 - **Receive-side flow control differs by surface, on purpose.** A *buffered*
   body's WINDOW_UPDATE goes back on **arrival**: nothing can consume an
