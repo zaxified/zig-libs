@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **BEHAVIOURAL (default order):** the curves of 256 bits are the last curves a client asks for (OpenSSH 10.7's order; NIST
+  deprecated them on 2026-12-30). Key exchange: `mlkem768x25519-sha256` stays first, then `ecdh-sha2-nistp384`, `-nistp521`,
+  `curve25519-sha256`, `-nistp256`. Host keys: `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`, `ecdsa-sha2-nistp384`, `-nistp521`, then `ssh-ed25519`
+  (first until now) and `-nistp256`; `certs.algorithm_names` likewise. No name was removed. **What to do:** a client that pins one key of a
+  server with several is shown another key type now, unless its verifier says what it has (next entry): `knownhosts.KnownHosts`,
+  `knownhosts.FixedHostKey` and `certs.CertChecker` do; a verifier of your own sets `knownFn`, or the old order stays with
+  `Transport.algorithms.host_keys`. A server with a hybrid key shows that one first: verifying it takes 130 or 370 KiB of stack.
+- **2027-01-01** — **ADDITIVE:** `transport.HostKeyVerifier.knownFn` (default null): the host-key algorithms the policy has a key on file for.
+  `clientHandshake` and `connect` offer them ahead of the others, in every re-exchange too, so a server with several
+  keys shows the one that can be checked. **Behavioural** for `KnownHosts`, `FixedHostKey` and `CertChecker`, which set it: `HostKeyPolicy.host`
+  and `port` are read before the first KEXINIT. `CertChecker` puts certificates first where a CA is trusted for the host: new
+  `HostAuthorityCheck.hasFn` (default null: cannot tell, the order stays), which `knownhosts.HostAuthorities` sets. A key that a `@revoked` line
+  carries no longer counts as on file in `preferKnown`. `knownhosts.preferKnown` is only needed for a verifier without it.
 - **2027-01-01** — **NO CONSUMER-VISIBLE CHANGE:** the loopback tests listen on a port the kernel picks. They took a
   random one with `reuse_address`, which sets SO_REUSEPORT too: two test processes on one machine could share a port,
   and a client of one reached the listener of the other. Two tests more for the two bounds below. Test only.

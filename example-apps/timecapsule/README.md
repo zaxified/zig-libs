@@ -7,6 +7,10 @@ encryption (`tlock` over BLS12-381) against the League of Entropy's public
 `timelock_envelope` module binds them into a logical **AND** — neither lock
 alone opens anything.
 
+> **⚠ The time half rests on a pairing**, which ODNI, ONCD, NSA, CISA and NIST named on 2026-12-30 among what to "mitigate
+> immediately". No public attack is known. If the curve breaks, a capsule can be opened before its time, but only by its
+> recipient: the HQC half does not depend on it.
+
 [drand]: https://drand.love/
 [HQC]: https://pqc-hqc.org/
 

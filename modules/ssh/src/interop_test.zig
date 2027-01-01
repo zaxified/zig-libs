@@ -1922,6 +1922,154 @@ test "loopback: a ssh-mldsa87-p384 host key and user key; the exchange and the r
     try t.expect(r.host_key_type_ok and r.negotiated_ok and r.algorithm_ok);
 }
 
+// ── which of a server's several host keys a client sees ───────────────────
+
+/// A client with `verifier` against a server that holds `host_keys`, and one
+/// re-exchange after it. What was negotiated each time.
+const KeyOnFile = struct {
+    port: u16,
+    verifier: transport.HostKeyVerifier,
+    host_key_algorithms: []const []const u8,
+    first: []const u8 = "",
+    again: []const u8 = "",
+    err: ?anyerror = null,
+
+    fn run(self: *KeyOnFile, io: std.Io) void {
+        self.client(io) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn client(self: *KeyOnFile, io: std.Io) !void {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", self.port);
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var t = transport.Transport.init(&sr.interface, &sw.interface);
+        defer t.deinit();
+        t.algorithms.host_keys = self.host_key_algorithms;
+        try t.clientHandshake(std.testing.allocator, .{ .verifier = self.verifier, .host = "box.lan" });
+        self.first = t.negotiated.?.host_key;
+        try t.rekey();
+        self.again = t.negotiated.?.host_key;
+    }
+
+    fn against(host_keys: []const server.HostKey, verifier: transport.HostKeyVerifier, algorithms: []const []const u8) !KeyOnFile {
+        const gpa = std.testing.allocator;
+        var threaded = std.Io.Threaded.init(gpa, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var port: u16 = 0;
+        var listener = try listenLoopback(io, &port);
+        defer listener.deinit(io);
+        var c: KeyOnFile = .{ .port = port, .verifier = verifier, .host_key_algorithms = algorithms };
+        const th = try std.Thread.spawn(.{}, run, .{ &c, io });
+        {
+            defer th.join();
+            const stream = try acceptBounded(io, &listener, 30_000);
+            defer stream.close(io);
+            var rbuf: [32 * 1024]u8 = undefined;
+            var wbuf: [32 * 1024]u8 = undefined;
+            var sr = stream.reader(io, &rbuf);
+            var sw = stream.writer(io, &wbuf);
+            // A client that refuses the key is what some of the cases are about.
+            if (server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = host_keys })) |accepted| {
+                var t = accepted;
+                defer t.deinit();
+                var buf: [32 * 1024]u8 = undefined;
+                // Answers the re-exchange, and ends with the client.
+                if (t.recvPacket(&buf)) |_| {} else |_| {}
+            } else |_| {}
+        }
+        return c;
+    }
+};
+
+test "loopback: a server with several host keys shows the one on file, in a re-exchange too; to a new client the first of the default order" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const knownhosts = @import("knownhosts.zig");
+    const ed = server.HostKey{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x64)) };
+    const p384 = server.HostKey{ .ecdsa_p384 = try std.crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair.generateDeterministic(@splat(0x38)) };
+    const both = [_]server.HostKey{ ed, p384 };
+    const blob = try ed.publicBlob(gpa);
+    defer gpa.free(blob);
+    var b64: [128]u8 = undefined;
+    const text = try std.mem.concat(gpa, u8, &.{ "box.lan ssh-ed25519 ", std.base64.standard.Encoder.encode(&b64, blob), "\n" });
+    defer gpa.free(text);
+    const defaults: []const []const u8 = &transport.server_host_key_algorithms;
+
+    // Nothing on file, and no word about it: P-384 goes ahead of Ed25519.
+    const new = try KeyOnFile.against(&both, accept_any_host_key.verifier, defaults);
+    if (new.err) |e| return e;
+    try t.expectEqualStrings("ecdsa-sha2-nistp384", new.first);
+    try t.expectEqualStrings("ecdsa-sha2-nistp384", new.again);
+
+    // The file has the Ed25519 key, whoever reads it.
+    var kh: knownhosts.KnownHosts = .{ .text = text };
+    var fixed: knownhosts.FixedHostKey = .{ .blob = blob };
+    var checker: certs.CertChecker = .{ .clock = .{ .nowFn = CertClock.now }, .host_key_fallback = kh.verifier() };
+    for ([_]transport.HostKeyVerifier{ kh.verifier(), fixed.verifier(), checker.hostKeyVerifier() }) |v| {
+        const got = try KeyOnFile.against(&both, v, if (v.ctx == @as(*anyopaque, &checker)) &(certs.algorithm_names ++ transport.server_host_key_algorithms) else defaults);
+        if (got.err) |e| return e;
+        try t.expectEqualStrings("ssh-ed25519", got.first);
+        try t.expectEqualStrings("ssh-ed25519", got.again);
+    }
+
+    // Without the verifier's word the same file refuses the same server.
+    var mute = kh.verifier();
+    mute.knownFn = null;
+    const refused = try KeyOnFile.against(&both, mute, defaults);
+    try t.expectEqual(@as(?anyerror, error.HostKeyVerificationFailed), refused.err);
+
+    // What is on file is asked for first and not instead: a name that the
+    // caller left out stays out.
+    const without = try KeyOnFile.against(&both, kh.verifier(), &.{"ecdsa-sha2-nistp384"});
+    try t.expectEqual(@as(?anyerror, error.HostKeyVerificationFailed), without.err);
+}
+
+test "CertChecker: certificate algorithms lead where a CA is trusted, with the fallback's keys; one that cannot tell leaves the order alone" {
+    const t = std.testing;
+    const knownhosts = @import("knownhosts.zig");
+    const ed = server.HostKey{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x64)) };
+    const blob = try ed.publicBlob(t.allocator);
+    defer t.allocator.free(blob);
+    var fixed: knownhosts.FixedHostKey = .{ .blob = blob };
+    const Ca = struct {
+        fn check(_: *anyopaque, _: ssh_keys.PublicKey, _: []const u8, _: u16) bool {
+            return true;
+        }
+        fn has(_: *anyopaque, host: []const u8, port: u16) bool {
+            return port == 22 and std.mem.eql(u8, host, "box.lan");
+        }
+    };
+    const names = [_][]const u8{ "ecdsa-sha2-nistp384", "ssh-ed25519", "ecdsa-sha2-nistp384-cert-v01@openssh.com" };
+    const Case = struct {
+        ca: ?certs.CertChecker.HostAuthorityCheck = .{ .checkFn = Ca.check, .hasFn = Ca.has },
+        host: []const u8 = "box.lan",
+        fallback: ?transport.HostKeyVerifier,
+        want: [names.len]bool,
+    };
+    for ([_]Case{
+        .{ .fallback = null, .want = .{ false, false, true } },
+        .{ .fallback = fixed.verifier(), .want = .{ false, true, true } },
+        .{ .fallback = accept_any_host_key.verifier, .want = @splat(false) },
+        // No CA for the host, or none at all: a certificate would be refused.
+        .{ .host = "new.lan", .fallback = fixed.verifier(), .want = .{ false, true, false } },
+        .{ .ca = null, .fallback = fixed.verifier(), .want = .{ false, true, false } },
+        .{ .ca = .{ .checkFn = Ca.check }, .fallback = fixed.verifier(), .want = @splat(false) },
+    }) |c| {
+        var checker: certs.CertChecker = .{ .clock = .{ .nowFn = CertClock.now }, .is_host_authority = c.ca, .host_key_fallback = c.fallback };
+        const v = checker.hostKeyVerifier();
+        var known: [names.len]bool = @splat(false);
+        v.knownFn.?(v.ctx, c.host, 22, &names, &known);
+        try t.expectEqual(c.want, known);
+    }
+}
+
 // ── OpenSSH certificates: our client <-> our server ────────────────────────
 
 const certs = @import("certs.zig");

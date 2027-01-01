@@ -8,6 +8,10 @@ counterpart to the sibling [`bn254`](../bn254/) module's Groth16 *verifier*
 accepts. Construction: Groth 2016, *"On the Size of Pairing-based
 Non-interactive Arguments."*
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, proofs can be forged. Do not build new
+> long-lived secrets or credentials on it.
+
 The prover core (`setup` + `prove`, over a hand-built R1CS and a toy CRS) and the snarkjs ecosystem layer
 (`.zkey`/`.wtns`/`.r1cs`/`.ptau` readers, the zkey prover, phase-2 setup/contribute/verify) are implemented and
 anchored by the `bn254` verifier and by real `snarkjs`/`circom` files (see [SPEC.md](SPEC.md)).

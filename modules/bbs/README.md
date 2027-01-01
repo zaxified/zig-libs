@@ -9,6 +9,10 @@ revealing the signature itself or the undisclosed messages. This is the
 cryptographic basis of anonymous credentials / verifiable credentials.
 Builds directly on the finished `bls12_381` module.
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, credentials can be forged. Do not build new
+> long-lived secrets or credentials on it.
+
 **Status: COMPLETE.** The ciphersuite machinery (generators,
 `hash_to_scalar`, `messages_to_scalars`, `calculate_domain`, both
 random-scalar sources), key generation (`KeyGen`/`SkToPk`), the

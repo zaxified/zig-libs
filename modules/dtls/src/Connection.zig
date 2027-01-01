@@ -91,9 +91,10 @@ pub const HashAlg = suitehash.HashAlg;
 ///   this mode and is byte-for-byte unaffected.
 /// - `.cert_dhe`: a PSK-LESS certificate-only handshake with ephemeral
 ///   (EC)DHE for forward secrecy — the standard TLS-1.3
-///   `certificate` handshake. Two groups are wired (`advertised_groups`):
-///   X25519, which a fresh ClientHello offers a share in, and secp256r1,
-///   which is offered when a server names it in a HelloRetryRequest.
+///   `certificate` handshake. A fresh ClientHello offers a share in
+///   `Config.key_share_group` (X25519 by default) and names every group of
+///   `advertised_groups`, a share in which follows when a server asks for it
+///   in a HelloRetryRequest.
 ///   The ClientHello offers `key_share` +
 ///   `supported_groups` + `signature_algorithms` (NO `pre_shared_key`, NO
 ///   binder); the ECDHE shared secret is fed into the EXISTING key schedule
@@ -1160,7 +1161,7 @@ pub const HandshakeError = messages.MessageError || handshake.FrameError || hand
     /// `.cert_dhe` mode: the ClientHello (server side) or ServerHello
     /// (client side) carried no usable `key_share` extension — the extension
     /// was absent, it offered/selected no group this module speaks
-    /// (`advertised_groups`: x25519_ml_kem768, x25519 and secp256r1), its
+    /// (`advertised_groups`, for a server `accepted_groups`), its
     /// share was the wrong LENGTH for the group it claimed
     /// (`expectedShareLen`; the hybrid's server form is checked in
     /// `ecdheSharedSecret`), or — client side — the server answered in a
@@ -1687,10 +1688,12 @@ const kex = @import("tls13").kex;
 
 const x25519_group: u16 = @backingInt(messages.NamedGroup.x25519);
 const secp256r1_group: u16 = @backingInt(messages.NamedGroup.secp256r1);
+const secp384r1_group: u16 = @backingInt(messages.NamedGroup.secp384r1);
 const x25519_mlkem768_group: u16 = @backingInt(messages.NamedGroup.x25519_ml_kem768);
 comptime {
     std.debug.assert(x25519_group == kex.x25519_group);
     std.debug.assert(secp256r1_group == kex.secp256r1_group);
+    std.debug.assert(secp384r1_group == kex.secp384r1_group);
     std.debug.assert(x25519_mlkem768_group == kex.x25519_mlkem768_group);
 }
 
@@ -1717,16 +1720,18 @@ const hybrid_server_share_len = kex.hybrid_server_share_len;
 /// share in is `Config.key_share_group` (default `.x25519`), NOT
 /// `advertised_groups[0]` — advertising the hybrid costs 2 bytes, offering
 /// its share costs 1216, and the two decisions are deliberately separate.
-const advertised_groups = [_]u16{ x25519_mlkem768_group, x25519_group, secp256r1_group };
+///
+/// P-384 is ahead of the two curves of 256 bits, which NIST's transition
+/// schedule of 2026-12-30 deprecates; a hybrid with ML-KEM it does not.
+const advertised_groups = [_]u16{ x25519_mlkem768_group, secp384r1_group, x25519_group, secp256r1_group };
 
 /// What a SERVER takes a client's share in: `advertised_groups` first (its
 /// preference), then the other groups `tls13.kex` computes and wolfSSL's
-/// DTLS 1.3 / the `tlsserver` module serve — secp384r1, secp521r1, pure
+/// DTLS 1.3 / the `tlsserver` module serve — secp521r1, pure
 /// ML-KEM-512/768/1024 and the SecP256r1MLKEM768 / SecP384r1MLKEM1024
 /// hybrids (draft-ietf-tls-mlkem, draft-ietf-tls-ecdhe-mlkem). The client's
 /// own offer stays `advertised_groups` (its ClientHello is unchanged).
 const accepted_groups = advertised_groups ++ [_]u16{
-    kex.secp384r1_group,
     kex.secp521r1_group,
     kex.secp256r1_mlkem768_group,
     kex.secp384r1_mlkem1024_group,
@@ -1744,10 +1749,10 @@ const max_key_share_len = kex.max_share_len;
 /// Upper bound on a ClientHello BODY this module can build or accept. Its
 /// own worst case (the hybrid share dominates): fixed fields (versions,
 /// random, session id, legacy cookie, ≤8 suites, compression) ~56 B +
-/// extension list overhead + supported_versions (7) + supported_groups (12)
+/// extension list overhead + supported_versions (7) + supported_groups (14)
 /// + signature_algorithms (≤ 4+2+2·16) + key_share
-/// (4+2+4+`max_key_share_len`) + cookie (4+2+`max_cookie_len`) ≈ 1475 B.
-/// The bound is 2048, not that 1475: it also sizes the server's reassembly
+/// (4+2+4+`max_key_share_len`) + cookie (4+2+`max_cookie_len`) ≈ 1477 B.
+/// The bound is 2048, not that 1477: it also sizes the server's reassembly
 /// buffer, and a FOREIGN hybrid ClientHello carries extensions this module
 /// never sends — wolfSSL's X25519MLKEM768 hello exceeded 1536 live. A
 /// peer's ClientHello larger than this is refused (`BufferTooShort`), not
@@ -7289,8 +7294,11 @@ const flight_seeds = [_][]const u8{
     flight_seed("ff" ++ "01"),
     // A contradicting continuation: honest offset and total, wrong msg_type.
     flight_seed("28" ++ "00" ++ "04" ++ "41424344" ++ "28" ++ "99" ++ "0b" ++ "00"),
-    // An offset past the declared total: refused before reassembly.
-    flight_seed("28" ++ "00" ++ "04" ++ "41424344" ++ "a0" ++ "10" ++ "01" ++ "00"),
+    // An offset past the declared total (48 past 16): refused before
+    // reassembly. Both octets stay below the ClientHello's length, so the
+    // ranged draws return them as they are however long the message is. (The
+    // offset was a0, which a message of 150 octets folded to 1: delivered.)
+    flight_seed("28" ++ "00" ++ "04" ++ "41424344" ++ "30" ++ "10" ++ "01" ++ "00"),
     // A zero-length continuation of a zero-length message — the one scenario
     // the collapsed harness ever ran, kept as a seed so it stays covered.
     flight_seed("01" ++ "00" ++ "00" ++ "00" ++ "00" ++ "00" ++ "00"),
@@ -7341,11 +7349,12 @@ test "corpus: every flight seed reaches the stitching transaction, and the count
     // ran ZERO times before, for as long as `truthful` hung on a
     // `boolWeighted` drawn after the input was exhausted.
     try testing.expectEqual(@as(usize, 4), truthful);
-    try testing.expectEqual(@as(usize, 8), delivered);
+    // All but the seed whose offset lies past its total.
+    try testing.expectEqual(@as(usize, 7), delivered);
     try testing.expectEqual(@as(usize, 4), accepted);
     // Octets of ClientHello body the continuations carried. The collapsed
     // harness carried 0.
-    try testing.expectEqual(@as(usize, 360), payload);
+    try testing.expectEqual(@as(usize, 368), payload);
 
     // ⭐ And the collapsed harness, in full: an empty script makes every
     // `FlightScript` read return 0, which is exactly what the ranged draws
@@ -10087,6 +10096,54 @@ test "cert-DHE HRR: a GROUP-CHANGE retry regenerates the key_share in the named 
 
     // ClientHello2 is a NEW message, not a retransmission (RFC 9147 §5.2).
     try testing.expectEqual(@as(u16, 2), client.message_seq);
+}
+
+test "cert-DHE: P-384 is offered ahead of the curves of 256 bits, and a retry naming it is answered with a share in it" {
+    var client = try Connection.clientInit(certDheClientConfig());
+    defer client.deinit();
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x8b)));
+    const rnd = seededForTest(&csprng);
+    var buf1: [max_flight_bytes]u8 = undefined;
+    var buf2: [max_flight_bytes]u8 = undefined;
+
+    const ch1_wire = try client.startHandshake(rnd, 0, &buf1);
+    var ch1_body_buf: [max_client_hello_body]u8 = undefined;
+    const ch1 = try clientHelloBodyOf(ch1_wire, &ch1_body_buf);
+    var exts_buf: [16]messages.Extension = undefined;
+    const hello = try messages.decodeClientHello(ch1, &exts_buf);
+    // Spelled out as octets, not derived: X25519MLKEM768, secp384r1, x25519, secp256r1.
+    try testing.expectEqualSlices(u8, "\x00\x08\x11\xec\x00\x18\x00\x1d\x00\x17", findExt(hello.extensions, .supported_groups).?);
+    // The share of the first ClientHello is `Config.key_share_group`'s, whatever the order.
+    try testing.expectEqual(x25519_group, client.ecdhe_group);
+
+    const hrr = try certHrrDatagram(.{ .selected_group = secp384r1_group });
+    const retry = try client.handleFlight(hrr.bytes[0..hrr.len], rnd, 0, &buf2);
+    try testing.expect(!retry.done);
+    try testing.expectEqual(secp384r1_group, client.ecdhe_group);
+    try testing.expectEqual(@as(usize, 97), client.ecdhe_public_len);
+    // ...and it is a real point, not 97 bytes of anything.
+    _ = try std.crypto.ecc.P384.fromSec1(client.ecdhe_public[0..97]);
+    var ch2_body_buf: [max_client_hello_body]u8 = undefined;
+    const ch2 = try clientHelloBodyOf(retry.out, &ch2_body_buf);
+    try expectClientHello2Conformant(ch1, ch2, true, null);
+}
+
+test "cert-DHE: a server takes P-384 ahead of X25519 and the hybrid ahead of both, in whatever order the shares come" {
+    const Case = struct { shares: []const u16, want: u16 };
+    for ([_]Case{
+        .{ .shares = &.{ x25519_group, secp384r1_group }, .want = secp384r1_group },
+        .{ .shares = &.{ secp256r1_group, x25519_group }, .want = x25519_group },
+        .{ .shares = &.{ secp384r1_group, x25519_group, x25519_mlkem768_group }, .want = x25519_mlkem768_group },
+        .{ .shares = &.{ kex.secp521r1_group, secp256r1_group }, .want = secp256r1_group },
+    }) |c| {
+        const zeros: [max_key_share_len]u8 = @splat(0);
+        var entries: [3]messages.KeyShareEntry = undefined;
+        for (c.shares, entries[0..c.shares.len]) |g, *e| e.* = .{ .group = g, .key_exchange = zeros[0..expectedShareLen(g)] };
+        var ks_buf: [2048]u8 = undefined;
+        const ks = try messages.encodeKeyShareClientHello(entries[0..c.shares.len], &ks_buf);
+        const exts = [_]messages.Extension{.{ .ext_type = @backingInt(messages.ExtensionType.key_share), .data = ks }};
+        try testing.expectEqual(c.want, (try Connection.clientHelloShare(&exts)).group);
+    }
 }
 
 test "cert-DHE HRR: a retry naming x25519_ml_kem768 upgrades a classical offer to the PQ hybrid" {

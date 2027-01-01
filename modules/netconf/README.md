@@ -309,7 +309,9 @@ addresses that say nothing can still hold every place until their deadlines;
 enforcing it is the server's part.
 
 A `HostKeyPin` keeps the answer in `matched`, so use **one pin for each connection**; handshakes that run at the same
-time must not share one.
+time must not share one. A fingerprint does not say what type of key it is of. A device with several host keys shows the
+one that `Transport.algorithms.host_keys` names first (P-384 before Ed25519): list it once for each key, under the same
+`id`, or set that list to the types you pinned.
 
 ## Interop
 

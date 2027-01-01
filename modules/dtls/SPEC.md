@@ -6,9 +6,9 @@
 
 **Scope:** core — pion/dtls and wolfSSL DTLS (surveyed 2026-09-30; KeyUpdate, the exporter, ALPN, AES-256-GCM-SHA384 and DTLS 1.2 with version negotiation closed 2026-11-13; CCM/CCM_8 in both engines and 1.3 send-side fragmentation closed 2026-11-21; `use_srtp` and the 1.3 connection ID closed 2026-11-21; the 1.2 connection ID 2026-11-21, live-proven against Mbed TLS 3.6.7 since 2026-11-24; session tickets and resumption in both engines, 1.3 0-RTT and OCSP stapling / SCTs closed 2026-11-21; the 1.2 engine is live-proven against wolfSSL since 2026-11-17 and against a second independent stack, Mbed TLS, since 2026-11-24)
 
-**Audit:** review 2026-09-10 · mutation 2027-01-01 (2098/2324, 226 eq) · src 7a0b9d09e7bcdf98
+**Audit:** review 2026-09-10 · mutation 2027-01-01 (2098/2324, 226 eq) · src d811c7a6cbdba8cd
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DTLS_FUZZ: `dtls-keyupdate` added 2026-11-13, not yet budget-run; `dtls-handshake` PSK / HelloRetryRequest cookie / (EC)DHE / certificate with OCSP staple and SCTs / ticket resumption with 0-RTT, one flight damaged, 40,000 runs clean in ReleaseSafe on 2026-11-21, `dtls-record`, `dtls-wire`) · ct 2026-10-10 (ctgrind: PSK through a full handshake — AES-128-GCM-SHA256 and, since 2026-11-13, AES-256-GCM-SHA384 with a SHA-384 PSK — record keys through send/recv; `hs` 176 (+2 on 2026-11-17, the handshake ACK tolerance; 174 before; +51 on 2026-11-13, the SHA-384 handshake's transcript hashing of decrypted messages) / `app` 13 (23 until 2026-11-13: the same sites counted once, the harness's suite loop no longer unrolled; AES-256-GCM added) / `ku` 21 (22 until 2026-11-13, same reason; KeyUpdate both ways + exporter, traffic and exporter secrets tainted) in-file, none a branch on a key — constant-time-check verdicts and processing of decrypted content) · DTLS 1.2 (2026-11-13): fuzz `dtls12-handshake` (PSK, ECDHE_PSK, PSK behind a HelloVerifyRequest, ECDHE_ECDSA; one datagram damaged / random / dropped / duplicated; since 2026-11-17 also fragmented at `max_datagram_len` 128..600 and two datagrams of a flight swapped, 40,000 runs clean) and `dtls12-wire` (the `messages12` decoders) added, not yet budget-run; ctgrind `hs12` 46 (45 until the 2026-11-21 resumption work: the client's type test for a NewSessionTicket on the decrypted message; 53 until 2026-11-21: eight sites now reported once instead of twice, `processHandshakeRecord` no longer inlined into `processRecord`; 96 until 2026-11-17: the 1.2 reassembly of the decrypted Finished moved into `handshake.Reassembler`, and memcheck's four-IP duplicate rule now merges the per-call-site and per-mode copies of each site, since `handleFlightBody`/`takeFragment`/`feed` are frames of their own; every vanished context mapped one by one, no new kind of site — table in `scripts/checks/ctgrind-expected.tsv`) (PSK tainted through PSK and ECDHE_PSK handshakes, the server's ECDHE key through an ECDHE_ECDSA AES-256-GCM-SHA384 one) / `app12` 3 (record keys tainted, three AEADs) in-file — the Finished and AEAD tag verdicts and the parsing of the decrypted Finished; the PRF, premaster and ECDH add none · panic 2026-12-22 (every pub entry point read, allocation-free with fixed buffers, wire decoders bound every offset; six MED fixed: retransmit timer overflow, Fragmenter and Reassembler.init and sequence-number mask asserts, record12 length cast, resumption ticket length, client ticket age)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DTLS_FUZZ: `dtls-keyupdate` added 2026-11-13, not yet budget-run; `dtls-handshake` PSK / HelloRetryRequest cookie / (EC)DHE / certificate with OCSP staple and SCTs / ticket resumption with 0-RTT, one flight damaged, 40,000 runs clean in ReleaseSafe on 2026-11-21, `dtls-record`, `dtls-wire`) · ct 2026-10-10 (ctgrind: PSK through a full handshake — AES-128-GCM-SHA256 and, since 2026-11-13, AES-256-GCM-SHA384 with a SHA-384 PSK — record keys through send/recv; `hs` 180 (+4 on 2027-01-01, a ClientHello 2 octets longer moves the block edges of the transcript hash; +2 on 2026-11-17, the handshake ACK tolerance; 174 before; +51 on 2026-11-13, the SHA-384 handshake's transcript hashing of decrypted messages) / `app` 13 (23 until 2026-11-13: the same sites counted once, the harness's suite loop no longer unrolled; AES-256-GCM added) / `ku` 21 (22 until 2026-11-13, same reason; KeyUpdate both ways + exporter, traffic and exporter secrets tainted) in-file, none a branch on a key — constant-time-check verdicts and processing of decrypted content) · DTLS 1.2 (2026-11-13): fuzz `dtls12-handshake` (PSK, ECDHE_PSK, PSK behind a HelloVerifyRequest, ECDHE_ECDSA; one datagram damaged / random / dropped / duplicated; since 2026-11-17 also fragmented at `max_datagram_len` 128..600 and two datagrams of a flight swapped, 40,000 runs clean) and `dtls12-wire` (the `messages12` decoders) added, not yet budget-run; ctgrind `hs12` 46 (45 until the 2026-11-21 resumption work: the client's type test for a NewSessionTicket on the decrypted message; 53 until 2026-11-21: eight sites now reported once instead of twice, `processHandshakeRecord` no longer inlined into `processRecord`; 96 until 2026-11-17: the 1.2 reassembly of the decrypted Finished moved into `handshake.Reassembler`, and memcheck's four-IP duplicate rule now merges the per-call-site and per-mode copies of each site, since `handleFlightBody`/`takeFragment`/`feed` are frames of their own; every vanished context mapped one by one, no new kind of site — table in `scripts/checks/ctgrind-expected.tsv`) (PSK tainted through PSK and ECDHE_PSK handshakes, the server's ECDHE key through an ECDHE_ECDSA AES-256-GCM-SHA384 one) / `app12` 3 (record keys tainted, three AEADs) in-file — the Finished and AEAD tag verdicts and the parsing of the decrypted Finished; the PRF, premaster and ECDH add none · panic 2026-12-22 (every pub entry point read, allocation-free with fixed buffers, wire decoders bound every offset; six MED fixed: retransmit timer overflow, Fragmenter and Reassembler.init and sequence-number mask asserts, record12 length cast, resumption ticket length, client ticket age)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -183,9 +183,10 @@ cert-over-PSK path and its RFC 8448 KATs are unaffected). Summary:
 - **`messages.zig`:** `key_share` (RFC 8446 §4.2.8, ClientHello list +
   ServerHello single-entry forms), `supported_groups` (§4.2.7),
   `signature_algorithms` (§4.2.3) encode/decode, plus the `NamedGroup` enum.
-  **X25519** (`0x001d`), **secp256r1** (`0x0017`) and the PQ hybrid
-  **X25519MLKEM768** (`0x11ec`, see the threat-model
-  section) are wired end to end; a fresh ClientHello offers a share in
+  The PQ hybrid **X25519MLKEM768** (`0x11ec`, see the threat-model
+  section), **secp384r1** (`0x0018`), **X25519** (`0x001d`) and **secp256r1** (`0x0017`) are
+  advertised, in this order since 2027-01-01 (P-384 was served but not offered before; NIST deprecated the 256-bit curves on
+  2026-12-30), and are wired end to end; a fresh ClientHello offers a share in
   `Config.key_share_group` (default X25519) and any other advertised group
   is used when a server names it in a HelloRetryRequest (RFC 8446 §4.1.4).
   `key_share`
@@ -1024,11 +1025,18 @@ The first of them found a defect: a 1.3 server kept after its HelloRetryRequest 
 ClientHello again. Equivalent: the check of the role, three times (a client at its start is refused with
 `WrongState` before), and a fragment offset with the whole length (`decodeHeader` refuses it).
 
+**Source re-pin 2027-01-01** (no run): the table of groups a client advertises and a server accepts (P-384 added to the first, its
+order), no branch; the order is spelled out by two tests, and the exchange with P-384 was run live with wolfSSL. Read by an independent
+reader together with `ssh`'s change: nothing HIGH or MEDIUM here.
+
 ## Backlog / deferred
 
-- **NEXT: the client offers P-384** (owner 2027-01-01; NIST deprecated curves below 384 bits on 2026-12-30). `advertised_groups`
-  in `Connection.zig` is X25519MLKEM768, X25519, P-256; `secp384r1` is served but never offered. Add it before X25519, the
-  hybrid stays first. Check the size of the ClientHello against the path MTU and the HelloRetryRequest path.
+- **DTLS 1.2 still prefers X25519** (`suite12.groups12`: X25519, P-256, P-384, in both roles; there is no hybrid in 1.2). P-384 first costs
+  every 1.2 handshake with a peer that has it the slower curve, so it is decided together with the same question in `tlsserver`, after the
+  measurement asked for there.
+- **The share of a fresh ClientHello is X25519 alone** (`Config.key_share_group`), so a server that takes what it is offered runs the whole
+  handshake on a 256-bit curve without a post-quantum half; only one that answers with a HelloRetryRequest gets the hybrid or P-384. The
+  hybrid as the default costs a ClientHello of two datagrams at 1200 octets, and a round trip with a server that lacks it. Not decided.
 
 (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES

@@ -35,6 +35,9 @@
 //                                     # (RFC 8446 §4.1.4's (EC)DHE half). No
 //                                     # cookie, so the retry's ONLY content
 //                                     # is the group change.
+//   ./wolfssl_peer server-cert-p384 <port>
+//                                     # ...the same with secp384r1, which our
+//                                     # client offers but sends no share for.
 //   ./wolfssl_peer server-cert-p256-hrr <port>
 //                                     # ...both at once: cookie + group
 //                                     # change in one HelloRetryRequest.
@@ -1075,7 +1078,8 @@ int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr,
                 "usage: %s server|server-hrr|server-cert|server-cert-hrr|"
-                "server-cert-p256|server-cert-p256-hrr|server-cert-mlkem|"
+                "server-cert-p256|server-cert-p384|server-cert-p256-hrr|"
+                "server-cert-mlkem|"
                 "server-cert-mutual|client|client-cert|client-cert-mlkem|"
                 "server-alpn|client-alpn|server-ku-ours|server-ku-theirs|"
                 "client-ku-theirs|server-cert-alpn|server-cert-ku-ours|"
@@ -1109,6 +1113,9 @@ int main(int argc, char **argv) {
         rc = run_cert_server(port, cert);
     } else if (strcmp(argv[1], "server-cert-p256") == 0) {
         cert.group = WOLFSSL_ECC_SECP256R1;
+        rc = run_cert_server(port, cert);
+    } else if (strcmp(argv[1], "server-cert-p384") == 0) {
+        cert.group = WOLFSSL_ECC_SECP384R1;
         rc = run_cert_server(port, cert);
     } else if (strcmp(argv[1], "server-cert-p256-hrr") == 0) {
         cert.group = WOLFSSL_ECC_SECP256R1;

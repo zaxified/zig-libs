@@ -191,12 +191,9 @@ pub fn check(text: []const u8, host: []const u8, port: u16, key_blob: []const u8
     var buf: [keys.max_blob_len]u8 = undefined;
 
     // Revocation first: one pass over the whole file, any host.
-    var it = Iterator.init(text);
-    while (it.next(&buf)) |e| {
-        if (e.marker == .revoked and e.key.eql(offered)) return .{ .reject = .revoked };
-    }
+    if (isRevoked(text, offered)) return .{ .reject = .revoked };
     var mismatch = false;
-    it = Iterator.init(text);
+    var it = Iterator.init(text);
     while (it.next(&buf)) |e| {
         if (e.marker != .none or !matchPatterns(e.patterns, name)) continue;
         if (e.key.eql(offered)) return .accept;
@@ -212,7 +209,10 @@ pub fn check(text: []const u8, host: []const u8, port: u16, key_blob: []const u8
 /// What OpenSSH does with its defaults and Go callers do with
 /// `KeyError.Want`: without it a server that holds several keys may show one
 /// the file has never seen, and the connection is refused as an unknown host.
-/// `@revoked` lines promise nothing. Nothing is added or dropped. The result
+/// A key that a `@revoked` line carries promises nothing. Nothing is added or dropped. A client
+/// whose verifier is `KnownHosts` needs no call: the handshake asks it
+/// (`HostKeyVerifier.knownFn`). This is for a verifier of the caller's own over
+/// such text. The result
 /// is `out[0..algorithms.len]`; `out` must hold that many
 /// (`transport.supported_host_key_algorithms.len` always does).
 pub fn preferKnown(
@@ -234,25 +234,47 @@ pub fn preferKnown(
 }
 
 fn knows(text: []const u8, host: []const u8, port: u16, algorithm: []const u8) bool {
+    var known = [_]bool{false};
+    markKnown(text, host, port, &.{algorithm}, &known);
+    return known[0];
+}
+
+/// Sets `known[i]` when a line for `host`:`port` vouches for `algorithms[i]`.
+fn markKnown(text: []const u8, host: []const u8, port: u16, algorithms: []const []const u8, known: []bool) void {
     var name_buf: [max_name_len]u8 = undefined;
-    const name = lookupName(&name_buf, host, port) orelse return false;
-    const cert = certs.algorithmFor(algorithm);
-    const blob_type = if (cert == null) transport.keyBlobTypeFor(algorithm) orelse algorithm else "";
+    const name = lookupName(&name_buf, host, port) orelse return;
     var buf: [keys.max_blob_len]u8 = undefined;
     var it = Iterator.init(text);
     while (it.next(&buf)) |e| {
-        if (!matchPatterns(e.patterns, name)) continue;
-        const usable = if (cert != null)
-            e.marker == .cert_authority
-        else
-            e.marker == .none and std.mem.eql(u8, e.key.kind.name(), blob_type);
-        if (usable) return true;
+        if (!matchPatterns(e.patterns, name) or isRevoked(text, e.key)) continue;
+        for (algorithms, known) |algorithm, *k| {
+            k.* = k.* or if (certs.algorithmFor(algorithm) != null)
+                e.marker == .cert_authority
+            else
+                e.marker == .none and signsWith(e.key, algorithm);
+        }
+    }
+}
+
+/// Does a `@revoked` line, of any host, carry `key`?
+fn isRevoked(text: []const u8, key: keys.PublicKey) bool {
+    var buf: [keys.max_blob_len]u8 = undefined;
+    var it = Iterator.init(text);
+    while (it.next(&buf)) |e| {
+        if (e.marker == .revoked and e.key.eql(key)) return true;
     }
     return false;
 }
 
+/// Is `algorithm` a plain host-key algorithm of a key of `key`'s type?
+fn signsWith(key: keys.PublicKey, algorithm: []const u8) bool {
+    return std.mem.eql(u8, key.kind.name(), transport.keyBlobTypeFor(algorithm) orelse algorithm);
+}
+
 /// A `transport.HostKeyVerifier` over `known_hosts` text the caller loaded.
-/// `text` must outlive every handshake that uses the verifier.
+/// `text` must outlive every handshake that uses the verifier. The handshake
+/// offers the key types that `text` has for the host ahead of the others, so
+/// `HostKeyPolicy.host` and `port` must be set.
 pub const KnownHosts = struct {
     text: []const u8,
 
@@ -261,8 +283,18 @@ pub const KnownHosts = struct {
         return check(self.text, info.host, info.port, info.key_blob);
     }
 
+    /// Plain keys only: `check` takes no certificate, whatever
+    /// `@cert-authority` lines there are (`certs.CertChecker` does).
+    fn known(ctx: *anyopaque, host: []const u8, port: u16, algorithms: []const []const u8, out: []bool) void {
+        const self: *const KnownHosts = @ptrCast(@alignCast(ctx));
+        markKnown(self.text, host, port, algorithms, out);
+        for (algorithms, out) |algorithm, *k| {
+            if (certs.algorithmFor(algorithm) != null) k.* = false;
+        }
+    }
+
     pub fn verifier(self: *KnownHosts) transport.HostKeyVerifier {
-        return .{ .ctx = self, .verifyFn = verify };
+        return .{ .ctx = self, .verifyFn = verify, .knownFn = known };
     }
 };
 
@@ -281,11 +313,8 @@ pub const HostAuthorities = struct {
         var name_buf: [max_name_len]u8 = undefined;
         const name = lookupName(&name_buf, host, port) orelse return false;
         var buf: [keys.max_blob_len]u8 = undefined;
+        if (isRevoked(self.text, ca)) return false;
         var it = Iterator.init(self.text);
-        while (it.next(&buf)) |e| {
-            if (e.marker == .revoked and e.key.eql(ca)) return false;
-        }
-        it = Iterator.init(self.text);
         while (it.next(&buf)) |e| {
             if (e.marker == .cert_authority and e.key.eql(ca) and matchPatterns(e.patterns, name)) return true;
         }
@@ -297,9 +326,14 @@ pub const HostAuthorities = struct {
         return self.isHostAuthority(ca, host, port);
     }
 
+    fn hasFn(ctx: *anyopaque, host: []const u8, port: u16) bool {
+        const self: *const HostAuthorities = @ptrCast(@alignCast(ctx));
+        return knows(self.text, host, port, certs.algorithm_names[0]);
+    }
+
     /// For `CertChecker.is_host_authority`; the checker keeps `self`.
     pub fn hostAuthority(self: *HostAuthorities) certs.CertChecker.HostAuthorityCheck {
-        return .{ .ctx = self, .checkFn = authorityFn };
+        return .{ .ctx = self, .checkFn = authorityFn, .hasFn = hasFn };
     }
 };
 
@@ -314,8 +348,14 @@ pub const FixedHostKey = struct {
         return .{ .reject = .key_mismatch };
     }
 
+    fn known(ctx: *anyopaque, _: []const u8, _: u16, algorithms: []const []const u8, out: []bool) void {
+        const self: *const FixedHostKey = @ptrCast(@alignCast(ctx));
+        const key = keys.PublicKey.parse(self.blob) catch return;
+        for (algorithms, out) |algorithm, *k| k.* = signsWith(key, algorithm);
+    }
+
     pub fn verifier(self: *FixedHostKey) transport.HostKeyVerifier {
-        return .{ .ctx = self, .verifyFn = verify };
+        return .{ .ctx = self, .verifyFn = verify, .knownFn = known };
     }
 };
 
@@ -456,6 +496,36 @@ test "preferKnown: the types on file for this host lead, the rest keep their ord
     }
 }
 
+test "the verifiers say which algorithms they can vouch for: KnownHosts plain keys only, FixedHostKey its own type" {
+    const text =
+        "box.lan ssh-rsa " ++ hv.rsa_pub_b64 ++ "\n" ++
+        "@cert-authority *.lan ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
+        "@revoked box.lan ssh-ed25519 " ++ hv.ed25519_pub_b64 ++ "\n" ++
+        "[box.lan]:2222 ecdsa-sha2-nistp256 " ++ hv.ecdsa_p256_pub_b64 ++ "\n" ++
+        // On file, and revoked by the line above: not a key to ask for.
+        "old.lan ssh-ed25519 " ++ hv.ed25519_pub_b64 ++ "\n";
+    const names = [_][]const u8{ "ecdsa-sha2-nistp256", "ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com", "rsa-sha2-512", "rsa-sha2-256" };
+    var kh: KnownHosts = .{ .text = text };
+    var b: [keys.max_blob_len]u8 = undefined;
+    var fixed: FixedHostKey = .{ .blob = blobOf(&b, hv.rsa_pub_b64) };
+    var broken: FixedHostKey = .{ .blob = "no key" };
+    const Case = struct { v: transport.HostKeyVerifier, host: []const u8 = "box.lan", port: u16 = 22, want: [names.len]bool };
+    for ([_]Case{
+        .{ .v = kh.verifier(), .want = .{ false, false, false, true, true } },
+        .{ .v = kh.verifier(), .host = "BOX.LAN", .want = .{ false, false, false, true, true } },
+        .{ .v = kh.verifier(), .port = 2222, .want = .{ true, false, false, false, false } },
+        .{ .v = kh.verifier(), .host = "new.lan", .want = @splat(false) },
+        .{ .v = kh.verifier(), .host = "old.lan", .want = @splat(false) },
+        .{ .v = kh.verifier(), .host = "", .want = @splat(false) },
+        .{ .v = fixed.verifier(), .host = "", .want = .{ false, false, false, true, true } },
+        .{ .v = broken.verifier(), .want = @splat(false) },
+    }) |c| {
+        var known: [names.len]bool = @splat(false);
+        c.v.knownFn.?(c.v.ctx, c.host, c.port, &names, &known);
+        try tt.expectEqual(c.want, known);
+    }
+}
+
 test "HostAuthorities: @cert-authority lines answer is_host_authority" {
     var b1: [keys.max_blob_len]u8 = undefined;
     var b2: [keys.max_blob_len]u8 = undefined;
@@ -486,6 +556,12 @@ test "HostAuthorities: @cert-authority lines answer is_host_authority" {
     var rv: HostAuthorities = .{ .text = "@cert-authority * ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
         "@revoked other.lan ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" };
     try tt.expect(!rv.isHostAuthority(ca, "box.lan", 22));
+    // Whether there is a CA for the host at all follows the same lines.
+    const has = ha.hostAuthority().hasFn.?;
+    try tt.expect(has(&ha, "box.lan", 22));
+    try tt.expect(has(&ha, "gw.example", 2222));
+    for ([_][]const u8{ "evil.lan", "plain.example", "gw.example", "" }) |host| try tt.expect(!has(&ha, host, 22));
+    try tt.expect(!has(&rv, "box.lan", 22));
     // A @revoked line for a different key does not revoke this CA.
     var rv2: HostAuthorities = .{ .text = "@cert-authority * ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
         "@revoked * ssh-ed25519 " ++ hv.ed25519_enc_ctr_pub_b64 ++ "\n" };

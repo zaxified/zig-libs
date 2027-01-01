@@ -13,6 +13,10 @@ verifier while revealing only a chosen subset of attributes in zero knowledge
 (the credential itself and the undisclosed attributes stay hidden, and repeated
 shows are unlinkable).
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, credentials can be forged. Do not build new
+> long-lived secrets or credentials on it.
+
 > Public-attribute issuance (every authority sees every attribute); selective disclosure at show time
 > is complete. The four cores — `signPartial`, `aggregateCredential`, `proveCredential`, `verifyCredential` —
 > are implemented behind `gate.fable_core_implemented` (`true`). See `SPEC.md` for the construction, the full

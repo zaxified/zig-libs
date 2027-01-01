@@ -12,6 +12,11 @@ targeting the League of Entropy's **quicknet** beacon
 (`SigsOnG1ID`/`"bls-unchained-g1-rfc9380"` scheme) and, with the group roles swapped,
 drand's G2-signature scheme (`"pedersen-bls-unchained"`: `encryptSigG2`/`decryptSigG2`, 80-byte ciphertext).
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, every ciphertext can be
+> opened before its round, those recorded today included. Do not build new
+> long-lived secrets or credentials on it.
+
 **Status: REAL — interop-verified.** The ciphersuite machinery
 (`beaconId`/`h1`/`h2`/`h3`/`h4`) and the `Ciphertext` wire struct +
 byte codec are implemented and tested for real — including a byte-exact

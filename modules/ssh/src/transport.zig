@@ -134,21 +134,23 @@ pub const software_version = "zig_ssh_0.1";
 /// `mlkem768x25519-sha256` (OpenSSH `PROTOCOL`, draft-kampanakis-curdle-ssh-
 /// pq-ke — the post-quantum X25519+ML-KEM-768 hybrid, OpenSSH's current
 /// default) is listed FIRST so it is what we offer by default, matching
-/// OpenSSH 10.x; `curve25519-sha256` (RFC 8731) stays present right after as
-/// the classical fallback. `diffie-hellman-group14-sha256` (RFC 4253 §8.1 +
-/// RFC 3526 §3, SHA-256) / `diffie-hellman-group16-sha512` (RFC 3526 §5,
-/// SHA-512) are the classic MODP Diffie-Hellman groups; `ecdh-sha2-nistp256` /
-/// `-nistp384` (RFC 5656 §4) sit between the two, OpenSSH's and Go's default
-/// order. `pickFirst`/`negotiate` walk this list in order; every entry has a
+/// OpenSSH 10.x. The classical fallbacks follow in OpenSSH 10.7's order
+/// (`myproposal.h` 1.89, 2026-12-10): `ecdh-sha2-nistp384` / `-nistp521`
+/// (RFC 5656 §4) before the 256-bit curves, `curve25519-sha256` (RFC 8731)
+/// and `ecdh-sha2-nistp256`, which NIST's transition schedule of 2026-12-30
+/// deprecates; Go still puts curve25519 first. Last the MODP groups,
+/// `diffie-hellman-group14-sha256` (RFC 4253 §8.1 + RFC 3526 §3, SHA-256) /
+/// `diffie-hellman-group16-sha512` (RFC 3526 §5, SHA-512).
+/// `pickFirst`/`negotiate` walk this list in order; every entry has a
 /// working KEX implementation (`mlkem768x25519Kex` / `curve25519Kex` /
 /// `ecdhNistKex` / `dhGroupKex`).
 pub const kex_algorithms = [_][]const u8{
     "mlkem768x25519-sha256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
     "curve25519-sha256",
     "curve25519-sha256@libssh.org",
     "ecdh-sha2-nistp256",
-    "ecdh-sha2-nistp384",
-    "ecdh-sha2-nistp521",
     "diffie-hellman-group-exchange-sha256",
     "diffie-hellman-group14-sha256",
     "diffie-hellman-group16-sha512",
@@ -156,26 +158,27 @@ pub const kex_algorithms = [_][]const u8{
 
 /// Host-key algorithms this client accepts for server authentication, in
 /// preference order (RFC 4253 §7.1: the client's order decides when the
-/// server holds several host keys). OpenSSH's plain-key order since
-/// 2026-12-03 (OpenBSD `myproposal.h` 1.84, openbsd/src 1bccee5e7a, "prefer
-/// ML-DSA 44/ed25519 hybrid followed by ECDSA NISTP384"; the hybrid leads
-/// only the certificate half of that list, among plain keys it follows
-/// Ed25519; portable 7eb0ba1cb, 2026-11-30, has not synced it yet and still
-/// lists the hybrid last):
+/// server holds several host keys): the plain-key half of OpenSSH 10.7's list
+/// (`myproposal.h` 1.89, 2026-12-10), without its FIDO names. Both ML-DSA
+/// composites, then P-384 and P-521, then the 256-bit curves (Ed25519 ahead
+/// of P-256), RSA last with SHA-512 ahead of SHA-256.
+///
+/// A server that holds several keys shows the first type of this list that it
+/// has, which need not be the one a client has on file. A `HostKeyVerifier`
+/// with `knownFn` (those of `knownhosts.zig` have it) moves the types it has
+/// on file to the front; one without it has to be ready for any type listed.
+///
 /// Verifying a composite is std's ML-DSA on the stack, about 130 KiB for
 /// ML-DSA-44 and 370 KiB for ML-DSA-87 (over 1.5 MiB in Debug), and it is the
 /// server that says which key it has: a client on a smaller stack leaves
 /// those names out of `Algorithms.host_keys`.
-/// Ed25519, the ML-DSA-44/Ed25519 composite, the ML-DSA-87/P-384 one right
-/// after it (where portable fc6f26530, 2026-12-05, put it), then P-384 ahead of P-256 and
-/// P-521, RSA last with SHA-512 ahead of SHA-256.
 pub const server_host_key_algorithms = [_][]const u8{
-    "ssh-ed25519",
     mldsa_ed25519.name,
     mldsa_p384.name,
     "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp521",
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
     "rsa-sha2-512",
     "rsa-sha2-256",
 };
@@ -284,6 +287,11 @@ pub const supported_encryption_algorithms = encryption_algorithms ++ insecure_en
 /// Every MAC implemented for a non-AEAD cipher (`Algorithms.macs`).
 pub const supported_mac_algorithms = mac_algorithms ++ insecure_mac_algorithms;
 
+fn supportedHostKeyIndex(name: []const u8) ?usize {
+    for (supported_host_key_algorithms, 0..) |s, i| if (std.mem.eql(u8, s, name)) return i;
+    return null;
+}
+
 /// The caller's algorithm preferences for one connection, most-preferred
 /// first — the counterpart of Go x/crypto/ssh `Config.KeyExchanges` /
 /// `Ciphers` / `MACs` and `ClientConfig.HostKeyAlgorithms`. Set
@@ -298,8 +306,11 @@ pub const supported_mac_algorithms = mac_algorithms ++ insecure_mac_algorithms;
 /// recorded in `Transport.negotiated` are always this module's own constants,
 /// never slices into them.
 ///
-/// `host_keys` is the client's list of host-key algorithms it accepts. A
-/// server offers the algorithms of the host keys it holds
+/// `host_keys` is the client's list of host-key algorithms it accepts, in the
+/// order offered but for those the host-key policy has a key on file for,
+/// which go first (`HostKeyVerifier.knownFn`), in a list of the caller's own
+/// too: name only the types you accept, not the ones you would rather have.
+/// A server offers the algorithms of the host keys it holds
 /// (`server.ServerConfig.host_keys`) and ignores it.
 pub const Algorithms = struct {
     kex: []const []const u8 = &kex_algorithms,
@@ -1465,6 +1476,16 @@ pub const HostKeyVerifier = struct {
     /// `no_context` for a stateless policy.
     ctx: *anyopaque = no_context,
     verifyFn: *const fn (ctx: *anyopaque, key: HostKeyInfo) HostKeyVerdict,
+    /// Which host-key algorithms the policy can vouch for at `host`:`port`:
+    /// sets `known[i]` for each `algorithms[i]` it has a key on file for (of
+    /// the type `keyBlobTypeFor` names). `known` has the length of
+    /// `algorithms` and comes all false. Asked once, before the first KEXINIT;
+    /// `clientHandshake` offers those algorithms ahead of the others, each
+    /// group in the order of `Algorithms.host_keys`. Without it a server that
+    /// holds several keys may show one the policy has never seen although it
+    /// also has the one on file, and an honest server is refused. Nothing is
+    /// added to the offer or left out. Null: the order stays as it is.
+    knownFn: ?*const fn (ctx: *anyopaque, host: []const u8, port: u16, algorithms: []const []const u8, known: []bool) void = null,
 
     pub fn verify(self: HostKeyVerifier, key: HostKeyInfo) HostKeyVerdict {
         return self.verifyFn(self.ctx, key);
@@ -3661,6 +3682,9 @@ pub const Transport = struct {
 
     /// Set by the handshake.
     role: Role = .client,
+    /// Client: what `HostKeyVerifier.knownFn` said before the first KEXINIT,
+    /// by position in `supported_host_key_algorithms`.
+    known_host_keys: std.StaticBitSet(supported_host_key_algorithms.len) = .empty,
     /// The handshake's allocator, kept for re-exchanges (scratch, the peer's
     /// decoded KEXINIT, the pending queue). `null` before a handshake.
     gpa: ?std.mem.Allocator = null,
@@ -3785,6 +3809,7 @@ pub const Transport = struct {
         t.role = .client;
         t.gpa = gpa;
         try t.algorithms.validate(); // before the version exchange: nothing sent yet
+        t.noteKnownHostKeys(policy);
         const local_id = IdentificationString{ .softwareversion = software_version };
         const v_s = try exchangeVersions(gpa, t.reader, t.writer, local_id);
         defer gpa.free(v_s);
@@ -4052,6 +4077,35 @@ pub const Transport = struct {
         t.finishKex();
     }
 
+    /// Asks the policy which host-key algorithms it has keys for. Kept for
+    /// the connection: a re-exchange has to offer the same order, or the
+    /// server would answer it with another of its keys, and that is refused.
+    fn noteKnownHostKeys(t: *Transport, policy: HostKeyPolicy) void {
+        const ask = policy.verifier.knownFn orelse return;
+        const algs = t.algorithms.host_keys;
+        // `validate` has passed: no duplicate, and each name is in the ceiling.
+        var known: [supported_host_key_algorithms.len]bool = @splat(false);
+        ask(policy.verifier.ctx, policy.host, policy.port, algs, known[0..algs.len]);
+        for (algs, known[0..algs.len]) |name, k| {
+            if (k) if (supportedHostKeyIndex(name)) |i| t.known_host_keys.set(i);
+        }
+    }
+
+    /// `algorithms.host_keys` in the order a client offers it.
+    fn hostKeyOffer(t: *const Transport, out: *[supported_host_key_algorithms.len][]const u8) []const []const u8 {
+        if (t.known_host_keys.count() == 0) return t.algorithms.host_keys;
+        var n: usize = 0;
+        for ([_]bool{ true, false }) |want| {
+            for (t.algorithms.host_keys) |name| {
+                const known = if (supportedHostKeyIndex(name)) |i| t.known_host_keys.isSet(i) else false;
+                if (known != want or n == out.len) continue;
+                out[n] = name;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
     /// Our KEXINIT payload for `round` (caller frees).
     // secret-api-ok: writes algorithm name-lists and a public random cookie; no key material.
     pub fn buildKexInit(t: *Transport, gpa: std.mem.Allocator, round: KexRound) TransportError![]u8 {
@@ -4062,9 +4116,9 @@ pub const Transport = struct {
         t.entropy.fill(&cookie);
         const empty: []const []const u8 = &.{};
         var offered_kex: [offered_kex_len][]const u8 = undefined;
-        var hk_buf: [16][]const u8 = undefined;
+        var hk_buf: [supported_host_key_algorithms.len][]const u8 = undefined;
         const host_keys: []const []const u8 = switch (t.role) {
-            .client => t.algorithms.host_keys,
+            .client => t.hostKeyOffer(&hk_buf),
             .server => blk: {
                 // Certificates first (OpenSSH's order), then the plain keys.
                 var n: usize = 0;
@@ -4296,7 +4350,10 @@ fn clientKexRoundBody(
     var server_kex = try KexInit.decode(gpa, &sreader);
     defer server_kex.deinit(gpa);
 
-    const neg = try negotiate(t.algorithms, server_kex);
+    var hk_buf: [supported_host_key_algorithms.len][]const u8 = undefined;
+    var algs = t.algorithms;
+    algs.host_keys = t.hostKeyOffer(&hk_buf);
+    const neg = try negotiate(algs, server_kex);
     t.negotiated = neg;
     if (round == .initial) t.strict_kex = t.offer_strict_kex and offersExtInfo(server_kex.kex_algorithms, kex_strict_s);
 
@@ -7279,16 +7336,32 @@ test "dhGexKex (client): a group under another message number is KexFailed" {
     );
 }
 
-test "server_host_key_algorithms: the client's preference is OpenSSH's order for plain keys (myproposal.h 1.84)" {
+test "kex_algorithms: the hybrid, then the curves of 384 bits and more, then those of 256 (OpenSSH 10.7, myproposal.h 1.89)" {
+    const want = [_][]const u8{
+        "mlkem768x25519-sha256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+    };
+    try std.testing.expectEqual(want.len, kex_algorithms.len);
+    for (want, kex_algorithms) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "server_host_key_algorithms: the client's preference is OpenSSH's order for plain keys (10.7, myproposal.h 1.89)" {
     // Spelled out, not derived: the order is the behaviour (RFC 4253 §7.1,
     // the client's order decides among a server's several host keys).
     const want = [_][]const u8{
-        "ssh-ed25519",
         "ssh-mldsa44-ed25519",
         "ssh-mldsa87-p384",
         "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp256",
         "ecdsa-sha2-nistp521",
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
         "rsa-sha2-512",
         "rsa-sha2-256",
     };
