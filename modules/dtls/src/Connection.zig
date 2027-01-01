@@ -4604,15 +4604,15 @@ pub const Connection = struct {
     /// the NEW table, and OR-ing them onto the restored old one could cancel
     /// the wrong flight.
     fn keepFlightAcks(self: *Connection, acked: u64) void {
+        // The timer goes on when the whole flight is ACKed: it is the wait
+        // for the peer's next flight then (`pollHandshake`). Once connected
+        // no `poll` looks at it.
         self.flight_rns_acked |= acked;
-        // After the handshake nothing more is owed: the timer stops. During
-        // it the timer goes on, for the peer's next flight (`pollHandshake`).
-        if (self.state == .connected and self.flightAcked()) self.retransmit_timer.reset();
     }
 
     /// Every record of the flight that is out was ACKed.
     fn flightAcked(self: *const Connection) bool {
-        if (self.flight_rns_len == 0) return false;
+        std.debug.assert(self.flight_rns_len != 0);
         const all: u64 = if (self.flight_rns_len == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(self.flight_rns_len)) - 1;
         return self.flight_rns_acked == all;
     }

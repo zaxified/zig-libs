@@ -723,6 +723,23 @@ test "Conn: the octets of frames after our own close are counted -- a peer that 
         }
         try testing.expectEqual(@as(u64, 106), server.octets_after_close);
     }
+    // The same frame before our close counts nothing.
+    {
+        var wire: std.Io.Writer.Allocating = .init(gpa);
+        defer wire.deinit();
+        const big: [100]u8 = @splat('b');
+        try frame.writeFrame(&wire.writer, .{ .opcode = .binary, .payload = &big, .mask_key = key });
+        var src = pipe(&wire);
+        var small: [32]u8 = undefined;
+        var in: std.Io.Reader = .{ .vtable = &.{ .stream = trickle }, .buffer = &small, .seek = 0, .end = 0 };
+        trickle_src = &src;
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [256]u8 = undefined;
+        var server: Conn = try .init(.server, &in, &out.writer, &msg, .{ .max_octets_after_close = 0 });
+        try testing.expectEqualSlices(u8, &big, (try server.readMessage()).payload);
+        try testing.expectEqual(@as(u64, 0), server.octets_after_close);
+    }
 
     // Before our close nothing is counted, and every fragment of a message
     // counts: with 0, the first frame after the close is the error.
