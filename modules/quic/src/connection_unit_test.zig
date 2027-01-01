@@ -237,7 +237,7 @@ test "conn: the path of the server's chain is judged elsewhere, and its verdict 
     };
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
-    for ([_]enum { right, refuses, foreign, none, never }{ .right, .refuses, .foreign, .none, .never }) |answer| {
+    for ([_]enum { right, right_then_closed, refuses, foreign, none, never }{ .right, .right_then_closed, .refuses, .foreign, .none, .never }) |answer| {
         const d = try testing.allocator.create(Duo);
         defer testing.allocator.destroy(d);
         try d.init(testing.allocator, .{ .client = .{ .world = w, .chain_elsewhere = true }, .server = .{ .world = w } });
@@ -268,7 +268,20 @@ test "conn: the path of the server's chain is judged elsewhere, and its verdict 
         t.join();
         var v = right.verdict.?;
         try testing.expectEqual(null, v.err);
+        // A server judges no chain: a verdict given to it is nothing.
+        s.provideChain(&v);
+        s.chainFailed();
+        try testing.expect(s.state == .handshaking and s.chainRequest() == null);
         switch (answer) {
+            .right_then_closed => {
+                // The answer is in and nothing is owed: when the connection ends before the handshake is
+                // confirmed, what TLS held goes at the next turn, as without the option.
+                c.provideChain(&v);
+                try testing.expect(c.tls != null and c.chainRequest() == null);
+                c.close(3, "");
+                _ = try d.send(0);
+                try testing.expect(c.tls == null);
+            },
             .right => {
                 c.provideChain(&v);
                 try testing.expectEqual(null, c.chainRequest());
@@ -313,7 +326,7 @@ test "conn: the path of the server's chain is judged elsewhere, and its verdict 
                 }
             },
         }
-        if (answer != .right) {
+        if (answer != .right and answer != .right_then_closed) {
             // No connection: the server never saw a Finished.
             try d.wait(300 * ms);
             try testing.expect(c.isOver() and s.state != .connected and s.state != .confirmed);
