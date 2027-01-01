@@ -13,8 +13,9 @@
 //!
 //! The needles are the key (its bytes are also its eight little-endian state
 //! words) and the AEAD's one-time Poly1305 key `r ‖ s` (the first 32 bytes of
-//! keystream block 0), plus `r` clamped. Every length runs twice: as shipped
-//! (short calls are std's code) and with `force_wide`, so both engines are
+//! keystream block 0), plus `r` clamped. Every length runs three times: as shipped
+//! (short calls are std's code), with `force_wide` and with `force_std` (the
+//! route of a target without vector registers), so every engine is
 //! measured. Inputs and outputs are globals, so a hit is a copy left in a
 //! dead frame.
 //!
@@ -172,7 +173,10 @@ const lengths = [_]usize{ 16, 100, 200, 1024, 4096 };
 
 test "STACKPROBE (review 2026-10-08): no key residue on the dead stack after the AEAD and the stream cipher" {
     if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
-    defer cp.force_wide = false;
+    defer {
+        cp.force_wide = false;
+        cp.force_std = false;
+    }
 
     var poly: [32]u8 = @splat(0);
     std.crypto.stream.chacha.ChaCha20IETF.xor(&poly, &poly, 0, key, nonce);
@@ -205,21 +209,25 @@ test "STACKPROBE (review 2026-10-08): no key residue on the dead stack after the
     const pos = scan(&needles);
 
     var bad = false;
-    var report: [2][lengths.len][calls.len][needle_count]usize = @splat(@splat(@splat(@splat(0))));
-    var depth: [2][lengths.len][calls.len]usize = @splat(@splat(@splat(0)));
-    for (0..2) |wide| {
-        cp.force_wide = wide == 1;
+    var report: [3][lengths.len][calls.len][needle_count]usize = @splat(@splat(@splat(@splat(0))));
+    var depth: [3][lengths.len][calls.len]usize = @splat(@splat(@splat(0)));
+    for (0..3) |engine| {
+        // No build of a target without vector registers holds the wide engine;
+        // expanded to scalar code its frames are deeper than the burn.
+        if (engine == 1 and !cp.vectors) continue;
+        cp.force_wide = engine == 1;
+        cp.force_std = engine == 2;
         for (lengths, 0..) |len, li| {
             msg_len = len;
             callEncrypt(); // decrypt needs a valid tag
             for (calls, 0..) |c, ci| {
                 for (0..3) |_| {
                     measure(c.call);
-                    for (&report[wide][li][ci], scan(&needles)) |*t, x| t.* += x;
+                    for (&report[engine][li][ci], scan(&needles)) |*t, x| t.* += x;
                 }
                 measure(c.call);
-                depth[wide][li][ci] = dirtyDepth();
-                for (report[wide][li][ci]) |x| bad = bad or x != 0;
+                depth[engine][li][ci] = dirtyDepth();
+                for (report[engine][li][ci]) |x| bad = bad or x != 0;
             }
         }
     }
@@ -230,9 +238,9 @@ test "STACKPROBE (review 2026-10-08): no key residue on the dead stack after the
     // a FAIL (scripts/lib/test-lib.sh).
     if (bad) {
         std.debug.print("\n=== STACKPROBE chachapoly ({t}) NEG={any} POS={d} ===\n", .{ builtin.mode, neg, pos[0] });
-        for (0..2) |wide| for (lengths, 0..) |len, li| for (calls, 0..) |c, ci| {
-            const r = report[wide][li][ci];
-            std.debug.print("  {s:<5} {d:>4} B {s:<16} dirty={d:>5} B", .{ if (wide == 1) "wide" else "ship", len, c.name, depth[wide][li][ci] });
+        for (0..3) |engine| for (lengths, 0..) |len, li| for (calls, 0..) |c, ci| {
+            const r = report[engine][li][ci];
+            std.debug.print("  {s:<5} {d:>4} B {s:<16} dirty={d:>5} B", .{ ([_][]const u8{ "ship", "wide", "std" })[engine], len, c.name, depth[engine][li][ci] });
             for (needle_names, r) |n, x| {
                 if (x != 0) std.debug.print("  {s}={d}", .{ n, x });
             }

@@ -15,6 +15,7 @@
 const std = @import("std");
 const mlkem = @import("root.zig");
 const sp = @import("testkit").stackprobe;
+const withEachEngine = @import("poly.zig").withEachEngine;
 
 const P = sp.Probe(.{ .window = 256 * 1024 });
 
@@ -46,7 +47,7 @@ fn Suite(comptime K: type, comptime name: []const u8) type {
 
 test "STACKPROBE: ML-KEM keygen, encaps, decaps and secret-key import leave no secret on the dead stack" {
     try sp.skipUnlessOptimized();
-    try Suite(mlkem.MLKem512, "512").probe();
-    try Suite(mlkem.MLKem768, "768").probe();
-    try Suite(mlkem.MLKem1024, "1024").probe();
+    try withEachEngine(Suite(mlkem.MLKem512, "512").probe, .{});
+    try withEachEngine(Suite(mlkem.MLKem768, "768").probe, .{});
+    try withEachEngine(Suite(mlkem.MLKem1024, "1024").probe, .{});
 }

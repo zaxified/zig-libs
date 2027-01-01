@@ -12,7 +12,7 @@ on a `@Vector(4, u64)` Keccak.
 - **Model after:** FIPS 203 (algorithms), std's `ml_kem.nist` (API); pq-crystals Kyber AVX2 and
   mlkem-native studied as design references (no code taken); OpenSSL 3.5 as the reference
   implementation and live oracle, AWS-LC (mlkem-native) as the fastest in the field.
-- **Platform:** any (portable Zig vectors; no assembly). **Role:** crypto primitive.
+- **Platform:** any (portable Zig vectors; no assembly). A target without vector registers gets plain loops. **Role:** crypto primitive.
   **Concurrency:** reentrant. **Deps:** `entropy` (fail-closed draws).
 
 ## Usage

@@ -114,6 +114,7 @@ test "xcrypto: routing takes exactly the calls the engine can run (aliasing, len
     // The length bound is inclusive.
     try testing.expect(takes(buf[0..cp.xcrypto_max], buf[0..cp.xcrypto_max], buf[5000..5013]));
     try testing.expect(!takes(buf[0 .. cp.xcrypto_max + 1], buf[0 .. cp.xcrypto_max + 1], buf[5000..5013]));
+    if (@bitSizeOf(usize) != 64) return; // no such length
     // Past the 32-bit block counter (from counter 1) the engine is never taken, even
     // with the length bound lifted; the slices are fabricated, `takes` only compares
     // addresses and lengths.
