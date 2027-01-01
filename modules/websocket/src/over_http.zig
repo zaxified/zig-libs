@@ -55,7 +55,7 @@ pub const Accepted = struct {
     /// Over HTTP/2 and HTTP/3 it is `c.close` and nothing more.
     pub fn close(a: Accepted, c: *Conn, code: u16, reason: []const u8) (conn_mod.WriteError || error{ReasonTooLong})!void {
         try c.close(code, reason);
-        if (a.close_timeout_ms != 0) a.up.setReadDeadline(a.close_timeout_ms);
+        a.up.setReadDeadline(a.close_timeout_ms);
     }
 };
 

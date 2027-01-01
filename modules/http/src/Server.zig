@@ -2788,6 +2788,15 @@ const TimeoutWriter = struct {
     timed_out: bool = false,
     canceled: bool = false,
 
+    /// The earlier of two absolute deadlines, 0 being "none". (One connection
+    /// has one of them at most today: HTTP/1.1 the response's, HTTP/2 the
+    /// connection's.)
+    fn earliestNs(a: u64, b: u64) u64 {
+        if (a == 0) return b;
+        if (b == 0) return a;
+        return @min(a, b);
+    }
+
     fn init(dst: *net.Stream.Writer, io: std.Io, watch: ?*Watch, timeout_ms: u32, buffer: []u8) TimeoutWriter {
         return .{
             .io = io,
@@ -2825,13 +2834,7 @@ const TimeoutWriter = struct {
                 t.timed_out = true;
                 return error.WriteFailed;
             }
-            // The earlier of the two absolute deadlines, or 0. (One connection
-            // has one of them at most: HTTP/1.1 the response's, HTTP/2 the
-            // connection's.)
-            const deadline_ns = if (t.response_deadline_ns != 0 and t.conn_deadline_ns != 0)
-                @min(t.response_deadline_ns, t.conn_deadline_ns)
-            else
-                t.response_deadline_ns | t.conn_deadline_ns;
+            const deadline_ns = earliestNs(t.response_deadline_ns, t.conn_deadline_ns);
             const watch: ?*Watch = if (t.timeout_ms != 0 or deadline_ns != 0) t.watch else null;
             if (watch) |w| {
                 const now = nowNs(t.io);
@@ -16316,6 +16319,18 @@ test "mutation-a: earliestDeadlineNs is the smallest armed deadline, and 0 only 
         t.phase_deadline_ns = c.p;
         try testing.expectEqual(c.want, t.earliestDeadlineNs());
     }
+}
+
+test "TimeoutWriter.earliestNs: the earlier of a response's deadline and the connection's, 0 being none" {
+    const cases = [_]struct { a: u64, b: u64, want: u64 }{
+        .{ .a = 0, .b = 0, .want = 0 },
+        .{ .a = 100, .b = 0, .want = 100 },
+        .{ .a = 0, .b = 100, .want = 100 },
+        .{ .a = 100, .b = 200, .want = 100 },
+        .{ .a = 200, .b = 100, .want = 100 },
+        .{ .a = 100, .b = 100, .want = 100 },
+    };
+    for (cases) |c| try testing.expectEqual(c.want, TimeoutWriter.earliestNs(c.a, c.b));
 }
 
 test "body_limits over HTTP/1.1: what a route's timeout and rate set on the connection's reader, and the end of its handler takes back" {
