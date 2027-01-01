@@ -137,6 +137,9 @@ pub const Sign = union(enum) {
     useless: Address,
     /// It has answered a request.
     answered,
+    /// What a round trip to this address takes, in nanoseconds, as a connection that serves has measured it: when
+    /// it came up, and again when it ended, if it had answered a request.
+    round_trip: struct { address: Address, ns: u64 },
 };
 
 /// It goes up, but for two steps: back from `connected` when that connection takes no more requests (`Pool.leave`), and
@@ -236,6 +239,8 @@ pub const Exchange = struct {
     unprocessed: bool = false,
     /// Its connection ended without an answer to any request.
     barren: bool = false,
+    /// `failure` is the end of its connection, which had taken it: what the server did with it is not known.
+    cut: bool = false,
     /// The server takes no `tunnel`. Nothing was sent; `failure` is set too.
     no_tunnel: bool = false,
 

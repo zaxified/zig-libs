@@ -19,7 +19,8 @@ const datagram = @import("datagram.zig");
 const alt_svc = @import("alt_svc.zig");
 const exchange = @import("client_exchange.zig");
 const addresses = @import("client_addresses.zig");
-const History = @import("client_history.zig").History;
+const client_history = @import("client_history.zig");
+const History = client_history.History;
 const https_records = @import("https_records.zig");
 const Desk = @import("client_ask.zig").Desk;
 const Question = @import("client_ask.zig").Question;
@@ -107,6 +108,17 @@ pub const Options = struct {
     pub const Connections = struct {
         /// Of each worker. One idle for longest makes room for a new one.
         max: u32 = 256,
+        /// Connections to one server that take requests at once, 1 to 16. Beside one that has had no stream
+        /// free for the requests that wait (the server's limit of requests at once is reached: long answers,
+        /// tunnels) for `more_after_ms`, one more is made, at the same address and with a ticket of the first
+        /// where there is one, and both take requests until they have been idle for `idle_ms`. Without room
+        /// under `max` none is made: nothing is closed for it. 1: never more than one, as RFC 9114
+        /// section 3.3 would have it (a SHOULD NOT); the requests wait, or go over TCP after
+        /// `Discovery.full_ms`. `Stats.connections_beside` counts.
+        per_server: u8 = 2,
+        /// How long requests wait for a stream before a connection is made beside those that are full. While
+        /// it is being made they wait on, and `Discovery.full_ms` counts from when the first one had none.
+        more_after_ms: u32 = 100,
         /// How long a connection stays that has nothing to do.
         idle_ms: u32 = 30_000,
         /// Silence after which the server counts as gone (0: never). The server's own limit holds too.
@@ -148,10 +160,17 @@ pub const Options = struct {
         /// TCP begins when HTTP/3 is given up, not before. So it is for a request with
         /// `http.Client.RequestOptions.addresses`, with `inline_blocking` in either `http.Client`, and where the one
         /// for TCP has no pool, or a round tripper.
+        ///
+        /// This is the time for a server the client has had no connection to. Where it had one (in this
+        /// process, to the address that answered last, from the network the machine is in now), the time is
+        /// one and a half of the round trip that connection measured and 10 ms, whatever is set here but 0: a
+        /// handshake of HTTP/3 is one round trip, so a fast path has TCP sooner when a packet is lost, and a
+        /// slow one is spared a TCP handshake that is thrown away.
         race_ms: u32 = 100,
         /// How long a request waits for a stream of a connection that is up and has none free (long answers, tunnels)
         /// before it goes over TCP. Nothing is said against the alternative. 0: it waits as long as the request may
-        /// take.
+        /// take. With `Connections.per_server` above 1 a connection made beside the full one takes it first, if
+        /// it is up in time.
         full_ms: u32 = 1000,
         /// How long an alternative that did not work is left alone. One whose connection only came late is used again
         /// as soon as it is there.
@@ -245,8 +264,11 @@ pub const Stats = struct {
     answered: u64 = 0,
     /// Requests that were to go over HTTP/3 and went over TCP.
     fallbacks: u64 = 0,
-    /// Sent once more: the server had not begun with it, or wanted it after the handshake (425).
+    /// Sent once more over HTTP/3: the server had not begun with it, or wanted it after the handshake (425), or
+    /// its connection ended before an answer began and it may be repeated (`http.Method.isRepeatable`).
     repeated: u64 = 0,
+    /// Connections that came up beside one that had no stream free (`Connections.per_server`).
+    connections_beside: u64 = 0,
     /// `moveIfChanged`, called by the program or by `connections.watch_network`: how often, and how often it
     /// returned with a connection moved or retired (a call that failed in one worker is not among them).
     network_checks: u64 = 0,
@@ -369,7 +391,8 @@ pub const Client = struct {
         if (o.datagrams) |d| if (d.queue == 0) return error.InvalidOptions;
         const n = &o.connections;
         if (o.workers == 0 or o.workers > 256 or o.buffer == 0 or n.max == 0 or n.max_stream_window == 0 or
-            n.max_connection_window == 0 or n.attempt_delay_ms < 10 or o.tls.chain_threads > 256) return error.InvalidOptions;
+            n.max_connection_window == 0 or n.attempt_delay_ms < 10 or o.tls.chain_threads > 256 or
+            n.per_server == 0 or n.per_server > 16) return error.InvalidOptions;
         if (o.mode == .discover) {
             const tcp = &o.mode.discover.options;
             if (tcp.round_tripper != null or tcp.cookie_jar != null) return error.InvalidOptions;
@@ -479,6 +502,7 @@ pub const Client = struct {
                 break :blk .late;
             },
             .useless => |a| return if (looked_up) c.history.failed(r.key, a),
+            .round_trip => |m| return if (looked_up) c.history.measured(r.key, m.address, m.ns),
             .answered => .failed,
         };
         if (!looked_up) return c.known.worksAt(r.name(), r.name_port, r.pin(), at_most);
@@ -664,6 +688,8 @@ const Trip = struct {
         elsewhere: Error,
         /// The server did not begin with it.
         unprocessed: Error,
+        /// Its connection ended with the request on it and no answer begun.
+        cut: Error,
     };
 
     /// Where the origin serves HTTP/3, as far as anybody knows. If nobody does, the DNS is asked, and for a moment waited
@@ -760,6 +786,18 @@ const Trip = struct {
                     // A server that is about to go does that to every request.
                     t.broke(x, .failed);
                     return if (t.repeatable()) .{ .elsewhere = err } else err;
+                },
+                .cut => |err| {
+                    // The server may have carried it out, and only a request that may be made twice is made again
+                    // (RFC 9110 section 9.2.2), as `http.Client` does over TCP.
+                    if (!t.repeatable() or t.req.upgrade != null or !t.req.method.isRepeatable(t.req.headers)) return err;
+                    // A connection that answered nobody has the alternative left alone (`follow`): the other way.
+                    if (x.barren and c.options.mode == .discover) return .{ .elsewhere = err };
+                    // Under `http3_only` there is none, and `elsewhere` is the error.
+                    if (!again) return .{ .elsewhere = err };
+                    again = false;
+                    _ = c.repeated.fetchAdd(1, .monotonic);
+                    continue;
                 },
             }
             if (x.status == 425 and x.was_early) {
@@ -962,9 +1000,10 @@ const Trip = struct {
                 if (x.head != null) return .head;
                 if (x.failure) |err| {
                     if (x.unprocessed) return .{ .unprocessed = err };
-                    // It may have been carried out, so it is not asked again. The next ones go another way.
+                    // The next ones go another way.
                     if (x.barren and c.options.mode == .discover) t.broke(x, .failed);
-                    return err;
+                    // It may have been carried out: `run` says whether it is asked again.
+                    return if (x.cut) .{ .cut = err } else err;
                 }
                 // Taken back: it waits like any other, and the owner may need something of this thread.
                 if (x.stage != .sent) break;
@@ -1069,7 +1108,15 @@ const Trip = struct {
             if (falls_back and fall_at == null and (x.stage == .dialing or x.stage == .held)) {
                 held = x.stage == .held;
                 fall_at = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
-                if (racing != null and !race.begun) race.at = exchange.after(c.io, c.options.discovery.race_ms);
+                if (racing != null and !race.begun) {
+                    // Not under the lock: it asks the system where this machine sends from.
+                    x.release();
+                    const head_start = t.headStart(x.route.key);
+                    x.acquire();
+                    race.at = exchange.after(c.io, head_start);
+                    // What the owner said meanwhile is looked at first.
+                    continue;
+                }
             }
             var until = t.total;
             // While there is a connection, it is for the server to let the request in, for as long as `full_ms` says. A
@@ -1115,6 +1162,12 @@ const Trip = struct {
         // Nothing may run beside the caller's thread.
         if (t.hc.options.inline_blocking or tcp.options.inline_blocking) return null;
         return tcp;
+    }
+
+    /// How long a new connection is alone before TCP is begun beside it, in milliseconds; 0: for ever.
+    fn headStart(t: *const Trip, key: []const u8) u64 {
+        const fixed = t.c.options.discovery.race_ms;
+        return client_history.headStart(fixed, if (fixed == 0) null else t.c.history.roundTrip(key));
     }
 
     fn broke(t: *Trip, x: *Exchange, why: alt_svc.Why) void {

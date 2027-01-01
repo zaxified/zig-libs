@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2060/2170, 110 eq) · src 66f44fb23a257e8b
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2138/2249, 111 eq) · src 14ee6484607d3cd3
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -59,8 +59,9 @@ the project's public reputation, not read or measured.
 | signing off the worker's thread (BoringSSL: `SSL_PRIVATE_KEY_METHOD`; what the three surveyed do with it was not looked at) | done, opt-in: `Options.signers`, RSA by default. Not for a configuration of one client (`Admission.Accept.tls`), and a key that is with somebody else (`CertifiedKey.offload`) is not answered |
 | event "room again" for a detached response (`DetachedEvent.room`) | done |
 | client: migration to another network | done: `Client.move`; by itself with `connections.watch_network` (rtnetlink, which Chromium's address tracker on Linux reads too; not compared with what the three surveyed do); what cannot migrate is retired |
-| client: race with TCP | done: `discovery.race_ms` (TCP made ready beside a new connection after a head start of fixed length; Chromium takes the delay of its TCP job from the path's round trip; not compared with what the three surveyed do) |
-| client: repeats of idempotent requests | missing, nobody would |
+| client: race with TCP | done: `discovery.race_ms` (TCP made ready beside a new connection after a head start: `race_ms` to a server not visited before, else one and a half of the round trip its last connection measured and 10 ms; Chromium takes the delay of its TCP job from the path's round trip; not compared with what the three surveyed do) |
+| client: repeats of idempotent requests | done: once, when the connection ends before an answer has begun, for what `http.Method.isRepeatable` allows, as `http.Client` does over TCP (not compared with what the three surveyed do) |
+| client: a second connection where all streams of the first are in use | done: `connections.per_server` (2; RFC 9114 section 3.3 has a SHOULD NOT, and 1 keeps to it; not compared with what the three surveyed do) |
 | client: ICMP "unreachable" ends an attempt that has heard nothing (msquic; Linux for TCP) | done |
 
 **Where we are ahead:** nothing claimed. **Where we are behind:** the rows above marked *a user would notice*.
@@ -836,6 +837,26 @@ beyond the server's stream limit wait for a free one, at most `max_waiting` in a
 without a request. At the limit of connections the one idle for longest goes; if there is none, the oldest attempt for which nobody waits
 any more; and else an own attempt at an address that does not answer. After a GOAWAY the connection finishes what it has, and new requests get a new one.
 
+*One more connection beside a full one* (2027-01-01; `connections.per_server`, 2, and `more_after_ms`, 100). RFC 9114
+section 3.3 says that a client SHOULD NOT open more than one connection to a server. It is kept to while the
+connection has streams: requests wait for the server's limit as before. When requests have waited for a stream for
+`more_after_ms` without a moment in which nobody waited or a connection had one to spare (`Origin.starved_since`; it
+begins anew whenever the queue was empty), one more connection is made, at the address of the one that stands and
+with a ticket if there is one, so no name is looked up and the attempt costs one round trip. Those who wait stay in
+the stage `connected` with the clocks of that stage (`full_ms`). When it is up, both take requests
+(`Place.beside`), whichever has a stream, and each ends after `idle_ms` without one like any other. Why not at once:
+a server's limit is reached for moments under any burst, and a handshake for a wait of a few milliseconds costs both
+sides more than the wait. Why at all: the other ways out were TCP after `full_ms` (`discover`), which is a second
+connection to the same server too, or waiting for as long as the request may take (`http3_only`). What it is not:
+- for a server that has taken no request on the connection (a limit of 0 means that it takes none, here or there);
+- in the way of anybody: where the worker has `connections.max`, none is made and none is closed for it;
+- tried twice: one that does not come up says nothing against the address (its neighbour answers there), and no
+  other is begun until another connection is the one that takes requests;
+- more than one at a time, or more than `per_server` that take requests.
+When the connection that takes requests ends (GOAWAY, loss, a move it cannot follow), one beside it is that from then
+on (`standDown`), and nobody who waits is sent back to look for a connection; one that is still being made beside it
+takes its place when it comes up, and those who wait are in the stage `dialing` until then.
+
 **Several addresses** (RFC 8305; `client_addresses.zig` has the order). The lookup's result is freed of what is there twice,
 sorted by RFC 6724, and then the families take turns, beginning with that of the best address: `std`'s lookup gives all of
 IPv4 and then all of IPv6, so before, a server of many IPv4 addresses that did not answer kept its IPv6 out. At most 16, and
@@ -854,6 +875,13 @@ IPv6 address cost every new connection 250 ms, and its ticket as well: that goes
 says that it is dead not even that (next paragraph). It is kept for each origin and place, 256 of them, the one used
 longest ago goes; not beside the ticket, whose store is `tlsclient`'s and may be the caller's own. A list the caller gives keeps
 his order, which `http` promises.
+
+*What a round trip there takes* is kept with it (2027-01-01; `History.measured`, `History.roundTrip`): the smoothed
+round trip of the connection, as the pool passes it on when a connection that takes requests comes up (one sample,
+of the handshake) and again when one ends that has answered a request and did not stay behind at a move
+(`Sign.round_trip`). It is of the address that answered last and of the network the machine was in then
+(`Entry.from`): another address that comes up begins without one, and from another network nothing is said. The race
+with TCP is timed by it (below).
 
 *An address where nobody is says so* (2026-12-30). The client's sockets hear ICMP (`quicio` `Options.icmp`, always on
 here): when the network reports "destination unreachable" for an address that has sent nothing yet, that attempt is over
@@ -1045,7 +1073,7 @@ either protocol.
 **Two ways at once** (2026-12-31; `Trip.toBeSent`, `Race`). Three clocks run while a request waits for a connection
 that is being made: `race_ms`, `fallback_ms`, and the outer client's `connect_timeout_ms`.
 
-- *The race.* When a connection has been in the making for `race_ms` (the stages `dialing` and `held`; after one that
+- *The race.* When a connection has been in the making for its head start (the stages `dialing` and `held`; after one that
   stood and went, the next one has the time anew), a task runs `http.Client.warm` of the client for TCP: a connection to the
   origin, made ready and put into that client's pool, nothing sent. The task says what became of it under the lock of
   the request's exchange and rings it. If TCP stands while HTTP/3 has no connection, the request leaves exactly as it
@@ -1056,8 +1084,16 @@ that is being made: `race_ms`, `fallback_ms`, and the outer client's `connect_ti
   over TCP that cannot be made says nothing, and the request waits for HTTP/3 as before.
 - *Why a head start and not both at once:* an HTTP/3 handshake takes one round trip and TCP with TLS two, so on a path
   where UDP works HTTP/3 stands first even when TCP begins at the same moment, and every new HTTP/3 connection would
-  cost the server a TCP handshake that is thrown away. With 100 ms only connections slower than that pay it. Chromium
-  delays its TCP job by a time taken from the path's measured round trip; here the time is fixed.
+  cost the server a TCP handshake that is thrown away. With 100 ms only connections slower than that pay it.
+- *How long the head start is* (2027-01-01; `client_history.headStart`, `Trip.headStart`). `race_ms` (100) to a
+  server the client has had no connection to. Where it had one, one and a half of the round trip that connection
+  measured, and 10 ms: a handshake that loses no packet is over after one round trip and what both ends compute, so
+  on a path of 20 ms TCP begins after 40 ms when the first flight is lost (the fixed time had it wait 100), and on
+  one of 300 ms not at all before `fallback_ms`, where the fixed time began a TCP handshake beside every new
+  connection and threw it away. Chromium delays its TCP job by a time taken from the path's round trip as well. The
+  measurement is asked for when the request first finds that a connection is being made, with the request's lock
+  given up (the history asks the system where the machine sends from), and never for a request that finds a
+  connection standing. `race_ms = 0` is no race whatever was measured.
 - *The task's end.* `Race` lives in the frame of `toBeSent`, and its `defer` is declared before the exchange is
   locked, so the task is canceled and joined after the lock is given up (it takes that lock to report) and before the
   frame is gone. A wait runs one race at most.
@@ -1068,9 +1104,22 @@ that is being made: `race_ms`, `fallback_ms`, and the outer client's `connect_ti
   tripper has `warm` refuse, which is a way that cannot be made; an `Io` without a task to spare starts none. Then
   TCP begins when HTTP/3 is given up.
 - *A connection without a free stream.* A request in the stage `connected` waits `full_ms` and then leaves for TCP
-  without a mark: the alternative works, it is only full. RFC 9114 section 3.3 asks for one connection to a server, so
-  the way out is TCP and not a second connection of HTTP/3. With `http3_only` and with `full_ms = 0` it waits for
+  without a mark: the alternative works, it is only full. Before that, after `connections.more_after_ms`, the pool
+  makes one more connection of HTTP/3 beside the full one (above, "One more connection beside a full one"), and the
+  request is on it if it is up inside `full_ms`; with `per_server = 1`, or when that one is full too, the way out is
+  TCP. With `http3_only` and with `full_ms = 0` it waits for
   `total_timeout_ms`, as before. A tunnel that waits for the server's SETTINGS is in that stage too, and leaves with it.
+- *A connection that ends with requests on it* (2027-01-01; `Exchange.cut`, `Trip.run`). A request whose answer had
+  not begun is made again, once, if it may be made twice: its method is idempotent (RFC 9110 section 9.2.2) or the
+  caller sent an `Idempotency-Key` (`http.Method.isRepeatable`, the rule `http.Client` has for a connection over TCP
+  that was lost), its body is in memory, and it is no tunnel. Over HTTP/3 again if the connection had answered some
+  request; if it had answered none, the alternative is left alone (`failed`) and the request goes over TCP, or, with
+  `http3_only`, over a new connection. A second loss is the caller's error (`discover`: the request goes over TCP).
+  Everything else fails with what the connection did, as before: the server may have carried it out. A stream that
+  the server resets is not a lost connection: the server has said what became of the request. What a repeat costs
+  where it does not help: a request whose server fell silent waits for the loss of the connection and then for a
+  second connection that nobody answers either, and its error is the second attempt's (`error.Timeout` in the test
+  that had `error.ConnectionClosed` before), inside the request's `total_timeout_ms` as everything else.
 - *Addresses.* `Trip.seen` keeps what this request saw looked up for the origin's own name (not for an alternative
   under another name: those are another host's), with the port taken off, and `overTcp` passes it as
   `RequestOptions.address_hint`; the race's `warm` gets it too. A first request that asked the DNS for an HTTPS record
@@ -1214,12 +1263,35 @@ over TCP, as if it had not been early ("Sent or not").
   gone: TCP was begun once. A connection with one stream, held: the next request is over TCP after `full_ms` with the
   alternative unmarked, over HTTP/3 again when the stream is free, and with `full_ms = 0` it waits. A connection
   without a stream that goes, and a second one: the request is still there when `full_ms` of the first has passed.
+  With the default `per_server`: a connection with one stream, held, and 30 ms of `more_after_ms`: the next request
+  is answered over HTTP/3 on a second connection, no sooner than 30 ms, nothing went over TCP, and the third request
+  opens no third connection. A server that was visited, whose connection has gone, and a `race_ms` of a minute with
+  ten seconds for the request: the history has a round trip for the place, and a TCP port that takes connections has
+  one in its hand while the HTTP/3 server stands still, so TCP was begun by the measured time.
   The addresses HTTP/3 looked up are TCP's at the URL's port, and those of an alternative with another name are not.
   The one bound from above here is the request's own `total_timeout_ms`; three of the tests wait for it, 1.5 to 2.5 s.
 - `client_pool_test`: the client's pool without threads or sockets, for orders of events that a real engine brings about only
   now and then: attempts at several addresses, step by step, a connection that is up in the moment of its end, and what is said of
   each address. `client_history` has the rules of what is remembered; `client_life_test` a server whose name has a dead address in
   front, reached early from the second connection on, also while the dead one has its trial.
+  Connections beside a full one (2027-01-01), over servers that take one request at once, with the test's own clock:
+  one more is made at the same address exactly `more_after` after requests found no stream, one at a time and never
+  a third, both take requests and both are asked when one comes; the wait begins anew after a moment in which nobody
+  waited (a request that left without a turn of the connection, a stream that came free); none with `per_route` 1,
+  without room in the pool (nothing is closed, nobody is held), or for a server that took no request; one that does
+  not come up says nothing of the address and is not tried again until another connection takes the requests; when
+  the connection ends, the one beside it has the requests and who waits keeps its stage, and one still being made
+  takes them when it is up; at a move, in either order; of two beside the one that ends, one takes over and the
+  other stays; the connections to another server in the same pool neither take over nor count as a free stream. What a round trip takes is passed on when a connection that
+  serves comes up and at the end of one that answered, not by one that came second, ended without an answer,
+  measured nothing or stayed behind. A request on a connection that ends is marked as cut, with or without a last
+  turn of that connection.
+- The repeats (2027-01-01). `client_find_test` (`discover`): a server that breaks the connection at chosen requests;
+  a GET and a POST with `Idempotency-Key` are answered by the next connection over HTTP/3, a GET whose second
+  connection breaks too goes over TCP with the alternative left alone, and so does one on an alternative that never
+  answered, at once and without a repeat over HTTP/3, and one that broke two connections which both had answered; a POST and a PUT whose body is read from a reader fail with
+  `error.ConnectionClosed` and are seen by the server once. `client_life_test` (`http3_only`): the same over a new
+  connection, once, also where the first one had answered nobody, and the counts of `Stats.repeated`.
 - `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
   transport, TLS, HTTP/3 and QPACK, 0 failures, none skipped (2026-12-25). Its four cases of a second control, push,
   encoder or decoder stream need more than three unidirectional streams; with three they were skipped as pending.
@@ -1508,6 +1580,17 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Mutation 2027-01-01, second, delta of the client's connections beside a full one, the head start taken from the
+  path and the repeat on a lost connection (79 mutants: `client_pool`, `client_history`, and of `client` and
+  `client_engine` the options, the repeat and what joins them),** ReleaseSafe, schemata, the tests of the pool, of
+  the history, of a full connection, of the repeats, of the race to a visited server and of the options for each:
+  78 killed, 1 equivalent, 0 open. The first run (82) left 11 survivors. Seven were gaps in the tests, now closed: no
+  test had two servers in one pool, three connections to one server of which the first ends, more than one turn after
+  a connection beside had not come up, a second loss on a connection that had answered, or a `more_after_ms` that
+  could be told from its default. Three were code that did nothing (two resets of the wait, which every turn of a
+  connection that is being made does; a choice under `http3_only` between two words for one error): removed.
+  Equivalent: with `race_ms` 0 the history is not asked, and the head start is 0 whatever it says. Lines without a
+  mutant: defaults, declarations, and the lock given back while the history is asked.
 - **Mutation 2027-01-01, delta of the chain's check off the worker (5 mutants: the bound of `tls.chain_threads` in
   `client.zig`; in `client_engine.zig` the option on its way into the TLS options and into the group's threads, the
   bound of chains that are out, and the sum of `Stats.chains_elsewhere`; ReleaseSafe, schemata, the test of
@@ -1645,20 +1728,28 @@ over a kernel's QUIC sockets has to answer these.
   retries and resets. It does not wait for the client's lock if somebody holds it, and says so. That separates lost
   packets from a deadline nobody asked for and from a server that forgot the connection, which the one sighting could
   not. The rigs also ask for a stack trace at a crash in every build mode (`testkit.crashTraces`).
-- **Client: what the race with TCP leaves** (2026-12-31). `race_ms` is a fixed time; one taken from the round trip the
-  path was last seen to have (as Chromium does) would begin TCP sooner on a fast path and spare a slow one the TCP
-  handshake that is thrown away. A request with `RequestOptions.addresses` has no race (`http.Client.warm` takes no
-  pin). Size: S each.
+- **Client: what the race with TCP leaves** (2026-12-31, 2027-01-01). A request with `RequestOptions.addresses` has
+  no race (`http.Client.warm` takes no pin). Size: S. `fallback_ms` is a fixed time still: on a path whose round trip
+  is longer than it, HTTP/3 is given up before a handshake can be over, and only the connection that comes up
+  behind the request's back takes the mark `late` away. The round trip is remembered in this process alone, for 256
+  places.
 - **Client: the addresses are still looked up twice in two cases** (2026-12-31): when the HTTPS record came before the
   addresses and they take longer than `HttpsRecords.wait_ms` behind it (waiting longer would hold up a request for
   which a connection stands over TCP; `http.Client` would have to say whether one does), and when the alternative has
   another name than the origin. Size: S.
-- **Client: a connection without a free stream sends requests over TCP after `full_ms`, never to a second connection
-  of HTTP/3** (2026-12-31; RFC 9114 section 3.3 asks for one). A client with many long answers to one server and no
-  TCP there (`http3_only`) waits. Not asked for.
+- **Client: what the connections beside a full one leave** (2027-01-01). One that was made beside another stays for
+  `idle_ms` after its last request like any connection; it is not closed sooner because the first has streams again.
+  It is made at the address of the connection that stands, never at another of the name. How long the requests wait
+  first is a fixed time (`more_after_ms`), not one taken from what a handshake there costs. No measurement of what a
+  second connection brings a client with many long answers (a benchmark of tunnels or event streams against a server
+  with a small limit).
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
-- **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
+- **Client: what the repeats leave** (2027-01-01). A request that is not repeated after its connection broke fails
+  with what the connection did (`error.ConnectionClosed`, `error.Timeout`), not with `http.Client`'s
+  `error.RequestLost`, which says "sent, no answer, not repeated" over TCP: a caller that handles both protocols has
+  two names for it. A request whose stream the server reset is not repeated. Both: an interceptor of `http.Client`
+  can do it.
 - **Client: a retired connection is one of `connections.max`** until its requests have ended. Size: XS (count only what
   takes requests), once somebody runs with a limit that small.
 - **Client: a change of network that keeps the address, the interface and the router's address**, with no call of
