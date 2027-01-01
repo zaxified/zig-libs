@@ -46,10 +46,7 @@ fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         return rw.writeAll("never");
     }
     if (std.mem.eql(u8, req.path, "/refill")) {
-        // As if another connection had brought a ticket in the meantime.
-        r.mutex.lockUncancelable(r.io);
-        r.entries[0].max_early_data = 14336;
-        r.mutex.unlock(r.io);
+        r.refill();
         rw.setStatus(425);
         return;
     }
@@ -144,6 +141,13 @@ const Rig = struct {
             running += 1;
         }
         return r;
+    }
+
+    /// As if another connection had brought a ticket in the meantime.
+    fn refill(r: *Rig) void {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        r.entries[0].max_early_data = 14336;
     }
 
     fn servers(r: *Rig) [3]*Server {
@@ -554,7 +558,7 @@ test "early data: a proxy forwards after the handshake, with a client that would
 /// Takes connections and does one thing with each.
 const Origin = struct {
     io: std.Io,
-    rig: *const Rig,
+    rig: *Rig,
     listener: net.Server,
     task: std.Io.Future(void),
     does: []const Does,
@@ -569,7 +573,7 @@ const Origin = struct {
         /// Counts the ClientHello as a head, and waits for the client to go.
         stall,
         /// Makes the handshake, reads a request (or HTTP/2's preface) and
-        /// closes without an answer.
+        /// closes without an answer, with a ticket for early data in the cache.
         silence,
         /// The same with an answer, over HTTP/1.1 whatever is offered.
         answer,
@@ -640,7 +644,7 @@ const Origin = struct {
         _ = try conn.reader().peekGreedy(1); // the record that has the head
         while (!std.mem.eql(u8, try conn.reader().takeDelimiterInclusive('\n'), "\r\n")) {}
         _ = o.heads.fetchAdd(1, .seq_cst);
-        if (answer) try conn.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        if (answer) try conn.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") else o.rig.refill();
         try conn.close();
     }
 };
@@ -700,6 +704,22 @@ test "early data: when the connection fails that carried it, one more is made wi
     try testing.expectEqual(1, o.connections.load(.seq_cst));
 }
 
+/// A cookie jar that holds the writing of the request up for a while, which no
+/// cancelation ends.
+const Held = struct {
+    reached: std.atomic.Value(bool) = .init(false),
+
+    fn write(ctx: *anyopaque, _: http.Url, _: *std.Io.Writer, _: []const u8) std.Io.Writer.Error!bool {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        h.reached.store(true, .seq_cst);
+        const nap: std.os.linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&nap, null);
+        return false;
+    }
+
+    fn store(_: *anyopaque, _: http.Url, _: *const http.h1.ResponseHead) void {}
+};
+
 test "early data: a cancelation or the end of the time during the handshake ends the request, and no second connection is made" {
     if (comptime !Server.tls_enabled) return error.SkipZigTest;
     const r = try Rig.create(14336);
@@ -720,6 +740,26 @@ test "early data: a cancelation or the end of the time during the handshake ends
             try testing.expectError(error.Canceled, asked.cancel(r.io));
             try testing.expectEqual(1, o.heads.load(.seq_cst));
             try testing.expectEqual(1, o.connections.load(.seq_cst));
+        }
+        // The same while the early data is made, so that the write has it.
+        {
+            try r.prime(h2);
+            var o: Origin = undefined;
+            try o.start(r, &.{ .stall, .answer });
+            defer o.stop();
+            var held: Held = .{};
+            var opts = r.options(h2);
+            opts.cookie_jar = .{ .ctx = &held, .write_cookies = Held.write, .store = Held.store };
+            var c: Client = .init(r.io, testing.allocator, opts);
+            defer c.deinit();
+            var asked = try r.io.concurrent(Rig.ask, .{ r, &c, Step{ .port = o.port() } });
+            for (0..30_000) |_| {
+                if (held.reached.load(.seq_cst)) break;
+                try r.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            try testing.expectError(error.Canceled, asked.cancel(r.io));
+            try testing.expect(held.reached.load(.seq_cst));
+            try testing.expect(o.connections.load(.seq_cst) <= 1);
         }
         // `total_timeout_ms`, by a cancelation...
         {

@@ -1655,7 +1655,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         // Too Early (RFC 8470 §5.2): the server wants it after the handshake.
         // A 425 to a request that was not early is the caller's.
         if (head.status == 425 and conn.went_early) {
-            if (conn.h2 != null) c.retire(conn) else conn.destroy();
+            conn.destroy(); // over HTTP/2 the stream alone: the pool has the connection
             owned = false;
             no_early = true;
             continue;
@@ -4084,10 +4084,8 @@ const h2glue = struct {
     fn exchange(conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, body: ?[]const u8, strip_sensitive: bool, ask_gzip: bool) Error!h1.ResponseHead {
         const st = conn.h2_stream.?;
         const twice = method.isRepeatable(headers);
-        if (conn.went_early) { // `st.sid` has it
-            begin(st);
-            return awaitHead(st, twice);
-        }
+        // `st.sid`, a new stream, has it.
+        if (conn.went_early) return awaitHead(st, twice);
         var head: Rendered = try .init(conn, method, method_token, url, headers, plan, strip_sensitive, ask_gzip);
         defer head.deinit();
         begin(st);

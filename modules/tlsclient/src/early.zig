@@ -203,6 +203,20 @@ test "early data is for the protocol of the session only, and for a ticket that 
     }
 }
 
+test "setEarly: what the entry had from the ticket before does not stay" {
+    var e: session.ClientSession = .{};
+    try testing.expect(e.setQuic(1, 0xffff_ffff, "h3", "parameters"));
+    try testing.expect(e.setEarly(2, 100, "h2"));
+    try testing.expectEqual(null, e.transportParameters());
+    try testing.expectEqual(@as(u32, 100), e.max_early_data);
+    const long: [256]u8 = @splat('p');
+    try testing.expect(!e.setEarly(3, 200, &long));
+    try testing.expectEqual(@as(u32, 0), e.max_early_data);
+    try testing.expectEqualStrings("", e.alpn());
+    try testing.expect(e.setEarly(3, 200, long[0..255]));
+    try testing.expectEqual(@as(u32, 200), e.max_early_data);
+}
+
 test "settle: taken only with the PSK, the suite and the protocol of the session, and not after a refusal" {
     const e = sessionFor(.AES_256_GCM_SHA384, 1, "h2");
     const fresh = Early.of(&e, &.{"h2"}).?;
