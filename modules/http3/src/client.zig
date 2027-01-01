@@ -793,7 +793,8 @@ const Trip = struct {
                     if (!t.repeatable() or t.req.upgrade != null or !t.req.method.isRepeatable(t.req.headers)) return err;
                     // A connection that answered nobody has the alternative left alone (`follow`): the other way.
                     if (x.barren and c.options.mode == .discover) return .{ .elsewhere = err };
-                    if (!again) return if (c.options.mode == .discover) .{ .elsewhere = err } else err;
+                    // Under `http3_only` there is none, and `elsewhere` is the error.
+                    if (!again) return .{ .elsewhere = err };
                     again = false;
                     _ = c.repeated.fetchAdd(1, .monotonic);
                     continue;

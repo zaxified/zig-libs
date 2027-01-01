@@ -735,6 +735,41 @@ test "a request that may be made twice is made again when its connection breaks 
     }
 }
 
+test "a request that may be made twice, and whose second connection breaks off too, goes over TCP though both had answered" {
+    var options = patient;
+    options.connections.more_after_ms = 200;
+    options.discovery.full_ms = 10_000;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            switch (n) {
+                0 => p.head(id, "200", false),
+                1 => p.say(id, "200", "over h3"),
+                else => p.h3.close(&p.carrier, code.internal_error),
+            }
+        }
+    }.on);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 1;
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    // Two connections: the first has a request that stays, so the next one is answered on another beside it.
+    {
+        var held = try o.http.request(.get, o.url("localhost"), .{});
+        defer held.deinit();
+        try testing.expectEqual(.http3, held.proto());
+        try o.expect("over h3");
+        try testing.expectEqual(1, o.h3.stats().connections_beside);
+    }
+    try o.expect("h1  -");
+    try testing.expectEqual(4, s.requests.load(.acquire));
+    try testing.expectEqual(1, o.h3.stats().repeated);
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
 test "an alternative that breaks off at every request: after three connections, whoever was not sent goes over TCP" {
     var o: Origin = undefined;
     var options = patient;

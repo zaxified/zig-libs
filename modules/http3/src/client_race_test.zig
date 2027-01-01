@@ -214,8 +214,9 @@ fn holdsTheFirst(p: *Script.Peer, id: transport.StreamId, n: u32) void {
 
 test "full: a request behind a connection that has no stream for it goes over TCP after full_ms, and that is no word against HTTP/3" {
     var options = find.patient;
-    options.discovery.full_ms = 30;
-    options.connections.per_server = 1;
+    options.discovery.full_ms = 300;
+    // One more connection would be due long after that.
+    options.connections.more_after_ms = 60_000;
     var o: Origin = undefined;
     try o.init(options, .{}, .{});
     defer o.deinit();

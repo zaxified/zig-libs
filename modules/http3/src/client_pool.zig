@@ -467,8 +467,6 @@ pub fn Pool(comptime E: type) type {
         /// (and so too while somebody is held for one), none is made.
         fn more(p: *Self, o: *Origin) void {
             if (p.places.items.len >= p.settings.connections) return;
-            // The wait that asked for this one is over: the next one is asked for by a wait of its own.
-            o.starved_since = null;
             // Not again in the next turn, and the next: what was in the way of this one is in the way of those.
             p.connect(o, &o.current.?.address, true) catch {
                 o.no_more = true;
@@ -477,7 +475,8 @@ pub fn Pool(comptime E: type) type {
 
         /// When one more connection is due for `o`: requests have waited for a stream since `starved_since`, and
         /// no connection that takes requests had one for them. Null: none is due, now or later. Asked at the end
-        /// of every turn of a connection of `o`, and what it says is the same for all of them.
+        /// of every turn of a connection of `o`, and what it says is the same for all of them. One that is being made
+        /// has turns too, and each ends the wait that was: the next one is asked for by a wait of its own.
         fn moreAt(p: *Self, o: *Origin, now: u64) ?u64 {
             const starved = blk: {
                 const pl = o.current orelse break :blk false;
@@ -579,7 +578,6 @@ pub fn Pool(comptime E: type) type {
                 o.next_dial = null;
                 o.last_error = error.ConnectFailed;
                 o.no_more = false;
-                o.starved_since = null;
                 // The others were slower (RFC 8305 section 5). They end at their next turn, and nobody is told of it: that
                 // an address is slow, or that nobody is there, is no word about the server.
                 for (p.places.items) |other| if (other.origin == o and !other.up) {

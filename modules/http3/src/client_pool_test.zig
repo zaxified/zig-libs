@@ -682,8 +682,10 @@ test "requests that wait for a stream for more_after have one more connection at
     try testing.expectEqual(.connected, second.stage);
     try testing.expect(!second.wants_addresses);
     // One at a time.
-    e.time += 10 * more_after;
-    _ = p.drive(e.places[0], e.time);
+    for (0..3) |_| {
+        e.time += 10 * more_after;
+        _ = p.drive(e.places[0], e.time);
+    }
     try testing.expectEqual(2, e.n);
 
     const third = try ask(&p, false);
@@ -781,8 +783,11 @@ test "one that does not come up beside the others is no word against the address
     try testing.expectEqual(null, second.failure);
     try testing.expectEqual(.connected, second.stage);
     try testing.expectEqual(0, p.counts.beside.load(.monotonic));
-    e.time += 10 * more_after;
-    _ = p.drive(e.places[0], e.time);
+    // The first turn would begin a wait, and the next one end it.
+    for (0..3) |_| {
+        e.time += 10 * more_after;
+        _ = p.drive(e.places[0], e.time);
+    }
     try testing.expectEqual(2, e.n);
 
     // The connection is gone without a turn in which it could have said so: its request is told all the same.
@@ -1002,6 +1007,15 @@ test "a wait for a stream ends with what it asked for: a third connection, and t
         e.time += 1;
         _ = p.drive(e.places[1], e.time);
         try testing.expectEqual(3, e.n);
+        // The first one ends: one of the two beside it has its part, and the other stays where it is.
+        e.up(&p, 2);
+        try testing.expectEqual(2, p.origins.items[0].beside);
+        e.places[0].cause = .lost;
+        try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+        try testing.expectEqual(1, p.origins.items[0].beside);
+        try testing.expect(p.origins.items[0].current == e.places[1]);
+        try testing.expect(!e.places[1].beside and e.places[2].beside);
+        e.gone(&p, 0);
     }
     {
         var e: Engine = .{ .early = .none, .streams = 1 };
@@ -1030,6 +1044,49 @@ test "a wait for a stream ends with what it asked for: a third connection, and t
         _ = p.drive(e.places[1], e.time);
         try testing.expectEqual(3, e.n);
     }
+}
+
+test "the connections to another server are nobody's here: one beside with a free stream there is none for who waits, and none that takes over" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 4, .idle = 1 << 40, .per_route = 3, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    // Two connections for each of two servers, and a request on each. The other server's come first in the pool.
+    var held: [4]*Exchange = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |x| x.drop();
+    for ([_][]const u8{ "b:443>b:443", "a:443>a:443" }) |key| {
+        const i = n;
+        held[n] = try askAt(&p, key, false);
+        n += 1;
+        p.look();
+        try located(&p, held[i], &.{443});
+        e.up(&p, i);
+        held[n] = try askAt(&p, key, false);
+        n += 1;
+        p.look();
+        _ = p.drive(e.places[i], e.time);
+        e.time += more_after;
+        _ = p.drive(e.places[i], e.time);
+        e.up(&p, i + 1);
+        try testing.expect(isOn(held[i + 1], e.places[i + 1]));
+    }
+    try testing.expectEqual(4, e.n);
+    const b = e.places[0].origin;
+    const a = e.places[2].origin;
+    try testing.expect(a != b and a.beside == 1 and b.beside == 1);
+
+    // The other server has a stream free; those who wait here are not helped by that.
+    e.frees(1);
+    _ = p.drive(e.places[1], e.time);
+    const waits = try waitsBehind(&e, &p, 2);
+    defer waits.drop();
+    try testing.expectEqual(e.time + more_after, p.drive(e.places[2], e.time).wait.?);
+
+    e.places[2].cause = .lost;
+    try testing.expectEqual(.done, p.drive(e.places[2], e.time));
+    e.gone(&p, 2);
+    try testing.expect(a.current == e.places[3] and a.beside == 0);
+    try testing.expect(b.current == e.places[0] and b.beside == 1 and e.places[1].beside);
 }
 
 test "the connection ends while one is being made beside it: who waits is told that one is being made, and that one takes the requests" {
