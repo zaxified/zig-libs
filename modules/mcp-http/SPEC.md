@@ -130,6 +130,11 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   transport lock (the watch fired before any call was in flight to cancel) never runs it, and a disconnect that
   beats the call's registration inside `mcp` is kept (`cancelInflightSticky`) and cancels the call at once. Over a
   socket only; socket-free there is no peer to watch.
+- **`Transport.lock` is a required field (2027-01-01).** `mcp.Server` is for one thread at a time and `http.Server` has
+  several, so the old default, `.none`, was wrong for the usual deployment and nothing said so at run time. A lock of
+  our own as the default was the other way: without the server's `Io` it could only block the thread, and since it is
+  held while a tool runs, a tool that waits on an evented server with one thread would stop that server for good.
+  `IoLock` is the ready one; `.none` has to be written out.
 - **No write to a peer under `Transport.lock` (2026-12-25).** `mcp` writes into memory (`SseAdapter`), and the
   request's thread puts it on the response after the release. While a tool runs, a `Feeder` task writes its progress: the
   lock stays with the tool, the wait for the client with the feeder. Giving the lock up around each write was the other
@@ -464,8 +469,6 @@ keep-alive off changes only how often the feeder wakes.
   (b) The share is of an address. A share by authenticated principal (`mcp.AuthInfo`) would serve a deployment
   behind a proxy better; nothing counts by it today.
   (c) The rule for what one address is, is written here, in `mqtt`, `quic` and `http3`.
-- **`Transport.lock` defaults to `.none`**, which is unsafe under `http`'s threaded server (documented): a default
-  that is wrong for the usual deployment (2026-12-31, exposure audit).
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.

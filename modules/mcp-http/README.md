@@ -36,7 +36,8 @@ var server = mcp.Server.init(gpa, .{ .name = "netops", .version = "1.0" });
 defer server.deinit();
 try server.addTool(.{ ... });
 
-var transport = mcphttp.Transport{ .gpa = gpa, .server = &server };
+var mutex: mcphttp.IoLock = .{ .io = io }; // `http.Server` has threads, `mcp.Server` is for one at a time
+var transport = mcphttp.Transport{ .gpa = gpa, .server = &server, .lock = mutex.lock() };
 try router.use(transport.middleware()); // after any auth / origin middleware
 ```
 
@@ -62,7 +63,7 @@ const auth: mcp_http.auth.Auth = .{
     .expected_resource = "https://mcp.example.com/mcp", // RFC 8707 audience
     .required_scopes = &.{"mcp"},
 };
-var transport: mcp_http.Transport = .{ .gpa = gpa, .server = &server, .auth = &auth };
+var transport: mcp_http.Transport = .{ .gpa = gpa, .server = &server, .lock = mutex.lock(), .auth = &auth };
 ```
 
 `scope_for` adds per-operation scopes (403 before the handler runs). A
@@ -85,9 +86,10 @@ deployment, not a hope.
 ## Concurrency
 
 `mcp.Server` is not internally synchronized and `http.Server` serves from
-several connection threads. Inject `Transport.lock` (a `Lock` seam, same shape
-as `jwt.Lock`, with the `std.Io.Mutex` example there) to serialize `handleMessage`,
-or run the server single-threaded. The lock is held while a tool runs, so never a
+several connection threads, so `Transport.lock` serializes `handleMessage`. It has
+no default: `IoLock` (a `std.Io.Mutex`) is the one for a server, a `Lock` of your
+own (same shape as `jwt.Lock`) works too, and `.none` is for a transport that one
+task at a time uses. The lock is held while a tool runs, so never a
 spinlock. Nothing is read from or written to a client under it: a client that does not
 read keeps its own request waiting, not the others.
 
@@ -221,9 +223,9 @@ session-era clients on the same endpoint:
 
   ```zig
   var listens = mcphttp.Listens.init(gpa);
-  var transport = mcphttp.Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = lock };
+  var transport = mcphttp.Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mutex.lock() };
   // later, on any thread, under the same lock as every mcp.Server call:
-  lock.acquire(); _ = server.notifyListChanged(transport.pushSink(), .tools); lock.release();
+  transport.lock.acquire(); _ = server.notifyListChanged(transport.pushSink(), .tools); transport.lock.release();
   // shutting down: listens.finishAll() (http.Server.shutdownGraceful does it too)
   ```
 
@@ -236,8 +238,8 @@ session-era clients on the same endpoint:
 
 - **Events (Beta).** With an `mcp.events.Events` attached to the server, `events/stream` is held open the same way (same
   two conditions), and `Mcp-Name` / `Mcp-Param-*` are checked on the methods that name an event type. The extension
-  needs a clock; `runEvents` is that loop. It is a second thread on the `mcp.Server`: set `Transport.lock`, also on a
-  server that has one thread.
+  needs a clock; `runEvents` is that loop. It is a second thread on the `mcp.Server`: `.none` is wrong for
+  `Transport.lock` then, also on a server that has one thread.
 
   ```zig
   var clock = try io.concurrent(mcphttp.Transport.runEvents, .{ &transport, io });

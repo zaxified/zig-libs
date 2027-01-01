@@ -108,7 +108,7 @@ test "sdk oracle: the official Python SDK's Streamable HTTP exchanges replay byt
     try catalog.register(&server, null);
     var sessions = root.Sessions.init(gpa);
     defer sessions.deinit();
-    var transport: root.Transport = .{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport: root.Transport = .{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
