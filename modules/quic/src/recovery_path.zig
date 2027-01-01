@@ -6,7 +6,8 @@
 const std = @import("std");
 const types = @import("types.zig");
 const congestion = @import("congestion.zig");
-const Pacer = @import("pacer.zig").Pacer;
+const pacer_lib = @import("pacer.zig");
+const Pacer = pacer_lib.Pacer;
 const Instant = types.Instant;
 
 /// RFC 9002 §6.1.2, kGranularity.
@@ -197,15 +198,17 @@ pub const Path = struct {
     /// The pacer held a packet back. A paced sender is not application limited if it would have
     /// filled the window (RFC 9002 §7.8), but what it still has is not known here. So the pause
     /// counts only with the window nearly in use: half of it in slow start, within one burst of the
-    /// pacer after it. Otherwise one refusal per burst lets the window of an application that sends
-    /// in bursts grow without end. BBR does not go by this: it is paced below its window all the
-    /// time, and hears of the window alone (`windowHeldBack`).
+    /// pacer or ten datagrams after it. Otherwise one refusal per burst lets the window of an
+    /// application that sends in bursts grow without end. The ten are for a slow path, where the
+    /// pacer's burst is less: by that alone a window would stand still that was there to be used.
+    /// BBR does not go by this: it is paced below its window all the time, and hears of the window
+    /// alone (`windowHeldBack`).
     pub fn pacerHeldBack(p: *Path, now: Instant) void {
         const window = p.congestion.window();
         const nearly = if (p.congestion.inSlowStart())
             p.in_flight *| 2 >= window
         else
-            p.in_flight +| p.pacer.burst() >= window;
+            p.in_flight +| @max(p.pacer.burst(), @as(u64, pacer_lib.burst_datagrams) * p.max_datagram) >= window;
         if (nearly) p.held_back = now;
     }
 

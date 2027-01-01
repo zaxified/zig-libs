@@ -4,8 +4,9 @@
 //! octets. It fills at a multiple of window / smoothed RTT and holds what one batch may take.
 //!
 //! The bucket holds one millisecond's worth, at least 10 datagrams (the initial window of §7.2) and
-//! at most 64 KiB (one GSO send). Under a controller with a rate of its own the ten datagrams shrink
-//! on a slow path (`setRate`): at once they are a tenth of a second of a link of 1 Mbit/s. A sender that
+//! at most 64 KiB (one GSO send). On a slow path the ten datagrams shrink, once slow start is over or
+//! the controller has a rate of its own (`setRate`): at once they are a tenth of a second of a link of
+//! 1 Mbit/s. A sender that
 //! found the bucket empty is told to come back when a millisecond's worth is there, at least one
 //! datagram: at speed it sends in batches, not packet by packet.
 
@@ -15,8 +16,8 @@ const Instant = types.Instant;
 
 pub const burst_datagrams = 10;
 pub const max_burst = 64 * 1024;
-/// With a controller's own rate: the ten datagrams only as far as they are no more than so many
-/// milliseconds of that rate.
+/// The ten datagrams only as far as they are no more than so many milliseconds of the controller's own
+/// rate, or after slow start of a window per round trip.
 pub const burst_ms = 20;
 /// How much is sent in one go when there is enough speed for it.
 const batch_ns = std.time.ns_per_ms;
@@ -40,12 +41,18 @@ pub const Pacer = struct {
 
     /// The window or the round trip changed. The gain leaves room to use a growing window: 2 in
     /// slow start, 1.25 after it (§7.7 asks for a small factor; both as ngtcp2 and Linux).
+    ///
+    /// The bucket holds ten datagrams at least in slow start; after it as far as they are no more than
+    /// `burst_ms` of a window per round trip, and two datagrams at least.
     pub fn update(p: *Pacer, now: Instant, window: u64, smoothed_rtt: u64, slow_start: bool, max_datagram: u16) void {
         p.fill(now);
         // window <= 4 GiB (congestion.max_window), so this stays under 2^63.
         const gained = if (slow_start) window * 2 else window + window / 4;
         p.rate = @max(1, (gained << rate_bits) / @max(1, smoothed_rtt));
-        const least = @as(u64, burst_datagrams) * max_datagram;
+        const ten = @as(u64, burst_datagrams) * max_datagram;
+        // What the path carries, without the gain. In slow start the window is no measure of that yet.
+        const spell = if (slow_start) ten else @min(ten, window * (burst_ms * std.time.ns_per_ms) / @max(1, smoothed_rtt));
+        const least = @max(2 * @as(u64, max_datagram), spell);
         const octets: u64 = @max(least, @min(p.batch(), max_burst));
         p.capacity = octets << token_bits;
         p.tokens = @min(p.tokens, p.capacity);

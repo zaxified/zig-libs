@@ -439,7 +439,7 @@ flight, 256 octets at least; with BBR 72 octets per packet and the model of 536.
 | CUBIC C, beta | 0.4, 0.7 | RFC 9438 §5 |
 | HyStart++ | 4 to 16 ms, 8 samples, growth / 4, 5 rounds | RFC 9406 §4.3 |
 | pacing gain | 2 in slow start, 1.25 after | ngtcp2, Linux; RFC 9002 §7.7 asks for "small" |
-| pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB; under BBR the 10 only as far as 20 ms of the rate; under BBR with `Marks.l4s` 1 ms of the rate, at least 1 datagram | our choice: one GSO batch; the 20 ms measured (→ *BBR*, at low rates), the millisecond too (→ *Marks the L4S way*) |
+| pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB; the 10 only as far as 20 ms of BBR's rate, or of a window per round trip after slow start (2 at least); under BBR with `Marks.l4s` 1 ms of the rate, at least 1 datagram | our choice: one GSO batch; the 20 ms measured (→ *BBR*, at low rates), the millisecond too (→ *Marks the L4S way*) |
 | answer to the share of CE marks (`Marks.l4s`) | smoothed share: 1/16 of the way per round trip, from 1; cut: a third of it; half a round trip marked while probing = too much in flight; two such round trips end Startup | BBR version 2 as its authors presented it; in no RFC |
 | a classic ECN queue (`Marks.l4s`) | long: over 2 ms and over 2.5 packets; score −8 to 8, classic at 1, not at 0 | ours, measured (→ *Which kind of queue it is*) |
 | ECN test | 10 packets or 3 probe timeouts | RFC 9000 appendix A.4 |
@@ -457,7 +457,7 @@ ahead, the number that is left out, one of another space) and changes nothing.
 - The window grows only for packets that were under way while it was in full use (§7.8). The caller says so by asking
   `mayTransmit`, which is why it is to be asked only with something to send. A full window counts. A refusal of the
   pacer counts only when the window is nearly used (in slow start half of it, after it within one burst of the
-  pacer): §7.8 exempts a paced sender only if it would have filled the window, and what the caller still has is not
+  pacer or ten datagrams, which is more on a slow path): §7.8 exempts a paced sender only if it would have filled the window, and what the caller still has is not
   known here. Counting every refusal let the window of a sender of 150 datagrams per round trip grow from 24 KB to
   39 MB in 300 round trips with 180 KB in flight at most. The same rule, in effect, as Linux's test of whether the
   window limits the sender.
@@ -662,8 +662,18 @@ reading, not measured apart: a sender that the window held back sends what it mi
 samples of the delivery rate fall, and the model with them). Beside CUBIC it also took 70 to 74 % at a queue of one
 product (65 to 70 % with ten datagrams) and 64 to 77 % at a quarter (53 to 63 %): with CUBIC's bucket made as small
 for the measurement the shares were 69 to 71 % and 55 to 59 %, so it is CUBIC's own bursts of ten that overflow the
-queue. The bound of 20 ms leaves every figure at 10 Mbit/s where it was and keeps the gain at 1 Mbit/s. CUBIC on
-the slow link, with its ten datagrams: 23 of the 400 dropped, and the queue of 42 full (→ backlog).
+queue. The bound of 20 ms leaves every figure at 10 Mbit/s where it was and keeps the gain at 1 Mbit/s.
+
+CUBIC and NewReno have the same bound since 2027-01-01, after slow start only. They know no rate of the link; what
+stands for it is the window per smoothed round trip, without the quarter the pacer adds. In slow start that is up to
+twice what the path carries and the first flight is not to be slowed, so the ten datagrams stay. On the same slow link,
+the same bursts, six seeds: at a queue of 4 CUBIC loses 9 to 10 of the 400 packets (23 with ten datagrams), NewReno 13 to
+16 (23). At the queue of 42 nothing changes (0 and 1 lost, the queue full of what the bulk data left): the window is
+24 to 48 packets by then, and with the queue empty that is a rate at which a burst leaves at once whatever the bucket
+holds. At 10 Mbit/s, where the bound bites only when loss holds the window down, one flow uses the link as before, to
+a point or three, and of two flows the first had 49 to 60 % (48 to 58 before; two runs each, so no more than that). A
+refusal of the pacer goes on counting for the window's growth within ten datagrams of it: by the smaller burst alone a
+window stood still that was to grow (RFC 9002 §7.8, the oracle).
 
 Over netem's links (`quicio`'s SPEC, *Over a link*; BBR to our receiver, one or two transfers each) the bound costs
 nothing and, in one bulk transfer, gains nothing either: 1 Mbit/s 5.44 and 5.45 s (5.44 and 5.45 with ten
@@ -2339,14 +2349,10 @@ not change.
   link; no run through a real queue of either kind (DualPI2, CoDel, `fq_codel` with `ce_threshold`) or against another
   stack; the requirements of RFC 9331 §4.3 other than (1) and (3) were not held against this sender (→ *Marks the L4S
   way*, what is not there).
-- **The bucket of CUBIC and NewReno on a slow path** — still ten datagrams at least, however low the rate (BBR's is
-  bound to 20 ms of it since 2026-12-31, → *BBR*, at low rates): on the simulated link of 1 Mbit/s the bursts of an
-  application lose 23 of 400 packets at a queue of one bandwidth delay product and fill a queue of ten. Tried
-  2026-12-31 and taken back: two datagrams once the path has a round trip (`update` told so). Nine tests of the
-  suite went red, which is the work: the window's growth against the RFC 9002 oracle, three of the MTU search, the
-  endpoint's ceiling and its fuzz reach, CUBIC's times and two of the bottleneck. A window-based sender has no
-  rate of the link, only window over round trip, which in slow start is twice what the path carries; the bound
-  wants that settled first (20 ms of window / round trip without the gain is the candidate). Size M.
+- **The window of CUBIC and NewReno after a standing queue** — their bucket is bound on a slow path since 2027-01-01
+  (→ *BBR*, at low rates), which does nothing for an application that turned from bulk data to bursts behind a deep
+  queue: the window the queue had grown stays, and each burst leaves at the rate it stands for. RFC 7661 (experimental)
+  lets a window that is not used shrink. Not begun. Size M.
 - **ACK_FREQUENCY** (draft 14) — done 2026-12-30, and the delay, §6.1, §7 and §8.4 on 2026-12-31 (→ *How often
   packets are acknowledged*). What is left, none of it begun: (a) what an ACK frame's 32 ranges cannot name is
   guarded for packets that come in order (an ACK after 15 that began a range); with reordering on top of gaps a

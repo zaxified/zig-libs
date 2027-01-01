@@ -668,7 +668,6 @@ test "bottleneck: on a slow link the bursts of an application leave BBR 20 ms of
     //                                      this bucket           a bucket of ten datagrams
     //   queue of one BDP (4 packets)       6 dropped (mean)      78 dropped (mean)
     //   queue of ten BDP                   6 packets at most     13 packets at most
-    // (CUBIC, whose pacer keeps the ten datagrams, seed 1: 23 dropped, and 42 at most in the long queue.)
     const Case = struct { name: []const u8, queue_limit: u32, dropped: u64, peak: usize };
     for ([_]Case{
         .{ .name = "bbr, 1 Mbit/s, bursts, queue of one BDP", .queue_limit = 4, .dropped = 25, .peak = 4 },
@@ -691,6 +690,33 @@ test "bottleneck: on a slow link the bursts of an application leave BBR 20 ms of
         try testing.expect(dropped <= c.dropped);
         try testing.expect(w.queue_peak <= c.peak);
         // No burst was held back for it: all 400 packets left (what arrived counts the end of the bulk data too).
+        try testing.expect(arrived + dropped >= 400);
+    };
+}
+
+test "bottleneck: on a slow link the bursts of an application leave CUBIC and NewReno a few datagrams at a time" {
+    // The bursts of the test above. Measured 2027-01-01 at a queue of one BDP, the 400 packets, six seeds:
+    //                 this bucket       a bucket of ten datagrams
+    //   CUBIC         9 to 10 dropped   23 dropped
+    //   NewReno       13 to 16          23
+    // At a queue of ten BDP (42 packets) both buckets are the same: 0 and 1 dropped. The bulk data leave a window
+    // of 24 to 48 packets there, and a window that large is a high rate once the queue is empty.
+    const Case = struct { algorithm: congestion.Algorithm, dropped: u64 };
+    for ([_]Case{
+        .{ .algorithm = .cubic, .dropped = 13 },
+        .{ .algorithm = .new_reno, .dropped = 19 },
+    }) |c| for ([_]u64{ 1, 2, 3 }) |seed| {
+        const profile = slowLink(.{ .queue_limit = 4 });
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{c.algorithm}, .seconds = 30, .seed = seed, .measure_from_us = 10 * sec, .burst = .{ .packets = 20, .every_us = sec, .after_us = 10 * sec } });
+        defer w.deinit();
+        try w.run();
+        w.say(@tagName(c.algorithm));
+        const dropped = w.n.stats.drops(.queue) - w.dropped_before_bursts.?;
+        const arrived = w.flows[0].counted / mss;
+        const p = w.flows[0].ends[0].r.path();
+        if (testkit.getEnv("QUIC_RECOVERY_STATS") != null) std.debug.print("  {t}, seed {d}: dropped {d}, arrived {d}, burst {d}, window {d}\n", .{ c.algorithm, seed, dropped, arrived, p.pacer.burst(), p.congestion.window() });
+        try testing.expect(dropped <= c.dropped);
+        try testing.expect(p.pacer.burst() >= 2 * mss and p.pacer.burst() < 4 * mss);
         try testing.expect(arrived + dropped >= 400);
     };
 }

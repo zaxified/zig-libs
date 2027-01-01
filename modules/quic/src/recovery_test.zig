@@ -1349,10 +1349,20 @@ test "CUBIC gets the times it needs: rounds, samples, rests" {
     try testing.expectEqual(@as(?u64, rest), c.paused);
     const epoch = c.epoch.?;
     s.now += 3000 * ms;
-    while (s.r.mayTransmit(s.now) == .octets) _ = try s.send(.application, .{});
+    // As the pacer lets them go, until the window is full.
+    var times: [2]u64 = .{ 0, 0 };
+    while (true) switch (s.r.mayTransmit(s.now)) {
+        .octets => {
+            times = .{ times[1], s.now };
+            _ = try s.send(.application, .{});
+        },
+        .paced => |at| s.now = at,
+        .congested => break,
+    };
+    try testing.expect(times[0] >= rest + 3000 * ms);
     s.now += 100 * ms;
     _ = try s.ackOne(.application, 13, @intCast(s.r.spaces[2].next - 2));
-    try testing.expectEqual(@as(?u64, epoch + 3000 * ms), c.epoch);
+    try testing.expectEqual(@as(?u64, epoch + (times[0] - rest)), c.epoch);
 }
 
 test "ECN: once failed always failed, and capable only by packets that were marked" {
@@ -1692,6 +1702,17 @@ test "a refusal of the pacer: half the window in slow start, one burst short of 
     p.in_flight += 1;
     p.pacerHeldBack(4);
     try testing.expectEqual(@as(?u64, 4), p.held_back);
+
+    // On a slow path a burst is less, and ten datagrams short of the window is near enough.
+    p.congestion.new_reno = .{ .window = 20_000, .threshold = 20_000 };
+    p.repace(4);
+    try testing.expectEqual(@as(u64, 4_000), p.pacer.burst());
+    p.in_flight = 20_000 - 12_000 - 1;
+    p.pacerHeldBack(5);
+    try testing.expectEqual(@as(?u64, 4), p.held_back);
+    p.in_flight += 1;
+    p.pacerHeldBack(6);
+    try testing.expectEqual(@as(?u64, 6), p.held_back);
 }
 
 test "wouldReceive says what packetReceived then says, and changes nothing" {
