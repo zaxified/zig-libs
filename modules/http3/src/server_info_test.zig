@@ -285,8 +285,15 @@ fn givenUpAt(comptime what: Waits, asking: bool) !u64 {
 }
 
 test "questions keep no request alive: the clocks of the answer and of the body run as without them" {
-    try testing.expectEqual(try givenUpAt(.answer, false), try givenUpAt(.answer, true));
-    try testing.expectEqual(try givenUpAt(.body, false), try givenUpAt(.body, true));
+    // The handler has a thread of its own, and between which two steps of the fake clock its waits begin is the
+    // machine's doing: on a loaded runner the two runs of one case ended 32 and 34 s in (full CI, 2027-01-01). A
+    // question that kept the request alive would keep it for as long as it is asked, which is all the 200 s here.
+    const slack = 5;
+    inline for (.{ Waits.answer, Waits.body }) |what| {
+        const alone = try givenUpAt(what, false);
+        const asked = try givenUpAt(what, true);
+        try testing.expect(@max(alone, asked) - @min(alone, asked) <= slack);
+    }
 }
 
 test "many questions beside many small answers, with an owner that sleeps: no wake-up is lost" {

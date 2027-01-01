@@ -1652,7 +1652,10 @@ jobs:
     needs: since
     if: github.event_name != 'schedule' || needs.since.outputs.changed == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # A release run builds and runs every app in both modes with an empty cache: eleven apps took 30 min 12 s to
+    # the last build but one on 2027-01-01 and the job was cancelled at its 30 (eight apps had fitted). Off a
+    # release run the stamps keep it to minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
