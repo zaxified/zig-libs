@@ -63,6 +63,7 @@ pub const World = struct {
 
     /// In place; the connections are made, and all is quiet.
     pub fn init(x: *World, s: Shape) !void {
+        testkit.crashTraces();
         for ([_]Address{ ip4(2), ip4(3), s.far, s.at, s.near }) |a| {
             var probe = try bound(a, .{});
             probe.close(io);

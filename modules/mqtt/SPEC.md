@@ -6,7 +6,7 @@
 
 **Scope:** parity — Eclipse Mosquitto 2.1.2 broker + client libraries (paho, autopaho, rumqttc, mochi-mqtt): MQTT 3.1.1 and 5.0, QoS 0–2 both ways, sessions, extended AUTH, `$SYS`, bridging, persistence seam, ACL/password files, reconnect + in-flight resume, operator limits (surveyed 2026-09-30, re-surveyed 2026-10-16, gaps closed 2026-10-17)
 
-**Audit:** review 2026-10-01 · mutation 2027-01-01 (343/371, 28 eq) · src ccccebc52dad18ed
+**Audit:** review 2026-10-01 · mutation 2027-01-01 (343/371, 28 eq) · src 89f5f0291b496d9d
 
 **Hardening:** fuzz 2026-10-17 (200,000-run budget per harness clean, MQTT_FUZZ: decode ×4, acl-parse, broker-session) · fuzz 2026-10-19 (100,000 runs, new MQTT_FUZZ harness broker-multi: shared client ids, 3.1.1 + 5.0, persistent sessions, delayed Wills, failing subscriber transports) · ct 2026-10-17 (ctgrind: CONNECT password + auth data tainted, `encode` + `decode`, 0 in-file; `acl.Passwords.verify` password tainted, 0 in acl.zig) · panic 2026-10-29 (sweep of every pub entry point, wire + session, + blind review: clock overflows, per-packet compaction and fanout linear; a non-reading subscriber is cut after `TcpServer.write_timeout_ms` (10 s) instead of blocking publishers; `Config.max_subscription_nodes` 1 Mi)
 
@@ -536,6 +536,11 @@ the drain (they differ only when a connection's write uses up its cancel request
 and the `group.await` after the count is zero. 19 mutants had survived the suite; tests were added for pruning under
 `+` and `#`, the group key left by an allocation failure, serving again after a cancel, a connection for which no
 task starts, refused subscribes and acknowledgements of the wrong kind.
+
+**Source re-pin 2027-01-01 (no run, `ccccebc52dad18ed` → `89f5f0291b496d9d`):** the three refusal counters of
+`TcpServer` are `std.atomic.Value(usize)`, not `u64`: a 32-bit target has no 64-bit atomic add, and
+`portable-mqtt-linux32` did not compile (full CI, the same day; the fast checks do not compile for other targets).
+Three declarations and two comments: no changed line has a mutant site, so none was run. The counts are unchanged.
 
 **Delta mutation 2027-01-01** (who the listener lets in: `hosts.zig`, `TcpServer.admit` / `release` with the
 listener's bound, the share of one address and the caller's `admission`, and the accept loop's use of them),

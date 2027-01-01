@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2056/2165, 109 eq) · src 0b1a084b58aba3c5
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2056/2165, 109 eq) · src b067b86c7d2e7278
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1508,6 +1508,9 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Source re-pin 2027-01-01, second (no run, `0b1a084b58aba3c5` → `b067b86c7d2e7278`):** tests only: the test client
+  of `serve_harness.zig` says how a visit stands when a wait for it runs out (`Client.stuck`, `report`, `watch`, and what
+  a turn leaves for it in `Visit.seen`), with a test of that report; `begin` asks for a stack trace at a crash.
 - **Source re-pin 2027-01-01 (no run, `a6f24ac125f91955` → `0cbc3a67b9b2da31`):** tests only: the test of questions beside
   a request's clocks allows its two runs, each with a thread for the handler, to differ by 5 s (they differed by 2 s once in CI).
 - **Source re-pin 2026-12-31, second (no run, `0d4a57348f2668d4` → `87a0698884405f07`):** tests only: `attack` of
@@ -1624,6 +1627,14 @@ over a kernel's QUIC sockets has to answer these.
   just before the crowd, a slow machine let the crowd in first, and the ceiling refused the honest ones at the door,
   which the test counted as closed (sending the crowd first fails it the same way every time). `attack` waits for the
   honest connections now, and a failure prints its figures. The burn of 2026-12-29 may have been the same; not run again.
+  The first has not come back; what it would leave now (2027-01-01): a wait of the test client that runs out
+  (`Client.join`, `Client.until` of `serve_harness.zig`) prints how the visit stands (`Client.stuck`): its state and its
+  calls, the packets and datagrams of its connection at its last turn, how long ago that turn was and the time it asked
+  to be woken at, the counts of the client's worker (turns, sleeps, receives, sends, what the socket or the kernel
+  dropped), and, where the rig names its server (`Client.watch`), the server's connections, requests, handshakes,
+  retries and resets. It does not wait for the client's lock if somebody holds it, and says so. That separates lost
+  packets from a deadline nobody asked for and from a server that forgot the connection, which the one sighting could
+  not. The rigs also ask for a stack trace at a crash in every build mode (`testkit.crashTraces`).
 - **Client: what the race with TCP leaves** (2026-12-31). `race_ms` is a fixed time; one taken from the round trip the
   path was last seen to have (as Chromium does) would begin TCP sooner on a fast path and spare a slow one the TCP
   handshake that is thrown away. A request with `RequestOptions.addresses` has no race (`http.Client.warm` takes no

@@ -150,6 +150,8 @@ pub const Peer = struct {
 
     /// `p` stays where it is from here on.
     pub fn init(p: *Peer) !void {
+        // A crash of a test with sockets and threads names its place in every build mode.
+        testkit.crashTraces();
         var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
         try io.randomSecure(&seed);
         p.* = .{ .csprng = .init(seed) };

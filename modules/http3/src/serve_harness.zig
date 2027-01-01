@@ -106,6 +106,8 @@ pub const extra = @max(@sizeOf(quic.Connection), 8 << 10) - (8 << 10);
 
 /// `init`, `start` and the address; a skip where there is no loopback.
 pub fn begin(s: *serve.Server, gpa: Allocator, options: serve.Options) !void {
+    // A crash of a test with workers and handler threads names its place in every build mode.
+    testkit.crashTraces();
     s.init(gpa, io, options) catch |err| return switch (err) {
         error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
         else => err,
@@ -233,10 +235,21 @@ pub const Visit = struct {
     resumed: bool = false,
     early: bool = false,
     closed: ?transport.Closed = null,
+    /// How its connection stood at its last turn: what `Client.stuck` says of a visit that does not come to
+    /// where a test waits for it.
+    seen: Seen = .{},
 
     state: std.atomic.Value(State) = .init(.waiting),
 
     pub const State = enum(u8) { waiting, open, over, refused };
+
+    pub const Seen = struct {
+        turns: u64 = 0,
+        /// The clock of the last turn, and the time it asked to be woken at, if it asked for one.
+        at: ?quic.Instant = null,
+        wait: ?quic.Instant = null,
+        stats: quic.connection.Stats = .{},
+    };
 
     fn start(t: *Group.Task, w: *Group.Worker) void {
         const v: *Visit = @fieldParentPtr("task", t);
@@ -300,6 +313,10 @@ const App = struct {
         a.client.lock.lockUncancelable(io);
         defer a.client.lock.unlock(io);
         const v = s.v;
+        v.seen.turns += 1;
+        v.seen.at = now;
+        v.seen.wait = null;
+        defer v.seen.stats = s.carrier.c.stats;
         while (true) {
             var any = false;
             while (s.carrier.event()) |e| {
@@ -327,7 +344,8 @@ const App = struct {
             s.h3.close(&s.carrier, code.no_error);
             return .again;
         };
-        return .{ .wait = s.h3.nextDeadline(now) };
+        v.seen.wait = s.h3.nextDeadline(now);
+        return .{ .wait = v.seen.wait };
     }
 
     pub fn gone(a: *App, s: *Conn) void {
@@ -494,6 +512,8 @@ pub const Client = struct {
     /// The last one a server gave for the next visit. Once: nobody reads it while another comes.
     token: [128]u8 = undefined,
     token_len: std.atomic.Value(u32) = .init(0),
+    /// See `watch`.
+    server: ?*const serve.Server = null,
     apps: [1]App = undefined,
     group: Group = undefined,
 
@@ -548,26 +568,96 @@ pub const Client = struct {
         }.f);
     }
 
-    /// Whether `done(ctx, v)`, asked under the lock, in 20 seconds (`HTTP3_PATIENCE`).
+    /// Whether `done(ctx, v)`, asked under the lock, in 20 seconds (`HTTP3_PATIENCE`). If not, `stuck` says how
+    /// the visit stands.
     pub fn until(c: *Client, v: *Visit, ctx: anytype, comptime done: fn (@TypeOf(ctx), *Visit) bool) !void {
         const Both = struct { c: *Client, v: *Visit, ctx: @TypeOf(ctx) };
-        try wait(Both{ .c = c, .v = v, .ctx = ctx }, struct {
+        wait(Both{ .c = c, .v = v, .ctx = ctx }, struct {
             fn f(b: Both) bool {
                 b.c.lock.lockUncancelable(io);
                 defer b.c.lock.unlock(io);
                 return done(b.ctx, b.v);
             }
-        }.f);
+        }.f) catch |err| {
+            if (err == error.Stuck) c.stuck(v);
+            return err;
+        };
     }
 
-    /// To its end.
-    pub fn join(_: *Client, v: *Visit) !void {
-        try wait(v, struct {
+    /// To its end. If it does not come, `stuck` says how the visit stands.
+    pub fn join(c: *Client, v: *Visit) !void {
+        wait(v, struct {
             fn f(x: *Visit) bool {
                 return x.over();
             }
-        }.f);
+        }.f) catch |err| {
+            if (err == error.Stuck) c.stuck(v);
+            return err;
+        };
         try testing.expectEqual(Visit.State.over, v.state.load(.acquire));
+    }
+
+    /// The server whose counts `stuck` adds to its own. It has to live as long as this client waits for visits.
+    pub fn watch(c: *Client, s: *const serve.Server) void {
+        c.server = s;
+    }
+
+    /// Of a visit that did not come to where a test waited for it, on stderr (the test fails): its state and
+    /// calls, how its connection stood at its last turn and how long ago that was, what the client's worker has
+    /// counted, and with `watch` the server's counts. A visit that stood still once on a loaded machine
+    /// (2026-12-29) left nothing of this, so nobody could say whether packets were lost, a deadline was never
+    /// asked for, or the server had forgotten the connection.
+    pub fn stuck(c: *Client, v: *Visit) void {
+        var text: [4096]u8 = undefined;
+        var w: Io.Writer = .fixed(&text);
+        c.report(v, &w) catch {};
+        std.debug.print("{s}", .{w.buffered()});
+    }
+
+    /// What `stuck` prints, into `out`.
+    pub fn report(c: *Client, v: *Visit, out: *Io.Writer) Io.Writer.Error!void {
+        const now = c.group.now();
+        const w = c.group.stats(0);
+        // A worker that stands with the lock held is one of the answers: say so instead of waiting for it.
+        const locked = c.lock.tryLock();
+        defer if (locked) c.lock.unlock(io);
+        if (!locked) try out.writeAll("stuck: the client's lock is held; the visit is read without it\n");
+        try out.print("stuck: visit {t}, its link {s}, closed {s}, {d} octets of streams out, frozen {}, calls:", .{
+            v.state.load(.acquire),
+            if (v.link != null) "there" else "none",
+            if (v.closed != null) "yes" else "no",
+            v.on_wire,
+            c.frozen.load(.acquire),
+        });
+        for (v.calls) |*call| try out.print(" {t}", .{call.end});
+        try out.writeAll("\n");
+        const n = &v.seen;
+        if (n.at) |at| {
+            try out.print("stuck: its connection after {d} turns, the last {d} ms ago: packets {d} sent, {d} received, {d} lost; datagrams {d} sent, {d} received; ", .{
+                n.turns,                    (now -| at) / std.time.ns_per_ms, n.stats.packets_sent,
+                n.stats.packets_received,   n.stats.packets_lost,             n.stats.datagrams_sent,
+                n.stats.datagrams_received,
+            });
+            if (n.wait) |t| {
+                if (t >= at) {
+                    try out.print("it asked to be woken {d} ms after that turn\n", .{(t - at) / std.time.ns_per_ms});
+                } else {
+                    try out.print("it asked to be woken {d} ms before that turn\n", .{(at - t) / std.time.ns_per_ms});
+                }
+            } else try out.writeAll("it asked for no time\n");
+        } else try out.writeAll("stuck: its connection had no turn\n");
+        try out.print("stuck: the client's worker: {d} turns, {d} sleeps, {d} receives of {d} messages, {d} sends, {d} full, {d} lost, {d} receive errors, {d} dropped by the kernel; packets {d} sent, {d} received, {d} lost\n", .{
+            w.turns,          w.sleeps,       w.receives,     w.messages,         w.sends,        w.full, w.lost,
+            w.receive_errors, w.kernel_drops, w.packets_sent, w.packets_received, w.packets_lost,
+        });
+        const s = c.server orelse return;
+        const all = s.stats();
+        const t = all.transport;
+        try out.print("stuck: the server: {d} connections now of {d} opened, {d} requests, {d} rejected, {d} handlers run, {d} wait; packets {d} sent, {d} received, {d} lost; handshakes {d} begun, {d} done, {d} refused; {d} retries, {d} resets, {d} dropped by the kernel\n", .{
+            all.connections, all.connections_opened, all.requests,   all.rejected, all.running,       all.waiting,
+            t.sent,          t.received,             t.lost,         t.handshakes, t.handshakes_done, t.handshakes_refused,
+            t.retries,       t.resets,               t.kernel_drops,
+        });
     }
 
     /// A visit from its beginning to its end.
