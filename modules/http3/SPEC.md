@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2056/2165, 109 eq) · src b067b86c7d2e7278
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2060/2170, 110 eq) · src 7b8d6e0bb29327bc
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1508,6 +1508,13 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Mutation 2027-01-01, delta of the chain's check off the worker (5 mutants: the bound of `tls.chain_threads` in
+  `client.zig`; in `client_engine.zig` the option on its way into the TLS options and into the group's threads, the
+  bound of chains that are out, and the sum of `Stats.chains_elsewhere`; ReleaseSafe, schemata, the test of
+  `client_life_test` "tls.chain_threads: …" for each):** 4 killed, 1 unobservable, 0 open. Unobservable: the bound of
+  chains out at once lowered to one. A second chain that comes while one is out is then judged by the worker, with
+  the same verdict, and a test of `Client` cannot place two chains out at once; `quicio`'s test of the bound holds a
+  signer for that.
 - **Source re-pin 2027-01-01, second (no run, `0b1a084b58aba3c5` → `b067b86c7d2e7278`):** tests only: the test client
   of `serve_harness.zig` says how a visit stands when a wait for it runs out (`Client.stuck`, `report`, `watch`, and what
   a turn leaves for it in `Visit.seen`), with a test of that report; `begin` asks for a stack trace at a crash.

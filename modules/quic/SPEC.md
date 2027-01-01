@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (3950/4110, 160 eq) · src fc6474840122063a
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (3965/4126, 161 eq) · src 8f00dda189a1fa8c
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -2078,6 +2078,15 @@ where a count begins, moves and ends; the tests of `endpoint_hosts_test`, `endpo
 `endpoint_rules_test` and `endpoint_load_test` for each):** 33 killed, 0 open. Twelve of them by the town's audit
 of the two rows, which the new tests call after every step, or by the count going below zero; the others by what
 the tests expect of who comes in.
+
+**Mutation 2027-01-01, delta of a chain that is judged elsewhere (16 mutants, ReleaseSafe: 8 of `handshake.zig`, the
+notice on its way up, what is owed and the verdict's way down; 7 of `connection.zig`, the notice, the request, the
+answer of a connection that is over and the release of TLS; 1 of `connection_receive.zig`; the tests of
+`connection_unit_test` and of the handshake for each):** 15 killed, 1 equivalent, 0 open. The first run left three.
+Two were gaps in the test and are cases of it now: a verdict given to a server's connection, and a client whose
+verdict is in and whose connection ends before the handshake is confirmed, which releases its TLS state at the next
+turn. Equivalent: `Handshake.chainRequest` without its look at the handshake's own failure. A client's handshake is
+marked failed only where its TLS has failed, and that has no request then; the look was removed after the run.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
