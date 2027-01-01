@@ -2241,6 +2241,9 @@ test "mux: over HTTP/2 a content-length over a body's limit is answered at the h
         // Fewer octets than it declared, then its end: still the 413.
         const fewer = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 2, true) }}, &.{1}, false);
         try testing.expectEqualStrings(whole, fewer);
+        // And more of them.
+        const more = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 12, true) }}, &.{1}, false);
+        try testing.expectEqualStrings(whole, more);
 
         // A head that is no request is not answered, whatever it declares.
         const bad = comptime T.openWith(1, "POST", path, &.{

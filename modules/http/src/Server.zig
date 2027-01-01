@@ -3717,8 +3717,8 @@ noinline fn requestEncodingOf(head: *const h1.RequestHead) gzip.RequestEncoding 
 noinline fn routeBodyCap(opts: *const StreamOptions, head: *const h1.RequestHead, target: []const u8, path: []const u8) ?u64 {
     const limits = opts.body_limits.?(opts.context, .{ .first = .{ .head = head, .target = target, .path = path, .tls = opts.is_tls } });
     if (opts.control) |c| if (c.tr) |t| t.bodyClocks(limits);
-    const most = limits.max_bytes orelse return opts.max_body_bytes;
-    return if (most == std.math.maxInt(u64)) null else most;
+    // (`maxInt(u64)`, "no limit", is a limit no body reaches.)
+    return limits.max_bytes orelse opts.max_body_bytes;
 }
 
 /// Did the request body's framing decoder refuse the wire bytes? Out of line:
@@ -16354,6 +16354,34 @@ test "body_limits over HTTP/1.1: a rate is judged over windows of the time its r
     b.count(200, 5);
     b.count(10, 145);
     try testing.expectEqual(290 + 300, b.left());
+}
+
+test "body_limits over HTTP/1.1: the linger before a close is not under a route's clocks" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try cancelListener(io);
+    defer server.deinit(io);
+    var pair = try SilentPeer.open(io, &server);
+    defer pair.close(io);
+
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var watch: Watch = .{ .stream = pair.conn };
+    var tr: TimeoutReader = .init(&sr, io, &watch, 600, 0, &buf);
+    // A route's rate whose window is spent with too few octets (a chunked
+    // body that ran into its limit, say): a read under it is late at once.
+    tr.body = .{ .need = 1, .window_ns = 1, .waited_ns = 1 };
+    // The client sends what it still had and ends.
+    var pw = pair.peer.writer(io, &.{});
+    try pw.interface.writeAll("the rest of the body");
+    try pw.interface.flush();
+    try pair.peer.shutdown(io, .send);
+    // Read and dropped to the client's end, by the linger's own clock.
+    lingerUnread(io, pair.conn, &tr);
+    try testing.expect(!tr.timed_out);
+    try testing.expectEqual(TimeoutReader.BodyClock{}, tr.body);
 }
 
 fn maStalledReaderTimeout(opts: Options, want: anyerror) !void {

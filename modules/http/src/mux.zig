@@ -1570,11 +1570,9 @@ pub fn Mux(comptime Session: type) type {
         /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
         pub fn takeEnd(job: *Job) bool {
             // Refused at its head: its octets were dropped uncounted, so it is
-            // not judged by them, and its 413 is still owed.
-            if (job.too_long) {
-                job.complete = true;
-                return true;
-            }
+            // not judged by them, and its 413 is still owed. (Nothing waits
+            // for its end, and its owner stops nothing of a stream that ended.)
+            if (job.too_long) return true;
             // Given up: `takeBody` drops what comes for it, so this is not the end
             // of what its reader has. The job is not judged by it either.
             if (job.rst) return true;
@@ -2021,8 +2019,7 @@ pub fn Mux(comptime Session: type) type {
             const over_cap = job.over_cap;
             const too_long = job.too_long;
             const body_cap = job.bodyCap(s.opts.max_body_bytes);
-            // The head ended it. (One refused by its length is not counted.)
-            const short = !too_long and job.complete and (job.remaining orelse 0) != 0;
+            const short = job.complete and (job.remaining orelse 0) != 0; // the head ended it
             // Buffered surface only: the whole body is already in, and nothing
             // appends to a dispatched buffered job (`onData` guards on it), so
             // this slice is stable for the handler's lifetime.
