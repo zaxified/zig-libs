@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3262/3646, 384 eq) · src ac7d64484c2e29a2
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3302/3687, 385 eq) · src 507cc465bed308f0
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -1154,6 +1154,16 @@ under *Anchoring*.
   nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
   since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
   and the peer counts its connection threads that ended and says how its acceptor ended.
+- **Delta mutation 2027-01-01 of TLS resumption and early data in the client** (`Client.zig`: which request goes early,
+  the request made ahead of the handshake over both protocols, what follows an answer of 425, a refusal and a lost
+  connection, the second dial, the cancelation in a handshake; `no_early_data` of the proxy; `Method.isSafe`; the line
+  of `Server.zig` that hands HTTP/2 the probe of early data): 41 mutants, ReleaseSafe, schemata, the early-data tests
+  for each: 40 killed, 1 equivalent, 0 open. Five of a first round of 43 survived. Two changed lines that did nothing,
+  which are gone. Two are killed by new cases: a second attempt with a ticket that came in the meantime, and a
+  cancelation that the handshake's write meets. Equivalent: the id of the early stream forgotten once its exchange
+  has it, where nobody reads it again. A read-only review of the change had one HIGH finding, confirmed by a run and
+  fixed: a cancelation in the handshake came out as a failed connect, which is dialed once more, with the
+  cancelation spent and no clock left.
 - **Delta mutation 2027-01-01 of the cap on a connection's streams and of the names `Connection` lists**
   (`h2_server.zig`: `takeNoMore` and its two calls, `isDone`, the wake of the reading task, the streams refused above
   a GOAWAY; `proxy.zig`: `Listed` and its four uses): 38 mutants, ReleaseSafe, schemata: 36 killed (one by time limit:
@@ -1198,8 +1208,9 @@ under *Anchoring*.
   `h2_server.zig` and `tls_listener.zig`: the probe and its three uses, the listener's answer, `ReplayLock`, the two
   lines removed from `bind` and from the session put back), ReleaseSafe, schemata, the tests of `widen_test.zig` and
   "h2 early data" for each: 20 mutants, 19 killed, 1 unobservable, 0 open. The unobservable one is the line of the
-  socket server that hands the probe to HTTP/2: the whole suite passes without it (the test lane has no TLS session
-  with ALPN `h2` and early data), and `tools/early.zig` fails four of its fifteen connections without it. Not among
+  socket server that hands the probe to HTTP/2: the whole suite passed without it (the test lane had no TLS session
+  with ALPN `h2` and early data; it has since the client sends early data, and kills the mutant), and
+  `tools/early.zig` fails four of its fifteen connections without it. Not among
   the mutants, because no test can see it without a thread sanitizer: the session's guard around the probe's read
   of the handshake state (added after the review). A read-only review of the change (2026-12-31) found no request
   that is read before the Finished and left unmarked; its one MEDIUM finding is the unobservable mutant above and
