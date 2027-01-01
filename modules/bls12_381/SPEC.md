@@ -959,7 +959,12 @@ batch bounds of the Miller loop, all of them values the module makes itself. The
 
 ## Backlog / deferred
 
-Nothing open.
+- **NEXT: say plainly that pairing curves are on the "mitigate immediately" list** (owner 2027-01-01; statement of ODNI, ONCD, NSA,
+  CISA and NIST, 2026-12-30). A short warning at the top of the README of `bls12_381`, `bn254`, `tlock`, `drand`, `ibe`, `bbs`,
+  `groth16`, `coconut` and the other modules built on them, and of `example-apps/timecapsule`: what breaks when the curve
+  does (early opening of a time lock, forged signatures, credentials and proofs), that no public attack is known, and that
+  these are not for new long-lived secrets. `timelock_envelope` has the quantum half of this text; its HQC lock keeps the
+  content closed, only the time lock would fall. Text only, no code.
 
 ## Roadmap
 
