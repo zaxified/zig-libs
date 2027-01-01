@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src e8b883f388f88511
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src 15baccbf537f25ef
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1604,6 +1604,8 @@ over a kernel's QUIC sockets has to answer these.
 - **Source re-pin 2027-01-01, third (no run, `7b8d6e0bb29327bc` → `66f44fb23a257e8b`):** tests only: a new file,
   `server_declared_test.zig` (a request whose head declares more than its route's limit is answered 413 at the head
   and its stream is not reset), and its import in `root.zig`.
+- **Source re-pin 2027-01-01, third (no run, `e8b883f388f88511` → `15baccbf537f25ef`):** tests only: the page of 100 requests stands beside 12
+  slow clients, not 24, which were more than its ceiling of 2 MiB has room for.
 - **Source re-pin 2027-01-01, second (no run, `0b1a084b58aba3c5` → `b067b86c7d2e7278`):** tests only: the test client
   of `serve_harness.zig` says how a visit stands when a wait for it runs out (`Client.stuck`, `report`, `watch`, and what
   a turn leaves for it in `Visit.seen`), with a test of that report; `begin` asks for a stack trace at a crash.
