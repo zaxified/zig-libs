@@ -98,7 +98,8 @@ const Rig = struct {
             .tls = &rig.tls,
             .address = .{ .ip4 = .loopback(0) },
             .connections = .{ .idle_timeout_ms = o.quiet_ms },
-            .handlers = .{ .threads = @intCast(o.handlers), .per_connection = o.handlers },
+            // One connection may have every thread here: all clients of a test are one host.
+            .handlers = .{ .threads = @intCast(o.handlers), .per_connection = o.handlers, .per_address = 0 },
         }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
         errdefer rig.server3.deinit();
         try rig.server3.start();

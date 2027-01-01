@@ -1018,7 +1018,7 @@ fn handlersHold(gone: bool) !void {
         for (&bad) |*v| away += @intFromBool(v.over());
         try testing.expectEqual(bad.len, running.load(.monotonic) + away);
         try testing.expect(t.memory_closed <= away);
-        try testing.expect(t.memory_held <= o.connections.max_memory / 32 * 33);
+        try testing.expect(t.memory_held <= o.connections.max_memory.? / 32 * 33);
     }
     for (&idle) |*v| try testing.expect(!v.over());
     for (&idle) |*v| c.leave(v);
@@ -1536,4 +1536,60 @@ test "max_memory: what a client left unread is free when it closes, while its ha
     // All of them are still there.
     try testing.expectEqual(@as(@TypeOf(t.running), 2 * crowd), t.running);
     try testing.expectEqual(@as(u64, 0), t.transport.memory_closed);
+}
+
+test "max_memory: null is 1 GiB for the whole server and 64 MiB a worker at least; a number is each worker's as it is; 0 counts nothing" {
+    const Connections = serve.Options.Connections;
+    const gib = 1 << 30;
+    for ([_]struct { workers: u16, each: u64 }{
+        .{ .workers = 1, .each = gib },
+        .{ .workers = 2, .each = gib / 2 },
+        .{ .workers = 3, .each = gib / 3 },
+        .{ .workers = 15, .each = gib / 15 },
+        .{ .workers = 16, .each = 64 * mib },
+        .{ .workers = 17, .each = 64 * mib },
+        .{ .workers = 256, .each = 64 * mib },
+    }) |case| try testing.expectEqual(case.each, (Connections{}).memory(case.workers));
+    try testing.expectEqual(@as(u64, 5 * mib), (Connections{ .max_memory = 5 * mib }).memory(64));
+    try testing.expectEqual(@as(u64, 2 * gib), (Connections{ .max_memory = 2 * gib }).memory(1));
+    try testing.expectEqual(@as(u64, 0), (Connections{ .max_memory = 0 }).memory(1));
+
+    // And that is what each worker of a server has.
+    for ([_]struct { given: ?u64, each: u64 }{
+        .{ .given = null, .each = gib / 2 },
+        .{ .given = 8 * mib, .each = 8 * mib },
+        .{ .given = 0, .each = 0 },
+    }) |case| {
+        errdefer std.debug.print("max_memory: {?d}\n", .{case.given});
+        var o = h.plain(handler, null);
+        o.workers = 2;
+        o.connections.max_memory = case.given;
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, o);
+        defer s.deinit();
+        const engine = &s.engine.user;
+        for (engine.apps, engine.group.workers) |*a, *w| {
+            try testing.expectEqual(case.each != 0, a.counts);
+            try testing.expectEqual(case.each, if (w.e.cfg.ceiling) |x| x.octets else 0);
+        }
+    }
+
+    // A bound under 1 MiB is a mistake in the units, and 1 MiB is a bound.
+    for ([_]struct { given: u64, begins: bool }{
+        .{ .given = 1, .begins = false },
+        .{ .given = mib - 1, .begins = false },
+        .{ .given = mib, .begins = true },
+    }) |case| {
+        errdefer std.debug.print("max_memory: {d}\n", .{case.given});
+        var o = h.plain(handler, null);
+        o.connections.max_memory = case.given;
+        var s: serve.Server = undefined;
+        if (h.begin(&s, testing.allocator, o)) |_| {
+            defer s.deinit();
+            try testing.expect(case.begins);
+        } else |err| {
+            try testing.expectEqual(error.InvalidOptions, err);
+            try testing.expect(!case.begins);
+        }
+    }
 }

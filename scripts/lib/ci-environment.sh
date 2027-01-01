@@ -781,6 +781,13 @@ mkdir -p .zig-cache/interop-connectudp
 (cd modules/connectudp/tools/masquego && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-connectudp/masquego" .) >/tmp/masquego.log 2>&1 \
     && echo "connectudp's masque-go peer: OK" || { echo "connectudp's masque-go peer: build failed"; tail -20 /tmp/masquego.log; }
 else not_needed connectudp; fi
+# connectip: connect-ip-go's CONNECT-IP proxy and client on quic-go (tools/connectipgo, versions and hashes in
+# its go.sum), at the path tools/interop.zig starts it from. The program makes its certificate with openssl.
+if needs connectip; then
+mkdir -p .zig-cache/interop-connectip
+(cd modules/connectip/tools/connectipgo && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-connectip/connectipgo" .) >/tmp/connectipgo.log 2>&1 \
+    && echo "connectip's connect-ip-go peer: OK" || { echo "connectip's connect-ip-go peer: build failed"; tail -20 /tmp/connectipgo.log; }
+else not_needed connectip; fi
 # jwt: jose under Node, for the client's program (tools/dpop_oracle).
 if needs jwt; then
 podman pull -q docker.io/library/node@sha256:1e2a191da7ef812346099744c3eabe9206ad21fdde53e9c2f5d2eaa76aeb60e0 >/dev/null 2>&1 \
