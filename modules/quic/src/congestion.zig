@@ -87,7 +87,8 @@ pub const Marks = enum {
     /// identifier of RFC 9331, the reduction follows the share of packets that came marked, and the pacer
     /// lets no more than a millisecond of the rate leave at once. A queue that lets packets wait long and
     /// marks few of them is a classic one: its marks are answered as with `classic` while it is found to
-    /// be that (`classic_queue`), as RFC 9331 §4.3 asks of a sender on the open Internet.
+    /// be that (`classic_queue`), as RFC 9331 §4.3 asks of a sender on the open Internet. Among many flows on
+    /// a slow link it is not found (SPEC, *Which kind of queue it is*).
     l4s,
 };
 

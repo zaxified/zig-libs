@@ -24,6 +24,8 @@ const one = 256;
 const sticky = 8 * one;
 /// Longer than an L4S queue lets a packet wait without a mark, and shorter than a classic one wants to be.
 const long = 2 * std.time.ns_per_ms;
+/// Long however slow the sender is: what CoDel lets a queue wait before it thinks of a mark (RFC 8289 §4.4).
+const longest = 5 * std.time.ns_per_ms;
 
 pub const ClassicQueue = struct {
     /// Of the frame under way.
@@ -44,12 +46,13 @@ pub const ClassicQueue = struct {
     }
 
     /// The frame is over. `waited`: by how much the round trip of its newest packet was longer than the shortest;
-    /// null: that is not known. `packet_time`: what the path takes for one packet; a queue cannot mark before
-    /// one or two are there.
+    /// null: that is not known. `packet_time`: what one packet takes at the sender's rate; a queue cannot mark
+    /// before one or two are there. That rate may be a small part of the link's, where others share it, so the
+    /// allowance has an end.
     pub fn frame(q: *ClassicQueue, waited: ?u64, packet_time: u64) void {
         q.packets +|= q.capable;
         q.marks +|= q.marked;
-        if (waited) |t| if (t > @max(long, packet_time *| 5 / 2)) {
+        if (waited) |t| if (t > @max(long, @min(longest, packet_time *| 5 / 2))) {
             q.long_unmarked +|= q.capable - q.marked;
         };
         q.capable = 0;
@@ -128,14 +131,17 @@ test "a queue that stands and marks now and then is classic after ten round trip
     try testing.expectEqual(@as(i16, 100), q.score);
 }
 
-test "waited long: more than two milliseconds, and more than two and a half packets take" {
+test "waited long: more than two milliseconds and more than two and a half packets take, and five in any case" {
     const Case = struct { waited: ?u64, packet_time: u64, unmarked: u32 };
     for ([_]Case{
         .{ .waited = 2 * ms, .packet_time = 0, .unmarked = 0 },
         .{ .waited = 2 * ms + 1, .packet_time = 0, .unmarked = 5 },
         .{ .waited = 2 * ms + 1, .packet_time = 800_000, .unmarked = 5 },
-        .{ .waited = 30 * ms, .packet_time = 12 * ms, .unmarked = 0 },
-        .{ .waited = 30 * ms + 1, .packet_time = 12 * ms, .unmarked = 5 },
+        .{ .waited = 4 * ms, .packet_time = 1_600_000, .unmarked = 0 },
+        .{ .waited = 4 * ms + 1, .packet_time = 1_600_000, .unmarked = 5 },
+        // A sender of 1 Mbit/s among others: two and a half packets of its own would be 24 ms.
+        .{ .waited = 5 * ms, .packet_time = 9_600_000, .unmarked = 0 },
+        .{ .waited = 5 * ms + 1, .packet_time = 9_600_000, .unmarked = 5 },
         .{ .waited = null, .packet_time = 0, .unmarked = 0 },
         .{ .waited = std.math.maxInt(u64), .packet_time = std.math.maxInt(u64), .unmarked = 5 },
     }) |c| {

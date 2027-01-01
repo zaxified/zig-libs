@@ -59,10 +59,10 @@ pub const Pacer = struct {
     }
 
     /// The rate of a controller that has one of its own, in octets per second, and what that
-    /// controller lets leave at once (`quantum`, octets). The bucket holds `update`'s ten datagrams
-    /// as far as they are no more than `burst_ms` of the rate, the quantum where that is less, one
-    /// datagram at least and 64 KiB at most. From 4.8 Mbit/s up (datagrams of 1200) that is what
-    /// `update` gives; below it a burst stays a short piece of the link's time.
+    /// controller lets leave at once (`quantum`, octets). The bucket holds ten datagrams as far as
+    /// they are no more than `burst_ms` of the rate, the quantum where that is more, one datagram at
+    /// least and 64 KiB at most. Ten it is from 4.8 Mbit/s up (datagrams of 1200); below that a burst
+    /// stays a short piece of the link's time.
     ///
     /// Without a quantum the bucket is a millisecond of the rate and no more, one datagram at least:
     /// for a path whose queue marks whatever waits (`congestion.Marks.l4s`), where each datagram

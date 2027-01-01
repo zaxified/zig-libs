@@ -587,7 +587,7 @@ test "bbr, marks the L4S way: what a packet waited in the queue is told without 
         // Four packets without a mark that waited long, and one mark, of five: three fifths.
         .{ .delay_us = 0, .score = -2048 + 153 },
         // The same round trip, and most of what it was longer the peer had kept the ACK back.
-        .{ .delay_us = 20_000, .score = -2048 },
+        .{ .delay_us = 16_000, .score = -2048 },
     }) |c| {
         var s = l4s();
         defer s.deinit();
@@ -597,8 +597,9 @@ test "bbr, marks the L4S way: what a packet waited in the queue is told without 
         _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 4 }}, counts(0, 5, 0));
         try testing.expect(m.queue.packets == 0 and m.queue.score == -2048);
         for (0..5) |_| _ = try s.send(.application, .{});
-        const packet_time = 1200 * @as(u64, std.time.ns_per_s) / m.bw;
-        s.now += 50 * ms + packet_time * 5 / 2 + 10 * ms;
+        // At this rate five milliseconds are the bound; the delay leaves exactly those.
+        try testing.expect(1200 * @as(u64, std.time.ns_per_s) / m.bw > 2 * ms);
+        s.now += 50 * ms + 21 * ms;
         _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 9 }}, .{ .delay = c.delay_us / 8, .ecn = .{ .ect0 = 0, .ect1 = 9, .ce = 1 } });
         try testing.expectEqual(c.score, m.queue.score);
         try check.invariants(&s.r, &s.l);

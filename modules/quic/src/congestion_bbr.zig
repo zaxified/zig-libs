@@ -490,14 +490,13 @@ pub const Model = struct {
         m.updateLatestDeliverySignals(&s);
         m.updateCongestionSignals(&s);
         if (m.by_share) {
+            // Against the shortest round trip the path ever had: the model's own is of the last ten seconds, and a
+            // queue that others keep standing is part of it by then.
             m.queue.frame(
-                if (a.path_rtt) |t| t -| m.min_rtt else null,
+                if (a.path_rtt) |t| t -| a.min_rtt else null,
                 @as(u64, m.max_datagram) * std.time.ns_per_s / @max(1, m.bw),
             );
-            if (m.round_start) {
-                m.queue.round();
-                m.roundOfMarks(a.now, a.in_flight, s.app_limited);
-            }
+            if (m.round_start) m.roundOfMarks(a.now, a.in_flight, s.app_limited);
         }
         m.updateAckAggregation(a.now, a.delivered);
         m.checkFullBwReached(&s);
@@ -517,6 +516,9 @@ pub const Model = struct {
 
         m.leaveRecovery(n.sent);
         if (mark) |sent_at| m.handleMark(a.now, sent_at, prior_window);
+        // Judged when the marks of the round trip are answered, so that each is answered once: the judgement is for
+        // those to come.
+        if (m.by_share and m.round_start) m.queue.round();
 
         m.setPacingRate(m.pacing_gain);
         m.send_quantum = @max(@min(64 * 1024, m.pacing_rate / std.time.ms_per_s), 2 * @as(u64, m.max_datagram));
@@ -1432,19 +1434,66 @@ test "marks by their share: at a queue judged classic each mark is answered by i
     }
 }
 
+test "marks by their share: the marks of a round trip are answered once, also when the judgement changes at its end" {
+    // Nine of ten packets waited long and came without a mark: from here on classic. This round trip's mark was
+    // answered by nobody yet, so the share answers it.
+    var m = fresh();
+    m.by_share = true;
+    m.state = .drain;
+    m.window = 90_000;
+    m.queue.score = 200;
+    var a = rateless(10 * test_ms, 1200, 50_000);
+    a.path_rtt = 30 * test_ms;
+    a.min_rtt = 20 * test_ms;
+    m.onMark(5 * test_ms);
+    m.onCounts(10, 1);
+    m.onAcked(&a);
+    try expect(m.round_start and m.queue.classic);
+    try expect(m.mark_at == null and m.mark_share < share_one);
+    try expectEqual(90_000 - mulDiv(90_000, m.mark_share, share_one * share_cut_den), m.inflight_shortterm);
+    // The next one is answered by itself, in the frame that brings it.
+    const before = m.inflight_shortterm;
+    m.window = 50_000;
+    a.now = 20 * test_ms;
+    m.next_round_delivered = 1 << 40;
+    m.onMark(15 * test_ms);
+    m.onCounts(1, 1);
+    m.onAcked(&a);
+    try expect(!m.round_start and before > 35_000);
+    try expectEqual(@as(u64, 35_000), m.inflight_shortterm);
+    try expectEqual(@as(?Instant, 20 * test_ms), m.mark_at);
+
+    // And back: the mark was answered by itself, and the share does not cut a second time.
+    var b = fresh();
+    b.by_share = true;
+    b.state = .drain;
+    b.window = 90_000;
+    b.queue.score = 100;
+    b.queue.classic = true;
+    b.onMark(5 * test_ms);
+    b.onCounts(10, 10);
+    b.onAcked(&rateless(10 * test_ms, 1200, 50_000));
+    try expect(b.round_start and !b.queue.classic);
+    try expectEqual(@as(u64, 63_000), b.inflight_shortterm);
+    try expectEqual(@as(?Instant, 10 * test_ms), b.mark_at);
+}
+
 test "the queue is judged by what each frame waited beyond the shortest round trip, a round trip at a time" {
     var m = fresh();
     m.by_share = true;
     m.state = .probe_bw_cruise;
-    m.min_rtt = 40 * test_ms;
+    // The model's own, of the last ten seconds, has a queue in it that others keep standing; the path's does not.
+    m.min_rtt = 44 * test_ms;
     m.min_rtt_at = 0;
     // 1200 octets take a millisecond.
     m.max_bw = 1_200_000;
     m.bw = 1_200_000;
     m.bw_shortterm = 1_200_000;
     var a = rateless(50 * test_ms, 2400, 50_000);
-    a.newest.?.snapshot.delivered = 0;
     a.newest.?.sent = 5 * test_ms;
+    a.min_rtt = 40 * test_ms;
+    // So that the sample's rate leaves the model's where it is.
+    a.newest.?.snapshot.app_limited = true;
     m.next_round_delivered = 1 << 40;
     // At two and a half milliseconds it is what the packets themselves take; above it they waited.
     a.path_rtt = 42 * test_ms + test_ms / 2;

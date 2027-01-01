@@ -295,7 +295,9 @@ and no more than a millisecond of the rate leaves at once. On the simulated link
 waits, one flow keeps 95 % of the link with a packet queued on average, where the default's answer to a mark keeps
 16 %. Only with BBR. A queue that marks the classic way is noticed within about ten round trips of waiting in it, and
 its marks are then answered as the default answers them, so that the flows beside this one keep their share (RFC 9331
-§4.3 requires that on the open Internet). A path whose delay jumps by 10 ms by itself is taken for such a queue as well.
+§4.3 requires that on the open Internet). Where the fair share of a flow is below half a megabit or so it is not
+noticed, and this sender takes up to twice its share there. A path whose delay jumps by 10 ms by itself is taken for
+such a queue as well.
 All of it was measured on simulated links, none of it on a real queue (SPEC, *Marks the L4S way*).
 
 ## Statistics of a connection

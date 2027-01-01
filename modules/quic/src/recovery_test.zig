@@ -1713,6 +1713,17 @@ test "a refusal of the pacer: half the window in slow start, one burst short of 
     p.in_flight += 1;
     p.pacerHeldBack(6);
     try testing.expectEqual(@as(?u64, 6), p.held_back);
+
+    // On a fast one a burst is more than ten: a millisecond of the rate.
+    p.congestion.new_reno = .{ .window = 2_000_000, .threshold = 2_000_000 };
+    p.repace(6);
+    try testing.expect(p.pacer.burst() > 20_000);
+    p.in_flight = 2_000_000 - p.pacer.burst() - 1;
+    p.pacerHeldBack(7);
+    try testing.expectEqual(@as(?u64, 6), p.held_back);
+    p.in_flight += 1;
+    p.pacerHeldBack(8);
+    try testing.expectEqual(@as(?u64, 8), p.held_back);
 }
 
 test "wouldReceive says what packetReceived then says, and changes nothing" {

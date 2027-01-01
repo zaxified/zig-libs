@@ -652,6 +652,41 @@ test "bottleneck: a classic ECN queue is told from one of the L4S kind, and the 
     }
 }
 
+test "bottleneck: a classic ECN queue is told where this flow has a small part of the link, and no L4S queue taken for one" {
+    // A flow's own rate says less the more others there are: two and a half packets at 1 Mbit/s are 24 ms, longer than
+    // these queues are. Without an end to that allowance (`classic_queue.longest`) the first case was never judged
+    // classic, and CUBIC had 18 % of the link. A minute each, so that the model's shortest round trip is renewed
+    // several times; measured are the last 20 s. SPEC, *Which kind of queue it is*, has the whole table, with the
+    // cases that are not told.
+    const Case = struct { name: []const u8, l: net.Link, octets_per_second: u64, others: u8, least: u64, classic: bool };
+    for ([_]Case{
+        .{ .name = "beside cubic, RED, 2 Mbit/s", .l = .{ .red = .{} }, .octets_per_second = 250_000, .others = 1, .least = 30, .classic = true },
+        .{ .name = "beside four cubic, CoDel, 4 Mbit/s", .l = .{ .codel = .{} }, .octets_per_second = 500_000, .others = 4, .least = 60, .classic = true },
+        .{ .name = "beside eight cubic, CoDel, 10 Mbit/s", .l = .{ .codel = .{} }, .octets_per_second = 1_250_000, .others = 8, .least = 65, .classic = true },
+        .{ .name = "beside seven l4s, a step at two datagrams, 2 Mbit/s", .l = .{ .mark_at = 2 }, .octets_per_second = 250_000, .others = 7, .least = 65, .classic = false },
+    }) |c| {
+        var l = c.l;
+        l.queue_limit = 1_000_000;
+        l.delay_us = 20_000;
+        l.rate = c.octets_per_second / scale;
+        const profile: net.Profile = .{ .name = "shared bottleneck", .up = l, .down = .{ .delay_us = 20_000 } };
+        var algorithms: [9]congestion.Algorithm = @splat(if (c.classic) .cubic else .bbr);
+        algorithms[0] = .bbr;
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = algorithms[0 .. 1 + c.others], .seconds = 60, .measure_from_us = 40 * sec, .marks = .l4s, .seed = 2 });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        var others: u64 = 0;
+        for (1..1 + c.others) |i| others += w.utilization(i);
+        const e = &w.flows[0].ends[0];
+        errdefer std.debug.print("{s}: judged classic for {d} of {d} ACK frames, {d} % left to the others\n", .{ c.name, e.judged, e.asked, others });
+        try testing.expect(e.asked > 200);
+        try testing.expectEqual(if (c.classic) e.asked else 0, e.judged);
+        try testing.expect(others >= c.least);
+        if (!c.classic) for (w.flows) |*f| try testing.expectEqual(@as(usize, 0), f.ends[0].judged);
+    }
+}
+
 /// 1 Mbit/s and 40 ms: a bandwidth delay product of four packets.
 fn slowLink(l: net.Link) net.Profile {
     var up = l;

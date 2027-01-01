@@ -201,6 +201,8 @@ pub const Path = struct {
     /// pacer or ten datagrams after it. Otherwise one refusal per burst lets the window of an
     /// application that sends in bursts grow without end. The ten are for a slow path, where the
     /// pacer's burst is less: by that alone a window would stand still that was there to be used.
+    /// So an application that offers more than the bucket in one go is refused there and its window
+    /// grows, up to ten datagrams above what it has in flight and no further.
     /// BBR does not go by this: it is paced below its window all the time, and hears of the window
     /// alone (`windowHeldBack`).
     pub fn pacerHeldBack(p: *Path, now: Instant) void {

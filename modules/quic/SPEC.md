@@ -54,7 +54,7 @@ the project's public reputation, not read or measured.
 | multipath: none of ngtcp2, quinn, quiche, quic-go in these versions *(verified by search)* | nobody does |
 | reliable stream reset (quic-go, off by default; for WebTransport drafts) | missing, nobody would |
 | pluggable congestion control, a cap on the send rate | missing, nobody would |
-| L4S (RFC 9331): packets as ECT(1) and a reduction by the share of CE marks. quic-go has Prague; ngtcp2's BBR answers a mark with a fixed cut *(verified in its source)*; the others were not checked | partly, off by default: `Config.marks = .l4s`, with BBR only, for networks known to mark the L4S way. Missing: noticing a classic ECN queue, which RFC 9331 §4.3 requires on the open Internet (section "BBR", *Marks the L4S way*) |
+| L4S (RFC 9331): packets as ECT(1) and a reduction by the share of CE marks. quic-go has Prague; ngtcp2's BBR answers a mark with a fixed cut *(verified in its source)*; the others were not checked | partly, off by default: `Config.marks = .l4s`, with BBR only; a classic ECN queue is noticed except among many flows on a slow link (section "BBR", *Which kind of queue it is*). Missing: the other requirements of RFC 9331 §4.3 (*What is not there*) |
 | compatible version negotiation (RFC 9368 §2.3) | missing, nobody would |
 
 **Where we are ahead:** nothing claimed. **Where we are behind:** no row is marked *a user would notice*.
@@ -441,7 +441,7 @@ flight, 256 octets at least; with BBR 72 octets per packet and the model of 536.
 | pacing gain | 2 in slow start, 1.25 after | ngtcp2, Linux; RFC 9002 §7.7 asks for "small" |
 | pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB; the 10 only as far as 20 ms of BBR's rate, or of a window per round trip after slow start (2 at least); under BBR with `Marks.l4s` 1 ms of the rate, at least 1 datagram | our choice: one GSO batch; the 20 ms measured (→ *BBR*, at low rates), the millisecond too (→ *Marks the L4S way*) |
 | answer to the share of CE marks (`Marks.l4s`) | smoothed share: 1/16 of the way per round trip, from 1; cut: a third of it; half a round trip marked while probing = too much in flight; two such round trips end Startup | BBR version 2 as its authors presented it; in no RFC |
-| a classic ECN queue (`Marks.l4s`) | long: over 2 ms and over 2.5 packets; score −8 to 8, classic at 1, not at 0 | ours, measured (→ *Which kind of queue it is*) |
+| a classic ECN queue (`Marks.l4s`) | long: over 2 ms and over 2.5 packets, over 5 ms in any case; score −8 to 8, classic at 1, not at 0 | ours, measured (→ *Which kind of queue it is*) |
 | ECN test | 10 packets or 3 probe timeouts | RFC 9000 appendix A.4 |
 | largest window | 4 GiB | ours: every product fits 64 bits |
 
@@ -730,11 +730,16 @@ RFC 3168 takes ECT(1) for ECT(0) and marks one packet where it would have droppe
 that as to a loss, and a sender that gives way by the share takes the link (the table: 4 % are left to CUBIC).
 
 - **What is counted.** Each ACK frame says how long its newest packet took; without the peer's delay and the shortest
-  round trip of the model, that is what it waited. *Long* is more than 2 ms and more than two and a half packets take
-  at the model's rate (an L4S queue cannot mark before one or two are there). Over a round trip the packets that
-  waited long and came without a mark are held against the marks; (the first − the second) / all packets is the
-  step of a score between −8 and 8. At 1 the queue counts as classic, at 0 no longer. So it takes ten round trips
-  that are all long, and as many that are all marked to come back.
+  round trip the path ever had, that is what it waited. (Not the model's shortest: that is of the last ten seconds,
+  and a queue that others keep standing is part of it by then. The price: a path that became longer for good looks
+  like one with a queue, and the flow gives way.) *Long* is more than 2 ms and more than two and a half packets take at
+  the model's rate (an L4S queue cannot mark before one or two are there), and in any case more than 5 ms: the model's
+  rate is this flow's, which among others is a small part of the link's. Over a round trip the packets that waited
+  long and came without a mark are held against the marks; (the first − the second) / all packets is the step of a
+  score between −8 and 8. At 1 the queue counts as classic, at 0 no longer. So it takes about ten round trips from the
+  first mark when all of them are long, and up to eight that are all marked to come back.
+- **Each mark is answered once.** The judgement of a round trip holds from its end on: its own marks were answered the
+  way that held while they came.
 - **Nothing is reckoned before the first mark**, nor while the score is at −8 and no mark comes: a long queue that
   drops is no matter of marks.
 - **What changes then:** each mark is answered by 70 % of the window, once per round trip, as with `classic`; the share
@@ -758,6 +763,25 @@ or three others, and no L4S queue was (a step at a millisecond, two datagrams at
 with 1 % loss and with up to 3 ms of jitter. What is known to go wrong: **10 ms of jitter** on a path with an L4S queue
 looks like waiting, and the flow falls back (at 10 Mbit/s from 78 to 46 % of the link, at 50 from 59 to 35 %). So does,
 by its making, a second queue on the path that is long and does not mark. Both err to the side of giving way.
+
+Among many flows (60 s, of which the last 20, 40 ms, one seed; share of BBR and of each CUBIC flow in percent):
+
+| Others | Link | CoDel: BBR, each other | with classic marks | RED: BBR, each other | with classic marks |
+|---|---|--:|--:|--:|--:|
+| 1 | 2 Mbit/s | 60, 35 | 63, 32 | 62, 35 | 61, 36 |
+| 4 | 2 Mbit/s | **47, 13 (not judged classic)** | 33, 15 | **53, 11 (not judged)** | 31, 16 |
+| 8 | 2 Mbit/s | **31, 8 (not judged)** | 20, 9 | **33, 8 (not judged)** | 20, 9 |
+| 4 | 4 Mbit/s | 23, 18 | 28, 17 | 27, 17 | 28, 17 |
+| 8 | 4 Mbit/s | **38, 7 (for 11 % of the time)** | 19, 9 | **41, 7 (not judged)** | 21, 9 |
+| 4 | 10 Mbit/s | 28, 17 | 34, 15 | 37, 15 | 37, 15 |
+| 8 | 10 Mbit/s | 17, 9 | 22, 9 | 23, 9 | 20, 9 |
+
+So where a flow's fair share is below half a megabit or so **the detection does not find a classic queue**: the flow
+takes 1.4 to 2 times what it takes with classic marks, and the others lose up to a third of theirs. No L4S queue (a
+step at two datagrams; one, two and eight flows; 2 to 20 Mbit/s) was taken for a classic one. Without the 5 ms RED at
+2 Mbit/s was not told even beside one flow, which then had 18 %. That the shortest round trip is the path's and not
+the model's changed nothing in these runs; it is for a queue that never empties, which none of them had.
+
 Not measured: more than 50 Mbit/s, a real AQM.
 
 *Not the published way.* "TCP Prague Fall-back on Detection of a Classic ECN AQM" (arXiv 1911.00710v3, §3.2 to §3.4)
@@ -2346,7 +2370,8 @@ not change.
   queue of a quarter (CUBIC 41); both are BBR version 3 as ngtcp2 has it, and a change would leave the oracle.
   (c) Marks the L4S way (`Config.marks = .l4s`, 2027-01-01; a classic ECN queue is noticed since the same day, → *Which
   kind of queue it is*): two flows at a marking threshold of one or two packets leave a fifth to two fifths of the
-  link; no run through a real queue of either kind (DualPI2, CoDel, `fq_codel` with `ce_threshold`) or against another
+  link; a classic queue is not told where a flow's fair share is below half a megabit or so, and the sender then takes
+  up to twice its share; no run through a real queue of either kind (DualPI2, CoDel, `fq_codel` with `ce_threshold`) or against another
   stack; the requirements of RFC 9331 §4.3 other than (1) and (3) were not held against this sender (→ *Marks the L4S
   way*, what is not there).
 - **The window of CUBIC and NewReno after a standing queue** — their bucket is bound on a slow path since 2027-01-01

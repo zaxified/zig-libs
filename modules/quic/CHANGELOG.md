@@ -16,8 +16,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   beside it: 3 to 13 % were left to CUBIC or NewReno on the simulated link. BBR with marks the L4S way now counts the
   packets that waited long and came without a mark against the marks (`classic_queue.zig`), and answers each mark with
   70 % of the window while the first are more; the other flow then has 24 to 44 %, about what it has beside BBR with
-  classic marks. Packets go on as ECT(1). This is the detection RFC 9331 §4.3 requires on the open Internet, so the
-  option is no longer for known networks only; a path with 10 ms of jitter of its own falls back as well. The model
+  classic marks. Packets go on as ECT(1). This is the detection RFC 9331 §4.3 (3) requires on the open Internet, with
+  limits: where a flow's fair share is below half a megabit or so a classic queue is not told, and a path with 10 ms
+  of jitter of its own is taken for one. All of it was measured on simulated links. The model
   grew from 512 to 536 octets; `congestion.Acked` has `path_rtt`, `Rtt` has `latestWithout`. Without the option nothing
   changes. SPEC, *Which kind of queue it is*.
 - **2027-01-01** — **NEW (a client's check of the server's chain, made elsewhere):** with
