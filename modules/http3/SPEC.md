@@ -1668,16 +1668,11 @@ over a kernel's QUIC sockets has to answer these.
   than the bound allows; the figures were not printed). It was a run that compiled the module first; four runs after
   it passed, three of them beside the same suite of another tree, and so did that tree. Cause not known: on a repeat
   run with `HTTP3_STATS=1`, which prints ceiling, held, closed and connections. Size: S.
-- **Two more tests of `serve_memory_test` failed once each, on a loaded machine** (2026-12-31). "max_memory: a page
-  of 100 requests at once is served beside 100 slow clients …" beside three other jobs: 96 of 100 left after 768
-  visits, 767 of them refused, in 60 s (15 handlers running, 18 connections); the 25 `max_memory` tests alone passed
-  right after it. "max_memory: what handlers hold for clients that have gone …" in the ReleaseSafe lane on arm64 of
-  the full CI, without a figure printed. Both tests wait fixed times (300 and 700 ms) for a state of the server.
-  The first one failed a second time the same day with nothing else running, and with the same figure: 96 of 100
-  left after 756 visits, 755 of them refused, in 60 s. Four answers and then refusals for a minute, twice, is a state
-  that does not end and not a slow machine: either the test's slow clients hold what the page waits for, or the
-  server keeps refusing after what was held is free. Wanted: find which, with the server's figures printed at the
-  failure; the waits ask those figures instead of the clock. Size: S to M.
+- **One more test of `serve_memory_test` failed once** (2026-12-31): "max_memory: what handlers hold for clients that have gone
+  …" in the ReleaseSafe lane on arm64 of the full CI, without a figure printed. It waits fixed times (300 and 700 ms) for a
+  state of the server. Wanted: the server's figures printed at the failure; the waits ask those figures instead of the clock.
+  Size: S. (Its neighbour "a page of 100 requests at once …", which failed three times, is explained since 2027-01-01: its
+  24 slow clients were more than 2 MiB have room for, so the page could find the server full for good. It has 12 now.)
 - **Test `client_test` "moveIfChanged: the same address through another router or interface is a move …" failed
   once beside two other suites** (2026-12-31): at the move to another address right after a move, `moved` was 0 where
   1 is expected; the eight `moveIfChanged` tests alone passed right after it. Not looked into. A guess to check

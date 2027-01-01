@@ -804,7 +804,7 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
     while (left != 0) : (visits += 1) {
         // How often it is refused is up to the others.
         const so_far = began.durationTo(std.Io.Clock.awake.now(h.io)).toMilliseconds();
-        // 26 visits and 3 s as a rule. The time only ends a page that never comes through.
+        // 13 to 16 visits and 2 s as a rule. The time only ends a page that never comes through.
         if (visits - turned_away >= 40 or so_far >= 60_000) {
             std.debug.print("{d} of 100 left after {d} visits, {d} of them refused, and {d} ms, {any}\n", .{ left, visits, turned_away, so_far, s.stats() });
             return error.PageNeverWhole;
@@ -850,7 +850,10 @@ fn pageBeside(comptime crowd: usize, comptime each: usize, top: u64) !usize {
 
 test "max_memory: a page of 100 requests at once is served beside 100 slow clients and none is rejected; with little left those are that pass their part, and come through when they are sent again" {
     try testing.expectEqual(@as(usize, 0), try pageBeside(100, 1, 64 * mib));
-    try testing.expect(try pageBeside(24, 99, 2 * mib) != 0);
+    // Slow clients keep what they hold, so some 18 to 21 of them fill 2 MiB and from there on each new client is refused for as
+    // long as they stay (SPEC, "The ceiling" of `quic`: 570 for 64 MiB). The page needs fewer beside it: with 24 it stood before a
+    // full server now and then, with 36 in every second run.
+    try testing.expect(try pageBeside(12, 99, 2 * mib) != 0);
 }
 
 /// The ceiling of the two below: `HTTP3_CROWD=<octets>`.
