@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3302/3687, 385 eq) · src 507cc465bed308f0
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3396/3793, 397 eq) · src c9e53a11ad4a3804
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -666,7 +666,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   what a client that fills every stream makes the server hold, counted in the allocator; octets for a request that is
   over; 60 random mixes. In test builds the server adds up after every read: window + owed = 65 535 (`checkCredit`), in
   all tests of this module and of those that serve with it.
-- *Frames on a stream we reset* (the last 32): ignored (RFC 9113 §5.1/§6.9), a trailer block there still
+- *Frames on a stream we reset* (the last 128, more than the 100 a server allows at once by default): ignored (RFC 9113 §5.1/§6.9), a trailer block there still
   HPACK-decoded, and discarded DATA credited back to the connection window on every path.
 - *HPACK encoder hint:* `Encoder.recent` keeps, per block position (the first 32), the static index or the
   dynamic-table SEQUENCE where that position's field was found or inserted in the previous block; `encodeField`
@@ -750,6 +750,35 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   (`Io.Batch.awaitConcurrent`); with another the timeout holds as without a tunnel. `max_h2c_connection_ms` (4 h) holds for tunnels too: raise it
   for WebSockets that live longer. `Server.shutdownGraceful(timeout)` waits for tunnels as for any request, and then
   closes them.
+- *Extended CONNECT of other protocols over HTTP/2* (`h2_server.Options.connect_protocols`,
+  `Server.Options.h2_connect_protocols`, 2027-01-01): every rule of the table above with the names given in place of
+  `websocket`, compared without case. `http3`'s server has the same option.
+- *A tunnel without a handler* (`Server.Upgraded.leave`, `Server.LeftTunnel`, `left_tunnel.zig`, 2027-01-01; over HTTP/2
+  with a dispatcher). A handler that stays in a tunnel costs a task for as long as the tunnel lives, and a second one
+  when both directions move by themselves. Left to the connection a tunnel is its entry in `jobs` and what its owner
+  keeps.
+
+  | What holds | Where | Test (`left_tunnel_test.zig`, `left: …`) |
+  |---|---|---|
+  | the job stays where it is with `dispatched` set, so nobody takes it for one without a handler; `finishJob` only notes that the handler returned | `mux` | `twelve tunnels hold no handler…` |
+  | the client's octets go to `on_data` on the task that reads the connection, under the gate, in their order; what came before `leave` is told inside it; the window is given back at once | `mux.takeBody`, `Framer.sinkLeave` | `what the client sent before comes first…` |
+  | `on_end` is called once, without the gate, never before the handler returned, and not after an `end` or `reset` that answered true | `mux.takeLeft`, `endLeft`, `leftFinish` | `the end comes only after the handler…`, `on_data, end and reset say how…` |
+  | nobody sends into a session that is gone: a sender holds a lock of its own around `send` and `on_end` takes the same one, so once `drain` has told every tunnel no sender is inside. Order of locks: the owner's, then the gate; therefore `on_data`, which runs under the gate, may not take the owner's. A tunnel that is over by its owner's own `end` or `reset` is not told of the connection's end, so the tunnel itself notes that it is over (`LeftTunnel.over`), and a later call looks there first | `mux.drain`, `LeftTunnel.finish` | `the end of the connection is told to every tunnel, while others send`, `once a tunnel is over no call of it reaches the connection…` |
+  | `send` never waits for the client and takes all or nothing: octets are staged, and a task of the dispatcher, one for the connection and only while something is staged, writes them. A send that would bring what is staged over 128 KiB (`left_backlog_max`) finds no room, but with nothing staged one send is taken whole; never more than the client's windows; beyond it, and when the dispatcher has no task to give, `WouldBlock`, and nobody tells when there is room again. What `on_data` answers (`reply`) is the carrier's too and none of the octets the connection's own task may owe, so a client that does not read is still read | `h2_server.stageLeft`, `callCarrier`, `carryLeft` | `a send takes all of its octets or none…`, `what waits for a connection is bounded…`, `what on_data answers a client that reads nothing…`, `a dispatcher that is full…` |
+  | the carrier counts in `Gate.leaving`, which the session waits for, and takes turns with handlers that send | `h2_server.carryLeft` | `a tunnel sends while a handler sends…` |
+  | the client may reset any number of tunnels that were open, and up to 128 at once, without the connection ending: what it resets is no cancelled request, what we reset may still have its window on the way | `h2.Connection.noteTunnel`, `sentBeforeReset` | `a client may reset more tunnels than requests…`, and three in `h2.zig` |
+  | the client ends its side: ours ends. In the middle of something (`midway`, said by `on_data`): CANCEL, since an end there is a message cut short (RFC 9297 §3.3 for capsules) | `mux.takeLeft` | `a client that ends in the middle…` |
+
+  The carrier is a task of the dispatcher like a handler's (`spawn`, `finished`), one for a connection at the most and
+  beside `max_concurrent_handlers`. A client that reads slowly keeps it in a write for as long as the write timeout
+  allows, so a pool of threads needs one for each connection whose tunnels may have such a client.
+
+  One `send` is one DATA frame or more on the wire and one unit for its owner; it has to fit the client's window for the
+  stream, so what is longer than that window ever gets is never taken. The bounds of a tunnel above hold for it, but
+  for the handler. With `Dispatcher.io` set to a fiber engine, `send`, `end` and `reset` belong to tasks of that `Io`:
+  they take the gate, and a thread of another kind cannot wait for it there. Over HTTP/1.1 the handler's task *is* the
+  connection, and `http3`'s session does not have the two hooks yet (`mux` table, `stageLeft` and `unlockLeft`): both
+  answer `error.Unsupported`.
 - *Client, `RequestOptions.upgrade`:* a pooled h2 connection whose server offers extended CONNECT carries it as one more
   stream; one that does not is left to others and HTTP/1.1 is dialled. A new connection waits for the server's first
   SETTINGS within the connect and total time limits before it knows. GET without a body only. No redirect is retried as an
@@ -971,14 +1000,16 @@ Hardened for direct internet exposure (no reverse proxy required):
   configurable, safe by default (so `enable_h2c` is hardened out of the box), and the shipped
   default VALUES are pinned by tests, not only the mechanisms. The flood budget covers every
   no-progress frame class, WINDOW_UPDATE included: a grant that replenishes credit we actually
-  spent is progress, one to a sender that has not sent (or to a closed stream) is not. With
+  spent is progress, one to a sender that has not sent (or to a closed stream) is not. Three things are no
+  flood (2027-01-01; each ended honest connections before): the DATA of a stream we reset as far as the window it had
+  pays for it, the first head of an answer, and the reset of a tunnel that was open. With
   `Options.h2_dispatcher` installed (concurrent handlers, off by default) two more caps apply:
   per-connection `Dispatcher.max_concurrent_handlers` (a ready stream over it waits in the
   already-bounded jobs map) and the dispatcher's own global admission, whose refusal is answered
   with RST_STREAM(REFUSED_STREAM) rather than a queue. The dispatched tasks may be OS threads or,
   with `Dispatcher.io`, fibers of the connection's own thread (every wait then parks). Rapid-reset stays a *budget* rather than a
   consequence of one-handler-at-a-time: a cancellation after dispatch is charged exactly like one
-  before it. **Not covered:** per-user connection-rate limiting — that belongs on the accept path
+  before it, a tunnel's after its 2xx excepted. **Not covered:** per-user connection-rate limiting — that belongs on the accept path
   (`Options.on_connect`), not in the h2 loop. GOAWAY is charged against the no-progress budget the
   same as every sibling frame type (A1 http F16, 2026-09-11 — before that a peer could stream
   GOAWAY frames past `max_unproductive_frames` for free). `Options.max_body_bytes` is enforced
@@ -1154,6 +1185,22 @@ under *Anchoring*.
   nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
   since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
   and the peer counts its connection threads that ended and says how its acceptor ended.
+- **Delta mutation 2027-01-01 of tunnels without a handler and of extended CONNECT of any protocol** (`mux.zig`,
+  `h2_server.zig`, `left_tunnel.zig`, `Server.zig`: the production lines of that change), ReleaseSafe, schemata, the
+  tests of `left_tunnel_test.zig` for each: 84 mutants, 73 killed (9 by time limit), 10 equivalent, 1 unobservable,
+  0 open. A first round left 35 survivors, most of them gaps in the tests: what waited is wiped and its memory goes
+  back while the tunnel lives (one of these two shows only in ReleaseFast, where it was run), an end told once and
+  only after the handler, a write that failed. Equivalent: what is done for a stream that is closed or given up
+  already, a count that only saves a walk. Unobservable: the end of a tunnel (22 octets) counted as the connection's
+  own until its next send. A read-only review of the change had one HIGH finding, confirmed and fixed: after `end`
+  or `reset` had answered true a later `send` read a session that may be gone (`LeftTunnel.over`).
+- **Delta mutation 2027-01-01 of what is no flood** (`h2.zig`: the window of a stream we reset, the first head of an
+  answer, a tunnel that is open, the 128 streams remembered), ReleaseSafe, schemata, the tests of `h2.zig` and of the
+  tunnels for each: 22 mutants, 21 killed, 1 equivalent (the walk over a head ends at its first regular field), 0
+  open. A read-only review looked for a way for a hostile peer to have work done that the limits stopped before, and
+  found none; its two MEDIUM findings are fixed: a 2xx and a reset in one read, and 32 streams remembered where a
+  server allows 100 at once. Writing the test for the first showed that a client's own `:status` would have opened a
+  tunnel and left its resets uncounted; only the server's answer does.
 - **Delta mutation 2027-01-01 of TLS resumption and early data in the client** (`Client.zig`: which request goes early,
   the request made ahead of the handshake over both protocols, what follows an answer of 425, a refusal and a lost
   connection, the second dial, the cancelation in a handshake; `no_early_data` of the proxy; `Method.isSafe`; the line
@@ -1765,7 +1812,11 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   which no test or text here promises. Wanted, any one: (a) that promise, with a test; (b) `Upgraded.wake()`, which
   makes the parked read return 0 octets; (c) the duplex form of `Detached`: a tunnel left open after the handler
   returns, whose arriving octets go to a hook, so an idle WebSocket holds no fiber. Go has `SetReadDeadline` on a
-  hijacked connection, tokio `select!` over a read and a channel. Size: (a) S, (b) M, (c) L.
+  hijacked connection, tokio `select!` over a read and a channel. Size: (a) S, (b) M, (c) L. **(c) is there over HTTP/2
+  since 2027-01-01** (`Upgraded.leave`, `LeftTunnel`); over HTTP/3 it waits for `http3`'s two session hooks, and
+  `websocket` has no form of it yet (its reader pulls octets, and frames would have to be put together from what is
+  pushed). What a tunnel without a handler lacks for anything that may not drop: word that a `WouldBlock` is over (an
+  optional `on_room`, from `onWindowUpdate` and the carrier's end). Size: S.
 - **`Options.alt_svc` costs 270 instructions an answer over HTTP/1.1 and 430 over HTTP/2** (2026-12-29, measured by a
   consumer: 11.73 → 12.00 and 15.25 → 15.68 thousand user instructions a request). Every answer scans its fields
   for one of that name (`ResponseWriter.altSvcToAdd`, `eqlIgnoreCase` on each) and prints the line (h1) or codes the

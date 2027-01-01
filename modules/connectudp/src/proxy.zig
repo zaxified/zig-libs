@@ -7,10 +7,14 @@
 //! A tunnel takes the handler's thread, which reads the client's side of the stream (capsules, and its end), and
 //! one thread more, which reads the socket. What comes from the client in QUIC datagrams goes to the socket on the
 //! task that drives the connection, without a thread between.
+//!
+//! Over HTTP/2 a tunnel needs neither once `Proxy.start` was called (`Held`): the handler returns, what the client
+//! sends goes to the socket on the connection's task, and one thread reads the sockets of all such tunnels.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const linux = std.os.linux;
 const http = @import("http");
 const http3 = @import("http3");
 const netaddr = @import("netaddr");
@@ -53,7 +57,7 @@ pub const Options = struct {
     /// that begins with a letter or `*`, as an item of a structured field has to.
     name: []const u8 = "connectudp",
     /// Tunnels at once. One more is refused with 503. Each holds a socket, two threads and two buffers of
-    /// `max_payload`.
+    /// `max_payload`; over HTTP/2, after `Proxy.start`, a socket and one such buffer and no thread.
     max_tunnels: u32 = 64,
     /// The longest UDP payload carried, either way; a longer one is dropped. 65527 is the most UDP has.
     max_payload: u16 = 1500,
@@ -64,7 +68,10 @@ pub const Options = struct {
     /// Over HTTP/1.1: a client that takes nothing of a capsule for this long loses its tunnel
     /// (`http.Server.Upgraded.setWriteTimeout`). 0: never, and then such a client holds its tunnel, with the
     /// socket and both threads, for as long as it keeps its connection. Over HTTP/3 the server's own bound for
-    /// an answer nobody takes holds instead (`http3.Server`: `write_timeout` in its `http` options).
+    /// an answer nobody takes holds instead (`http3.Server`: `write_timeout` in its `http` options), and over
+    /// HTTP/2 the dispatcher's (`stall_timeout_ms` of `http.Server`'s `h2_dispatcher`). A tunnel without a thread
+    /// (`Proxy.start`) never waits for its client: what the client has no room for is dropped, and a client that
+    /// only ever takes nothing leaves its tunnel idle.
     stall_ms: u32 = 10_000,
 };
 
@@ -127,12 +134,13 @@ pub const Proxy = struct {
     template: target.Template,
     open: std.atomic.Value(u32) = .init(0),
     counts: [count_fields]std.atomic.Value(u64) = @splat(.init(0)),
+    shared: Shared = .{},
 
     const Count = enum { opened, refused, to_target, to_client, dropped_to_target, dropped_to_client, ended_idle, ended_by_target, ended_stalled };
     const count_fields = @typeInfo(Count).@"enum".field_names.len;
 
-    /// `gpa` is used by every handler at once. `io` resolves names. Nothing is owned: there is no `deinit`, and
-    /// the proxy has to stay where it is while a server may still call `serve`.
+    /// `gpa` is used by every handler at once. `io` resolves names. Nothing is owned before `start`: there is no
+    /// `deinit`, and the proxy has to stay where it is while a server may still call `serve`.
     pub fn init(gpa: Allocator, io: Io, options: Options) error{ InvalidTemplate, InvalidOptions }!Proxy {
         const template: target.Template = if (std.mem.find(u8, options.template, "://") != null)
             try .parse(options.template)
@@ -147,6 +155,66 @@ pub const Proxy = struct {
         return .{ .gpa = gpa, .io = io, .options = options, .template = template };
     }
 
+    pub const StartError = std.Thread.SpawnError || error{ AlreadyStarted, SystemResources, OutOfMemory };
+
+    /// Starts one thread for the sockets of all tunnels that come over HTTP/2, so that none of them holds a handler
+    /// or a thread of its own: `serve` then returns as soon as such a tunnel is open. Tunnels over other versions
+    /// are served as without it. The proxy stays where it is from here on. `stop` it.
+    pub fn start(p: *Proxy) StartError!void {
+        const s = &p.shared;
+        s.lock.lockUncancelable(p.io);
+        defer s.lock.unlock(p.io);
+        if (s.state != .off) return error.AlreadyStarted;
+        const places = try p.gpa.alloc(Shared.Place, p.options.max_tunnels);
+        errdefer p.gpa.free(places);
+        for (places, 1..) |*at, next| at.* = .{ .next = @intCast(next) };
+        const out = try p.gpa.alloc(u8, Shared.head_room + @as(usize, p.options.max_payload));
+        errdefer p.gpa.free(out);
+        const epoll = try Shared.descriptor(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+        errdefer _ = linux.close(epoll);
+        const waker = try Shared.descriptor(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+        errdefer _ = linux.close(waker);
+        var event: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .u64 = Shared.of_waker } };
+        if (linux.errno(linux.epoll_ctl(epoll, linux.EPOLL.CTL_ADD, waker, &event)) != .SUCCESS) return error.SystemResources;
+        s.places = places;
+        s.free = 0;
+        s.out = out;
+        s.epoll = epoll;
+        s.waker = waker;
+        s.sleeps = false;
+        // It begins with the lock.
+        s.state = .running;
+        errdefer s.state = .off;
+        s.thread = try std.Thread.spawn(.{}, fromSockets, .{p});
+    }
+
+    /// Ends the tunnels of `start` and its thread. The server may still run: until this returns it is refused one
+    /// over HTTP/2 (503), and after it `serve` stays in each as without `start`. Not from a handler.
+    pub fn stop(p: *Proxy) void {
+        const s = &p.shared;
+        {
+            s.lock.lockUncancelable(p.io);
+            defer s.lock.unlock(p.io);
+            if (s.state != .running) return;
+            s.state = .stopping;
+            for (s.places) |at| if (at.held) |h| {
+                if (h.armed) _ = p.finish(h);
+            };
+            // Those that were over already are still to be told (`Held.onEnd`), and a handler may be at its answer.
+            while (s.used != 0) s.emptied.waitUncancelable(p.io, &s.lock);
+            s.wake();
+        }
+        s.thread.join();
+        s.lock.lockUncancelable(p.io);
+        defer s.lock.unlock(p.io);
+        _ = linux.close(s.epoll);
+        _ = linux.close(s.waker);
+        p.gpa.free(s.out);
+        p.gpa.free(s.places);
+        s.places = &.{};
+        s.state = .off;
+    }
+
     pub fn stats(p: *const Proxy) Stats {
         var s: Stats = undefined;
         s.open = p.open.load(.acquire);
@@ -158,8 +226,9 @@ pub const Proxy = struct {
         _ = p.counts[@backingInt(what)].fetchAdd(1, .monotonic);
     }
 
-    /// Answers one request, whatever it is, and when it accepts stays for as long as the tunnel lasts. Call it
-    /// from the handler, on its task, as the last thing it does:
+    /// Answers one request, whatever it is, and when it accepts stays for as long as the tunnel lasts, or over
+    /// HTTP/2 after `start` leaves it to the proxy and returns. Call it from the handler, on its task, as the last
+    /// thing it does:
     ///
     /// - 400 for a request that is not one for a tunnel (`isRequest`), that says it has content, or that names a
     ///   target that cannot be one; 404 for another path than the template's;
@@ -189,7 +258,10 @@ pub const Proxy = struct {
             _ = p.open.fetchSub(1, .release);
             return p.refuse(rw, 503, "connection_limit_reached", "too many tunnels");
         }
-        defer _ = p.open.fetchSub(1, .release);
+        var ours = true;
+        defer if (ours) {
+            _ = p.open.fetchSub(1, .release);
+        };
 
         var addresses: [max_addresses]netaddr.Ip = undefined;
         const found: usize = switch (to.host) {
@@ -213,6 +285,17 @@ pub const Proxy = struct {
             // The one address that was chosen: a name that has this host's among others is not tried further.
             const own = socket.isOwn(ip) catch |err| return p.unopened(rw, err);
             if (own) return p.refuse(rw, 403, "destination_ip_prohibited", "this target is the proxy's own host");
+        }
+        if (req.protocol == .h2) {
+            const held = p.hold(ip, to.port) catch |err| return switch (err) {
+                error.OutOfMemory => p.refuse(rw, 503, "proxy_internal_error", "out of memory"),
+                error.Stopping => p.refuse(rw, 503, "proxy_internal_error", "the proxy is stopping"),
+                error.Unroutable, error.SystemResources, error.Unexpected => |e| p.unopened(rw, e),
+            };
+            if (held) |h| {
+                ours = false; // `release` counts it out
+                return p.serveHeld(h, req, rw);
+            }
         }
         const sock = Socket.open(ip, to.port) catch |err| return p.unopened(rw, err);
         defer sock.close();
@@ -256,6 +339,186 @@ pub const Proxy = struct {
             error.Truncated => if (tunnel.end.load(.acquire) == .running) return err,
         };
         if (tunnel.end.load(.acquire) == .violation) return error.PayloadTooLong;
+    }
+
+    // ── tunnels without a thread ─────────────────────────────────────────
+
+    /// A tunnel with its socket and its place at the shared thread, which looks at it once it is `arm`ed. Null:
+    /// there is no such thread.
+    fn hold(p: *Proxy, ip: netaddr.Ip, port: u16) (socket.OpenError || error{ OutOfMemory, Stopping })!?*Held {
+        const s = &p.shared;
+        s.lock.lockUncancelable(p.io);
+        defer s.lock.unlock(p.io);
+        switch (s.state) {
+            .off => return null,
+            .stopping => return error.Stopping,
+            .running => {},
+        }
+        const h = try p.gpa.create(Held);
+        errdefer p.gpa.destroy(h);
+        const buf = try p.gpa.alloc(u8, frame.max_prefix_len + @as(usize, p.options.max_payload));
+        errdefer p.gpa.free(buf);
+        const sock: Socket = try .openShared(ip, port);
+        errdefer sock.close();
+        // `serve` counted this one among `max_tunnels` at the most, and `release` gives the place back first.
+        const place = s.free;
+        const at = &s.places[place];
+        // Here, where it can still be refused. Its errors are told from now on, asked for or not, but once only
+        // before `arm`: nobody takes them yet.
+        var event: linux.epoll_event = .{ .events = linux.EPOLL.ONESHOT, .data = .{ .u64 = Shared.name(place, at.turn) } };
+        if (linux.errno(linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_ADD, sock.fd, &event)) != .SUCCESS) return error.SystemResources;
+        h.* = .{ .proxy = p, .sock = sock, .capsules = .{ .buf = buf }, .place = place };
+        s.free = at.next;
+        at.held = h;
+        s.used += 1;
+        return h;
+    }
+
+    /// The answer, and the tunnel is left to the connection and the shared thread.
+    fn serveHeld(p: *Proxy, h: *Held, req: *Request, rw: *ResponseWriter) ServeError!void {
+        errdefer p.drop(h);
+        try rw.addHeader(capsule.header_name, capsule.header_value);
+        try rw.upgrade(token);
+        const up = req.upgraded(rw) orelse return error.Unsupported;
+        p.count(.opened);
+        up.leave(&h.left) catch |err| switch (err) {
+            error.Unsupported => return error.Unsupported,
+            // The client is gone already.
+            error.Closed, error.WriteFailed => return p.drop(h),
+        };
+        p.arm(h);
+    }
+
+    /// From here the shared thread looks at it. The handler is still there, so nobody else has freed it.
+    fn arm(p: *Proxy, h: *Held) void {
+        const s = &p.shared;
+        s.lock.lockUncancelable(p.io);
+        defer s.lock.unlock(p.io);
+        h.armed = true;
+        h.since = socket.nowMs();
+        if (s.state != .running) {
+            _ = p.finish(h);
+            return;
+        }
+        var event: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .u64 = Shared.name(h.place, s.places[h.place].turn) } };
+        _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_MOD, h.sock.fd, &event);
+        // It may wait without a time, and this one has an idle time.
+        if (s.sleeps) {
+            s.sleeps = false;
+            s.wake();
+        }
+    }
+
+    /// Ends the tunnel. False when it was over before: then `Held.onEnd` comes for it, and nothing is to be read
+    /// for it until then. Under the lock of `shared`.
+    fn finish(p: *Proxy, h: *Held) bool {
+        if (h.left.end()) {
+            p.release(h);
+            return true;
+        }
+        h.armed = false;
+        _ = linux.epoll_ctl(p.shared.epoll, linux.EPOLL.CTL_DEL, h.sock.fd, null);
+        return false;
+    }
+
+    fn drop(p: *Proxy, h: *Held) void {
+        p.shared.lock.lockUncancelable(p.io);
+        defer p.shared.lock.unlock(p.io);
+        p.release(h);
+    }
+
+    /// Under the lock of `shared`.
+    fn release(p: *Proxy, h: *Held) void {
+        const s = &p.shared;
+        const at = &s.places[h.place];
+        at.held = null;
+        at.turn +%= 1; // an event of it may be on its way
+        at.next = s.free;
+        s.free = h.place;
+        h.sock.close();
+        p.gpa.free(h.capsules.buf);
+        p.gpa.destroy(h);
+        _ = p.open.fetchSub(1, .release);
+        s.used -= 1;
+        if (s.used == 0) s.emptied.broadcast(p.io);
+    }
+
+    /// The thread of `start`.
+    fn fromSockets(p: *Proxy) void {
+        const s = &p.shared;
+        const idle_ms = p.options.idle_ms;
+        // How often it is asked who is idle: a tunnel is ended between `idle_ms` and one and a half of it.
+        const tick = std.math.clamp(idle_ms / 4, 1, 1000);
+        var asked = socket.nowMs();
+        var events: [64]linux.epoll_event = undefined;
+        while (true) {
+            const timeout: i32 = timeout: {
+                s.lock.lockUncancelable(p.io);
+                defer s.lock.unlock(p.io);
+                if (s.state != .running) return;
+                s.sleeps = idle_ms != 0 and s.used == 0;
+                break :timeout if (idle_ms == 0 or s.sleeps) -1 else @intCast(tick -| (socket.nowMs() - asked));
+            };
+            const rc = linux.epoll_wait(s.epoll, &events, events.len, timeout);
+            const n = if (linux.errno(rc) == .SUCCESS) rc else 0; // INTR
+            for (events[0..n]) |e| {
+                if (e.data.u64 != Shared.of_waker) {
+                    p.fromSocket(e.data.u64);
+                    continue;
+                }
+                var wakes: [8]u8 = undefined;
+                _ = linux.read(s.waker, &wakes, wakes.len);
+            }
+            if (idle_ms == 0) continue;
+            const now = socket.nowMs();
+            if (now - asked < tick) continue;
+            asked = now;
+            p.endIdle(now);
+        }
+    }
+
+    /// What the target of one tunnel sent, a few at a time, goes to its client.
+    fn fromSocket(p: *Proxy, named: u64) void {
+        const s = &p.shared;
+        s.lock.lockUncancelable(p.io);
+        defer s.lock.unlock(p.io);
+        const h = s.find(named) orelse return;
+        for (0..32) |_| switch (h.sock.receive(s.out[Shared.head_room..])) {
+            .none => return,
+            .too_long => p.count(.dropped_to_client),
+            .failed => {
+                if (p.finish(h)) p.count(.ended_by_target);
+                return;
+            },
+            .payload => |payload| if (h.left.send(s.capsuleOf(payload.len))) |_| {
+                _ = h.passed.fetchAdd(1, .monotonic);
+                p.count(.to_client);
+            } else |err| switch (err) {
+                // The client takes less than comes, and a network drops then.
+                error.WouldBlock => p.count(.dropped_to_client),
+                error.Closed => {
+                    _ = p.finish(h);
+                    return;
+                },
+            },
+        };
+    }
+
+    fn endIdle(p: *Proxy, now: u64) void {
+        const s = &p.shared;
+        s.lock.lockUncancelable(p.io);
+        defer s.lock.unlock(p.io);
+        for (s.places) |at| {
+            const h = at.held orelse continue;
+            if (!h.armed) continue;
+            const passed = h.passed.load(.monotonic);
+            if (passed != h.seen) {
+                h.seen = passed;
+                h.since = now;
+            } else if (now -| h.since >= p.options.idle_ms) {
+                if (p.finish(h)) p.count(.ended_idle);
+            }
+        }
     }
 
     /// The answer when the system gave no socket to the target.
@@ -317,6 +580,157 @@ pub const Proxy = struct {
     }
 };
 
+/// What became of one HTTP Datagram of a client.
+const Carried = enum {
+    /// It went to the socket, or nowhere.
+    on,
+    /// The socket is of no use any more.
+    target_failed,
+    /// A payload longer than UDP has: the stream is to be reset.
+    too_long,
+};
+
+/// One HTTP Datagram of a client, from a QUIC datagram or a capsule: to the socket of its tunnel, or nowhere.
+fn carry(p: *Proxy, sock: *const Socket, passed: *std.atomic.Value(u64), datagram: []const u8) Carried {
+    const payload = switch (frame.unwrap(datagram)) {
+        .udp => |payload| payload,
+        // Section 5: one of a Context ID that nobody registered is dropped.
+        .unknown, .malformed => {
+            p.count(.dropped_to_target);
+            return .on;
+        },
+        .too_long => return .too_long,
+    };
+    switch (if (payload.len > p.options.max_payload) .dropped else sock.send(payload)) {
+        .sent => {
+            _ = passed.fetchAdd(1, .monotonic);
+            p.count(.to_target);
+        },
+        .dropped => p.count(.dropped_to_target),
+        .failed => return .target_failed,
+    }
+    return .on;
+}
+
+/// What the tunnels without a thread have in common (`Proxy.start`).
+const Shared = struct {
+    /// Around all of this, and around every call of a `LeftTunnel` that sends or ends. The connection's own lock is
+    /// taken under it, so what runs under that one (`Held.onData`) never takes this.
+    lock: Io.Mutex = .init,
+    state: enum { off, running, stopping } = .off,
+    places: []Place = &.{},
+    /// The first place that is free; each names the next.
+    free: u32 = 0,
+    used: u32 = 0,
+    /// `used` came to 0.
+    emptied: Io.Condition = .init,
+    /// The thread waits without a time, because there is no tunnel to be idle.
+    sleeps: bool = false,
+    epoll: linux.fd_t = -1,
+    waker: linux.fd_t = -1,
+    thread: std.Thread = undefined,
+    /// One payload of a target, behind `head_room`. The thread's alone.
+    out: []u8 = &.{},
+
+    const Place = struct {
+        held: ?*Held = null,
+        /// Which tunnel of this place it is: an event outlives its socket.
+        turn: u32 = 0,
+        next: u32,
+    };
+
+    /// For the capsule's header and the Context ID.
+    const head_room = capsule.max_header_len + frame.prefix_len;
+
+    /// No place has this name: there are fewer than `maxInt(u32)`.
+    const of_waker = std.math.maxInt(u64);
+
+    fn name(place: u32, turn: u32) u64 {
+        return @as(u64, place) << 32 | turn;
+    }
+
+    fn find(s: *const Shared, named: u64) ?*Held {
+        const at = s.places[@intCast(named >> 32)];
+        if (at.turn != @as(u32, @truncate(named))) return null;
+        const h = at.held orelse return null;
+        return if (h.armed) h else null;
+    }
+
+    /// The DATAGRAM capsule of the payload of `len` octets in `out`.
+    fn capsuleOf(s: *Shared, len: usize) []const u8 {
+        var buf: [capsule.max_header_len]u8 = undefined;
+        const header = capsule.writeHeader(&buf, capsule.datagram, @intCast(frame.prefix_len + len));
+        const from = capsule.max_header_len - header.len;
+        @memcpy(s.out[from..capsule.max_header_len], header);
+        s.out[capsule.max_header_len] = 0; // Context ID 0
+        return s.out[from .. head_room + len];
+    }
+
+    fn wake(s: *const Shared) void {
+        const one: u64 = 1;
+        _ = linux.write(s.waker, std.mem.asBytes(&one), 8);
+    }
+
+    fn descriptor(rc: usize) error{SystemResources}!linux.fd_t {
+        return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else error.SystemResources;
+    }
+};
+
+/// One tunnel whose handler has returned.
+const Held = struct {
+    proxy: *Proxy,
+    left: http.Server.LeftTunnel = .{ .on_data = onData, .on_end = onEnd },
+    sock: Socket,
+    capsules: capsule.Assembler,
+    place: u32,
+    /// The handler is done with it, and the shared thread reads its socket. Under the lock of `shared`, as the two
+    /// below.
+    armed: bool = false,
+    /// How many had passed when that was last looked at, and when it was last found to have grown.
+    seen: u64 = 0,
+    since: u64 = 0,
+    /// Payloads that passed, either way.
+    passed: std.atomic.Value(u64) = .init(0),
+
+    fn of(l: *http.Server.LeftTunnel) *Held {
+        return @alignCast(@fieldParentPtr("left", l));
+    }
+
+    /// On the connection's task, with its lock held.
+    fn onData(l: *http.Server.LeftTunnel, bytes: []const u8) http.Server.LeftTunnel.Next {
+        const h = of(l);
+        const p = h.proxy;
+        var rest = bytes;
+        while (h.capsules.take(&rest)) |c| {
+            // RFC 9297 section 3.2: an unknown capsule is skipped.
+            if (c.type != capsule.datagram) continue;
+            if (c.len > c.value.len) {
+                // Too long to be kept: its first octets say what it is, as in `Tunnel.fromStream`.
+                if (frame.kind(c.value[0..frame.max_prefix_len], c.len) == .too_long) return .reset;
+                p.count(.dropped_to_target);
+                continue;
+            }
+            switch (carry(p, &h.sock, &h.passed, c.value)) {
+                .on => {},
+                .too_long => return .reset,
+                // Section 3.1: the stream is closed with the socket.
+                .target_failed => {
+                    p.count(.ended_by_target);
+                    return .end;
+                },
+            }
+        }
+        // RFC 9297 section 3.3: a stream that ends inside a capsule is no stream that ended well.
+        l.midway = !h.capsules.between();
+        return .proceed;
+    }
+
+    fn onEnd(l: *http.Server.LeftTunnel, _: http.Server.LeftTunnel.End) void {
+        const h = of(l);
+        h.proxy.drop(h);
+    }
+};
+
 /// One tunnel, for as long as `Proxy.serve` stays in it.
 const Tunnel = struct {
     proxy: *Proxy,
@@ -361,27 +775,12 @@ const Tunnel = struct {
 
     /// One HTTP Datagram of the client, from a QUIC datagram or a capsule: to the socket, or nowhere.
     fn toTarget(t: *Tunnel, datagram: []const u8) void {
-        const payload = switch (frame.unwrap(datagram)) {
-            .udp => |payload| payload,
-            // Section 5: one of a Context ID that nobody registered is dropped.
-            .unknown, .malformed => return t.proxy.count(.dropped_to_target),
-            .too_long => {
-                t.ends(.violation);
-                return t.sock.wake();
-            },
-        };
-        if (payload.len > t.proxy.options.max_payload) return t.proxy.count(.dropped_to_target);
-        switch (t.sock.send(payload)) {
-            .sent => {
-                _ = t.passed.fetchAdd(1, .monotonic);
-                t.proxy.count(.to_target);
-            },
-            .dropped => t.proxy.count(.dropped_to_target),
-            .failed => {
-                t.ends(.target_failed);
-                t.sock.wake();
-            },
-        }
+        t.ends(switch (carry(t.proxy, &t.sock, &t.passed, datagram)) {
+            .on => return,
+            .target_failed => .target_failed,
+            .too_long => .violation,
+        });
+        t.sock.wake();
     }
 
     /// The handler's part: the capsules of the client's side of the stream, until it ends or is cut.
@@ -511,3 +910,171 @@ const Tunnel = struct {
         return true;
     }
 };
+
+const testing = std.testing;
+const Peer = @import("peer_test.zig").Peer;
+const here: netaddr.Ip = .{ .v4 = .{ 127, 0, 0, 1 } };
+
+/// Plays the connection that a tunnel was left to.
+const Connection = struct {
+    sends: std.atomic.Value(u32) = .init(0),
+    ends: u32 = 0,
+    /// What it answers to an end: false when the tunnel was over before.
+    takes_end: bool = true,
+
+    const vtable: http.Server.LeftTunnel.VTable = .{ .send = send, .finish = finish };
+
+    fn send(ctx: *anyopaque, _: u62, _: []const u8, _: bool) http.Server.LeftTunnel.SendError!void {
+        const c: *Connection = @ptrCast(@alignCast(ctx));
+        _ = c.sends.fetchAdd(1, .release);
+    }
+
+    fn finish(ctx: *anyopaque, _: u62, _: http.Server.LeftTunnel.Next) bool {
+        const c: *Connection = @ptrCast(@alignCast(ctx));
+        c.ends += 1;
+        return c.takes_end;
+    }
+
+    /// As `serve` counts and holds a tunnel.
+    fn held(p: *Proxy, port: u16) !*Held {
+        _ = p.open.fetchAdd(1, .acq_rel);
+        return (try p.hold(here, port)).?;
+    }
+
+    fn take(c: *Connection, h: *Held) void {
+        h.left.session = c;
+        h.left.vtable = &vtable;
+        h.left.over.store(false, .release);
+    }
+};
+
+fn findLocked(p: *Proxy, named: u64) ?*Held {
+    p.shared.lock.lockUncancelable(p.io);
+    defer p.shared.lock.unlock(p.io);
+    return p.shared.find(named);
+}
+
+test "the shared thread: an event is for the tunnel it was asked for, and one is idle when its time is up and not before" {
+    const io = testing.io;
+    const idle_ms = 3_600_000; // the thread's own looks end nobody here
+    var proxy: Proxy = try .init(testing.allocator, io, .{ .idle_ms = idle_ms });
+    try proxy.start();
+    defer proxy.stop();
+    const peer: Peer = try .init();
+    defer peer.deinit();
+    var c: Connection = .{};
+    const first = try Connection.held(&proxy, peer.port);
+    const place = first.place;
+    const named = Shared.name(place, proxy.shared.places[place].turn);
+    // Its handler is at the answer: no event is for it, and no time runs.
+    try testing.expectEqual(null, findLocked(&proxy, named));
+    proxy.endIdle(socket.nowMs() + 2 * idle_ms);
+    c.take(first);
+    proxy.arm(first);
+    try testing.expectEqual(first, findLocked(&proxy, named).?);
+    try peer.sendTo(first.sock.localPort(), "a payload");
+    for (0..10_000) |_| {
+        if (c.sends.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(1, c.sends.load(.acquire));
+    // That counts from the next look on, which may be the thread's.
+    while (first.passed.load(.acquire) == 0) std.Thread.yield() catch {};
+    proxy.endIdle(socket.nowMs());
+    const since = since: {
+        proxy.shared.lock.lockUncancelable(io);
+        defer proxy.shared.lock.unlock(io);
+        break :since first.since;
+    };
+    proxy.endIdle(since + idle_ms - 1);
+    try testing.expectEqual(0, c.ends);
+    proxy.endIdle(since + idle_ms);
+    try testing.expectEqual(1, c.ends);
+    try testing.expectEqual(1, proxy.stats().ended_idle);
+    try testing.expectEqual(0, proxy.stats().open);
+
+    // The next one has the same place, and an event of the first is none of its.
+    const second = try Connection.held(&proxy, peer.port);
+    try testing.expectEqual(place, second.place);
+    c.take(second);
+    proxy.arm(second);
+    try testing.expectEqual(null, findLocked(&proxy, named));
+    try testing.expectEqual(second, findLocked(&proxy, Shared.name(place, proxy.shared.places[place].turn)).?);
+}
+
+test "the shared thread sleeps while nothing is to be done: after a wake, and beside sockets that nobody is to read" {
+    const io = testing.io;
+    var proxy: Proxy = try .init(testing.allocator, io, .{ .idle_ms = 0 });
+    try proxy.start();
+    defer proxy.stop();
+    const peer: Peer = try .init();
+    defer peer.deinit();
+    const nobody = port: {
+        const gone: Peer = try .init();
+        defer gone.deinit();
+        break :port gone.port;
+    };
+    // The handler of this one is at the answer, and its target is not there, which the socket says at once.
+    const unarmed = try Connection.held(&proxy, nobody);
+    defer proxy.drop(unarmed);
+    _ = unarmed.sock.send("anybody?");
+    // This one was over before the proxy ended it, and waits to be told so, while its target still sends.
+    var c: Connection = .{ .takes_end = false };
+    const over = try Connection.held(&proxy, peer.port);
+    defer proxy.drop(over);
+    c.take(over);
+    proxy.arm(over);
+    {
+        proxy.shared.lock.lockUncancelable(io);
+        defer proxy.shared.lock.unlock(io);
+        try testing.expect(!proxy.finish(over));
+    }
+    try peer.sendTo(over.sock.localPort(), "still here");
+    proxy.shared.wake();
+    const before = cpuMs();
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try testing.expect(cpuMs() - before < 100);
+    try testing.expectEqual(0, c.sends.load(.acquire));
+}
+
+/// The time this process has worked.
+fn cpuMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
+
+test "a stop waits for a handler that has left its tunnel and not armed it yet, and lets no other begin" {
+    const Stop = struct {
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(s: *@This(), p: *Proxy) void {
+            p.stop();
+            s.done.store(true, .release);
+        }
+    };
+    const io = testing.io;
+    var proxy: Proxy = try .init(testing.allocator, io, .{});
+    try proxy.start();
+    const h = try Connection.held(&proxy, 9);
+    var c: Connection = .{};
+    c.take(h);
+
+    var s: Stop = .{};
+    const thread = try std.Thread.spawn(.{}, Stop.run, .{ &s, &proxy });
+    const shared = &proxy.shared;
+    while (true) {
+        shared.lock.lockUncancelable(io);
+        defer shared.lock.unlock(io);
+        if (shared.state == .stopping) break;
+    }
+    try testing.expectError(error.Stopping, proxy.hold(here, 9));
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!s.done.load(.acquire));
+    try testing.expectEqual(0, c.ends);
+    try testing.expectEqual(1, proxy.stats().open);
+    proxy.arm(h); // which ends it
+    thread.join();
+    try testing.expectEqual(1, c.ends);
+    try testing.expectEqual(0, proxy.stats().open);
+}

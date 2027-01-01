@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-31 · mutation 2026-12-31 (335/346, 11 eq) · src 4e4a9c4127042e27
+**Audit:** review 2027-01-01 · mutation 2027-01-01 (378/396, 18 eq) · src a550fb76ae3fa2e0
 
 **Hardening:** fuzz 2026-12-31 (CONNECTUDP_FUZZ, ReleaseSafe: targets through templates and back, requests with one octet changed, templates of drawn pieces, any octets as a datagram, the default policy on drawn addresses; 400,000 seeds, every label reached; the proxy's and the client's reading of a stream is not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and already encrypted by whoever cares
 
@@ -24,10 +24,9 @@ CONNECT, the capsule codec, HTTP datagrams over QUIC); this module adds what RFC
 and the target in it, the Context ID in front of a payload, the socket to the target, when a tunnel ends, and who may
 be reached.
 
-**What a reader might expect and will not find:** a proxy over HTTP/2 (the HTTP/2 server of `http` accepts an
-extended CONNECT for WebSockets only; see *Backlog*), CONNECT-IP (the module `connectip`), a UDP listener, and a tunnel that is a socket (a
-`std.Io.net` handle that other code could be given): a `Tunnel` has `send` and `receive`, and carrying QUIC or
-WireGuard through it is the caller's loop.
+**What a reader might expect and will not find:** CONNECT-IP (the module `connectip`), a UDP listener, and a tunnel
+that is a socket (a `std.Io.net` handle that other code could be given): a `Tunnel` has `send` and `receive`, and
+carrying QUIC or WireGuard through it is the caller's loop.
 
 ## Wire format
 
@@ -88,13 +87,34 @@ that was allowed. Connected, so that the kernel drops what any other host sends 
 on the socket. The socket sets `IP_MTU_DISCOVER`/`IPV6_MTU_DISCOVER` to `DO`: nothing is fragmented on the way out
 (section 3.1 asks for the DF bit), and a payload over the path's MTU is dropped and counted.
 
-After the answer two threads hold the tunnel. The handler's reads the client's side of the stream: capsules, and the
+After the answer two threads hold the tunnel (over HTTP/2 after `Proxy.start` none does, see below). The handler's reads the client's side of the stream: capsules, and the
 end. A second one, spawned for the tunnel, waits on the socket and an eventfd: payloads of the target go to the
 client from there, and the reasons the proxy itself has to end are found there. What the client sends in QUIC
 datagrams goes from the connection's own task straight to the socket (`http3.Datagrams.listen`): one non-blocking
 `send`, no thread and no queue between. The first reason to end wins (an atomic), the eventfd wakes the socket's
 thread, and that thread cuts the handler's read (`Upgraded.shutdown`); the handler joins it, takes the listener away
 and closes the socket, in that order.
+
+**A tunnel without a thread** (`Held`, over HTTP/2 after `Proxy.start`). The handler answers, leaves the stream to
+the connection (`http.Server.Upgraded.leave`) and returns. From then on:
+
+- what the client sends comes to `Held.onData` on the connection's own task, is put together by
+  `http3.capsule.Assembler` and goes to the socket with one `send` that never waits;
+- one thread (`fromSockets`) waits with epoll on the sockets of all such tunnels, reads each that has something, a
+  bounded number of payloads at a time, and hands each to the connection (`LeftTunnel.send`), which takes the whole
+  capsule or nothing and never waits. Nothing taken is a payload dropped and counted;
+- the same thread ends the idle ones: it looks at all of them every quarter of `idle_ms`, once a second at the
+  least, and sleeps without a time while there is no tunnel.
+
+Three rules keep the two sides apart. The lock of `Shared` is taken before the connection's, and never by `onData`,
+which runs under the connection's. A tunnel is freed by whoever ended it: by the proxy when `LeftTunnel.end` said it
+was first, otherwise in `onEnd`, which the connection calls once. And a place carries a turn, which the epoll event
+repeats: an event of a socket whose tunnel is gone names a turn that is over, and is passed by.
+
+The thread calls into the connection from outside, so the connection's tasks have to be threads: with a dispatcher
+whose `io` is an engine of fibers, `send` and `end` belong to tasks of that engine (`http` SPEC, the left tunnels).
+Without `start` it is no different: the tunnel's own second thread writes to the stream. Over HTTP/2 this proxy is
+therefore not for a server of fibers, and nothing here can see that it stands behind one.
 
 **When a tunnel ends.**
 
@@ -106,6 +126,12 @@ and closes the socket, in that order.
 | the client took nothing of a capsule (HTTP/1.1: for `stall_ms`) | the stream ends; `ended_stalled` |
 | a payload longer than UDP has, or a stream cut inside a capsule | `serve` returns an error: the stream is reset |
 | the server stops | as any handler: `stop` cuts the stream |
+| `Proxy.stop` | the tunnels without a thread end with their streams; the others go on |
+
+A tunnel without a thread has no `serve` to return an error: the stream of a client that broke a rule is reset all
+the same, and nothing is reported. Its two limits that differ: it is ended for being idle before one and a half
+`idle_ms` have gone (with an `idle_ms` of four seconds or less; above that within `idle_ms` and two seconds), and a
+client that takes nothing is not ended for it. It loses what comes for it, which counts as nothing passing.
 
 Idle: the socket's thread keeps a count of payloads that passed, either way, and the time at which it last found
 the count grown. Each time round its loop it looks at both, and it waits for the socket no longer than what is left
@@ -117,7 +143,8 @@ A client that takes nothing: over HTTP/1.1 `http.Server` lifts its timeouts from
 proxy sets its own on the write (`Upgraded.setWriteTimeout`, `stall_ms`, 10 s by default); a capsule the client
 takes nothing of for that long fails, and the tunnel ends. Over HTTP/3 the stream's writes stay under
 `http3.Server`'s `write_timeout` (60 s by default), which resets an answer nobody takes; `stall_ms` sets no bound
-there. With QUIC datagrams nothing ever waits for the client. `ended_stalled` counts a tunnel whose write to the
+there, nor over HTTP/2, where a tunnel with a handler has the dispatcher's `stall_timeout_ms` (60 s by default). With
+QUIC datagrams nothing ever waits for the client. `ended_stalled` counts a tunnel whose write to the
 client failed after it had stood for `stall_ms` or longer, whichever bound ended it; a connection that breaks
 under a write fails at once and is the client's leaving. It is counted by the handler once the socket's thread is
 gone, because the bound cuts the stream itself and the handler's read may end before that thread knows why.
@@ -127,7 +154,10 @@ gone, because the bound cuts the stream itself and the handler's read may end be
 ID or none; a send the socket refuses for now (`EAGAIN`, `ENOBUFS`, `EMSGSIZE`, `EPERM` of a local firewall); a
 payload for the client when the connection has no room (`QueueFull`, `TooLarge`). UDP may lose anything, so nothing
 waits. The exception is a tunnel of capsules to the client: a capsule is written and flushed, and a client that does
-not read stops the socket's thread in that write, for the time above. A router's "fragmentation needed" for a
+not read stops the socket's thread in that write, for the time above. A tunnel without a thread does not wait there
+either: a capsule goes whole or not at all. It goes when the client's windows (the stream's and the connection's)
+have room for all of it and the dispatcher has a task free to write it, so a client whose stream window is smaller
+than a payload with its header (two to six octets) is sent nothing. A router's "fragmentation needed" for a
 datagram sent earlier arrives on the socket as `EMSGSIZE` of a receive: that datagram is lost, the kernel has learnt
 the path's MTU, and the tunnel goes on (it is not a report that the target is gone).
 
@@ -180,7 +210,8 @@ those use the proxy who may know it.
 |---|---|---|
 | UDP payload | 65527 octets | RFC 9298 section 5; test `capsules on the stream…` |
 | payload the proxy carries | `max_payload`, 1500 by default | ours: one buffer per direction and tunnel |
-| tunnels at once | `max_tunnels`, 64 by default | ours: each holds a socket and two threads |
+| tunnels at once | `max_tunnels`, 64 by default | ours: each holds a socket and two threads; over HTTP/2 after `start` a socket |
+| tunnels on one connection over HTTP/2 | the server's `SETTINGS_MAX_CONCURRENT_STREAMS` | `http` |
 | addresses of a name that are judged | the first 16 | ours; a name may have any number, and the rest are read and dropped |
 | name of a host | 253 octets, labels of 63 | RFC 1035 section 2.3.4 |
 | fields a client adds | 16 | ours |
@@ -190,10 +221,12 @@ those use the proxy who may know it.
 | a capsule the client takes nothing of, HTTP/1.1 | `stall_ms`, 10 s by default, 0 for no limit | ours |
 
 **A tunnel holds a handler.** Over `http3.Server` that is one of the connection's handler threads (8 by default) and
-one of its streams for as long as the tunnel lasts, plus the tunnel's own thread. 64 tunnels are 128 threads.
+one of its streams for as long as the tunnel lasts, plus the tunnel's own thread. 64 tunnels are 128 threads. Over
+HTTP/2 after `start` they are one thread, however many they are.
 
 **A client that does not read a tunnel of capsules** holds the socket's thread in a write for `stall_ms` over
-HTTP/1.1 and for `http3.Server`'s `write_timeout` over HTTP/3 (see *When a tunnel ends*). Until then payloads of the
+HTTP/1.1, for `http3.Server`'s `write_timeout` over HTTP/3, and for the dispatcher's `stall_timeout_ms` over HTTP/2
+without `start` (see *When a tunnel ends*), also when the client ended its own side meanwhile. Until then payloads of the
 target wait in the socket's buffer and are dropped by the kernel when it is full. With `stall_ms` 0 such a client
 holds its tunnel for as long as it keeps its connection.
 
@@ -211,8 +244,10 @@ was understood and will not be served for this client, and a 502 reads as a faul
 - **External anchor, live:** `zig build interop-connectudp` (`tools/interop.zig`) runs both sides against masque-go
   v0.7.0 over quic-go v0.67.0 (`tools/masquego/`, versions and hashes in its `go.sum`): our `connect` through
   `http3.Client` to masque-go's proxy, and masque-go's client to our `Proxy` behind `http3.Server`, three payloads
-  each way through a UDP echo, then a target the policy refuses. With the Context ID written as 1 on our side both
-  cases fail.
+  each way through a UDP echo, then a target the policy refuses. Over HTTP/2, which masque-go does not speak, the
+  client is golang.org/x/net v0.64.0 with quic-go's capsules, to our `Proxy` behind `http.Server`, with `start` and
+  without: the same payloads, each capsule in two DATA frames, the refusal beside the open tunnel on one connection,
+  and an end in order. With the Context ID written as 1 on our side every case fails.
 - **External anchor, text:** the three example templates of RFC 9298 section 2 and the requests of its Figures 3 to
   6 (`target.zig`, test `the three templates of RFC 9298…`); the special-purpose address blocks from the IANA
   registries as RFC 6890 lists them (`policy.zig`).
@@ -243,7 +278,9 @@ was understood and will not be served for this client, and a 502 reads as a faul
   ends (in order, cut at each place of a capsule, a payload longer than UDP has, ended by the proxy itself);
   requests and answers that say they have content, and answers of a server of the test that are no switch to
   `connect-udp`, a redirect among them; the client's reading of capsules that do not fit and of a stream cut
-  inside one; the bound on tunnels; bad options;
+  inside one; the bound on tunnels; bad options; most of these over HTTP/2 as well, with a handler in the tunnel
+  and with `start`; fifty tunnels on one connection whose server allows one handler; a client that has no room;
+  a `stop` with tunnels open, and one among tunnels that are being opened, used and ended;
 - `fuzz_test.zig`, driver prefix `CONNECTUDP_FUZZ`: a drawn target through a template and back; the same request
   with one octet changed (a target that is read is sound and reads back as itself); templates of drawn pieces
   (refused, or readable exactly when their expansion is read back); any octets as a datagram against the integer
@@ -283,6 +320,19 @@ start, and the skip wrote the case to stderr, which a lane counts as a failure. 
 is written after the payload is sent, on another thread, and an arm64 lane read it one short. They wait for the
 count now (`settles`), as the other tests do. No code of the module changed.
 
+**Review 2027-01-01** of the tunnels over HTTP/2 (read-only, an independent reader, this module and `connectip`
+together): 0 HIGH, 1 MEDIUM, 8 LOW, all answered. The MEDIUM one is a sentence that was wrong: the dispatcher's tasks
+have to be threads with `start` and without it. Of the LOW ones two changed this module: the shared thread waits for
+the rest of its tick and not for a whole one after every wake, and a socket is registered for one event until its
+tunnel is armed, where an early error made the thread spin.
+
+**Delta mutation 2027-01-01** (`proxy.zig`: `start`, `stop`, the shared thread, its places, its idle time and the
+tunnels it serves; 50 mutants, ReleaseSafe, schemata): 43 killed (12 by time limit: a thread that does not wake or a
+`stop` that waits for ever), 6 equivalent, 1 unobservable, 0 open. The first run left 24 survivors, which asked for unit
+tests of the thread: events of a place that is used again, a thread that sleeps, the idle time, a stop beside a
+handler. Equivalent: what is set while nobody reads it, a wait without a limit that is woken anyway, and looking more
+often. Unobservable: an idle tunnel found up to a quarter of its idle time later.
+
 ## What is deliberately not done
 
 - **Loose matching of the request** (parameters in any order, extra ones ignored): refused, see *Reading a request*.
@@ -304,7 +354,7 @@ count now (`settles`), as the other tests do. No code of the module changed.
   own: they can arrive after the request, and a payload of the target that comes in that moment goes into a capsule
   and is lost to such a client. UDP may lose a payload, and this one is lost rarely and early; a proxy of another
   make that falls back to capsules for large payloads is not heard at all.
-- `http.Client`'s extended CONNECT over HTTP/2 was not run with this protocol: no proxy here speaks it.
+- The client over HTTP/2 was run against this module's proxy only: masque-go's proxy speaks HTTP/3.
 - The client's refusal of a 204, 205 or 206 to an extended CONNECT was not run: no server here gives such an
   answer (`http`'s and `http3`'s answer 200 or refuse). It needs a server of the test that speaks HTTP/2 or
   HTTP/3 by hand, or a foreign one.
@@ -317,10 +367,10 @@ count now (`settles`), as the other tests do. No code of the module changed.
 
 ## Backlog / deferred
 
-- **A proxy over HTTP/2.** Needs `http`'s HTTP/2 server to accept an extended CONNECT for protocols the server
-  names, as `http3.Server` does with `connect_protocols`; the proxy itself needs nothing new (capsules).
-- **One thread for the sockets of all tunnels** (epoll or `udpio`) in place of one per tunnel, and tunnels that do
-  not hold a handler's thread. The second half waits for `http3`'s "a tunnel that outlives its handler".
+- **Tunnels that hold no handler and no thread over HTTP/3.** There over HTTP/2 since 2027-01-01 (`Proxy.start`);
+  the same thread can read the sockets of tunnels over HTTP/3 once `http3` has "a tunnel that outlives its handler".
+  HTTP/1.1 stays as it is: there a tunnel is a whole connection, which has its thread.
+- **HTTP/2 behind a dispatcher of fibers:** the sockets read by a task of that `Io` in place of a thread.
 - **`Tunnel.receive` with a time** in a tunnel of capsules, and reading capsules beside QUIC datagrams at the client.
 - **Trying the next allowed address** when the first is unroutable at `connect`.
 - **A source address or interface for the proxy's socket** (a host with several uplinks).

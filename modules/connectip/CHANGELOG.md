@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NO CONSUMER-VISIBLE CHANGE:** two tests of tunnels over HTTP/2 that share a connection: one client
+  leaves with a thousand packets on their way to it, and 150 tunnels are closed while one stays. Both ended the
+  connection until `http` was fixed the same day.
+- **2027-01-01** — Over HTTP/2 up to four answers to requests for addresses wait for room in the client's window, in
+  their order; a request beyond that ends the tunnel (`Stats.ended_stalled`).
+- **2027-01-01** — The proxy serves tunnels over HTTP/2 (an extended CONNECT to an `http.Server` with
+  `h2_connect_protocols = &.{connectip.token}` and an `h2_dispatcher`), in capsules on the stream. Such a tunnel holds
+  no handler, no thread and no descriptor: `serve` returns as soon as it is open, and the thread that reads the
+  device serves them all. A packet a client has no room for is dropped (`no_room`). The dispatcher's tasks have to
+  be threads, not fibers. The thread of the device goes on after the device failed, for the idle time of these
+  tunnels. Over HTTP/1.1 and HTTP/3 nothing changes.
 - **2027-01-01** — Mutation audit of the whole module (489 mutants: 457 killed, 32 equivalent or not observable
   from a test, none open). What it changed beside the tests:
   - **`Proxy.serve` could return `error.Truncated` for a tunnel the proxy had ended itself**: when a write to a

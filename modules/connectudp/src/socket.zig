@@ -81,9 +81,18 @@ pub fn nowMs() u64 {
 
 pub const Socket = struct {
     fd: linux.fd_t,
+    /// -1: none (`openShared`).
     waker: linux.fd_t,
 
     pub fn open(ip: netaddr.Ip, port: u16) OpenError!Socket {
+        var s = try openShared(ip, port);
+        errdefer s.close();
+        s.waker = try descriptor(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+        return s;
+    }
+
+    /// One that another wait has among others: without an eventfd of its own, so not for `wait` and `wake`.
+    pub fn openShared(ip: netaddr.Ip, port: u16) OpenError!Socket {
         const v6 = ip == .v6;
         const fd = try descriptor(linux.socket(if (v6) linux.AF.INET6 else linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, linux.IPPROTO.UDP));
         errdefer _ = linux.close(fd);
@@ -102,13 +111,12 @@ pub const Socket = struct {
             .NOBUFS, .NOMEM, .AGAIN => return error.SystemResources,
             else => return error.Unexpected,
         }
-        const waker = try descriptor(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
-        return .{ .fd = fd, .waker = waker };
+        return .{ .fd = fd, .waker = -1 };
     }
 
     pub fn close(s: *const Socket) void {
         _ = linux.close(s.fd);
-        _ = linux.close(s.waker);
+        if (s.waker != -1) _ = linux.close(s.waker);
     }
 
     /// The port the system gave this end.

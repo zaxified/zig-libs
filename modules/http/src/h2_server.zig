@@ -138,7 +138,8 @@
 //!      was dispatched (`h2.Connection`, §rst_stream — a dispatched request
 //!      stream is `half_closed_remote`, never `closed`, so "cancel after the
 //!      thread is handed out" costs the attacker exactly as much as "cancel
-//!      before"). Over budget ⇒ GOAWAY(ENHANCE_YOUR_CALM);
+//!      before"). Over budget ⇒ GOAWAY(ENHANCE_YOUR_CALM). Only a tunnel whose
+//!      2xx is out is not charged: a reset is how a client leaves one;
 //!   2. the fan-out is *bounded* by the two caps above, so the work a
 //!      cancelled stream can have started is bounded by the pool, not by the
 //!      number of streams the attacker opened;
@@ -394,7 +395,8 @@ pub const Options = struct {
     /// for which it would open the tunnel. Another protocol is answered 501. Off,
     /// `:protocol` is malformed.
     ///
-    /// The handler runs for as long as the WebSocket lives, and holds one of
+    /// The handler runs for as long as the WebSocket lives (unless it leaves it
+    /// to the connection, `Server.Upgraded.leave`), and holds one of
     /// `Limits.max_concurrent_streams` and one slot of the `dispatcher`:
     /// `Dispatcher.max_concurrent_handlers` has to allow for them beside the
     /// ordinary requests. Without a `dispatcher` handlers run one after another,
@@ -402,6 +404,12 @@ pub const Options = struct {
     /// nothing is announced, whatever this says, and clients open theirs over
     /// HTTP/1.1.
     websocket: bool = false,
+    /// The same for other protocols by name, as `connect-udp` (RFC 9298) and
+    /// `connect-ip` (RFC 9484): an extended CONNECT with one of these in
+    /// `:protocol`, in any case of its letters, goes to the handler as the GET it
+    /// is over HTTP/1.1. Borrowed. Only with a `dispatcher`, as above. A handler
+    /// that has a tunnel need not stay in it: `Server.Upgraded.leave`.
+    connect_protocols: []const []const u8 = &.{},
     /// Follow what the client says of the order of its responses (RFC 9218): the
     /// `priority` field of a request and PRIORITY_UPDATE frames. The most urgent
     /// request is started first, and with a `dispatcher` DATA goes out by urgency;
@@ -544,7 +552,8 @@ pub const Limits = struct {
     max_streams_per_connection: u32 = 10_000,
     /// CVE-2023-44487 (rapid reset): streams reset before completion
     /// (peer RST_STREAMs + server-side error resets) allowed before
-    /// GOAWAY(ENHANCE_YOUR_CALM).
+    /// GOAWAY(ENHANCE_YOUR_CALM). A tunnel the peer resets once it is open is
+    /// none of them.
     max_reset_streams: u32 = 100,
     /// CVE-2024-27316 (CONTINUATION flood): CONTINUATION frames allowed in
     /// one header sequence before GOAWAY(ENHANCE_YOUR_CALM).
@@ -660,7 +669,7 @@ fn connOptions(opts: Options) h2.Connection.Options {
             .max_concurrent_streams = opts.limits.max_concurrent_streams,
             .max_header_list_size = std.math.cast(u32, opts.max_header_bytes) orelse
                 std.math.maxInt(u32),
-            .enable_connect_protocol = opts.websocket and opts.dispatcher != null,
+            .enable_connect_protocol = (opts.websocket or opts.connect_protocols.len != 0) and opts.dispatcher != null,
             .no_rfc7540_priorities = opts.priorities,
         },
         .priority_updates = opts.priorities,
@@ -682,6 +691,7 @@ pub fn serve(gpa: Allocator, opts: Options, in: *Reader, out: *Writer) void {
     };
     if (s.gate.threaded) s.gate.leave = Session.leaveHandler;
     s.opts.websocket = opts.websocket and opts.dispatcher != null;
+    if (opts.dispatcher == null) s.opts.connect_protocols = &.{};
     defer s.deinit();
     s.run();
 }
@@ -921,6 +931,9 @@ const Session = struct {
     waiting: u32 = 0,
     turns: std.atomic.Value(u32) = .init(0),
     turned: std.Io.Condition = .init,
+    /// A task for what tunnels without a handler staged is on its way or at work
+    /// (`carryLeft`).
+    carrier: bool = false,
 
     /// A response left open, and what may still come of its request.
     const OpenResponse = struct {
@@ -1046,7 +1059,10 @@ const Session = struct {
                 s.gate.lock();
                 core.dispatchReady(s);
                 const done = s.gate.closing and s.gate.inflight == 0;
+                // Tunnels without a handler that the last batch ended.
+                const over = core.takeLeft(s, false);
                 s.unlockOwner();
+                core.endLeft(over);
                 if (done) return;
             } else while (core.takeReady(s)) |id| {
                 core.fireConnState(s, .active);
@@ -1351,7 +1367,8 @@ const Session = struct {
         s.owes = false;
         s.owner_staged += s.wire.items.len -| s.counted;
         s.counted = s.wire.items.len;
-        const busy = s.sending or s.waiting != 0;
+        // (What tunnels staged is for their carrier, and may be much.)
+        const busy = s.sending or s.waiting != 0 or s.carrier;
         if (!s.broken and (if (busy) s.owner_staged > owner_backlog_max else s.wire.items.len != 0)) s.awaitStaged();
         s.gate.release();
     }
@@ -1420,6 +1437,81 @@ const Session = struct {
             try s.out.writeAll(f.payload);
         }
         try s.out.flush();
+    }
+
+    // ── tunnels without a handler (`mux.LeftTunnel`) ─────────────────────
+    //
+    // Their senders may not wait, so they do not write: a task of the
+    // dispatcher does, one for the connection, for as long as there is
+    // something to write.
+
+    /// What may be staged for a connection when a tunnel adds to it. Beyond it a
+    /// send finds no room: the peer takes less than the tunnels bring. With
+    /// nothing staged one send is taken whole, whatever its length.
+    const left_backlog_max = 128 * 1024;
+
+    /// `mux`: all of `bytes` as DATA of a tunnel, or nothing. **Caller holds the
+    /// lock**, on any task.
+    pub fn stageLeft(s: *Session, id: u31, bytes: []const u8) mux.LeftTunnel.SendError!void {
+        if (s.broken) return error.Closed;
+        const st = s.conn.stream(id) orelse return error.Closed;
+        switch (st.state) {
+            .open, .half_closed_remote => {},
+            else => return error.Closed,
+        }
+        if (bytes.len == 0) return;
+        const win = @min(s.conn.conn_send_window, st.send_window);
+        if (win < bytes.len) return error.WouldBlock;
+        if (s.wire.items.len != 0 and s.wire.items.len + bytes.len > left_backlog_max) return error.WouldBlock;
+        // First, so that nothing is taken that nobody would send.
+        if (!s.callCarrier()) return error.WouldBlock;
+        const before = s.wire.items.len;
+        s.conn.sendData(&s.wire, id, bytes, false) catch |err| return switch (err) {
+            error.OutOfMemory, error.WindowExhausted => error.WouldBlock,
+            else => error.Closed,
+        };
+        // Said in `on_data` it is none of what the connection's own task may owe
+        // (`owner_staged`), or a client that does not read would not be read.
+        s.counted += s.wire.items.len - before;
+        s.countSent(bytes.len);
+    }
+
+    /// `mux`: a task that staged for a tunnel lets the gate go. It never waits.
+    pub fn unlockLeft(s: *Session) void {
+        s.owes = false;
+        s.counted = s.wire.items.len;
+        // The end of a tunnel is staged without asking. Without a carrier (the
+        // dispatcher is full) it leaves with what the connection sends next.
+        if (s.wire.items.len != 0 and !s.broken) _ = s.callCarrier();
+        s.gate.release();
+    }
+
+    /// A task that sends what is staged, unless one is there. False: the
+    /// dispatcher has none. **Caller holds the lock.**
+    fn callCarrier(s: *Session) bool {
+        if (s.carrier) return true;
+        const d = s.opts.dispatcher orelse return false;
+        s.carrier = true;
+        s.gate.leaving += 1; // the session has to outlive it
+        if (d.spawn(d.ctx, .{ .func = carryLeft, .ctx = s })) return true;
+        s.gate.leaving -= 1;
+        s.carrier = false;
+        return false;
+    }
+
+    fn carryLeft(ctx: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.gate.lock();
+        // In turns with handlers that send: one that waits lets the other go
+        // (`awaitStaged`), so nobody is kept by what others stage.
+        while (s.wire.items.len != 0 and !s.broken) {
+            if (s.sending) s.awaitTurn() else s.sendBatch();
+        }
+        s.carrier = false;
+        s.gate.leaving -= 1;
+        if (s.opts.dispatcher) |d| if (d.finished) |finished| finished(d.ctx);
+        if (s.gate.leaving == 0 and s.gate.inflight == 0 and s.gate.gone.load(.acquire)) s.gate.announce();
+        s.gate.release();
     }
 
     /// `sendData` with a dispatcher: a part of `bytes`, `end` with its last
@@ -11424,6 +11516,7 @@ test "WebSocket over h2: off, or without a dispatcher, nothing is announced and 
                 .handler = TunnelHandler.handler,
                 .context = &state,
                 .websocket = on,
+                .connect_protocols = if (on) &.{"websocket"} else &.{},
                 .allow_connect = allow_connect,
                 // On and with a dispatcher is the test above.
                 .dispatcher = if (on) null else pd.iface(2),

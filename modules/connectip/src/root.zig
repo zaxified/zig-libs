@@ -3,10 +3,12 @@
 //! IP through an HTTP server (CONNECT-IP, RFC 9484): a client asks a proxy for a tunnel with one request, the proxy
 //! gives it an address and says where it routes to, and from then on whole IP packets go both ways in HTTP
 //! Datagrams: a VPN whose outside is HTTPS. Over HTTP/3 the datagrams are QUIC's (RFC 9297), so no packet waits for
-//! another; over HTTP/1.1, and where one side has no datagrams, they go in capsules on the request's stream.
+//! another; over HTTP/2 and HTTP/1.1, and where one side has no datagrams, they go in capsules on the request's
+//! stream.
 //!
 //! - `Proxy`: the server's side. `Proxy.serve` is called from a handler of `http.Server` or `http3.Server`; one
-//!   device (`Proxy.start`) is where the packets of all its tunnels go to and come from.
+//!   device (`Proxy.start`) is where the packets of all its tunnels go to and come from. A tunnel over HTTP/2 holds
+//!   neither the handler nor a thread.
 //! - `connect`: the client's side, through an `http.Client`; it gives a `Tunnel` that sends and receives packets.
 //! - `Link`: a `Tunnel` on a device, both ways, until it ends.
 //! - `Tun`, `Routing`: a TUN interface of Linux as the device, and the addresses and routes of a tunnel on it.
@@ -18,7 +20,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "CONNECT-IP (RFC 9484): IP tunnels (a VPN) through an HTTP/3 or HTTP/1.1 server, proxy and client; address assignment, routes, source validation, TUN device with netlink setup",
+    .doc = "CONNECT-IP (RFC 9484): IP tunnels (a VPN) through an HTTP/3, HTTP/2 or HTTP/1.1 server, proxy and client; address assignment, routes, source validation, TUN device with netlink setup",
     .platform_note = "linux (TUN, netlink, the descriptors of a device); capsules, templates and packet reading are pure",
     .targets = .{.linux64},
     .platform = .linux,

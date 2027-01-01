@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2139/2250, 111 eq) · src 3def8eecb7734a66
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src e8b883f388f88511
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1580,6 +1580,9 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Mutation 2027-01-01, delta of `capsule.Assembler` (10 mutants,** ReleaseSafe, schemata, its own tests for each**):**
+  7 killed, 3 equivalent, 0 open. Equivalent: one more turn of a loop that then finds nothing, and a value that is
+  whole in the octets brought and goes through the buffer all the same, with the same octets and lifetime.
 - **Mutation 2027-01-01, second, delta of the client's connections beside a full one, the head start taken from the
   path and the repeat on a lost connection (79 mutants: `client_pool`, `client_history`, and of `client` and
   `client_engine` the options, the repeat and what joins them),** ReleaseSafe, schemata, the tests of the pool, of
@@ -1623,6 +1626,14 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **A tunnel over HTTP/3 keeps its handler's thread** (2027-01-01). `http.Server`'s `Upgraded.leave` gives a tunnel
+  over HTTP/2 to its connection, so that the handler returns and one task serves many; here it answers
+  `error.Unsupported`, because this server's session of `http.mux` does not declare `stageLeft` and `unlockLeft`.
+  `connectudp` and `connectip` serve many tunnels over HTTP/2 with one thread each, and over HTTP/3
+  with a handler of `handlers.threads` (32) for each tunnel. What it needs: octets of a tunnel staged from any task
+  within the stream's credit and never waiting, the worker woken for them, what the client sends handed to the
+  tunnel where a handler would have read it, and QUIC datagrams of the request reaching the tunnel as well, since
+  that is how these two carry payloads here. Size: M.
 - **What the exposure audit of 2026-12-31 read and did not fix** (from the code, not run). The server's own
   refusals (reset and glitch budgets, timeouts, 431 and 413) are not counted in `Server.stats()`, so an operator
   under attack sees `quic`'s counters only. Three known or documented ones were confirmed as the ways one host
@@ -1798,9 +1809,10 @@ over a kernel's QUIC sockets has to answer these.
   - **A tunnel that outlives its handler.** A detached response has no datagrams, and cannot have: `http.mux` ends
     an upgraded stream when its handler returns (`serveJob` does not detach what was handed over), and answers 501 to
     a 2xx of an extended CONNECT whose handler did not `upgrade`. So a tunnel costs a handler's thread for as long as it
-    lasts, also when a listener does all the work. Leaving a tunnel to the owner is a change in `http` first
-    (`ResponseWriter`, `mux.detachJob` and `stopReading`, the idle clocks, the same for HTTP/2), then `Detached` here
-    gets `datagrams()`.
+    lasts, also when a listener does all the work. `http` has its part since 2027-01-01 (`Server.Upgraded.leave`, done
+    over HTTP/2): the session here needs `stageLeft` and `unlockLeft` (table of `mux.Mux`; sending is staged, so the
+    worker sends and no carrier task is needed), `run` has to call `takeLeft` and `endLeft`, and the handle of
+    `datagrams()` has to outlive the handler until `on_end`.
   - **One over the bound when sending:** while the owner has a datagram out of the queue and in its hand, a sender
     finds room for one more than `queue` says. Harmless as a bound (one datagram), not what the option says.
   - **The wait ahead of a head is a time, not a round trip**, as the session does not know the connection's; and it

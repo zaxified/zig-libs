@@ -22,7 +22,9 @@
 //! - **Rapid reset (CVE-2023-44487)**: streams reset before completing —
 //!   RST_STREAM received on a non-closed stream, or reset by us after a
 //!   stream-scoped violation — are counted; over `max_reset_streams` the
-//!   connection dies instead of doing unbounded setup/teardown work.
+//!   connection dies instead of doing unbounded setup/teardown work. The
+//!   peer's reset of a tunnel that is open (a CONNECT with its 2xx) is not
+//!   counted: it is how a tunnel is closed.
 //! - **CONTINUATION flood (CVE-2024-27316)**: one header sequence may use
 //!   at most `max_continuation_frames` CONTINUATION frames (so a stream of
 //!   zero-length CONTINUATIONs that never sets END_HEADERS dies) *and* at
@@ -36,9 +38,11 @@
 //!   and WINDOW_UPDATE that grants credit we have not spent — including
 //!   every grant to a closed stream) consume a shared budget of
 //!   `max_unproductive_frames` consecutive frames; progress (a new request
-//!   stream, DATA that carries bytes or END_STREAM, a WINDOW_UPDATE that
-//!   replenishes credit `sendData` actually consumed) resets it. PINGs are
-//!   still answered while under budget.
+//!   stream, the first head of an answer, DATA that carries bytes or
+//!   END_STREAM, a WINDOW_UPDATE that replenishes credit `sendData` actually
+//!   consumed) resets it. PINGs are still answered while under budget. DATA
+//!   for a stream we reset neither burns nor resets it while it fits the
+//!   window the stream had; what is beyond that burns it.
 //!
 //! Provenance: clean-room implementation from RFC 9113 (with RFC 7540
 //! consulted only where it clarifies the same rules, e.g. §5.1/§6.9.2)
@@ -795,6 +799,14 @@ pub const Stream = struct {
     /// A client cannot use the same rule: an informational 1xx response is
     /// a HEADERS without END_STREAM followed by the final one.
     peer_headers_seen: bool = false,
+    /// `asked` by a CONNECT, `open` once it has its 2xx. A tunnel has no end to
+    /// wait for, and who has enough of one resets it (RFC 8441 §5), so the
+    /// peer's reset of an open one is no cancelled work
+    /// (`Options.max_reset_streams`): the connection would end, with every
+    /// tunnel in it, when the hundredth or so was closed.
+    tunnel: Tunnel = .none,
+
+    pub const Tunnel = enum { none, asked, open };
 };
 
 /// Which endpoint of the connection this is (decides stream-id parity,
@@ -950,14 +962,20 @@ pub const Connection = struct {
     /// peer may already have frames for them on the wire, and §5.1 says
     /// those MUST be ignored. The last `reset_ring_len` ids only — a frame
     /// for an older one is handled as on any closed stream (a stream
-    /// error), which costs a RST_STREAM, not the connection.
+    /// error), which costs a RST_STREAM and counts as a reset
+    /// (`max_reset_streams`). So it holds more than the 100 streams that a
+    /// server allows by default: all of them may be given up at once.
     reset_by_us: [reset_ring_len]u31 = @splat(0),
+    /// What each of them may still bring without being a flood: the octets its
+    /// window held when we reset it. An honest peer may have sent them all, in
+    /// frames as small as it likes.
+    reset_by_us_window: [reset_ring_len]u31 = @splat(0),
     reset_by_us_next: usize = 0,
     priority_updates: bool,
     /// Said of requests that are still to come: `takePriority`.
     early: std.ArrayList(struct { id: u31, priority: rfc9218.Priority }) = .empty,
 
-    const reset_ring_len = 32;
+    const reset_ring_len = 128;
     const max_early = 32;
 
     const Assembly = struct {
@@ -984,7 +1002,8 @@ pub const Connection = struct {
         /// streams the size cap cannot); over → `error.EnhanceYourCalm`.
         max_continuation_frames: u32 = 32,
         /// Streams the peer may reset before completion (CVE-2023-44487
-        /// rapid-reset guard); over → `error.EnhanceYourCalm`.
+        /// rapid-reset guard); over → `error.EnhanceYourCalm`. Open tunnels
+        /// do not count.
         max_reset_streams: u32 = 100,
         /// Budget of consecutive no-progress frames (PING/SETTINGS/
         /// PRIORITY/empty DATA/unknown/…); over → `error.EnhanceYourCalm`.
@@ -1068,6 +1087,21 @@ pub const Connection = struct {
         return .{ .id = id, .state = .closed, .send_window = 0, .recv_window = 0 };
     }
 
+    /// A header block on `st`, sent or received, seen from its pseudo-header
+    /// fields, which come first (§8.3). `answer`: the server's. What a client
+    /// says never opens a tunnel, or it could reset requests uncounted.
+    fn noteTunnel(st: *Stream, answer: bool, fields: []const hpack.Field) void {
+        if (answer != (st.tunnel == .asked)) return;
+        for (fields) |f| {
+            if (f.name.len == 0 or f.name[0] != ':') return;
+            if (answer) {
+                if (std.mem.eql(u8, f.name, ":status") and f.value.len == 3 and f.value[0] == '2') st.tunnel = .open;
+            } else {
+                if (std.mem.eql(u8, f.name, ":method") and std.mem.eql(u8, f.value, "CONNECT")) st.tunnel = .asked;
+            }
+        }
+    }
+
     /// Whether an id that is ABSENT from `streams` was once open (closed) or
     /// was never created (idle). §5.1 needs the two told apart on every
     /// receive path, and this is what lets the table forget closed streams.
@@ -1111,13 +1145,24 @@ pub const Connection = struct {
         if (st.state == .closed) c.retire(id);
     }
 
-    fn noteResetByUs(c: *Connection, id: u31) void {
+    /// `window`: what its receive window held.
+    fn noteResetByUs(c: *Connection, id: u31, window: i64) void {
         c.reset_by_us[c.reset_by_us_next] = id;
+        c.reset_by_us_window[c.reset_by_us_next] = @intCast(std.math.clamp(window, 0, max_window_size));
         c.reset_by_us_next = (c.reset_by_us_next + 1) % reset_ring_len;
     }
 
     fn wasResetByUs(c: *const Connection, id: u31) bool {
         return id != 0 and std.mem.findScalar(u31, &c.reset_by_us, id) != null;
+    }
+
+    /// DATA of `len` octets, padding included, for a stream we reset: whether
+    /// the window it had pays for it.
+    fn sentBeforeReset(c: *Connection, id: u31, len: u32) bool {
+        const left = &c.reset_by_us_window[std.mem.findScalar(u31, &c.reset_by_us, id).?];
+        if (len > left.*) return false;
+        left.* -= @intCast(len);
+        return true;
     }
 
     /// Give back the connection-window credit of DATA we received and
@@ -1265,6 +1310,7 @@ pub const Connection = struct {
             }
             if (last) break;
         }
+        noteTunnel(st, c.role == .server, fields);
         if (end_stream) {
             sendEndStream(st);
             c.retireIfClosed(stream_id);
@@ -1468,9 +1514,10 @@ pub const Connection = struct {
         code: ErrorCode,
     ) SendError!void {
         if (c.streams.getPtr(stream_id)) |st| {
+            const window = st.recv_window;
             st.state = .closed;
             c.retire(stream_id);
-            c.noteResetByUs(stream_id);
+            c.noteResetByUs(stream_id, window);
         } else if (!c.everExisted(stream_id)) {
             return error.InvalidStream;
         }
@@ -1502,13 +1549,17 @@ pub const Connection = struct {
     pub fn recoverStreamError(c: *Connection) ?Violation {
         const v = c.violation orelse return null;
         if (v.scope != .stream) return null;
+        // A stream that is gone had at most a whole window: it may be one we
+        // reset so long ago that it is forgotten.
+        var window: i64 = c.local_settings.initial_window_size;
         if (c.streams.getPtr(v.stream_id)) |st| {
+            window = st.recv_window;
             st.state = .closed;
             c.retire(v.stream_id);
         }
         // The caller answers with RST_STREAM: what the peer still has in
         // flight for this stream is ignored from here on (§5.1).
-        c.noteResetByUs(v.stream_id);
+        c.noteResetByUs(v.stream_id, window);
         // CVE-2023-44487: a stream we must reset counts against the same
         // budget as peer resets — a peer forcing us to reset stream after
         // stream is doing the rapid-reset dance in reverse. The next
@@ -1665,8 +1716,12 @@ pub const Connection = struct {
                     // abandoned stream at a time).
                     try c.creditDiscarded(out, h.length);
                     // A stream we reset: the peer sent this before it knew
-                    // (§5.1, ignored). A flood of them is no progress.
-                    if (c.wasResetByUs(d.stream_id)) return c.noteUnproductive();
+                    // (§5.1, ignored). More than its window let it send, or
+                    // frames with nothing in them, are a flood.
+                    if (c.wasResetByUs(d.stream_id)) {
+                        if (d.data.len != 0 and c.sentBeforeReset(d.stream_id, h.length)) return;
+                        return c.noteUnproductive();
+                    }
                     return c.fail(.stream, d.stream_id, error.StreamClosed);
                 };
                 // Flow control charges the whole payload incl. padding (§6.1).
@@ -1725,11 +1780,15 @@ pub const Connection = struct {
                         try c.dropHeaderBlock(hd.stream_id, hd.fragment, hd.end_headers, hd.end_stream);
                         return c.fail(.stream, hd.stream_id, error.ProtocolError);
                     }
+                    const first = !st.peer_headers_seen and hd.stream_id % 2 == 1;
                     st.peer_headers_seen = true;
-                    // Repeat HEADERS on an existing stream (trailers at
-                    // best) are not new work — a trailer flood on one
-                    // stream burns the unproductive budget.
-                    try c.noteUnproductive();
+                    // The first head on a stream a client opened is its answer
+                    // (on a server that stream's head was seen when it was
+                    // made): progress, also when no body follows, as after a
+                    // HEAD or in a 204 or 304. Repeat HEADERS on an existing
+                    // stream (trailers at best) are not new work — a trailer
+                    // flood on one stream burns the unproductive budget.
+                    if (first) c.unproductive_frames = 0 else try c.noteUnproductive();
                 } else if (c.everExisted(hd.stream_id)) {
                     if (c.wasResetByUs(hd.stream_id)) {
                         // A stream we reset — a trailer section the peer
@@ -1814,9 +1873,10 @@ pub const Connection = struct {
                 // not completed (both sides closed) is cancelled work. A
                 // retired stream IS a completed one, so it is not.
                 if (c.streams.getPtr(r.stream_id)) |st| {
+                    const tunnel = st.tunnel == .open;
                     st.state = .closed;
                     c.retire(r.stream_id);
-                    c.reset_streams += 1;
+                    if (!tunnel) c.reset_streams += 1;
                     if (c.reset_streams > c.max_reset_streams)
                         return c.fail(.connection, r.stream_id, error.EnhanceYourCalm);
                 } else if (!c.everExisted(r.stream_id)) {
@@ -2116,6 +2176,8 @@ pub const Connection = struct {
             return;
         };
         errdefer list.deinit(c.gpa);
+        // Here and not with the event: a reset may be behind it in this batch.
+        noteTunnel(st, c.role == .client, list.fields);
         if (end_stream) recvEndStream(st);
         try events.append(c.gpa, .{ .headers = .{
             .stream_id = stream_id,
@@ -5152,6 +5214,217 @@ test "a PING nobody asked for is charged also while an answer to ours is due" {
     try conn.recv(wire.items, &out, &events);
     try testing.expectEqual(@as(u32, 1), conn.unproductive_frames);
     try testing.expectEqual(@as(u32, 1), conn.pings_out);
+}
+
+/// A client and what it has sent, its handshake done.
+const FloodRig = struct {
+    conn: Connection,
+    out: std.ArrayList(u8) = .empty,
+    wire: std.ArrayList(u8) = .empty,
+    events: std.ArrayList(Event) = .empty,
+
+    fn init(options: Connection.Options) !FloodRig {
+        var r: FloodRig = .{ .conn = .init(testing.allocator, .client, options) };
+        errdefer r.deinit();
+        try encodeSettings(testing.allocator, &r.wire, .{});
+        try r.take();
+        return r;
+    }
+
+    fn deinit(r: *FloodRig) void {
+        r.conn.deinit();
+        r.out.deinit(testing.allocator);
+        r.wire.deinit(testing.allocator);
+        freeEvents(&r.events);
+    }
+
+    fn take(r: *FloodRig) !void {
+        defer r.wire.clearRetainingCapacity();
+        r.out.clearRetainingCapacity();
+        clearEvents(&r.events);
+        try r.conn.recv(r.wire.items, &r.out, &r.events);
+    }
+
+    fn open(r: *FloodRig) !u31 {
+        return r.conn.startStream(&r.out, &.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = ":authority", .value = "example.com" },
+        }, true);
+    }
+
+    fn head(r: *FloodRig, sid: u31, end: bool) !void {
+        try encodeHeaders(testing.allocator, &r.wire, sid, &.{0x88}, .{ .end_stream = end });
+        try r.take();
+    }
+
+    fn data(r: *FloodRig, sid: u31, bytes: []const u8) !void {
+        try encodeData(testing.allocator, &r.wire, sid, bytes, .{});
+        try r.take();
+    }
+};
+
+test "what a stream's window let the peer send before it knew of our reset is no flood, however small its frames" {
+    for ([_]bool{ false, true }) |by_error| {
+        var r: FloodRig = try .init(.{ .max_unproductive_frames = 4, .settings = .{ .initial_window_size = 100 } });
+        defer r.deinit();
+        const sid = try r.open();
+        try r.head(sid, false);
+        try r.data(sid, "ten octets");
+        if (by_error) {
+            // More than the window has: the stream ends with an error of its own.
+            try testing.expectError(error.FlowControlError, r.data(sid, strRepeat("x", 91)));
+            try testing.expectEqual(sid, r.conn.recoverStreamError().?.stream_id);
+        } else try r.conn.sendRstStream(&r.out, sid, .cancel);
+        // 90 octets of it may be on their way.
+        for (0..30) |_| try r.data(sid, "abc");
+        try testing.expectEqual(@as(u32, 0), r.conn.unproductive_frames);
+        try testing.expectEqual(@as(i64, default_initial_window_size - 10), r.conn.conn_recv_window);
+        // No honest peer sends more.
+        for (0..4) |_| try r.data(sid, "a");
+        try testing.expectError(error.EnhanceYourCalm, r.data(sid, "a"));
+    }
+}
+
+test "the late frames of one stream are not paid from another one's window, and an empty one is never free" {
+    var r: FloodRig = try .init(.{ .max_unproductive_frames = 4, .settings = .{ .initial_window_size = 10 } });
+    defer r.deinit();
+    const a = try r.open();
+    const b = try r.open();
+    try r.head(a, false);
+    try r.head(b, false);
+    try r.conn.sendRstStream(&r.out, a, .cancel);
+    try r.conn.sendRstStream(&r.out, b, .cancel);
+    try r.data(a, "");
+    try testing.expectEqual(@as(u32, 1), r.conn.unproductive_frames);
+    try r.data(a, "ten octets");
+    try testing.expectEqual(@as(u32, 1), r.conn.unproductive_frames); // no progress either
+    try r.data(a, "a");
+    try testing.expectEqual(@as(u32, 2), r.conn.unproductive_frames);
+    try r.data(b, "ten octets");
+    try testing.expectEqual(@as(u32, 2), r.conn.unproductive_frames);
+}
+
+test "padding of a late frame is paid from the window too" {
+    var r: FloodRig = try .init(.{ .settings = .{ .initial_window_size = 20 } });
+    defer r.deinit();
+    const sid = try r.open();
+    try r.head(sid, false);
+    try r.conn.sendRstStream(&r.out, sid, .cancel);
+    // 11 octets of the window each, one of them data.
+    for ([_]u32{ 0, 1 }) |charged| {
+        try encodeData(testing.allocator, &r.wire, sid, "a", .{ .pad = 9 });
+        try r.take();
+        try testing.expectEqual(charged, r.conn.unproductive_frames);
+    }
+}
+
+test "a stream that is gone and not remembered as reset gets one window of late octets with its stream error" {
+    var r: FloodRig = try .init(.{ .settings = .{ .initial_window_size = 20 } });
+    defer r.deinit();
+    const sid = try r.open();
+    try r.head(sid, true);
+    try testing.expectError(error.StreamClosed, r.data(sid, "a"));
+    try testing.expectEqual(sid, r.conn.recoverStreamError().?.stream_id);
+    for ([_]u32{ 0, 0, 1 }) |charged| {
+        try r.data(sid, "ten octets");
+        try testing.expectEqual(charged, r.conn.unproductive_frames);
+    }
+}
+
+test "the head of a pushed stream is no answer to a request, and counts" {
+    var r: FloodRig = try .init(.{ .settings = .{ .enable_push = true } });
+    defer r.deinit();
+    const sid = try r.open();
+    try r.head(sid, false);
+    try encodePushPromise(testing.allocator, &r.wire, sid, 2, &.{0x82}, true);
+    try r.take();
+    try testing.expectEqual(@as(u32, 0), r.conn.unproductive_frames);
+    try r.head(2, true);
+    try testing.expectEqual(@as(u32, 1), r.conn.unproductive_frames);
+}
+
+test "a tunnel that the peer resets once it is open is no cancelled request, whoever of the two resets it" {
+    const gpa = testing.allocator;
+    for ([_]struct { []const u8, []const []const u8, u32 }{
+        .{ "CONNECT", &.{"200"}, 0 },
+        .{ "CONNECT", &.{ "103", "299" }, 0 },
+        .{ "CONNECT", &.{}, 1 },
+        .{ "CONNECT", &.{"103"}, 1 },
+        .{ "CONNECT", &.{"407"}, 1 },
+        .{ "CONNECT", &.{"2000"}, 1 },
+        .{ "GET", &.{"200"}, 1 },
+    }) |case| for ([_]bool{ false, true }) |by_client| {
+        errdefer std.debug.print("  {s}, {d} heads, by_client={}\n", .{ case[0], case[1].len, by_client });
+        var client: Connection = .init(gpa, .client, .{});
+        defer client.deinit();
+        var server: Connection = .init(gpa, .server, .{});
+        defer server.deinit();
+        var c2s: std.ArrayList(u8) = .empty;
+        defer c2s.deinit(gpa);
+        var s2c: std.ArrayList(u8) = .empty;
+        defer s2c.deinit(gpa);
+        var events: std.ArrayList(Event) = .empty;
+        defer freeEvents(&events);
+        try client.sendPreface(&c2s);
+        try server.sendPreface(&s2c);
+        const sid = try client.startStream(&c2s, &.{
+            .{ .name = ":method", .value = case[0] },
+            .{ .name = ":authority", .value = "example.com" },
+            // A client that would like to be believed: here, and in a block behind it.
+            .{ .name = ":status", .value = "200" },
+        }, false);
+        try client.sendHeaders(&c2s, sid, &.{.{ .name = ":status", .value = "200" }}, true);
+        try deliver(&c2s, &server, &s2c, &events);
+        clearEvents(&events);
+        for (case[1]) |status| try server.sendHeaders(&s2c, sid, &.{
+            .{ .name = ":status", .value = status },
+            .{ .name = "x-method", .value = "CONNECT" },
+        }, false);
+        if (by_client) {
+            try deliver(&s2c, &client, &c2s, &events);
+            clearEvents(&events);
+            try client.sendRstStream(&c2s, sid, .cancel);
+            try deliver(&c2s, &server, &s2c, &events);
+        } else {
+            // The head and the reset behind it come with one read.
+            try server.sendRstStream(&s2c, sid, .cancel);
+            try deliver(&s2c, &client, &c2s, &events);
+        }
+        try testing.expectEqual(case[2], (if (by_client) server else client).reset_streams);
+    };
+}
+
+test "as many streams as a server allows by default may be given up at once, each with frames on their way" {
+    var r: FloodRig = try .init(.{});
+    defer r.deinit();
+    var ids: [100]u31 = undefined;
+    for (&ids) |*id| {
+        id.* = try r.open();
+        try r.head(id.*, false);
+    }
+    for (ids) |id| try r.conn.sendRstStream(&r.out, id, .cancel);
+    for (0..3) |_| for (ids) |id| try r.data(id, "late");
+    try testing.expectEqual(@as(u32, 0), r.conn.reset_streams);
+    try testing.expectEqual(@as(u32, 0), r.conn.unproductive_frames);
+}
+
+test "answers without a body are no flood: each is to a request of ours" {
+    var r: FloodRig = try .init(.{ .max_unproductive_frames = 4 });
+    defer r.deinit();
+    for (0..20) |_| try r.head(try r.open(), true);
+    // They are progress, as a request is at a server: what was counted before is forgotten.
+    for (0..20) |_| {
+        try encodePing(testing.allocator, &r.wire, "anybody?".*, false);
+        try r.take();
+        try r.head(try r.open(), true);
+    }
+    // A second block on one stream is a flood.
+    const sid = try r.open();
+    try r.head(sid, false);
+    for (0..4) |_| try r.head(sid, false);
+    try testing.expectError(error.EnhanceYourCalm, r.head(sid, false));
 }
 
 test "frames of an unknown type are a flood like any other" {

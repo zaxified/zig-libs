@@ -152,6 +152,7 @@ pub const Rig = struct {
     threads: Threads,
     server: std.Thread,
     options: h2_server.Options,
+    gpa: std.mem.Allocator,
 
     conn: h2.Connection,
     wire: std.ArrayList(u8),
@@ -163,12 +164,19 @@ pub const Rig = struct {
     const Seen = struct { octets: usize = 0, right: bool = true, ended: bool = false, reset: ?h2.ErrorCode = null, status: u16 = 0 };
 
     pub fn start(r: *Rig, options: h2_server.Options) !void {
+        return r.startOn(testing.allocator, options);
+    }
+
+    /// The server's memory comes from `gpa`, which its tasks use at once.
+    pub fn startOn(r: *Rig, gpa: std.mem.Allocator, options: h2_server.Options) !void {
+        r.gpa = gpa;
         return r.begin(options, .{ .initial_window_size = 1 << 30 }, 1 << 30, null);
     }
 
     /// The connection's own window stays as it is at first. `stall_ms`: the
     /// handlers' clock for a peer that gives no room. A `dispatcher` given is kept.
     pub fn startWith(r: *Rig, options: h2_server.Options, settings: h2.Settings, stall_ms: ?u32) !void {
+        r.gpa = testing.allocator;
         return r.begin(options, settings, 0, stall_ms);
     }
 
@@ -195,7 +203,7 @@ pub const Rig = struct {
     }
 
     fn serve(r: *Rig) void {
-        h2_server.serveStream(testing.allocator, &r.to_server.reader, &r.to_client.writer, null, r.options);
+        h2_server.serveStream(r.gpa, &r.to_server.reader, &r.to_client.writer, null, r.options);
         r.to_client.end(.closed);
         r.to_server.end(.cut);
     }

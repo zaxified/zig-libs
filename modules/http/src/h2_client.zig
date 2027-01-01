@@ -5095,6 +5095,32 @@ test "h2 client: an extended CONNECT refused with 300 still owes its content-len
     try testing.expectError(error.MalformedResponse, d.s.readBody(sid, &buf));
 }
 
+test "h2 client: a server may reset as many tunnels as it accepted, and only those" {
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.conn.remote_settings.enable_connect_protocol = true;
+    const cases = [_]struct { []const u8, StreamOptions, u32 }{
+        .{ "200", .{ .authority = "t", .protocol = "websocket" }, 0 },
+        .{ "299", .{ .authority = "t", .protocol = "websocket" }, 0 },
+        .{ "300", .{ .authority = "t", .protocol = "websocket" }, 1 },
+        .{ "2000", .{ .authority = "t", .protocol = "websocket" }, 1 },
+        .{ "200", .{ .authority = "t" }, 1 },
+    };
+    var sids: [cases.len]u31 = undefined;
+    for (cases, &sids) |c, *sid| sid.* = try d.s.openStream(if (c[1].protocol.len != 0) .connect else .get, "/", c[1]);
+    const srv = try d.server();
+    var counted: u32 = 0;
+    for (cases, sids) |c, sid| {
+        // The reset right behind the head: both are here with one read.
+        try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = ":status", .value = c[0] }}, false);
+        try srv.conn.sendRstStream(&srv.wire, sid, .cancel);
+        try d.hear();
+        counted += c[2];
+        try testing.expectEqual(counted, d.s.conn.reset_streams);
+    }
+}
+
 test "h2 client: asking to hear of a sent head works on a session with one owner too" {
     var in: Reader = .fixed("");
     var tap: Tap = .{};

@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NO CONSUMER-VISIBLE CHANGE:** unit tests inside `proxy.zig` for the thread that the tunnels over
+  HTTP/2 share (events of a place that is used again, the idle time, a thread that sleeps, a stop beside a handler).
+- **2027-01-01** — The proxy serves tunnels over HTTP/2 (an extended CONNECT to an `http.Server` with
+  `h2_connect_protocols = &.{connectudp.token}` and an `h2_dispatcher`), in capsules on the stream. New `Proxy.start`
+  and `Proxy.stop`: one thread for the sockets of all tunnels over HTTP/2, which then hold no handler and no thread
+  of their own; `serve` returns as soon as such a tunnel is open. What a client has no room for is dropped there, and
+  a client that takes nothing is ended by the idle time only. The dispatcher's tasks have to be threads, not fibers.
+  Without `start`, and over HTTP/1.1 and HTTP/3, nothing changes.
 - **2026-12-31** — The answers to the first review, before the first merge. **Proxy:** `Options.stall_ms` (10 s):
   over HTTP/1.1 a client that takes nothing of a capsule for that long loses its tunnel (it held it for as long as
   it kept its connection), counted in the new `Stats.ended_stalled`; the system's lookup no longer waits for ever

@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2027-01-01 · mutation 2027-01-01 (457/489, 32 eq) · src c4a782643b8547d0
+**Audit:** review 2027-01-01 · mutation 2027-01-01 (501/537, 36 eq) · src 872e585db94be65d
 
 **Hardening:** fuzz 2027-01-01 (CONNECTIP_FUZZ, ReleaseSafe: any octets and changed lists as each of the three capsules against a walk by hand, with fewer entries kept than read, drawn lists written and read back, IPv4 and IPv6 packets of drawn headers and extension chains against a second reading, any octets as a datagram, scopes through templates and back, templates of drawn pieces; 2,000,000 inputs, every label reached; the proxy's and the client's reading of a stream, the device and netlink are not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and the connection under it is encrypted by `http`
 
@@ -28,8 +28,7 @@ and `Routing` puts a tunnel's addresses and routes on it.
 The proxy is the remote-access case of the RFC (section 8.1): clients are hosts, each with addresses the proxy gave
 it, and the proxy's network is what they reach.
 
-**What a reader might expect and will not find:** a proxy over HTTP/2 (see *Backlog*); a network behind the client
-(section 8.2); ICMP messages of the proxy's own for what it drops; a target by name; name servers for the tunnel (a
+**What a reader might expect and will not find:** a network behind the client (section 8.2); ICMP messages of the proxy's own for what it drops; a target by name; name servers for the tunnel (a
 draft, no RFC); and a tunnel that is a socket: a `Tunnel` has `send` and `receive`, a `Link` joins it to a device.
 
 ## Wire format
@@ -97,12 +96,31 @@ datagram sockets, `device.pair`). One thread reads it for all tunnels and finds 
 destination, under the lock that guards the table of tunnels. The tunnels are few (64 by default), so the table is
 walked.
 
-**A tunnel is a handler that stays.** `Proxy.serve` answers, writes ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT, and
+**A tunnel is a handler that stays** over HTTP/3 and HTTP/1.1. `Proxy.serve` answers, writes ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT, and
 reads the client's side of the stream on the handler's thread until the tunnel ends. What has to be written to the
 stream (packets, in a tunnel of capsules) waits in a pair of sockets of the tunnel's own, which the device's thread
 writes to without ever waiting, and a second thread of the tunnel carries it to the stream; a full pair drops, as a
 queue of a router does. What the client sends in QUIC datagrams goes to the device on the task that drives the
 connection (`http3.Datagrams.listen`), which never waits either.
+
+**Over HTTP/2 a tunnel holds no handler** (`Held`). `serve` answers, writes the two capsules, leaves the stream to the
+connection (`http.Server.Upgraded.leave`) and returns. The client's capsules come to `Held.onData` on the
+connection's own task, are put together by `http3.capsule.Assembler`, and a packet goes to the device from there. A
+packet of the device goes from the device's thread to the connection (`LeftTunnel.send`), which takes the whole
+capsule or nothing and never waits; nothing taken is a packet dropped (`no_room`). The tunnel has its own copy of the
+handler's routes and addresses, because what the handler gave may be gone with it.
+
+- *Locks.* The table's lock is taken before the connection's, and never by `onData`, which runs under the
+  connection's. A tunnel is freed by the proxy when `LeftTunnel.end` said that it was first, otherwise in `onEnd`.
+- *An answer to a request for addresses* is not a packet and is not dropped. When there is no room for it, the
+  client's window or what waits for the connection as a whole, it is kept, and the device's thread tries again every
+  20 ms and before the next packet for that client. Four are kept, in their order; a client that asks once more
+  while four wait takes nothing of what it asked for, and its tunnel ends (`ended_stalled`).
+- *The opening* waits: the two capsules are written by the handler, as any response, and a client without a window
+  holds the handler and its place for the dispatcher's `stall_timeout_ms`.
+- *The idle time* is watched by the device's thread too, which therefore goes on when the device is gone.
+- *Threads, not fibers.* The device's thread calls into the connection from outside, so the server's dispatcher has
+  to have threads for tasks (`http` SPEC, the left tunnels).
 
 **The client.** `connect` gives a `Tunnel`: `send`, `receive`, and `next`, which reads the proxy's side of the
 stream and keeps the last ADDRESS_ASSIGN, ROUTE_ADVERTISEMENT and ADDRESS_REQUEST. `Link` is the loop most clients
@@ -181,7 +199,8 @@ and does not take from it what is not for this end.
 |---|---|---|
 | IP packet | 65535 octets | both families without jumbograms |
 | packet the proxy carries | `max_packet`, 1500 by default | ours: the buffers of a tunnel; IPv6 needs 1280 (section 7.2) |
-| tunnels at once | `max_tunnels`, 64 by default | ours: each holds two threads and three descriptors |
+| tunnels at once | `max_tunnels`, 64 by default | ours: each holds two threads and three descriptors; over HTTP/2 neither |
+| tunnels on one connection over HTTP/2 | the server's `SETTINGS_MAX_CONCURRENT_STREAMS` | `http` |
 | addresses a handler gives one tunnel | 8 | ours |
 | entries of an ADDRESS_REQUEST | 16; more resets the stream (`TooMany`) | ours |
 | entries of an ADDRESS_ASSIGN a client keeps | 32: what an end has and an answer to each request | ours |
@@ -194,12 +213,16 @@ and does not take from it what is not for this end.
 | idle time | none by default | ours: a VPN is idle for hours; the connection's own idle time ends a client that is gone |
 | a stream the client takes nothing of, HTTP/1.1 | `stall_ms`, 10 s by default, 0 for no limit; the server's options have to name a timeout of some kind | ours |
 | a stream the client takes nothing of, HTTP/3 | the server's `write_timeout`; none without it | `http3` |
+| a stream the client takes nothing of, HTTP/2 | no limit: packets are dropped; a question while four answers wait ends the tunnel | ours |
 | routes `Routing` keeps, as prefixes | 256 | ours |
 | addresses `Routing` keeps pinned | 4 | ours |
 | stack of the task that calls `Link.run` | 80 KiB | ours: a buffer for the longest packet, and what reads the stream beneath it |
 
 **A tunnel holds a handler.** Over `http3.Server` that is one of the connection's handler threads (8 by default)
-and one of its streams for as long as the tunnel lasts, plus the tunnel's own thread.
+and one of its streams for as long as the tunnel lasts, plus the tunnel's own thread. Over HTTP/2 it is a stream and
+nothing else. There `serve` has returned when the tunnel ends, so a client that broke a rule has its stream reset and
+nothing is reported; and the client's stream window has to hold a whole packet with its header (two to six octets), or
+it is sent none.
 
 **The end of a tunnel's two threads.** When the handler's thread is done it cuts the stream both ways before it
 waits for the tunnel's other thread, so a write of that thread that stands in the stream ends with it (over
@@ -208,8 +231,8 @@ that failed after it had stood for `stall_ms` counts the tunnel in `ended_stalle
 one that carries packets, or the handler's own with an answer to a request for addresses.
 
 **A device that fails** (a read or a write that reports an error other than "nothing now" or "no room") is not
-read again: the thread that reads it ends, `stats().device_gone`, and every request from then on is answered 503.
-The tunnels that are open stay until their clients go; they carry nothing.
+read again: `stats().device_gone`, and every request from then on is answered 503. The tunnels that are open stay
+until their clients go or they are idle; they carry nothing. The thread that read it stays for those over HTTP/2.
 
 **More entries than are kept.** The proxy resets the stream of a client whose ADDRESS_REQUEST has more than 16
 entries, because it could not answer each; a client's ADDRESS_ASSIGN or ROUTE_ADVERTISEMENT with more than is kept is
@@ -278,7 +301,10 @@ tunnel is.
   error; the descriptors of a proxy, a tunnel and a link counted before and after; the client's filter asked
   before a dial, its sixty-four ranges out of the longest capsule, a datagram of another Context ID passed over,
   a request the proxy reset; a `Link` whose stream takes no more (`error.Closed`), whose proxy breaks a rule, whose
-  device ends at a read, and which is sent a capsule longer than any packet;
+  device ends at a read, and which is sent a capsule longer than any packet; most of these over HTTP/2 as well;
+  forty tunnels on one connection whose server allows one handler; a client without room whose question is answered
+  when it has some; a tunnel idle inside a capsule and with the device gone; clients that come and go while the
+  network sends; a client that leaves with 1300 packets on their way, and 150 tunnels closed beside one that stays;
 - `fuzz_test.zig`, driver prefix `CONNECTIP_FUZZ`: any octets and changed lists as each capsule, with fewer entries
   kept than read, against a walk by hand (the order of routes pair by pair); drawn lists written and read back;
   drawn IPv4 and IPv6 packets against a reading by hand; any octets as a datagram; a drawn scope through a template
@@ -286,6 +312,20 @@ tunnel is.
 
 `zig build interop-connectip` needs Go and the network once (`tools/README.md`). The card's `**Audit:**` line is the
 current review and mutation score.
+
+**Review 2027-01-01** of the tunnels over HTTP/2 (read-only, an independent reader, this module and `connectudp`
+together): 0 HIGH, 1 MEDIUM, 8 LOW, all answered; the MEDIUM one is `connectudp`'s. Here a tunnel was ended as
+stalled when one answer to a request for addresses found no room, which need not be the client's doing: four wait now,
+and the fifth ends it. Two tests named "nothing of them stays" did not look; they count tunnels, places and
+descriptors.
+
+**Delta mutation 2027-01-01** (`proxy.zig`: the tunnels over HTTP/2, what waits for room, the idle time and the end of
+them; 48 mutants, ReleaseSafe, schemata): 44 killed, 3 equivalent, 1 unobservable, 0 open. Eleven of a first round
+survived; those that a test could tell have one. Equivalent: calls of a tunnel that is over, which answer that it
+is, and a send before the handler has left. Unobservable: a client that resets within the microseconds between the
+handler's last write and its leaving. The baseline of the second round failed once in the test of clients that come
+and go, and that was no fault of the test: `http` ended the shared connection of a client that closed a tunnel with
+more than 1024 packets on their way (fixed the same day, `http`'s CHANGELOG).
 
 ## What is deliberately not done
 
@@ -336,14 +376,14 @@ current review and mutation score.
 - The proxy's side was not run against a TUN interface with a real client behind it in a test of this repository:
   the proxy's tests have a pair of sockets as the device, the TUN tests have no proxy. The example and the interop
   program have a piece of program as the network.
-- `http.Client`'s extended CONNECT over HTTP/2 was not run with this protocol: no proxy here speaks it.
+- HTTP/2 was run between this module's two sides only: connect-ip-go, the peer of the interop program, speaks HTTP/3.
+- Over HTTP/2 a client that takes nothing and has an `idle_ms` of 0 keeps its place for as long as its connection
+  lasts; only the server's own clock for a connection bounds that.
 - IPv6 over a path whose QUIC datagrams carry less than 1280 octets: section 7.2 asks the tunnel to be torn down or
   not to carry IPv6; here such packets are dropped one by one as too long.
 
 ## Backlog / deferred
 
-- **A proxy over HTTP/2.** Needs `http`'s HTTP/2 server to accept an extended CONNECT for protocols the server
-  names, as `http3.Server` does with `connect_protocols`; the proxy itself needs nothing new (capsules).
 - **ICMP errors of the proxy's own** (section 8: destination unreachable for what is not routed, packet too big with
   the tunnel's size), for devices that are no TUN interface; behind one the system sends them.
 - **A network behind the client** (section 8.2): a client's ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT taken as routes
@@ -362,7 +402,9 @@ current review and mutation score.
   read, not the kept ones.
 - **A way for a handler to know that its request came encrypted** (`http.Server.Request`), so that `serve` can
   refuse one that did not.
-- **Tunnels that do not hold a handler's thread.** Waits for `http3`'s "a tunnel that outlives its handler".
+- **Tunnels that do not hold a handler's thread over HTTP/3.** There over HTTP/2 since 2027-01-01; waits for
+  `http3`'s "a tunnel that outlives its handler". HTTP/1.1 stays: there a tunnel is a whole connection.
+- **HTTP/2 behind a dispatcher of fibers:** the device read by a task of that `Io` in place of a thread.
 - **A lookup by destination** (a trie of `netaddr`) once a proxy holds thousands of tunnels.
 - **Name servers and domains for the tunnel** once the draft is an RFC.
 - **A survey and a bench** against connect-ip-go: scope and performance of the card.

@@ -52,6 +52,16 @@ pub const Peer = struct {
     }
 };
 
+/// Descriptors this process has open.
+pub fn openDescriptors() usize {
+    var n: usize = 0;
+    var fd: linux.fd_t = 0;
+    while (fd < 4096) : (fd += 1) {
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) == .SUCCESS) n += 1;
+    }
+    return n;
+}
+
 /// One request of raw octets to a server of the loopback, and the status of its answer.
 pub fn rawStatus(port: u16, request: []const u8) !u16 {
     const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);

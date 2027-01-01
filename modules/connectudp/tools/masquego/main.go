@@ -4,11 +4,13 @@
 //
 //	masquego proxy CERT.pem KEY.pem
 //	masquego client PROXY_HOST:PORT TARGET_HOST:PORT REFUSED_HOST:PORT
+//	masquego client-h2 PROXY_HOST:PORT TARGET_HOST:PORT REFUSED_HOST:PORT
 //
 // `proxy` serves the template https://localhost:PORT/masque?h={target_host}&p={target_port} over HTTP/3, prints
 // "port N", and is there until its standard input ends. `client` asks the proxy at the default template of RFC 9298
 // for a tunnel to the target, which has to send back what it gets, then for one to the refused target, which the
-// proxy has to refuse, and prints "ok" and the status of that refusal.
+// proxy has to refuse, and prints "ok" and the status of that refusal. `client-h2` does the same over HTTP/2
+// (`over_h2.go`).
 package main
 
 import (
@@ -132,8 +134,10 @@ func main() {
 		err = proxy(os.Args[2:])
 	case len(os.Args) == 5 && os.Args[1] == "client":
 		err = client(os.Args[2:])
+	case len(os.Args) == 5 && os.Args[1] == "client-h2":
+		err = clientH2(os.Args[2:])
 	default:
-		err = fmt.Errorf("usage: masquego proxy CERT KEY | masquego client PROXY TARGET REFUSED")
+		err = fmt.Errorf("usage: masquego proxy CERT KEY | masquego client|client-h2 PROXY TARGET REFUSED")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -5,6 +5,29 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **FIX:** an HTTP/2 connection remembers the last 128 streams it reset (it was 32), so that the 100 a
+  server allows at once by default can all be given up together. Of more than 32, the frames still on their way came
+  out as stream errors, and a hundred of those ended the connection. A connection is about 1 KB larger for it.
+- **2027-01-01** — **FIX:** three ways in which an HTTP/2 connection was ended as flooded by a peer that did nothing wrong,
+  with every other exchange on it. **Octets in flight for a stream we reset** were counted frame by frame as no
+  progress, so a client that closed a tunnel with more than 1024 small packets on their way to it lost the
+  connection (`error.MalformedResponse` or a failed read for the others). What fits the window that the stream had is
+  free now; what is beyond it, and empty frames, count as before. **Answers without a body** counted in the client:
+  after 1024 of them in a row on one connection (HEAD, 204, 304) it gave the connection up. The first head of an
+  answer is progress now. **Tunnels that the peer resets** counted as cancelled requests against
+  `Limits.max_reset_streams` (100 in the life of a connection), so closing about a hundred tunnels ended the connection and the
+  tunnels that were still open. A tunnel that was accepted no longer counts, on either side; a CONNECT that is
+  reset before its 2xx does. `h2.Connection` sees both in the heads it sends and
+  reads (`h2.Stream.tunnel`), so a server or client of your own over it has nothing to do.
+- **2027-01-01** — **ADDITIVE:** extended CONNECT of any protocol over HTTP/2, and tunnels that hold no handler.
+  `Server.Options.h2_connect_protocols` (`h2_server.Options.connect_protocols`) names protocols beside WebSocket that an
+  HTTP/2 client may open a tunnel for (`connect-udp`, `connect-ip`); it needs `h2_dispatcher`, as `h2_websocket` does.
+  `Upgraded.leave(t)` leaves an accepted tunnel to its connection, so that the handler returns: the new
+  `Server.LeftTunnel` is told what the client sends (`on_data`) and of the end (`on_end`), and `send` gives octets to
+  the client from any task, all or none, without ever waiting for it. Once a tunnel is over, its calls answer
+  `error.Closed` or false and touch nothing of the connection, which may be gone. Over HTTP/2 only: an upgrade over HTTP/1.1 and a
+  stream of HTTP/3 answer `error.Unsupported` and keep their handler. A session of `mux` of your own may offer it
+  with two optional declarations, `stageLeft` and `unlockLeft`.
 - **2027-01-01** — **ADDITIVE:** TLS resumption and early data in the client, both off by default.
   `Client.TlsOptions.sessions` takes a session cache (`Client.SessionCache` over `Client.TlsSession` entries), so a new
   connection to a server seen before resumes. `TlsOptions.early_data` (needs `sessions`, else
