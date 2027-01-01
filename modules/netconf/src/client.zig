@@ -119,13 +119,16 @@ pub const Options = struct {
     /// Bytes per `pumpOnce` read.
     read_buffer_size: usize = 64 * 1024,
     /// Refuse to queue more than this many unread notifications; beyond it a
-    /// `call` fails rather than growing without bound. Bounds ITEM COUNT, not
-    /// bytes: each queued notification is a raw copy of the message, up to
-    /// `Limits.max_message` in size, so the worst-case queue footprint is
-    /// `max_queued_notifications * Limits.max_message` (16 GiB at both
-    /// defaults). Lower `Limits.max_message` if a tighter byte bound matters
-    /// more than queue depth (audit, A1 audit N7).
+    /// `call` fails rather than growing without bound. Bounds the count;
+    /// `max_queued_notification_bytes` bounds what they hold.
     max_queued_notifications: usize = 1024,
+    /// Refuse to queue more than this many octets of unread notifications
+    /// (each is a raw copy of its message, up to `Limits.max_message`):
+    /// the same `error.NotificationQueueFull`. The count alone let a device
+    /// make the client hold 16 GiB. Below `Limits.max_message` it also
+    /// refuses a single notification larger than itself when one comes in
+    /// front of a reply.
+    max_queued_notification_bytes: usize = 64 * 1024 * 1024,
     /// Refuse to buffer more than this many out-of-order replies (see
     /// `Client.receiveReply`'s reply queue); beyond it a `receiveReply` call
     /// fails rather than growing without bound. The reply that overflows the
@@ -163,7 +166,8 @@ pub const SessionError = error{
     UnexpectedMessage,
     /// `hello`/`call` used out of order.
     InvalidState,
-    /// More notifications queued than `Options.max_queued_notifications`.
+    /// More notifications queued than `Options.max_queued_notifications`, or
+    /// more octets of them than `Options.max_queued_notification_bytes`.
     NotificationQueueFull,
     /// More out-of-order replies buffered than `Options.max_queued_replies`.
     ReplyQueueFull,
@@ -514,6 +518,10 @@ pub const Client = struct {
         probe.deinit();
         if (self.notifications.items.len >= self.opts.max_queued_notifications)
             return error.NotificationQueueFull;
+        // Summed, not counted along: at most `max_queued_notifications` of them.
+        var held: usize = msg.len;
+        for (self.notifications.items) |n| held += n.len;
+        if (held > self.opts.max_queued_notification_bytes) return error.NotificationQueueFull;
         const copy = try self.gpa.dupe(u8, msg);
         errdefer self.gpa.free(copy);
         try self.notifications.append(self.gpa, copy);
@@ -1286,6 +1294,43 @@ test "receiveReply rejects an interleaved <notification> in a foreign namespace 
     try testing.expectError(error.NotANotification, h.client.call(.discard_changes));
     // And nothing was buffered before the error fired.
     try testing.expectEqual(@as(usize, 0), h.client.notifications.items.len);
+}
+
+test "max_queued_notification_bytes: the octets of the queued notifications are bounded, to the last one, and room comes back as they are taken" {
+    const gpa = testing.allocator;
+    const notif =
+        \\<notification xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><eventTime>2026-01-01T00:00:00Z</eventTime></notification>
+    ;
+    // Room for three to the octet, then for one octet less.
+    for ([_]usize{ 0, 1 }) |short| {
+        const peer = try gpa.create(FakePeer);
+        peer.* = FakePeer.init(gpa, &.{ capabilities.cap_base_1_0, capabilities.cap_base_1_1, capabilities.cap_notification });
+        defer {
+            peer.deinit();
+            gpa.destroy(peer);
+        }
+        var client = try Client.init(gpa, peer.transport(), .{ .max_queued_notification_bytes = 3 * notif.len - short });
+        defer client.deinit();
+        try client.hello();
+        peer.hold_next_reply = true;
+        const id = try client.send(.discard_changes);
+        for (0..3) |_| try peer.emit(notif);
+        if (short == 1) {
+            try testing.expectError(error.NotificationQueueFull, client.receiveReply(id));
+            try testing.expectEqual(@as(usize, 2), client.notifications.items.len);
+            continue;
+        }
+        try peer.releaseHeld();
+        var r = try client.receiveReply(id);
+        defer r.deinit();
+        try r.expectOk();
+        try testing.expectEqual(@as(usize, 3), client.notifications.items.len);
+        // Full: a fourth goes in only after one was taken.
+        var n = (try client.nextNotification()).?;
+        n.deinit();
+        try client.queueNotification(notif);
+        try testing.expectError(error.NotificationQueueFull, client.queueNotification(notif));
+    }
 }
 
 test "receiveReply enforces max_queued_notifications rather than growing without bound" {

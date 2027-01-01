@@ -131,8 +131,8 @@ only:
 `Reply.expectMessageId`. `Client.receiveReply(id)` rejects a mismatched id with
 `error.MessageIdMismatch` rather than accepting a reply to some other request. RFC 5277
 notifications may legally arrive between a request and its reply, so `receiveReply` routes
-them to a bounded queue (`Options.max_queued_notifications`) instead of treating them as a
-malformed reply.
+them to a bounded queue (`Options.max_queued_notifications`, 1024, and
+`max_queued_notification_bytes`, 64 MiB) instead of treating them as a malformed reply.
 
 A `<rpc-error>` is a **successful parse of a negative answer**: `Client.call` returns the
 `Reply` either way, with every `<rpc-error>` field retained (including `<error-info>` as a
@@ -448,9 +448,6 @@ never makes).
 
 ## Backlog / deferred
 
-- **From the exposure audit of 2026-12-31** (read from the code, not run). Client: the notification queue is
-  bounded by count (1024 entries of up to 16 MiB), not by octets, so a device the caller pinned and that turns
-  hostile can make it hold about 16 GiB.
 - **Call Home: silent connections from several addresses** (the rest of the audit's finding; the share of one
   address is done, 2027-01-01). With the default share of 4 out of 16, four addresses (or four IPv6 /64) that
   say nothing still hold every place until the caller's handshake deadline, and can take them again at once.
