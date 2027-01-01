@@ -384,6 +384,17 @@ pub const client_tls: tlsclient.quic.Options = .{
     .entropy = undefined,
 };
 
+/// The same, and the path of the server's chain is judged where the worker has it judged.
+pub const client_tls_elsewhere: tlsclient.quic.Options = .{
+    .host = .{ .explicit = "localhost" },
+    .ca = .self_signed,
+    .alpn_protocols = &.{"echo"},
+    .transport_parameters = "",
+    .realtime_now = undefined,
+    .entropy = undefined,
+    .chain_elsewhere = true,
+};
+
 pub const any4: quic.Address = .{ .ip4 = .loopback(0) };
 pub const any6: quic.Address = .{ .ip6 = .loopback(0) };
 pub const config: quic.connection.Config = .{};
@@ -465,6 +476,9 @@ pub const Pair = struct {
         signers: root.Signers = .{},
         server_config: *const quic.connection.Config = &config,
         ceiling: u64 = 0,
+        /// The same of the clients.
+        client_signers: root.Signers = .{},
+        client_ceiling: u64 = 0,
     };
 
     /// In place. `deinit` after it.
@@ -489,10 +503,10 @@ pub const Pair = struct {
         options.signers = o.signers;
         try make(&p.server, testing.allocator, p.apps[0..o.servers], options);
         errdefer p.server.deinit();
-        options.signers = .{};
-        options.endpoint.ceiling = null;
+        options.signers = o.client_signers;
         options.address = o.client_address orelse o.address;
         options.endpoint = endpoint(false);
+        options.endpoint.ceiling = if (o.client_ceiling != 0) .{ .octets = o.client_ceiling } else null;
         // One that is over keeps its place here for a while, and the next must not be refused for it.
         options.endpoint.max_connections = @max(64, o.connections);
         options.shared_port = o.clients == 1;

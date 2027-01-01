@@ -243,8 +243,17 @@ pub const Stats = struct {
     signatures_late: u64 = 0,
     signatures_refused: u64 = 0,
     signatures_failed: u64 = 0,
-    /// Not a sum: signatures of this worker that are with the signers now, or on their way back.
+    /// Not a sum: signatures of this worker that are with the signers now, or on their way back, and chains
+    /// (below) with them.
     signatures_out: u64 = 0,
+    /// A client's connection whose TLS options say `chain_elsewhere`: chains of servers that a signer thread
+    /// judged and whose verdict went into their handshake, whatever it said; verdicts that came for a connection
+    /// that had ended or gone meanwhile, and were dropped; and chains that the worker judged itself, as without
+    /// the option: there are no signers, `Options.signers.waiting` of its jobs were out, there was no memory
+    /// for the job, or the signers had stopped.
+    chains: u64 = 0,
+    chains_late: u64 = 0,
+    chains_here: u64 = 0,
 };
 
 /// The members of `Stats` that are summed from connections, those copied from the endpoint, and those of the first to which
@@ -432,9 +441,10 @@ pub fn Worker(comptime App: type) type {
             next: ?*Task = null,
         };
 
-        /// A signature that is out: one block, with what is signed and the room for the signature behind it. It
-        /// names its connection by the handle and never by a pointer: the connection may end, and its place may
-        /// be another one's, before the signature is there.
+        /// A signature that is out: one block, with what is signed and the room for the signature behind it. Or a
+        /// chain that is out: the block, with a copy of the chain behind it. It names its connection by the
+        /// handle and never by a pointer: the connection may end, and its place may be another one's, before the
+        /// answer is there.
         const Signing = struct {
             task: Task = .{ .func = signed },
             w: *Self,
@@ -1309,6 +1319,11 @@ pub fn Worker(comptime App: type) type {
                     // Back on a socket that has gone meanwhile: it goes on to an open one, and is told so.
                     if (n == .migrated and !n.migrated.proved and !w.has(&c.path.local)) n.migrated.local = w.refuge().address();
                     if (n == .signature_needed and w.sign(h, c)) continue;
+                    // Never the App's matter: what it would do with it is done here, or by the signers.
+                    if (n == .chain_needed) {
+                        w.judge(h, c);
+                        continue;
+                    }
                     if (@hasDecl(App, "notice")) w.app.notice(&entry.conn, c, n);
                 }
                 w.rescue(c);
@@ -1369,13 +1384,12 @@ pub fn Worker(comptime App: type) type {
             const behind = mem[@sizeOf(Signing)..];
             // A copy: the connection may be gone before a signer reads it.
             @memcpy(behind[0..req.message.len], req.message);
-            s.* = .{ .w = w, .h = h, .size = size, .job = .{
-                .done = handBack,
+            s.* = .{ .w = w, .h = h, .size = size, .job = .{ .done = handBack, .what = .{ .signature = .{
                 .scheme = req.scheme,
                 .key = key,
                 .message = behind[0..req.message.len],
                 .out = behind[req.message.len..],
-            } };
+            } } } };
             w.weigh(size);
             w.away(1);
             if (pool.submit(&s.job)) return true;
@@ -1387,6 +1401,40 @@ pub fn Worker(comptime App: type) type {
             return true;
         }
 
+        // ── a chain judged on another thread ────────────────────────────────
+
+        /// The handshake of `h`, a client's, has the server's whole flight and waits for a verdict on the path of
+        /// its chain (`tlsclient.quic.Options.chain_elsewhere`). With signers in the group and a place among this
+        /// worker's jobs that are out, the chain goes to them, and the worker to its other connections. Else it
+        /// is judged here, which is what happens without the option: a client's own handshake is not refused for
+        /// want of a thread.
+        fn judge(w: *Self, h: quic.endpoint.Handle, c: *quic.Connection) void {
+            const req = c.chainRequest() orelse return;
+            if (w.toSigners(h, &req)) return;
+            w.count("chains_here", 1);
+            c.provideChain(&tlsclient.quic.checkChain(&req));
+        }
+
+        fn toSigners(w: *Self, h: quic.endpoint.Handle, req: *const tlsclient.quic.ChainRequest) bool {
+            const pool = w.shared.signers orelse return false;
+            if (w.signing >= w.shared.signing_most) return false;
+            // At most what the handshake may hold of a server's messages (`quic.handshake.Limits.server_message`).
+            const size = @sizeOf(Signing) + req.octets();
+            const none = builtin.is_test and w.shared.signing_fails.load(.acquire);
+            const got: Allocator.Error![]align(@alignOf(Signing)) u8 = if (none) error.OutOfMemory else w.gpa.alignedAlloc(u8, .of(Signing), size);
+            const mem = got catch return false;
+            const s: *Signing = @ptrCast(mem.ptr);
+            // A copy: the connection may be gone before a signer reads it.
+            s.* = .{ .w = w, .h = h, .size = size, .job = .{ .done = handBack, .what = .{ .chain = .{ .request = req.copyInto(mem[@sizeOf(Signing)..]) } } } };
+            w.weigh(size);
+            w.away(1);
+            if (pool.submit(&s.job)) return true;
+            // The signers have stopped, which they do after the workers.
+            w.away(-1);
+            w.discard(s);
+            return false;
+        }
+
         /// A signer's thread, or that of the signers' stop: the job goes back to its worker as a task. A worker
         /// that has left takes none: then it is freed here.
         fn handBack(job: *signers_mod.Job) void {
@@ -1396,39 +1444,53 @@ pub fn Worker(comptime App: type) type {
             if (w.tasks.push(&s.task)) w.signal.ring() else w.discard(s);
         }
 
-        /// The task: the signature goes to its handshake, if that still waits for it.
+        /// The task: the signature, or the verdict, goes to its handshake, if that still waits for it.
         fn signed(task: *Task, w: *Self) void {
             const s: *Signing = @alignCast(@fieldParentPtr("task", task));
             defer w.discard(s);
             w.away(-1);
             // The signers stopped before one took it: the group ends.
-            if (s.job.result == .unsigned) return;
-            const c = w.awaits(s.h) orelse return w.count("signatures_late", 1);
-            switch (s.job.result) {
-                .signed => {
-                    c.provideSignature(s.job.signature);
-                    w.count("signatures", 1);
+            if (s.job.result == .untaken) return;
+            switch (s.job.what) {
+                .signature => |*x| {
+                    const c = w.awaits(s.h, .signature) orelse return w.count("signatures_late", 1);
+                    switch (s.job.result) {
+                        .done => {
+                            c.provideSignature(x.made);
+                            w.count("signatures", 1);
+                        },
+                        .refused, .untaken => {
+                            c.signatureFailed();
+                            w.count("signatures_failed", 1);
+                        },
+                    }
                 },
-                .refused, .unsigned => {
-                    c.signatureFailed();
-                    w.count("signatures_failed", 1);
+                .chain => |*x| {
+                    const c = w.awaits(s.h, .chain) orelse return w.count("chains_late", 1);
+                    // It says for which chain it is: one that is not this connection's ends it and opens nothing.
+                    c.provideChain(&x.verdict);
+                    w.count("chains", 1);
                 },
             }
             // Its flight goes out in its turn.
             w.e.wake(s.h);
         }
 
-        /// The connection of `h` if it is the one that asked and still waits for the signature. Null: it has
+        /// The connection of `h` if it is the one that asked and still waits for the answer. Null: it has
         /// ended, the App has finished with it, or it is gone and its place is free or another one's.
-        fn awaits(w: *Self, h: quic.endpoint.Handle) ?*quic.Connection {
+        fn awaits(w: *Self, h: quic.endpoint.Handle, what: std.meta.Tag(signers_mod.Job.What)) ?*quic.Connection {
             const entry = w.entries[h.index] orelse return null;
             if (entry.h.generation != h.generation or entry.done) return null;
             const c = w.e.get(h) orelse return null;
-            if (c.isOver() or c.signatureRequest() == null) return null;
-            return c;
+            if (c.isOver()) return null;
+            const waits = switch (what) {
+                .signature => c.signatureRequest() != null,
+                .chain => c.chainRequest() != null,
+            };
+            return if (waits) c else null;
         }
 
-        /// One more signature of this worker is out, or one fewer.
+        /// One more signature or chain of this worker is out, or one fewer.
         fn away(w: *Self, by: i2) void {
             if (by > 0) w.signing += 1 else w.signing -= 1;
             store(&w.counts.signatures_out, w.signing);

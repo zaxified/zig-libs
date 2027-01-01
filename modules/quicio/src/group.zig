@@ -83,6 +83,11 @@ pub const Options = struct {
     /// `Notice.signature_needed` of a key that is elsewhere goes to the App. Such a key is read by the signers
     /// where it lies, also after its connection has gone: it lives until `Group.deinit`. SPEC.md, "Signatures on
     /// other threads".
+    ///
+    /// The same threads judge the chain of a server for a client's connection whose TLS options say
+    /// `tlsclient.quic.Options.chain_elsewhere`: the worker hands them a copy of the chain and goes on, and
+    /// checks the chain itself where it cannot (no threads, `waiting` jobs out, no memory). The trust of such
+    /// options (the bundle, `anchors`) is read by a signer and lives until `Group.deinit` as well.
     signers: Signers = .{},
 };
 
