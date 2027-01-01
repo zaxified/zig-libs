@@ -116,18 +116,20 @@ pub const ClientSession = struct {
     /// its first offer verifies the chain in full and records the path.
     path: VerifiedPath = .{},
 
-    // QUIC only (all from the connection the ticket came over).
+    // For 0-RTT (all from the connection the ticket came over).
 
-    /// The cipher suite (code point), which 0-RTT packets are protected with.
+    /// The cipher suite (code point), which early data is protected with.
     suite13: u16 = 0,
-    /// The ticket's `max_early_data_size`: 0xffffffff allows 0-RTT over QUIC
-    /// (RFC 9001 §4.6.1), 0 does not.
+    /// The ticket's `max_early_data_size`, 0: no early data. Over TCP the
+    /// most octets of it; over QUIC 0xffffffff allows it (RFC 9001 §4.6.1)
+    /// and nothing else does. A TCP client sets it to 0 when it sends early
+    /// data: once with one ticket.
     max_early_data: u32 = 0,
-    /// The ALPN protocol: 0-RTT is for this one only.
+    /// The ALPN protocol: 0-RTT is for this one only. Empty: none was chosen.
     alpn_buf: [255]u8 = undefined,
     alpn_len: u8 = 0,
-    /// The server's transport parameters (RFC 9000 §7.4.1 has the client
-    /// remember them for 0-RTT); null: none kept.
+    /// QUIC only: the server's transport parameters (RFC 9000 §7.4.1 has the
+    /// client remember them for 0-RTT); null: none kept.
     transport_parameters_buf: [max_transport_parameters_len]u8 = undefined,
     transport_parameters_len: ?u16 = null,
 
@@ -139,20 +141,27 @@ pub const ClientSession = struct {
         return s.transport_parameters_buf[0 .. s.transport_parameters_len orelse return null];
     }
 
-    /// What 0-RTT with the ticket just stored needs (false: the parameters
-    /// are over `max_transport_parameters_len` or the name over 255 octets;
-    /// the ticket then resumes without 0-RTT).
-    pub fn setQuic(s: *ClientSession, suite: u16, max_early_data: u32, protocol: []const u8, transport_parameters: []const u8) bool {
+    /// What 0-RTT over TCP with the ticket just stored needs (false: the name
+    /// is over 255 octets; the ticket then resumes without 0-RTT).
+    pub fn setEarly(s: *ClientSession, suite: u16, max_early_data: u32, protocol: []const u8) bool {
         s.suite13 = suite;
         s.max_early_data = 0;
         s.alpn_len = 0;
         s.transport_parameters_len = null;
-        if (transport_parameters.len > max_transport_parameters_len or protocol.len > s.alpn_buf.len) return false;
+        if (protocol.len > s.alpn_buf.len) return false;
         @memcpy(s.alpn_buf[0..protocol.len], protocol);
         s.alpn_len = @intCast(protocol.len);
+        s.max_early_data = max_early_data;
+        return true;
+    }
+
+    /// `setEarly` for 0-RTT over QUIC (false also when the parameters are over
+    /// `max_transport_parameters_len`).
+    pub fn setQuic(s: *ClientSession, suite: u16, max_early_data: u32, protocol: []const u8, transport_parameters: []const u8) bool {
+        const fits = transport_parameters.len <= max_transport_parameters_len;
+        if (!s.setEarly(suite, if (fits) max_early_data else 0, if (fits) protocol else "") or !fits) return false;
         @memcpy(s.transport_parameters_buf[0..transport_parameters.len], transport_parameters);
         s.transport_parameters_len = @intCast(transport_parameters.len);
-        s.max_early_data = max_early_data;
         return true;
     }
 

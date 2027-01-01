@@ -954,6 +954,124 @@ test "interop: KeyUpdate -- the server's update_requested is answered before our
     }
 }
 
+// ── 0-RTT over TCP ──────────────────────────────────────────────────────
+
+/// `early` for every session, whatever it is.
+fn giveText(context: ?*anyopaque, _: Client.EarlyData.Offer) []const u8 {
+    const text: *const []const u8 = @ptrCast(@alignCast(context.?));
+    return text.*;
+}
+
+const EarlyRun = struct { status: Client.EarlyDataStatus, resumed: bool, hrr: bool, version: std.crypto.tls.ProtocolVersion };
+
+/// One connection that gives `text` as early data and then hears a line from
+/// the server (its tickets come before it).
+fn earlyConnection(io: std.Io, srv: *Server, bundle: *std.crypto.Certificate.Bundle, cache: *Client.SessionCache, text: []const u8) !EarlyRun {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", srv.port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    const tv: std.posix.timeval = .{ .sec = 20, .usec = 0 };
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    var net_in: [Client.min_buffer_len]u8 = undefined;
+    var net_out: [Client.min_buffer_len]u8 = undefined;
+    var tls_in: [Client.min_buffer_len]u8 = undefined;
+    var tls_out: [Client.min_buffer_len]u8 = undefined;
+    var sr = stream.reader(io, &net_in);
+    var sw = stream.writer(io, &net_out);
+    var entropy: [Client.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    var lock: std.Io.RwLock = .init;
+    var c = try Client.init(&sr.interface, &sw.interface, .{
+        .host = .{ .explicit = "good.example.test" },
+        .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = io, .lock = &lock, .bundle = bundle } },
+        .read_buffer = &tls_in,
+        .write_buffer = &tls_out,
+        .entropy = &entropy,
+        .realtime_now = std.Io.Clock.real.now(io),
+        .session_cache = cache,
+        .early_data = .{ .context = @ptrCast(@constCast(&text)), .give = giveText },
+    });
+    var line_buf: [16]u8 = undefined;
+    var sin = srv.child.stdin.?.writer(io, &line_buf);
+    try sin.interface.writeAll("from server\n");
+    try sin.interface.flush();
+    const line = (try c.reader.takeDelimiter('\n')) orelse return error.EndOfStream;
+    try testing.expectEqualStrings("from server", line);
+    try c.writer.writeAll("after ");
+    try c.writer.writeAll(text);
+    try c.writer.flush();
+    try c.end();
+    try sw.interface.flush();
+    // Until the server has read it all and closed.
+    _ = c.reader.discardRemaining() catch {};
+    return .{ .status = c.early_data, .resumed = c.did_resume, .hrr = c.hello_retry_request, .version = c.tls_version };
+}
+
+test "interop: 0-RTT over TCP -- OpenSSL takes the early data of a resumed connection, refuses a ticket used before, and refuses it with a HelloRetryRequest" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle = try rootBundle(io, tmp.dir);
+    defer bundle.deinit(testing.allocator);
+    const entries = try testing.allocator.alloc(Client.ClientSession, 2);
+    defer testing.allocator.free(entries);
+    var cache: Client.SessionCache = .init(entries[0..1], null);
+    defer cache.deinit();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&entries[1]));
+
+    var srv = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-early_data", "-naccept", "3" });
+    defer srv.stop(io);
+    const first = try earlyConnection(io, &srv, &bundle, &cache, "one\n");
+    try testing.expectEqual(Client.EarlyDataStatus.not_sent, first.status);
+    try testing.expect(!first.resumed);
+    try testing.expect(entries[0].max_early_data != 0);
+    entries[1] = entries[0];
+
+    const second = try earlyConnection(io, &srv, &bundle, &cache, "two\n");
+    try testing.expectEqual(Client.EarlyDataStatus.accepted, second.status);
+    try testing.expect(second.resumed);
+
+    // The same ticket once more: OpenSSL's own guard against replays.
+    const generation = entries[0].generation;
+    entries[0] = entries[1];
+    entries[0].generation = generation;
+    const third = try earlyConnection(io, &srv, &bundle, &cache, "three\n");
+    try testing.expectEqual(Client.EarlyDataStatus.rejected, third.status);
+    try testing.expect(!third.resumed);
+
+    // The server's own report. A line without "after" is sent as early data and
+    // no other way. (s_server writes the data past the buffer its remarks wait
+    // in, so their order says nothing.)
+    const lines = [_][]const u8{ "one", "two", "three", "after one", "after two", "after three", "Early data received:", "Early data was rejected", "No early data received" };
+    var seen: [lines.len]usize = @splat(0);
+    var r = srv.child.stdout.?.reader(io, &srv.out_buf);
+    while (r.interface.takeDelimiter('\n') catch null) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        for (lines, &seen) |want, *n| if (std.mem.eql(u8, line, want)) {
+            n.* += 1;
+        };
+    }
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 1, 1, 1, 1, 1 }, &seen);
+
+    // A server that asks for another key share first.
+    var retry = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-early_data", "-groups", "P-521" });
+    defer retry.stop(io);
+    try testing.expect(entries[0].max_early_data != 0); // the third connection's ticket
+    const fourth = try earlyConnection(io, &retry, &bundle, &cache, "four\n");
+    try testing.expect(fourth.hrr);
+    try testing.expectEqual(Client.EarlyDataStatus.rejected, fourth.status);
+
+    // One that speaks TLS 1.2 only by now: the connection fails, the next one
+    // sends no early data and is made.
+    var old = try Server.startProto(io, tmp.dir, "-tls1_2", "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-naccept", "2" });
+    defer old.stop(io);
+    try testing.expect(entries[0].max_early_data != 0);
+    try testing.expectError(error.TlsIllegalParameter, earlyConnection(io, &old, &bundle, &cache, "five\n"));
+    const sixth = try earlyConnection(io, &old, &bundle, &cache, "six\n");
+    try testing.expectEqual(std.crypto.tls.ProtocolVersion.tls_1_2, sixth.version);
+    try testing.expectEqual(Client.EarlyDataStatus.not_sent, sixth.status);
+}
+
 // ── S2 (2026-10-13): client authentication -- TLS 1.2, RSA keys, selection ──
 
 test "interop: TLS 1.2 client certificates -- P-256 and P-384 verified by openssl -Verify; Ed25519 sends none" {

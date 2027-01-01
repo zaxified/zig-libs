@@ -67,6 +67,7 @@ test {
     _ = @import("hello.zig");
     _ = @import("resume12_test.zig");
     _ = @import("session.zig");
+    _ = @import("early.zig");
     _ = @import("cipher.zig");
     _ = @import("ech.zig");
     _ = @import("keypair.zig");

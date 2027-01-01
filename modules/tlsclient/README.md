@@ -113,8 +113,16 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
   handshake call waits for it. The signature is checked under the leaf's key
   before it is sent (`Signer.verify`, on by default); a signer that fails is
   `error.ClientSignerFailed`. A TLS 1.2 server gets an empty Certificate.
-- **Resumption:** TLS 1.3 tickets, psk_dhe_ke (a fresh ECDHE still runs), no
-  0-RTT; and TLS 1.2 tickets (RFC 5077), as Go's client does them: the same
+- **Early data** (0-RTT): `early_data = .{ .context = ctx, .give = give }`
+  beside a `session_cache`. When a session is offered whose ticket takes early
+  data, `give` is asked for octets to send with the ClientHello (told the
+  session's protocol and the most it may be), and `client.early_data` says what
+  became of them: `.accepted`, `.rejected` (send them again, in the protocol
+  negotiated now) or `.not_sent`. **Whoever records early data can replay it**:
+  give only what may arrive twice. A ticket is used for it once, so a
+  connection that fails on it is made again without.
+- **Resumption:** TLS 1.3 tickets, psk_dhe_ke (a fresh ECDHE still runs); and
+  TLS 1.2 tickets (RFC 5077), as Go's client does them: the same
   `session_cache` (one entry per server name) offers the cached ticket in the
   SessionTicket extension, an echoed session_id means the abbreviated handshake
   (server Finished first), `did_resume` is true and `verify_connection` runs;
@@ -202,8 +210,7 @@ fn handshake(c: *QuicClient, conn: *Conn, options: *const quic.Options, in: []u8
 ## Not provided
 
 Revocation checking (OCSP/CRL) and certificate-transparency verification, TLS 1.2 CBC suites, client
-renegotiation, 0-RTT over TCP, and Ed25519 client keys in TLS 1.2. SPEC.md has the reasons (*What is deliberately
-not done*) and the open items (*Backlog / deferred*).
+renegotiation, and Ed25519 client keys in TLS 1.2. SPEC.md has the reasons (*What is deliberately not done*) and the open items (*Backlog / deferred*).
 
 Provenance: Zig 0.16.0 `lib/std/crypto/tls/Client.zig` copied under the MIT
 license (see ./NOTICE); the change is this collection's.

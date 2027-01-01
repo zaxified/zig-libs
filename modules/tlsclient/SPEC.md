@@ -145,7 +145,7 @@ marked `zig-libs tlsclient` in `Client.zig`:
   A full handshake reserves the entry with the resumption master secret and
   the server's chain; NewSessionTickets (std dropped them) fill in the
   ticket and its PSK; the next connection offers it (psk_dhe_ke -- a fresh
-  ECDHE still runs; no 0-RTT) with the binder over the truncated hello,
+  ECDHE still runs) with the binder over the truncated hello,
   re-bound after an HRR or dropped when the HRR's suite hash differs. A
   resumed session skips Certificate/CertificateVerify, shows the kept chain
   in `ConnectionInfo` (`did_resume`) and still runs `verify_connection`.
@@ -160,6 +160,37 @@ marked `zig-libs tlsclient` in `Client.zig`:
   entry stays, with its chain, for the tickets of the connection that took
   it; until one comes, the next connection is a full handshake that takes
   the entry over. TLS 1.2 tickets are not touched.
+- **0-RTT over TCP** (RFC 8446 §2.3, §4.2.10, §4.5; `Options.early_data`, off by default; Go's client has none,
+  rustls and OpenSSL do; `src/early.zig`, the handshake's part in `Client.zig`).
+  - *When it is offered.* A TLS 1.3 session of the cache is offered, its ticket has a `max_early_data_size` over 0,
+    its protocol is among this connection's `alpn_protocols` (or there was none and none is offered), its suite is
+    one this client can protect with, and there is no ECH (the outer hello would carry the sign of it). The caller
+    is asked for the octets through a function, before the ClientHello is built and with no lock held: only then is
+    it known for which protocol and how many.
+  - *Once per ticket.* `takeEarly` sets the entry's `max_early_data` to 0 under the cache's lock in the same step
+    that decides to send, and only if the entry still holds the ticket that is offered. Two connections never send
+    early data under one ticket, as a server with a replay guard would refuse the second; and a server that fails
+    at early data (RFC 8446 appendix D.3: one that fell back to TLS 1.2) is met without it the next time. The
+    ticket itself may still be offered.
+  - *On the wire.* ClientHello with `early_data` (and the PSK last), ChangeCipherSpec (appendix D.4; not sent again
+    later), the data in full records under the client early traffic key of the **session's** suite, one flush.
+    Accepted: EndOfEarlyData, in the transcript, as the last record under that key, then the client's flight under
+    the handshake key. Not accepted: no EndOfEarlyData.
+  - *The verdict*, `Client.early_data`. `accepted` only if EncryptedExtensions carry an empty `early_data` and the
+    server took the PSK, chose the session's suite and its protocol; an answer without one of these, one after a
+    HelloRetryRequest, and one to no offer end the handshake (`TlsIllegalParameter`, `TlsUnsupportedExtension`). A
+    HelloRetryRequest refuses early data, and the second hello has no `early_data`. A TLS 1.2 ServerHello after
+    early data is `TlsIllegalParameter` (appendix D.3 forbids going on).
+  - *What the caller owes.* Early data can be replayed and has no forward secrecy (*the option's doc comment*). After
+    `rejected` the same octets are sent again only if they suit the protocol negotiated now.
+  - *Secrets.* The early traffic secret lives in the handshake's frame, is wiped when `init` returns, with an error
+    or without, and is logged as `CLIENT_EARLY_TRAFFIC_SECRET` when `ssl_key_log` is set. Key and IV are derived for each
+    `write` and wiped behind it. A ReleaseFast stack probe per suite looks for the PSK, the early secret, the
+    traffic secret and the key below `init`'s frame (`stackprobe_test.zig`).
+  - *Tests.* RFC 8448 section 4's early-data record and EndOfEarlyData, octet for octet (`early.zig`); a scripted
+    server that refuses, answers unasked, retries and falls back (`fuzz_test.zig`); round trips with `tlsserver` in
+    every suite and every reason to refuse (its `handshake_test.zig`); OpenSSL's `s_server -early_data`: accepted,
+    the same ticket again, a HelloRetryRequest, TLS 1.2 (`interop_test.zig`).
 - **TLS 1.2 session resumption** (RFC 5077 tickets, as Go's client does them; the rules
   are below). The same `SessionCache` entry (one per
   server name) holds either kind: for TLS 1.2 the master secret
@@ -922,7 +953,6 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 - **Client renegotiation** (Go's default is never).
 - **Ed25519 client keys in TLS 1.2:** PureEdDSA cannot sign the TLS 1.2 messages' hash, so an empty
   Certificate is sent (Ed25519 client keys work in TLS 1.3).
-- **0-RTT over TCP** (Go's client has none; over QUIC it is there, see *QUIC*).
 - **Resumption by server-assigned session IDs** (Go does not either).
 - **`eof` by pointer:** `eof(c: Client)` takes the client by value, as `std.crypto.tls.Client.eof` does
   in Zig 0.17.1 (checked in its `lib/std/crypto/tls/Client.zig`); a `*const Client` would break
@@ -948,12 +978,6 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 ## Backlog / deferred
 
-- **0-RTT over TCP** (2026-12-31, asked by `http`): early data is offered for QUIC only (`QuicClient`), and the
-  stream client resumes without it. `tlsserver` takes early data over TCP and `http.Server` marks such requests
-  since this date, but their tests of it rest on a recorded OpenSSL session and on OpenSSL's `s_client` in the
-  interop lane, because no client here can send it. What a consumer would get: `http.Client` sending a safe request
-  in the first flight of a resumed connection (RFC 8470 section 4), with the retry after a rejection or a 425.
-  References: rustls `ClientConnection::early_data`, OpenSSL `SSL_write_early_data`; Go's `crypto/tls` has none.
 - **The kept chain's check at the offer of a ticket, off the caller's thread** (2027-01-01, what
   `Options.chain_elsewhere` leaves; *QUIC*, "The chain's path judged elsewhere"). `storedChainValid` runs inside
   `QuicClient.initInto`, before there is a ClientHello, on the thread that begins the connection. It verifies no

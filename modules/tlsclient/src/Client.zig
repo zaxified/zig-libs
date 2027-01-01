@@ -30,6 +30,8 @@ const keygen = @import("keygen.zig");
 pub const rsa = @import("rsa");
 // zig-libs tlsclient: dead-stack burn around the client-certificate signature.
 const burn = @import("burn.zig");
+const early_mod = @import("early.zig");
+const Early = early_mod.Early;
 const tls = std.crypto.tls;
 /// AES-GCM record protection from zig-libs `aesgcm` (std's shape; `cipher.zig`).
 const cipher = @import("cipher.zig");
@@ -117,6 +119,8 @@ did_resume: bool = false,
 session_cache: ?*SessionCache = null,
 session_entry: ?*ClientSession = null,
 session_generation: u64 = 0,
+/// What became of `Options.early_data`.
+early_data: EarlyDataStatus = .not_sent,
 /// The wall clock at `init` (ms); a ticket's age counts from it.
 handshake_time_ms: i64 = 0,
 /// zig-libs tlsclient: a KeyUpdate of ours is due before the next record --
@@ -345,8 +349,8 @@ pub const Options = struct {
     verify_connection: ?VerifyConnection = null,
     /// TLS 1.3 and TLS 1.2 session resumption (Go `ClientSessionCache`, also
     /// opt-in there): tickets from this server name are kept here and offered
-    /// back -- in TLS 1.3 as a PSK (psk_dhe_ke: a fresh ECDHE still runs; no
-    /// 0-RTT), in TLS 1.2 in the SessionTicket extension (RFC 5077; the
+    /// back -- in TLS 1.3 as a PSK (psk_dhe_ke: a fresh ECDHE still runs; 0-RTT
+    /// only with `early_data`), in TLS 1.2 in the SessionTicket extension (RFC 5077; the
     /// abbreviated handshake, the cached master secret). Needs
     /// `host = .explicit` (the cache key). A resumed handshake has no
     /// Certificate message; the session view shows the chain kept with the
@@ -354,6 +358,25 @@ pub const Options = struct {
     /// `Client` made with it (NewSessionTickets are stored into it while
     /// reading), and clients on several threads need its `lock`.
     session_cache: ?*SessionCache = null,
+    /// 0-RTT (RFC 8446 §2.3): application data sent with the ClientHello of a
+    /// resumed TLS 1.3 connection, a round trip sooner than any other. Asked
+    /// for when a session of `session_cache` is offered whose ticket takes
+    /// early data; never together with `ech_config_list`.
+    ///
+    /// **Whoever sees such data on the wire can send it to the server again,**
+    /// and the server may take it each time (RFC 8446 §8, appendix E.5): give
+    /// only what does no harm when it is done twice (HTTP: a safe method, RFC
+    /// 8470 §4). It has no forward secrecy either: the key comes from the
+    /// ticket's. And it leaves before the server has shown that it is the one
+    /// the session was made with; only that one can read it.
+    ///
+    /// The server may refuse it (`Client.early_data` says so after `init`):
+    /// then nothing of it was processed, and the caller sends it again, as
+    /// what it is under the protocol the connection has now. `init` does not.
+    ///
+    /// The octets count as the stream's first: what `writer` sends goes after
+    /// them when they were accepted.
+    early_data: ?EarlyData = null,
     /// Encrypted Client Hello (RFC 9849; Go
     /// `EncryptedClientHelloConfigList`): an `ECHConfigList` as a DNS HTTPS
     /// record's `ech` parameter carries it. Set, the real ClientHello (the
@@ -380,6 +403,38 @@ pub const Options = struct {
     server_name: []const u8 = "",
 
     pub const entropy_len = 240;
+};
+
+/// The source of the early data (`Options.early_data`).
+pub const EarlyData = struct {
+    context: ?*anyopaque = null,
+    /// Called at most once, before anything is sent: the octets for `offer`,
+    /// or "" for none. They must stay until `init` returns. More than
+    /// `offer.max_len` are not sent, as if there were none. Octets returned
+    /// may also stay unsent, when another connection used the ticket for early
+    /// data in the meantime, or the cache has another ticket or server in its
+    /// place by now (`Client.early_data` is `.not_sent` then): with one ticket
+    /// they are sent once.
+    give: *const fn (context: ?*anyopaque, offer: Offer) []const u8,
+
+    pub const Offer = struct {
+        /// The protocol of the session, one of `Options.alpn_protocols` (null:
+        /// it had none, and none is offered now). Data is accepted only under
+        /// this one.
+        alpn_protocol: ?[]const u8,
+        /// The most octets the server takes (the ticket's `max_early_data_size`).
+        max_len: u32,
+    };
+};
+
+/// What became of the early data (`Client.early_data`).
+pub const EarlyDataStatus = enum {
+    /// None went out: no session to offer, none that takes it, or nothing given.
+    not_sent,
+    /// The server did not take it; nothing of it was processed.
+    rejected,
+    /// The server has it, as the first octets of the connection.
+    accepted,
 };
 
 // zig-libs tlsclient: the session view and the verification hook.
@@ -1309,6 +1364,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // (no-panic sweep 2026-10-28).
     const now_ms: i64 = std.math.cast(i64, @divFloor(options.realtime_now.nanoseconds, std.time.ns_per_ms)) orelse return error.RealtimeInvalid;
     var offer: ?ResumeOffer = null;
+    var early: ?Early = null;
     if (options.session_cache) |cache| if (host.len != 0 and options.max_version == .tls_1_3) {
         cache.acquire();
         defer cache.release();
@@ -1325,10 +1381,25 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                 offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(now_ms), e.ticket_age_add) };
                 @memcpy(offer.?.ticket_buf[0..e.ticket_len], e.ticket());
                 if (cache.offer_once) e.usable = false;
+                // With ECH the outer hello would have to carry the extension
+                // too (as `QuicClient`: not together).
+                if (options.early_data != null and ech_picked == null and suiteOffered(e.suite13) and hashKindOf(@fromBackingInt(e.suite13)) == e.hash) {
+                    early = .of(e, options.alpn_protocols);
+                }
             }
         };
     };
     defer if (offer) |*o| crypto.secureZero(u8, &o.psk);
+    defer if (early) |*y| y.wipe();
+    // zig-libs tlsclient: 0-RTT -- the caller's octets, asked for with no lock
+    // held, and the ticket's one use for them taken.
+    var early_octets: []const u8 = "";
+    if (early) |*y| {
+        const ed = options.early_data.?;
+        early_octets = ed.give(ed.context, .{ .alpn_protocol = y.alpn_protocol, .max_len = y.max_len });
+        if (early_octets.len == 0 or early_octets.len > y.max_len or !takeEarly(options.session_cache.?, &offer.?)) early = null;
+    }
+    hello_params.early_data = early != null;
     if (offer) |*o| hello_params.psk = .{ .identity = o.ticket(), .obfuscated_ticket_age = o.age, .binder_len = @intCast(o.hashLen()) };
     // zig-libs tlsclient: TLS 1.2 resumption (Go `loadSession`): with a cache
     // and TLS 1.2 on offer the SessionTicket extension is always sent -- the
@@ -1382,6 +1453,16 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // zig-libs tlsclient: ECH -- the outer hello goes on the wire.
     if (ech_picked) |*pk| ech_outer_msg = try echOuter(&ech_outer_buf, hello_msg, &hello_params, pk, &ech_sealer, &ech_outer_random, true);
     try writeHelloRecord(output, .tls_1_0, if (ech_picked != null) ech_outer_msg else hello_msg);
+    // zig-libs tlsclient: 0-RTT -- right behind the hello the compatibility
+    // ChangeCipherSpec (RFC 8446 appendix D.4: then, and not again before the
+    // second flight) and the data.
+    if (early) |*y| {
+        y.setSecret(&offer.?.psk, hello_msg);
+        if (options.ssl_key_log) |key_log| logSecrets(key_log.writer, .{ .client_random = &client_hello_rand }, .{ .CLIENT_EARLY_TRAFFIC_SECRET = y.trafficSecret() });
+        try output.writeAll(&client_change_cipher_spec_msg);
+        try y.write(output, .application_data, early_octets);
+    }
+    try output.flush();
     // The name the certificate is checked against: the public name once ECH
     // is declined (RFC 9849 §6.1.6).
     var cert_host: []const u8 = host;
@@ -1948,6 +2029,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 offer = null;
                                 hello_params.psk = null;
                             };
+                            // zig-libs tlsclient: a HelloRetryRequest refuses the early
+                            // data, and the second hello does not offer it
+                            // (RFC 8446 §4.1.2, §4.2.10).
+                            if (early) |*y| y.accepted = false;
+                            hello_params.early_data = false;
                             hello_msg = hello.write(&hello_buf, hello_params) catch return error.ClientHelloTooLarge;
                             if (offer) |*o| switch (handshake_cipher) {
                                 inline else => |*p| fillBinder(@TypeOf(p.transcript_hash), hello_buf[0..hello_msg.len], &o.psk, &p.transcript_hash),
@@ -1965,6 +2051,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 inline else => |*p| p.transcript_hash.update(hello_msg),
                             }
                             try writeHelloRecord(output, .tls_1_2, wire_msg);
+                            try output.flush();
                             hrr_seen = true;
                             hrr_suite = cipher_suite_tag;
                         } else {
@@ -2096,6 +2183,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 handshake_state = .encrypted_extensions;
                             },
                             .tls_1_2 => {
+                                // zig-libs tlsclient: a server of TLS 1.2 cannot read
+                                // past the early data behind the hello; the
+                                // connection fails (RFC 8446 appendix D.3). The next
+                                // one sends none with this ticket.
+                                if (early != null) return error.TlsIllegalParameter;
                                 // zig-libs tlsclient: Go's checks (handshake_client.go):
                                 // the server echoes the session_id only to resume a
                                 // session we offered -- our random id was never
@@ -2173,12 +2265,18 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             if (ech_accepted) return error.TlsIllegalParameter;
                             if (info) |ci| ci.ech_retry_configs = try ci.keep(retry);
                         };
+                        const early_taken = try early_mod.answered(all_extd);
                         // zig-libs tlsclient: ALPN (TLS 1.3 answers in
                         // EncryptedExtensions); std's loop read nothing.
                         if (try encryptedExtensionsAlpn(&all_extd, options.alpn_protocols)) |sel| {
                             if (alpn_selected != null) return error.TlsIllegalParameter;
                             alpn_selected = sel;
                         }
+                        // zig-libs tlsclient: the answer to the early data; one to
+                        // a hello that offered none is no answer.
+                        if (early) |*y| {
+                            try y.settle(early_taken, psk_accepted, negotiated_suite, alpn_selected);
+                        } else if (early_taken) return error.TlsUnsupportedExtension;
                         handshake_state = .certificate;
                         // zig-libs tlsclient: a resumed handshake authenticates
                         // by the PSK -- no Certificate, CertificateVerify or
@@ -2361,9 +2459,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             .{@backingInt(tls.HandshakeType.client_key_exchange)} ++
                             int(u24, @intCast(public_key_bytes.len + 1)) ++ // handshake message length
                             .{@as(u8, @intCast(public_key_bytes.len))}; // public key length
-                        const client_change_cipher_spec_msg = .{@backingInt(tls.ContentType.change_cipher_spec)} ++
-                            int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
-                            array(u16, tls.ChangeCipherSpecType, .{.change_cipher_spec});
                         const pre_master_secret = key_share.getSharedSecret().?;
                         switch (handshake_cipher) {
                             inline else => |*p| {
@@ -2538,10 +2633,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     .finished => {
                         if (cipher_state == .cleartext) return error.TlsUnexpectedMessage;
                         if (handshake_state != .finished) return error.TlsUnexpectedMessage;
-                        // This message is to trick buggy proxies into behaving correctly.
-                        const client_change_cipher_spec_msg = .{@backingInt(tls.ContentType.change_cipher_spec)} ++
-                            int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
-                            array(u16, tls.ChangeCipherSpecType, .{.change_cipher_spec});
                         const app_cipher = app_cipher: switch (handshake_cipher) {
                             inline else => |*p, tag| switch (tls_version) {
                                 .tls_1_3 => {
@@ -2565,6 +2656,14 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                     else
                                         "";
                                     if (info) |ci| if (cert_request) |*req| ci.keepLocal(req);
+                                    // zig-libs tlsclient: EndOfEarlyData, the last record
+                                    // under the early key and the first message of
+                                    // this flight (RFC 8446 §4.5, §4.4.1); only
+                                    // when the data was taken.
+                                    if (early) |*y| if (y.accepted.?) {
+                                        p.transcript_hash.update(&early_mod.end_of_early_data);
+                                        try y.write(output, .handshake, &early_mod.end_of_early_data);
+                                    };
                                     var verify_data: [P.Hmac.mac_length]u8 = undefined;
                                     KS.computeFinishedVerifyData(P.Hmac, &verify_data, &pv.client_finished_key, &p.transcript_hash.peek());
                                     const out_cleartext = .{@backingInt(tls.HandshakeType.finished)} ++
@@ -2588,13 +2687,14 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                             &client_change_cipher_spec_msg,
                                             &finished_msg,
                                         };
-                                        try output.writeVecAll(&all_msgs_vec);
+                                        // With early data the first went behind the ClientHello.
+                                        try output.writeVecAll(all_msgs_vec[@intFromBool(early != null)..]);
                                         try output.flush();
                                     } else {
                                         // zig-libs tlsclient: client authentication --
                                         // Certificate, CertificateVerify and Finished
                                         // under the handshake key, sequence 0, 1, ….
-                                        try output.writeAll(&client_change_cipher_spec_msg);
+                                        if (early == null) try output.writeAll(&client_change_cipher_spec_msg);
                                         try writeHandshakeRecords(P, output, &.{ auth_msgs, out_cleartext[0 .. out_cleartext.len - 1] }, pv.client_handshake_key, pv.client_handshake_iv);
                                         try output.flush();
                                     }
@@ -2796,6 +2896,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             .session_cache = options.session_cache,
                             .session_entry = session_entry,
                             .session_generation = session_generation,
+                            .early_data = if (early) |*y| (if (y.accepted.?) .accepted else .rejected) else .not_sent,
                             .handshake_time_ms = now_ms,
                         };
                         // zig-libs tlsclient: ECH declined (RFC 9849 §6.1.6):
@@ -2935,15 +3036,21 @@ fn versionOffered(versions: []const tls.ProtocolVersion, v: tls.ProtocolVersion)
 }
 
 /// One handshake record holding `msg`. RFC 8446 §5.1: legacy_record_version
-/// 0x0301 is allowed for the first ClientHello only; std uses it there.
+/// 0x0301 is allowed for the first ClientHello only; std uses it there. Does
+/// not flush.
 fn writeHelloRecord(output: *Writer, record_version: tls.ProtocolVersion, msg: []const u8) Writer.Error!void {
     const header = [_]u8{@backingInt(tls.ContentType.handshake)} ++ int(u16, @backingInt(record_version));
     var len: [2]u8 = undefined;
     mem.writeInt(u16, &len, @intCast(msg.len), .big);
     var iovecs = [_][]const u8{ &header, &len, msg };
     try output.writeVecAll(&iovecs);
-    try output.flush();
 }
+
+/// The client's ChangeCipherSpec record. In TLS 1.3 it is there to trick buggy
+/// proxies into behaving correctly.
+const client_change_cipher_spec_msg = [_]u8{@backingInt(tls.ContentType.change_cipher_spec)} ++
+    int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
+    array(u16, tls.ChangeCipherSpecType, .{.change_cipher_spec});
 
 /// A fresh transcript for `suite` (std's ServerHello code, factored out so
 /// a HelloRetryRequest can start it).
@@ -3221,6 +3328,21 @@ fn storeTicket(c: *Client, msg: []const u8) void {
     defer cache.release();
     if (entry.generation != c.session_generation) return;
     keepTicket(entry, &t, c.handshake_time_ms);
+    _ = entry.setEarly(@backingInt(c.cipher_suite), t.maxEarlyDataSize() orelse 0, c.alpn_protocol orelse "");
+}
+
+/// zig-libs tlsclient: take the one use for early data of the ticket in `o`:
+/// false when another connection had it, or when the entry has another ticket
+/// by now (whether this one was used is not known then). A server that guards
+/// against replays takes a ticket's early data once; and a server that fails
+/// at early data is met without it the next time.
+fn takeEarly(cache: *SessionCache, o: *const ResumeOffer) bool {
+    cache.acquire();
+    defer cache.release();
+    const e = o.entry;
+    if (e.generation != o.generation or e.max_early_data == 0 or !mem.eql(u8, e.ticket(), o.ticket())) return false;
+    e.max_early_data = 0;
+    return true;
 }
 
 /// `t` (at most `session.max_ticket_len` octets of ticket) and the PSK
@@ -5655,6 +5777,8 @@ test "storeTicket: a NewSessionTicket for an entry another connection has taken 
     c.session_cache = &cache;
     c.session_entry = entry;
     c.handshake_time_ms = 5_000;
+    c.cipher_suite = .AES_256_GCM_SHA384;
+    c.alpn_protocol = "h2";
     // Another connection reserved the key since: our generation is stale.
     c.session_generation = entry.generation - 1;
     storeTicket(&c, body);
@@ -5666,6 +5790,24 @@ test "storeTicket: a NewSessionTicket for an entry another connection has taken 
     try std.testing.expect(entry.usable);
     try std.testing.expectEqualStrings("tkt", entry.ticket());
     try std.testing.expectEqual(@as(i64, 5_000), entry.received_ms);
+    try std.testing.expectEqual(@as(u32, 0), entry.max_early_data);
+    // One that takes early data: what the connection was goes with it.
+    var early_buf: [64]u8 = undefined;
+    const limit = [_]u8{ 0, 0, 0x40, 0 };
+    storeTicket(&c, try tlsresume.ticket.NewSessionTicket.encode(.{
+        .ticket_lifetime = 100,
+        .ticket_age_add = 7,
+        .ticket_nonce = "",
+        .ticket = "tkt2",
+        .extensions = &.{.{ .ext_type = tlsresume.ticket.early_data_extension_type, .data = &limit }},
+    }, &early_buf));
+    try std.testing.expectEqualStrings("tkt2", entry.ticket());
+    try std.testing.expectEqual(@as(u32, 0x4000), entry.max_early_data);
+    try std.testing.expectEqual(@backingInt(tls.CipherSuite.AES_256_GCM_SHA384), entry.suite13);
+    try std.testing.expectEqualStrings("h2", entry.alpn());
+    // The next one takes none: that of the one before does not stay.
+    storeTicket(&c, body);
+    try std.testing.expectEqual(@as(u32, 0), entry.max_early_data);
 }
 
 test "client Certificate echoes the request context (RFC 8446 §4.4.2)" {

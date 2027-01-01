@@ -855,6 +855,95 @@ test "STACKPROBE: no application secret residue on the dead stack after a full C
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
+// ── early data over TCP (`early.zig`) ───────────────────────────────────────
+
+var early_entries: [1]Client.ClientSession = undefined;
+var early_cache: Client.SessionCache = undefined;
+const early_text = "early octets of the probe";
+
+fn giveEarly(_: ?*anyopaque, _: Client.EarlyData.Offer) []const u8 {
+    return early_text;
+}
+
+/// `Client.initInto` with early data under the cached session's ticket, to a
+/// server that closes the connection.
+noinline fn callEarlyInit() void {
+    early_entries[0].max_early_data = 1000; // the call before used it
+    in_reader = Reader.fixed(&in_buf);
+    in_reader.end = 0; // the whole buffer, which `init` asks for, and nothing in it
+    out_writer = Writer.fixed(&out_buf);
+    init_err = null;
+    Client.initInto(&client_sink, &in_reader, &out_writer, .{
+        .host = .{ .explicit = "probe.test" },
+        .ca = .no_verification,
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &kex_entropy,
+        .realtime_now = .{ .nanoseconds = 0 },
+        .ssl_key_log = if (use_key_log) &key_log else null,
+        .session_cache = &early_cache,
+        .early_data = .{ .give = giveEarly },
+    }) catch |e| {
+        init_err = e;
+    };
+}
+
+fn earlyCase(comptime suite: tls.CipherSuite, ci: u8) !usize {
+    const Hash = if (suite == .AES_256_GCM_SHA384) Sha384 else Sha256;
+    const K = Hkdf(if (Hash == Sha256) Hmac.HmacSha256 else Hmac.HmacSha384);
+    const dl = Hash.digest_length;
+    const key_len = if (suite == .AES_128_GCM_SHA256) 16 else 32;
+    kex_entropy = derive("tls-early-entropy", ci, Client.Options.entropy_len);
+    early_cache = .init(&early_entries, null);
+    defer early_cache.deinit();
+    const psk = derive("tls-early-psk", ci, dl);
+    const e = early_cache.reserve("probe.test").?;
+    e.hash = if (Hash == Sha256) .sha256 else .sha384;
+    e.psk[0..dl].* = psk;
+    @memcpy(e.ticket_buf[0..4], "tkt!");
+    e.ticket_len = 4;
+    e.ticket_lifetime_s = 3600;
+    e.usable = true;
+    _ = e.setEarly(@backingInt(suite), 1000, "");
+
+    // Reach: the client logs the secret derived here, and the data went out.
+    log_writer = Writer.fixed(&log_buf);
+    key_log = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &log_writer };
+    use_key_log = true;
+    callEarlyInit();
+    use_key_log = false;
+    try std.testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), init_err);
+    try std.testing.expectEqual(@as(u32, 0), e.max_early_data);
+    const sent = out_writer.buffered();
+    const hello = sent[tls.record_header_len..][0..std.mem.readInt(u16, sent[3..5], .big)];
+    var hash: [dl]u8 = undefined;
+    Hash.hash(hello, &hash, .{});
+    const secret = K.extract(&[1]u8{0}, &psk);
+    const c_ts = tls.hkdfExpandLabel(K, secret, "c e traffic", &hash, dl);
+    try std.testing.expect(std.mem.find(u8, log_writer.buffered(), &hex(dl, &c_ts)) != null);
+
+    var n: Needles = .{};
+    n.addBoth("psk", &psk);
+    n.addBoth("early secret", &secret);
+    n.addBoth("c e ts", &c_ts);
+    n.addBoth("c e key", &tls.hkdfExpandLabel(K, c_ts, "key", "", key_len));
+    const binder_key = tls.hkdfExpandLabel(K, secret, "res binder", &tls.emptyHash(Hash), dl);
+    n.addBoth("binder key", &binder_key);
+    addPads(&n, "hmac pad", &secret);
+    addPads(&n, "hmac pad", &c_ts);
+    addPads(&n, "hmac pad", &binder_key);
+    n.sort();
+    leak_src = secret[0..LEAK].*;
+    return runProbe("Client.init early data / " ++ @tagName(suite), callEarlyInit, &n);
+}
+
+test "STACKPROBE: no PSK or early traffic secret on the dead stack after Client.init with early data" {
+    try skipUnlessOptimized();
+    var bad: usize = 0;
+    inline for (.{ .AES_128_GCM_SHA256, .AES_256_GCM_SHA384, .CHACHA20_POLY1305_SHA256 }, 64..) |s, ci| bad += try earlyCase(s, ci);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
 // ── QUIC (`quic.zig`) ───────────────────────────────────────────────────────
 //
 // Each entry point that handles a secret, called on a saved state of a real
