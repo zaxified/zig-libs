@@ -6,7 +6,7 @@
 
 **Scope:** mvp — grpc-go / gRPC C-core (surveyed 2026-09-30)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-31 (413/444, 31 eq) · src 505a75ddb0dd9b83
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (429/460, 31 eq) · src 34047b91ce3b446a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GRPC_FUZZ) · ct n/a — RPC framing (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; 5 MED fixed: `Timeout.fromNanos` overflow, `statusToError(.ok)` / `ServerCall.fail(.ok)`, identity in `compression.*`, `frame.encodeInto` / `encodeAlloc`, short buffers in `statusDecodeMessage` / `statusEncodeMessage`; 2 LOW noted)
 
@@ -536,6 +536,11 @@ Each item is refused with its reason here; the ones that are open work are also 
 4 GiB of trailing metadata from the application's own handler, held in memory.
 
 **Source re-pin 2026-12-23 (no run, `b7fcf9dbc57193f9` → `d60a7f08bb4febfe`):** comments only; no mutated line changed behaviour.
+
+**Delta mutation 2027-01-01 (16 mutants):** the server's own clocks and counts for a request (`max_call_ns` in
+`serve`, `Call.setReceiveDeadline`, the count and the receive deadline in `Call.receive`, the deadline the unary and
+server-streaming methods set); ReleaseSafe, schemata: 16 killed by the suite as written, 0 open. Run at `ffae92e53`;
+the source changed in comments only after it.
 
 **Delta mutation 2026-12-31 (16 mutants):** `Call.clientGone` and its watch, and the health `Watch` that ends when
 its client has gone; ReleaseSafe, schemata: 15 killed (3 of them by hanging), 1 unobservable, 0 open. Eight survived
