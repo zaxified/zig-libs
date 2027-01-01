@@ -954,7 +954,15 @@ Hardened for direct internet exposure (no reverse proxy required):
   (default 4 h, armed once at connection start): `request_timeout_ms` is deliberately h1-only, so
   before this a connection kept "productive" by the protocol layer's own accounting — one stream
   fed an occasional single byte, which resets every no-progress and per-stall budget in its path —
-  ran unbounded (A1 http F7).
+  ran unbounded (A1 http F7). The cap is armed for every HTTP/2 connection, over TLS too, and since 2027-01-01 a
+  write ends at it as a read does (`TimeoutWriter.conn_deadline_ns`): before, a client that took an endless response
+  a little at a time, each piece inside `write_timeout_ms`, outlived it. A request head has a clock of its own,
+  `Limits.head_timeout` (60 s, 2027-01-01): from the first octet of a header block, the preface included, to the
+  frame that ends it, counted only while the connection's reads wait, so a handler that runs meanwhile is not the
+  client's time. A block that is late ends the connection with GOAWAY(ENHANCE_YOUR_CALM) and `on_error` hears
+  `error.HeadTimeout`. Without it a head sent an octet at a time inside `read_timeout_ms` held the connection and
+  the header storage it had filled until the cap. Go's `net/http` (1.26, source read, not run) has `ReadHeaderTimeout`
+  for HTTP/1.1 only: its HTTP/2 server starts a stream's `ReadTimeout` once the head is whole.
 - **Credentials in memory and timing:** request bytes, raw h2 header blocks, decoded HPACK storage, dynamic-table
   entries and the proxy credentials are zeroed before every free (`zeroize`), so they do not survive a `free` in
   ReleaseFast; the h1 request head, request-body scratch and trailer buffer are wiped on every exit before a
@@ -1647,13 +1655,18 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   runs the handler, nothing reads the wire meanwhile, and `start` returns `Unsupported`: a handler that waits for
   an event of its own holds the connection for as long as that event does not come. A reset of the stream cannot be
   seen there, but a closed connection can (the socket's `POLLRDHUP`, as on HTTP/1.1). Size: S.
-- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): HTTP/2 has no
-  deadline for a request head, only the connection's lifetime cap; a peer that reads a trickle outlives that cap,
-  which is armed for reads only; with `h2_dispatcher`, `max_streams_per_connection` is not enforced while any
+- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): with
+  `h2_dispatcher`, `max_streams_per_connection` is not enforced while any
   handler runs (`h2_server.zig`, the check before a new stream); `ProxyHandler` walks the headers once per name
-  listed in `Connection`; an upgraded connection (WebSocket) has no time bound of any kind after the 101 unless the
-  handler sets one; flood kills and refused streams are not reported through `on_error`; there is one `on_connect`
-  slot and no hook between the PROXY header and the TLS handshake.
+  listed in `Connection`; flood kills and refused streams are not reported through `on_error`; there is one
+  `on_connect` slot and no hook between the PROXY header and the TLS handshake. Closed 2027-01-01: the deadline of
+  an HTTP/2 request head (`Limits.head_timeout`), the lifetime cap on writes, and the clocks of an upgraded
+  connection (`Upgraded.setReadTimeout`, `setReadDeadline`; `websocket.accept` sets them, a handler of its own
+  still has to).
+- **A response over HTTP/2 has no deadline of its own** (2027-01-01). HTTP/1.1 ends a response at
+  `request_timeout_ms`; over HTTP/2 a response that its client takes slowly, each write inside `write_timeout_ms`,
+  lasts until the connection's lifetime cap. A bound for one stream's response belongs beside `body_timeout`, as
+  a rate or a time for the octets a client takes. Size: S.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

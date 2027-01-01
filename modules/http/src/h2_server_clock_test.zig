@@ -1149,3 +1149,132 @@ test "priorities: a response without room asks again when the client says someth
     }
     try testing.expect(waits.starved.load(.monotonic) -% before <= 2 * questions);
 }
+
+test "head_timeout: a header block that comes an octet at a time ends the connection, and only the time reads waited for that block counts" {
+    const T = struct {
+        const Case = enum {
+            /// The first frame of a head, a part at a time, for the whole limit.
+            trickled,
+            /// HEADERS without END_HEADERS is whole; CONTINUATION never is.
+            continuation,
+            /// One second less than the limit, twice: the second head begins
+            /// in the batch that ends the first.
+            in_time,
+            /// No limit: ten times as long.
+            off,
+        };
+        var case: Case = .trickled;
+        /// What the client holds back: the head of stream 3, then that of 5.
+        var held: std.ArrayList(u8) = .empty;
+        var first_len: usize = 0;
+        var at: usize = 0;
+        var timeouts: usize = 0;
+        var other_errors: usize = 0;
+
+        fn onError(_: ?*anyopaque, kind: Server.ErrorKind, err: ?anyerror, _: u16, _: ?std.Io.net.IpAddress) void {
+            if (kind == .timed_out and err != null and err.? == error.HeadTimeout) timeouts += 1 else other_errors += 1;
+        }
+
+        fn head(p: *Play, path: []const u8) !void {
+            _ = try p.conn.startStream(&held, &.{
+                .{ .name = ":method", .value = "GET" },
+                .{ .name = ":scheme", .value = "http" },
+                .{ .name = ":path", .value = path },
+                .{ .name = ":authority", .value = "t" },
+            }, true);
+        }
+
+        /// The next `n` octets of what is held back.
+        fn give(p: *Play, n: usize) !void {
+            try p.wire.appendSlice(gpa, held.items[at..][0..n]);
+            at += n;
+        }
+
+        fn script(p: *Play) !void {
+            const times: i96 = if (case == .off) 10 else 1;
+            switch (p.step) {
+                0 => _ = try p.open("GET", "/first", true),
+                // A long time with no header block open, and the block begins at
+                // the end of a read that waited as long: neither is its time.
+                1 => Play.pass(100 * second),
+                2 => {
+                    try testing.expectEqual(@as(u16, 200), p.on(1).status);
+                    try head(p, "/a/path/long/enough/to/come/in/parts");
+                    first_len = held.items.len;
+                    try testing.expect(first_len > 9 + 8);
+                    if (case == .continuation) {
+                        // The same block as HEADERS with one octet of it and
+                        // CONTINUATION with the rest.
+                        const block = try gpa.dupe(u8, held.items[9..]);
+                        defer gpa.free(block);
+                        held.clearRetainingCapacity();
+                        try held.appendSlice(gpa, &.{ 0, 0, 1, 0x1, 0x1, 0, 0, 0, 3, block[0] });
+                        const rest: u24 = @intCast(block.len - 1);
+                        try held.appendSlice(gpa, &.{ @intCast(rest >> 16), @intCast((rest >> 8) & 0xff), @intCast(rest & 0xff), 0x9, 0x4, 0, 0, 0, 3 });
+                        try held.appendSlice(gpa, block[1..]);
+                        first_len = held.items.len;
+                    }
+                    try head(p, "/second");
+                    Play.pass(100 * second);
+                    try give(p, 10);
+                },
+                3 => {
+                    Play.pass(times * 30 * second);
+                    try give(p, 1);
+                },
+                4 => {
+                    Play.pass(times * 29 * second);
+                    try give(p, 1);
+                },
+                5 => switch (case) {
+                    // The sixtieth second.
+                    .trickled, .continuation => {
+                        try testing.expectEqual(null, p.goaway);
+                        Play.pass(second);
+                        try give(p, 1);
+                    },
+                    // The rest of the first head and the beginning of the second, at once.
+                    .in_time, .off => try give(p, first_len - at + 10),
+                },
+                6 => {
+                    // Nothing is read after the GOAWAY.
+                    try testing.expect(case == .in_time or case == .off);
+                    Play.pass(times * 59 * second);
+                    try give(p, 1);
+                },
+                7 => {
+                    try testing.expectEqual(null, p.goaway);
+                    try testing.expectEqual(@as(u16, 200), p.on(3).status);
+                    try give(p, held.items.len - at);
+                },
+                else => {
+                    try testing.expectEqual(@as(u16, 200), p.on(5).status);
+                    p.done = true;
+                },
+            }
+        }
+    };
+    defer T.held.deinit(gpa);
+    for ([_]T.Case{ .trickled, .continuation, .in_time, .off }) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        T.case = case;
+        T.held.clearRetainingCapacity();
+        T.at = 0;
+        T.timeouts = 0;
+        T.other_errors = 0;
+        var p: Play = undefined;
+        try p.run(.{ .handler = site, .on_error = T.onError, .limits = .{
+            .head_timeout = if (case == .off) 0 else 60 * second,
+        } }, 1, T.script);
+        const late = case == .trickled or case == .continuation;
+        try testing.expectEqual(@as(?h2.ErrorCode, if (late) .enhance_your_calm else null), p.goaway);
+        try testing.expectEqual(@as(usize, @intFromBool(late)), T.timeouts);
+        try testing.expectEqual(@as(usize, 0), T.other_errors);
+        // The head that was never whole reached no handler.
+        if (late) try testing.expectEqual(@as(u16, 0), p.on(3).status);
+    }
+}
+
+test "head_timeout: the default is a minute" {
+    try testing.expectEqual(@as(u64, 60 * second), (h2_server.Limits{}).head_timeout);
+}

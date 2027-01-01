@@ -711,7 +711,11 @@ pub const Options = struct {
     /// `Request.setWriteDeadline`. `write_timeout_ms` still bounds each
     /// stalled write. HTTP/1.1 only. 0 = no deadline.
     response_timeout_ms: u32 = 0,
-    /// Absolute lifetime cap for an `enable_h2c` connection; 0 = no cap.
+    /// Absolute lifetime cap for an HTTP/2 connection, over TLS as well as
+    /// `enable_h2c` (the name is older than HTTP/2 over TLS here); 0 = no
+    /// cap. It ends reads and writes alike: a client that takes a response a
+    /// little at a time holds the connection's task in a write, where the
+    /// cap was not looked at before 2027-01-01.
     /// `request_timeout_ms` is deliberately h1-only (its doc says so) — a
     /// multiplexed h2 connection has no single "request" to time, and
     /// re-arming it per-stream would let one that never fully idles run
@@ -2070,6 +2074,10 @@ fn connMain(s: *Server, stream: net.Stream) void {
             served = true;
             tr.endAccept();
             tr.armConnection(o.max_h2c_connection_ms);
+            // The cap holds for what the connection writes as well: while its
+            // task stands in a write nothing reads, and nothing looks at the
+            // reader's deadline.
+            tw.conn_deadline_ns = tr.conn_deadline_ns;
             // h2 has no per-request deadlines: the control carries only the
             // drain state there.
             control.tr = null;
@@ -2770,6 +2778,12 @@ const TimeoutWriter = struct {
     /// Absolute response deadline (`Options.response_timeout_ms`, or a
     /// handler's `Request.setWriteDeadline`); 0 = none.
     response_deadline_ns: u64 = 0,
+    /// The write side of `TimeoutReader.conn_deadline_ns`, an HTTP/2
+    /// connection's lifetime cap; 0 = none. A connection whose task stands in
+    /// a write is not read, so the reader's copy alone never ended a client
+    /// that takes a response a little at a time: each of its takes renews
+    /// the stall timeout.
+    conn_deadline_ns: u64 = 0,
     writer: Writer,
     timed_out: bool = false,
     canceled: bool = false,
@@ -2811,15 +2825,22 @@ const TimeoutWriter = struct {
                 t.timed_out = true;
                 return error.WriteFailed;
             }
-            const watch: ?*Watch = if (t.timeout_ms != 0 or t.response_deadline_ns != 0) t.watch else null;
+            // The earlier of the two absolute deadlines, or 0. (One connection
+            // has one of them at most: HTTP/1.1 the response's, HTTP/2 the
+            // connection's.)
+            const deadline_ns = if (t.response_deadline_ns != 0 and t.conn_deadline_ns != 0)
+                @min(t.response_deadline_ns, t.conn_deadline_ns)
+            else
+                t.response_deadline_ns | t.conn_deadline_ns;
+            const watch: ?*Watch = if (t.timeout_ms != 0 or deadline_ns != 0) t.watch else null;
             if (watch) |w| {
                 const now = nowNs(t.io);
-                if (t.response_deadline_ns != 0 and now >= t.response_deadline_ns) {
+                if (deadline_ns != 0 and now >= deadline_ns) {
                     t.timed_out = true;
                     return error.WriteFailed;
                 }
                 var until: u64 = if (t.timeout_ms != 0) now + @as(u64, t.timeout_ms) * std.time.ns_per_ms else std.math.maxInt(u64);
-                if (t.response_deadline_ns != 0) until = @min(until, t.response_deadline_ns);
+                if (deadline_ns != 0) until = @min(until, deadline_ns);
                 w.write_deadline_ns.store(until, .release);
             }
             defer if (watch) |w| w.write_deadline_ns.store(0, .release);

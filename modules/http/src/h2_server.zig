@@ -551,6 +551,21 @@ pub const Limits = struct {
     /// empty DATA/unknown) before GOAWAY(ENHANCE_YOUR_CALM); any new
     /// request stream or productive DATA resets it.
     max_unproductive_frames: u32 = 1024,
+    /// How long the connection may wait for the rest of a header block, from
+    /// its first octet to END_HEADERS: a request's head, its trailers, and the
+    /// client's preface before them. While one is open nothing else can come
+    /// on the connection (§4.3), so a client that sends it an octet at a time
+    /// holds every stream with it, and each octet renews the read timeout of
+    /// the transport: before this only the connection's lifetime cap ended
+    /// that. Then the connection ends with GOAWAY(ENHANCE_YOUR_CALM), and
+    /// `on_error` hears `error.HeadTimeout`. The counterpart of
+    /// `Server.Options.read_header_timeout_ms` and `request_timeout_ms`, which
+    /// are HTTP/1.1's.
+    ///
+    /// As `body_timeout`'s, the clock runs only while the connection is being
+    /// read, and is looked at when the connection brings something. 0: for
+    /// ever. In nanoseconds.
+    head_timeout: u64 = 60 * std.time.ns_per_s,
     /// How long a request whose body the server collects may bring no octet of
     /// it and not its end, waiting trailers included. Then its stream is reset
     /// (CANCEL), and the connection goes on. The clock of `http3`'s
@@ -836,6 +851,13 @@ const Session = struct {
     collecting: u32 = 0,
     /// The connection's task is in a read, or about to be.
     reading: bool = false,
+    /// `Limits.head_timeout`: since when the read in progress waits for the
+    /// rest of a header block, how long reads have waited for the one that is
+    /// open, and `h2.Connection.blocks` when that one began (another number:
+    /// another block).
+    head_runs: ?u64 = null,
+    head_waited: u64 = 0,
+    head_mark: u32 = 0,
     /// Request streams in flight, in arrival order (served in that order).
     ///
     /// A job STAYS here while its handler runs — the streaming surfaces need
@@ -1433,6 +1455,14 @@ const Session = struct {
             _ = s.offerConn();
             s.flushWire() catch return error.Closed;
             if (res) |_| {
+                // Every stream stands while a header block is open (§4.3),
+                // so one that takes too long ends the connection, not a stream.
+                if (s.headIsLate()) {
+                    if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, .timed_out, error.HeadTimeout, 0, s.opts.peer);
+                    s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
+                    s.flushWire() catch {};
+                    return error.Closed;
+                }
                 return;
             } else |_| {
                 if (s.conn.recoverStreamError()) |v| {
@@ -1914,6 +1944,11 @@ const Session = struct {
             if (now == null) now = s.awake();
             job.runs = now;
         }
+        // (After a read that failed it runs already, as a body's.)
+        if (s.head_runs == null and s.opts.limits.head_timeout != 0 and s.conn.blockBegun()) {
+            if (now == null) now = s.awake();
+            s.head_runs = now;
+        }
     }
 
     fn stopClocks(s: *Session) void {
@@ -1925,6 +1960,24 @@ const Session = struct {
             job.waited +|= now.? -| from;
             job.runs = null;
         }
+        if (s.head_runs) |from| {
+            if (now == null) now = s.awake();
+            s.head_waited +|= now.? -| from;
+            s.head_runs = null;
+        }
+    }
+
+    /// Whether reads have waited `Limits.head_timeout` for the end of the header
+    /// block that is open. One that ended, or none, starts the count again.
+    /// **Caller holds the lock.**
+    fn headIsLate(s: *Session) bool {
+        if (s.head_mark != s.conn.blocks or !s.conn.blockBegun()) {
+            s.head_mark = s.conn.blocks;
+            s.head_waited = 0;
+            return false;
+        }
+        const limit = s.opts.limits.head_timeout;
+        return limit != 0 and s.head_waited >= limit;
     }
 
     /// Whether this body's window is over and too little of it came
@@ -5513,6 +5566,63 @@ test "h2c integration: without a dispatcher the write timeout ends a flush to a 
     _ = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/endless"), true);
     try peer.sendWire(&sw.interface);
     try awaitFlag(io, &Pieces.failed);
+}
+
+test "h2c integration: the connection's lifetime cap ends a response that its client takes a little at a time" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Pieces.failed.store(false, .release);
+    // No dispatcher: the handler's write is the connection's own task, so
+    // nothing reads while it stands, and the cap of the reads is never looked
+    // at. The stall timeout is far away, and renewed by every take below.
+    var server = Server.init(io, gpa, .{
+        .handler = Pieces.handler,
+        .enable_h2c = true,
+        .write_timeout_ms = 20_000,
+        .read_timeout_ms = 20_000,
+        .request_timeout_ms = 0,
+        .idle_timeout_ms = 0,
+        .max_h2c_connection_ms = 300,
+    });
+    defer server.deinit();
+    try bindOrSkip(&server);
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [64 * 1024]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = std.math.maxInt(i31) });
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    try peer.conn.sendWindowUpdate(&peer.wire, 0, std.math.maxInt(i31) - 65_535);
+    _ = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/endless"), true);
+    // Taken before the connection says anything: the cap began later.
+    const from = nowNs(io);
+    try peer.sendWire(&sw.interface);
+    // 64 KiB every 20 ms: the server's write goes on all the time, far slower
+    // than it would like.
+    var sink_buf: [64 * 1024]u8 = undefined;
+    var rounds: usize = 0;
+    while (!Pieces.failed.load(.acquire)) : (rounds += 1) {
+        if (rounds > 500) return error.NeverEnded; // 10 s
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        _ = sr.interface.stream(&sink, .limited(sink_buf.len)) catch break;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    try awaitFlag(io, &Pieces.failed);
+    const after_ms = @divTrunc(nowNs(io) - from, std.time.ns_per_ms);
+    try testing.expect(after_ms >= 250);
 }
 
 /// A handler whose response a task writes while it does something else itself

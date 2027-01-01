@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **BEHAVIOURAL, SECURITY:** an HTTP/2 request head has a deadline, `h2_server.Limits.head_timeout`
+  (`Server.Options.h2_limits`), 60 s by default. It runs from the first octet of a header block (HEADERS with its
+  CONTINUATION frames, trailers too, and the connection preface) to the frame that ends the block, and counts only
+  the time the connection's reads waited, so a handler that runs meanwhile costs the client nothing. A block that
+  is not whole by then ends the connection: GOAWAY(ENHANCE_YOUR_CALM), and `Options.on_error` hears `.timed_out`
+  with `error.HeadTimeout`. Before, a client that sent a head an octet at a time inside `read_timeout_ms` held its
+  connection, and the header storage it had filled, until the lifetime cap (4 h): HTTP/1.1 has had
+  `request_timeout_ms` for this all along. 0 is the old behaviour. Over TLS and cleartext alike, with and without
+  `h2_dispatcher`.
+- **2027-01-01** — **BEHAVIOURAL, SECURITY:** the lifetime cap of an HTTP/2 connection (`max_h2c_connection_ms`, 4 h)
+  ends writes too. It was looked at only when the connection read: a client that took a long response a little at
+  a time, each piece inside `write_timeout_ms`, kept the connection past the cap for as long as the response
+  lasted (an endless one, for ever). A write that begins or stands at the cap now fails as a write timeout does and
+  the socket is shut down. The option's documentation said it bounds a cleartext connection; it is armed for every
+  HTTP/2 connection, over TLS too, and says so now.
 - **2027-01-01** — **NEW API:** `Server.Upgraded.setReadTimeout(ms)` and `setReadDeadline(ms)`, the read side of
   `setWriteTimeout`. An upgraded connection begins with no clock at all; the first makes a read fail when the client
   sent nothing for `ms` (every octet renews it: the idle bound of the new protocol), the second makes every read
