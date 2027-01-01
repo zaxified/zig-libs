@@ -4959,6 +4959,8 @@ const Replay = struct {
     srv2_len: usize = 0,
     cli3: [16384]u8 = undefined,
     cli3_len: usize = 0,
+    /// What the client asks for; null = its defaults.
+    client_host_keys: ?[]const []const u8 = null,
 
     fn server(self: *Replay, input: []const u8, out: *std.Io.Writer, sig_algs: ?[]const []const u8) transport.TransportError!void {
         var r: std.Io.Reader = .fixed(input);
@@ -4975,6 +4977,7 @@ const Replay = struct {
         var t = transport.Transport.init(&r, out);
         defer t.deinit();
         t.entropy = .{ .io = fillEntropyIo(&self.vt_c, 0x44) };
+        if (self.client_host_keys) |names| t.algorithms.host_keys = names;
         try t.clientHandshake(std.testing.allocator, accept_any_host_key);
         if (service) |s| {
             var pbuf: [8192]u8 = undefined;
@@ -5123,7 +5126,8 @@ test "in-memory handshake: the client's KEXINIT must be one; a wrong first-KEX g
     var kbuf: [4096]u8 = undefined;
     var edited: [16384]u8 = undefined;
     {
-        var rp: Replay = .{};
+        // The client names the server's one key first, so its guess can be right.
+        var rp: Replay = .{ .client_host_keys = &.{ "ssh-ed25519", "ecdsa-sha2-nistp384" } };
         try rp.init();
         const cli3 = rp.cli3[0..rp.cli3_len];
         const ki = try packetPayload(cli3, 0, &kbuf);
@@ -5139,9 +5143,9 @@ test "in-memory handshake: the client's KEXINIT must be one; a wrong first-KEX g
         try t.expectError(error.EndOfStream, rp.server(try replacePacket(cli3, 0, ki, &edited), &sink, null));
     }
     {
-        // An ecdsa host key: the client's first host-key algorithm
-        // (ssh-ed25519) is not it, so a guess is wrong and the packet after
-        // KEXINIT is discarded (RFC 4253 §7).
+        // An ecdsa host key of P-256: the client's first host-key algorithm (a
+        // hybrid) is not it, so a guess is wrong and the packet after KEXINIT
+        // is discarded (RFC 4253 §7).
         var rp: Replay = .{ .key_text = fixture_ecdsa_p256_key };
         try rp.init();
         const cli3 = rp.cli3[0..rp.cli3_len];

@@ -83,7 +83,7 @@ pub fn main() !void {
     );
 
     // ── RFC 8308 SSH_MSG_EXT_INFO: server-sig-algs round trip ──────────────
-    const server_offered = [_][]const u8{ "rsa-sha2-512", "ssh-ed25519" };
+    const server_offered = [_][]const u8{ "rsa-sha2-512", "ssh-ed25519", "ecdsa-sha2-nistp384" };
     var ext_payload_buf: [256]u8 = undefined;
     var ew: std.Io.Writer = .fixed(&ext_payload_buf);
     try transport.encodeServerSigAlgs(&ew, &server_offered);
@@ -104,14 +104,14 @@ pub fn main() !void {
 
     // Our preference order differs from the server's advertised order —
     // `pick` must honor OUR order, the caller's, not the peer's.
-    const our_preference = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256" };
+    const our_preference = [_][]const u8{ "ecdsa-sha2-nistp384", "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256" };
     const picked = parsed.pick(&our_preference) orelse return error.NoAcceptableAlgorithm;
     std.debug.print("negotiated publickey algorithm: {s}\n", .{picked});
-    if (!std.mem.eql(u8, picked, "ssh-ed25519")) return error.UnexpectedPick;
+    if (!std.mem.eql(u8, picked, "ecdsa-sha2-nistp384")) return error.UnexpectedPick;
 
     // A candidate list the server accepts none of must come back null, not
     // silently pick something.
-    const unsupported = [_][]const u8{"ecdsa-sha2-nistp384"};
+    const unsupported = [_][]const u8{"ecdsa-sha2-nistp521"};
     if (parsed.pick(&unsupported) != null) return error.PickShouldHaveFailed;
 
     // ── error handling by name: a truncated EXT_INFO must not panic ────────

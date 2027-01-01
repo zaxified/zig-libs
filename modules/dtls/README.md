@@ -394,7 +394,7 @@ layer — all usable standalone.
 
 ## Post-quantum: the X25519MLKEM768 hybrid, wired in both roles
 
-`.cert_dhe` speaks three groups: X25519, secp256r1, and the post-quantum
+A `.cert_dhe` client speaks four groups: secp384r1, X25519, secp256r1, and the post-quantum
 hybrid `X25519MLKEM768` (`0x11ec`, draft-ietf-tls-ecdhe-mlkem — the group
 TLS deployments ship). The **server** side needs no configuration: a client
 that offers the 1216-byte hybrid share gets the 1120-byte ciphertext-form

@@ -72,6 +72,7 @@ const net = std.Io.net;
 
 const x25519_group: u16 = @backingInt(dtls.messages.NamedGroup.x25519);
 const secp256r1_group: u16 = @backingInt(dtls.messages.NamedGroup.secp256r1);
+const secp384r1_group: u16 = @backingInt(dtls.messages.NamedGroup.secp384r1);
 const x25519_mlkem768_group: u16 = @backingInt(dtls.messages.NamedGroup.x25519_ml_kem768);
 
 /// Test fixtures — duplicated verbatim in `wolfssl_peer.c`. Test material
@@ -356,6 +357,18 @@ const cases = [_]Case{
         .app_send = "hello from zig-libs, certificate mode",
         .app_expect = "hello from zig-libs, certificate mode",
         .why = "GROUP-CHANGE retry with no cookie: we must generate a FRESH secp256r1 share and run the handshake on P-256, which nothing in this repo can check against itself",
+    },
+    .{
+        .name = "cert-client-hrr-p384",
+        .flow = .client,
+        .peer_mode = "server-cert-p384",
+        .seed = 0x3d,
+        .cert_mode = true,
+        .expect_hrr = true,
+        .expect_group = secp384r1_group,
+        .app_send = "hello from zig-libs, certificate mode",
+        .app_expect = "hello from zig-libs, certificate mode",
+        .why = "the same retry onto P-384, which the client offers first among the classical curves but sends no share for: a server of 384 bits only is reached through this exchange and no other",
     },
     .{
         .name = "cert-client-hrr-p256-cookie",

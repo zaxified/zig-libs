@@ -115,12 +115,16 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   `ciphers`, `macs`, most-preferred first) sits on `Transport.algorithms` (client: set before
   `clientHandshake`) and `ServerConfig.algorithms` (server); every exchange of the connection,
   re-exchanges included, offers and negotiates from it. Defaults are `kex_algorithms`
-  (mlkem768x25519-sha256, curve25519-sha256 + `@libssh.org`, ecdh-sha2-nistp256/384/521,
-  diffie-hellman-group-exchange-sha256, diffie-hellman-group14-sha256/group16-sha512), `server_host_key_algorithms` (ssh-ed25519, ssh-mldsa44-ed25519, ssh-mldsa87-p384,
-  ecdsa-sha2-nistp384/256/521, rsa-sha2-512/256 — OpenBSD `myproposal.h` 1.84's plain-key order of
-  2026-12-03, openbsd/src 1bccee5e7a, with ssh-mldsa87-p384 put after the other hybrid. OpenSSH has since moved both
-  hybrids to the front, portable be00e0e67; kept as it was on purpose: a client that pins a server's ed25519 key
-  would negotiate a key it has never seen. `knownhosts.preferKnown` is the way to ask for a pinned type first), `encryption_algorithms` (chacha20-poly1305@openssh.com, aes256-ctr,
+  (mlkem768x25519-sha256, ecdh-sha2-nistp384/521, curve25519-sha256 + `@libssh.org`, ecdh-sha2-nistp256,
+  diffie-hellman-group-exchange-sha256, diffie-hellman-group14-sha256/group16-sha512), `server_host_key_algorithms` (ssh-mldsa44-ed25519, ssh-mldsa87-p384,
+  ecdsa-sha2-nistp384/521, ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-512/256). Both are OpenSSH 10.7's order
+  (`myproposal.h` 1.89, 2026-12-10) of the names this module has, but for the two MODP groups at the end, which OpenSSH has the other way
+  round: since 2027-01-01 the 256-bit curves come last among the curves, because NIST's transition schedule of 2026-12-30
+  deprecates them (new keys and signatures disallowed after 2027; a hybrid with ML-KEM stays allowed). Nothing left the lists. *Which of its keys a server
+  shows* follows the client's order, so a client that has the Ed25519 key of a server on file would be shown another one and refuse it:
+  the handshake therefore asks the host-key policy which types it has a key for (`HostKeyVerifier.knownFn`; `KnownHosts`, `FixedHostKey` and
+  `CertChecker` answer) and offers those first, as OpenSSH's `order_hostkeyalgs` does. It asks once, and every re-exchange
+  offers the same order. A policy without `knownFn` gets the default order), `encryption_algorithms` (chacha20-poly1305@openssh.com, aes256-ctr,
   aes256-gcm@openssh.com, aes128-gcm@openssh.com, aes128-ctr, aes192-ctr), `mac_algorithms`
   (hmac-sha2-256-etm@openssh.com, hmac-sha2-512-etm@openssh.com, hmac-sha2-256, hmac-sha2-512 —
   Go's order); the ceiling is
@@ -967,18 +971,9 @@ for the message.
 
 ## Backlog / deferred
 
-- **NEXT: default order off the 256-bit curves** (owner 2027-01-01; the US agencies' statement and NIST's schedule of 2026-12-30:
-  P-256 and Ed25519 deprecated, no new keys or signatures after 2027; OpenSSH 10.7 of 2026-12-28 changed its defaults).
-  Only the order moves, nothing leaves the lists.
-  (a) `transport.kex_algorithms`: `mlkem768x25519-sha256` stays first, then `ecdh-sha2-nistp384` and `-nistp521` before
-  `curve25519-sha256` and `ecdh-sha2-nistp256`.
-  (b) `transport.server_host_key_algorithms`: both ML-DSA hybrids first, then P-384; the place of Ed25519 as in OpenSSH 10.7's
-  `myproposal.h` (read it, do not take it from articles). This replaces the decision to keep Ed25519 first, whose reason
-  still stands: a client that pins an Ed25519 key would negotiate a key it has never seen. So the client has to ask for the
-  types on file first. `knownhosts.preferKnown` does that, but on 2027-01-01 only tests call it: make the ordinary
-  known-hosts path use it, or the change breaks existing users.
-  (c) Examples and README generate P-384 or hybrid keys, not Ed25519.
-  (d) Note for later: OpenSSH's next release turns off ECDH below 384 bits in the server and finite-field DH in the client.
+- **OpenSSH's next release** turns off ECDH below 384 bits in the server and finite-field DH in the client (its notes of 2026-12-28). Here
+  nothing is turned off: no algorithm is taken from a consumer, only defaults move (2026-12-04). To look at when it is out: whether the
+  256-bit curves and the MODP groups should then stay in the default offer.
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

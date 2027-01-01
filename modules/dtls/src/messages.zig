@@ -88,6 +88,7 @@ pub const ExtensionType = enum(u16) {
 /// is exactly what makes a server answer with a HelloRetryRequest naming it.
 pub const NamedGroup = enum(u16) {
     secp256r1 = 0x0017,
+    secp384r1 = 0x0018,
     x25519 = 0x001d,
     x25519_ml_kem768 = 0x11ec,
     _,
@@ -2225,7 +2226,7 @@ test "corpus: every message seed reaches its decoder, and the counts are pinned"
         var it = CipherSuiteIter{ .raw = dec.cipher_suites_raw };
         while (it.next()) |_| r.walked += 1;
     }
-    try expectReach(r, .{ .entries = 30, .accepted = 25, .walked = 185, .mutated = 3 });
+    try expectReach(r, .{ .entries = 31, .accepted = 26, .walked = 190, .mutated = 3 });
     try testing.expectEqual(@as(usize, 0), ch.dropped);
 
     // ── ServerHello: extensions parsed.
@@ -2243,7 +2244,7 @@ test "corpus: every message seed reaches its decoder, and the counts are pinned"
         r.accepted += 1;
         r.walked += dec.extensions.len;
     }
-    try expectReach(r, .{ .entries = 40, .accepted = 37, .walked = 75, .mutated = 3 });
+    try expectReach(r, .{ .entries = 42, .accepted = 39, .walked = 79, .mutated = 3 });
     try testing.expectEqual(@as(usize, 0), sh.dropped);
 
     // ── Certificate: DER octets handed back as `cert_data`. 1161 is three
@@ -2280,7 +2281,7 @@ test "corpus: every message seed reaches its decoder, and the counts are pinned"
         r.accepted += 1;
         r.walked += got.len;
     }
-    try expectReach(r, .{ .entries = 54, .accepted = 50, .walked = 214 });
+    try expectReach(r, .{ .entries = 57, .accepted = 53, .walked = 222 });
     try testing.expectEqual(@as(usize, 0), ext.dropped);
 
     // ── cookie: cookie octets returned.
@@ -2349,7 +2350,7 @@ test "corpus: every message seed reaches its decoder, and the counts are pinned"
         r.accepted += 1;
         r.walked += got.len;
     }
-    try expectReach(r, .{ .entries = 10, .accepted = 7, .walked = 45 });
+    try expectReach(r, .{ .entries = 10, .accepted = 7, .walked = 46 });
     try testing.expectEqual(@as(usize, 0), u16l.dropped);
 
     // ── key_share, ClientHello form: `key_exchange` octets aliased. 3809 is
@@ -2368,7 +2369,7 @@ test "corpus: every message seed reaches its decoder, and the counts are pinned"
         r.accepted += 1;
         for (got) |e| r.walked += e.key_exchange.len;
     }
-    try expectReach(r, .{ .entries = 11, .accepted = 9, .walked = 3809 });
+    try expectReach(r, .{ .entries = 12, .accepted = 10, .walked = 3906 });
     try testing.expectEqual(@as(usize, 0), ksc.dropped);
 
     // ── key_share, ServerHello form: same, and the two-octet
@@ -2385,7 +2386,7 @@ test "corpus: every message seed reaches its decoder, and the counts are pinned"
         r.accepted += 1;
         r.walked += got.key_exchange.len;
     }
-    try expectReach(r, .{ .entries = 19, .accepted = 14, .walked = 3778 });
+    try expectReach(r, .{ .entries = 21, .accepted = 15, .walked = 3875 });
     try testing.expectEqual(@as(usize, 0), kss.dropped);
 
     // ── CertificateVerify: signature octets. 135 = the 71-octet ECDSA P-256

@@ -125,10 +125,10 @@ const ssh = @import("ssh");
 // `@revoked`); `knownhosts.FixedHostKey` pins one key; or write your own
 // `{ ctx, verifyFn }` (`HostKeyInfo.key_blob` does NOT outlive the call).
 var policy: ssh.knownhosts.KnownHosts = .{ .text = known_hosts_text };
-// A server with several host keys: ask first for the types the file has, with
-// `knownhosts.preferKnown(&buf, known_hosts_text, host, port, names)` as
-// `Transport.algorithms.host_keys` (`Transport.init` + `clientHandshake`;
-// `connect` offers the default order).
+// A server with several host keys: the handshake asks these two first for the
+// key types they have on file (`HostKeyVerifier.knownFn`), so it shows one of
+// those. A verifier of your own sets `knownFn` too, or it has to know the key
+// the default order picks: the ML-DSA hybrids, P-384, P-521, then Ed25519.
 var failure: ssh.transport.HostKeyFailure = undefined;
 var t = ssh.transport.connect(&reader, &writer, gpa, .{
     .verifier = policy.verifier(),
@@ -148,7 +148,7 @@ var t = ssh.transport.connect(&reader, &writer, gpa, .{
 // RFC 4252 publickey (requests the ssh-userauth service, then authenticates;
 // the signature is bound to t.session_id).
 var key: ssh.userauth.AuthKey = undefined; // holds the private key: load it in place, pass a pointer
-try ssh.userauth.AuthKey.fromOpenSSH(&key, id_ed25519_text, null);
+try ssh.userauth.AuthKey.fromOpenSSH(&key, id_ecdsa_text, null); // `ssh-keygen -t ecdsa -b 384`
 try ssh.authenticate(&t, gpa, "alice", &key);
 // ...or step-by-step / other methods — and this is the form that can show the
 // server's RFC 4252 §5.4 banner, which `authenticate` above has nowhere to put:
@@ -246,7 +246,7 @@ var st = try ssh.server.accept(&reader, &writer, gpa, .{
     // Defaults to every algorithm `serveUserauth` can verify; narrow it (never
     // widen it) if `authorized_key` below refuses some of them — advertising a
     // name that hook then rejects leaves a client with nothing to fall back to.
-    .server_sig_algs = &.{ "ssh-ed25519", "rsa-sha2-512" },
+    .server_sig_algs = &.{ "ecdsa-sha2-nistp384", "ssh-ed25519", "rsa-sha2-512" },
 });
 
 var why: ssh.userauth.AuthFailure = undefined; // optional: what to log

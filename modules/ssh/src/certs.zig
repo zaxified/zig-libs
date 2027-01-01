@@ -91,15 +91,15 @@ pub const Algorithm = struct {
 };
 
 /// The certificate algorithms this module verifies and signs with, in
-/// OpenSSH's preference order for certificates (`myproposal.h` 1.84: the
-/// hybrids lead the certificate half).
+/// OpenSSH's preference order for certificates (`myproposal.h` 1.89, OpenSSH
+/// 10.7: the hybrids, P-384 and P-521, then the 256-bit curves).
 pub const algorithms = [_]Algorithm{
     .{ .name = mldsa_cert_type, .cert_type = mldsa_cert_type, .plain = mldsa_ed25519.name, .kind = .mldsa44_ed25519 },
     .{ .name = mldsa87_cert_type, .cert_type = mldsa87_cert_type, .plain = mldsa_p384.name, .kind = .mldsa87_p384 },
-    .{ .name = "ssh-ed25519-cert-v01@openssh.com", .cert_type = "ssh-ed25519-cert-v01@openssh.com", .plain = "ssh-ed25519", .kind = .ed25519 },
     .{ .name = "ecdsa-sha2-nistp384-cert-v01@openssh.com", .cert_type = "ecdsa-sha2-nistp384-cert-v01@openssh.com", .plain = "ecdsa-sha2-nistp384", .kind = .ecdsa_p384 },
-    .{ .name = "ecdsa-sha2-nistp256-cert-v01@openssh.com", .cert_type = "ecdsa-sha2-nistp256-cert-v01@openssh.com", .plain = "ecdsa-sha2-nistp256", .kind = .ecdsa_p256 },
     .{ .name = "ecdsa-sha2-nistp521-cert-v01@openssh.com", .cert_type = "ecdsa-sha2-nistp521-cert-v01@openssh.com", .plain = "ecdsa-sha2-nistp521", .kind = .ecdsa_p521 },
+    .{ .name = "ssh-ed25519-cert-v01@openssh.com", .cert_type = "ssh-ed25519-cert-v01@openssh.com", .plain = "ssh-ed25519", .kind = .ed25519 },
+    .{ .name = "ecdsa-sha2-nistp256-cert-v01@openssh.com", .cert_type = "ecdsa-sha2-nistp256-cert-v01@openssh.com", .plain = "ecdsa-sha2-nistp256", .kind = .ecdsa_p256 },
     .{ .name = "rsa-sha2-512-cert-v01@openssh.com", .cert_type = rsa_cert_type, .plain = "rsa-sha2-512", .kind = .rsa },
     .{ .name = "rsa-sha2-256-cert-v01@openssh.com", .cert_type = rsa_cert_type, .plain = "rsa-sha2-256", .kind = .rsa },
 };
@@ -556,6 +556,11 @@ pub const CertChecker = struct {
     pub const HostAuthorityCheck = struct {
         ctx: *anyopaque = transport.no_context,
         checkFn: *const fn (ctx: *anyopaque, ca: PublicKey, host: []const u8, port: u16) bool,
+        /// Is there any CA trusted for this host and port? Then the client
+        /// asks for a certificate before a plain key. Null: cannot tell, and
+        /// the order of `Algorithms.host_keys` stays as it is.
+        /// `knownhosts.HostAuthorities` answers.
+        hasFn: ?*const fn (ctx: *anyopaque, host: []const u8, port: u16) bool = null,
     };
     pub const RevocationCheck = struct {
         ctx: *anyopaque = transport.no_context,
@@ -594,7 +599,19 @@ pub const CertChecker = struct {
     /// the host and port dialled and name the host (without the port) among
     /// its principals.
     pub fn hostKeyVerifier(self: *CertChecker) transport.HostKeyVerifier {
-        return .{ .ctx = self, .verifyFn = verifyHostKey };
+        return .{ .ctx = self, .verifyFn = verifyHostKey, .knownFn = knownHostKeys };
+    }
+
+    /// Certificates when a CA is trusted for the host, and the plain keys the
+    /// fallback has on file. When either cannot tell, it might have a key for
+    /// any of its algorithms, so the caller's order stays.
+    fn knownHostKeys(ctx: *anyopaque, host: []const u8, port: u16, names: []const []const u8, known: []bool) void {
+        const self: *CertChecker = @ptrCast(@alignCast(ctx));
+        const certified = if (self.is_host_authority) |h| (h.hasFn orelse return)(h.ctx, host, port) else false;
+        if (self.host_key_fallback) |f| (f.knownFn orelse return)(f.ctx, host, port, names, known);
+        for (names, known) |name, *k| {
+            if (algorithmFor(name) != null) k.* = certified;
+        }
     }
 
     fn verifyHostKey(ctx: *anyopaque, info: transport.HostKeyInfo) transport.HostKeyVerdict {

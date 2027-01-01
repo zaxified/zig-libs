@@ -183,9 +183,10 @@ cert-over-PSK path and its RFC 8448 KATs are unaffected). Summary:
 - **`messages.zig`:** `key_share` (RFC 8446 §4.2.8, ClientHello list +
   ServerHello single-entry forms), `supported_groups` (§4.2.7),
   `signature_algorithms` (§4.2.3) encode/decode, plus the `NamedGroup` enum.
-  **X25519** (`0x001d`), **secp256r1** (`0x0017`) and the PQ hybrid
-  **X25519MLKEM768** (`0x11ec`, see the threat-model
-  section) are wired end to end; a fresh ClientHello offers a share in
+  The PQ hybrid **X25519MLKEM768** (`0x11ec`, see the threat-model
+  section), **secp384r1** (`0x0018`), **X25519** (`0x001d`) and **secp256r1** (`0x0017`) are
+  advertised, in this order since 2027-01-01 (P-384 was served but not offered before; NIST deprecated the 256-bit curves on
+  2026-12-30), and are wired end to end; a fresh ClientHello offers a share in
   `Config.key_share_group` (default X25519) and any other advertised group
   is used when a server names it in a HelloRetryRequest (RFC 8446 §4.1.4).
   `key_share`
@@ -1026,9 +1027,12 @@ ClientHello again. Equivalent: the check of the role, three times (a client at i
 
 ## Backlog / deferred
 
-- **NEXT: the client offers P-384** (owner 2027-01-01; NIST deprecated curves below 384 bits on 2026-12-30). `advertised_groups`
-  in `Connection.zig` is X25519MLKEM768, X25519, P-256; `secp384r1` is served but never offered. Add it before X25519, the
-  hybrid stays first. Check the size of the ClientHello against the path MTU and the HelloRetryRequest path.
+- **DTLS 1.2 still prefers X25519** (`suite12.groups12`: X25519, P-256, P-384, in both roles; there is no hybrid in 1.2). P-384 first costs
+  every 1.2 handshake with a peer that has it the slower curve, so it is decided together with the same question in `tlsserver`, after the
+  measurement asked for there.
+- **The share of a fresh ClientHello is X25519 alone** (`Config.key_share_group`), so a server that takes what it is offered runs the whole
+  handshake on a 256-bit curve without a post-quantum half; only one that answers with a HelloRetryRequest gets the hybrid or P-384. The
+  hybrid as the default costs a ClientHello of two datagrams at 1200 octets, and a round trip with a server that lacks it. Not decided.
 
 (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES

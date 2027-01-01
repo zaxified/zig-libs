@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — BEHAVIOURAL (from `ssh`): an SSH client asks for P-384 host keys ahead of Ed25519 now. A Call Home device
+  that holds both and is pinned in `HostKeyPin` by its Ed25519 key shows the P-384 one and is refused as unknown: a fingerprint does not say
+  what type the key is, so the pin cannot ask for it. **To migrate:** list such a device with the fingerprint of each of its
+  keys, or set `Transport.algorithms.host_keys` to the types you pinned. Devices with one host key are not concerned.
 - **2027-01-01** — BEHAVIOURAL (security) and ADDITIVE: the notifications a client keeps while it waits for a reply
   are bounded in octets too. New `Options.max_queued_notification_bytes` (64 MiB); past it `receiveReply`,
   `receiveAnyReply` and `call` fail with `error.NotificationQueueFull`, as they do past

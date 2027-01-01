@@ -95,7 +95,7 @@ const usage_text =
     \\  -v                     print the negotiated algorithms, `ssh -v` style
     \\
     \\A server has to have a host key: `--host-key` is required. Make one with
-    \\  ssh-keygen -q -t ed25519 -N "" -f ./demo_host_ed25519
+    \\  ssh-keygen -q -t ecdsa -b 384 -N "" -f ./demo_host_p384
     \\and point a real client at it with
     \\  ssh -p 2222 -o UserKnownHostsFile=./demo_known_hosts you@127.0.0.1 'uname -a'
     \\
@@ -305,20 +305,20 @@ fn runServer(
     return 0;
 }
 
-/// What this server advertises in RFC 8308 `server-sig-algs` by default:
-/// everything `ssh.userauth.serveUserauth` can verify, which is the module's
-/// own `transport.public_key_algorithms`. Spelled out rather than referenced
+/// What this server advertises in RFC 8308 `server-sig-algs` by default, a
+/// part of what `ssh.userauth.serveUserauth` can verify (the module's own
+/// `transport.public_key_algorithms`). Spelled out rather than referenced
 /// so the two lines below can differ, and so the startup banner can print the
 /// same text the wire carries.
-const default_sig_algs = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256" };
-const default_sig_algs_text = "ssh-ed25519,rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256";
+const default_sig_algs = [_][]const u8{ "ecdsa-sha2-nistp384", "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256" };
+const default_sig_algs_text = "ecdsa-sha2-nistp384,ssh-ed25519,rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256";
 
 /// …and what it advertises under `--strict-rsa`, whose whole point is that
 /// `rsa-sha2-256` is refused. Advertising a name this server's own hook then
 /// refuses is worse than saying nothing: the client offers it, gets one
 /// USERAUTH_FAILURE, and has no second algorithm to fall back to.
-const strict_rsa_sig_algs = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "ecdsa-sha2-nistp256" };
-const strict_rsa_sig_algs_text = "ssh-ed25519,rsa-sha2-512,ecdsa-sha2-nistp256";
+const strict_rsa_sig_algs = [_][]const u8{ "ecdsa-sha2-nistp384", "ssh-ed25519", "rsa-sha2-512", "ecdsa-sha2-nistp256" };
+const strict_rsa_sig_algs_text = "ecdsa-sha2-nistp384,ssh-ed25519,rsa-sha2-512,ecdsa-sha2-nistp256";
 
 /// Printed once at startup. Every line is a place where this module stops and
 /// a reader would otherwise meet a hang or a silence instead of an answer —
@@ -417,7 +417,7 @@ fn parseServerArgs(
             \\  authenticate itself, and this demo will not invent one for you:
             \\  a key generated per run would make every client warn about a
             \\  changed host key. Make one that stays put:
-            \\    ssh-keygen -q -t ed25519 -N "" -f ./demo_host_ed25519
+            \\    ssh-keygen -q -t ecdsa -b 384 -N "" -f ./demo_host_p384
             \\
         , .{});
         return error.BadUsage;
@@ -1644,7 +1644,22 @@ const KnownHosts = struct {
     accept_new: bool,
 
     fn verifier(self: *KnownHosts) ssh.transport.HostKeyVerifier {
-        return .{ .ctx = self, .verifyFn = verify };
+        return .{ .ctx = self, .verifyFn = verify, .knownFn = known };
+    }
+
+    /// Which key types the file has for this host. The handshake asks the
+    /// server for those first: one that holds several keys then shows the one
+    /// we can check, instead of a newer type we have never seen.
+    fn known(ctx: *anyopaque, _: []const u8, _: u16, algorithms: []const []const u8, out: []bool) void {
+        const self: *KnownHosts = @ptrCast(@alignCast(ctx));
+        // No file, or one that cannot be read: `verify` says so.
+        const text = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, self.gpa, .limited(4 * 1024 * 1024)) catch return;
+        defer self.gpa.free(text);
+        for (algorithms, out) |algorithm, *k| {
+            const key_type = ssh.transport.keyBlobTypeFor(algorithm) orelse continue;
+            // No key is empty, so an entry of this type can only differ.
+            k.* = lookupKnownHost(text, self.pattern, key_type, "") == .mismatch;
+        }
     }
 
     /// The `transport.HostKeyVerifier` callback. Called from inside the key
@@ -2080,9 +2095,7 @@ fn authenticateClient(
 
 /// Load an OpenSSH private key. `AuthKey.fromOpenSSH` reads the
 /// `openssh-key-v1` container and dispatches on the key type it names, so
-/// ed25519 and rsa keys both just work; an `ecdsa` private key is rejected
-/// with `error.UnsupportedKeyType` even though the module can *sign* with
-/// `AuthKey.ecdsa_p256` — the loader is the gap, not the algorithm.
+/// ecdsa, ed25519 and rsa keys all just work.
 fn loadIdentity(out: *ssh.userauth.AuthKey, gpa: Allocator, io: std.Io, path: []const u8) bool {
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024)) catch |err| {
         std.debug.print("debug1: no usable identity at {s}: {t}\n", .{ path, err });

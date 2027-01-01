@@ -52,9 +52,10 @@ fail() {
     exit 1
 }
 
-ssh-keygen -q -t ed25519 -N "" -f "$WORK/host_ed25519" || fail "could not generate a host key"
-ssh-keygen -q -t ed25519 -N "" -f "$WORK/user_ed25519" || fail "could not generate a user key"
-cat "$WORK/user_ed25519.pub" > "$WORK/authorized_keys"
+ssh-keygen -q -t ecdsa -b 384 -N "" -f "$WORK/host_p384" || fail "could not generate a host key"
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/host_ed25519" || fail "could not generate the older host key"
+ssh-keygen -q -t ecdsa -b 384 -N "" -f "$WORK/user_p384" || fail "could not generate a user key"
+cat "$WORK/user_p384.pub" > "$WORK/authorized_keys"
 : > "$WORK/known_hosts"
 
 USERNAME=smoke
@@ -82,7 +83,7 @@ run_case() {
     "$BIN" server \
         --port "$port" \
         --user "$USERNAME" \
-        --host-key "$WORK/host_ed25519" \
+        --host-key "$WORK/host_p384" \
         --authorized-keys "$WORK/authorized_keys" \
         --once > "$WORK/server-$label.log" 2>&1 &
     local server_pid=$!
@@ -93,7 +94,7 @@ run_case() {
     "$BIN" client \
         --port "$port" \
         --user "$USERNAME" \
-        --identity "$WORK/user_ed25519" \
+        --identity "$WORK/user_p384" \
         --known-hosts "$WORK/known_hosts" \
         --accept-new \
         -- $remote_cmd < /dev/null > "$WORK/client-$label.log" 2>&1
@@ -127,11 +128,14 @@ grep -q "^\[127.0.0.1\]:" "$WORK/known_hosts" \
 #    Seeded by hand rather than by reusing case 1's port: this server does not
 #    set SO_REUSEADDR (deliberately — see its own comment), so rebinding the
 #    port it just served on would fail rather than test anything.
+#    The server has a P-384 key and an older Ed25519 one, and only the older is
+#    on file: the client has to ask for that one, although it prefers P-384.
 port=$(( 20000 + RANDOM % 20000 ))
 printf '[127.0.0.1]:%s %s\n' "$port" "$(cut -d' ' -f1,2 "$WORK/host_ed25519.pub")" >> "$WORK/known_hosts"
 "$BIN" server \
     --port "$port" \
     --user "$USERNAME" \
+    --host-key "$WORK/host_p384" \
     --host-key "$WORK/host_ed25519" \
     --authorized-keys "$WORK/authorized_keys" \
     --once > "$WORK/server-known.log" 2>&1 &
@@ -140,7 +144,7 @@ wait_for_listening "$WORK/server-known.log" "$port" || fail "the server never li
 "$BIN" client \
     --port "$port" \
     --user "$USERNAME" \
-    --identity "$WORK/user_ed25519" \
+    --identity "$WORK/user_p384" \
     --known-hosts "$WORK/known_hosts" \
     -- echo trusted-without-prompt < /dev/null > "$WORK/client-known.log" 2>&1 \
     || fail "a host already in known_hosts was not trusted without --accept-new"
@@ -154,7 +158,7 @@ port=$(( 20000 + RANDOM % 20000 ))
 "$BIN" server \
     --port "$port" \
     --user "$USERNAME" \
-    --host-key "$WORK/host_ed25519" \
+    --host-key "$WORK/host_p384" \
     --authorized-keys "$WORK/authorized_keys_empty" \
     --once > "$WORK/server-refuse.log" 2>&1 &
 PIDS+=($!)
@@ -163,7 +167,7 @@ set +e
 "$BIN" client \
     --port "$port" \
     --user "$USERNAME" \
-    --identity "$WORK/user_ed25519" \
+    --identity "$WORK/user_p384" \
     --known-hosts "$WORK/known_hosts" \
     -- echo should-not-run < /dev/null > "$WORK/client-refuse.log" 2>&1
 refuse_rc=$?

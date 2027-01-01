@@ -99,6 +99,9 @@ pub fn checkDevices(devices: []const Device) DeviceError!void {
 ///
 /// One pin for each connection: `matched` is its state, so handshakes that run
 /// at the same time must not share one, or it can name the wrong device.
+///
+/// A device with several host keys shows the one the client's order of
+/// algorithms names first; list it once for each key, under the same `id`.
 pub const HostKeyPin = struct {
     devices: []const Device,
     /// Set when a key was accepted. It is proven only once the handshake has
