@@ -2107,7 +2107,6 @@ pub const Session = struct {
                         } else {
                             p.headers = hd.headers; // ownership moves
                             p.promise(st, hd.headers);
-                            if (p.kind == .tunnel and st >= 200 and st < 300) s.conn.tunnelOpened(hd.stream_id);
                             // DATA ahead of the head counts too.
                             if (p.owed) |*owed| {
                                 const right: usize = @intCast(@min(p.body.items.len, owed.*));
@@ -5097,22 +5096,28 @@ test "h2 client: an extended CONNECT refused with 300 still owes its content-len
 }
 
 test "h2 client: a server may reset as many tunnels as it accepted, and only those" {
-    for ([_]struct { []const u8, StreamOptions, bool }{
-        .{ "200", .{ .authority = "t", .protocol = "websocket" }, true },
-        .{ "299", .{ .authority = "t", .protocol = "websocket" }, true },
-        .{ "300", .{ .authority = "t", .protocol = "websocket" }, false },
-        .{ "099", .{ .authority = "t", .protocol = "websocket" }, false },
-        .{ "200", .{ .authority = "t" }, false },
-    }) |c| {
-        var d: Desk = undefined;
-        try d.start();
-        defer d.stop();
-        d.s.conn.remote_settings.enable_connect_protocol = true;
-        const sid = try d.s.openStream(if (c[1].protocol.len != 0) .connect else .get, "/", c[1]);
-        const srv = try d.server();
+    var d: Desk = undefined;
+    try d.start();
+    defer d.stop();
+    d.s.conn.remote_settings.enable_connect_protocol = true;
+    const cases = [_]struct { []const u8, StreamOptions, u32 }{
+        .{ "200", .{ .authority = "t", .protocol = "websocket" }, 0 },
+        .{ "299", .{ .authority = "t", .protocol = "websocket" }, 0 },
+        .{ "300", .{ .authority = "t", .protocol = "websocket" }, 1 },
+        .{ "2000", .{ .authority = "t", .protocol = "websocket" }, 1 },
+        .{ "200", .{ .authority = "t" }, 1 },
+    };
+    var sids: [cases.len]u31 = undefined;
+    for (cases, &sids) |c, *sid| sid.* = try d.s.openStream(if (c[1].protocol.len != 0) .connect else .get, "/", c[1]);
+    const srv = try d.server();
+    var counted: u32 = 0;
+    for (cases, sids) |c, sid| {
+        // The reset right behind the head: both are here with one read.
         try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = ":status", .value = c[0] }}, false);
+        try srv.conn.sendRstStream(&srv.wire, sid, .cancel);
         try d.hear();
-        try testing.expectEqual(c[2], d.s.conn.stream(sid).?.tunnel);
+        counted += c[2];
+        try testing.expectEqual(counted, d.s.conn.reset_streams);
     }
 }
 

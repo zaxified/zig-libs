@@ -666,7 +666,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   what a client that fills every stream makes the server hold, counted in the allocator; octets for a request that is
   over; 60 random mixes. In test builds the server adds up after every read: window + owed = 65 535 (`checkCredit`), in
   all tests of this module and of those that serve with it.
-- *Frames on a stream we reset* (the last 32): ignored (RFC 9113 §5.1/§6.9), a trailer block there still
+- *Frames on a stream we reset* (the last 128, more than the 100 a server allows at once by default): ignored (RFC 9113 §5.1/§6.9), a trailer block there still
   HPACK-decoded, and discarded DATA credited back to the connection window on every path.
 - *HPACK encoder hint:* `Encoder.recent` keeps, per block position (the first 32), the static index or the
   dynamic-table SEQUENCE where that position's field was found or inserted in the previous block; `encodeField`

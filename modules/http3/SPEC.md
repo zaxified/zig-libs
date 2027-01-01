@@ -1623,6 +1623,14 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **A tunnel over HTTP/3 keeps its handler's thread** (2027-01-01). `http.Server`'s `Upgraded.leave` gives a tunnel
+  over HTTP/2 to its connection, so that the handler returns and one task serves many; here it answers
+  `error.Unsupported`, because this server's session of `http.mux` does not declare `stageLeft` and `unlockLeft`.
+  `connectudp` and `connectip` serve many tunnels over HTTP/2 with one thread each, and over HTTP/3
+  with a handler of `handlers.threads` (32) for each tunnel. What it needs: octets of a tunnel staged from any task
+  within the stream's credit and never waiting, the worker woken for them, what the client sends handed to the
+  tunnel where a handler would have read it, and QUIC datagrams of the request reaching the tunnel as well, since
+  that is how these two carry payloads here. Size: M.
 - **What the exposure audit of 2026-12-31 read and did not fix** (from the code, not run). The server's own
   refusals (reset and glitch budgets, timeouts, 431 and 413) are not counted in `Server.stats()`, so an operator
   under attack sees `quic`'s counters only. Three known or documented ones were confirmed as the ways one host

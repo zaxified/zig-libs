@@ -2292,8 +2292,7 @@ const Session = struct {
 
     /// What a tunnel leaves unread lies in its stream's window and holds up
     /// nobody (`aboveUnread`), also what came of a CONNECT before its 2xx.
-    pub fn tunnelOpened(s: *Session, id: u31) void {
-        s.conn.tunnelOpened(id);
+    pub fn tunnelOpened(s: *Session, _: u31) void {
         if (s.offerConn()) s.stageWire() catch {};
     }
 

@@ -274,6 +274,7 @@ const Extra = struct {
     idle: ?*std.atomic.Value(bool) = null,
     waits: ?*h2_server.Waits = null,
     gpa: std.mem.Allocator = testing.allocator,
+    limits: h2_server.Limits = .{},
 };
 
 /// How much is out, and whether a block went back with `needle` in it: from any task.
@@ -320,6 +321,7 @@ fn start(r: *Rig, app: *App, extra: Extra) !void {
         .draining = extra.draining,
         .idle = extra.idle,
         .waits = extra.waits,
+        .limits = extra.limits,
         .on_error = App.onError,
         .on_error_ctx = app,
     };
@@ -395,6 +397,19 @@ test "left: twelve tunnels hold no handler, each hears its own octets, and a req
         try t.waitTold();
         try testing.expectEqual(.peer_ended, t.why);
     }
+}
+
+test "left: a client may reset more tunnels than requests, as soon as it hears that one is open" {
+    var app: App = .{};
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .limits = .{ .max_reset_streams = 0 } });
+    defer stop(&r, &app);
+    for (0..app.tunnels.len) |n| {
+        const id = try open(&r, n);
+        try r.conn.sendRstStream(&r.wire, id, .cancel);
+        try r.send();
+    }
+    try expectServes(&r);
 }
 
 test "left: what the client sent before comes first, from the handler's reader and from the connection, and its window back" {

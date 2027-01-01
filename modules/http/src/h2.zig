@@ -22,7 +22,9 @@
 //! - **Rapid reset (CVE-2023-44487)**: streams reset before completing —
 //!   RST_STREAM received on a non-closed stream, or reset by us after a
 //!   stream-scoped violation — are counted; over `max_reset_streams` the
-//!   connection dies instead of doing unbounded setup/teardown work.
+//!   connection dies instead of doing unbounded setup/teardown work. The
+//!   peer's reset of a tunnel that is open (a CONNECT with its 2xx) is not
+//!   counted: it is how a tunnel is closed.
 //! - **CONTINUATION flood (CVE-2024-27316)**: one header sequence may use
 //!   at most `max_continuation_frames` CONTINUATION frames (so a stream of
 //!   zero-length CONTINUATIONs that never sets END_HEADERS dies) *and* at
@@ -797,8 +799,14 @@ pub const Stream = struct {
     /// A client cannot use the same rule: an informational 1xx response is
     /// a HEADERS without END_STREAM followed by the final one.
     peer_headers_seen: bool = false,
-    /// `Connection.tunnelOpened`.
-    tunnel: bool = false,
+    /// `asked` by a CONNECT, `open` once it has its 2xx. A tunnel has no end to
+    /// wait for, and who has enough of one resets it (RFC 8441 §5), so the
+    /// peer's reset of an open one is no cancelled work
+    /// (`Options.max_reset_streams`): the connection would end, with every
+    /// tunnel in it, when the hundredth or so was closed.
+    tunnel: Tunnel = .none,
+
+    pub const Tunnel = enum { none, asked, open };
 };
 
 /// Which endpoint of the connection this is (decides stream-id parity,
@@ -954,7 +962,9 @@ pub const Connection = struct {
     /// peer may already have frames for them on the wire, and §5.1 says
     /// those MUST be ignored. The last `reset_ring_len` ids only — a frame
     /// for an older one is handled as on any closed stream (a stream
-    /// error), which costs a RST_STREAM, not the connection.
+    /// error), which costs a RST_STREAM and counts as a reset
+    /// (`max_reset_streams`). So it holds more than the 100 streams that a
+    /// server allows by default: all of them may be given up at once.
     reset_by_us: [reset_ring_len]u31 = @splat(0),
     /// What each of them may still bring without being a flood: the octets its
     /// window held when we reset it. An honest peer may have sent them all, in
@@ -965,7 +975,7 @@ pub const Connection = struct {
     /// Said of requests that are still to come: `takePriority`.
     early: std.ArrayList(struct { id: u31, priority: rfc9218.Priority }) = .empty,
 
-    const reset_ring_len = 32;
+    const reset_ring_len = 128;
     const max_early = 32;
 
     const Assembly = struct {
@@ -992,7 +1002,8 @@ pub const Connection = struct {
         /// streams the size cap cannot); over → `error.EnhanceYourCalm`.
         max_continuation_frames: u32 = 32,
         /// Streams the peer may reset before completion (CVE-2023-44487
-        /// rapid-reset guard); over → `error.EnhanceYourCalm`.
+        /// rapid-reset guard); over → `error.EnhanceYourCalm`. Open tunnels
+        /// do not count.
         max_reset_streams: u32 = 100,
         /// Budget of consecutive no-progress frames (PING/SETTINGS/
         /// PRIORITY/empty DATA/unknown/…); over → `error.EnhanceYourCalm`.
@@ -1076,14 +1087,19 @@ pub const Connection = struct {
         return .{ .id = id, .state = .closed, .send_window = 0, .recv_window = 0 };
     }
 
-    /// The CONNECT on stream `id` was accepted (2xx). A tunnel has no end to
-    /// wait for, and who has enough of one resets it (RFC 8441 §5), so the
-    /// peer's reset is no cancelled work (`Options.max_reset_streams`): a
-    /// connection would end, with every tunnel in it, when the hundredth or so
-    /// was closed. A reset that comes before this counts. Nothing for a stream
-    /// that is gone.
-    pub fn tunnelOpened(c: *Connection, id: u31) void {
-        if (c.streams.getPtr(id)) |st| st.tunnel = true;
+    /// A header block on `st`, sent or received, seen from its pseudo-header
+    /// fields, which come first (§8.3). `answer`: the server's. What a client
+    /// says never opens a tunnel, or it could reset requests uncounted.
+    fn noteTunnel(st: *Stream, answer: bool, fields: []const hpack.Field) void {
+        if (answer != (st.tunnel == .asked)) return;
+        for (fields) |f| {
+            if (f.name.len == 0 or f.name[0] != ':') return;
+            if (answer) {
+                if (std.mem.eql(u8, f.name, ":status") and f.value.len == 3 and f.value[0] == '2') st.tunnel = .open;
+            } else {
+                if (std.mem.eql(u8, f.name, ":method") and std.mem.eql(u8, f.value, "CONNECT")) st.tunnel = .asked;
+            }
+        }
     }
 
     /// Whether an id that is ABSENT from `streams` was once open (closed) or
@@ -1294,6 +1310,7 @@ pub const Connection = struct {
             }
             if (last) break;
         }
+        noteTunnel(st, c.role == .server, fields);
         if (end_stream) {
             sendEndStream(st);
             c.retireIfClosed(stream_id);
@@ -1856,7 +1873,7 @@ pub const Connection = struct {
                 // not completed (both sides closed) is cancelled work. A
                 // retired stream IS a completed one, so it is not.
                 if (c.streams.getPtr(r.stream_id)) |st| {
-                    const tunnel = st.tunnel;
+                    const tunnel = st.tunnel == .open;
                     st.state = .closed;
                     c.retire(r.stream_id);
                     if (!tunnel) c.reset_streams += 1;
@@ -2159,6 +2176,8 @@ pub const Connection = struct {
             return;
         };
         errdefer list.deinit(c.gpa);
+        // Here and not with the event: a reset may be behind it in this batch.
+        noteTunnel(st, c.role == .client, list.fields);
         if (end_stream) recvEndStream(st);
         try events.append(c.gpa, .{ .headers = .{
             .stream_id = stream_id,
@@ -5326,31 +5345,82 @@ test "the head of a pushed stream is no answer to a request, and counts" {
     try testing.expectEqual(@as(u32, 1), r.conn.unproductive_frames);
 }
 
-test "a tunnel that the peer resets is no cancelled request, one it resets before it was open is" {
-    var r: FloodRig = try .init(.{ .max_reset_streams = 2 });
+test "a tunnel that the peer resets once it is open is no cancelled request, whoever of the two resets it" {
+    const gpa = testing.allocator;
+    for ([_]struct { []const u8, []const []const u8, u32 }{
+        .{ "CONNECT", &.{"200"}, 0 },
+        .{ "CONNECT", &.{ "103", "299" }, 0 },
+        .{ "CONNECT", &.{}, 1 },
+        .{ "CONNECT", &.{"103"}, 1 },
+        .{ "CONNECT", &.{"407"}, 1 },
+        .{ "CONNECT", &.{"2000"}, 1 },
+        .{ "GET", &.{"200"}, 1 },
+    }) |case| for ([_]bool{ false, true }) |by_client| {
+        errdefer std.debug.print("  {s}, {d} heads, by_client={}\n", .{ case[0], case[1].len, by_client });
+        var client: Connection = .init(gpa, .client, .{});
+        defer client.deinit();
+        var server: Connection = .init(gpa, .server, .{});
+        defer server.deinit();
+        var c2s: std.ArrayList(u8) = .empty;
+        defer c2s.deinit(gpa);
+        var s2c: std.ArrayList(u8) = .empty;
+        defer s2c.deinit(gpa);
+        var events: std.ArrayList(Event) = .empty;
+        defer freeEvents(&events);
+        try client.sendPreface(&c2s);
+        try server.sendPreface(&s2c);
+        const sid = try client.startStream(&c2s, &.{
+            .{ .name = ":method", .value = case[0] },
+            .{ .name = ":authority", .value = "example.com" },
+            // A client that would like to be believed: here, and in a block behind it.
+            .{ .name = ":status", .value = "200" },
+        }, false);
+        try client.sendHeaders(&c2s, sid, &.{.{ .name = ":status", .value = "200" }}, true);
+        try deliver(&c2s, &server, &s2c, &events);
+        clearEvents(&events);
+        for (case[1]) |status| try server.sendHeaders(&s2c, sid, &.{
+            .{ .name = ":status", .value = status },
+            .{ .name = "x-method", .value = "CONNECT" },
+        }, false);
+        if (by_client) {
+            try deliver(&s2c, &client, &c2s, &events);
+            clearEvents(&events);
+            try client.sendRstStream(&c2s, sid, .cancel);
+            try deliver(&c2s, &server, &s2c, &events);
+        } else {
+            // The head and the reset behind it come with one read.
+            try server.sendRstStream(&s2c, sid, .cancel);
+            try deliver(&s2c, &client, &c2s, &events);
+        }
+        try testing.expectEqual(case[2], (if (by_client) server else client).reset_streams);
+    };
+}
+
+test "as many streams as a server allows by default may be given up at once, each with frames on their way" {
+    var r: FloodRig = try .init(.{});
     defer r.deinit();
-    for (0..10) |_| {
-        const sid = try r.open();
-        try r.head(sid, false);
-        r.conn.tunnelOpened(sid);
-        try encodeRstStream(testing.allocator, &r.wire, sid, .cancel);
-        try r.take();
-        r.conn.tunnelOpened(sid); // it is gone
+    var ids: [100]u31 = undefined;
+    for (&ids) |*id| {
+        id.* = try r.open();
+        try r.head(id.*, false);
     }
+    for (ids) |id| try r.conn.sendRstStream(&r.out, id, .cancel);
+    for (0..3) |_| for (ids) |id| try r.data(id, "late");
     try testing.expectEqual(@as(u32, 0), r.conn.reset_streams);
-    try testing.expectEqual(@as(u32, 0), r.conn.streams.count());
-    for (0..3) |i| {
-        const sid = try r.open();
-        try encodeRstStream(testing.allocator, &r.wire, sid, .cancel);
-        if (i < 2) try r.take() else try testing.expectError(error.EnhanceYourCalm, r.take());
-    }
+    try testing.expectEqual(@as(u32, 0), r.conn.unproductive_frames);
 }
 
 test "answers without a body are no flood: each is to a request of ours" {
     var r: FloodRig = try .init(.{ .max_unproductive_frames = 4 });
     defer r.deinit();
     for (0..20) |_| try r.head(try r.open(), true);
-    // A second block on one stream is.
+    // They are progress, as a request is at a server: what was counted before is forgotten.
+    for (0..20) |_| {
+        try encodePing(testing.allocator, &r.wire, "anybody?".*, false);
+        try r.take();
+        try r.head(try r.open(), true);
+    }
+    // A second block on one stream is a flood.
     const sid = try r.open();
     try r.head(sid, false);
     for (0..4) |_| try r.head(sid, false);
