@@ -1624,6 +1624,14 @@ over a kernel's QUIC sockets has to answer these.
   just before the crowd, a slow machine let the crowd in first, and the ceiling refused the honest ones at the door,
   which the test counted as closed (sending the crowd first fails it the same way every time). `attack` waits for the
   honest connections now, and a failure prints its figures. The burn of 2026-12-29 may have been the same; not run again.
+  The first has not come back; what it would leave now (2027-01-01): a wait of the test client that runs out
+  (`Client.join`, `Client.until` of `serve_harness.zig`) prints how the visit stands (`Client.stuck`): its state and its
+  calls, the packets and datagrams of its connection at its last turn, how long ago that turn was and the time it asked
+  to be woken at, the counts of the client's worker (turns, sleeps, receives, sends, what the socket or the kernel
+  dropped), and, where the rig names its server (`Client.watch`), the server's connections, requests, handshakes,
+  retries and resets. It does not wait for the client's lock if somebody holds it, and says so. That separates lost
+  packets from a deadline nobody asked for and from a server that forgot the connection, which the one sighting could
+  not. The rigs also ask for a stack trace at a crash in every build mode (`testkit.crashTraces`).
 - **Client: what the race with TCP leaves** (2026-12-31). `race_ms` is a fixed time; one taken from the round trip the
   path was last seen to have (as Chromium does) would begin TCP sooner on a fast path and spare a slow one the TCP
   handshake that is thrown away. A request with `RequestOptions.addresses` has no race (`http.Client.warm` takes no

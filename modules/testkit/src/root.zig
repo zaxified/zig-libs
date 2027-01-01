@@ -150,6 +150,24 @@ pub fn getEnv(name: []const u8) ?[]const u8 {
     return std.process.Environ.getPosix(std.testing.environ, name);
 }
 
+/// Ask for a stack trace when the test binary dies of SIGSEGV, SIGBUS, SIGILL
+/// or SIGFPE, in every build mode.
+///
+/// Zig installs that handler only where runtime safety is on. A ReleaseFast
+/// test binary that crashes says nothing but the signal, and a crash that
+/// shows only there, only on a loaded machine, is then seen once and not
+/// found (`quicio`'s walk, full CI of 2026-12-31). The binaries keep their
+/// debug information in every mode, so the trace names files and lines.
+///
+/// Call it where a test with threads or sockets begins, or in its rig's
+/// `init`: the handler is the process's, so once is enough and more is
+/// harmless. What it cannot print: a crash of a thread that ran out of stack
+/// (the handler has no other stack to run on there).
+pub fn crashTraces() void {
+    if (!std.debug.have_segfault_handling_support) return;
+    std.debug.attachSegfaultHandler();
+}
+
 /// Whether a test that thins its grid or its number of trials to be quick in
 /// an unoptimized build runs the whole of it: in every optimized build (what a
 /// full CI run is), and in Debug with the variable `name` set.
@@ -286,6 +304,28 @@ test "getEnv returns null on windows without touching Environ.getPosix" {
     // demonstrate a build failure for.
     if (builtin.target.os.tag != .windows) return;
     try std.testing.expectEqual(@as(?[]const u8, null), getEnv("ANYTHING"));
+}
+
+/// A write to a page that is not there: what a crash in a test is.
+fn faultFor(handled: bool) u8 {
+    // Whatever this build mode installed goes first, so both children begin the same.
+    const none: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.debug.updateSegfaultHandler(&none);
+    if (handled) crashTraces();
+    var address: usize = 16;
+    std.mem.doNotOptimizeAway(&address);
+    const p: *volatile u8 = @ptrFromInt(address);
+    p.* = 1;
+    return 0;
+}
+
+test "crashTraces: a fault ends in the handler, which prints a trace and aborts; without it the signal alone ends the process" {
+    if (!child.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const bare = try child.run(faultFor, .{false}, .{ .limit_ms = 20_000 });
+    try std.testing.expect(bare.eql(.{ .signaled = @backingInt(linux.SIG.SEGV) }));
+    const handled = try child.run(faultFor, .{true}, .{ .limit_ms = 20_000 });
+    try std.testing.expect(handled.eql(.{ .signaled = @backingInt(linux.SIG.ABRT) }));
 }
 
 test "longForm: every optimized build, and Debug only with the variable set" {

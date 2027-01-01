@@ -829,8 +829,14 @@ changed, so no mutant was run.
   `Endpoint.get` and on `entries[slot]` (undefined in ReleaseFast if a connection is gone while its job says
   `settled`), and `World.carries`, which kept a `*Connection` over rounds in which it can end. Those say so in every
   mode now (`@panic` with a sentence; `carries` asks by the handle each round), so the next time names the place if
-  it is one of them. Wanted: the walk in ReleaseSafe with many seeds under load, and a test runner that prints a
-  trace for SIGSEGV in every mode. Size: M.
+  it is one of them. Looked for again on 2027-01-01, built as the lane builds it, each run in a network namespace of
+  its own, pinned to two cores beside two loops that only take processor time, and not found: the walk alone with
+  the lane's seeds 0 to 7, 144 runs in ReleaseFast and 144 in ReleaseSafe, 24 at once; the walk alone with 96 other
+  seeds in ReleaseFast; the whole suite in ReleaseFast 20 times, 8 and 12 at once (the lane runs the walk in one
+  process after every earlier test, so a thread one of them left behind was the other suspect). What a repeat
+  leaves now: the rigs (`Peer.init`, `World.init`) call `testkit.crashTraces()`, so a test binary of any build mode
+  prints the stack of the thread that faulted, with files and lines, and ends with SIGABRT. Open until it comes
+  back with a trace. Size: S then.
 - **After a `move` that failed** (2026-12-29): new connections of the client still begin on the newest socket, though
   nothing was proved there, until the next `move`. To consider: go back to the socket that was proved. Size: S.
 - **Admission under overload** (2026-12-29, an idea, not measured): a worker that is short of CPU takes no new client while
