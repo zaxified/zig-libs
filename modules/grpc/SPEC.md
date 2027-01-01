@@ -155,6 +155,26 @@ text however the messages were chunked. Interceptors, compression, deadlines and
 for gRPC. Verified over HTTP/2 offline (`server_test.zig`); CORS and the browser's own `grpc-web` client
 library are not covered by a live test, and an HTTP/1.1 listener is the application's `http.Server` options.
 
+### The server's own clocks and counts for a request
+
+(2027-01-01.) `grpc-timeout` is the client's choice, and a client that wants to hold a handler sends none. Three
+things of the server's stand beside it, all in `Router.options`, all looked at in `Call.receive` between two reads
+of the request (a read that waits for a silent client is `http`'s to end: `h2_limits`, the dispatcher's
+`stall_timeout_ms`, `read_timeout_ms`):
+
+| what | default | answer | for |
+|---|---|---|---|
+| `request_timeout_ns` | 60 s | DEADLINE_EXCEEDED | the request of a unary or server-streaming call: one message and the end of the stream, from the moment the method begins. `Methods.unary` and `Methods.serverStreaming` set it with `Call.setReceiveDeadline` |
+| `max_call_ns` | 0 (none) | DEADLINE_EXCEEDED | any call: its deadline is the earlier of this and the client's, `Call.remaining` reports it, `enforce_deadline` decides who acts on it |
+| `max_request_messages` | 0 (any) | RESOURCE_EXHAUSTED | any call: the message after the last one allowed |
+
+Only the first is on by default, because only there the protocol says how much is to come: a stream of requests
+may be meant to stay open for hours, and a limit of the server's would end an honest one. A handler that reads a
+stream and knows its own protocol calls `Call.setReceiveDeadline(ns)`, once for the whole stream or again after
+each message for the wait for the next; a message that is here whole is handed over even past it. grpc-go 1.83.2
+has none of the three among its server options (`server.go` read, not run): there it is the work of an
+interceptor.
+
 ### What the server does not do
 
 - **Concurrent handlers by default.** `Router.pool` (`HandlerPool`, over `workerpool`) moves each
@@ -529,9 +549,12 @@ time; a difference needs a start that fails once and then succeeds.
   (`http`'s backlog), and the call stays until the next status change or its deadline: one connection task and its
   memory per abandoned call, bounded by the server's connection limit. A handler of the application that waits for
   an event of its own has the same question to ask, and nothing reminds it to.
-- **An optional limit for a request stream** (2026-12-25), of messages or of time: a client without a deadline that sends
-  empty messages (5 octets each) keeps a handler for ever, since the clock for a silent client starts again with each.
-  Until then it is the handler's affair (`Router.httpOptions`). Size: S.
+- **A method that reads a stream of requests has no clock by default** (2027-01-01, what is left of "an optional
+  limit for a request stream", 2026-12-25): a client without a deadline that sends empty messages (5 octets each)
+  keeps its handler, since `http`'s clock for a silent client starts again with each. The limits exist
+  (`max_call_ns`, `max_request_messages`, `Call.setReceiveDeadline`) and somebody has to set them; a limit per
+  method in the service table (`Method` has a name and a function, no options) would let a server bound its
+  uploads and leave its subscriptions open. Size: S.
 - **Hedging** (`hedgingPolicy` of gRFC A6): several attempts of one call at once; `ClientCall` has one at a time.
 - **Service config as JSON** (`service_config.md`), as DNS TXT records or a control plane send it: here it is a
   Zig value.
@@ -540,7 +563,13 @@ time; a difference needs a start that fails once and then succeeds.
 - **A transport of the caller's** for `Client` (a `unix:` socket, a proxy, a tunnel) and an idle timeout that lets a
   connection without calls go.
 - **The server's half of keepalive** (gRFC A8, A9), which belongs to `http`'s h2 server: refuse a client with
-  too many PINGs (`too_many_pings`), PING a silent client, end a connection by its age with a grace.
+  too many PINGs (`too_many_pings`), PING a silent client, end a connection by its age with a grace. What `http`
+  has of it today (read 2027-01-01): more frames in a row that move nothing than
+  `h2_limits.max_unproductive_frames` (1024), PING among them, end the connection with
+  GOAWAY(ENHANCE_YOUR_CALM), so a flood of PINGs costs what it sends and no more; a peer whose read timed out is
+  asked with a PING only while a WebSocket is open on the connection (`tunnelsOpen`), not for a call that
+  waits; a connection ends at `max_h2c_connection_ms` (4 h), reads and writes alike, at once and with the calls
+  that run on it.
 
 ## Roadmap
 

@@ -121,8 +121,9 @@ pub const Options = struct {
     /// Hard ceiling on a single **received** message, enforced against the
     /// length declared on the wire before any of its payload is accepted.
     /// gRPC's own default, and ours, is 4 MiB. This is a *message* bound: how
-    /// many of them a client may stream is up to the handler
-    /// (`http.Server.Options.max_body_bytes` is off, see `httpOptions`).
+    /// many of them a client may stream is up to `max_request_messages` and
+    /// the handler (`http.Server.Options.max_body_bytes` is off, see
+    /// `httpOptions`).
     max_recv_message_size: u32 = frame.default_max_recv_message_size,
     /// Ceiling on a single **sent** message; null = no local limit.
     max_send_message_size: ?u32 = null,
@@ -135,6 +136,27 @@ pub const Options = struct {
     /// the engine boundaries. Off, `grpc-timeout` is still parsed and
     /// surfaced — the handler decides.
     enforce_deadline: bool = true,
+    /// How long the request of a unary or server-streaming call may take to
+    /// arrive whole, its end of stream included, counted from the moment the
+    /// method begins (nanoseconds; 0 = for ever). Such a call has one request
+    /// message, so nothing honest needs long for it: a client that sends it a
+    /// few octets at a time, or never ends its stream, is answered
+    /// `DEADLINE_EXCEEDED` and gives its handler back. Looked at between two
+    /// reads of the request, so it ends a client that keeps sending; one that
+    /// sends nothing is ended by `http` (`h2_limits`, the dispatcher's
+    /// `stall_timeout_ms`). A method that reads a stream of requests has no
+    /// such clock unless it sets one (`Call.setReceiveDeadline`).
+    request_timeout_ns: u64 = 60 * std.time.ns_per_s,
+    /// The longest a call may last, whatever its client asked for
+    /// (nanoseconds; 0 = no limit of the server's). A call's deadline is the
+    /// earlier of this and its `grpc-timeout`: `Call.remaining` reports it
+    /// and `enforce_deadline` decides who acts on it, as for the client's
+    /// own. Off by default, because a stream that is meant to stay open
+    /// (`Watch`, a subscription) would end with it.
+    max_call_ns: u64 = 0,
+    /// The most messages one call may receive; the one after it fails the
+    /// call `RESOURCE_EXHAUSTED`. 0 = any number.
+    max_request_messages: usize = 0,
     /// Which `grpc-encoding`s a request may use. A message is inflated against
     /// `max_recv_message_size` (see `compress.zig`), so this is safe on.
     accept_encodings: compress.Accept = .{},
@@ -288,10 +310,13 @@ pub const Router = struct {
     /// all the same, or when another handler takes some of the requests, set
     /// `max_body_bytes` in what this returns.
     ///
-    /// Nothing bounds the number of messages, nor the time of a call whose
-    /// client sends no deadline: one that sends an empty message now and
-    /// then keeps its handler. A handler that reads a request stream has to
-    /// count or watch the clock itself.
+    /// The request of a unary or server-streaming call has a deadline
+    /// (`Options.request_timeout_ns`, a minute). A method that reads a
+    /// stream of requests has none by default: a client without a
+    /// `grpc-timeout` that sends an empty message now and then keeps its
+    /// handler. What bounds it is `Options.max_call_ns`,
+    /// `Options.max_request_messages`, or the handler's own
+    /// `Call.setReceiveDeadline`.
     ///
     /// `enable_h2c` is forced on: gRPC is HTTP/2 only, and prior-knowledge
     /// h2c is how the built-in accept loop speaks it. For gRPC over TLS,
@@ -472,6 +497,10 @@ fn dispatch(r: *const Router, c: *Call) anyerror!void {
         c.timeout = t;
         c.deadline_ns = r.options.clock.now() +| timeoutNanos(t);
     }
+    if (r.options.max_call_ns != 0) {
+        const own = r.options.clock.now() +| r.options.max_call_ns;
+        c.deadline_ns = if (c.deadline_ns) |theirs| @min(theirs, own) else own;
+    }
 
     const split = splitPath(c.req.path) orelse
         return c.failFmt(.unimplemented, "malformed method name: \"{s}\"", .{c.req.path});
@@ -562,7 +591,10 @@ pub const Call = struct {
     accept_encoding_in_status: bool = false,
 
     timeout: ?Timeout = null,
+    /// The earlier of the client's `grpc-timeout` and `Options.max_call_ns`.
     deadline_ns: ?u64 = null,
+    /// `setReceiveDeadline`.
+    receive_deadline_ns: ?u64 = null,
 
     messages_received: usize = 0,
     messages_sent: usize = 0,
@@ -603,7 +635,23 @@ pub const Call = struct {
         return c.timeout;
     }
 
-    /// Nanoseconds left before the deadline, or null when there is none.
+    /// The server's own deadline for what is left of the request: once `ns`
+    /// nanoseconds from now have passed, a `receive` that has to read fails
+    /// the call `DEADLINE_EXCEEDED`, whether or not the client set a deadline
+    /// and whatever `Options.enforce_deadline` says. 0 takes it away. A
+    /// message that is here whole is still handed over. What a unary and a server-streaming
+    /// method set from `Options.request_timeout_ns`; a method that reads a
+    /// stream calls it to bound the whole stream, or again after each message
+    /// to bound the wait for the next.
+    ///
+    /// It is looked at between two reads, as the call's deadline is: a read
+    /// that waits for a silent client is ended by `http`'s clocks.
+    pub fn setReceiveDeadline(c: *Call, ns: u64) void {
+        c.receive_deadline_ns = if (ns == 0) null else c.router.options.clock.now() +| ns;
+    }
+
+    /// Nanoseconds left before the deadline, the earlier of the client's
+    /// `grpc-timeout` and `Options.max_call_ns`, or null when there is none.
     /// Zero once it has passed.
     pub fn remaining(c: *const Call) ?u64 {
         const dl = c.deadline_ns orelse return null;
@@ -659,6 +707,9 @@ pub const Call = struct {
         while (true) {
             if (c.de.next() catch |e| return mapFrameError(e)) |msg| {
                 c.messages_received += 1;
+                const most = c.router.options.max_request_messages;
+                if (most != 0 and c.messages_received > most)
+                    return c.fail(.resource_exhausted, "more request messages than the server takes in one call");
                 if (!c.de.last_compressed) return msg;
                 // The frame's size was checked against the limit on the wire;
                 // the message it inflates to is checked while inflating.
@@ -671,6 +722,10 @@ pub const Call = struct {
                 return plain;
             }
             try c.checkDeadline();
+            if (c.receive_deadline_ns) |dl| {
+                if (c.router.options.clock.now() >= dl)
+                    return c.fail(.deadline_exceeded, "the request did not arrive in the server's time for it");
+            }
             var w: Writer = .fixed(c.read_buf);
             const n = c.req.reader().stream(&w, .limited(c.read_buf.len)) catch |err| switch (err) {
                 error.EndOfStream => {
@@ -1050,6 +1105,7 @@ pub fn Methods(comptime Req: type, comptime Rep: type) type {
             const Impl = struct {
                 fn run(c: *Call) anyerror!void {
                     var s: Stream = .{ .call = c };
+                    c.setReceiveDeadline(c.router.options.request_timeout_ns);
                     var got = try s.receive() orelse
                         return c.fail(.internal, "unary request carried no message");
                     defer got.deinit();
@@ -1072,6 +1128,7 @@ pub fn Methods(comptime Req: type, comptime Rep: type) type {
             const Impl = struct {
                 fn run(c: *Call) anyerror!void {
                     var s: Stream = .{ .call = c };
+                    c.setReceiveDeadline(c.router.options.request_timeout_ns);
                     var got = try s.receive() orelse
                         return c.fail(.internal, "server-streaming request carried no message");
                     defer got.deinit();
