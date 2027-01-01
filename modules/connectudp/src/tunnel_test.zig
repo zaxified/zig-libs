@@ -999,7 +999,7 @@ test "a proxy that carries the longest payloads reads such a capsule whole, and 
     try up.flush();
     try testing.expectEqualStrings("hi", try peer.receive(&buf, &from));
     try rig.settles("dropped_to_target", 1);
-    try testing.expectEqual(1, rig.proxy.stats().to_target);
+    try rig.settles("to_target", 1);
     try testing.expectEqual(1, rig.proxy.stats().open);
 
     // 1 + 65528: read whole as well, and then it is a payload longer than UDP has.
@@ -1123,7 +1123,8 @@ test "over HTTP/1.1 under TLS the tunnel carries both ways, and a write to a cli
     try up.writer().writeAll("\x00\x05\x00late");
     try up.flush();
     try testing.expectEqualStrings("late", try peer.receive(&buf, &from));
-    try testing.expectEqual(2, rig.proxy.stats().to_target);
+    // Counted behind the send, on the handler's thread: the target may have it first.
+    try rig.settles("to_target", 2);
 }
 
 test "over HTTP/3 a client that takes nothing of its capsules is ended by the server's bound for an answer nobody takes" {

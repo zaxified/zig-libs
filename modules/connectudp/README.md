@@ -118,7 +118,8 @@ last label is a number or `0x…` is refused: a resolver may read `127.1` or `0x
 
 - HTTP/2 at the proxy: `http`'s HTTP/2 server accepts an extended CONNECT for WebSockets only. `connect` goes through
   `http.Client`, which sends an extended CONNECT over HTTP/2 too, but no test here has a proxy that speaks it.
-- CONNECT-IP (RFC 9484), listening for UDP from any peer (`connect-udp-listen`), and the extensions that register
+- CONNECT-IP (RFC 9484; that is [`connectip`](../connectip/README.md)), listening for UDP from any peer
+  (`connect-udp-listen`), and the extensions that register
   Context IDs: payloads of a Context ID other than 0 are dropped, as RFC 9298 section 5 says.
 - A choice of the source address or interface of the proxy's socket, and a proxy that chains to another.
 
