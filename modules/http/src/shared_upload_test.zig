@@ -24,6 +24,12 @@ const Backend = struct {
     answer: std.Io.Event = .unset,
     then: Then,
     connections: std.atomic.Value(usize) = .init(0),
+    /// Set before `run` is canceled. A cancelation is delivered once, and the
+    /// one that ends a connection (`serve`, whose errors are the connection's)
+    /// would leave `run` in an `accept` nothing ends: on a busy machine the
+    /// cancel comes before the backend has seen its client close, and the test
+    /// binary hung so in a tenth of 32 runs side by side (2027-01-01).
+    stopping: std.atomic.Value(bool) = .init(false),
 
     /// What it does with the rest of the upload after that.
     const Then = enum {
@@ -35,7 +41,7 @@ const Backend = struct {
     };
 
     fn run(b: *Backend) void {
-        while (true) {
+        while (!b.stopping.load(.acquire)) {
             const s = b.listener.accept(b.io) catch return;
             defer s.close(b.io);
             _ = b.connections.fetchAdd(1, .acq_rel);
@@ -139,6 +145,7 @@ fn early(prime: *const fn (client: *Client, url: []const u8) anyerror!void, then
     var backend: Backend = .{ .io = io, .listener = &listener, .then = then };
     var backing = try io.concurrent(Backend.run, .{&backend});
     defer {
+        backend.stopping.store(true, .release);
         backing.cancel(io);
         listener.deinit(io);
     }
