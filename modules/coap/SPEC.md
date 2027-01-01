@@ -6,7 +6,7 @@
 
 **Scope:** core — libcoap; resource registry, `.well-known/core` discovery (RFC 6690 link-format + §4.1 filter), RFC 8132/7967/9175/8974 named codes, options and extended tokens (2026-11-13); RFC 8323 TCP/TLS framing and signaling, RFC 9175 Echo/Request-Tag state, combined Block1+Block2, RFC 7252 §8 multicast rules; remaining gaps: no WebSockets (RFC 8323 §4), no RFC 7390 group-management resources (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-31 (768/784, 16 eq) · src 1497e0c22500bd3d
+**Audit:** review 2026-10-06 · mutation 2027-01-01 (776/792, 16 eq) · src 6a91a05b3b3889dd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, COAP_FUZZ) · ct n/a — plain CoAP codec (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; caller clocks and lifetimes now saturate where reliability deadlines and the dedup expiry used to overflow; 2 LOW noted)
 
@@ -213,6 +213,11 @@ Known limit: `Registry.register`/`tryRegister` truncate a token longer than 8 oc
 `...From` functions of `observe.zig`), ReleaseSafe, schemata: 33 mutants, 33 killed, 0 open. Two survived the suite
 and are killed by tests added for them: a source at its cap is refused a key that only another source holds, and an
 acknowledgement from a source with no subscription changes nothing.
+
+**Delta mutation 2027-01-01** (the lifetime of an operation in `echo.RequestTagTracker`: `expire`, its call in
+`onBlock`, the saturating sum, the three places an expiry is written), ReleaseSafe, schemata: 8 mutants, 8 killed, 0
+open. One of them, an expiry pass that skips the entry after a removed one, is killed by a case added for it (two
+operations that lie side by side and expire in one pass).
 
 ## Backlog / deferred
 
