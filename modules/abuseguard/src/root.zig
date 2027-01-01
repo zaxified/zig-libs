@@ -4940,6 +4940,7 @@ test "middleware behind a proxy: a client its strikes greylisted is answered 403
     const refused = runWirePeer(&r, wire("/ok", bad), &buf, proxy);
     try expectStatus(refused, "403");
     try testing.expect(std.mem.endsWith(u8, refused, "\r\n\r\nForbidden\n"));
+    try testing.expect(std.ascii.findIgnoreCase(refused, "\r\ncontent-type: text/plain\r\n") != null);
     try testing.expectEqual(@as(u64, 1), g.refusedRequests());
     try expectStatus(runWirePeer(&r, wire("/ok", good), &buf, proxy), "200");
     try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, proxy), "200");
