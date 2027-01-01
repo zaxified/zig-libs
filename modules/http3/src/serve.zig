@@ -157,8 +157,10 @@ pub const Options = struct {
         /// that spreads datagrams by address. Another port of the same address, a NAT that forgot, is followed anyway.
         migration: bool = true,
         /// What all connections of a worker may hold together, in octets: their state, what clients sent and nobody read, what
-        /// they were sent and did not acknowledge, bodies that are collected, what handlers wrote. 0: no more than each of them may
-        /// (that is some 5 MiB of answers alone for a client that asks for much and takes little, times `max`). Below 1 MiB it is `InvalidOptions`.
+        /// they were sent and did not acknowledge, bodies that are collected, what handlers wrote. Null: 1 GiB divided by `workers`,
+        /// and 64 MiB at least (`memory`). 0: no more than each of them may (that is some 5 MiB of answers alone for a client that
+        /// asks for much and takes little, and 16 MiB of requests nobody reads, times `max`: more than a machine has), and nothing
+        /// is counted. Below 1 MiB it is `InvalidOptions`.
         ///
         /// Each may hold an eighth of what is free. Past it its requests begin one at a time and its answers get slower; from half of
         /// the whole on nothing is kept ready that cannot go soon. Requests that wait for a handler may have a quarter of that eighth,
@@ -168,10 +170,16 @@ pub const Options = struct {
         /// may go, and nobody for what he was sent. `Stats.transport` counts it; SPEC says by what it may be passed.
         ///
         /// An idle connection takes its state, some 12 KiB, and 16 KiB that are laid aside for it. So about 2300 of them for each 64 MiB
-        /// have a place, and whoever wants the 10 000 of `max` on a worker needs some 280 MiB for it.
+        /// have a place, and whoever wants the 10 000 of `max` on a worker needs some 280 MiB for it: what null gives to each of
+        /// up to three workers, and not to each of four or more.
         ///
         /// Not in it: the stacks of handlers and what they allocate themselves, the tables for `max` and the buffers of the sockets.
-        max_memory: u64 = 0,
+        max_memory: ?u64 = null,
+
+        /// `max_memory` for each of so many workers, 0: none.
+        pub fn memory(n: *const Connections, workers: u16) u64 {
+            return n.max_memory orelse @max(64 << 20, (1 << 30) / @as(u64, workers));
+        }
     };
 
     /// Requests in the first flight of a client that comes back (0-RTT). Whoever records them can send them again:
@@ -606,7 +614,7 @@ pub const Server = struct {
     fn check(o: *const Options) error{InvalidOptions}!void {
         const h = &o.http;
         if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
-        if (o.connections.max_memory != 0 and o.connections.max_memory < 1 << 20) return error.InvalidOptions;
+        if (o.connections.max_memory) |m| if (m != 0 and m < 1 << 20) return error.InvalidOptions;
         if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or h.ceiling != null or h.own != null or h.rejected != null or
             o.address_check.unproved_factor == 0 or o.address_check.unproved_factor > 3 or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;

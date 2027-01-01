@@ -191,6 +191,8 @@ test "handlers: a host has `most`, one that meets it in one row only is not coun
     const second_only = Handlers.placeOf(6 | 9 << 32);
     // A place is the name modulo the row.
     try testing.expectEqual(at, Handlers.placeOf(host + Handlers.places + (Handlers.places << 32)));
+    // And each row is used whole.
+    try testing.expectEqual(@as(u32, 600 | 700 << 16), Handlers.placeOf(600 | 700 << 32));
 
     for (0..3) |_| try testing.expect(x.begin(at));
     try testing.expect(!x.begin(at));

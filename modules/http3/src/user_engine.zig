@@ -548,6 +548,7 @@ pub const Engine = struct {
     pub fn init(e: *Engine, gpa: Allocator, io: Io, setup: *const serve.Setup) serve.InitError!void {
         const o = setup.options;
         const n = &o.connections;
+        const memory = n.memory(o.workers);
         const first = firstWindows(n, o.http.limits.max_streams_bidi) orelse return error.InvalidOptions;
         e.* = .{
             .gpa = gpa,
@@ -629,7 +630,7 @@ pub const Engine = struct {
                 .hosts = .{ .most = n.per_address orelse @max(1, n.max / 4) },
                 .shares = setup.shares,
                 .names = setup.host_names,
-                .counts = n.max_memory != 0,
+                .counts = memory != 0,
                 .random = .init(seed),
                 .tls = tls,
             };
@@ -653,7 +654,7 @@ pub const Engine = struct {
                 .unproved_factor = o.address_check.unproved_factor,
                 .retries_per_second = retriesOf(o.address_check),
                 .used_tokens = if (e.used) |*m| m else null,
-                .ceiling = if (n.max_memory == 0) null else .{ .octets = n.max_memory, .close_code = code.excessive_load },
+                .ceiling = if (memory == 0) null else .{ .octets = memory, .close_code = code.excessive_load },
                 // What is null the group draws.
                 .keys = if (o.host_key == null) .{} else .{ .token = &e.keys.token, .reset = &e.keys.reset },
             },
@@ -1082,6 +1083,22 @@ test "a proved client whose host has its connections is refused before anybody i
     try t.expectEqual(@as(u32, 1), door.asked);
     try t.expectEqual(@as(u64, 1), a.refused_address.load(.monotonic));
 
+    // Where a host has no bound on its connections a proved client is let in and counted nowhere, and its
+    // handlers still have their home.
+    a.hosts.most = 0;
+    const free = a.incoming(&in);
+    try t.expect(free == .accept);
+    const r: *Peer = @ptrCast(@alignCast(free.accept.arg.?));
+    try t.expectEqual(@as(?u64, null), r.host);
+    try t.expect(!r.unplaced);
+    try t.expectEqual(host_share.Handlers.placeOf(host), r.home.load(.monotonic));
+    a.unopened(r);
+    a.hosts.most = 1;
+    try t.expectEqual(@as(u32, 1), a.hosts.of(host));
+    try t.expectEqual(@as(u32, 2), door.asked);
+    try t.expectEqual(@as(u32, 1), door.back);
+    try t.expectEqual(@as(u64, 1), a.refused_address.load(.monotonic));
+
     // Who proved nothing is not counted, and waits for the proof wherever a host has a share of something.
     in.validated = .new_token;
     for ([_]struct { most: u32, shares: ?*host_share.Handlers, waits: bool }{
@@ -1102,13 +1119,13 @@ test "a proved client whose host has its connections is refused before anybody i
     a.hosts.most = 1;
     a.shares = null;
     try t.expectEqual(@as(u32, 1), a.hosts.of(host));
-    try t.expectEqual(@as(u32, 4), door.asked);
-    try t.expectEqual(@as(u32, 3), door.back);
+    try t.expectEqual(@as(u32, 5), door.asked);
+    try t.expectEqual(@as(u32, 4), door.back);
 
     // Its place comes back with it.
     a.unopened(p);
     try t.expectEqual(@as(u32, 0), a.hosts.of(host));
-    try t.expectEqual(@as(u32, 4), door.back);
+    try t.expectEqual(@as(u32, 5), door.back);
 
     // Memory for the client and none for the table, which is empty and has to grow.
     a.hosts.deinit(t.allocator);
@@ -1117,8 +1134,8 @@ test "a proved client whose host has its connections is refused before anybody i
     a.gpa = some.allocator();
     in.validated = .fresh_token;
     try t.expect(a.incoming(&in) == .refuse);
-    try t.expectEqual(@as(u32, 5), door.asked);
-    try t.expectEqual(@as(u32, 5), door.back);
+    try t.expectEqual(@as(u32, 6), door.asked);
+    try t.expectEqual(@as(u32, 6), door.back);
     try t.expectEqual(@as(u32, 0), a.hosts.of(host));
     // Not the host's doing.
     try t.expectEqual(@as(u64, 1), a.refused_address.load(.monotonic));

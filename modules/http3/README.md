@@ -337,7 +337,9 @@ begins with an equal share of seven eighths of the first, divided by `http.limit
 256 KiB), so uploads that wait for a handler never keep out those that have one. For less memory for each connection
 lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
 
-**What all of them together can** is bounded only if you say so: `connections.max_memory`, octets for each worker. Under it large answers
+**What all of them together can** is `connections.max_memory`, octets for each worker: by default 1 GiB divided by the workers, and 64 MiB at least
+(0: no bound, and then it is 5 MiB of answers and 16 MiB of requests for each of `max` connections, which no machine has). With four workers or more the default has
+room for fewer idle connections than `max`, some 2,300 for each 64 MiB: say more if you want them all. Under it large answers
 get slower first, then new clients are refused, and a client that has many requests wait gets the newest of them rejected with H3_REQUEST_REJECTED,
 which it may send again. Only when it is passed all the same are connections closed: those with most request octets that no handler has read.
 Give it tens of MiB: with 1 to 4 MiB also one honest client gets requests rejected. Many clients that send at once can pass it for a moment (SPEC, "What is not promised").

@@ -557,7 +557,7 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 | … from many connections of one address | `handlers.per_address` 24 of the 32, those that wait for a thread among them: a quarter of the pool is the others' | H3_REQUEST_REJECTED: may be sent again (`rejected_address`) |
 | … from many addresses | `handlers.queued` 1024 | H3_REQUEST_REJECTED: may be sent again |
 | octets nobody reads yet | `connections.max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | the client waits |
-| all of it at once, from many connections | `connections.max_memory` for each worker, none by default; see below | slower, then refused, then closed |
+| all of it at once, from many connections | `connections.max_memory` for each worker, by default 1 GiB divided by the workers and 64 MiB at least; see below | slower, then refused, then closed |
 | answers it does not take | "Bounds of the server": 60 s without an octet, then the request ends and with it the handler's wait | reset |
 | 0-RTT sent again | the ticket is good once (`remembered`, 16 384 tickets) | not taken as early data, served after the handshake |
 
@@ -595,7 +595,7 @@ hold no thread of the server's. Memory has no share: `max_memory` bounds all of 
 And **whoever has all clients behind one address, a proxy of their own or a load test from one machine, has to set both
 to 0,** or sees H3_REQUEST_REJECTED with three quarters of the pool busy.
 
-**The memory of all connections** (`connections.max_memory`, 2026-12-27). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
+**The memory of all connections** (`connections.max_memory`, 2026-12-27; on by default since 2027-01-01: null is 1 GiB divided by the workers, 64 MiB at least, which is the rule the first server built on this module had chosen for itself; what the count costs a request was not measured for this change: the module's whole suite took 115 s with it and 110 s without, one run each, which is no measurement). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
 its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. The worker's own thread, which makes nearly all of these allocations (all of them where handlers are fibers of a loop), counts without a locked instruction and
 adds its part to the sum of all before the endpoint weighs it again: at the end of each of its callbacks, and with `Driver.loops` at the start of `turn`, for what handlers on the loop's thread did since. So the sum is whole at every look, as when
 every thread added to it at once (2026-12-30; `user_engine.App.settle`). It rests on a worker having one thread for life, which `attach` and `turn` ask for: a turn on another thread is no danger to memory, and makes the sum late. **A connection may hold an eighth of what is free, its
@@ -1530,9 +1530,10 @@ over a kernel's QUIC sockets has to answer these.
 - **What the exposure audit of 2026-12-31 read and did not fix** (from the code, not run). The server's own
   refusals (reset and glitch budgets, timeouts, 431 and 413) are not counted in `Server.stats()`, so an operator
   under attack sees `quic`'s counters only. Three known or documented ones were confirmed as the ways one host
-  takes the server from the others at the defaults. Two are closed since 2027-01-01 ("The shares of one address"):
-  all 10,000 connection places held with PINGs, and four connections of eight slow readers that hold all 32 handler
-  threads. The third is open: no bound on the memory of all connections (`ceiling` null, `max_memory` 0, README).
+  takes the server from the others at the defaults. All three are closed since 2027-01-01: all 10,000 connection
+  places held with PINGs, and four connections of eight slow readers that hold all 32 handler threads ("The shares
+  of one address"); no bound on the memory of all connections (`max_memory` has a default, "The memory of all
+  connections"). What is left of them is in the entry "A bound for one client address", below.
 - **A body that begins while the owner has no rest has no looks until the next rest** (2026-12-30, read in the
   mutation run over `body_limits`, not reproduced). `looks_due` is worked out in `nextClock`, which `rest` calls only
   when a turn ends in `.wait`. A body with a rate that begins in a run of turns that all end in `.again` is not looked
