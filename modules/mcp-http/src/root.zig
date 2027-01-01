@@ -88,7 +88,8 @@
 //! var server = mcp.Server.init(gpa, .{ .name = "netops", .version = "1.0" });
 //! defer server.deinit();
 //! try server.addTool(.{ ... });
-//! var transport = mcphttp.Transport{ .gpa = gpa, .server = &server };
+//! var mutex: mcphttp.IoLock = .{ .io = io };
+//! var transport = mcphttp.Transport{ .gpa = gpa, .server = &server, .lock = mutex.lock() };
 //! try router.use(transport.middleware()); // after any auth/origin middleware
 //! ```
 //!
@@ -96,8 +97,9 @@
 //!
 //! `mcp.Server` holds mutable state (e.g. `client_initialized`) and is not
 //! internally synchronized; `http.Server` serves from several connection
-//! threads. Inject `Transport.lock` (see `Lock`) to serialize `handleMessage`
-//! under a threaded server, or run the server single-threaded. Nothing is read
+//! threads. `Transport.lock` serializes `handleMessage`, and it has no default:
+//! `IoLock` is the one for a server; `.none` says that one task serves
+//! everything. Nothing is read
 //! from or written to a peer under the lock: what `mcp` says goes into memory
 //! (`SseAdapter`, `Listens`), and a client that does not read keeps only its
 //! own request waiting.
@@ -125,18 +127,18 @@ pub const meta = .{
     .targets = .{.linux64},
     .platform = .any,
     .role = .server,
-    // Reentrant except the shared mcp.Server — inject Lock under a threaded
-    // http.Server (documented).
+    // Reentrant except the shared mcp.Server, which the required
+    // `Transport.lock` serializes.
     .concurrency = .reentrant,
     .model_after = "MCP Streamable HTTP transport (2026-07-28 and 2025-06-18); python-sdk captured session as oracle",
     .deps = .{ "router", "http", "mcp", "clock", "aaa-gate", "netaddr" },
 };
 
 /// Serialization seam for the shared `mcp.Server` under a multi-threaded
-/// `http.Server` (same shape as `jwt.Lock`). Default `.none` is a no-op —
-/// correct for a single-threaded server or an externally-synchronized one.
-/// Plug a `std.Io.Mutex` in for the default threaded server (the example is at
-/// `jwt.Lock`). Never a spinlock: the lock is held while a tool runs.
+/// `http.Server` (same shape as `jwt.Lock`). `IoLock` is one, for every
+/// server; `.none` is a no-op, correct only where one thread, and one task at
+/// a time, serves every request. Never a spinlock: the lock is held while a
+/// tool runs.
 pub const Lock = struct {
     ctx: ?*anyopaque = null,
     lockFn: *const fn (?*anyopaque) void = noop,
@@ -150,6 +152,32 @@ pub const Lock = struct {
     }
     fn release(l: Lock) void {
         l.unlockFn(l.ctx);
+    }
+};
+
+/// The `Lock` of a server with threads: a `std.Io.Mutex`. `io` is the one the
+/// server runs on. Keep it where it does not move; `lock()` points into it.
+///
+/// ```zig
+/// var mutex: mcp_http.IoLock = .{ .io = io };
+/// var transport: mcp_http.Transport = .{ .gpa = gpa, .server = &server, .lock = mutex.lock() };
+/// ```
+pub const IoLock = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn lock(l: *IoLock) Lock {
+        return .{ .ctx = l, .lockFn = acquire, .unlockFn = release };
+    }
+
+    fn acquire(ctx: ?*anyopaque) void {
+        const l: *IoLock = @ptrCast(@alignCast(ctx.?));
+        l.mutex.lockUncancelable(l.io);
+    }
+
+    fn release(ctx: ?*anyopaque) void {
+        const l: *IoLock = @ptrCast(@alignCast(ctx.?));
+        l.mutex.unlock(l.io);
     }
 };
 
@@ -1010,8 +1038,11 @@ pub const Transport = struct {
     path: []const u8 = "/mcp",
     /// Largest POST body accepted before answering 413. Default 4 MiB.
     max_body: usize = 4 << 20,
-    /// Serialize `handleMessage` (see `Lock`). Default `.none`.
-    lock: Lock = .none,
+    /// Serializes `handleMessage`. No default, on purpose: `http.Server`
+    /// serves from several threads and `mcp.Server` is for one at a time, so
+    /// a transport without a lock is right only where the caller knows that
+    /// one task serves everything. `IoLock` for a server, `.none` to say so.
+    lock: Lock,
     /// Allowed `Origin` header values (ASCII case ignored) — the MCP-mandated
     /// DNS-rebinding defense for a locally-bound server (browser JS on another
     /// site cannot forge `Origin`). **Empty ⇒ every origin is accepted** (the
@@ -1133,8 +1164,8 @@ pub const Transport = struct {
     /// canceled. Start it with `io.concurrent` once `Events.attach` ran, and
     /// cancel it before the server's `Events` goes away. Needs `listens`, or
     /// there is no stream to serve, and a real `lock`: this is a second thread
-    /// on `mcp.Server`, and the default `Lock.none` lets it race the requests
-    /// even of a server that has one thread.
+    /// on `mcp.Server`, and `Lock.none` lets it race the requests even of a
+    /// server that has one thread.
     pub fn runEvents(t: *const Transport, io: std.Io) std.Io.Cancelable!void {
         const events = t.server.events orelse return;
         while (true) {
@@ -2736,7 +2767,7 @@ test "POST initialize → 200 application/json with a result" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2760,7 +2791,7 @@ test "POST tools/list → the registered tool; tools/call → its result" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2785,7 +2816,7 @@ test "POST a notification → 202 Accepted, no body" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2803,7 +2834,7 @@ test "non-/mcp path passes through; GET /mcp → 405" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2825,7 +2856,7 @@ test "Origin allowlist: match → 200, mismatch → 403, absent → allowed" {
     var server = try buildServer(gpa);
     defer server.deinit();
     const origins = [_][]const u8{"http://localhost:7717"};
-    var transport = Transport{ .gpa = gpa, .server = &server, .allowed_origins = &origins };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .allowed_origins = &origins };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2870,7 +2901,7 @@ test "SSE-on-POST: Accept text/event-stream → response delivered as an SSE dat
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2894,7 +2925,7 @@ test "SSE-on-POST: tool progress notifications stream live, then the result" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2915,7 +2946,7 @@ test "SSE-on-POST: a notification with SSE Accept → 202, no stream started" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2933,7 +2964,7 @@ test "stream=.off forces application/json even when the client accepts SSE" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .stream = .off };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .stream = .off };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -2954,7 +2985,7 @@ test "sessions: initialize assigns Mcp-Session-Id; missing/unknown → 404; DELE
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3001,7 +3032,7 @@ test "sessions: tearing a session down also drops its server-side handshake stat
     server.max_peers = 2;
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3042,7 +3073,7 @@ test "sessions: GET streams pushed events as SSE; Last-Event-ID replays only new
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3089,7 +3120,7 @@ test "sessions: GET/DELETE with an unknown session → 404" {
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3105,7 +3136,7 @@ test "oversized POST body → 413" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .max_body = 16 };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .max_body = 16 };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3123,7 +3154,7 @@ test "a body over the server's member bound → 413, as too large" {
     var server = try buildServer(gpa);
     defer server.deinit();
     server.max_object_members = 4;
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3158,7 +3189,7 @@ test "POST body cap boundary: exactly max_body is accepted, one byte over → 41
 
     var buf: [8192]u8 = undefined;
     inline for (.{ .{ json.len, false }, .{ json.len - 1, true } }) |c| {
-        var transport = Transport{ .gpa = gpa, .server = &server, .max_body = c[0] };
+        var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .max_body = c[0] };
         var r = router.Router.init(gpa);
         defer r.deinit();
         try r.use(transport.middleware());
@@ -3208,7 +3239,7 @@ test "stateless single_client: POST of a JSON-RPC response → 202 and the handl
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .stateless_responses = .single_client };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .stateless_responses = .single_client };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3283,7 +3314,7 @@ test "stateless: a third party's response POST must not resolve another client's
         .handler = samplingTool,
         .ctx = &bystander,
     });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3356,7 +3387,7 @@ test "stateless single_client: the opt-in really does correlate any client's res
         .handler = samplingTool,
         .ctx = &victim,
     });
-    var transport = Transport{ .gpa = gpa, .server = &server, .stateless_responses = .single_client };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .stateless_responses = .single_client };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3434,7 +3465,7 @@ test "sessions: a response POSTed on another session cannot resolve the request"
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3538,7 +3569,7 @@ test "application/json mode: a tool's outbound request never lands in the body" 
     });
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3577,7 +3608,7 @@ test "SSE mode: a tool's outbound request streams as its own event before the re
         .input_schema = "{\"type\":\"object\"}",
         .handler = askTool,
     });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3653,7 +3684,7 @@ test "GET: a malformed Last-Event-ID header replays the whole buffer, not nothin
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3712,7 +3743,7 @@ test "oracle: the real python-mcp client's initialize request negotiates the rea
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3738,7 +3769,7 @@ test "oracle: notifications/initialized (real client bytes) -> 202, matching the
     const gpa = testing.allocator;
     var server = try buildOracleServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3756,7 +3787,7 @@ test "oracle: tools/list (real client bytes) lists this module's tools" {
     const gpa = testing.allocator;
     var server = try buildOracleServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3778,7 +3809,7 @@ test "oracle: tools/call \"echo\" (real client bytes) reproduces the real argume
     const gpa = testing.allocator;
     var server = try buildOracleServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3820,7 +3851,7 @@ test "oracle: tools/call \"work\" (real client bytes) reproduces the real progre
     const gpa = testing.allocator;
     var server = try buildOracleServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
 
     var r = router.Router.init(gpa);
     defer r.deinit();
@@ -3869,7 +3900,7 @@ test "regression: a POST whose body has a member with no value is answered, not 
     const gpa = std.testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4247,7 +4278,7 @@ test "a failed initialize releases its session and announces no id (JSON path)" 
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4273,7 +4304,7 @@ test "a failed initialize on the SSE path releases its session; the announced id
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4361,7 +4392,7 @@ test "releaseMinted drops the session and the server's handshake state for it" {
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4393,7 +4424,7 @@ test "a JSON initialize that runs out of memory releases the session it minted" 
         defer server.deinit();
         var sessions = Sessions.init(gpa);
         defer sessions.deinit();
-        var transport = Transport{ .gpa = fa.allocator(), .server = &server, .sessions = &sessions };
+        var transport = Transport{ .gpa = fa.allocator(), .server = &server, .lock = .none, .sessions = &sessions };
         var r = router.Router.init(gpa);
         defer r.deinit();
         try r.use(transport.middleware());
@@ -4422,7 +4453,7 @@ test "close() actually ends the session it marks" {
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4484,7 +4515,7 @@ test "2026-07-28: a modern tools/call is served statelessly — even with sessio
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4505,7 +4536,7 @@ test "2026-07-28: header problems are 400 HeaderMismatch before the server runs"
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4531,7 +4562,7 @@ test "2026-07-28: an unsupported revision is 400, an unknown method 404, an ordi
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4561,7 +4592,7 @@ test "2026-07-28 SSE: progress streams live then the result; a lone result stays
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4585,7 +4616,7 @@ test "2026-07-28 SSE: subscriptions/listen is the acknowledgment then the gracef
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4616,7 +4647,7 @@ test "2026-07-28: a multi round-trip tool over HTTP — InputRequiredResult, the
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "deploy", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = askingTool });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4650,7 +4681,7 @@ test "2026-07-28: Mcp-Param headers are checked against the tool's x-mcp-header 
         ,
         .handler = echoTool,
     });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4671,7 +4702,7 @@ test "the session era is untouched: an initialize-era POST under a session-revis
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4925,7 +4956,7 @@ pub fn fuzzWire(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
     const origins = [_][]const u8{"https://ok.example"};
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions, .allowed_origins = &origins };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions, .allowed_origins = &origins };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5080,7 +5111,7 @@ test "405 names the methods the endpoint takes, and a full session table is 429"
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var plain = Transport{ .gpa = gpa, .server = &server };
+    var plain = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r1 = router.Router.init(gpa);
     defer r1.deinit();
     try r1.use(plain.middleware());
@@ -5092,7 +5123,7 @@ test "405 names the methods the endpoint takes, and a full session table is 429"
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
     sessions.max_sessions = 1;
-    var with = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var with = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r2 = router.Router.init(gpa);
     defer r2.deinit();
     try r2.use(with.middleware());
@@ -5115,7 +5146,7 @@ test "GET: an empty queue is a heartbeat that keeps the session; a closed one en
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5175,7 +5206,7 @@ test "an evicted session takes its server-side handshake state with it" {
     defer sessions.deinit();
     sessions.max_sessions = 1;
     sessions.max_idle_ns = 0;
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5276,7 +5307,7 @@ test "2026-07-28: a notification is 202 with no body, whichever Accept it sends"
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5298,7 +5329,7 @@ test "SSE: a response larger than the stream buffer arrives once, byte for byte"
     const gpa = testing.allocator;
     var server = try buildOracleServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5313,7 +5344,7 @@ test "a POST whose body ends before its Content-Length is a 400" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5324,20 +5355,57 @@ test "a POST whose body ends before its Content-Length is a 400" {
 
 // ── held listens and cancellation over a real socket ───────────────────────
 
-const IoLock = struct {
-    m: std.Io.Mutex = .init,
-    fn lock(ctx: ?*anyopaque) void {
-        const self: *IoLock = @ptrCast(@alignCast(ctx.?));
-        self.m.lockUncancelable(testing.io);
+test "Transport.lock has no default: a transport without a lock has to say so" {
+    const info = @typeInfo(Transport).@"struct";
+    inline for (info.field_names, info.field_attrs) |name, attrs| {
+        if (comptime std.mem.eql(u8, name, "lock")) {
+            try testing.expect(attrs.default_value_ptr == null);
+            break;
+        }
+    } else return error.NoLockField;
+}
+
+test "IoLock keeps every other thread out between acquire and release" {
+    const Shared = struct {
+        mu: IoLock = .{ .io = testing.io },
+        inside: std.atomic.Value(u32) = .init(0),
+        overlaps: std.atomic.Value(u32) = .init(0),
+        total: u32 = 0,
+
+        fn work(s: *@This()) void {
+            const lock = s.mu.lock();
+            for (0..200) |_| {
+                lock.acquire();
+                defer lock.release();
+                if (s.inside.fetchAdd(1, .seq_cst) != 0) _ = s.overlaps.fetchAdd(1, .seq_cst);
+                const before = s.total;
+                std.Thread.yield() catch {};
+                s.total = before + 1;
+                _ = s.inside.fetchSub(1, .seq_cst);
+            }
+        }
+    };
+    var s: Shared = .{};
+    // Held through the seam: the mutex itself is taken, and free again after.
+    const lock = s.mu.lock();
+    lock.acquire();
+    try testing.expect(!s.mu.mutex.tryLock());
+    lock.release();
+    try testing.expect(s.mu.mutex.tryLock());
+    s.mu.mutex.unlock(testing.io);
+
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    defer for (threads[0..started]) |t| t.join();
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Shared.work, .{&s});
+        started += 1;
     }
-    fn unlock(ctx: ?*anyopaque) void {
-        const self: *IoLock = @ptrCast(@alignCast(ctx.?));
-        self.m.unlock(testing.io);
-    }
-    fn iface(self: *IoLock) Lock {
-        return .{ .ctx = self, .lockFn = lock, .unlockFn = unlock };
-    }
-};
+    for (threads[0..started]) |t| t.join();
+    started = 0;
+    try testing.expectEqual(@as(u32, 0), s.overlaps.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 4 * 200), s.total);
+}
 
 fn sleepMs(io: std.Io, ms: u32) void {
     const d: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake };
@@ -5423,8 +5491,8 @@ test "held listen: notifications pushed from another thread stream live, finishA
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5477,8 +5545,8 @@ test "held listen: two listens on one server each get only what they asked for" 
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5521,8 +5589,8 @@ test "held listen: the client closing ends it and drops the subscription" {
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5547,7 +5615,7 @@ test "held listen: without Transport.listens the listen is acknowledged and clos
     var server = try buildServer(gpa);
     defer server.deinit();
     server.push = true;
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5583,7 +5651,7 @@ test "2026-07-28: closing the connection of a running tools/call cancels it (Too
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5613,8 +5681,8 @@ test "2026-07-28: a client that left while its tools/call waited for the transpo
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5648,7 +5716,7 @@ test "2026-07-28: a chunked tools/call body is still watched (cancellation reach
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5695,7 +5763,7 @@ fn getWire(buf: []u8, sid: []const u8, last_event_id: ?u64) []const u8 {
 const HeldGetRig = struct {
     server: mcp.Server,
     sessions: Sessions,
-    mu: IoLock = .{},
+    mu: IoLock = .{ .io = testing.io },
     transport: Transport = undefined,
     r: router.Router = undefined,
     live: Live = undefined,
@@ -5703,8 +5771,8 @@ const HeldGetRig = struct {
     fn start(rig: *HeldGetRig, gpa: std.mem.Allocator, hold_get: bool) !bool {
         rig.server = try buildServer(gpa);
         rig.sessions = Sessions.init(gpa);
-        rig.mu = .{};
-        rig.transport = .{ .gpa = gpa, .server = &rig.server, .sessions = &rig.sessions, .lock = rig.mu.iface(), .hold_get = hold_get };
+        rig.mu = .{ .io = testing.io };
+        rig.transport = .{ .gpa = gpa, .server = &rig.server, .sessions = &rig.sessions, .lock = rig.mu.lock(), .hold_get = hold_get };
         rig.r = router.Router.init(gpa);
         try rig.r.use(rig.transport.middleware());
         if (!try rig.live.start(&rig.r)) {
@@ -5937,7 +6005,7 @@ test "auth: RFC 9728 document, 401 challenges, 403 scopes, handlers see the toke
     const gpa = testing.allocator;
     var server = try buildAuthServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .auth = &test_mcp_auth };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .auth = &test_mcp_auth };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6002,7 +6070,7 @@ test "auth: scope_for cannot be evaded with long keys or unreadable bodies (swee
     const gpa = testing.allocator;
     var server = try buildAuthServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .auth = &test_mcp_auth };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .auth = &test_mcp_auth };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6052,7 +6120,7 @@ test "auth: GET and DELETE of a session endpoint are gated too" {
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions, .auth = &test_mcp_auth };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions, .auth = &test_mcp_auth };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6069,7 +6137,7 @@ test "host_guard: listed names (any case, any port), IP literals and localhost s
     var server = try buildServer(gpa);
     defer server.deinit();
     const names = [_][]const u8{"mcp.example"};
-    var transport = Transport{ .gpa = gpa, .server = &server, .host_guard = .{ .allowed = &names } };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .host_guard = .{ .allowed = &names } };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6094,8 +6162,8 @@ test "localhost_protection: a loopback peer with a foreign Host is 403, with a l
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6151,7 +6219,7 @@ test "mutation 2026-11-27: localhost_protection judges loopback peers only; a pu
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6282,7 +6350,7 @@ test "mutation 2026-11-27: the RFC 9728 document is cacheable and its 405 names 
     const gpa = testing.allocator;
     var server = try buildAuthServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .auth = &test_mcp_auth };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .auth = &test_mcp_auth };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6349,7 +6417,7 @@ test "mutation 2026-11-27: the listen sink writes whole lines to the session of 
     defer listens.deinit();
     const a = try sessions.create();
     const b = try sessions.create();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions, .listens = &listens };
     const sink = transport.pushSink();
     // No such peer, no writer.
     try testing.expect(sink.writerFor(sink.ctx, 424242) == null);
@@ -6390,7 +6458,7 @@ test "mutation 2026-11-27: the gate puts back the AuthInfo it found when the req
     const gpa = testing.allocator;
     var server = try buildAuthServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .auth = &test_mcp_auth };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .auth = &test_mcp_auth };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(.{ .run = restoreProbeMiddleware });
@@ -6408,7 +6476,7 @@ test "mutation 2026-11-27: with Transport.listens set, only subscriptions/listen
     defer server.deinit();
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6435,7 +6503,7 @@ test "mutation 2026-11-27: with Transport.listens and no connection to hold, a l
         server.push = push_on;
         var listens = Listens.init(gpa);
         defer listens.deinit();
-        var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+        var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens };
         var r = router.Router.init(gpa);
         defer r.deinit();
         try r.use(transport.middleware());
@@ -6468,7 +6536,7 @@ test "2026-12-25: a listen that is not held leaves nothing in the server, howeve
     defer listens.deinit();
     for ([_]?*Listens{ null, &listens }) |l| for ([_][]const u8{ listen_wire, listen_wire_json }) |wire| {
         if (l != null and wire.ptr == listen_wire.ptr) continue; // held: the tests above
-        var transport = Transport{ .gpa = gpa, .server = &server, .listens = l };
+        var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = l };
         var r = router.Router.init(gpa);
         defer r.deinit();
         try r.use(transport.middleware());
@@ -6493,7 +6561,7 @@ test "mutation 2026-11-27: the drain-and-close GET of a session marked closing s
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6514,7 +6582,7 @@ test "mutation 2026-11-29: a socket-free held GET of a closing session ends afte
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6541,7 +6609,7 @@ test "mutation 2026-11-29: a socket-free held GET is handled once, so the connec
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6561,7 +6629,7 @@ test "mutation 2026-11-29: with hold_get off, the drain-and-close GET of a closi
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions, .hold_get = false };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions, .hold_get = false };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6582,7 +6650,7 @@ test "mutation 2026-11-27: with Transport.listens set, closing the connection of
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6617,7 +6685,7 @@ test "mutation 2026-11-27: scope_for is asked about the target; every response p
     defer server.deinit();
     var gate = test_mcp_auth;
     gate.scope_for = scopeByTarget;
-    var transport = Transport{ .gpa = gpa, .server = &server, .auth = &gate };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .auth = &gate };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6660,7 +6728,7 @@ test "auth: an AuthInfo a caller's own middleware stored is passed to the handle
     const gpa = testing.allocator;
     var server = try buildAuthServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(.{ .run = ownAuthMiddleware });
@@ -6698,7 +6766,7 @@ const auth_fuzz_headers = [_][]const u8{
 pub fn fuzzAuth(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var server = try buildAuthServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .auth = &test_mcp_auth };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .auth = &test_mcp_auth };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6761,7 +6829,7 @@ test "held listen: a refused subscriptions/listen is a lone application/json err
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6783,8 +6851,8 @@ test "mutation 2026-11-27: a held listen the client closed is forgotten by mcp, 
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6854,7 +6922,7 @@ test "mutation 2026-11-27: closing one of two overlapping tools/call with the sa
     try server.addTool(.{ .name = "pair0", .description = "waits for cancellation or release", .input_schema = "{\"type\":\"object\"}", .handler = pairTool(0) });
     try server.addTool(.{ .name = "pair1", .description = "waits for cancellation or release", .input_schema = "{\"type\":\"object\"}", .handler = pairTool(1) });
     // No transport lock: the two calls overlap (a lock serialises them).
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -6990,7 +7058,7 @@ test "post keep-alive: comments reach the client while the tool is still running
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7054,7 +7122,7 @@ test "post keep-alive over HTTP/2: comments flow while the tool runs, and a rese
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7147,7 +7215,7 @@ test "post keep-alive: the server's response deadline ends the stream while the 
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "outlives the deadline", .input_schema = "{\"type\":\"object\"}", .handler = boundedSlowTool });
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7191,7 +7259,7 @@ test "post keep-alive: the feeder stops at once, and a response held back gets n
     var server = try buildServer(gpa);
     defer server.deinit();
     // An hour: nothing is ever written, and `stop` must not wait for it.
-    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .lock = .none, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(gpa, undefined, &buf); // a held response writes nothing
     defer adapter.deinit();
@@ -7211,7 +7279,7 @@ test "POST as SSE: a bound below one progress line still lets the newest through
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .listen_queue_bytes = 1 };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listen_queue_bytes = 1 };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7243,7 +7311,7 @@ test "2026-07-28: a stream whose response finds no memory does not end as if it 
         var server = try buildServer(gpa);
         defer server.deinit();
         try server.addTool(.{ .name = "long", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = long });
-        var transport = Transport{ .gpa = failing.allocator(), .server = &server };
+        var transport = Transport{ .gpa = failing.allocator(), .server = &server, .lock = .none };
         var r = router.Router.init(gpa);
         defer r.deinit();
         try r.use(transport.middleware());
@@ -7270,7 +7338,7 @@ fn cancelledWhileStopping(io: std.Io) bool {
     const gpa = testing.allocator;
     var server = buildServer(gpa) catch return false;
     defer server.deinit();
-    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = io, .interval_ms = 3_600_000 } };
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .lock = .none, .post_keepalive = .{ .io = io, .interval_ms = 3_600_000 } };
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(gpa, undefined, &buf); // nothing is written within an hour
     defer adapter.deinit();
@@ -7391,7 +7459,7 @@ fn recentlyWrittenHandler(_: *http.Server.Request, res: *http.Server.ResponseWri
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .lock = .none, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(gpa, res, &buf);
     defer adapter.deinit();
@@ -7452,7 +7520,7 @@ test "events: Mcp-Name and the type's Mcp-Param headers are checked, with the ex
     defer server.deinit();
     var ev = try buildEvents(&server);
     defer ev.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7491,7 +7559,7 @@ test "events: a stream that cannot be held is opened and closed, and leaves noth
     var listens = Listens.init(gpa);
     defer listens.deinit();
     for ([_]?*Listens{ null, &listens }) |l| {
-        var transport = Transport{ .gpa = gpa, .server = &server, .listens = l };
+        var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = l };
         var r = router.Router.init(gpa);
         defer r.deinit();
         try r.use(transport.middleware());
@@ -7521,8 +7589,8 @@ test "events: a held stream lives on emit and runEvents, and ends from either si
     try ev.attach(&server);
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7605,9 +7673,9 @@ test "events: a client that reads late gets every event, whatever the queue hold
     try ev.attach(&server);
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
+    var mu: IoLock = .{ .io = testing.io };
     // One byte: the queue is as large as one event needs, no larger.
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 1 };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock(), .listen_queue_bytes = 1 };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7660,8 +7728,8 @@ test "events: a stream ended while its client is behind still says why, after wh
     try ev.attach(&server);
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 1 };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock(), .listen_queue_bytes = 1 };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -7984,7 +8052,7 @@ test "mutation 2026-12-28: the feeder takes stream_io, then the keep-alive's Io,
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
     defer adapter.deinit();
-    var transport: Transport = .{ .gpa = testing.allocator, .server = &server };
+    var transport: Transport = .{ .gpa = testing.allocator, .server = &server, .lock = .none };
     transport.post_keepalive = .{ .io = testing.io, .interval_ms = 1000 };
     try testing.expectEqual(testing.io.userdata, Feeder.init(&transport, &req, &adapter).io.?.userdata);
     transport.post_keepalive = null;
@@ -8069,7 +8137,7 @@ test "mutation 2026-12-28: an initialize answer the client did not take releases
     defer server.deinit();
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(.{ .run = Returned.middleware });
@@ -8090,7 +8158,7 @@ test "mutation 2026-12-28: the last event of a modern stream leaves in the write
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8105,7 +8173,7 @@ test "mutation 2026-12-28: the last event of a modern stream leaves in the write
 test "mutation 2026-12-28: a stream the client left is no error, a response lost for want of memory is one" {
     var server = try buildServer(testing.allocator);
     defer server.deinit();
-    const transport: Transport = .{ .gpa = testing.allocator, .server = &server };
+    const transport: Transport = .{ .gpa = testing.allocator, .server = &server, .lock = .none };
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(testing.allocator, undefined, &buf);
     defer adapter.deinit();
@@ -8153,7 +8221,7 @@ test "mutation 2026-12-28: the first close handed to a held stream is the one it
     defer server.deinit();
     var listens = Listens.init(testing.allocator);
     defer listens.deinit();
-    const transport: Transport = .{ .gpa = testing.allocator, .server = &server, .listens = &listens };
+    const transport: Transport = .{ .gpa = testing.allocator, .server = &server, .lock = .none, .listens = &listens };
     var held: Held = .{ .gpa = testing.allocator, .limit = 8, .on_full = .reject };
     defer held.deinit();
     try listens.add(7, &held);
@@ -8212,7 +8280,7 @@ test "mutation 2026-12-28: a modern listen answered as JSON leaves the shared pe
     var server = try buildServer(gpa);
     defer server.deinit();
     server.push = true;
-    var transport = Transport{ .gpa = gpa, .server = &server };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8230,7 +8298,7 @@ test "mutation 2026-12-28: without the events extension events/stream is an unkn
     defer server.deinit();
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8246,7 +8314,7 @@ test "mutation 2026-12-28: a subscriptions/listen sent as a notification is 202 
     var listens = Listens.init(gpa);
     defer listens.deinit();
     // The idle bound only keeps a regression from hanging.
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .listen_hold = .{ .idle_timeout_ms = 20 } };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens, .listen_hold = .{ .idle_timeout_ms = 20 } };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8274,8 +8342,8 @@ test "mutation 2026-12-28: a listen with a queue allowance of 0 is held, and a c
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 0 };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock(), .listen_queue_bytes = 0 };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8348,7 +8416,7 @@ test "mutation 2026-12-28: nothing more is written to a listen whose acknowledgm
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .listens = &listens };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8425,7 +8493,7 @@ const Stepwise = struct {
         var server = try buildServer(gpa);
         defer server.deinit();
         try server.addTool(.{ .name = "steps", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = tool });
-        var transport = Transport{ .gpa = gpa, .server = &server, .stream_io = testing.io };
+        var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .stream_io = testing.io };
         if (keepalive_ms) |ms| transport.post_keepalive = .{ .io = testing.io, .interval_ms = ms };
         var r = router.Router.init(gpa);
         defer r.deinit();
@@ -8667,7 +8735,7 @@ test "max_sessions_per_address over the transport: the address of the `initializ
     var sessions = Sessions.init(gpa);
     defer sessions.deinit();
     sessions.max_sessions_per_address = 1;
-    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = .none, .sessions = &sessions };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -8770,8 +8838,8 @@ test "Listens.max_per_address over a socket: the second listen of an address is 
     var listens = Listens.init(gpa);
     defer listens.deinit();
     listens.max_per_address = 1;
-    var mu: IoLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var mu: IoLock = .{ .io = testing.io };
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.lock() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());

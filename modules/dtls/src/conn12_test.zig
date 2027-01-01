@@ -329,12 +329,76 @@ test "dtls12: RFC 6347 §4.2.1 HelloVerifyRequest — stateless server, cookie b
     // The right server accepts it: ServerHello carries message_seq 1.
     const f4 = try server.handleFlight(ch2, rnd, 0, &bufs.b);
     try testing.expectEqual(@as(u16, 1), (try handshake.decodeHeader(f4.out[record.plaintext_header_len..])).message_seq);
+    // The address is proved: a part of that ClientHello again is a duplicate
+    // like any other, and the flight is sent once more.
+    var part: [64]u8 = undefined;
+    var resent: [4096]u8 = undefined;
+    const dup = try server.handleFlight(try fragmentRecord(&part, 0, m12.HandshakeType.client_hello, 1, 2048, 0, 1), rnd, 0, &resent);
+    try testing.expectEqual(f4.out.len, dup.out.len);
     const f5 = try client.handleFlight(f4.out, rnd, 0, &bufs.a);
     const f6 = try server.handleFlight(f5.out, rnd, 0, &bufs.b);
     try testing.expect(f6.done);
     const fin = try client.handleFlight(f6.out, rnd, 0, &bufs.a);
     try testing.expect(fin.done);
     try exchangeData(&client, &server);
+}
+
+/// One epoch-`epoch` record with one handshake fragment of `frag_len` octets.
+fn fragmentRecord(buf: []u8, epoch: u16, msg_type: u8, seq: u16, total: u24, offset: u24, frag_len: u24) ![]const u8 {
+    const body = handshake.header_len + @as(usize, frag_len);
+    _ = try record.encodePlaintext(.{ .content_type = 22, .epoch = epoch, .sequence_number = 5, .length = @intCast(body) }, buf);
+    handshake.encodeHeader(.{ .msg_type = msg_type, .length = total, .message_seq = seq, .fragment_offset = offset, .fragment_length = frag_len }, buf[record.plaintext_header_len..][0..handshake.header_len]);
+    @memset(buf[record.plaintext_header_len + handshake.header_len ..][0..frag_len], 0x42);
+    return buf[0 .. record.plaintext_header_len + body];
+}
+
+test "dtls12: refuse_fragmented_client_hello: a cookie server keeps nothing of a datagram without a whole ClientHello" {
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x61)));
+    const rnd = seeded(&csprng);
+    var strict = pskConfig(.server, &.{.psk_with_aes_128_gcm_sha256});
+    strict.hello_retry = .{ .cookie_secret = "cookie secret", .peer_binding = "198.51.100.7:5684" };
+    var loose = strict;
+    loose.hello_retry.?.refuse_fragmented_client_hello = false;
+    var open = strict;
+    open.hello_retry = null;
+    const ch_type = m12.HandshakeType.client_hello;
+    var b: [8][64]u8 = undefined;
+    const cases = [_]struct { dg: []const u8, err: anyerror }{
+        // 26 octets: the first octet of a ClientHello of 2048.
+        .{ .dg = try fragmentRecord(&b[0], 0, ch_type, 0, 2048, 0, 1), .err = error.FragmentedClientHello },
+        // From the middle, and to the last octet.
+        .{ .dg = try fragmentRecord(&b[1], 0, ch_type, 1, 2048, 7, 1), .err = error.FragmentedClientHello },
+        .{ .dg = try fragmentRecord(&b[2], 0, ch_type, 0, 21, 1, 20), .err = error.FragmentedClientHello },
+        // A later message, whole (it would be queued), and a part of one.
+        .{ .dg = try fragmentRecord(&b[3], 0, m12.HandshakeType.client_key_exchange, 1, 20, 0, 20), .err = error.UnexpectedMessage },
+        .{ .dg = try fragmentRecord(&b[4], 0, m12.HandshakeType.client_key_exchange, 1, 20, 0, 2), .err = error.UnexpectedMessage },
+        // A part of another message in the ClientHello's place (it would be
+        // the message in progress).
+        .{ .dg = try fragmentRecord(&b[7], 0, m12.HandshakeType.client_key_exchange, 0, 20, 0, 2), .err = error.UnexpectedMessage },
+        // A record of the epoch after the handshake (it would be dropped).
+        .{ .dg = try fragmentRecord(&b[5], 1, ch_type, 0, 20, 0, 20), .err = error.UnexpectedMessage },
+        .{ .dg = "", .err = error.UnexpectedMessage },
+    };
+    var out: [2048]u8 = undefined;
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var server = try Connection12.serverInit(strict);
+        try testing.expectError(case.err, server.handleFlight(case.dg, rnd, 0, &out));
+        // Not an octet of it is left.
+        try testing.expectEqual(c12.State.start, server.state);
+        try testing.expect(!server.rx_active);
+        try testing.expectEqual(@as(usize, 0), server.rx_future_len);
+        // And the same server answers a whole ClientHello as ever.
+        var client = try Connection12.clientInit(pskConfig(.client, &.{.psk_with_aes_128_gcm_sha256}));
+        var a: [2048]u8 = undefined;
+        const hvr = try server.handleFlight(try client.startHandshake(rnd, 0, &a), rnd, 0, &out);
+        try testing.expectEqual(m12.HandshakeType.hello_verify_request, (try handshake.decodeHeader(hvr.out[record.plaintext_header_len..])).msg_type);
+        // Without the option, or without cookies, it waits for the rest.
+        for ([_]conn13.Config{ loose, open }) |cfg| {
+            var waits = try Connection12.serverInit(cfg);
+            try testing.expect((try waits.handleFlight(case.dg, rnd, 0, &out)).need_more_data);
+        }
+    }
 }
 
 test "dtls12: retransmission under loss (RFC 6347 §4.2.4) — lost flight 4, lost flight 6" {

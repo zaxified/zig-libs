@@ -853,7 +853,9 @@ half of an API gateway. It strips hop-by-hop headers both ways (RFC 9110
 (both directions), rewrites `Host` to the backend authority (default),
 streams request and response bodies without full buffering, and maps a
 dead backend → **502**, a timeout → **504**, no selectable backend → **503**,
-a target with a `.` or `..` segment written with `%2e` → **400**. An `Upgrade`
+a target with a `.` or `..` segment written with `%2e` → **400**, a request
+whose `Connection` lists more than 32 different names → **400** (a backend's
+answer with as many → **502**). An `Upgrade`
 the backend accepts passes through, and so does a WebSocket that came over
 HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): an
 HTTP/1.1 backend sees the upgrade, an `.h2c`/`.h2` one an extended CONNECT, if it

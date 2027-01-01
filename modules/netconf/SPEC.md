@@ -6,7 +6,7 @@
 
 **Scope:** core — ncclient 0.7.1 (client) and libnetconf2 4.4 (C, client+server) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2027-01-01 (165/168, 3 eq) · src ce598e22a23e8995
+**Audit:** review 2026-09-10 · mutation 2027-01-01 (169/172, 3 eq) · src 4bcec978ed30bc51
 
 **Hardening:** fuzz 2026-10-10 (`netconf-wire` 200,000-run budget clean; `netconf-client` at `.scale` 2 = 100,000 runs — a whole session whose peer bytes are tampered at one read; NETCONF_FUZZ; the hello and framer harnesses are unchanged) · ct n/a — the SSH password is handed straight to `ssh.userauth`; framing/RPC carry no key, MAC or compare (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; nothing to fix, 2 LOW noted)
 
@@ -131,8 +131,8 @@ only:
 `Reply.expectMessageId`. `Client.receiveReply(id)` rejects a mismatched id with
 `error.MessageIdMismatch` rather than accepting a reply to some other request. RFC 5277
 notifications may legally arrive between a request and its reply, so `receiveReply` routes
-them to a bounded queue (`Options.max_queued_notifications`) instead of treating them as a
-malformed reply.
+them to a bounded queue (`Options.max_queued_notifications`, 1024, and
+`max_queued_notification_bytes`, 64 MiB) instead of treating them as a malformed reply.
 
 A `<rpc-error>` is a **successful parse of a negative answer**: `Client.call` returns the
 `Reply` either way, with every `<rpc-error>` field retained (including `<error-info>` as a
@@ -394,6 +394,8 @@ are byte-exact in the strong sense.
 
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Delta mutation 2027-01-01** (the octets of notifications a client holds, `max_queued_notification_bytes`): 4
+  mutants, ReleaseSafe, schemata: 4 killed, 0 open.
 - **Delta mutation 2026-11-25:** 21 mutants, 21 killed, 0 open; four new client tests over the fake peer.
 
 ## Provenance
@@ -448,9 +450,6 @@ never makes).
 
 ## Backlog / deferred
 
-- **From the exposure audit of 2026-12-31** (read from the code, not run). Client: the notification queue is
-  bounded by count (1024 entries of up to 16 MiB), not by octets, so a device the caller pinned and that turns
-  hostile can make it hold about 16 GiB.
 - **Call Home: silent connections from several addresses** (the rest of the audit's finding; the share of one
   address is done, 2027-01-01). With the default share of 4 out of 16, four addresses (or four IPv6 /64) that
   say nothing still hold every place until the caller's handshake deadline, and can take them again at once.
@@ -460,6 +459,10 @@ never makes).
   about to finish, so nobody gets through; it would also need the listener to keep every pending socket. What a
   caller has today: `Incoming.peer()` before the handshake, to close a connection its own reputation source
   refuses, and a short `timeout_ms`. Revisit when a module that feeds such a source exists. Size: S.
+- **Buffered replies are bounded by count only** (2027-01-01, `Options.max_queued_replies`, 1024, each up to
+  `Limits.max_message`). Only replies to requests the caller has sent and not read are kept, so a caller that sends
+  one request at a time has none; one that pipelines many to a device that turns hostile has no bound in octets.
+  A bound like `max_queued_notification_bytes` needs the size of a parsed reply. Size: XS.
 - **The rule for what one address is** (an IPv4 address, the first 64 bits of an IPv6 address, IPv4-mapped IPv6
   as IPv4) is written here and in several other modules of the collection, each with its own table. One place
   for it is a task of its own.

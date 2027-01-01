@@ -6,7 +6,7 @@
 
 **Scope:** parity — the official MCP SDKs' Streamable HTTP servers (python-sdk v2.3.0 the reference, typescript-sdk 2.4.0, go-sdk v1.8.0): the 2026-07-28 stateless transport and the 2025-11-25/2025-06-18 session shape (held GET stream, `Last-Event-ID` replay, DELETE), JSON or SSE responses, held `subscriptions/listen`, cancellation on disconnect, the DNS-rebinding defense (Origin allowlist, `Host` guard, the Go SDK's default localhost protection), and MCP authorization on the resource-server side (RFC 9728 metadata, RFC 6750 challenges, RFC 8707 audience, required and per-operation scopes, `AuthInfo` to handlers); deliberately not: a pluggable event store / cross-node bus, the legacy HTTP+SSE transport, the RFC 8414 mirror (surveyed 2026-11-25; raised from core; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (663/714, 51 eq) · src 2351e8569c348712
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (665/716, 51 eq) · src e200bfdb9248d209
 
 **Hardening:** fuzz 2026-11-25 (MCP_HTTP_FUZZ, ReleaseSafe, clean: `mcp-http-pre-parse` and `mcp-http-top-level-id` 200,000 runs each, `mcp-http-wire` at `.scale` 2 = 100,000 runs — raw HTTP requests against two live sessions: forged session id → 404, foreign Origin → 403, DELETE takes only its own session, damaged requests answered or dropped —, `mcp-http-auth` 200,000 runs — damaged bearer-gated requests, long keys before `method`, repeated and odd `Authorization` fields: a token without the tool scope never runs a tool, every answer one of the gate's statuses) · ct 2026-10-10 (ctgrind: Mcp-Session-Id bytes through the id encoding; 0 in-file after replacing std.fmt `{x}`) · panic 2026-11-25 (independent sweep of every pub entry point, HS-1..HS-5: depth-bounded pre-parse of unauthenticated bodies, scope checks a long key cannot evade (an unreadable body is 400 under `scope_for`), `replay_depth = 0`, header lookups without a null unwrap, indexed session tags)
 **Performance:** ref 0.021–0.061× modelcontextprotocol/python-sdk v2.3.0 (uvicorn; `zig build bench-mcp-http`: stateless JSON `tools/call` and `tools/list` over 20 tools at 1 and 4 keep-alive connections, one Go load generator for every server, bench shield) (measured 2026-11-25)
@@ -130,6 +130,11 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   transport lock (the watch fired before any call was in flight to cancel) never runs it, and a disconnect that
   beats the call's registration inside `mcp` is kept (`cancelInflightSticky`) and cancels the call at once. Over a
   socket only; socket-free there is no peer to watch.
+- **`Transport.lock` is a required field (2027-01-01).** `mcp.Server` is for one thread at a time and `http.Server` has
+  several, so the old default, `.none`, was wrong for the usual deployment and nothing said so at run time. A lock of
+  our own as the default was the other way: without the server's `Io` it could only block the thread, and since it is
+  held while a tool runs, a tool that waits on an evented server with one thread would stop that server for good.
+  `IoLock` is the ready one; `.none` has to be written out.
 - **No write to a peer under `Transport.lock` (2026-12-25).** `mcp` writes into memory (`SseAdapter`), and the
   request's thread puts it on the response after the release. While a tool runs, a `Feeder` task writes its progress: the
   lock stays with the tool, the wait for the client with the feeder. Giving the lock up around each write was the other
@@ -337,6 +342,8 @@ Run: `scripts/modtest mcp-http`; the example (`example/main.zig`) is built by
   held on). Before the run three tests were added for what the first tests did not reach: a session that ends in
   the middle of its address's order, as its newest and as its oldest; a session used again; and the key the names
   are under.
+- **Delta mutation 2027-01-01** (`IoLock`): 2 mutants, ReleaseSafe, schemata: 2 killed, 0 open. `Transport.lock`
+  without a default is a compile error, which no mutant shows.
 - **Delta mutation 2026-12-31** (a session is made only where the server has room for its peer:
   `Sessions.createFor`, the eviction that makes room, the answer when there is none), ReleaseSafe, schemata: 13
   mutants, 13 killed, 0 open. One survived the suite (the lock not given back on one path) and is killed
@@ -464,8 +471,6 @@ keep-alive off changes only how often the feeder wakes.
   (b) The share is of an address. A share by authenticated principal (`mcp.AuthInfo`) would serve a deployment
   behind a proxy better; nothing counts by it today.
   (c) The rule for what one address is, is written here, in `mqtt`, `quic` and `http3`.
-- **`Transport.lock` defaults to `.none`**, which is unsafe under `http`'s threaded server (documented): a default
-  that is wrong for the usual deployment (2026-12-31, exposure audit).
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.

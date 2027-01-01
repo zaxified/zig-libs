@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSH 10.x (client/server), Go `x/crypto/ssh` as library yardstick (surveyed 2026-09-30; re-assessed 2026-12-04: every row of the Go parity table below is done, or omitted or deferred with a stated reason)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-30 (1489/1658, 169 eq) · src e2bd6c588a7a9e8e
+**Audit:** review 2026-10-06 · mutation 2027-01-01 (1502/1671, 169 eq) · src c9172bf762391790
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-12-13 (ctgrind; host-key PEM target `pem` added 2026-10-18, ECDSA host-key targets `ecload` and `ecsign` 2026-12-13) · panic 2026-12-04 (sweep of every pub entry point of `messages`, `transport`, `server`, `userauth`, `connection`, `keys`, `knownhosts`, `mldsa_ed25519`: every `@intCast` / `.?` / `unreachable` / `assert` / `@panic` / unchecked slice outside tests read against what reaches it. Peer bytes: none reaches one — every decoder is `messages.Cursor`, a message's body is sliced only after its type byte dispatched it, enum conversions are over non-exhaustive `MessageType`, copied peer strings are `@min`-clamped, channel windows are checked before they are subtracted, every peer string and count is capped (`max_*`), the pending queue by `max_pending_bytes`, auth by `max_attempts` / `max_auth_requests` / `max_kbd_rounds`, the client by `max_client_auth_steps`. Caller contracts, three findings fixed: `writePacket` cast a payload's length to `u32` before its frame check (a 4 GiB payload: UB in ReleaseFast), now `PacketTooLarge` first; `Transport.installCipher` before the first exchange unwrapped a null session id, now `KexFailed`; `messages.writeString` / `writeMpint` / `writeNameList` of 4 GiB or more and `SessionId.from` over 64 bytes are checked panics with a message instead of `@intCast`. Kept as checked panics: a host-key signature failing on a key validated at load (`server.zig`, the delta audit 2026-12-04's verdict; an error, `InvalidPrivateKey`, since 2026-12-30) and the OS entropy source failing. Delta sweep, same day, of the S2 additions (`serverconn`, streamlocal, the legacy CBC/3DES/SHA-1 paths, `gssapi-with-mic`): no peer value reaches a panic — `serverconn` decodes through `Cursor`, its window arithmetic is checked before subtraction, an open-failure reason is a non-exhaustive enum, message text is `@min`-clamped; a streamlocal path is capped at `max_socket_path_len` before its `@intCast`; `cbcRun`'s block-multiple assert holds because every caller checked `% blockLen()` first or padded to it; the GSS exchange caps OIDs (32), tokens (`max_gss_token_len`), rounds (`gssapi.max_rounds`) and builds the MIC field in a buffer sized for the longest user and service, failing with `NameTooLong` otherwise)
 
@@ -874,6 +874,12 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
 - **Delta mutation 2026-12-29** (the check of a hybrid host key's two halves at each of the server's six key
   exchange entry points): 6 mutants, ReleaseSafe, schemata: 6 killed, 0 open. Each is one call removed, and the
   test that walks every entry point with a key whose halves do not match sees each. Source → `e4a97fbad8bdde55`.
+- **Delta mutation 2027-01-01** (the two bounds of the exposure audit: `Server.sweep` and where `serveConnection`
+  calls it, `serving`, and `ServerConn.opensWaiting` with the check it feeds): 13 mutants, ReleaseSafe, schemata: 13
+  killed, 0 open. Six survived the first run, the whole suite included, and are killed by two tests added here: a
+  channel closed while its handler's output waits is freed when the handler is done, before the next channel's data
+  comes, and not before (freed pages leave the address space there, so a use of them is a crash), and an event that
+  is no open takes no place of `max_channels`.
 - **Delta mutation 2026-12-30** (the lines changed since the run of 2026-12-29: a key that cannot sign in
   `HostKey.sign`, `signExchangeHash` and the client's `authenticateWith`, and the wipe of a key exchange's result
   when it fails): 17 mutants, ReleaseSafe, schemata: 14 killed, 3 unobservable, 0 open. Nine survived the first
@@ -961,11 +967,6 @@ for the message.
 
 ## Backlog / deferred
 
-- **From the exposure audit of 2026-12-31** (read from the code, not run; both after authentication).
-  `serveConnection` never frees channels that close while another channel's `sendData` waits for window (`sweep`
-  runs only from `run`): up to 8 MiB a cycle for a client that opens, fills and closes channels while one is
-  stalled. And `ServerConn.max_channels` is not checked in `accept`: a client gets up to the transport's 319
-  channels where the option says 64.
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

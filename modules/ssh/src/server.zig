@@ -3328,19 +3328,14 @@ const accept_any_host_key: transport.HostKeyPolicy = .{ .verifier = .{ .verifyFn
     }
 }.f }, .host = "127.0.0.1" };
 
-/// Bind a listener on an ephemeral loopback port (retrying on collisions).
+/// A listener on a loopback port the kernel picks. Not a random one with
+/// `reuse_address`: that sets SO_REUSEPORT too, so two test processes could
+/// share a port, and a client of one reached the listener of the other.
 fn listenLoopback(io: std.Io, port_out: *u16) !std.Io.net.Server {
-    var tries: usize = 0;
-    while (tries < 32) : (tries += 1) {
-        var pb: [2]u8 = undefined;
-        testFillRandom(&pb);
-        const port: u16 = 20000 + (std.mem.readInt(u16, &pb, .big) % 20000);
-        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-        const server = addr.listen(io, .{ .reuse_address = true }) catch continue;
-        port_out.* = port;
-        return server;
-    }
-    return error.SkipZigTest;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = addr.listen(io, .{}) catch return error.SkipZigTest;
+    port_out.* = listener.socket.address.getPort();
+    return listener;
 }
 
 /// ⭐ `accept`, but it cannot wait forever. Every accept in this module's tests

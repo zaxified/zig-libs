@@ -6,7 +6,7 @@
 
 **Scope:** core — pion/dtls and wolfSSL DTLS (surveyed 2026-09-30; KeyUpdate, the exporter, ALPN, AES-256-GCM-SHA384 and DTLS 1.2 with version negotiation closed 2026-11-13; CCM/CCM_8 in both engines and 1.3 send-side fragmentation closed 2026-11-21; `use_srtp` and the 1.3 connection ID closed 2026-11-21; the 1.2 connection ID 2026-11-21, live-proven against Mbed TLS 3.6.7 since 2026-11-24; session tickets and resumption in both engines, 1.3 0-RTT and OCSP stapling / SCTs closed 2026-11-21; the 1.2 engine is live-proven against wolfSSL since 2026-11-17 and against a second independent stack, Mbed TLS, since 2026-11-24)
 
-**Audit:** review 2026-09-10 · mutation 2027-01-01 (2077/2299, 222 eq) · src c937a49260e7ba65
+**Audit:** review 2026-09-10 · mutation 2027-01-01 (2098/2324, 226 eq) · src 7a0b9d09e7bcdf98
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DTLS_FUZZ: `dtls-keyupdate` added 2026-11-13, not yet budget-run; `dtls-handshake` PSK / HelloRetryRequest cookie / (EC)DHE / certificate with OCSP staple and SCTs / ticket resumption with 0-RTT, one flight damaged, 40,000 runs clean in ReleaseSafe on 2026-11-21, `dtls-record`, `dtls-wire`) · ct 2026-10-10 (ctgrind: PSK through a full handshake — AES-128-GCM-SHA256 and, since 2026-11-13, AES-256-GCM-SHA384 with a SHA-384 PSK — record keys through send/recv; `hs` 176 (+2 on 2026-11-17, the handshake ACK tolerance; 174 before; +51 on 2026-11-13, the SHA-384 handshake's transcript hashing of decrypted messages) / `app` 13 (23 until 2026-11-13: the same sites counted once, the harness's suite loop no longer unrolled; AES-256-GCM added) / `ku` 21 (22 until 2026-11-13, same reason; KeyUpdate both ways + exporter, traffic and exporter secrets tainted) in-file, none a branch on a key — constant-time-check verdicts and processing of decrypted content) · DTLS 1.2 (2026-11-13): fuzz `dtls12-handshake` (PSK, ECDHE_PSK, PSK behind a HelloVerifyRequest, ECDHE_ECDSA; one datagram damaged / random / dropped / duplicated; since 2026-11-17 also fragmented at `max_datagram_len` 128..600 and two datagrams of a flight swapped, 40,000 runs clean) and `dtls12-wire` (the `messages12` decoders) added, not yet budget-run; ctgrind `hs12` 46 (45 until the 2026-11-21 resumption work: the client's type test for a NewSessionTicket on the decrypted message; 53 until 2026-11-21: eight sites now reported once instead of twice, `processHandshakeRecord` no longer inlined into `processRecord`; 96 until 2026-11-17: the 1.2 reassembly of the decrypted Finished moved into `handshake.Reassembler`, and memcheck's four-IP duplicate rule now merges the per-call-site and per-mode copies of each site, since `handleFlightBody`/`takeFragment`/`feed` are frames of their own; every vanished context mapped one by one, no new kind of site — table in `scripts/checks/ctgrind-expected.tsv`) (PSK tainted through PSK and ECDHE_PSK handshakes, the server's ECDHE key through an ECDHE_ECDSA AES-256-GCM-SHA384 one) / `app12` 3 (record keys tainted, three AEADs) in-file — the Finished and AEAD tag verdicts and the parsing of the decrypted Finished; the PRF, premaster and ECDH add none · panic 2026-12-22 (every pub entry point read, allocation-free with fixed buffers, wire decoders bound every offset; six MED fixed: retransmit timer overflow, Fragmenter and Reassembler.init and sequence-number mask asserts, record12 length cast, resumption ticket length, client ticket age)
 **Performance:** not measured
@@ -678,7 +678,11 @@ collection's `tlsserver` / `tlsclient`, whose API shapes `Ticketer`, `StekTicket
   declaring a 2048-byte message with a 1-byte fragment — a ~500x memory amplification on the path §5.1's cookie
   exists to keep stateless, and the caller cannot tell the empty `out` of `need_more_data` from a legitimately
   fragmenting client. So `HelloRetryConfig.refuse_fragmented_client_hello` is `true` by default: a ClientHello whose
-  first record does not carry the whole message is `error.FragmentedClientHello`, before any reassembly. Reference
+  first record does not carry the whole message is `error.FragmentedClientHello`, before any reassembly, in DTLS 1.3
+  and 1.2. What keeps the server stateless is the result, not the record looked at: a server at its start never
+  answers `need_more_data` with the option on. A datagram the engine would skip or keep for later (ACKs of epoch 0,
+  15 octets; in 1.2 a later message, which is queued, or a record of epoch 1) is `error.UnexpectedMessage`, and
+  ACKs in front of a fragment do not hide it (until 2027-01-01 they did, and 1.2 did not look at the option). Reference
   behaviour: OpenSSL's `DTLSv1_listen` never reassembles a ClientHello (it reads the cookie from the first fragment
   only, `SSL_R_FRAGMENTED_CLIENT_HELLO` otherwise), mbedTLS's cookie check does not understand a fragmented one
   (Mbed-TLS issue #7549), and wolfSSL accepts a fragmented first DTLS 1.3 ClientHello only with cookies disabled
@@ -1012,16 +1016,17 @@ stopped the timer for a connected peer; two of them survived, nothing reads that
 was removed. The 1.2 fix (the timer kept at the ServerHello) removed a line and has none to mutate; its test failed
 before the fix.
 
+**Delta mutation 2027-01-01, third** (`HelloRetryConfig.keepsNothing` and what each engine refuses by it,
+`checkWholeClientHello`, the numbers a HelloRetryRequest puts back): 25 mutants, 21 killed, 4 equivalent, 0 open.
+Four survived the first run, the whole suite included, and are killed by tests added here: both engines give back
+what a part of another message left behind, and past its start a server takes a part of a flight as any other does.
+The first of them found a defect: a 1.3 server kept after its HelloRetryRequest did not answer the first
+ClientHello again. Equivalent: the check of the role, three times (a client at its start is refused with
+`WrongState` before), and a fragment offset with the whole length (`decodeHeader` refuses it).
+
 ## Backlog / deferred
 
-From the exposure audit of 2026-12-31 (read from the code, not run; both need `hello_retry` set):
-
-- **The DTLS 1.2 engine ignores `refuse_fragmented_client_hello`**: a fragment of 26 octets makes a server in
-  cookie mode keep a `Connection12` for an address that has proved nothing.
-- **In 1.3 an ACK of epoch 0 ahead of the ClientHello goes round the same refusal**, and alone (15 octets) leaves
-  the stateless server holding state.
-
-Nothing else is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
+Nothing is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES
 instructions"; the soft-AES burn sizing of 2026-12-08 stays.)
 

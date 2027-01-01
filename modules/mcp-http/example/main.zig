@@ -71,7 +71,10 @@ pub fn main() !void {
         else => return err,
     }
 
-    var transport = mcphttp.Transport{ .gpa = gpa, .server = &server };
+    // One request after another on this thread, so no lock. Behind an
+    // `http.Server`, which has threads: `var mutex: mcphttp.IoLock = .{ .io = io };`
+    // and `.lock = mutex.lock()`.
+    var transport = mcphttp.Transport{ .gpa = gpa, .server = &server, .lock = .none };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
