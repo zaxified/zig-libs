@@ -313,6 +313,20 @@ tunnel is.
 `zig build interop-connectip` needs Go and the network once (`tools/README.md`). The card's `**Audit:**` line is the
 current review and mutation score.
 
+**Review 2027-01-01** of the tunnels over HTTP/2 (read-only, an independent reader, this module and `connectudp`
+together): 0 HIGH, 1 MEDIUM, 8 LOW, all answered; the MEDIUM one is `connectudp`'s. Here a tunnel was ended as
+stalled when one answer to a request for addresses found no room, which need not be the client's doing: four wait now,
+and the fifth ends it. Two tests named "nothing of them stays" did not look; they count tunnels, places and
+descriptors.
+
+**Delta mutation 2027-01-01** (`proxy.zig`: the tunnels over HTTP/2, what waits for room, the idle time and the end of
+them; 48 mutants, ReleaseSafe, schemata): 44 killed, 3 equivalent, 1 unobservable, 0 open. Eleven of a first round
+survived; those that a test could tell have one. Equivalent: calls of a tunnel that is over, which answer that it
+is, and a send before the handler has left. Unobservable: a client that resets within the microseconds between the
+handler's last write and its leaving. The baseline of the second round failed once in the test of clients that come
+and go, and that was no fault of the test: `http` ended the shared connection of a client that closed a tunnel with
+more than 1024 packets on their way (fixed the same day, `http`'s CHANGELOG).
+
 ## What is deliberately not done
 
 - **Loose matching of the request** (parameters in any order, extra ones ignored): a request has the template's

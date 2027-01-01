@@ -320,6 +320,19 @@ start, and the skip wrote the case to stderr, which a lane counts as a failure. 
 is written after the payload is sent, on another thread, and an arm64 lane read it one short. They wait for the
 count now (`settles`), as the other tests do. No code of the module changed.
 
+**Review 2027-01-01** of the tunnels over HTTP/2 (read-only, an independent reader, this module and `connectip`
+together): 0 HIGH, 1 MEDIUM, 8 LOW, all answered. The MEDIUM one is a sentence that was wrong: the dispatcher's tasks
+have to be threads with `start` and without it. Of the LOW ones two changed this module: the shared thread waits for
+the rest of its tick and not for a whole one after every wake, and a socket is registered for one event until its
+tunnel is armed, where an early error made the thread spin.
+
+**Delta mutation 2027-01-01** (`proxy.zig`: `start`, `stop`, the shared thread, its places, its idle time and the
+tunnels it serves; 50 mutants, ReleaseSafe, schemata): 43 killed (12 by time limit: a thread that does not wake or a
+`stop` that waits for ever), 6 equivalent, 1 unobservable, 0 open. The first run left 24 survivors, which asked for unit
+tests of the thread: events of a place that is used again, a thread that sleeps, the idle time, a stop beside a
+handler. Equivalent: what is set while nobody reads it, a wait without a limit that is woken anyway, and looking more
+often. Unobservable: an idle tunnel found up to a quarter of its idle time later.
+
 ## What is deliberately not done
 
 - **Loose matching of the request** (parameters in any order, extra ones ignored): refused, see *Reading a request*.

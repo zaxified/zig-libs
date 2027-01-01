@@ -766,6 +766,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | nobody sends into a session that is gone: a sender holds a lock of its own around `send` and `on_end` takes the same one, so once `drain` has told every tunnel no sender is inside. Order of locks: the owner's, then the gate; therefore `on_data`, which runs under the gate, may not take the owner's. A tunnel that is over by its owner's own `end` or `reset` is not told of the connection's end, so the tunnel itself notes that it is over (`LeftTunnel.over`), and a later call looks there first | `mux.drain`, `LeftTunnel.finish` | `the end of the connection is told to every tunnel, while others send`, `once a tunnel is over no call of it reaches the connection…` |
   | `send` never waits for the client and takes all or nothing: octets are staged, and a task of the dispatcher, one for the connection and only while something is staged, writes them. A send that would bring what is staged over 128 KiB (`left_backlog_max`) finds no room, but with nothing staged one send is taken whole; never more than the client's windows; beyond it, and when the dispatcher has no task to give, `WouldBlock`, and nobody tells when there is room again. What `on_data` answers (`reply`) is the carrier's too and none of the octets the connection's own task may owe, so a client that does not read is still read | `h2_server.stageLeft`, `callCarrier`, `carryLeft` | `a send takes all of its octets or none…`, `what waits for a connection is bounded…`, `what on_data answers a client that reads nothing…`, `a dispatcher that is full…` |
   | the carrier counts in `Gate.leaving`, which the session waits for, and takes turns with handlers that send | `h2_server.carryLeft` | `a tunnel sends while a handler sends…` |
+  | the client may reset any number of tunnels that were open, and up to 128 at once, without the connection ending: what it resets is no cancelled request, what we reset may still have its window on the way | `h2.Connection.noteTunnel`, `sentBeforeReset` | `a client may reset more tunnels than requests…`, and three in `h2.zig` |
   | the client ends its side: ours ends. In the middle of something (`midway`, said by `on_data`): CANCEL, since an end there is a message cut short (RFC 9297 §3.3 for capsules) | `mux.takeLeft` | `a client that ends in the middle…` |
 
   The carrier is a task of the dispatcher like a handler's (`spawn`, `finished`), one for a connection at the most and
@@ -1184,6 +1185,22 @@ under *Anchoring*.
   nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
   since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
   and the peer counts its connection threads that ended and says how its acceptor ended.
+- **Delta mutation 2027-01-01 of tunnels without a handler and of extended CONNECT of any protocol** (`mux.zig`,
+  `h2_server.zig`, `left_tunnel.zig`, `Server.zig`: the production lines of that change), ReleaseSafe, schemata, the
+  tests of `left_tunnel_test.zig` for each: 84 mutants, 73 killed (9 by time limit), 10 equivalent, 1 unobservable,
+  0 open. A first round left 35 survivors, most of them gaps in the tests: what waited is wiped and its memory goes
+  back while the tunnel lives (one of these two shows only in ReleaseFast, where it was run), an end told once and
+  only after the handler, a write that failed. Equivalent: what is done for a stream that is closed or given up
+  already, a count that only saves a walk. Unobservable: the end of a tunnel (22 octets) counted as the connection's
+  own until its next send. A read-only review of the change had one HIGH finding, confirmed and fixed: after `end`
+  or `reset` had answered true a later `send` read a session that may be gone (`LeftTunnel.over`).
+- **Delta mutation 2027-01-01 of what is no flood** (`h2.zig`: the window of a stream we reset, the first head of an
+  answer, a tunnel that is open, the 128 streams remembered), ReleaseSafe, schemata, the tests of `h2.zig` and of the
+  tunnels for each: 22 mutants, 21 killed, 1 equivalent (the walk over a head ends at its first regular field), 0
+  open. A read-only review looked for a way for a hostile peer to have work done that the limits stopped before, and
+  found none; its two MEDIUM findings are fixed: a 2xx and a reset in one read, and 32 streams remembered where a
+  server allows 100 at once. Writing the test for the first showed that a client's own `:status` would have opened a
+  tunnel and left its resets uncounted; only the server's answer does.
 - **Delta mutation 2027-01-01 of TLS resumption and early data in the client** (`Client.zig`: which request goes early,
   the request made ahead of the handshake over both protocols, what follows an answer of 425, a refusal and a lost
   connection, the second dial, the cancelation in a handshake; `no_early_data` of the proxy; `Method.isSafe`; the line

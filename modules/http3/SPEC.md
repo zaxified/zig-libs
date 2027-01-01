@@ -1580,6 +1580,9 @@ over a kernel's QUIC sockets has to answer these.
   kept datagram before it is freed. Lines without a mutant: defaults (`session.Ahead`, `datagram.Options`), which a
   runtime switch cannot reach, declarations, the mapping of errors. `http`'s `Gate.waitUntil` is in that module's run
   of the same day.
+- **Mutation 2027-01-01, delta of `capsule.Assembler` (10 mutants,** ReleaseSafe, schemata, its own tests for each**):**
+  7 killed, 3 equivalent, 0 open. Equivalent: one more turn of a loop that then finds nothing, and a value that is
+  whole in the octets brought and goes through the buffer all the same, with the same octets and lifetime.
 - **Mutation 2027-01-01, second, delta of the client's connections beside a full one, the head start taken from the
   path and the repeat on a lost connection (79 mutants: `client_pool`, `client_history`, and of `client` and
   `client_engine` the options, the repeat and what joins them),** ReleaseSafe, schemata, the tests of the pool, of
