@@ -16,6 +16,12 @@
 //! (`inflight_longterm`), and a round trip with loss lowers what the next ones may use to 70 %
 //! (`bw_shortterm`, `inflight_shortterm`) until the next probe.
 //!
+//! One thing here is not ngtcp2's: with `congestion.Marks.l4s` (`Model.by_share`) a CE mark bounds
+//! nothing by itself. The marks of a round trip are counted against the packets the peer counted
+//! (`onCounts`), and when a round trip begins the bound on what may be in flight falls by a third
+//! of their smoothed share (`roundOfMarks`): a queue that marks from a millisecond of waiting marks
+//! often, and each mark says little. Off, the model is ngtcp2's to the octet.
+//!
 //! The state is 512 octets, and a connection has it only when it runs BBR: `Bbr`, the arm of
 //! `congestion.Controller`, is a window and a pointer.
 
@@ -61,6 +67,20 @@ const max_drain_rounds = 3;
 const startup_full_loss_count = 6;
 /// Startup ends when three round trips in a row brought less than a quarter more.
 const full_bw_rounds = 3;
+
+// The answer to the share of CE marks (`Model.by_share`). Not in ngtcp2 nor in the draft: the constants are
+// those of BBR version 2 as its authors presented it (alpha gain 1/16, ecn_factor 1/3, ecn_thresh 1/2,
+// full_ecn_cnt 2).
+const share_one = 1024;
+/// The smoothed share moves a sixteenth of the way to each round trip's.
+const share_gain_den = 16;
+/// A round trip with marks lowers what may be in flight by a third of the smoothed share.
+const share_cut_den = 3;
+/// Half the packets of a round trip marked while probing: so much in flight is too much.
+const share_high_num = 1;
+const share_high_den = 2;
+/// Startup ends on this many such round trips in a row.
+const startup_full_mark_rounds = 2;
 
 const unbounded = std.math.maxInt(u64);
 const unknown = std.math.maxInt(u64);
@@ -195,7 +215,7 @@ pub const Model = struct {
     loss_round_start: bool = false,
     loss_in_round: bool = false,
     loss_events_in_round: u32 = 0,
-    rounds_since_probe_up: u64 = 0,
+    rounds_since_probe_up: u32 = 0,
     /// Ticks of `max_bw_filter`.
     cycle_count: u64 = 0,
 
@@ -205,11 +225,13 @@ pub const Model = struct {
     full_bw_now: bool = false,
     /// Startup is over: the pipe was found full once.
     full_bw_reached: bool = false,
-    drain_from_round: u64 = 0,
+    /// The low half of `round_count` when Drain began.
+    drain_from_round: u32 = 0,
 
     // ── ProbeBW ─────────────────────────────────────────────────────────────
     cycle_at: Instant = 0,
-    probe_wait: u64 = 0,
+    /// Nanoseconds, two to three seconds.
+    probe_wait: u32 = 0,
     /// A loss now is looked at: is so much in flight too much?
     check_probe_loss: bool = false,
     probe_stopping: bool = false,
@@ -234,6 +256,17 @@ pub const Model = struct {
     mark_at: ?Instant = null,
     /// A mark that the next `onAcked` has to answer, and when the packet it came with was sent.
     marked: ?Instant = null,
+    /// Marks are answered by their share of a round trip's packets (`roundOfMarks`), not one by one.
+    by_share: bool = false,
+    /// Packets acknowledged that had left marked as capable, and the CE marks reported with them, in the
+    /// round trip under way.
+    capable_in_round: u32 = 0,
+    ce_in_round: u32 = 0,
+    /// The share of packets that came marked, smoothed over round trips, in `share_one`ths. It begins at
+    /// all of them: the first marks of a path are answered in full.
+    mark_share: u16 = share_one,
+    /// Round trips of Startup in a row with half the packets marked or more.
+    startup_mark_rounds: u8 = 0,
     prior_window: u64 = 0,
     undo_state: ?State = null,
     undo_bw_shortterm: u64 = 0,
@@ -379,9 +412,43 @@ pub const Model = struct {
         m.marked = sent_at;
     }
 
+    /// With `by_share`: a frame acknowledged `capable` packets that had left marked as capable, and
+    /// reported `ce` more of them marked CE than the one before.
+    pub fn onCounts(m: *Model, capable: u32, ce: u32) void {
+        m.capable_in_round +|= capable;
+        m.ce_in_round +|= ce;
+    }
+
+    /// A round trip is over: what its marks say. While the model probes, half the packets marked say
+    /// what a loss of 2 % says; otherwise any mark lowers what may be in flight until the next probe,
+    /// by a third of the smoothed share.
+    fn roundOfMarks(m: *Model, now: Instant, in_flight: u64, app_limited: bool) void {
+        const capable = m.capable_in_round;
+        const ce = @min(m.ce_in_round, capable);
+        m.capable_in_round = 0;
+        m.ce_in_round = 0;
+        if (capable == 0) return;
+        const share: u32 = @intCast(@as(u64, ce) * share_one / capable);
+        m.mark_share = @intCast((@as(u32, m.mark_share) * (share_gain_den - 1) + share) / share_gain_den);
+        const high = @as(u64, ce) * share_high_den >= @as(u64, capable) * share_high_num;
+        if (m.state == .startup and high) m.startup_mark_rounds += 1 else m.startup_mark_rounds = 0;
+        if (ce == 0) return;
+        if (m.isProbing()) {
+            if (!high) return;
+            if (m.state == .startup) {
+                if (m.startup_mark_rounds >= startup_full_mark_rounds) m.full_bw_reached = true;
+            } else if (m.state == .probe_bw_up) m.inflightTooHigh(now, in_flight, app_limited);
+            return;
+        }
+        if (m.inflight_shortterm == unbounded) m.inflight_shortterm = m.window;
+        const cut = mulDiv(m.inflight_shortterm, m.mark_share, share_one * share_cut_den);
+        m.inflight_shortterm = @max(m.inflight_shortterm - cut, m.minPipe());
+    }
+
     /// One reaction per round trip: 70 % of the window before this frame is the most that may be in
     /// flight until the next probe.
     fn handleMark(m: *Model, now: Instant, sent_at: Instant, prior_window: u64) void {
+        if (m.by_share) return;
         if (m.mark_at) |at| if (sent_at <= at) return;
         m.mark_at = now;
         m.inflight_shortterm = @min(m.inflight_shortterm, @max(prior_window * beta_num / beta_den, m.minPipe()));
@@ -416,11 +483,12 @@ pub const Model = struct {
 
         m.updateLatestDeliverySignals(&s);
         m.updateCongestionSignals(&s);
+        if (m.by_share and m.round_start) m.roundOfMarks(a.now, a.in_flight, s.app_limited);
         m.updateAckAggregation(a.now, a.delivered);
         m.checkFullBwReached(&s);
         m.checkStartupHighLoss(&s, n.sent);
         if (m.state == .startup and m.full_bw_reached) m.enterDrain();
-        if (m.state == .drain and (a.in_flight <= m.inflight(100) or m.round_count > m.drain_from_round + max_drain_rounds)) m.startProbeBwDown(a.now);
+        if (m.state == .drain and (a.in_flight <= m.inflight(100) or @as(u32, @truncate(m.round_count)) -% m.drain_from_round > max_drain_rounds)) m.startProbeBwDown(a.now);
         m.updateProbeBwCyclePhase(&s, a);
         if (m.round_start) m.window_limited = false;
         m.updateMinRtt(a.now, @max(1, a.now -| n.sent));
@@ -457,7 +525,7 @@ pub const Model = struct {
         if (s.prior_delivered >= m.next_round_delivered) {
             m.next_round_delivered = m.sampler.delivered;
             m.round_count += 1;
-            m.rounds_since_probe_up += 1;
+            m.rounds_since_probe_up +|= 1;
             m.round_start = true;
         } else m.round_start = false;
 
@@ -573,7 +641,7 @@ pub const Model = struct {
         m.state = .drain;
         m.pacing_gain = drain_pacing_gain;
         m.window_gain = window_gain;
-        m.drain_from_round = m.round_count;
+        m.drain_from_round = @truncate(m.round_count);
     }
 
     fn startRound(m: *Model) void {
@@ -589,7 +657,7 @@ pub const Model = struct {
         // When the next probe comes: after 2 to 3 seconds, or as many round trips as Reno would take
         // to grow by what a probe adds, whichever is first.
         m.rounds_since_probe_up = m.rng.below(2);
-        m.probe_wait = 2 * std.time.ns_per_s + @as(u64, m.rng.below(std.time.ns_per_s + 1));
+        m.probe_wait = 2 * std.time.ns_per_s + m.rng.below(std.time.ns_per_s + 1);
         m.cycle_at = now;
         m.probe_stopping = true;
         m.startRound();
@@ -852,6 +920,12 @@ pub const Bbr = struct {
         if (b.model) |m| m.onMark(sent_at);
     }
 
+    /// What a frame says of the marks: so many packets acknowledged that had left marked as capable,
+    /// so many more reported as marked CE.
+    pub fn onCounts(b: *Bbr, capable: u32, ce: u32) void {
+        if (b.model) |m| m.onCounts(capable, ce);
+    }
+
     pub fn onPersistentCongestion(b: *Bbr, max_datagram: u16, in_flight: u64) void {
         const m = b.model orelse return;
         m.max_datagram = max_datagram;
@@ -891,10 +965,11 @@ pub const Bbr = struct {
     }
 
     /// What may leave at once at that rate: a millisecond of it, two datagrams at least and 64 KiB
-    /// at most. Null with `pacingRate`.
+    /// at most. Null with `pacingRate`, and where marks are answered by their share: there the
+    /// pacer lets a millisecond of the rate leave and never two datagrams for the sake of two.
     pub fn sendQuantum(b: *const Bbr) ?u64 {
         const m = b.model orelse return null;
-        return if (m.pacing_rate == 0) null else m.send_quantum;
+        return if (m.pacing_rate == 0 or m.by_share) null else m.send_quantum;
     }
 };
 
@@ -1168,6 +1243,175 @@ test "a mark on a frame that acknowledges nothing new is answered all the same, 
     try expect(m.marked == null);
     try expectEqual(@as(u64, 70_000), m.inflight_shortterm);
     try expectEqual(@as(u64, 70_000), m.window);
+}
+
+test "marks by their share: the smoothed share moves a sixteenth of the way each round trip, and marks outside a probe lower what may be in flight by a third of it" {
+    var m = fresh();
+    m.by_share = true;
+    m.state = .probe_bw_cruise;
+    m.window = 96_000;
+    // No packet that had left as capable was acknowledged: the round trip says nothing.
+    m.onCounts(0, 5);
+    m.roundOfMarks(0, 0, false);
+    try expect(m.mark_share == share_one and m.inflight_shortterm == unbounded and m.ce_in_round == 0);
+    // A round trip without a mark: the share falls, and nothing is bound.
+    m.onCounts(100, 0);
+    m.roundOfMarks(0, 0, false);
+    try expectEqual(@as(u16, 960), m.mark_share);
+    try expectEqual(unbounded, m.inflight_shortterm);
+    try expectEqual(@as(u32, 0), m.capable_in_round);
+    // A quarter marked, told in two frames: (15 * 960 + 256) / 16, and the window less a third of that share.
+    m.onCounts(60, 10);
+    m.onCounts(40, 15);
+    m.roundOfMarks(0, 0, false);
+    try expectEqual(@as(u16, 916), m.mark_share);
+    try expectEqual(@as(u64, 96_000 - 28_625), m.inflight_shortterm);
+    try expect(m.capable_in_round == 0 and m.ce_in_round == 0);
+    // More marks than packets (the peer counts those with nothing but an ACK too): all of them, no more.
+    m.onCounts(10, 50);
+    m.roundOfMarks(0, 0, false);
+    try expectEqual(@as(u16, 922), m.mark_share);
+    try expectEqual(@as(u64, 67_375 - 20_221), m.inflight_shortterm);
+    // Never below four datagrams.
+    m.inflight_shortterm = 5000;
+    m.onCounts(10, 10);
+    m.roundOfMarks(0, 0, false);
+    try expectEqual(@as(u16, 928), m.mark_share);
+    try expectEqual(@as(u64, 4800), m.inflight_shortterm);
+    // The share can fall to nothing.
+    for (0..200) |_| {
+        m.onCounts(1, 0);
+        m.roundOfMarks(0, 0, false);
+    }
+    try expectEqual(@as(u16, 0), m.mark_share);
+    // And the counts do not wrap.
+    m.onCounts(std.math.maxInt(u32), std.math.maxInt(u32));
+    m.onCounts(1, 1);
+    try expect(m.capable_in_round == std.math.maxInt(u32) and m.ce_in_round == std.math.maxInt(u32));
+    m.roundOfMarks(0, 0, false);
+    try expectEqual(@as(u16, 64), m.mark_share);
+}
+
+test "marks by their share: while the model probes, half the packets marked say that so much in flight is too much; Startup ends on two such round trips in a row" {
+    var m = fresh();
+    m.by_share = true;
+    m.state = .probe_bw_up;
+    m.window = 96_000;
+    m.bdp = 50_000;
+    // One short of half.
+    m.onCounts(100, 49);
+    m.roundOfMarks(7, 60_000, false);
+    try expect(m.inflight_shortterm == unbounded and m.inflight_longterm == unbounded and m.state == .probe_bw_up);
+    m.onCounts(100, 50);
+    m.roundOfMarks(7, 60_000, false);
+    // What is in flight, which is more than 70 % of what the path holds; and the probe is over.
+    try expectEqual(@as(u64, 60_000), m.inflight_longterm);
+    try expect(m.state == .probe_bw_down and m.prev_probe_too_high and m.inflight_shortterm == unbounded);
+    try expectEqual(@as(Instant, 7), m.cycle_at);
+    // A sender without data learns no bound from it.
+    m = fresh();
+    m.by_share = true;
+    m.state = .probe_bw_up;
+    m.onCounts(4, 4);
+    m.roundOfMarks(7, 60_000, true);
+    try expect(m.inflight_longterm == unbounded and m.state == .probe_bw_down);
+
+    // The round trip of the refill says nothing either way.
+    m = fresh();
+    m.by_share = true;
+    m.state = .probe_bw_refill;
+    m.onCounts(100, 100);
+    m.roundOfMarks(7, 60_000, false);
+    try expect(m.inflight_shortterm == unbounded and m.inflight_longterm == unbounded and m.state == .probe_bw_refill);
+
+    // Startup: one such round trip is not enough, nor two with one between them that had fewer.
+    m = fresh();
+    m.by_share = true;
+    m.onCounts(10, 5);
+    m.roundOfMarks(0, 0, false);
+    try expect(!m.full_bw_reached and m.startup_mark_rounds == 1);
+    m.onCounts(10, 4);
+    m.roundOfMarks(0, 0, false);
+    try expect(!m.full_bw_reached and m.startup_mark_rounds == 0 and m.inflight_shortterm == unbounded);
+    m.onCounts(10, 5);
+    m.roundOfMarks(0, 0, false);
+    try expect(!m.full_bw_reached);
+    m.onCounts(10, 10);
+    m.roundOfMarks(0, 0, false);
+    try expect(m.full_bw_reached and m.startup_mark_rounds == 2);
+    // A round trip without a capable packet between two of them is no round trip with fewer.
+    m = fresh();
+    m.by_share = true;
+    m.onCounts(10, 5);
+    m.roundOfMarks(0, 0, false);
+    m.roundOfMarks(0, 0, false);
+    m.onCounts(10, 5);
+    m.roundOfMarks(0, 0, false);
+    try expect(m.full_bw_reached);
+    // Out of Startup the count is not kept.
+    m.state = .drain;
+    m.onCounts(10, 10);
+    m.roundOfMarks(0, 0, false);
+    try expectEqual(@as(u8, 0), m.startup_mark_rounds);
+}
+
+test "marks by their share are looked at when a round trip begins, in place of the answer to each mark" {
+    var m = fresh();
+    m.by_share = true;
+    m.state = .drain;
+    m.window = 90_000;
+    m.onMark(5 * test_ms);
+    m.onCounts(10, 10);
+    m.onAcked(&rateless(10 * test_ms, 1200, 50_000));
+    try expect(m.round_start and m.capable_in_round == 0);
+    try expectEqual(@as(u64, 60_000), m.inflight_shortterm);
+    // The answer to the single mark was not given: it would have left its instant.
+    try expect(m.mark_at == null and m.marked == null);
+    // Within the round trip the counts wait.
+    m.onCounts(10, 10);
+    var a = rateless(11 * test_ms, 1200, 50_000);
+    a.newest.?.snapshot.delivered = 0;
+    m.next_round_delivered = 5000;
+    m.onAcked(&a);
+    try expect(!m.round_start and m.capable_in_round == 10 and m.ce_in_round == 10);
+    try expectEqual(@as(u64, 60_000), m.inflight_shortterm);
+    // A frame that acknowledges nothing new answers no mark either.
+    m.onMark(12 * test_ms);
+    a.newest = null;
+    a.delivered = 0;
+    m.onAcked(&a);
+    try expect(m.mark_at == null and m.inflight_shortterm == 60_000);
+
+    // Without the option the counts are not looked at, and each mark is answered as before.
+    var c = fresh();
+    c.state = .drain;
+    c.window = 90_000;
+    c.onMark(5 * test_ms);
+    c.onCounts(10, 10);
+    c.onAcked(&rateless(10 * test_ms, 1200, 50_000));
+    try expect(c.mark_share == share_one and c.capable_in_round == 10);
+    try expectEqual(@as(u64, 63_000), c.inflight_shortterm);
+    try expectEqual(@as(?Instant, 10 * test_ms), c.mark_at);
+}
+
+test "Drain ends after its third round trip even when what is in flight has not come down, also where the 32 bits of the count wrap" {
+    for ([_]u64{ 10, (1 << 32) - 2 }) |from| {
+        var m = fresh();
+        m.state = .drain;
+        m.window = 90_000;
+        m.drain_from_round = @truncate(from);
+        // No round trip begins with these: the count is what the test sets.
+        var a = rateless(10 * test_ms, 1200, 50_000);
+        m.next_round_delivered = 5000;
+        m.round_count = from + max_drain_rounds;
+        m.onAcked(&a);
+        try expect(!m.round_start);
+        try expectEqual(State.drain, m.state);
+        m.round_count = from + max_drain_rounds + 1;
+        a.now = 11 * test_ms;
+        m.onAcked(&a);
+        try expectEqual(State.probe_bw_down, m.state);
+    }
 }
 
 test "what leaves at once is a millisecond of the pacing rate, two datagrams at least and 64 KiB at most" {

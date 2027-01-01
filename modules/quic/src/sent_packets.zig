@@ -21,8 +21,8 @@ pub const Flags = packed struct(u16) {
     acked: bool = false,
     ack_eliciting: bool,
     in_flight: bool,
-    /// Sent with ECT(0).
-    ect0: bool = false,
+    /// Sent marked as capable, with the codepoint of the recovery.
+    ect: bool = false,
     zero_rtt: bool = false,
     /// The packet carried an ACK frame; `ack_low` is set.
     has_ack: bool = false,

@@ -355,7 +355,8 @@ pub const AcceptError = error{
     InvalidConfig,
     /// The handshakes under way hold all the memory they may: `Config.drop_from`.
     TooMany,
-    /// Nothing that came from it was an Initial packet. It is forgotten.
+    /// Nothing that came from it was an Initial packet with an octet of a ClientHello. It is forgotten, and
+    /// nothing is said to it.
     Junk,
 };
 
@@ -1304,7 +1305,13 @@ pub const Endpoint = struct {
         const hash = w.hash;
         const by = in.validated;
         e.forget(id.index);
-        if (c.stats.packets_received == 0) {
+        // An Initial that is no beginning: every client's first one holds the start of its ClientHello (RFC 9000
+        // §17.2.2). What has none is late, from a handshake this server gave up or never had (the ACK a client
+        // answers a first flight with names packets this connection never sent), or forged. It gets no answer.
+        // Nothing that was no Initial packet at all got this far either. (The stream is there until the
+        // handshake is confirmed.)
+        const began = c.cryptoOf(.initial).?.in.high() != 0;
+        if (!began) {
             e.counters.junk += 1;
             // There is no connection to ask any more.
             e.counters.unproved_octets_received += c.stats.unproved_octets_received;

@@ -593,6 +593,63 @@ test "connection: info gives nothing for the round trip before a sample, then wh
     try testing.expectEqual(c.inspect().bytes_in_flight, lost.bytes_in_flight);
 }
 
+test "connection: with BBR and marks the L4S way the datagrams leave as ECT(1); with another controller, or without the option, as ECT(0)" {
+    const Case = struct { config: quic.connection.Config, want: quic.Ecn };
+    for ([_]Case{
+        .{ .config = .{ .max_datagram = 1200, .algorithm = .bbr, .marks = .l4s }, .want = .ect1 },
+        .{ .config = .{ .max_datagram = 1200, .algorithm = .bbr }, .want = .ect0 },
+        .{ .config = .{ .max_datagram = 1200, .algorithm = .cubic, .marks = .l4s }, .want = .ect0 },
+        .{ .config = .{ .max_datagram = 1200 }, .want = .ect0 },
+    }) |c| {
+        const w: *World = try .create(testing.allocator);
+        defer w.destroy();
+        const d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(d);
+        try d.init(testing.allocator, .{ .client = .{ .world = w, .config = c.config } });
+        defer d.deinit();
+        try testing.expect(try d.send(0) != 0);
+        for (d.queue[1].items) |x| try testing.expectEqual(c.want, x.ecn);
+        try testing.expectEqual(c.want, d.client().recovery.ecnToSend());
+    }
+}
+
+test "connection: over a queue that marks whatever waits, BBR with marks the L4S way stays capable to the end and takes a fraction of the classic time" {
+    // Two whole connections: the server counts what arrives as ECT(1) and as CE and reports it, and the client
+    // holds those counts against what it sent. Were they refused, the client would stop marking its packets
+    // after the first few and the queue would have nothing left to mark.
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var link = clean.up;
+    link.rate = 1_250_000;
+    link.queue_limit = 1_000_000;
+    link.mark_at = 1;
+    const p: netmod.Profile = .{ .name = "marks", .up = link, .down = link };
+    var took: [2]u64 = undefined;
+    var marked: [2]u64 = undefined;
+    for ([_]quic.congestion.Marks{ .classic, .l4s }, 0..) |marks, i| {
+        var setups: [2]Setup = .{ .{ .world = w }, .{ .world = w } };
+        setups[0].config.algorithm = .bbr;
+        setups[0].config.marks = marks;
+        w.now_ms += 1000;
+        var res = try Rig.expectClean(testing.allocator, .{
+            .seed = 1,
+            .profile = &p,
+            .workload = .{ .up = 2 << 20, .down = 4096 },
+            .client_ctx = &setups[0],
+            .server_ctx = &setups[1],
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.complete[0] and res.complete[1]);
+        took[i] = res.time_us;
+        marked[i] = res.net.marked;
+    }
+    // Measured 2027-01-01: 2 MiB, which the link carries in 1.68 s, took 9.47 s the classic way (1145 of 1815
+    // datagrams marked) and 2.04 s the L4S way (698 of 1816).
+    try testing.expect(marked[1] > 300);
+    try testing.expect(took[1] < 2_600_000);
+    try testing.expect(took[1] * 3 < took[0]);
+}
+
 test "connection: with BBR info has the rate that was measured, and the model hears when the data ends" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

@@ -138,6 +138,9 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
             .bbr => |*b| if (b.model) |m| {
                 if (m != model) return error.ModelOfAnotherPath;
                 if (m.window != b.window) return error.WindowNotTheModels;
+                // Marks are answered by their share exactly where the packets leave as ECT(1).
+                if (m.by_share != (r.ect == .ect1)) return error.ModelAnswersMarksTheOtherWay;
+                if (m.mark_share > 1024) return error.ShareAboveOne;
             } else if (n != 0) return error.InFlightWithoutModel,
             else => {},
         }
