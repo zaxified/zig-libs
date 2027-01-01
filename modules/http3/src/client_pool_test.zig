@@ -32,6 +32,15 @@ const Engine = struct {
     fails: usize = 0,
     /// How often the pool asked for a turn of each connection.
     wakes: [4]u32 = @splat(0),
+    /// Requests at once that the server of each connection takes.
+    streams: u16 = 100,
+    /// What every connection says its round trip is, and what the pool passed on: the last one, and how often.
+    rtt: ?u64 = null,
+    paced: ?u64 = null,
+    paces: u32 = 0,
+    /// How often the pool asked for a connection, and that it gets none.
+    tries: u32 = 0,
+    refuse: bool = false,
 
     pub const Carrier = SocketModel;
 
@@ -46,8 +55,10 @@ const Engine = struct {
 
     pub fn connect(e: *Engine, place: *Pool.Place, address: exchange.Address) pool.ConnectError!void {
         if (e.closing) return error.Closing;
+        e.tries += 1;
+        if (e.refuse) return error.TooMany;
         const pair = &e.pairs[e.n];
-        try pair.init(gpa, 0, .{ .early_data = e.early, .luck = false });
+        try pair.init(gpa, 0, .{ .early_data = e.early, .luck = false, .max_streams_bidi = e.streams });
         // The other end is never looked at, so a copy will do.
         place.carrier = pair.client;
         place.link = .{ .woken = &e.wakes[e.n] };
@@ -60,9 +71,24 @@ const Engine = struct {
         return e.time;
     }
 
+    pub fn roundTrip(e: *Engine, _: *const Pool.Place) ?u64 {
+        return e.rtt;
+    }
+
+    /// The server of the connection `i` takes one more request.
+    fn frees(e: *Engine, i: usize) void {
+        const m = &e.places[i].carrier;
+        m.limit[0] += 1;
+        m.credit[0] = true;
+    }
+
     fn sign(ctx: *anyopaque, _: *const exchange.Route, what: exchange.Sign) void {
         const e: *Engine = @ptrCast(@alignCast(ctx));
         switch (what) {
+            .round_trip => |m| {
+                e.paced = m.ns;
+                e.paces += 1;
+            },
             .up => |address| {
                 e.signs += 1;
                 if (address) |a| e.serves = a.getPort();
@@ -600,6 +626,525 @@ test "a connection the server had told to take no more requests stays at a move 
     try testing.expectEqual(0, e.fails);
 }
 
+const more_after = 100 * std.time.ns_per_ms;
+
+fn two(e: *Engine) Pool {
+    return .init(gpa, testing.io, e, .{ .connections = 4, .idle = 1 << 40, .per_route = 2, .limits = .{} }, nothing, e, Engine.sign, e);
+}
+
+/// The first connection, whose server takes one request at once, with the request that has its stream.
+fn fullOne(e: *Engine, p: *Pool) !*Exchange {
+    const held = try ask(p, false);
+    errdefer held.drop();
+    p.look();
+    try located(p, held, &.{443});
+    e.up(p, 0);
+    try testing.expectEqual(.sent, held.stage);
+    return held;
+}
+
+/// One more that waits for a stream; the connection `i` has had its turn and found none.
+fn waitsBehind(e: *Engine, p: *Pool, i: usize) !*Exchange {
+    const x = try ask(p, false);
+    errdefer x.drop();
+    p.look();
+    _ = p.drive(e.places[i], e.time);
+    try testing.expectEqual(.connected, x.stage);
+    return x;
+}
+
+fn isOn(x: *const Exchange, pl: *Pool.Place) bool {
+    return x.place == @as(?*anyopaque, pl);
+}
+
+test "requests that wait for a stream for more_after have one more connection at the same address, and both take requests from then on" {
+    var e: Engine = .{ .early = .none, .streams = 1, .rtt = 3 * std.time.ns_per_ms };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    try testing.expectEqual(1, e.paces);
+    const began = e.time;
+    const second = try ask(&p, false);
+    defer second.drop();
+    p.look();
+    // The turn in which it is found that no stream is there asks for one at the time at which more are made.
+    const turn = p.drive(e.places[0], e.time);
+    try testing.expectEqual(began + more_after, turn.wait.?);
+    e.time = began + more_after - 1;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(1, e.n);
+    e.time += 1;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    try testing.expectEqual(443, e.ports[1]);
+    // Who waits has a connection as before, and nobody is asked where the server is.
+    try testing.expectEqual(.connected, second.stage);
+    try testing.expect(!second.wants_addresses);
+    // One at a time.
+    e.time += 10 * more_after;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+
+    const third = try ask(&p, false);
+    defer third.drop();
+    p.look();
+    e.up(&p, 1);
+    try testing.expectEqual(.sent, second.stage);
+    try testing.expect(isOn(second, e.places[1]));
+    try testing.expect(isOn(first, e.places[0]));
+    try testing.expectEqual(.connected, third.stage);
+    try testing.expectEqual(1, p.counts.beside.load(.monotonic));
+    try testing.expectEqual(2, p.counts.open.load(.monotonic));
+    try testing.expectEqual(0, e.fails);
+    // It serves, so what it measured of the path counts like the first one's.
+    try testing.expectEqual(2, e.paces);
+    // Two are as many as may be, however long the third waits.
+    e.time += 10 * more_after;
+    for (0..2) |i| _ = p.drive(e.places[i], e.time);
+    try testing.expectEqual(2, e.n);
+
+    // Whichever has a stream takes who waits, and both are asked when somebody comes.
+    e.frees(1);
+    _ = p.drive(e.places[1], e.time);
+    try testing.expectEqual(.sent, third.stage);
+    try testing.expect(isOn(third, e.places[1]));
+    const woken = e.wakes;
+    const fourth = try ask(&p, false);
+    defer fourth.drop();
+    p.look();
+    for (0..2) |i| try testing.expectEqual(woken[i] + 1, e.wakes[i]);
+    _ = p.drive(e.places[1], e.time);
+    try testing.expectEqual(.connected, fourth.stage);
+    e.frees(0);
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(.sent, fourth.stage);
+    try testing.expect(isOn(fourth, e.places[0]));
+}
+
+test "the connection that takes requests ends: the one beside it is that now, and who waits is not sent to look for another" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const second = try waitsBehind(&e, &p, 0);
+    defer second.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[0], e.time);
+    e.up(&p, 1);
+    try testing.expectEqual(.sent, second.stage);
+    const third = try waitsBehind(&e, &p, 1);
+    defer third.drop();
+
+    e.places[0].cause = .lost;
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    try testing.expectEqual(error.ConnectionClosed, first.failure.?);
+    // What the server did with it nobody knows, and nothing had been answered there.
+    try testing.expect(first.cut and first.barren);
+    try testing.expectEqual(null, second.failure);
+    try testing.expectEqual(.connected, third.stage);
+    try testing.expect(!third.wants_addresses);
+    try testing.expectEqual(2, e.n);
+    e.frees(1);
+    _ = p.drive(e.places[1], e.time);
+    try testing.expect(isOn(third, e.places[1]));
+    // Of three such ends in a row none counts against who waits while another connection serves.
+    try testing.expectEqual(0, p.origins.items[0].fruitless);
+
+    // It is the only one now, and has one made beside it like any other.
+    const fourth = try waitsBehind(&e, &p, 1);
+    defer fourth.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[1], e.time);
+    try testing.expectEqual(3, e.n);
+    e.up(&p, 2);
+    try testing.expect(isOn(fourth, e.places[2]));
+    try testing.expectEqual(2, p.counts.beside.load(.monotonic));
+}
+
+test "one that does not come up beside the others is no word against the address, and none is tried again until another connection takes the requests" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const second = try waitsBehind(&e, &p, 0);
+    defer second.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    e.places[1].cause = .unknown;
+    e.gone(&p, 1);
+    try testing.expectEqual(0, e.fails);
+    try testing.expectEqual(null, second.failure);
+    try testing.expectEqual(.connected, second.stage);
+    try testing.expectEqual(0, p.counts.beside.load(.monotonic));
+    e.time += 10 * more_after;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+
+    // The connection is gone without a turn in which it could have said so: its request is told all the same.
+    e.places[0].cause = .lost;
+    e.gone(&p, 0);
+    try testing.expectEqual(error.ConnectionClosed, first.failure.?);
+    try testing.expect(first.cut);
+    try located(&p, second, &.{443});
+    try testing.expectEqual(3, e.n);
+    e.up(&p, 2);
+    try testing.expectEqual(.sent, second.stage);
+    const third = try waitsBehind(&e, &p, 2);
+    defer third.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[2], e.time);
+    try testing.expectEqual(4, e.n);
+}
+
+test "no connection beside another: with per_route 1, where the pool has no room, and for a server that has taken no request" {
+    const Case = struct { per_route: u8 = 2, connections: u32 = 4, streams: u16 = 1, leaves: bool = false };
+    for ([_]Case{ .{ .per_route = 1 }, .{ .connections = 1 }, .{ .streams = 0 }, .{ .leaves = true } }) |case| {
+        var e: Engine = .{ .early = .none, .streams = case.streams };
+        var p: Pool = .init(gpa, testing.io, &e, .{ .connections = case.connections, .idle = 1 << 40, .per_route = case.per_route, .limits = .{} }, nothing, &e, Engine.sign, &e);
+        defer e.end(&p);
+        const first = try ask(&p, false);
+        defer first.drop();
+        p.look();
+        try located(&p, first, &.{443});
+        e.up(&p, 0);
+        try testing.expectEqual(if (case.streams == 0) exchange.Stage.connected else .sent, first.stage);
+        const second = try waitsBehind(&e, &p, 0);
+        var waits = true;
+        defer if (waits) second.drop();
+        // The last case: the connection is full, and nobody waits for it any more.
+        if (case.leaves) {
+            waits = false;
+            second.drop();
+            p.look();
+        }
+        for (0..3) |_| {
+            e.time += 10 * more_after;
+            _ = p.drive(e.places[0], e.time);
+        }
+        try testing.expectEqual(1, e.n);
+        // Nothing was closed for it, and nobody was told to wait for room.
+        try testing.expect(!p.stalled and !e.places[0].retired);
+        if (case.leaves) continue;
+        try testing.expectEqual(.connected, second.stage);
+        try testing.expectEqual(null, second.failure);
+    }
+}
+
+test "a tunnel that waits for the server's SETTINGS does not wait for a stream: no connection is made for it" {
+    var e: Engine = .{ .early = .none };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const tunnel = try ask(&p, false);
+    defer tunnel.drop();
+    tunnel.tunnel = true;
+    p.look();
+    for (0..3) |_| {
+        e.time += 10 * more_after;
+        _ = p.drive(e.places[0], e.time);
+    }
+    try testing.expectEqual(.connected, tunnel.stage);
+    try testing.expectEqual(1, e.n);
+}
+
+test "a request goes to the connection beside the full one when that has a stream, and no third connection is made for it" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 4, .idle = 1 << 40, .per_route = 3, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const second = try waitsBehind(&e, &p, 0);
+    defer second.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[0], e.time);
+    e.up(&p, 1);
+    try testing.expect(isOn(second, e.places[1]));
+    e.frees(1);
+    _ = p.drive(e.places[1], e.time);
+    const third = try ask(&p, false);
+    defer third.drop();
+    p.look();
+    // The full one has its turns first, and as far apart as a wait for a stream may last.
+    _ = p.drive(e.places[0], e.time);
+    e.time += more_after;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    _ = p.drive(e.places[1], e.time);
+    try testing.expect(isOn(third, e.places[1]));
+}
+
+test "one that was told to go while it was being made beside another serves nobody when it comes up" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const second = try waitsBehind(&e, &p, 0);
+    defer second.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    // The client has moved, and the attempt could not come along.
+    p.stayed(e.places[1]);
+    e.pairs[1].completeHandshake();
+    p.connected(e.places[1], false, false);
+    try testing.expect(!e.places[1].beside);
+    try testing.expectEqual(0, p.origins.items[0].beside);
+    try testing.expectEqual(0, p.counts.beside.load(.monotonic));
+    try testing.expectEqual(.done, p.drive(e.places[1], e.time));
+    e.gone(&p, 1);
+    try testing.expectEqual(.connected, second.stage);
+    try testing.expectEqual(null, second.failure);
+}
+
+test "one more connection at an address on trial has a ticket, and one the engine cannot make is not asked for again" {
+    {
+        var e: Engine = .{ .early = .none, .streams = 1 };
+        var p = two(&e);
+        defer e.end(&p);
+        const first = try ask(&p, false);
+        defer first.drop();
+        p.look();
+        first.trial = true;
+        try located(&p, first, &.{ 1, 2 });
+        try testing.expect(e.places[0].no_ticket);
+        e.up(&p, 0);
+        const second = try waitsBehind(&e, &p, 0);
+        defer second.drop();
+        e.time += more_after;
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqual(2, e.n);
+        // Where the first one answers: that address has passed its trial.
+        try testing.expectEqual(1, e.ports[1]);
+        try testing.expect(e.places[1].extra and !e.places[1].no_ticket);
+    }
+    {
+        var e: Engine = .{ .early = .none, .streams = 1 };
+        var p = two(&e);
+        defer e.end(&p);
+        const first = try fullOne(&e, &p);
+        defer first.drop();
+        const second = try waitsBehind(&e, &p, 0);
+        defer second.drop();
+        e.refuse = true;
+        for (0..4) |_| {
+            e.time += more_after;
+            _ = p.drive(e.places[0], e.time);
+        }
+        try testing.expectEqual(2, e.tries);
+        try testing.expectEqual(1, e.n);
+        try testing.expectEqual(.connected, second.stage);
+        try testing.expectEqual(null, second.failure);
+    }
+}
+
+test "the wait for a stream counts from when requests last found none: after a moment in which nobody waited it begins anew" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const second = try waitsBehind(&e, &p, 0);
+    // It leaves, and no connection has a turn for that.
+    e.time += more_after / 2;
+    second.drop();
+    p.look();
+    e.time += more_after;
+    const third = try waitsBehind(&e, &p, 0);
+    defer third.drop();
+    try testing.expectEqual(1, e.n);
+    // A stream comes free and takes it, half the time later: nobody waits.
+    e.time += more_after / 2;
+    e.frees(0);
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(.sent, third.stage);
+    e.time += more_after;
+    const fourth = try waitsBehind(&e, &p, 0);
+    defer fourth.drop();
+    try testing.expectEqual(1, e.n);
+    e.time += more_after - 1;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(1, e.n);
+    e.time += 1;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+}
+
+test "a wait for a stream ends with what it asked for: a third connection, and the one after a connection that went, have a wait of their own" {
+    {
+        var e: Engine = .{ .early = .none, .streams = 1 };
+        var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 4, .idle = 1 << 40, .per_route = 3, .limits = .{} }, nothing, &e, Engine.sign, &e);
+        defer e.end(&p);
+        const first = try fullOne(&e, &p);
+        defer first.drop();
+        const second = try waitsBehind(&e, &p, 0);
+        defer second.drop();
+        e.time += more_after;
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqual(2, e.n);
+        // The second is up before the first has had another turn, and is full with its first request.
+        e.time += more_after;
+        e.up(&p, 1);
+        const third = try waitsBehind(&e, &p, 1);
+        defer third.drop();
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqual(2, e.n);
+        e.time += more_after - 1;
+        for (0..2) |i| _ = p.drive(e.places[i], e.time);
+        try testing.expectEqual(2, e.n);
+        // Either of the two that are full sees that the time has come.
+        e.time += 1;
+        _ = p.drive(e.places[1], e.time);
+        try testing.expectEqual(3, e.n);
+    }
+    {
+        var e: Engine = .{ .early = .none, .streams = 1 };
+        var p = two(&e);
+        defer e.end(&p);
+        const first = try fullOne(&e, &p);
+        defer first.drop();
+        const second = try waitsBehind(&e, &p, 0);
+        defer second.drop();
+        // The connection is lost before more were due, and the next one is up long after.
+        e.time += more_after / 2;
+        e.places[0].cause = .lost;
+        try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+        e.gone(&p, 0);
+        try located(&p, second, &.{443});
+        e.time += 10 * more_after;
+        e.up(&p, 1);
+        try testing.expectEqual(.sent, second.stage);
+        const third = try waitsBehind(&e, &p, 1);
+        defer third.drop();
+        try testing.expectEqual(2, e.n);
+        e.time += more_after - 1;
+        _ = p.drive(e.places[1], e.time);
+        try testing.expectEqual(2, e.n);
+        e.time += 1;
+        _ = p.drive(e.places[1], e.time);
+        try testing.expectEqual(3, e.n);
+    }
+}
+
+test "the connection ends while one is being made beside it: who waits is told that one is being made, and that one takes the requests" {
+    var e: Engine = .{ .early = .none, .streams = 1 };
+    var p = two(&e);
+    defer e.end(&p);
+    const first = try fullOne(&e, &p);
+    defer first.drop();
+    const second = try waitsBehind(&e, &p, 0);
+    defer second.drop();
+    e.time += more_after;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    e.places[0].cause = .lost;
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    try testing.expectEqual(.dialing, second.stage);
+    try testing.expectEqual(2, e.n);
+    e.serves = 0;
+    e.up(&p, 1);
+    try testing.expectEqual(.sent, second.stage);
+    // It is the connection of that place like any first one, and says where it is.
+    try testing.expectEqual(443, e.serves);
+    try testing.expectEqual(0, p.counts.beside.load(.monotonic));
+    try testing.expect(p.origins.items[0].current == e.places[1]);
+}
+
+test "two that take requests stay at a move: the first leaves them to the other, and after both the next request has a new connection" {
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var e: Engine = .{ .early = .none, .streams = 1 };
+        var p = two(&e);
+        defer e.end(&p);
+        const first = try fullOne(&e, &p);
+        defer first.drop();
+        const second = try waitsBehind(&e, &p, 0);
+        defer second.drop();
+        e.time += more_after;
+        _ = p.drive(e.places[0], e.time);
+        e.up(&p, 1);
+        const third = try waitsBehind(&e, &p, 1);
+        defer third.drop();
+
+        const woken = e.wakes[1];
+        p.stayed(e.places[order[0]]);
+        // The one that takes the requests from now on is asked for a turn.
+        if (order[0] == 0) try testing.expectEqual(woken + 1, e.wakes[1]);
+        try testing.expectEqual(.connected, third.stage);
+        try testing.expect(p.origins.items[0].current == e.places[order[1]]);
+        try testing.expectEqual(0, p.origins.items[0].beside);
+        p.stayed(e.places[order[1]]);
+        try testing.expectEqual(.queued, third.stage);
+        try located(&p, third, &.{443});
+        try testing.expectEqual(3, e.n);
+        // What they had goes on where they are.
+        try testing.expectEqual(null, first.failure);
+        try testing.expectEqual(null, second.failure);
+    }
+}
+
+test "what a round trip takes is said when a connection that serves comes up, and at the end of one that answered and did not stay behind" {
+    const ms = std.time.ns_per_ms;
+    var e: Engine = .{ .early = .none, .rtt = 5 * ms };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const first = try ask(&p, false);
+    defer first.drop();
+    p.look();
+    try located(&p, first, &.{ 1, 2 });
+    e.time += 250 * ms;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    e.up(&p, 0);
+    try testing.expectEqual(1, e.paces);
+    try testing.expectEqual(5 * ms, e.paced.?);
+    // One that came second serves nobody, and one that ends without an answer has measured nothing worth more.
+    e.rtt = 6 * ms;
+    e.pairs[1].completeHandshake();
+    p.connected(e.places[1], false, false);
+    try testing.expectEqual(.done, p.drive(e.places[1], e.time));
+    e.gone(&p, 1);
+    e.places[0].cause = .lost;
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    try testing.expectEqual(1, e.paces);
+
+    const second = try ask(&p, false);
+    defer second.drop();
+    p.look();
+    try located(&p, second, &.{1});
+    e.up(&p, 2);
+    try testing.expectEqual(2, e.paces);
+    e.places[2].answered = true;
+    e.rtt = 7 * ms;
+    e.places[2].cause = .lost;
+    try testing.expectEqual(.done, p.drive(e.places[2], e.time));
+    try testing.expectEqual(3, e.paces);
+    try testing.expectEqual(7 * ms, e.paced.?);
+    e.gone(&p, 2);
+
+    // On a network the client has left the past is no measure, and a path nothing was measured on has none.
+    const third = try ask(&p, false);
+    defer third.drop();
+    p.look();
+    try located(&p, third, &.{1});
+    e.rtt = null;
+    e.up(&p, 3);
+    try testing.expectEqual(3, e.paces);
+    e.rtt = 8 * ms;
+    e.places[3].answered = true;
+    p.stayed(e.places[3]);
+    e.places[3].cause = .lost;
+    try testing.expectEqual(.done, p.drive(e.places[3], e.time));
+    try testing.expectEqual(3, e.paces);
+}
+
 /// One connection over a transport that has datagrams.
 const Lone = struct {
     pair: StreamsTransport.Pair = undefined,
@@ -618,6 +1163,10 @@ const Lone = struct {
 
     pub fn now(_: *Lone) u64 {
         return 1;
+    }
+
+    pub fn roundTrip(_: *Lone, _: *const Wide.Place) ?u64 {
+        return null;
     }
 
     /// Moves what is on its way between the two ends.

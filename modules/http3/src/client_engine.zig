@@ -74,6 +74,10 @@ const Driver = struct {
         return d.engine.group.now();
     }
 
+    pub fn roundTrip(_: *Driver, place: *const Pool.Place) ?u64 {
+        return if (place.carrier.info().rtt) |rtt| rtt.smoothed else null;
+    }
+
     fn worker(d: *Driver) *Group.Worker {
         return &d.engine.group.workers[d.index];
     }
@@ -240,6 +244,8 @@ pub const Engine = struct {
                 .connections = n.max,
                 .idle = @as(u64, n.idle_ms) * std.time.ns_per_ms,
                 .stagger = @as(u64, n.attempt_delay_ms) * std.time.ns_per_ms,
+                .per_route = n.per_server,
+                .more_after = @as(u64, n.more_after_ms) * std.time.ns_per_ms,
                 .limits = setup.limits,
             }, App.nudge, a, setup.sign, setup.sign_ctx);
         }
@@ -423,6 +429,7 @@ pub const Engine = struct {
             s.connections_opened += c.opened.load(.monotonic);
             s.resumed += c.resumed.load(.monotonic);
             s.early += c.early.load(.monotonic);
+            s.connections_beside += c.beside.load(.monotonic);
         }
         for (0..e.apps.len) |i| {
             const w = e.group.stats(i);

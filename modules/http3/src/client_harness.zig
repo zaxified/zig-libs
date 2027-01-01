@@ -416,6 +416,8 @@ pub const Script = struct {
     tls: tlsserver.Config = undefined,
     random: std.Random.DefaultCsprng = undefined,
     config: quic.connection.Config = .{},
+    /// Of the session of every connection made from here on.
+    limits: session.Limits = .{},
     apps: [1]App = undefined,
     group: Group = undefined,
 
@@ -471,7 +473,7 @@ pub const Script = struct {
         pub fn open(a: *App, p: *Peer, c: *quic.Connection, link: *quicio.Link, _: ?*anyopaque) void {
             const s = a.s;
             const left = s.spoiled.load(.acquire);
-            p.* = .{ .s = s, .link = link.*, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, .{}), .spoiled = left != 0 };
+            p.* = .{ .s = s, .link = link.*, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, s.limits), .spoiled = left != 0 };
             if (left != 0) {
                 s.spoiled.store(left - 1, .release);
                 if (left == 1) s.config.streams.max_streams_bidi = streams;

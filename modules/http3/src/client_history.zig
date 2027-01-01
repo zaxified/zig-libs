@@ -39,6 +39,8 @@ pub const History = struct {
         from: netaddr.Ip,
         since: u64,
         touched: u64,
+        /// What a round trip there took when it was last measured, in nanoseconds. 0: it was not.
+        round_trip: u64 = 0,
     };
 
     const Hash = std.crypto.hash.sha2.Sha256;
@@ -62,9 +64,35 @@ pub const History = struct {
         const known = m.find(&id);
         // Else a client that connects often would never try another one.
         const since = if (known) |e| (if (e.address.eql(&a) and now -| e.since < m.term_ns) e.since else now) else now;
+        // Of the same way there, which is as long as it was.
+        const round_trip = if (known) |e| (if (e.address.eql(&a) and e.from.eql(from)) e.round_trip else 0) else 0;
         const e = known orelse m.room();
         m.turn += 1;
-        e.* = .{ .id = id, .address = a, .from = from, .since = since, .touched = m.turn };
+        e.* = .{ .id = id, .address = a, .from = from, .since = since, .touched = m.turn, .round_trip = round_trip };
+    }
+
+    /// A connection to `a`, the one that came up last, has measured what a round trip takes.
+    pub fn measured(m: *History, key: []const u8, a: Address, ns: u64) void {
+        const id = idOf(key);
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        const e = m.find(&id) orelse return;
+        if (e.address.eql(&a)) e.round_trip = @max(1, ns);
+    }
+
+    /// What a round trip to the address that answered last took, in nanoseconds. Null: nothing was measured, or
+    /// this machine sends from elsewhere now, and there the past says nothing.
+    pub fn roundTrip(m: *History, key: []const u8) ?u64 {
+        const id = idOf(key);
+        const last = blk: {
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            const e = m.find(&id) orelse return null;
+            break :blk e.*;
+        };
+        if (last.round_trip == 0) return null;
+        const from = m.source(addresses.ipOf(&last.address)) orelse return null;
+        return if (from.eql(last.from)) last.round_trip else null;
     }
 
     /// No connection to `a` came about, or it was of no use.
@@ -139,7 +167,29 @@ pub const History = struct {
     }
 };
 
+/// How long a new connection is alone before one over TCP is begun beside it, in milliseconds
+/// (`Options.Discovery.race_ms`, which is `fixed_ms`); 0: for ever. A path whose round trip was measured has one
+/// and a half of it, in which a handshake that lost no packet is over, and 10 ms for what both ends compute.
+pub fn headStart(fixed_ms: u32, round_trip_ns: ?u64) u64 {
+    if (fixed_ms == 0) return 0;
+    const ns = round_trip_ns orelse return fixed_ms;
+    return (ns +| ns / 2) / std.time.ns_per_ms + 10;
+}
+
 const testing = std.testing;
+
+test headStart {
+    const ms = std.time.ns_per_ms;
+    try testing.expectEqual(100, headStart(100, null));
+    // No race is no race, whatever was measured.
+    try testing.expectEqual(0, headStart(0, null));
+    try testing.expectEqual(0, headStart(0, 20 * ms));
+    // Sooner than the fixed time on a fast path, later on a slow one.
+    try testing.expectEqual(10, headStart(100, 1));
+    try testing.expectEqual(40, headStart(100, 20 * ms));
+    try testing.expectEqual(460, headStart(100, 300 * ms));
+    try testing.expectEqual(std.math.maxInt(u64) / ms + 10, headStart(1, std.math.maxInt(u64)));
+}
 
 fn at(n: u8) Address {
     return .{ .ip4 = .{ .bytes = .{ 192, 0, 2, n }, .port = 443 } };
@@ -185,6 +235,54 @@ test "history: the last one that answered comes first, where it is on the list, 
     try expectOrder(&m, "a", &.{ 1, 3 }, &.{ 3, 1 });
     m.failed("a", at(3));
     try expectOrder(&m, "a", &.{ 1, 3 }, &.{ 1, 3 });
+}
+
+test "history: the round trip of the address that answered last is kept while the machine sends from where it did" {
+    const Here = struct {
+        var net: u8 = 1;
+        fn from(_: netaddr.Ip) ?netaddr.Ip {
+            return if (net == 0) null else .{ .v4 = .{ 10, 0, 0, net } };
+        }
+    };
+    Here.net = 1;
+    var m: History = try .init(testing.allocator, testing.io);
+    defer m.deinit();
+    m.source = Here.from;
+    // Nothing of a place that is not known, and nothing before a measurement.
+    m.measured("a", at(1), 5);
+    try testing.expectEqual(null, m.roundTrip("a"));
+    m.worked("a", at(1), 0);
+    try testing.expectEqual(null, m.roundTrip("a"));
+    m.measured("a", at(1), 40_000_000);
+    try testing.expectEqual(40_000_000, m.roundTrip("a").?);
+    try testing.expectEqual(null, m.roundTrip("b"));
+    // Of another address than the one that answered last it is no word.
+    m.measured("a", at(2), 7);
+    try testing.expectEqual(40_000_000, m.roundTrip("a").?);
+    // The next connection to the same address keeps it; one that measured nothing at all is still a measurement.
+    m.worked("a", at(1), 1);
+    try testing.expectEqual(40_000_000, m.roundTrip("a").?);
+    m.measured("a", at(1), 0);
+    try testing.expectEqual(1, m.roundTrip("a").?);
+    // From another network, or without a way: nothing, and a connection made there begins anew.
+    for ([_]u8{ 2, 0 }) |net| {
+        Here.net = net;
+        try testing.expectEqual(null, m.roundTrip("a"));
+    }
+    Here.net = 2;
+    m.worked("a", at(1), 2);
+    try testing.expectEqual(null, m.roundTrip("a"));
+    Here.net = 1;
+    try testing.expectEqual(null, m.roundTrip("a"));
+    // Another address came up: what the first one took is not its own.
+    m.measured("a", at(1), 9);
+    Here.net = 2;
+    try testing.expectEqual(9, m.roundTrip("a").?);
+    m.worked("a", at(3), 3);
+    try testing.expectEqual(null, m.roundTrip("a"));
+    m.measured("a", at(3), 11);
+    m.failed("a", at(3));
+    try testing.expectEqual(null, m.roundTrip("a"));
 }
 
 test "history: at the limit the place used longest ago is forgotten" {
