@@ -33,7 +33,7 @@ reproduced).
 |---|---|---|
 | `Guard` | reputation store + admission engine (`admit`/`connClosed`, `record`/`ban`/`unban`/`greylist`) | none — pure, drivable without HTTP |
 | `Guard.onConnect()` / `onConnState()` | accept-time admission + per-IP slot release on `.closed` | `http.Server.Options` hook pair |
-| `Guard.middleware()` | auto-strike on 4xx/429 responses | `router.use`, register **first** |
+| `Guard.middleware()` | 403 to a request of a banned or greylisted client; auto-strike on 4xx/429 responses | `router.use`, register **first** |
 
 The store never reads a wall clock on its own: time comes from
 `Options.clock` (default = OS `CLOCK_MONOTONIC`), so every ban/greylist/decay
@@ -151,6 +151,17 @@ var guard2: abuseguard.Guard = .init(gpa, .{ .on_event = .{ .run = Fw.run } });
   punished (the server's fault, not the client's). Register the guard
   middleware first so it wraps — and therefore observes — inner middleware
   denials and the router's own 404/405.
+- **Behind a proxy, and on an open connection:** before the chain runs, the
+  middleware asks `Guard.refuses(client)` and answers `403 Forbidden` to a
+  client that is banned (its key or a `banPrefix` range) or greylisted; the
+  handler does not run, the refusal is no strike, and `refusedRequests()`
+  counts it. Admission at accept only ever sees the socket's peer: behind a
+  proxy that is the proxy for every client, so without this a client's ban
+  was recorded and never enforced. It also ends a greylisted client's use
+  of a connection it already had open. Members of `allow` are never
+  refused; `default_deny` and the caps are about connections and are not
+  asked per request. A protocol of your own behind a proxy asks
+  `refuses(ip)` the same way.
 - **Keying:** the socket peer IP, unmapped (an IPv4-mapped IPv6 peer and
   its plain IPv4 form are **one client, one entry**, `netaddr` unmap
   semantics) and then masked to `Options.ipv6_key_bits` (default **64**:

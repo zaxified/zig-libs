@@ -290,6 +290,15 @@ handshake, and call `incoming.established()` after it. `accept` never waits for 
 speak, so run each handshake on a task of its own; beyond `max_pending` unfinished ones a
 connection is closed and counted (`listener.refused()`).
 
+One address has a share of the unfinished connections: an IPv4 address, or the first 64 bits
+of an IPv6 address, at any port. By default it is a quarter of `max_pending` and at least 1
+(4 of 16), so connections from one address that say nothing leave the other places to the
+devices. The address's next connection is closed and counted in
+`listener.refusedForAddress()`. Devices that call from behind one address (a site behind one
+NAT) share it: set `max_pending_per_address` for them, or 0 to count no addresses. Several
+addresses that say nothing can still hold every place until their deadlines;
+`incoming.peer()` is there before the handshake for a block list of your own.
+
 `connectTls` sets `host`, `verify_connection`, the session cache, ECH and
 `allow_truncation_attacks` itself and demands a client certificate. An unknown device is
 `error.TlsConnectionRejected`, before our certificate or any `<hello>` is sent. With

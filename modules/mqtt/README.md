@@ -273,6 +273,15 @@ while (true) {
 }
 ```
 
+**Who `TcpServer` lets in.** A socket is counted when it is accepted, before a task or a TLS handshake is
+started for it. A listener has no more sockets than `Config.max_connections` (1024), and one client address (an
+IPv4 address or an IPv6 /64, at any port) no more than `max_connections_per_address`: by default a quarter of
+`Config.max_connections`, so 256; 0 is no bound. A socket past either is closed with nothing sent, and
+`TcpServer.refused()` says how many were, and why. Behind a TCP proxy or a NAT all clients are one address: set
+the bound to what that address is to have. `TcpServer.admission` is the caller's own word at the same point, with
+the client's address: a ban list, or a count kept elsewhere (`abuseguard`'s `Guard.admit`, with `connClosed` in
+`gone`; the token says which of its two kinds of admission to give back).
+
 Tests are fully offline: golden-byte known-answer tests against the spec's
 wire layout (CONNECT with will + credentials, CONNACK, QoS 1 PUBLISH
 round-trip, SUBSCRIBE/SUBACK with mixed granted QoS incl. 0x80, all

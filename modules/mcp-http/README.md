@@ -227,6 +227,13 @@ session-era clients on the same endpoint:
   // shutting down: listens.finishAll() (http.Server.shutdownGraceful does it too)
   ```
 
+- **One client address has a share.** An address (an IPv4 address or an IPv6 /64) has at most
+  `Sessions.max_sessions_per_address` sessions, by default a quarter of `max_sessions` (2500), and at most
+  `Listens.max_per_address` held listens, by default 1024. Past its share of sessions a new `initialize` takes the
+  place of the address's own least recently used idle session, or is answered 429; a listen past its share is
+  answered 429. Behind a proxy that does not pass the client's address on, every client is the proxy's address:
+  use `http`'s `proxy_protocol`, or set both to what that one address is to have (0 is no bound).
+
 - **Events (Beta).** With an `mcp.events.Events` attached to the server, `events/stream` is held open the same way (same
   two conditions), and `Mcp-Name` / `Mcp-Param-*` are checked on the methods that name an event type. The extension
   needs a clock; `runEvents` is that loop. It is a second thread on the `mcp.Server`: set `Transport.lock`, also on a

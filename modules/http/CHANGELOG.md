@@ -5,6 +5,26 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **ADDED** (`Server`): the limits of one route's body over HTTP/1.1. `Options.body_limits` and
+  `StreamOptions.body_limits` take the function HTTP/2 and HTTP/3 already have (`BodyLimitsFn`, answering
+  `BodyLimits{ timeout, rate, max_bytes }`); `Options.body_limits` is asked over HTTP/2 too where `h2_body_limits` is
+  null, so one option covers what a `Server` speaks. `RequestPreview` answers for an HTTP/1.1 head under the names
+  of HTTP/2 (`:path`, `:method`, `:authority`, `:scheme`, any field), and its `path()` is there the path the handler
+  is routed on. Over HTTP/1.1 `max_bytes` stands in for `max_body_bytes`, above it or below (a declared length over
+  it is a 413 before the handler and before a `100 Continue`, a chunked body is held to it as it is read); `timeout`
+  stands in for `read_timeout_ms` while the body is read; `rate` stands in for `request_timeout_ms`: 0 takes that
+  deadline off, a rate takes it off and holds the body to that many octets over each `timeout` its reads waited, as
+  over HTTP/2; `timeout = 0` takes every clock off the body. The route's clocks hold while the handler has the
+  request: what it leaves unread is read under the server's again. The clocks are the socket server's; through
+  `serveStream` only `max_bytes` is used. New aliases `Server.BodyLimitsFn`, `BodyLimits`, `RequestPreview` (the
+  `H2…` names stay). Nothing changes without the option. Tests: `src/route_body_test.zig`.
+- **2027-01-01** — **BEHAVIOURAL** (`mux`: HTTP/2, and HTTP/3 through it): a request whose head declares a
+  `content-length` over its body's limit (`body_limits.max_bytes`, else `max_body_bytes`) is answered 413 when the
+  head is taken in. Before, the 413 came when the octets crossed the limit, and over HTTP/2 it ended the connection
+  (GOAWAY) with every other request on it. Now no octet of that body is kept, its handler does not run, and only its
+  stream ends (RST_STREAM with NO_ERROR after the answer; over HTTP/3 a request to stop); the connection goes on. A
+  malformed head is still reset, whatever it declares. A body without a declared length is handled as before. Test:
+  `src/mux_test.zig` ("a content-length over a body's limit is answered at the head, and the connection goes on").
 - **2026-12-31** — **ADDED / BEHAVIOURAL** (`Server`): the TLS listener takes 0-RTT. `bind` refused a TLS
   configuration with `early_data`; it binds now, and a returning client's requests that arrive as early data are read
   and answered before its handshake is complete, over HTTP/1.1 and HTTP/2. A request whose head was read before the

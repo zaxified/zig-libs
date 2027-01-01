@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — BEHAVIOURAL (security) and ADDITIVE: one address has a share of a Call Home listener's
+  unfinished connections. Before, 16 connections that said nothing, from anywhere, took every place, and every
+  device was turned away until they timed out. Now `ListenOptions.max_pending_per_address` (null = a quarter of
+  `max_pending`, at least 1: 4 of 16; 0 = count no addresses) bounds one IPv4 address or one IPv6 /64, at any
+  port; its next connection is closed and counted in the new `Listener.refusedForAddress()`, not in `refused()`.
+  New: `Listener.perAddress()`, `Listener.pendingOf(address)`, `callhome.max_pending_addresses` (256: how many
+  addresses can have an unfinished connection at once while addresses are counted; the listener has no
+  allocator). **For callers:** devices that call from behind one address now share 4 places by default where
+  they had 16: raise `max_pending_per_address` for such a site. Several addresses that say nothing can still
+  fill the listener (SPEC, backlog).
 - **2026-12-25** — Tests (no code change): interop with netopeer2 2.1.49 over TLS, SSH and Call Home
   (`src/peer_test.zig`, `tools/netopeer2_interop.py`).
 - **2026-12-25** — Documentation (no code change): over TLS a wait is bounded by `deadline.run` or a socket shutdown,

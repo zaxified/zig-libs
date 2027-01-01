@@ -610,31 +610,51 @@ HEADERS frame is materialized into it once the body ends. Whether a body follows
 and how long it is, `req.head.bodyLength()` says over every version (`.unknown`:
 no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
 
-**Body limits for one route** (`Options.h2_body_limits`, HTTP/2; `http3` has the
-same hook). `h2_limits.body_timeout`, `h2_limits.body_rate` and `max_body_bytes`
-hold for every request of the server. A route that needs others answers for
-itself, from the same preview `h2_stream_request` sees:
+**Body limits for one route** (`Options.body_limits`, HTTP/1.1 and HTTP/2;
+`http3` has the same hook, and `Options.h2_body_limits` is one for HTTP/2
+alone). The server's timeouts and `max_body_bytes` hold for every request. A
+route that needs others answers for itself, from the same preview
+`h2_stream_request` sees (over HTTP/1.1 the names of HTTP/2 answer too:
+`:path`, `:method`, `:authority`, a field in lower case):
 
 ```zig
-fn bodyLimits(_: ?*anyopaque, preview: http.Server.H2RequestPreview) http.Server.H2BodyLimits {
+fn bodyLimits(_: ?*anyopaque, preview: http.Server.RequestPreview) http.Server.BodyLimits {
     // A conversation in both directions: the client may be quiet for an hour.
     if (std.mem.startsWith(u8, preview.path(), "/rpc/")) return .{ .timeout = 0 };
     // Uploads: 64 MiB, and at least 1000 octets a second in every minute.
-    if (std.mem.eql(u8, preview.path(), "/upload")) return .{ .max_bytes = 64 << 20, .rate = 1000 };
+    if (std.mem.eql(u8, preview.path(), "/upload"))
+        return .{ .max_bytes = 64 << 20, .timeout = 60 * std.time.ns_per_s, .rate = 1000 };
     return .{}; // the server's limits
 }
 // …
-.h2_body_limits = bodyLimits,
+.body_limits = bodyLimits,
 ```
 
 `timeout` is in nanoseconds, `rate` in octets a second, `max_bytes` in octets
-(`std.math.maxInt(u64)`: none); a field left out keeps the server's value. As
-with the server's own values, a body its handler reads (`h2_stream_request`)
-has a clock only with a rate, so a `timeout` alone is for bodies the server
-collects. Read a route with a larger `max_bytes` as it arrives: a body the
-server collects counts against one sum for its connection, and the 413 of
-another request that goes over it ends the connection. HTTP/1.1 has no such
-hook.
+(`std.math.maxInt(u64)`: none); a field left out keeps the server's value. A
+`content-length` over `max_bytes` (the route's, else the server's) is answered
+413 when the head is in, on every version, before an octet of the body is kept;
+over HTTP/2 and HTTP/3 only that stream ends.
+
+Over HTTP/2, as with the server's own values (`h2_limits.body_timeout`,
+`h2_limits.body_rate`), a body its handler reads (`h2_stream_request`) has a
+clock only with a rate, so a `timeout` alone is for bodies the server collects.
+Read a route with a larger `max_bytes` as it arrives: a body the server
+collects counts against one sum for its connection, and the 413 of another
+request whose octets go over it ends the connection.
+
+Over HTTP/1.1 the handler always reads the body, and the server's clocks are
+`read_timeout_ms` (one read that stands) and `request_timeout_ms` (head and
+body together, 60 s by default). `timeout` stands in for the first while the
+body is read, `rate` for the second: with a rate the body may take as long as
+it brings that many octets over each `timeout` of waiting, with `rate = 0` as
+long as one read never stands for `timeout`, and `timeout = 0` takes every
+clock off it. So an upload route says a rate (or 0): `timeout` and `max_bytes`
+alone leave it under the server's 60 s. The rate counts what the connection
+brings (chunk framing and TLS records included). The route's clocks hold while
+its handler has the request: what a handler leaves unread is read under the
+server's again. A server driven through `serveStream` has the caller's clocks,
+and of the answer only `max_bytes` is used.
 
 - **Receive-side flow control differs by surface, on purpose.** A *buffered*
   body's WINDOW_UPDATE goes back on **arrival**: nothing can consume an

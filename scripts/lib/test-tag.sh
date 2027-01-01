@@ -84,6 +84,13 @@ mkdir -p "$AR_WORK/bin"
 cat > "$AR_WORK/bin/zig" <<'STUB'
 #!/usr/bin/env bash
 [[ "${FAKE_ZIG_FAIL-}" == 1 ]] && exit 1
+if [[ "${FAKE_ZIG_DRIFT-}" == 1 ]]; then
+    # A package that holds what the pin commit rewrites: each export hashes differently.
+    n="$(cat "$AR_ZIG_CALLS" 2>/dev/null || echo 0)"
+    echo $((n + 1)) > "$AR_ZIG_CALLS"
+    echo "zig_libs-0.0.0-HASH$n"
+    exit 0
+fi
 echo zig_libs-0.0.0-NEWHASH
 STUB
 cat > "$AR_WORK/bin/gh" <<'STUB'
@@ -104,6 +111,7 @@ STUB
 chmod +x "$AR_WORK/bin/zig" "$AR_WORK/bin/gh"
 export PATH="$AR_WORK/bin:$PATH"
 export AR_GH_LOG="$AR_WORK/gh.log" AR_NOTES="$AR_WORK/notes.out" AR_RELEASES="$AR_WORK/releases"
+export AR_ZIG_CALLS="$AR_WORK/zig-calls"
 export GITHUB_REPOSITORY=o/r AUTO_RELEASE_DAY=2026-11-04
 printf '2026-10-19\n' > "$AR_RELEASES"
 AR=scripts/lib/auto-release.sh
@@ -181,6 +189,13 @@ git checkout -q --detach
 FAKE_ZIG_FAIL=1 bash "$AR" prepare "$tested" "$AR_WORK/b0" >/dev/null 2>&1
 check "prepare: no package hash -> refuse" 1 $?
 [[ "$(git tag -l)" == "2026-10-19" ]] || say "the failed prepare created no tag" "$(git tag -l)"
+git checkout -q -f "$tested"
+# The pin commit must not change the hash it wrote (2027-01-01: the apps'
+# manifests were inside the package, and the tag was public before anything saw it).
+FAKE_ZIG_DRIFT=1 bash "$AR" prepare "$tested" "$AR_WORK/b0" >"$OUT/drift.txt" 2>&1
+check "prepare: the pin commit changes the package hash -> refuse" 1 $?
+grep -q "changed the package hash" "$OUT/drift.txt" || say "the drift refusal says why" "$(cat "$OUT/drift.txt")"
+[[ "$(git tag -l)" == "2026-10-19" ]] || say "the refused prepare created no tag" "$(git tag -l)"
 git checkout -q -f "$tested"
 
 # A good bundle, live on the schedule.

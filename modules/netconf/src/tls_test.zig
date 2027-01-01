@@ -557,6 +557,64 @@ test "the pending cap turns a connection away and counts it; a freed slot admits
     try testing.expectEqual(@as(u32, 0), listener.pending());
 }
 
+/// A connection to `to` from `source`: a second caller's address on loopback.
+fn connectFrom(source: [4]u8, to: net.IpAddress) !net.Stream {
+    const linux = std.os.linux;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const from: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.bytesToValue(u32, &source) };
+    if (linux.errno(linux.bind(fd, @ptrCast(&from), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+    const dest: linux.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, to.ip4.port),
+        .addr = std.mem.bytesToValue(u32, &to.ip4.bytes),
+    };
+    if (linux.errno(linux.connect(fd, @ptrCast(&dest), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
+    return .{ .socket = .{ .handle = fd, .address = to } };
+}
+
+test "one address's share of the pending: its next connection is closed and counted, a device at another address is accepted, and a finished handshake gives the place back" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    // Eight places, which would be two for an address; the option says one.
+    var listener = callhome.Listener.init(io, try .parse("127.0.0.1", 0), .{ .max_pending = 8, .max_pending_per_address = 1 }) catch |e| return testkit.loopbackSkip("cannot listen: {t}", .{e});
+    defer listener.deinit(io);
+    const addr: net.IpAddress = try .parse("127.0.0.1", listener.port());
+
+    var silent = try addr.connect(io, .{ .mode = .stream });
+    defer silent.close(io);
+    var first = try listener.accept(io);
+    defer first.close(io);
+    try testing.expectEqual(@as(u32, 1), listener.pendingOf(first.peer()));
+
+    // Both wait in the listen queue; `accept` passes over the first of them.
+    var turned_away = try addr.connect(io, .{ .mode = .stream });
+    defer turned_away.close(io);
+    var device = try connectFrom(.{ 127, 0, 0, 2 }, addr);
+    defer device.close(io);
+    var second = try listener.accept(io);
+    defer second.close(io);
+    try testing.expect(isClosed(turned_away));
+    try testing.expectEqual(@as(u64, 1), listener.refusedForAddress());
+    try testing.expectEqual(@as(u64, 0), listener.refused());
+    const from = second.peer();
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 2 }, &from.ip4.bytes);
+    try testing.expectEqual(@as(u32, 2), listener.pending());
+    try testing.expectEqual(@as(u32, 1), listener.pendingOf(from));
+    try testing.expectEqual(@as(u32, 1), listener.pendingOf(first.peer()));
+
+    second.established();
+    try testing.expectEqual(@as(u32, 0), listener.pendingOf(from));
+    first.established();
+    var again = try addr.connect(io, .{ .mode = .stream });
+    defer again.close(io);
+    var third = try listener.accept(io);
+    defer third.close(io);
+    try testing.expectEqual(@as(u32, 1), listener.pendingOf(third.peer()));
+    try testing.expectEqual(@as(u64, 1), listener.refusedForAddress());
+}
+
 test "a silent peer holds up nobody and is dropped by its timeout" {
     const io = testing.io;
     var listener = try loopback();

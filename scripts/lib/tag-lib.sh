@@ -69,12 +69,20 @@ rewrite_app_pins() {
 # person who downloads one needs. Bump them to the tag being cut and commit, so a
 # copy taken from tag T is built against T rather than against T-1.
 #
-# Only possible because example-apps/ is OUTSIDE `.paths`: editing an app does
-# not change the package hash, so the hash written here stays correct after the
-# very commit that writes it. Verified by hashing a clean export with and
-# without an example-apps/ tree — identical.
+# Only possible because the apps' MANIFESTS are outside `.paths`: the hash
+# written into them is the hash of a package that does not hold them, so it
+# stays correct after the very commit that writes it. The rest of an app is in
+# the package (`build.zig.zon` says why and lists it), and of that the commit
+# changes the READMEs, which name the tag. So the hash is taken from the tree
+# AS THE COMMIT WILL LEAVE IT: an export of HEAD with the same rewrite applied.
+#
+# And it is checked, not trusted: the commit's own export is hashed again, and
+# a difference is refused here, before there is a tag. On 2026-12-29 the whole
+# of example-apps/ went into `.paths`; the first release after it (2027-01-01)
+# wrote a hash that the package holding it could not have, every lane was green,
+# and the downloader's lane found it only after the tag was public.
 bump_app_pins() {
-    local newtag="$1" export_dir pkg_hash
+    local newtag="$1" export_dir pkg_hash after
     [ -d example-apps ] || return 0
     # Off tmpfs: this extracts a full ~54 MB repo archive, and /tmp is RAM here
     # (the house rule that closed a prior OOM). test.sh redirects TMPDIR for its
@@ -82,6 +90,9 @@ bump_app_pins() {
     mkdir -p .zig-cache
     export_dir="$(mktemp -d "$PWD/.zig-cache/tag-export.XXXXXX")"
     git archive HEAD | tar -x -C "$export_dir"
+    # The hash given here goes into the export's manifests only, which the
+    # package does not hold: any well-formed value does.
+    (cd "$export_dir" && rewrite_app_pins "$newtag" "zig_libs-0.0.0-not-the-hash-yet")
     if ! pkg_hash="$(zig fetch "$export_dir" 2>/dev/null)"; then
         echo "tag: could not compute the package hash — example-apps pins NOT bumped" >&2
         rm -rf "$export_dir"
@@ -91,7 +102,16 @@ bump_app_pins() {
     rewrite_app_pins "$newtag" "$pkg_hash"
     if ! git diff --quiet -- example-apps; then
         git add example-apps
-        git commit -q -m "example-apps: pin $newtag" -m "So a copy taken from this tag builds against this tag. example-apps/ is outside build.zig.zon's .paths, so this commit does not change the package hash it just wrote."
+        git commit -q -m "example-apps: pin $newtag" -m "So a copy taken from this tag builds against this tag. The apps' manifests are outside build.zig.zon's .paths, so this commit does not change the package hash it just wrote."
+        export_dir="$(mktemp -d "$PWD/.zig-cache/tag-export.XXXXXX")"
+        git archive HEAD | tar -x -C "$export_dir"
+        after="$(zig fetch "$export_dir" 2>/dev/null)" || after="(not computed)"
+        rm -rf "$export_dir"
+        if [ "$after" != "$pkg_hash" ]; then
+            echo "tag: the pin commit changed the package hash it wrote ($pkg_hash, now $after):" >&2
+            echo "     something it rewrites is inside build.zig.zon's .paths. Nothing is tagged." >&2
+            return 1
+        fi
         echo "tag: example-apps pins bumped to $newtag ($pkg_hash)"
     fi
 }

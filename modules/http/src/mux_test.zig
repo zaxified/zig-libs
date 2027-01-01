@@ -1889,9 +1889,14 @@ const Timed = struct {
 
     /// The head of a request, its fields without a table.
     inline fn open(comptime id: u31, comptime method: []const u8, comptime path: []const u8, comptime end: bool) []const u8 {
+        return openWith(id, method, path, &.{}, end);
+    }
+
+    /// `open` with more fields.
+    inline fn openWith(comptime id: u31, comptime method: []const u8, comptime path: []const u8, comptime more: []const F, comptime end: bool) []const u8 {
         return comptime blk: {
             var block: []const u8 = "";
-            for (head(method, path, &.{})) |f|
+            for (head(method, path, more)) |f|
                 block = block ++ [_]u8{ 0, f.name.len } ++ f.name ++ [_]u8{f.value.len} ++ f.value;
             break :blk [_]u8{ 0, 0, block.len, 1, if (end) 5 else 4 } ++ std.mem.toBytes(std.mem.nativeToBig(u32, id)) ++ block;
         };
@@ -2162,6 +2167,101 @@ test "mux: over HTTP/2 body_limits.max_bytes holds a route's body to its own lim
         "1: :status=200 content-length=4 | 1000 | end, 3: :status=200 content-length=1 | 8 | end",
         try T.answersOf(arena, .{}, small, &.{ 1, 3 }, false),
     );
+}
+
+test "mux: over HTTP/2 a content-length over a body's limit is answered at the head, and the connection goes on" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = Timed;
+    defer T.own = null;
+    defer T.max_body = 1 << 20;
+    // A route's own limit and the connection's, a body the server collects and
+    // one its handler reads. No octet of the first request's body is sent
+    // before its answer is looked for; the second request is served after it.
+    const Case = struct { path: []const u8, own: ?u64, conn: ?u64 };
+    inline for ([_]Case{
+        .{ .path = "/own-count", .own = 8, .conn = 1 << 20 },
+        .{ .path = "/own-read", .own = 8, .conn = 1 << 20 },
+        .{ .path = "/own-read", .own = 8, .conn = null },
+        .{ .path = "/count", .own = null, .conn = 8 },
+        .{ .path = "/read", .own = null, .conn = 8 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        T.own = if (case.own) |most| .{ .max_bytes = most } else null;
+        T.max_body = case.conn;
+        const over = comptime T.openWith(1, "POST", case.path, &.{.{ .name = "content-length", .value = "9" }}, false);
+        const steps: []const T.Step = &.{
+            .{ .send = T.hello ++ over ++ comptime T.open(3, "POST", "/count", false) ++ T.data(3, 4, true) },
+            // What comes of the refused one all the same is dropped.
+            .{ .send = T.data(1, 9, true) },
+        };
+        const text = try T.answersOf(arena, .{}, steps, &.{ 1, 3 }, false);
+        errdefer std.debug.print("{s}\n", .{text});
+        try testing.expect(std.mem.startsWith(u8, text, "1: :status=413 "));
+        // Its answer ends, then the peer is told to send no more of it (RST_STREAM, NO_ERROR).
+        try testing.expect(std.mem.find(u8, text, " | end | stop, 3: ") != null);
+        try testing.expect(std.mem.endsWith(u8, text, "3: :status=200 content-length=1 | 4 | end"));
+
+        // As much as the limit is no more than it.
+        const fits = comptime T.openWith(1, "POST", case.path, &.{.{ .name = "content-length", .value = "8" }}, false);
+        try testing.expectEqualStrings(
+            "1: :status=200 content-length=1 | 8 | end",
+            try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ fits ++ T.data(1, 8, true) }}, &.{1}, false),
+        );
+    }
+
+    // Without a limit a length is only a length, and a route that has none
+    // on a connection with one is not held to the connection's.
+    T.own = .{ .max_bytes = std.math.maxInt(u64) };
+    T.max_body = 8;
+    const free = comptime T.openWith(1, "POST", "/own-read", &.{.{ .name = "content-length", .value = "5000" }}, false);
+    try testing.expectEqualStrings(
+        "1: :status=200 content-length=4 | 5000 | end",
+        try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ free ++ T.data(1, 5000, true) }}, &.{1}, false),
+    );
+
+    T.own = .{ .max_bytes = 8 };
+    T.max_body = 1 << 20;
+    // A request that its head ends brings no body, whatever it declares: it
+    // is not refused for that length, it is malformed (a reset, no answer).
+    inline for (.{ "/own-count", "/own-read" }) |path| {
+        const ended = comptime T.openWith(1, "POST", path, &.{.{ .name = "content-length", .value = "9" }}, true);
+        try testing.expectEqualStrings("1: reset malformed", try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ ended }}, &.{1}, false));
+
+        // The whole request in one write, as a client sends a small one: its
+        // end is taken in before it is answered, and its octets, which were
+        // dropped uncounted, do not make it a short one. Nothing is left to
+        // stop either.
+        const over = comptime T.openWith(1, "POST", path, &.{.{ .name = "content-length", .value = "9" }}, false);
+        const whole = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 9, true) }}, &.{1}, false);
+        errdefer std.debug.print("{s}\n", .{whole});
+        try testing.expect(std.mem.startsWith(u8, whole, "1: :status=413 "));
+        try testing.expect(std.mem.endsWith(u8, whole, " | end"));
+        // Fewer octets than it declared, then its end: still the 413.
+        const fewer = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 2, true) }}, &.{1}, false);
+        try testing.expectEqualStrings(whole, fewer);
+        // And more of them.
+        const more = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 12, true) }}, &.{1}, false);
+        try testing.expectEqualStrings(whole, more);
+
+        // A head that is no request is not answered, whatever it declares.
+        const bad = comptime T.openWith(1, "POST", path, &.{
+            .{ .name = "content-length", .value = "9" },
+            .{ .name = "connection", .value = "close" },
+        }, false);
+        try testing.expectEqualStrings("1: reset malformed", try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ bad }}, &.{1}, false));
+    }
+
+    // With a dispatcher the refusal comes from a worker: the same answer.
+    const threaded: []const T.Step = &.{
+        .{ .send = T.hello ++ comptime T.openWith(1, "POST", "/own-read", &.{.{ .name = "content-length", .value = "9" }}, false) },
+        .{ .send = comptime T.open(3, "POST", "/count", false) ++ T.data(3, 4, true) },
+    };
+    const text = try T.answersOf(arena, .{}, threaded, &.{ 1, 3 }, true);
+    errdefer std.debug.print("{s}\n", .{text});
+    try testing.expect(std.mem.startsWith(u8, text, "1: :status=413 "));
+    try testing.expect(std.mem.endsWith(u8, text, "3: :status=200 content-length=1 | 4 | end"));
 }
 
 test "mux: over HTTP/2 the time of a body is the time somebody waits for it and there is room" {

@@ -80,10 +80,15 @@ const F = hpack.Field;
 /// HEADERS had END_STREAM. The others differ in their flushes only.
 /// Then 72 sessions of `coding`, all compressed and flushed on the way: what was written is in a
 /// DATA frame at the flush, with an empty block of the encoder's behind it, not at the end.
+/// 2027-01-01: 150 sessions of `length`, all with a `content-length` over the limit of the body
+/// (1001 and 2^64 - 1 against 1000): the request is answered 413 at its head and its stream is
+/// then reset with NO_ERROR. Before, 105 of them reset it for a body shorter than declared, 27
+/// answered from a handler that did not read, and 18 answered 413 when the octets came, 12 of
+/// those with a GOAWAY that no session has now.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
     .{ .group = "malformed", .sessions = 756, .all = 0x5d32bb5334d6ebbc, .part = 0x896143dc8af557f5 },
-    .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
+    .{ .group = "length", .sessions = 1275, .all = 0x6b42f69e10178679, .part = 0xd52239e3493b1b5b },
     .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
     .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },
     .{ .group = "coding", .sessions = 3696, .all = 0x27c7ff56aefe8504, .part = 0x1bb0c5b10f6ebbe8 },
