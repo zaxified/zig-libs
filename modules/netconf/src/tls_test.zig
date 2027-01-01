@@ -577,8 +577,8 @@ fn connectFrom(source: [4]u8, to: net.IpAddress) !net.Stream {
 test "one address's share of the pending: its next connection is closed and counted, a device at another address is accepted, and a finished handshake gives the place back" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
-    // Two places, so one for an address.
-    var listener = callhome.Listener.init(io, try .parse("127.0.0.1", 0), .{ .max_pending = 2 }) catch |e| return testkit.loopbackSkip("cannot listen: {t}", .{e});
+    // Eight places, which would be two for an address; the option says one.
+    var listener = callhome.Listener.init(io, try .parse("127.0.0.1", 0), .{ .max_pending = 8, .max_pending_per_address = 1 }) catch |e| return testkit.loopbackSkip("cannot listen: {t}", .{e});
     defer listener.deinit(io);
     const addr: net.IpAddress = try .parse("127.0.0.1", listener.port());
 
