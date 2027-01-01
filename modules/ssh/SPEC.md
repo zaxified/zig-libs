@@ -967,6 +967,18 @@ for the message.
 
 ## Backlog / deferred
 
+- **NEXT: default order off the 256-bit curves** (owner 2027-01-01; the US agencies' statement and NIST's schedule of 2026-12-30:
+  P-256 and Ed25519 deprecated, no new keys or signatures after 2027; OpenSSH 10.7 of 2026-12-28 changed its defaults).
+  Only the order moves, nothing leaves the lists.
+  (a) `transport.kex_algorithms`: `mlkem768x25519-sha256` stays first, then `ecdh-sha2-nistp384` and `-nistp521` before
+  `curve25519-sha256` and `ecdh-sha2-nistp256`.
+  (b) `transport.server_host_key_algorithms`: both ML-DSA hybrids first, then P-384; the place of Ed25519 as in OpenSSH 10.7's
+  `myproposal.h` (read it, do not take it from articles). This replaces the decision to keep Ed25519 first, whose reason
+  still stands: a client that pins an Ed25519 key would negotiate a key it has never seen. So the client has to ask for the
+  types on file first. `knownhosts.preferKnown` does that, but on 2027-01-01 only tests call it: make the ordinary
+  known-hosts path use it, or the change breaks existing users.
+  (c) Examples and README generate P-384 or hybrid keys, not Ed25519.
+  (d) Note for later: OpenSSH's next release turns off ECDH below 384 bits in the server and finite-field DH in the client.
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

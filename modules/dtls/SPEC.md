@@ -1026,7 +1026,11 @@ ClientHello again. Equivalent: the check of the role, three times (a client at i
 
 ## Backlog / deferred
 
-Nothing is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
+- **NEXT: the client offers P-384** (owner 2027-01-01; NIST deprecated curves below 384 bits on 2026-12-30). `advertised_groups`
+  in `Connection.zig` is X25519MLKEM768, X25519, P-256; `secp384r1` is served but never offered. Add it before X25519, the
+  hybrid stays first. Check the size of the ClientHello against the path MTU and the HelloRetryRequest path.
+
+(2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES
 instructions"; the soft-AES burn sizing of 2026-12-08 stays.)
 

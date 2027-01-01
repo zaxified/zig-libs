@@ -1223,6 +1223,10 @@ records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
+- **NEXT: P-384 before X25519 for a client without a hybrid group** (owner 2027-01-01; NIST deprecated curves below 384 bits on
+  2026-12-30). `default_groups` is X25519MLKEM768, X25519, P-256, P-384. MEASURE FIRST: a client that sends only an X25519
+  share would pay one more round trip (HelloRetryRequest) and P-384 costs more CPU. If that is too much, prefer P-384 only
+  when the client sent a share for it, and say so here. The hybrid stays first either way.
 - **Empty application-data records that open are not limited** (2026-12-31, exposure audit; LOW, read from the
   code). A record with a valid tag and no content costs the peer an AEAD operation and yields nothing; a caller
   whose read timeout every record renews is kept busy by them. `http` bounds it since 2026-12-31 (the request's

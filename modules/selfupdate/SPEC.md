@@ -281,6 +281,14 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 
 ## Backlog / deferred
 
+- **NEXT: a second, post-quantum signature beside minisign** (owner 2027-01-01; DESIGN FIRST, shown to the owner before code).
+  minisign is Ed25519, which NIST deprecated on 2026-12-30, and an update key is public and long-lived: whoever breaks it signs
+  an update. Proposal: ML-DSA-65 over the same bytes in a file of its own, and a program that holds both keys requires BOTH
+  signatures. This replaces "Deliberately not: a signature scheme other than minisign" below for this one scheme. To settle:
+  the file format and its domain separation (FIPS 204 context), key files and their protection at rest, `publish` signing
+  twice, how a program in the field gets the second key (in an update signed by the old one, after which both are required),
+  old programs ignoring the extra file, key rotation. Other consumers verify minisign files without this module, so the
+  signature part should be usable alone.
 - ~~Compressed files (`zstd`)~~ — done 2026-12-22, see "The hash covers the installed bytes". One format by choice
   (go-selfupdate and self_update take zip, gz, tar.gz, xz).
 - ~~**Delta updates**~~ — done 2026-12-22, see "Delta updates: the patch is the installed file as a zstd prefix".
