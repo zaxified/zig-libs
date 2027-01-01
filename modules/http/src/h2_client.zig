@@ -2107,6 +2107,7 @@ pub const Session = struct {
                         } else {
                             p.headers = hd.headers; // ownership moves
                             p.promise(st, hd.headers);
+                            if (p.kind == .tunnel and st >= 200 and st < 300) s.conn.tunnelOpened(hd.stream_id);
                             // DATA ahead of the head counts too.
                             if (p.owed) |*owed| {
                                 const right: usize = @intCast(@min(p.body.items.len, owed.*));
@@ -5093,6 +5094,26 @@ test "h2 client: an extended CONNECT refused with 300 still owes its content-len
     var buf: [8]u8 = undefined;
     try testing.expectEqual(2, try d.s.readBody(sid, &buf));
     try testing.expectError(error.MalformedResponse, d.s.readBody(sid, &buf));
+}
+
+test "h2 client: a server may reset as many tunnels as it accepted, and only those" {
+    for ([_]struct { []const u8, StreamOptions, bool }{
+        .{ "200", .{ .authority = "t", .protocol = "websocket" }, true },
+        .{ "299", .{ .authority = "t", .protocol = "websocket" }, true },
+        .{ "300", .{ .authority = "t", .protocol = "websocket" }, false },
+        .{ "099", .{ .authority = "t", .protocol = "websocket" }, false },
+        .{ "200", .{ .authority = "t" }, false },
+    }) |c| {
+        var d: Desk = undefined;
+        try d.start();
+        defer d.stop();
+        d.s.conn.remote_settings.enable_connect_protocol = true;
+        const sid = try d.s.openStream(if (c[1].protocol.len != 0) .connect else .get, "/", c[1]);
+        const srv = try d.server();
+        try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = ":status", .value = c[0] }}, false);
+        try d.hear();
+        try testing.expectEqual(c[2], d.s.conn.stream(sid).?.tunnel);
+    }
 }
 
 test "h2 client: asking to hear of a sent head works on a session with one owner too" {

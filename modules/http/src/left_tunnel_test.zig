@@ -859,9 +859,9 @@ test "left: once a write to the client failed a send says that it is over, thoug
         error.WouldBlock => std.Thread.yield() catch {},
         error.Closed => break,
     };
-    r.to_client.mutex.lockUncancelable(r.io);
-    defer r.to_client.mutex.unlock(r.io);
-    try testing.expect(!r.to_client.closed); // the connection's own task is still there
+    // The connection's own task is still there, in its read, and not on its way out either.
+    try r.io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(0, t.told.load(.acquire));
 }
 
 test "left: a tunnel sends while a handler sends, and neither is kept by the other" {

@@ -999,14 +999,16 @@ Hardened for direct internet exposure (no reverse proxy required):
   configurable, safe by default (so `enable_h2c` is hardened out of the box), and the shipped
   default VALUES are pinned by tests, not only the mechanisms. The flood budget covers every
   no-progress frame class, WINDOW_UPDATE included: a grant that replenishes credit we actually
-  spent is progress, one to a sender that has not sent (or to a closed stream) is not. With
+  spent is progress, one to a sender that has not sent (or to a closed stream) is not. Three things are no
+  flood (2027-01-01; each ended honest connections before): the DATA of a stream we reset as far as the window it had
+  pays for it, the first head of an answer, and the reset of a tunnel that was open. With
   `Options.h2_dispatcher` installed (concurrent handlers, off by default) two more caps apply:
   per-connection `Dispatcher.max_concurrent_handlers` (a ready stream over it waits in the
   already-bounded jobs map) and the dispatcher's own global admission, whose refusal is answered
   with RST_STREAM(REFUSED_STREAM) rather than a queue. The dispatched tasks may be OS threads or,
   with `Dispatcher.io`, fibers of the connection's own thread (every wait then parks). Rapid-reset stays a *budget* rather than a
   consequence of one-handler-at-a-time: a cancellation after dispatch is charged exactly like one
-  before it. **Not covered:** per-user connection-rate limiting — that belongs on the accept path
+  before it, a tunnel's after its 2xx excepted. **Not covered:** per-user connection-rate limiting — that belongs on the accept path
   (`Options.on_connect`), not in the h2 loop. GOAWAY is charged against the no-progress budget the
   same as every sibling frame type (A1 http F16, 2026-09-11 — before that a peer could stream
   GOAWAY frames past `max_unproductive_frames` for free). `Options.max_body_bytes` is enforced

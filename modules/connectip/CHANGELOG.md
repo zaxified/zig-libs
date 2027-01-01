@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NO CONSUMER-VISIBLE CHANGE:** two tests of tunnels over HTTP/2 that share a connection: one client
+  leaves with a thousand packets on their way to it, and 150 tunnels are closed while one stays. Both ended the
+  connection until `http` was fixed the same day.
 - **2027-01-01** — Over HTTP/2 up to four answers to requests for addresses wait for room in the client's window, in
   their order; a request beyond that ends the tunnel (`Stats.ended_stalled`).
 - **2027-01-01** — The proxy serves tunnels over HTTP/2 (an extended CONNECT to an `http.Server` with

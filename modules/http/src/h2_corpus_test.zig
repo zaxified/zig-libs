@@ -102,6 +102,9 @@ const F = hpack.Field;
 /// side: the connection ends when the idle hook closes the last response left open, where it read
 /// once more. What that read had brought is not answered: a PING, a stream above our GOAWAY, and
 /// in 8 a request the client sent after its own GOAWAY.
+/// Then 4 sessions of `resets`, all with `max_unproductive_frames = 6`: DATA in flight for a stream
+/// the server reset is no flood within that stream's window, so the request behind it is served
+/// where the connection ended with GOAWAY(ENHANCE_YOUR_CALM).
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
     .{ .group = "malformed", .sessions = 756, .all = 0x5d32bb5334d6ebbc, .part = 0x896143dc8af557f5 },
@@ -109,7 +112,7 @@ const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u
     .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
     .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },
     .{ .group = "coding", .sessions = 3696, .all = 0x27c7ff56aefe8504, .part = 0x1bb0c5b10f6ebbe8 },
-    .{ .group = "resets", .sessions = 2304, .all = 0x69829427d190c9a4, .part = 0x498ca54f52eada06 },
+    .{ .group = "resets", .sessions = 2304, .all = 0x95d05f30a41b299b, .part = 0x74f950dedbaa36d8 },
     .{ .group = "ends", .sessions = 444, .all = 0xb08b74aa9a7dbf45, .part = 0x36f71d045faabd40 },
     .{ .group = "limits", .sessions = 852, .all = 0x16c564ae99d33dbc, .part = 0x2b210eea26c0d7a1 },
     .{ .group = "detached", .sessions = 2112, .all = 0xfc0cd39f1a8871c2, .part = 0x00fdefd9e97c5800 },

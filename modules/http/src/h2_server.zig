@@ -138,7 +138,8 @@
 //!      was dispatched (`h2.Connection`, §rst_stream — a dispatched request
 //!      stream is `half_closed_remote`, never `closed`, so "cancel after the
 //!      thread is handed out" costs the attacker exactly as much as "cancel
-//!      before"). Over budget ⇒ GOAWAY(ENHANCE_YOUR_CALM);
+//!      before"). Over budget ⇒ GOAWAY(ENHANCE_YOUR_CALM). Only a tunnel whose
+//!      2xx is out is not charged: a reset is how a client leaves one;
 //!   2. the fan-out is *bounded* by the two caps above, so the work a
 //!      cancelled stream can have started is bounded by the pool, not by the
 //!      number of streams the attacker opened;
@@ -551,7 +552,8 @@ pub const Limits = struct {
     max_streams_per_connection: u32 = 10_000,
     /// CVE-2023-44487 (rapid reset): streams reset before completion
     /// (peer RST_STREAMs + server-side error resets) allowed before
-    /// GOAWAY(ENHANCE_YOUR_CALM).
+    /// GOAWAY(ENHANCE_YOUR_CALM). A tunnel the peer resets once it is open is
+    /// none of them.
     max_reset_streams: u32 = 100,
     /// CVE-2024-27316 (CONTINUATION flood): CONTINUATION frames allowed in
     /// one header sequence before GOAWAY(ENHANCE_YOUR_CALM).
@@ -2290,7 +2292,8 @@ const Session = struct {
 
     /// What a tunnel leaves unread lies in its stream's window and holds up
     /// nobody (`aboveUnread`), also what came of a CONNECT before its 2xx.
-    pub fn tunnelOpened(s: *Session, _: u31) void {
+    pub fn tunnelOpened(s: *Session, id: u31) void {
+        s.conn.tunnelOpened(id);
         if (s.offerConn()) s.stageWire() catch {};
     }
 

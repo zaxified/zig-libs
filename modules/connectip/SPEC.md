@@ -304,7 +304,7 @@ tunnel is.
   device ends at a read, and which is sent a capsule longer than any packet; most of these over HTTP/2 as well;
   forty tunnels on one connection whose server allows one handler; a client without room whose question is answered
   when it has some; a tunnel idle inside a capsule and with the device gone; clients that come and go while the
-  network sends;
+  network sends; a client that leaves with 1300 packets on their way, and 150 tunnels closed beside one that stays;
 - `fuzz_test.zig`, driver prefix `CONNECTIP_FUZZ`: any octets and changed lists as each capsule, with fewer entries
   kept than read, against a walk by hand (the order of routes pair by pair); drawn lists written and read back;
   drawn IPv4 and IPv6 packets against a reading by hand; any octets as a datagram; a drawn scope through a template

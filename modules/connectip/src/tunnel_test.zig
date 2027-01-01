@@ -1745,8 +1745,8 @@ test "a link carries packets between a device and its tunnel both ways, tells wh
             try testing.expectEqualSlices(u8, most, try rig.forwarded(&got));
             more = 1;
         }
+        try rig.settles("to_device", 2 + more); // counted after the write
         try testing.expectEqual(0, rig.dropped());
-        try testing.expectEqual(2 + more, rig.proxy.stats().to_device);
 
         // A request beside the running link: the answer is told, and a refusal is no address.
         try testing.expectEqual(1, try u.link.request(&.{p("10.9.0.77/32")}));
@@ -2298,6 +2298,57 @@ test "over HTTP/2 a client that takes nothing loses packets and holds nobody up,
     _ = try take(&other, &got);
 }
 
+test "over HTTP/2 a client that leaves with more than a thousand packets on their way to it takes no other tunnel with it" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h2 });
+    defer rig.stop();
+    const io = rig.threaded.io();
+    var stays = try rig.open(.{}, .{});
+    defer stays.deinit();
+    try greeted(&stays);
+    {
+        var leaves = try rig.open(.{}, .{});
+        defer leaves.deinit();
+        try greeted(&leaves);
+        var out: [64]u8 = undefined;
+        const small = make.udp4(&out, host4, .{ 10, 9, 0, 3 }, 53, 4000, "a");
+        try rig.arrives(small);
+        // Nobody reads the connection meanwhile: all of them are in front of what comes after.
+        const began = Io.Clock.awake.now(io);
+        while (rig.proxy.stats().to_client < 1300) {
+            if (rig.elapsedMs(began) > 20_000) return error.NeverSent;
+            for (0..20) |_| _ = rig.net.write(small);
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+    var out: [64]u8 = undefined;
+    var got: [64]u8 = undefined;
+    const ip = make.udp4(&out, host4, client4, 53, 4000, "for who stays");
+    try rig.arrives(ip);
+    try testing.expectEqualSlices(u8, ip, try take(&stays, &got));
+    try rig.settles("open", 1);
+}
+
+test "over HTTP/2 a connection outlives every tunnel its client closes on it" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .over = .h2 });
+    defer rig.stop();
+    var stays = try rig.open(.{}, .{});
+    defer stays.deinit();
+    try greeted(&stays);
+    // More than the server lets a client reset requests.
+    for (0..150) |_| {
+        var t = try rig.open(.{}, .{});
+        t.deinit();
+    }
+    var out: [64]u8 = undefined;
+    var got: [64]u8 = undefined;
+    const ip = make.udp4(&out, host4, client4, 53, 4000, "for who stays");
+    try rig.arrives(ip);
+    try testing.expectEqualSlices(u8, ip, try take(&stays, &got));
+    try rig.settles("open", 1);
+}
+
 test "over HTTP/2 a tunnel is ended for being idle inside a capsule too, and also when its device is gone" {
     for ([_]bool{ false, true }) |gone| {
         var rig: Rig = undefined;
@@ -2327,9 +2378,12 @@ test "over HTTP/2 clients come and go while the network sends to all of them, an
     try rig.start(.{ .over = .h2, .proxy = with(.{ .idle_ms = 1 }) });
     defer rig.stop();
     const Caller = struct {
-        fn run(r: *Rig, how: usize) void {
+        fn run(r: *Rig, how: usize, failed: *?anyerror) void {
             for (0..25) |i| {
-                var t = r.open(.{}, .{}) catch continue;
+                var t = r.open(.{}, .{}) catch |err| {
+                    failed.* = err;
+                    return;
+                };
                 // By turns without a word, in order, and when the proxy finds it idle.
                 if ((i + how) % 3 == 0) _ = t.finish(10_000);
                 if ((i + how) % 3 == 1) r.threaded.io().sleep(.fromMilliseconds(3), .awake) catch {};
@@ -2354,8 +2408,10 @@ test "over HTTP/2 clients come and go while the network sends to all of them, an
         done.store(true, .release);
         network.join();
     }
-    while (n < callers.len) : (n += 1) callers[n] = try std.Thread.spawn(.{}, Caller.run, .{ &rig, n });
+    var failed: [callers.len]?anyerror = @splat(null);
+    while (n < callers.len) : (n += 1) callers[n] = try std.Thread.spawn(.{}, Caller.run, .{ &rig, n, &failed[n] });
     while (n > 0) : (n -= 1) callers[n - 1].join();
+    for (failed) |f| try testing.expectEqual(null, f);
     // All of them had a tunnel, and every place is free again.
     try rig.settles("open", 0);
     try testing.expectEqual(75, rig.proxy.stats().opened);
