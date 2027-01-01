@@ -4,6 +4,9 @@
 //!
 //!   client   `connect` through `http3.Client` to masque-go's proxy, which serves a template with a query
 //!   proxy    masque-go's client to `Proxy.serve` behind `http3.Server`, at the default template
+//!   h2       the same over HTTP/2, which masque-go does not speak: golang.org/x/net's client and quic-go's capsules,
+//!            to `Proxy.serve` behind `http.Server`
+//!   h2-held  as `h2`, after `Proxy.start`: no handler stays with the tunnel
 //!
 //! The target of both is a UDP socket of this program that sends back what it gets. Needs `openssl` for a
 //! certificate, and the Go program, built once (see `tools/README.md`):
@@ -76,6 +79,9 @@ const Lab = struct {
     echo: *Echo,
     proxy: connectudp.Proxy = undefined,
     quick: http3.Server = undefined,
+    /// The handlers over HTTP/2, each on a thread, and how many have returned.
+    handlers: Io.Group = .init,
+    returned: std.atomic.Value(u32) = .init(0),
 
     /// This module's client through masque-go's proxy.
     fn client(l: *Lab) !void {
@@ -131,6 +137,58 @@ const Lab = struct {
         return l.proxy.serve(req, rw, .{ .datagrams = l.quick.datagrams(req) });
     }
 
+    fn streamHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+        const l: *Lab = @ptrCast(@alignCast(req.context.?));
+        defer _ = l.returned.fetchAdd(1, .release);
+        return l.proxy.serve(req, rw, .{});
+    }
+
+    fn spawn(ctx: ?*anyopaque, task: http.h2_server.Task) bool {
+        const l: *Lab = @ptrCast(@alignCast(ctx.?));
+        l.handlers.concurrent(l.io, runTask, .{task}) catch return false;
+        return true;
+    }
+
+    fn runTask(task: http.h2_server.Task) void {
+        task.func(task.ctx);
+    }
+
+    fn listen(s: *http.Server) void {
+        s.serve() catch {};
+    }
+
+    fn overH2(l: *Lab) !void {
+        return l.servesH2(false);
+    }
+
+    fn overH2Held(l: *Lab) !void {
+        return l.servesH2(true);
+    }
+
+    /// golang.org/x/net's client through this module's proxy over HTTP/2.
+    fn servesH2(l: *Lab, held: bool) !void {
+        l.proxy = try .init(l.gpa, l.io, .{ .policy = .{ .ctx = l.echo, .allow = echoOnly, .own_host = true } });
+        if (held) try l.proxy.start();
+        defer l.proxy.stop();
+        var server: http.Server = .init(l.io, l.gpa, .{
+            .handler = streamHandler,
+            .context = l,
+            .tls = .{ .config = l.tls },
+            .h2_connect_protocols = &.{connectudp.token},
+            .h2_dispatcher = .{ .ctx = l, .spawn = spawn, .max_concurrent_handlers = 4 },
+        });
+        defer server.deinit();
+        try server.bind();
+        const thread = try std.Thread.spawn(.{}, listen, .{&server});
+        defer {
+            server.shutdown();
+            thread.join();
+            l.handlers.await(l.io) catch {};
+        }
+        try l.visited("client-h2", server.boundAddress().getPort());
+        if (l.returned.load(.acquire) != 2) return error.HandlerStays;
+    }
+
     /// masque-go's client through this module's proxy.
     fn serves(l: *Lab) !void {
         l.proxy = try .init(l.gpa, l.io, .{ .policy = .{ .ctx = l.echo, .allow = echoOnly, .own_host = true } });
@@ -141,10 +199,15 @@ const Lab = struct {
         });
         defer l.quick.deinit();
         try l.quick.start();
-        const at = try l.arena.print("127.0.0.1:{d}", .{l.quick.address().getPort()});
+        try l.visited("client", l.quick.address().getPort());
+    }
+
+    /// The Go program as the client `how` of the proxy on `port`, and what the proxy has counted after it.
+    fn visited(l: *Lab, how: []const u8, port: u16) !void {
+        const at = try l.arena.print("127.0.0.1:{d}", .{port});
         const to = try l.arena.print("127.0.0.1:{d}", .{l.echo.port});
         const said = try std.process.run(l.arena, l.io, .{
-            .argv = &.{ go_peer, "client", at, to, "127.0.0.1:1" },
+            .argv = &.{ go_peer, how, at, to, "127.0.0.1:1" },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(patience_s), .clock = .awake } },
         });
         if (said.term != .exited or said.term.exited != 0) {
@@ -176,6 +239,8 @@ const Case = struct { name: []const u8, run: *const fn (*Lab) anyerror!void };
 const cases = [_]Case{
     .{ .name = "client", .run = Lab.client },
     .{ .name = "proxy", .run = Lab.serves },
+    .{ .name = "h2", .run = Lab.overH2 },
+    .{ .name = "h2-held", .run = Lab.overH2Held },
 };
 
 pub fn main(init: std.process.Init) !u8 {

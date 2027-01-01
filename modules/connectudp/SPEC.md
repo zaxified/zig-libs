@@ -244,8 +244,10 @@ was understood and will not be served for this client, and a 502 reads as a faul
 - **External anchor, live:** `zig build interop-connectudp` (`tools/interop.zig`) runs both sides against masque-go
   v0.7.0 over quic-go v0.67.0 (`tools/masquego/`, versions and hashes in its `go.sum`): our `connect` through
   `http3.Client` to masque-go's proxy, and masque-go's client to our `Proxy` behind `http3.Server`, three payloads
-  each way through a UDP echo, then a target the policy refuses. With the Context ID written as 1 on our side both
-  cases fail.
+  each way through a UDP echo, then a target the policy refuses. Over HTTP/2, which masque-go does not speak, the
+  client is golang.org/x/net v0.64.0 with quic-go's capsules, to our `Proxy` behind `http.Server`, with `start` and
+  without: the same payloads, each capsule in two DATA frames, the refusal beside the open tunnel on one connection,
+  and an end in order. With the Context ID written as 1 on our side every case fails.
 - **External anchor, text:** the three example templates of RFC 9298 section 2 and the requests of its Figures 3 to
   6 (`target.zig`, test `the three templates of RFC 9298…`); the special-purpose address blocks from the IANA
   registries as RFC 6890 lists them (`policy.zig`).
@@ -339,7 +341,7 @@ count now (`settles`), as the other tests do. No code of the module changed.
   own: they can arrive after the request, and a payload of the target that comes in that moment goes into a capsule
   and is lost to such a client. UDP may lose a payload, and this one is lost rarely and early; a proxy of another
   make that falls back to capsules for large payloads is not heard at all.
-- HTTP/2 was run between this module's two sides only: masque-go, the peer of the interop program, speaks HTTP/3.
+- The client over HTTP/2 was run against this module's proxy only: masque-go's proxy speaks HTTP/3.
 - The client's refusal of a 204, 205 or 206 to an extended CONNECT was not run: no server here gives such an
   answer (`http`'s and `http3`'s answer 200 or refuse). It needs a server of the test that speaks HTTP/2 or
   HTTP/3 by hand, or a foreign one.

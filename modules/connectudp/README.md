@@ -142,7 +142,8 @@ last label is a number or `0x…` is refused: a resolver may read `127.1` or `0x
 - A choice of the source address or interface of the proxy's socket, and a proxy that chains to another.
 
 More, with the reasons, in [`SPEC.md`](SPEC.md). [`example/main.zig`](example/main.zig) is a whole tunnel on the
-loopback over HTTP/1.1; `zig build interop-connectudp` runs both sides against masque-go ([`tools/`](tools/README.md)).
+loopback over HTTP/1.1; `zig build interop-connectudp` runs both sides against masque-go, and the proxy
+over HTTP/2 against a client made of Go's own HTTP/2 ([`tools/`](tools/README.md)).
 
 Provenance: clean-room from RFC 9298, RFC 9297, RFC 6570 and RFC 9209; no third-party source ported or studied, so no
 `NOTICE` entry is required (root [`NOTICE`](../../NOTICE) §0). masque-go is run as a peer by the interop program; of
