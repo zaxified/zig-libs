@@ -1669,11 +1669,16 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   there (`checkOriginPath`, `normalizePathInto` on `:path` before the hooks are asked). Size: S.
 - **A CONNECT's `head.content_length` is not held to the octets received** (2026-12-29, a review): a handler that passes it
   on to an HTTP/1.1 upstream must not trust it. To document. Size: S.
-- **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side); not in 180 runs since, cause unknown.
-- **Test `proxy h2: a request body of undeclared length is bounded as a whole by h2_max_body_bytes` leaked once** (2026-12-30,
-  beside two other test lanes): the decoded fields of a HEADERS block (`h2.Connection.recv` → `hpack.decodeBlock`), 2
-  allocations, in one run of three that day. Which side kept the event, the proxy's client session or the test's
-  backend, was not traced; the test passes otherwise. Size: S.
+- **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side), cause unknown: not in 180 runs
+  then, nor in 960 on 2027-01-01 (sixteen copies side by side on two processors). It was not a request that waited
+  in the client: each ends with `total_timeout_ms` (30 s), and a wake-up of the pool's that is not sent, or a peer
+  that stops accepting, shows as failed requests (both tried behind a switch). The client's wait for a slot was read
+  as well, without a finding. What has no clock is the test's own: it joins the peer's connection threads, which
+  read until the client closes its end, and the acceptor, which ends only by a dial of the test's. Since 2027-01-01
+  a case that stands for 60 s ends the test binary with a report (`MaxConnsWatch`: the stage, requests ended, the
+  pool's waiters, slots and idle connections, the peer's accepts, its connection threads ended, whether its acceptor
+  still accepts) and a core dump with every thread's stack. To do at the next report: the thread it names; a
+  connection thread that reads on would mean the client left a socket open. Size: S.
 - **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
   delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
   `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.

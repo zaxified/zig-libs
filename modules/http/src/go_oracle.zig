@@ -877,13 +877,25 @@ const MaxConnsPeer = struct {
     stop: std.atomic.Value(u32) = .init(0),
     threads: [16]std.Thread = undefined,
     n_threads: usize = 0,
+    /// 0 while `run` accepts, 1 once `finish` has ended it, 2 once an
+    /// `accept` that failed has (`accept_err`, written before the 2): from
+    /// then on a connection of the client's is never answered.
+    acceptor: std.atomic.Value(u32) = .init(0),
+    accept_err: anyerror = undefined,
+    /// Connection threads that have returned.
+    ended: std.atomic.Value(u32) = .init(0),
 
     fn run(p: *MaxConnsPeer) void {
         while (true) {
-            const s = p.listener.accept(p.io) catch return;
+            const s = p.listener.accept(p.io) catch |err| {
+                p.accept_err = err;
+                p.acceptor.store(2, .release);
+                return;
+            };
             // `finish`'s own dial: not one of the client's.
             if (p.stop.load(.acquire) != 0) {
                 s.close(p.io);
+                p.acceptor.store(1, .release);
                 return;
             }
             _ = p.accepts.fetchAdd(1, .monotonic);
@@ -900,6 +912,7 @@ const MaxConnsPeer = struct {
     }
 
     fn serve(p: *MaxConnsPeer, s: net.Stream) void {
+        defer _ = p.ended.fetchAdd(1, .monotonic);
         defer s.close(p.io);
         var rbuf: [1024]u8 = undefined;
         var sr = s.reader(p.io, &rbuf);
@@ -943,16 +956,96 @@ const MaxConnsPeer = struct {
 
 const MaxConnsOutcome = struct { max_in_flight: u32, accepts: u32, failures: u32 };
 
+/// How long one case of `max_conns` may take before `MaxConnsWatch` reports
+/// it. A case takes about a second, six under sixteen copies on two
+/// processors.
+const max_conns_watch_ms = 60_000;
+
+/// Ends a case of `max_conns` that stands still, with the numbers that say
+/// where. The test binary hung here once, 2026-12-28, with nothing to read,
+/// and not again. A request ends by itself (the client's `total_timeout_ms`,
+/// 30 s: a wake-up of the pool's that was lost shows as a failure, late, not
+/// as a hang). What has no clock is this file's own: a connection thread of
+/// the peer's reads until the client closes its end, the acceptor ends only
+/// by `finish`'s dial, and the case joins them all.
+///
+/// The fields after `stage` are read only once `stage` says they are set,
+/// and the pool without its lock: what is read stands still.
+const MaxConnsWatch = struct {
+    io: std.Io,
+    id: []const u8,
+    n: u32,
+    stage: std.atomic.Value(u32) = .init(@backingInt(Stage.start)),
+    peer: *MaxConnsPeer = undefined,
+    client: *Client = undefined,
+    ended: std.atomic.Value(u32) = .init(0),
+    failures: std.atomic.Value(u32) = .init(0),
+
+    const Stage = enum(u32) { start, requests, client_deinit, peer_finish, done };
+
+    fn at(w: *MaxConnsWatch, stage: Stage) void {
+        w.stage.store(@backingInt(stage), .release);
+    }
+
+    fn run(w: *MaxConnsWatch) void {
+        const start = std.Io.Clock.Timestamp.now(w.io, .awake);
+        while (true) {
+            const stage: Stage = @fromBackingInt(w.stage.load(.acquire));
+            if (stage == .done) return;
+            const el_ms = @divTrunc(start.durationTo(std.Io.Clock.Timestamp.now(w.io, .awake)).raw.nanoseconds, std.time.ns_per_ms);
+            if (el_ms >= max_conns_watch_ms) w.report(stage, el_ms);
+            w.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+
+    fn report(w: *MaxConnsWatch, stage: Stage, el_ms: i96) noreturn {
+        std.debug.print("go oracle max_conns {s}: stands still after {d} ms, at {t}\n  requests: {d} of {d} ended, {d} failed\n", .{
+            w.id, el_ms, stage, w.ended.load(.acquire), w.n, w.failures.load(.acquire),
+        });
+        if (stage != .start) {
+            const p = w.peer;
+            // A connection thread that has not ended reads a socket the client
+            // has not closed; an acceptor that accepts after `finish` began
+            // did not get its dial.
+            std.debug.print("  peer: accepts={d} in_flight={d} most_in_flight={d} connection threads: {d} of {d} ended ", .{
+                p.accepts.load(.acquire), p.in_flight.load(.acquire), p.max_seen.load(.acquire), p.ended.load(.acquire), p.n_threads,
+            });
+            switch (p.acceptor.load(.acquire)) {
+                0 => std.debug.print("acceptor=accepting\n", .{}),
+                1 => std.debug.print("acceptor=ended by finish\n", .{}),
+                else => std.debug.print("acceptor=ended by {t}\n", .{p.accept_err}),
+            }
+        }
+        if (stage == .requests) {
+            // Waiters with a slot free or a connection idle: a wake-up of the
+            // pool's was lost. Waiters with every slot held: who holds them
+            // is in the peer's line. No waiters: the requests wait for the peer.
+            const pool = &w.client.pool;
+            std.debug.print("  client pool: cap={d} waiters={d} epoch={d} idle={d} slots held:", .{
+                pool.options.max_conns_per_host, pool.waiters.load(.acquire), pool.epoch.load(.acquire), pool.idle.items.len,
+            });
+            for (pool.slots.items) |s| std.debug.print(" {d}", .{s.n});
+            std.debug.print("\n", .{});
+        }
+        @panic("go oracle max_conns stands still: the numbers are above, where each thread stands is in the core dump");
+    }
+};
+
 fn ourMaxConns(io: std.Io, gpa: std.mem.Allocator, c: vectors.MaxConnsCase) !MaxConnsOutcome {
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {
         return testkit.loopbackSkip("go oracle max_conns: listen failed ({t})", .{err});
     };
     defer listener.deinit(io);
+    var watch: MaxConnsWatch = .{ .io = io, .id = c.id, .n = c.n };
+    const watch_thread = try std.Thread.spawn(.{}, MaxConnsWatch.run, .{&watch});
+    defer {
+        watch.at(.done);
+        watch_thread.join();
+    }
     const want: u32 = if (c.cap == 0 or c.cap > c.n) c.n else c.cap;
     var peer: MaxConnsPeer = .{ .io = io, .listener = &listener, .want = want, .close = c.server_close };
     const accept_thread = try std.Thread.spawn(.{}, MaxConnsPeer.run, .{&peer});
-    var failures: std.atomic.Value(u32) = .init(0);
     {
         var client = Client.init(io, gpa, .{ .pool = .{
             .enabled = c.keep_alive,
@@ -963,26 +1056,32 @@ fn ourMaxConns(io: std.Io, gpa: std.mem.Allocator, c: vectors.MaxConnsCase) !Max
         var url_buf: [64]u8 = undefined;
         const url_text = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
         const Worker = struct {
-            fn run(cl: *Client, u: []const u8, f: *std.atomic.Value(u32)) void {
+            fn run(cl: *Client, u: []const u8, w: *MaxConnsWatch) void {
+                defer _ = w.ended.fetchAdd(1, .monotonic);
                 var res = cl.requestPlain(.get, u, .{}) catch {
-                    _ = f.fetchAdd(1, .monotonic);
+                    _ = w.failures.fetchAdd(1, .monotonic);
                     return;
                 };
                 defer res.deinit();
                 _ = res.reader().discardRemaining() catch {
-                    _ = f.fetchAdd(1, .monotonic);
+                    _ = w.failures.fetchAdd(1, .monotonic);
                 };
             }
         };
+        watch.peer = &peer;
+        watch.client = &client;
+        watch.at(.requests);
         var threads: [16]std.Thread = undefined;
-        for (threads[0..c.n]) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &client, url_text, &failures });
+        for (threads[0..c.n]) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &client, url_text, &watch });
         for (threads[0..c.n]) |t| t.join();
+        watch.at(.client_deinit);
     }
+    watch.at(.peer_finish);
     peer.finish(accept_thread);
     return .{
         .max_in_flight = peer.max_seen.load(.acquire),
         .accepts = peer.accepts.load(.acquire),
-        .failures = failures.load(.monotonic),
+        .failures = watch.failures.load(.monotonic),
     };
 }
 
