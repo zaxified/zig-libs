@@ -667,17 +667,115 @@ test "an alternative that breaks off without ever having answered is left alone;
         o.says("h3=\":{d}\"", .{s.port()});
         try o.expect("h1  -");
         for (0..answers) |_| try o.expect("over h3");
-        try testing.expectError(error.ConnectionClosed, o.http.request(.get, o.url("localhost"), .{}));
-        // It may have been carried out, so it is not sent again; what comes next is.
+        try testing.expectError(error.ConnectionClosed, o.http.request(.post, o.url("localhost"), .{ .body = "once" }));
+        // It may have been carried out, and a POST is not sent again; what comes next is.
         try testing.expectEqual(answers == 0, o.h3.known.get("localhost", o.server.boundAddress().getPort(), 0) == null);
         if (answers == 0) try o.expect("h1  -");
         try testing.expectEqual(answers + 1, s.requests.load(.acquire));
+        try testing.expectEqual(0, o.h3.stats().repeated);
     }
+}
+
+test "a request that may be made twice is made again when its connection breaks off: over HTTP/3 if that had answered, else over TCP" {
+    const S = struct {
+        var breaks: []const bool = &.{};
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            if (n < breaks.len and breaks[n]) return p.h3.close(&p.carrier, code.internal_error);
+            p.say(id, "200", "over h3");
+        }
+    };
+    const key: []const http.Header = &.{.{ .name = "Idempotency-Key", .value = "7" }};
+    {
+        S.breaks = &.{ false, true, false, true, false, true, true };
+        var o: Origin = undefined;
+        try o.init(patient, .{}, .{});
+        defer o.deinit();
+        var s: Script = undefined;
+        try s.init(S.on);
+        defer s.deinit();
+        o.says("h3=\":{d}\"", .{s.port()});
+        try o.expect("h1  -");
+        try o.expect("over h3");
+        // The second connection answers what the first one took and left.
+        try o.expect("over h3");
+        try testing.expectEqual(3, s.requests.load(.acquire));
+        try testing.expectEqual(1, o.h3.stats().repeated);
+        // A POST is such a request when its caller says so, with a body that can be sent once more.
+        try o.expectWith(.post, "localhost", .{ .body = "twice", .headers = key }, "over h3");
+        try testing.expectEqual(5, s.requests.load(.acquire));
+        try testing.expectEqual(2, o.h3.stats().repeated);
+        try testing.expectEqual(0, o.h3.stats().fallbacks);
+        // Once, and over a connection that has answered nobody not at all: the other way is there for that.
+        try o.expect("h1  -");
+        try testing.expectEqual(7, s.requests.load(.acquire));
+        try testing.expectEqual(3, o.h3.stats().repeated);
+        try testing.expectEqual(1, o.h3.stats().fallbacks);
+        try testing.expectEqual(null, o.h3.known.get("localhost", o.server.boundAddress().getPort(), 0));
+    }
+    {
+        S.breaks = &.{ true, true };
+        var o: Origin = undefined;
+        try o.init(patient, .{}, .{});
+        defer o.deinit();
+        var s: Script = undefined;
+        try s.init(S.on);
+        defer s.deinit();
+        o.says("h3=\":{d}\"", .{s.port()});
+        try o.expect("h1  -");
+        // An alternative that has never answered: the request is made again over TCP at once, and HTTP/3 is left alone.
+        try o.expect("h1  -");
+        try testing.expectEqual(1, s.requests.load(.acquire));
+        try testing.expectEqual(0, o.h3.stats().repeated);
+        try testing.expectEqual(1, o.h3.stats().fallbacks);
+        // A body that can be read once is not sent twice, whatever its method says.
+        o.h3.known.works("localhost", o.server.boundAddress().getPort(), "localhost", s.port(), .failed);
+        var source: Io.Reader = .fixed("once");
+        try testing.expectError(error.ConnectionClosed, o.http.request(.put, o.url("localhost"), .{ .body_stream = .{ .reader = &source } }));
+        try testing.expectEqual(1, o.h3.stats().fallbacks);
+    }
+}
+
+test "a request that may be made twice, and whose second connection breaks off too, goes over TCP though both had answered" {
+    var options = patient;
+    options.connections.more_after_ms = 200;
+    options.discovery.full_ms = 10_000;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            switch (n) {
+                0 => p.head(id, "200", false),
+                1 => p.say(id, "200", "over h3"),
+                else => p.h3.close(&p.carrier, code.internal_error),
+            }
+        }
+    }.on);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 1;
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    // Two connections: the first has a request that stays, so the next one is answered on another beside it.
+    {
+        var held = try o.http.request(.get, o.url("localhost"), .{});
+        defer held.deinit();
+        try testing.expectEqual(.http3, held.proto());
+        try o.expect("over h3");
+        try testing.expectEqual(1, o.h3.stats().connections_beside);
+    }
+    try o.expect("h1  -");
+    try testing.expectEqual(4, s.requests.load(.acquire));
+    try testing.expectEqual(1, o.h3.stats().repeated);
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
 }
 
 test "an alternative that breaks off at every request: after three connections, whoever was not sent goes over TCP" {
     var o: Origin = undefined;
-    try o.init(patient, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    var options = patient;
+    // Each connection has one request and ends with it: none is to come beside it on a machine that is slow.
+    options.connections.per_server = 1;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
     defer o.deinit();
     var s: Script = undefined;
     try s.init(struct {
@@ -699,8 +797,9 @@ test "an alternative that breaks off at every request: after three connections, 
             c.over_tcp = c.ask(url);
         }
 
+        /// A request that is not made twice: one that is would go over TCP when its connection breaks off.
         fn ask(c: *@This(), url: []const u8) http.Client.Error!bool {
-            var res = try c.o.http.request(.get, url, .{});
+            var res = try c.o.http.request(.post, url, .{ .body = "once" });
             defer res.deinit();
             return res.proto() != .http3;
         }

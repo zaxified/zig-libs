@@ -73,11 +73,18 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   is blocked that is TCP, about 200 ms sooner than `fallback_ms` alone would have it there, and from then on as after a
   fallback. When HTTP/3 stands first, what TCP had begun is given up; a connection over TCP that was ready by then stays in
   the pool of `tcp`. So a server whose HTTP/3 handshake takes longer than 100 ms sees the start of a TCP connection that
-  is not used. `race_ms = 0` (or no less than `fallback_ms`) turns it off; it is off for a request with
+  is not used. That is the time for a server the client has not had a connection to. For one it has (in this process,
+  from the same network), the time is one and a half of the round trip that connection measured and 10 ms: on a fast
+  path TCP begins sooner when a packet is lost, and a slow one is spared the TCP connection that is thrown away.
+  `race_ms = 0` (or a time no less than `fallback_ms`) turns it off; it is off for a request with
   `RequestOptions.addresses`, with `inline_blocking` in either `http.Client`, and when `tcp` has no pool.
-- **A connection with no stream left.** A request behind a connection whose streams are all in use (long answers,
-  tunnels) waits `discovery.full_ms` (1 s) for one and then goes over TCP; the origin keeps its HTTP/3, and the next
-  request tries the connection again. `full_ms = 0`: it waits as long as the request may take. With `http3_only` it waits.
+- **A connection with no stream left.** When requests have waited 100 ms (`connections.more_after_ms`) behind a
+  connection whose streams are all in use (long answers, tunnels: the server's limit of requests at once), the client
+  makes a second connection to the same server, and both take requests (`Stats.connections_beside` counts them).
+  `connections.per_server` (2) is how many may do so; RFC 9114 section 3.3 would rather have one (a SHOULD NOT), and
+  `per_server = 1` keeps to that. A request that still has no stream after `discovery.full_ms` (1 s) goes over TCP;
+  the origin keeps its HTTP/3, and the next request tries the connections again. `full_ms = 0`: it waits as long as
+  the request may take, and so it does with `http3_only`.
 - **The addresses are looked up once.** What HTTP/3 looked up for the origin's own name, or the question to the DNS beside
   its HTTPS record, is handed to `tcp` when a request goes there (`RequestOptions.address_hint`: no pin, only a lookup
   saved). Not those of an alternative under another name.
@@ -85,8 +92,12 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   memory), an early one that it wants after the handshake (425), and one that an alternative refuses to answer for (421).
   When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
   as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
-  When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
-  If it had not answered any request, the next ones go over TCP for a while. So they do after a 421.
+  When a connection breaks, a request on it whose answer had not begun is made again, once, if it may be made twice:
+  GET, HEAD, PUT, DELETE and the other idempotent methods, or any method with an `Idempotency-Key` header
+  (`http.Method.isRepeatable`, the rule `http.Client` has over TCP), with a body that is in memory. The others fail
+  (`error.ConnectionClosed`): the server may have done what they ask, and whether to ask again is the caller's to
+  say. If the connection had not answered any request, the repeat and the next requests go over TCP for a while. So
+  they do after a 421.
 - **A change of network** (from Wi-Fi to a cable): `Client.move(null)` takes the HTTP/3 connections, and the requests under way on
   them, to another socket. With `connections.watch_network = true` the client hears of the change from the system and does it by
   itself (Linux, no privilege needed); without it, word has to come from the application, which calls `move`, or

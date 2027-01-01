@@ -214,7 +214,9 @@ fn holdsTheFirst(p: *Script.Peer, id: transport.StreamId, n: u32) void {
 
 test "full: a request behind a connection that has no stream for it goes over TCP after full_ms, and that is no word against HTTP/3" {
     var options = find.patient;
-    options.discovery.full_ms = 30;
+    options.discovery.full_ms = 300;
+    // One more connection would be due long after that.
+    options.connections.more_after_ms = 60_000;
     var o: Origin = undefined;
     try o.init(options, .{}, .{});
     defer o.deinit();
@@ -241,9 +243,87 @@ test "full: a request behind a connection that has no stream for it goes over TC
     try testing.expectEqual(1, o.h3.stats().connections_opened);
 }
 
-test "full: with full_ms 0 the request waits for its stream" {
+test "full: a request behind a connection that has no stream for it has one more connection made beside it, and is answered there and not over TCP" {
+    var options = find.patient;
+    // Over TCP only if no second connection came.
+    options.discovery.full_ms = 10_000;
+    options.connections.more_after_ms = 30;
+    try testing.expectEqual(2, options.connections.per_server);
     var o: Origin = undefined;
-    try o.init(find.patient, .{}, .{});
+    try o.init(options, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(holdsTheFirst);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 1;
+    try learnPort(&o, o.url("localhost"), s.port());
+    var held = try o.http.request(.get, o.url("localhost"), .{});
+    defer held.deinit();
+    try testing.expectEqual(.http3, held.proto());
+    const began = Io.Clock.awake.now(io);
+    try o.expect("over h3");
+    try testing.expect(since(began) >= 30);
+    const stats = o.h3.stats();
+    try testing.expectEqual(0, stats.fallbacks);
+    try testing.expectEqual(2, stats.connections_opened);
+    try testing.expectEqual(1, stats.connections_beside);
+    try testing.expectEqual(2, stats.connections);
+    // Two are as many as there may be: the next one has the stream of the second when the server gives it again.
+    try o.expect("over h3");
+    try testing.expectEqual(2, o.h3.stats().connections_opened);
+    try testing.expectEqual(3, s.requests.load(.acquire));
+}
+
+test "race: to a server that was visited, TCP is begun after a time taken from the round trip its connection measured, not after race_ms" {
+    var s: Script = undefined;
+    try s.init(find.overH3);
+    defer s.deinit();
+    var deaf: Deaf = undefined;
+    try deaf.start();
+    defer deaf.stop();
+    var options = find.patient;
+    // Long after the request has ended: only a time taken from the path begins TCP inside it.
+    options.discovery.race_ms = 60_000;
+    options.connections.idle_ms = 50;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 10_000 });
+    defer o.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/", .{deaf.port()});
+    try learnPort(&o, url, s.port());
+    // The first visit: HTTP/3 stands long before the race, and measures the path.
+    {
+        var res = try o.http.request(.get, url, .{});
+        defer res.deinit();
+        try testing.expectEqual(.http3, res.proto());
+    }
+    try testing.expectEqual(0, deaf.taken.load(.acquire));
+    try h.wait(&o, noneLeft);
+    var key_buf: [64]u8 = undefined;
+    const key = try std.mem.print(&key_buf, "localhost:{d}>localhost:{d}", .{ deaf.port(), s.port() });
+    try testing.expect(o.h3.history.roundTrip(key) != null);
+    // The second: the server is silent, and over loopback one and a half round trips and 10 ms are soon over.
+    s.frozen.store(true, .release);
+    var caller: Caller = .{ .o = &o, .url = url };
+    try caller.start();
+    var joined = false;
+    defer if (!joined) {
+        s.frozen.store(false, .release);
+        caller.thread.join();
+    };
+    try ch.reached(&deaf.taken, 1);
+    s.frozen.store(false, .release);
+    caller.thread.join();
+    joined = true;
+    try testing.expectEqual(.http3, try caller.got);
+    try testing.expectEqual(0, o.h3.stats().fallbacks);
+}
+
+test "full: with full_ms 0 the request waits for its stream" {
+    var options = find.patient;
+    options.connections.per_server = 1;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{});
     defer o.deinit();
     var s: Script = undefined;
     try s.init(holdsTheFirst);

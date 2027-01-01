@@ -5,10 +5,13 @@
 //!
 //! `E` declares `Carrier`, a transport as `transport.zig` wants it, `Link` with `wake(*const Link) void`, which
 //! has `drive` called for that connection, `connect(*E, *Place, Address) ConnectError!void`, which fills in
-//! `Place.carrier` and `Place.link`, and `now(*E) u64`.
+//! `Place.carrier` and `Place.link`, `now(*E) u64`, and `roundTrip(*E, *const Place) ?u64`: the smoothed round
+//! trip of that connection's path in nanoseconds, if one was measured.
 //!
 //! One connection for each `Route.key`. Of several addresses the first that is up wins, and the attempts at the others end:
 //! the next one is tried after a quarter of a second, or at once when one has failed. In which order: `client_addresses.zig`.
+//! Beside a connection that has had no stream for those who wait for `Settings.more_after`, one more is made at
+//! its address, up to `Settings.per_route` of them: all of them take requests from then on.
 
 const std = @import("std");
 const addresses = @import("client_addresses.zig");
@@ -42,6 +45,10 @@ pub const Settings = struct {
     /// Between two addresses of one name (RFC 8305 section 5). An address that fails before that makes room for
     /// the next at once.
     stagger: u64 = 250 * ms,
+    /// Connections for one `Route.key` that take requests at once (RFC 9114 section 3.3 asks for 1), and how long
+    /// requests have to wait for a stream of those that stand before one more is made.
+    per_route: u8 = 1,
+    more_after: u64 = 100 * ms,
     limits: session.Limits,
 };
 
@@ -51,6 +58,8 @@ pub const Counts = struct {
     opened: std.atomic.Value(u64) = .init(0),
     resumed: std.atomic.Value(u64) = .init(0),
     early: std.atomic.Value(u64) = .init(0),
+    /// Came up beside one that had no stream free, and took requests.
+    beside: std.atomic.Value(u64) = .init(0),
 
     fn add(c: *std.atomic.Value(u64)) void {
         _ = c.fetchAdd(1, .monotonic);
@@ -82,8 +91,13 @@ pub fn Pool(comptime E: type) type {
         const Origin = struct {
             route: exchange.Route,
             waiting: std.ArrayList(*Exchange) = .empty,
-            /// The connection that takes requests.
+            /// The connection that takes requests, and how many do beside it (`Place.beside`).
             current: ?*Place = null,
+            beside: u8 = 0,
+            /// Since when requests have waited for a stream with none of those connections having one.
+            starved_since: ?u64 = null,
+            /// One that was to come beside the others did not come up. None is tried until another one is `current`.
+            no_more: bool = false,
             /// Connections being made, and all there are.
             dialing: u8 = 0,
             places: u32 = 0,
@@ -125,6 +139,10 @@ pub fn Pool(comptime E: type) type {
             left_behind: bool = false,
             /// The server's limit is reached.
             full: bool = false,
+            /// Begun beside a connection that had no stream free, at that one's address (`more`).
+            extra: bool = false,
+            /// It is up and takes requests beside `Origin.current`.
+            beside: bool = false,
             /// The end was our wish.
             finished: bool = false,
             served: bool = false,
@@ -251,6 +269,8 @@ pub fn Pool(comptime E: type) type {
             _ = o.waiting.orderedRemove(i);
             x.origin = null;
             x.letGo();
+            // No connection has a turn for this, so nobody else sees that the wait for a stream is over.
+            if (o.waiting.items.len == 0) o.starved_since = null;
             // Its attempts may be in the way of somebody who found no place before.
             if (!p.stalled or p.needed(o)) return;
             for (p.origins.items) |other| if (other.stalled and p.needed(other)) return p.stall(other);
@@ -294,7 +314,11 @@ pub fn Pool(comptime E: type) type {
         /// Sees to it that somebody serves who waits. Requests are sent in `drive` alone.
         fn pump(p: *Self, o: *Origin) void {
             if (o.waiting.items.len == 0) return;
-            if (o.current) |pl| return pl.link.wake();
+            if (o.current) |pl| {
+                pl.link.wake();
+                if (o.beside != 0) for (p.places.items) |other| if (other.beside and other.origin == o) other.link.wake();
+                return;
+            }
             if (o.dialing == 0) return p.dial(o);
             // One of them may take early data.
             for (p.places.items) |pl| if (pl.origin == o and !pl.up) pl.link.wake();
@@ -315,7 +339,7 @@ pub fn Pool(comptime E: type) type {
                 if ((full or p.stalled) and !p.needed(o)) return p.giveUp(o, o.last_error);
                 if (full) return p.stall(o);
                 const at = o.at;
-                p.connect(o, &o.addresses[at]) catch |err| switch (err) {
+                p.connect(o, &o.addresses[at], false) catch |err| switch (err) {
                     error.Unreachable => {
                         o.at += 1;
                         o.last_error = error.ConnectFailed;
@@ -334,11 +358,19 @@ pub fn Pool(comptime E: type) type {
             }
         }
 
-        fn connect(p: *Self, o: *Origin, address: *const Address) ConnectError!void {
+        fn connect(p: *Self, o: *Origin, address: *const Address, extra: bool) ConnectError!void {
             try p.places.ensureUnusedCapacity(p.gpa, 1);
             const pl = try p.gpa.create(Place);
             errdefer p.gpa.destroy(pl);
-            pl.* = .{ .origin = o, .address = address.*, .no_ticket = o.trial and o.at == 0, .h3 = .init(p.gpa, .client, p.settings.limits), .idle_since = p.engine.now() };
+            pl.* = .{
+                .origin = o,
+                .address = address.*,
+                // An address that answers is not on trial.
+                .no_ticket = !extra and o.trial and o.at == 0,
+                .extra = extra,
+                .h3 = .init(p.gpa, .client, p.settings.limits),
+                .idle_since = p.engine.now(),
+            };
             errdefer pl.h3.deinit();
             try p.engine.connect(pl, address.*);
             p.places.appendAssumeCapacity(pl);
@@ -397,15 +429,79 @@ pub fn Pool(comptime E: type) type {
         fn leave(p: *Self, pl: *Place, err: Error) void {
             pl.retired = true;
             const o = pl.origin;
-            // Of one that was not up, or came second, or left before.
-            if (o.current != pl) return;
-            o.current = null;
+            const left = p.standDown(pl);
+            // Of one that was not up, or came second, or left before, or served beside another.
+            if (left == .as_before) return;
             // What became of the requests it took is not known yet: `gone` says that.
             if (!pl.served) {
                 if (o.waiting.items.len != 0) p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
                 p.inVain(o, err);
             }
-            p.handOn(o);
+            if (left == .nobody) p.handOn(o);
+        }
+
+        /// `pl` takes no more requests. If it was `Origin.current`, one that served beside it is that now, and
+        /// those who wait have a connection as before; `.nobody`: there was none.
+        fn standDown(p: *Self, pl: *Place) enum { as_before, another, nobody } {
+            const o = pl.origin;
+            if (pl.beside) {
+                pl.beside = false;
+                o.beside -= 1;
+                return .as_before;
+            }
+            if (o.current != pl) return .as_before;
+            o.current = null;
+            if (o.beside == 0) return .nobody;
+            for (p.places.items) |other| if (other.beside and other.origin == o) {
+                other.beside = false;
+                o.beside -= 1;
+                o.current = other;
+                other.link.wake();
+                break;
+            };
+            return .another;
+        }
+
+        /// One more connection to where the one is that takes requests, which is up and has no stream free, as
+        /// the others for `o`. It takes no place from anybody: where there are as many connections as may be
+        /// (and so too while somebody is held for one), none is made.
+        fn more(p: *Self, o: *Origin) void {
+            if (p.places.items.len >= p.settings.connections) return;
+            // Not again in the next turn, and the next: what was in the way of this one is in the way of those.
+            p.connect(o, &o.current.?.address, true) catch {
+                o.no_more = true;
+            };
+        }
+
+        /// When one more connection is due for `o`: requests have waited for a stream since `starved_since`, and
+        /// no connection that takes requests had one for them. Null: none is due, now or later. Asked at the end
+        /// of every turn of a connection of `o`, and what it says is the same for all of them. One that is being made
+        /// has turns too, and each ends the wait that was: the next one is asked for by a wait of its own.
+        fn moreAt(p: *Self, o: *Origin, now: u64) ?u64 {
+            const starved = blk: {
+                const pl = o.current orelse break :blk false;
+                // A server that has taken no request at all takes none on another connection either.
+                if (o.waiting.items.len == 0 or !pl.full or !pl.served or o.dialing != 0 or o.no_more) break :blk false;
+                if (@as(u32, o.beside) + 1 >= p.settings.per_route) break :blk false;
+                if (o.beside != 0) for (p.places.items) |other| {
+                    if (other.beside and other.origin == o and !other.full) break :blk false;
+                };
+                break :blk true;
+            };
+            if (!starved) {
+                o.starved_since = null;
+                return null;
+            }
+            if (o.starved_since == null) o.starved_since = now;
+            return o.starved_since.? +| p.settings.more_after;
+        }
+
+        /// What the path of `pl` takes for a round trip, for whoever times the next connection by it.
+        fn pace(p: *Self, pl: *const Place) void {
+            // On a network that may be gone.
+            if (pl.left_behind) return;
+            const ns = p.engine.roundTrip(pl) orelse return;
+            p.sign(p.sign_ctx, &pl.origin.route, .{ .round_trip = .{ .address = pl.address, .ns = ns } });
         }
 
         /// Those who wait for `o` have no connection that takes requests any more: they get the next one.
@@ -437,9 +533,8 @@ pub fn Pool(comptime E: type) type {
             pl.retired = true;
             pl.link.wake();
             if (pl.up) {
-                if (o.current != pl) return;
-                o.current = null;
-                return p.handOn(o);
+                if (p.standDown(pl) == .nobody) p.handOn(o);
+                return;
             }
             // What went early waits again. `gone` dials when the attempt has ended: from this address on.
             p.takeBack(pl, .cancel);
@@ -482,6 +577,7 @@ pub fn Pool(comptime E: type) type {
                 o.at = 0;
                 o.next_dial = null;
                 o.last_error = error.ConnectFailed;
+                o.no_more = false;
                 // The others were slower (RFC 8305 section 5). They end at their next turn, and nobody is told of it: that
                 // an address is slow, or that nobody is there, is no word about the server.
                 for (p.places.items) |other| if (other.origin == o and !other.up) {
@@ -490,6 +586,11 @@ pub fn Pool(comptime E: type) type {
                     other.link.wake();
                 };
                 tell(o, .connected);
+            } else if (pl.extra and !pl.retired) {
+                // Whoever waits has had a connection all the time, and has one more now.
+                pl.beside = true;
+                o.beside += 1;
+                Counts.add(&p.counts.beside);
             } else {
                 // Its end was decided in the moment in which it came up.
                 pl.retired = true;
@@ -503,6 +604,7 @@ pub fn Pool(comptime E: type) type {
             };
             // After `tell`: who gave up before that has said by now that it does not work.
             p.sign(p.sign_ctx, &o.route, .{ .up = if (o.current == pl) pl.address else null });
+            if (o.current == pl or pl.beside) p.pace(pl);
             // It serves those who went early with it, and is no way for the others.
             if (o.current == null) p.pump(o);
         }
@@ -515,6 +617,9 @@ pub fn Pool(comptime E: type) type {
             if (!pl.up) p.takeBack(pl, .leave);
             for (pl.streams.items) |x| {
                 x.place = null;
+                x.acquire();
+                x.cut = true;
+                x.release();
                 giveBack(x, err);
             }
             pl.streams.deinit(p.gpa);
@@ -522,7 +627,8 @@ pub fn Pool(comptime E: type) type {
             o.places -= 1;
             if (std.mem.findScalar(*Place, p.places.items, pl)) |i| _ = p.places.swapRemove(i);
             if (!pl.up) {
-                if (!pl.retired) p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
+                // Where one came up beside which this one was to serve, somebody is there.
+                if (pl.extra) o.no_more = true else if (!pl.retired) p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
                 o.dialing -= 1;
                 // Somebody who is not who he should be says more than another address where nobody is. When another one is
                 // up, neither is a reason for what comes later.
@@ -533,7 +639,8 @@ pub fn Pool(comptime E: type) type {
                 // address that failed when the network under a connection went away.
                 if (pl.served and !pl.answered and !pl.left_behind) {
                     p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
-                    if (o.current == null or o.current == pl) p.inVain(o, err);
+                    // Nor whoever has one that served beside this one.
+                    if ((o.current == null or o.current == pl) and o.beside == 0) p.inVain(o, err);
                 }
                 p.leave(pl, err);
             }
@@ -583,6 +690,8 @@ pub fn Pool(comptime E: type) type {
                 var any = p.listen(pl, now);
                 if (pl.cause != null) {
                     if (pl.up) p.salvage(pl, now);
+                    // With more to go by than when it came up.
+                    if (pl.answered) p.pace(pl);
                     return .done;
                 }
                 any = p.fill(pl, now) or any;
@@ -610,6 +719,10 @@ pub fn Pool(comptime E: type) type {
                 if (!pl.up) if (o.next_dial) |t| {
                     at = @min(at orelse t, t);
                 };
+                // Whichever connection of the place has its turn when the time has come.
+                if (p.moreAt(o, now)) |t| {
+                    if (now >= t) p.more(o) else at = @min(at orelse t, t);
+                }
                 return .{ .wait = at };
             }
             return .again;
@@ -632,7 +745,7 @@ pub fn Pool(comptime E: type) type {
         fn fill(p: *Self, pl: *Place, now: u64) bool {
             const o = pl.origin;
             // Also no early ones while another connection is up.
-            if (pl.retired or pl.full or (o.current != pl and (pl.up or o.current != null))) return false;
+            if (pl.retired or pl.full or (o.current != pl and !pl.beside and (pl.up or o.current != null))) return false;
             const early = pl.carrier.earlyData();
             if (!pl.up and !early) return false;
             var any = false;
@@ -997,6 +1110,7 @@ pub fn Pool(comptime E: type) type {
                 x.place = null;
                 x.acquire();
                 x.barren = !pl.answered;
+                x.cut = true;
                 x.rest = x.spill;
                 x.spill = .empty;
                 x.settling = false;

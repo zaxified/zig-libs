@@ -77,7 +77,9 @@ fn ok(p: *Script.Peer, id: transport.StreamId, _: u32) void {
 
 test "fifty callers share one connection, though the server lets eight in at once" {
     var r: Rig = undefined;
-    try r.init(ch.plain, .{}, struct {
+    var options = ch.plain;
+    options.connections.per_server = 1;
+    try r.init(options, .{}, struct {
         fn f(o: *serve.Options) void {
             o.http.limits.max_streams_bidi = 8;
         }
@@ -222,7 +224,8 @@ test "a server that falls silent: the request fails when the silence is long eno
     defer p.deinit();
     try p.expect(200, "ok");
     p.script.frozen.store(true, .release);
-    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+    // A request that is not made again: one that is would go on to a second connection, which nobody answers either.
+    try testing.expectError(error.ConnectionClosed, p.http.request(.post, p.url(), .{ .body = "once" }));
     p.script.frozen.store(false, .release);
     try p.expect(200, "ok");
     try testing.expectEqual(2, p.h3.stats().connections_opened);
@@ -806,8 +809,10 @@ test "a server that breaks the rules, or gives up in the middle" {
         try testing.expectError(error.StreamReset, res.readAllAlloc(gpa, 100));
     }
     try testing.expectEqual(1, p.h3.stats().connections_opened);
-    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+    // What a POST asked for may be done, so it is not asked again; a GET would be, and would have its answer.
+    try testing.expectError(error.ConnectionClosed, p.http.request(.post, p.url(), .{ .body = "once" }));
     try p.expect(200, "ok");
+    try testing.expectEqual(0, p.h3.stats().repeated);
 }
 
 test "a server that takes connections and no requests is given up" {
@@ -880,7 +885,10 @@ test "a server that says GOAWAY at each request, long before its answer, serves 
         }
     };
     var p: Pair = undefined;
-    try p.init(S.on, ch.plain, .{ .total_timeout_ms = 20_000 });
+    var o = ch.plain;
+    // Each connection has one request and is told to go with it: none is to come beside it on a machine that is slow.
+    o.connections.per_server = 1;
+    try p.init(S.on, o, .{ .total_timeout_ms = 20_000 });
     defer p.deinit();
     p.script.config.streams.max_streams_bidi = 1;
     var hold: ch.Hold = undefined;
@@ -895,6 +903,42 @@ test "a server that says GOAWAY at each request, long before its answer, serves 
     try hold.release();
     for (&all) |*a| try testing.expectEqual(200, try a.join());
     try testing.expectEqual(6, p.h3.stats().connections_opened);
+}
+
+test "without a way over TCP a request that may be made twice is made again once when its connection breaks off, and one that may not fails" {
+    const S = struct {
+        const breaks = [_]bool{ true, false, true, true, true, true, false, true };
+        fn on(q: *Script.Peer, id: transport.StreamId, n: u32) void {
+            if (n < breaks.len and breaks[n]) return q.h3.close(&q.carrier, code.internal_error);
+            q.say(id, "200", "ok");
+        }
+    };
+    var p: Pair = undefined;
+    try p.init(S.on, ch.plain, .{ .total_timeout_ms = 20_000 });
+    defer p.deinit();
+    p.script.limits.connect_protocol = true;
+    // Also on a connection that has answered nobody: there is no other way.
+    try p.expect(200, "ok");
+    try testing.expectEqual(2, p.script.requests.load(.acquire));
+    try testing.expectEqual(1, p.h3.stats().repeated);
+    try testing.expectEqual(2, p.h3.stats().connections_opened);
+    // Once.
+    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+    try testing.expectEqual(4, p.script.requests.load(.acquire));
+    try testing.expectEqual(2, p.h3.stats().repeated);
+    // The server may have done what a POST asks: whether it is asked again is the caller's to say.
+    try testing.expectError(error.ConnectionClosed, p.http.request(.post, p.url(), .{ .body = "once" }));
+    try testing.expectEqual(5, p.script.requests.load(.acquire));
+    try testing.expectEqual(2, p.h3.stats().repeated);
+    var res = try p.http.request(.post, p.url(), .{ .body = "twice", .headers = &.{.{ .name = "idempotency-key", .value = "1" }} });
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+    try testing.expectEqual(7, p.script.requests.load(.acquire));
+    try testing.expectEqual(3, p.h3.stats().repeated);
+    // A tunnel is a GET to the caller and a conversation to the server: it is not begun twice.
+    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{ .upgrade = .{ .protocol = "chat" } }));
+    try testing.expectEqual(8, p.script.requests.load(.acquire));
+    try testing.expectEqual(3, p.h3.stats().repeated);
 }
 
 test "a client that ends while a request waits behind a connection that takes nothing: the request is told" {
@@ -1056,8 +1100,9 @@ test "an address where a connection comes up and is of no use does not go first 
         }
     };
     // That it answers is all that counts: a 503 may be the same everywhere.
-    const Case = struct { on: @FieldType(Script, "on"), stays: bool = false, spoiled: bool = false };
-    for ([_]Case{ .{ .on = On.busy, .stays = true }, .{ .on = On.stranger }, .{ .on = On.close }, .{ .on = On.busy, .spoiled = true } }, 0..) |case, i| {
+    // A GET whose connection ends under it is made again, once: the second connection ends like the first.
+    const Case = struct { on: @FieldType(Script, "on"), stays: bool = false, spoiled: bool = false, opened: u64 = 1 };
+    for ([_]Case{ .{ .on = On.busy, .stays = true }, .{ .on = On.stranger }, .{ .on = On.close, .opened = 2 }, .{ .on = On.busy, .spoiled = true, .opened = 3 } }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         var p: Pair = undefined;
         try p.init(case.on, ch.plain, .{});
@@ -1067,7 +1112,7 @@ test "an address where a connection comes up and is of no use does not go first 
             var res = answer;
             res.deinit();
         } else |_| {}
-        try testing.expectEqual(@as(u64, if (case.spoiled) 3 else 1), p.h3.stats().connections_opened);
+        try testing.expectEqual(case.opened, p.h3.stats().connections_opened);
         if (case.stays) try testing.expectEqual(1, p.remembered()) else try h.wait(&p, struct {
             fn f(x: *Pair) bool {
                 return x.remembered() == 0;
@@ -1175,7 +1220,22 @@ test "what cannot be is refused at the start, and http3_only has no other way" {
         var o = ch.plain;
         o.connections.attempt_delay_ms = 9;
         break :blk o;
+    }, blk: {
+        var o = ch.plain;
+        o.connections.per_server = 0;
+        break :blk o;
+    }, blk: {
+        var o = ch.plain;
+        o.connections.per_server = 17;
+        break :blk o;
     } }) |o| try testing.expectError(error.InvalidOptions, h3.init(gpa, ch.v4(), o));
+    {
+        // The most connections to one server that is taken.
+        var o = ch.plain;
+        o.connections.per_server = 16;
+        try h3.init(gpa, ch.v4(), o);
+        h3.deinit();
+    }
     {
         // The least time between two attempts that is taken.
         var o = ch.plain;
