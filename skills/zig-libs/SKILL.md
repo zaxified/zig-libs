@@ -43,8 +43,8 @@ The project needs a `build.zig` before the fetch works. Start a new project with
 writes a `build.zig.zon` with a valid `.fingerprint`. Do not invent or omit one: when it is wrong
 or missing, Zig's error message prints the value to use. `example-apps/pg-service/build.zig` in the package
 is a complete build file of a program over the collection; its `use_llvm` lines belong in a copy.
-(In an example app's `build.zig.zon` the dependency is a URL with a hash; `zig fetch --save` writes
-the same two lines into yours.)
+(The package copy of an example app has no `build.zig.zon`: an app's manifest names the package by
+URL and hash, and `zig fetch --save` writes those two lines into yours.)
 
 ```
 zig fetch --save "git+https://github.com/zaxified/zig-libs#<tag>"

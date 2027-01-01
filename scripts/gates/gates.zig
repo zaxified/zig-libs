@@ -1475,17 +1475,6 @@ fn metaStringField(src: []const u8, field: []const u8) ?[]const u8 {
     return null;
 }
 
-/// `zig build check-package` — the files a consumer legally needs must be in
-/// `build.zig.zon`'s `.paths`.
-///
-/// `.paths` decides what is IN the package; anything else is visible on GitHub
-/// and absent from every fetched copy. `LICENSE` and `NOTICE` were both
-/// missing, which for an MIT collection means the permission notice did not
-/// travel with the code, and the one file written to tell a consumer whether
-/// consuming this obliges them to anything beyond MIT never reached one.
-///
-/// Only these two are checked. The rest of `.paths` is a judgement about what
-/// is useful to ship; these two are not.
 fn printAppList(step: *Step, options: MakeOptions) anyerror!void {
     _ = options;
     const b = step.owner;
@@ -1556,6 +1545,18 @@ fn printMaturityReport(step: *Step, options: MakeOptions) anyerror!void {
     try stdout.interface.flush();
 }
 
+/// `zig build check-package` — the files a consumer legally needs must be in
+/// `build.zig.zon`'s `.paths`, and the example apps' manifests must not.
+///
+/// `.paths` decides what is IN the package; anything else is visible on GitHub
+/// and absent from every fetched copy. `LICENSE` and `NOTICE` were both
+/// missing, which for an MIT collection means the permission notice did not
+/// travel with the code, and the one file written to tell a consumer whether
+/// consuming this obliges them to anything beyond MIT never reached one.
+///
+/// The example apps are the other half: each entry of each app by name, its
+/// `build.zig.zon` left out (the reason is at the place below). The rest of
+/// `.paths` is a judgement about what is useful to ship; these are not.
 fn checkPackagePaths(step: *Step, options: MakeOptions) anyerror!void {
     _ = options;
     const b = step.owner;
@@ -1581,7 +1582,55 @@ fn checkPackagePaths(step: *Step, options: MakeOptions) anyerror!void {
             failed = true;
         }
     }
-    if (failed) return step.fail("check-package: the package omits a file consumers need", .{});
+
+    // The example apps travel in the package without their manifests: a manifest holds the hash of this very
+    // package, written by the commit under a release tag, so one inside the package is hashed together with
+    // the value it is about to hold and can never match it (build.zig.zon says more). Every other entry of
+    // an app is listed by name, so a new one that is forgotten is not silently left out either.
+    if (std.mem.find(u8, paths, "\"example-apps\"") != null) {
+        std.log.err("check-package: `.paths` lists \"example-apps\" whole, which puts the apps' manifests into the package", .{});
+        failed = true;
+    }
+    var apps = b.build_root.handle.openDir(io, "example-apps", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (failed) return step.fail("check-package: build.zig.zon's `.paths` is not what the package has to be (logged above)", .{});
+            return;
+        },
+        else => return err,
+    };
+    defer apps.close(io);
+    var it = apps.iterate();
+    while (try it.next(io)) |app| {
+        if (app.kind != .directory) {
+            if (app.name[0] != '.' and std.mem.find(u8, paths, b.fmt("\"example-apps/{s}\"", .{app.name})) == null) {
+                std.log.err("check-package: `.paths` does not list \"example-apps/{s}\"", .{app.name});
+                failed = true;
+            }
+            continue;
+        }
+        if (std.mem.find(u8, paths, b.fmt("\"example-apps/{s}\"", .{app.name})) != null) {
+            std.log.err("check-package: `.paths` lists \"example-apps/{s}\" whole, which puts its manifest into the package; list its entries by name", .{app.name});
+            failed = true;
+        }
+        var dir = try apps.openDir(io, app.name, .{ .iterate = true });
+        defer dir.close(io);
+        var entries = dir.iterate();
+        while (try entries.next(io)) |e| {
+            // What a build leaves behind, ignored by git.
+            if (e.name[0] == '.' or std.mem.eql(u8, e.name, "zig-out") or std.mem.eql(u8, e.name, "zig-pkg")) continue;
+            const is_listed = std.mem.find(u8, paths, b.fmt("\"example-apps/{s}/{s}\"", .{ app.name, e.name })) != null;
+            if (std.mem.eql(u8, e.name, "build.zig.zon")) {
+                if (is_listed) {
+                    std.log.err("check-package: `.paths` lists example-apps/{s}/build.zig.zon: the hash a release writes into it could never match a package that holds it", .{app.name});
+                    failed = true;
+                }
+            } else if (!is_listed) {
+                std.log.err("check-package: `.paths` does not list \"example-apps/{s}/{s}\" -- an app in the package would lack it", .{ app.name, e.name });
+                failed = true;
+            }
+        }
+    }
+    if (failed) return step.fail("check-package: build.zig.zon's `.paths` is not what the package has to be (logged above)", .{});
 }
 
 /// `zig build check-scripts-doc` — every file in `scripts/` must be named in

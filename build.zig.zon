@@ -17,9 +17,81 @@
         "llms.txt",
         "skills",
         // Whole applications a consumer (or their coding agent) starts from;
-        // `llms.txt` lists them. Each is a project of its own with its own
-        // manifest, which nothing in this package builds.
-        "example-apps",
+        // `llms.txt` lists them. Each is a project of its own, which nothing
+        // in this package builds.
+        //
+        // Every entry of every app is listed by name, and its `build.zig.zon`
+        // is the one that is NOT: an app's manifest pins this package by the
+        // hash of a release tag, and the commit under the tag writes that hash
+        // into it. A manifest inside the package would be hashed with the hash
+        // it is about to hold, so no value written there could ever match (the
+        // release of 2027-01-01 was withdrawn for it: "hash mismatch" on the
+        // downloader's path). The manifest is on GitHub, at the tag, beside the
+        // rest; a project started from the package copy makes its own with
+        // `zig init` and `zig fetch --save`. `zig build check-package` fails
+        // when an app has an entry that is not here, or a manifest that is.
+        "example-apps/README.md",
+        "example-apps/http-service/README.md",
+        "example-apps/http-service/build.zig",
+        "example-apps/http-service/init.sh",
+        "example-apps/http-service/smoke.sh",
+        "example-apps/http-service/src",
+        "example-apps/matrix-chat/README.md",
+        "example-apps/matrix-chat/build.zig",
+        "example-apps/matrix-chat/init.sh",
+        "example-apps/matrix-chat/smoke.sh",
+        "example-apps/matrix-chat/smoke_server.py",
+        "example-apps/matrix-chat/smoke_test.py",
+        "example-apps/matrix-chat/src",
+        "example-apps/mls-chat/README.md",
+        "example-apps/mls-chat/build.zig",
+        "example-apps/mls-chat/init.sh",
+        "example-apps/mls-chat/smoke.sh",
+        "example-apps/mls-chat/src",
+        "example-apps/mqtt-collector/README.md",
+        "example-apps/mqtt-collector/build.zig",
+        "example-apps/mqtt-collector/init.sh",
+        "example-apps/mqtt-collector/smoke.sh",
+        "example-apps/mqtt-collector/src",
+        "example-apps/pg-service/README.md",
+        "example-apps/pg-service/build.zig",
+        "example-apps/pg-service/init.sh",
+        "example-apps/pg-service/smoke.sh",
+        "example-apps/pg-service/src",
+        "example-apps/raft-kv/README.md",
+        "example-apps/raft-kv/build.zig",
+        "example-apps/raft-kv/init.sh",
+        "example-apps/raft-kv/smoke.sh",
+        "example-apps/raft-kv/src",
+        "example-apps/ssh-demo/README.md",
+        "example-apps/ssh-demo/build.zig",
+        "example-apps/ssh-demo/init.sh",
+        "example-apps/ssh-demo/smoke.sh",
+        "example-apps/ssh-demo/src",
+        "example-apps/timecapsule/README.md",
+        "example-apps/timecapsule/build.zig",
+        "example-apps/timecapsule/init.sh",
+        "example-apps/timecapsule/smoke.sh",
+        "example-apps/timecapsule/src",
+        "example-apps/timecapsule/testdata",
+        "example-apps/tiny-mtr/README.md",
+        "example-apps/tiny-mtr/build.zig",
+        "example-apps/tiny-mtr/init.sh",
+        "example-apps/tiny-mtr/smoke.sh",
+        "example-apps/tiny-mtr/smoke_tty.py",
+        "example-apps/tiny-mtr/src",
+        "example-apps/tls-static-site/README.md",
+        "example-apps/tls-static-site/build.zig",
+        "example-apps/tls-static-site/init.sh",
+        "example-apps/tls-static-site/public",
+        "example-apps/tls-static-site/smoke.sh",
+        "example-apps/tls-static-site/src",
+        "example-apps/zstd-cli/NOTICE",
+        "example-apps/zstd-cli/README.md",
+        "example-apps/zstd-cli/build.zig",
+        "example-apps/zstd-cli/init.sh",
+        "example-apps/zstd-cli/smoke.sh",
+        "example-apps/zstd-cli/src",
         "CHANGELOG.md",
         "CONVENTIONS.md",
         "LICENSE",
