@@ -8,7 +8,7 @@
 
 **Audit:** review 2027-01-01 · mutation 2027-01-01 (170/173, 3 eq) · src fe33121c62ed5048
 
-**Hardening:** fuzz none · ct n/a — no secret is computed on; the key and the password are sent as they are
+**Hardening:** fuzz 2027-01-01 (CROWDSEC_FUZZ, ReleaseSafe: `answer` and `lines`, 80,000 seeds each, clean) · ct n/a — no secret is computed on; the key and the password are sent as they are · panic 2027-01-01 (every pub entry point read: a prefix longer than its address overflowed in `Decisions.put` and `drop`, fixed; nothing the daemon or a client sends reaches a trap)
 
 **Performance:** not measured
 
@@ -109,7 +109,9 @@ Redirects are not followed: the daemon sends none, and the key would go along.
 `scripts/modtest crowdsec`: the set (`src/decisions.zig`: cases, the model, readers beside a writer), the answers
 (`src/stream.zig`: a live answer in pieces of every size and cut at every octet, bad decisions, failing memory), and the
 requests (`src/lapi_test.zig`: everything over loopback against a stand-in, each failure of the daemon, hooks in
-`http.Server` and `router`). `zig build live-crowdsec` is the live run; no lane runs it, since it needs the internet.
+`http.Server` and `router`), and two fuzz harnesses with a model each (`src/fuzz_test.zig`, `CROWDSEC_FUZZ=<runs>`:
+answers built from known decisions, then damaged; log lines of any octets, which have to come out as JSON with their
+text). `zig build live-crowdsec` is the live run; no lane runs it, since it needs the internet.
 The card's `**Audit:**` line is the current review and mutation score.
 
 **Mutation 2027-01-01** (173 mutants over the six files of the program, ReleaseSafe, schemata): 136 killed and 3 stopped
@@ -141,4 +143,3 @@ has refused before, and a third step back in a cut character of four octets. 0 o
   ranges; when many addresses of a /64 offend, one about the range would be right. `abuseguard` counts by /64 already.
 - **Blocklists by name in the metrics:** the daemon's own components report `lists:<name>` as the origin; here it is `lists`.
 - **Gzip for log lines:** the data source takes it.
-- **A fuzz harness** for the answer of the daemon. It is the operator's own process, so this is for robustness alone.

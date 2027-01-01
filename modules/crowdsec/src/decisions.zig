@@ -190,9 +190,10 @@ fn masked(key: [16]u8, bits: u8) [16]u8 {
     return (netaddr.Prefix{ .addr = .{ .v6 = key }, .bits = bits }).masked().addr.v6;
 }
 
-/// The key and the length of a prefix in the table.
+/// The key and the length of a prefix in the table. One that is longer than its address is the whole address, as
+/// `netaddr.Prefix.masked` has it.
 fn place(prefix: netaddr.Prefix) struct { [16]u8, u8 } {
-    const bits = if (prefix.addr == .v4) prefix.bits + 96 else prefix.bits;
+    const bits = if (prefix.addr == .v4) @as(u8, @min(prefix.bits, 32)) + 96 else @min(prefix.bits, 128);
     return .{ masked(prefix.addr.as16(), bits), bits };
 }
 
@@ -706,6 +707,20 @@ test "against a list that is looked through: any order of changes and questions"
         };
         try testing.expectEqual(m.list.items.len, d.count());
     }
+}
+
+test "a prefix that is longer than its address is the whole address" {
+    var d: Decisions = .init(gpa, 10);
+    defer d.deinit();
+    for ([_][]const u8{ "192.0.2.10", "2001:db8::10" }, 1..) |text, id| {
+        const long: netaddr.Prefix = .{ .addr = ip(text), .bits = 255 };
+        try testing.expectEqual(.added, d.put(.{ .prefix = long, .kind = .ban, .id = id, .until_ms = 100 }));
+        const v = d.find(ip(text), 0).?;
+        try testing.expectEqual(ip(text).bitLen(), v.prefix.bits);
+        try testing.expectEqual(.updated, d.put(.{ .prefix = v.prefix, .kind = .ban, .id = id, .until_ms = 200 }));
+        try testing.expect(d.drop(long, id));
+    }
+    try testing.expectEqual(0, d.count());
 }
 
 test "the lock: a reader waits for the writer, and the writer for the readers that are there" {

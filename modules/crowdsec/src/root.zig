@@ -65,4 +65,5 @@ test {
     _ = signals_lib;
     _ = @import("stream.zig");
     _ = @import("lapi_test.zig");
+    _ = @import("fuzz_test.zig");
 }
