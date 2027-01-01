@@ -281,7 +281,8 @@ pub const Handshake = struct {
     /// chain lies in this object's memory, unchanged until `destroy`.
     pub fn chainRequest(h: *const Handshake) ?tlsclient.quic.ChainRequest {
         return switch (h.engine) {
-            .client => |e| if (h.failed) null else e.tls.chainRequest(),
+            // A handshake of a client fails with its TLS, which has no request then.
+            .client => |e| e.tls.chainRequest(),
             .server => null,
         };
     }
