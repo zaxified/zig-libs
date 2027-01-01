@@ -251,6 +251,46 @@ test "admission: asked at accept with the client's address; a refusal closes the
     try testing.expectEqual(@as(u32, 0), door.strangers.load(.monotonic));
 }
 
+fn oneBack(d: *Door) bool {
+    return d.back.load(.monotonic) == 1;
+}
+
+test "a socket that no task can be started for is closed, and its place and its token come back" {
+    // Two tasks and no more: `serve` and its upkeep have them.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = .limited(2) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var door: Door = .{};
+    var b = mqtt.Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = mqtt.TcpServer.init(io, &b);
+    srv.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+    var serving = try io.concurrent(serveTask, .{&srv});
+    defer {
+        srv.shutdown();
+        serving.await(io);
+    }
+
+    const stream = srv.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer stream.close(io);
+    var rbuf: [8]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    try testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    for (0..500) |_| {
+        if (oneBack(&door)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(u32, 1), door.asked.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), door.back.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), door.tokens.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), srv.hosts.count());
+    // Not a refusal: the client was welcome.
+    try testing.expectEqual(mqtt.TcpServer.Refused{ .full = 0, .address = 0, .admission = 0 }, srv.refused());
+}
+
 /// A TLS layer whose handshake waits for `gate` and then fails.
 const Slow = struct {
     io: std.Io,
