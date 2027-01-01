@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (3917/4077, 160 eq) · src d2d0cc1e28b8f3e3
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (3950/4110, 160 eq) · src fc6474840122063a
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -2059,6 +2059,13 @@ and a test was added that holds it, also where the 32 bits wrap. No defect behin
 
 **Mutation 2027-01-01, delta of `accept`'s rule for Initials without a ClientHello (2 mutants, ReleaseSafe, of
 `endpoint.zig`; the tests of `endpoint_rules_test` for each):** 2 killed, 0 open.
+
+**Mutation 2027-01-01, delta of the share of one host of the handshakes (33 mutants, ReleaseSafe, of `endpoint.zig`:
+who is counted, the two bounds and their defaults, the two places of a host and the smaller of them, and every place
+where a count begins, moves and ends; the tests of `endpoint_hosts_test`, `endpoint_attack_test`,
+`endpoint_rules_test` and `endpoint_load_test` for each):** 33 killed, 0 open. Twelve of them by the town's audit
+of the two rows, which the new tests call after every step, or by the count going below zero; the others by what
+the tests expect of who comes in.
 
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
