@@ -8,7 +8,7 @@
 
 **Ahead:** feature — the per-IP cap holds a socket from accept, so connections parked mid-header (slowloris) fill it: nginx 1.28.3 `limit_conn perip 1` counts a connection only once its whole header is read — with 20 sockets parked on an unfinished header a full request on a 21st still gets 200, while a second request during one being served gets 503 (`tools/nginx_probe/run.sh`); here the parked socket alone takes the slot and the next connection is refused at accept (test "integration: a socket with an unfinished request header holds its per-IP slot") (measured 2026-10-23)
 
-**Audit:** review 2026-12-27 · mutation 2026-12-31 (520/537, 17 eq) · src 11a824ba57c5d2a8
+**Audit:** review 2026-12-27 · mutation 2027-01-01 (540/557, 17 eq) · src 414449a13f16eb89
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — abuse counters only (keyword review, 2026-10-07) · panic 2026-10-28 (sweep of every pub entry point: no data-reachable panic; `admit` refuses at `maxInt(u32)` live connections of one key, the server hooks check their context; 2026-12-28, the keyed store: 300 seeded walks of every call, any options, instants at both ends and allocations that fail, clean)
 
@@ -203,6 +203,9 @@ deterministic (injected clock) except the loopback integrations and the thread r
   only while it has no strike, and the first strike restarts it.
 - **Delta mutation 2026-12-31** (`connClosed` removes an entry that holds nothing any more), ReleaseSafe, schemata:
   7 mutants, 7 killed, 0 open, by the suite as it was.
+- **Delta mutation 2027-01-01** (`Guard.refuses`, `refusedRequests` and the middleware's refusal of a request,
+  with its dry run), ReleaseSafe, schemata: 20 mutants, 20 killed, 0 open. One assertion was added before the run
+  (the refusal's content type).
 
 ## What is deliberately not done
 

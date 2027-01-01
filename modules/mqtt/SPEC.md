@@ -6,7 +6,7 @@
 
 **Scope:** parity — Eclipse Mosquitto 2.1.2 broker + client libraries (paho, autopaho, rumqttc, mochi-mqtt): MQTT 3.1.1 and 5.0, QoS 0–2 both ways, sessions, extended AUTH, `$SYS`, bridging, persistence seam, ACL/password files, reconnect + in-flight resume, operator limits (surveyed 2026-09-30, re-surveyed 2026-10-16, gaps closed 2026-10-17)
 
-**Audit:** review 2026-10-01 · mutation 2026-12-31 (305/333, 28 eq) · src 233fd0ee9d1e9c28
+**Audit:** review 2026-10-01 · mutation 2027-01-01 (343/371, 28 eq) · src 02ac8b9c8ef25389
 
 **Hardening:** fuzz 2026-10-17 (200,000-run budget per harness clean, MQTT_FUZZ: decode ×4, acl-parse, broker-session) · fuzz 2026-10-19 (100,000 runs, new MQTT_FUZZ harness broker-multi: shared client ids, 3.1.1 + 5.0, persistent sessions, delayed Wills, failing subscriber transports) · ct 2026-10-17 (ctgrind: CONNECT password + auth data tainted, `encode` + `decode`, 0 in-file; `acl.Passwords.verify` password tainted, 0 in acl.zig) · panic 2026-10-29 (sweep of every pub entry point, wire + session, + blind review: clock overflows, per-packet compaction and fanout linear; a non-reading subscriber is cut after `TcpServer.write_timeout_ms` (10 s) instead of blocking publishers; `Config.max_subscription_nodes` 1 Mi)
 
@@ -536,6 +536,11 @@ the drain (they differ only when a connection's write uses up its cancel request
 and the `group.await` after the count is zero. 19 mutants had survived the suite; tests were added for pruning under
 `+` and `#`, the group key left by an allocation failure, serving again after a cancel, a connection for which no
 task starts, refused subscribes and acknowledgements of the wrong kind.
+
+**Delta mutation 2027-01-01** (who the listener lets in: `hosts.zig`, `TcpServer.admit` / `release` with the
+listener's bound, the share of one address and the caller's `admission`, and the accept loop's use of them),
+ReleaseSafe, schemata: 38 mutants, 38 killed, 0 open. One test was added before the run, for an accepted socket
+that no task can be started for: its place and the caller's token come back.
 
 **Delta mutation 2026-12-31** (`max_retained_in_flight_bytes`: the bound on copies of retained messages that
 subscribers are being sent, its count and where the octets are given back), ReleaseSafe, schemata: 15 mutants, 15

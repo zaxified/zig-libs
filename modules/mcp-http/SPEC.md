@@ -6,7 +6,7 @@
 
 **Scope:** parity — the official MCP SDKs' Streamable HTTP servers (python-sdk v2.3.0 the reference, typescript-sdk 2.4.0, go-sdk v1.8.0): the 2026-07-28 stateless transport and the 2025-11-25/2025-06-18 session shape (held GET stream, `Last-Event-ID` replay, DELETE), JSON or SSE responses, held `subscriptions/listen`, cancellation on disconnect, the DNS-rebinding defense (Origin allowlist, `Host` guard, the Go SDK's default localhost protection), and MCP authorization on the resource-server side (RFC 9728 metadata, RFC 6750 challenges, RFC 8707 audience, required and per-operation scopes, `AuthInfo` to handlers); deliberately not: a pluggable event store / cross-node bus, the legacy HTTP+SSE transport, the RFC 8414 mirror (surveyed 2026-11-25; raised from core; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-12-25 · mutation 2026-12-31 (598/649, 51 eq) · src 05ecbf0eb3a886b4
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (663/714, 51 eq) · src d6962e8b3ea3607b
 
 **Hardening:** fuzz 2026-11-25 (MCP_HTTP_FUZZ, ReleaseSafe, clean: `mcp-http-pre-parse` and `mcp-http-top-level-id` 200,000 runs each, `mcp-http-wire` at `.scale` 2 = 100,000 runs — raw HTTP requests against two live sessions: forged session id → 404, foreign Origin → 403, DELETE takes only its own session, damaged requests answered or dropped —, `mcp-http-auth` 200,000 runs — damaged bearer-gated requests, long keys before `method`, repeated and odd `Authorization` fields: a token without the tool scope never runs a tool, every answer one of the gate's statuses) · ct 2026-10-10 (ctgrind: Mcp-Session-Id bytes through the id encoding; 0 in-file after replacing std.fmt `{x}`) · panic 2026-11-25 (independent sweep of every pub entry point, HS-1..HS-5: depth-bounded pre-parse of unauthenticated bodies, scope checks a long key cannot evade (an unreadable body is 400 under `scope_for`), `replay_depth = 0`, header lookups without a null unwrap, indexed session tags)
 **Performance:** ref 0.021–0.061× modelcontextprotocol/python-sdk v2.3.0 (uvicorn; `zig build bench-mcp-http`: stateless JSON `tools/call` and `tools/list` over 20 tools at 1 and 4 keep-alive connections, one Go load generator for every server, bench shield) (measured 2026-11-25)
@@ -331,6 +331,12 @@ Run: `scripts/modtest mcp-http`; the example (`example/main.zig`) is built by
   body, and the annotation-chain depth ceiling.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
   whole-module mutation run and the delta runs after it.
+- **Delta mutation 2027-01-01** (the share of one client address: `HostNames`, `Sessions.createFor` with the
+  eviction among the address's own sessions and their order, `Listens.enter` / `leave`, the two answers of the
+  transport), ReleaseSafe, schemata: 65 mutants, 65 killed, 0 open (one of them by a hang: the refused listen
+  held on). Before the run three tests were added for what the first tests did not reach: a session that ends in
+  the middle of its address's order, as its newest and as its oldest; a session used again; and the key the names
+  are under.
 - **Delta mutation 2026-12-31** (a session is made only where the server has room for its peer:
   `Sessions.createFor`, the eviction that makes room, the answer when there is none), ReleaseSafe, schemata: 13
   mutants, 13 killed, 0 open. One survived the suite (the lock not given back on one path) and is killed
