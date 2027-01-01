@@ -2228,6 +2228,26 @@ test "mux: over HTTP/2 a content-length over a body's limit is answered at the h
     inline for (.{ "/own-count", "/own-read" }) |path| {
         const ended = comptime T.openWith(1, "POST", path, &.{.{ .name = "content-length", .value = "9" }}, true);
         try testing.expectEqualStrings("1: reset malformed", try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ ended }}, &.{1}, false));
+
+        // The whole request in one write, as a client sends a small one: its
+        // end is taken in before it is answered, and its octets, which were
+        // dropped uncounted, do not make it a short one. Nothing is left to
+        // stop either.
+        const over = comptime T.openWith(1, "POST", path, &.{.{ .name = "content-length", .value = "9" }}, false);
+        const whole = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 9, true) }}, &.{1}, false);
+        errdefer std.debug.print("{s}\n", .{whole});
+        try testing.expect(std.mem.startsWith(u8, whole, "1: :status=413 "));
+        try testing.expect(std.mem.endsWith(u8, whole, " | end"));
+        // Fewer octets than it declared, then its end: still the 413.
+        const fewer = try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ over ++ T.data(1, 2, true) }}, &.{1}, false);
+        try testing.expectEqualStrings(whole, fewer);
+
+        // A head that is no request is not answered, whatever it declares.
+        const bad = comptime T.openWith(1, "POST", path, &.{
+            .{ .name = "content-length", .value = "9" },
+            .{ .name = "connection", .value = "close" },
+        }, false);
+        try testing.expectEqualStrings("1: reset malformed", try T.answersOf(arena, .{}, &.{.{ .send = T.hello ++ bad }}, &.{1}, false));
     }
 
     // With a dispatcher the refusal comes from a worker: the same answer.

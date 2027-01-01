@@ -1506,7 +1506,11 @@ under the connection's limits (what the hook's presence alone changes is the las
 - `max_bytes` stands in for `max_body_bytes`; `std.math.maxInt(u64)` is "none". A request whose head declares more than its
   limit, the route's or else the connection's, is answered 413 when the head is taken in (`Job.too_long`, set in `admit`):
   no octet of its body is kept, its handler does not run, and only its stream ends (RST_STREAM with NO_ERROR after the
-  answer over HTTP/2, a request to stop over HTTP/3), because nothing of it holds the connection's window. A request whose
+  answer over HTTP/2, a request to stop over HTTP/3), because nothing of it holds the connection's window. Its octets are
+  dropped uncounted, so a request that arrives whole before it is answered (a small body in one write) is not short or
+  long by them: its end is taken (`takeEnd`), the 413 follows, and nothing is left to stop. The head is checked first
+  (`checkHead`): one that is malformed is reset as any other, and any other refusal of it gives way to the 413, the
+  order of HTTP/1.1. A request whose
   head ends it is not judged by what it declares. Beyond that the limit is held to the octets as they arrive, as
   the connection's is. For a body a handler reads it is that
   request's own count (`StreamBody`'s budget). For a body the server collects, the request's own octets are held to it, and
@@ -1551,9 +1555,16 @@ and so before a `100 Continue`.
   a body that is late between two reads is found at the next. `timeout = 0` takes all three off. `rate` left null keeps
   the request's deadline, so `timeout` and `max_bytes` alone do not let an upload take longer than `request_timeout_ms`.
 - A rate needs a time to be judged by: on a server with `read_timeout_ms = 0` and no `timeout` from the route it does
-  nothing and the deadline stays. Counted are octets as the socket gives them (under TLS the records, not the plaintext).
-- The clocks are set on the socket loop's reader through `ConnControl`, and gone with the wait for the next request
-  (`beginIdle`). A stream served by `serveStream` has none (the caller's transport has its own); `max_bytes` holds there.
+  nothing and the deadline stays. Counted are octets as the socket gives them: the framing of a chunked body and, under
+  TLS, the records, not the plaintext. So a rate bounds what the client has to send, and `max_bytes` what the body
+  comes to.
+- The clocks are set on the socket loop's reader through `ConnControl`, and hold while the handler has the request.
+  When it is done they are gone (`TimeoutReader.bodyOver`): what it left unread is read under the server's clocks, with
+  the request's deadline back where the route took it off and the handler set none. That is the drain before the next
+  request, which a route with `timeout = 0` would otherwise leave without any clock (a handler that answers 401
+  without reading, a client that then stops: the connection held for good). The second a connection lingers before a
+  close (`lingerUnread`) has its own clock and not the route's either. A stream served by `serveStream` has none (the
+  caller's transport has its own); `max_bytes` holds there.
   A server without any timeout runs no reaper, and the clocks do nothing, as `Request.setReadDeadline`.
 - `path()` of the preview is the path the handler is routed on (`Request.path`, dot segments removed), so a way around
   in dot segments is the same route; `get(":path")` is the target as sent. Over HTTP/2 and HTTP/3 `path()` is still
@@ -1562,10 +1573,13 @@ and so before a `100 Continue`.
 Tests: `route_body_test.zig` "body_limits over HTTP/1.1: …" (three: the size above and below the connection's, declared
 and chunked, and whether the handler ran; when it is asked and what it sees, `100 Continue`; on a `Server` with a socket
 the server's own two clocks for a route the hook leaves alone, `timeout = 0`, a `timeout` with `rate = 0`, a `timeout`
-alone, a rate that a fast body meets for three times the request's deadline and a slow one does not, and the next
-request of the connection under the server's clocks again). `mux_test.zig` "a content-length over a body's limit is
-answered at the head, and the connection goes on" (the route's limit and the connection's, collected and read, with a
-dispatcher and without, a length equal to the limit, a route without one).
+alone, a rate that a fast body meets for three times the request's deadline and a slow one does not, the next
+request of the connection under the server's clocks again, and a body its handler left unread that dribbles past the
+request's deadline). In `Server.zig` two more without a socket: what each answer of the hook sets on the reader and the
+end of the handler takes back, and the arithmetic of the rate's windows. `mux_test.zig` "a content-length over a
+body's limit is answered at the head, and the connection goes on" (the route's limit and the connection's, collected
+and read, with a dispatcher and without, a length equal to the limit, a route without one, the whole request in one
+write, fewer octets than declared, a malformed head).
 
 Tests of the hook over HTTP/2: `mux_test.zig` "body_limits …" (three: out of the clock, collected and read, with a dispatcher and without, and when
 the hook is asked; a rate, a longer time, a time where the connection has none, and no rate where it has one; `max_bytes`

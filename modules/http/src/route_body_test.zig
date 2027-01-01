@@ -40,16 +40,18 @@ const Site = struct {
         if (std.mem.eql(u8, path, "/small")) return .{ .max_bytes = 8 };
         if (std.mem.eql(u8, path, "/any")) return .{ .max_bytes = none };
         // The clocks (a `Server` with a socket).
-        if (std.mem.eql(u8, path, "/quiet")) return .{ .timeout = 0 };
+        if (std.mem.eql(u8, path, "/quiet") or std.mem.eql(u8, path, "/quiet-unread")) return .{ .timeout = 0 };
         if (std.mem.eql(u8, path, "/patient")) return .{ .timeout = 900 * ms, .rate = 0 };
         if (std.mem.eql(u8, path, "/stalls")) return .{ .timeout = 900 * ms };
         if (std.mem.eql(u8, path, "/rated")) return .{ .timeout = 300 * ms, .rate = 500 };
         return .{};
     }
 
-    /// Answers with the octets of the body it read.
+    /// Answers with the octets of the body it read: all of them, or none on a
+    /// path that ends in "-unread".
     fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         runs += 1;
+        if (std.mem.endsWith(u8, req.path, "-unread")) return rw.writer().writeAll("0");
         const n = try req.reader().discardRemaining();
         try rw.writer().print("{d}", .{n});
     }
@@ -285,7 +287,8 @@ test "body_limits over HTTP/1.1: a route's timeout and rate stand in for the ser
     // that stands, and a body that never stands but takes too long.
     try testing.expectEqual(null, try paced(arena, io, &server, "/other", .{ .pieces = 1, .octets = 10, .gap_ms = 0, .owed = 10 }));
     try log.expectTimedOut(io, 1);
-    try testing.expectEqual(null, try paced(arena, io, &server, "/other", .{ .pieces = 40, .octets = 10, .gap_ms = 50, .owed = 10 }));
+    // (All of it would be here in 2 s: nothing but the request's deadline ends it.)
+    try testing.expectEqual(null, try paced(arena, io, &server, "/other", .{ .pieces = 40, .octets = 10, .gap_ms = 50 }));
     try log.expectTimedOut(io, 2);
 
     // `timeout = 0`: no clock at all. A pause longer than both.
@@ -298,8 +301,11 @@ test "body_limits over HTTP/1.1: a route's timeout and rate stand in for the ser
     try testing.expectEqual(null, try paced(arena, io, &server, "/patient", .{ .pieces = 1, .octets = 10, .gap_ms = 0, .owed = 10 }));
     try log.expectTimedOut(io, 3);
 
-    // `timeout` alone: the read may stand for longer, the request's deadline is the server's still.
-    try testing.expectEqual(null, try paced(arena, io, &server, "/stalls", .{ .pieces = 12, .octets = 10, .gap_ms = 100, .owed = 10 }));
+    // `timeout` alone: a read may stand for longer than the server's 200 ms
+    // (two of 300 ms, the whole body inside the deadline), and the request's
+    // deadline is the server's still (a body that would be whole in 1.1 s).
+    try testing.expectEqualStrings("30", (try paced(arena, io, &server, "/stalls", .{ .pieces = 2, .octets = 15, .gap_ms = 300 })).?);
+    try testing.expectEqual(null, try paced(arena, io, &server, "/stalls", .{ .pieces = 12, .octets = 10, .gap_ms = 100 }));
     try log.expectTimedOut(io, 4);
 
     // A rate of 500 octets a second, judged over 300 ms of waiting: a body
@@ -325,4 +331,32 @@ test "body_limits over HTTP/1.1: a route's timeout and rate stand in for the ser
     const both = sr.interface.allocRemaining(arena, .limited(1 << 16)) catch "";
     try testing.expectEqual(1, std.mem.count(u8, both, "HTTP/1.1 200 "));
     try log.expectTimedOut(io, 6);
+
+    // What a handler leaves unread of a body is not its route's to wait for:
+    // it is read under the server's clocks, the request's deadline among
+    // them. The quiet route's handler answers at once; the rest of the body
+    // comes in 1.2 s without a pause of 200 ms, and the request after it is
+    // not served.
+    const d = try server.boundAddress().connect(io, .{ .mode = .stream });
+    defer d.close(io);
+    var dwb: [256]u8 = undefined;
+    var drb: [1024]u8 = undefined;
+    var dw = d.writer(io, &dwb);
+    var dr = d.reader(io, &drb);
+    try dw.interface.writeAll("POST /quiet-unread HTTP/1.1\r\nHost: t\r\nContent-Length: 120\r\n\r\n");
+    try dw.interface.flush();
+    while (std.mem.find(u8, dr.interface.buffered(), "\r\n\r\n0") == null) try dr.interface.fillMore();
+    try testing.expect(std.mem.startsWith(u8, dr.interface.buffered(), "HTTP/1.1 200 "));
+    dr.interface.tossBuffered();
+    for (0..12) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        dw.interface.writeAll("bbbbbbbbbb") catch break;
+        dw.interface.flush() catch break;
+    }
+    if (dw.interface.writeAll("POST /other HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")) |_| {
+        dw.interface.flush() catch {};
+    } else |_| {}
+    const after = dr.interface.allocRemaining(arena, .limited(1 << 16)) catch "";
+    try testing.expectEqual(0, std.mem.count(u8, after, "HTTP/1.1 200 "));
+    try log.expectTimedOut(io, 7);
 }

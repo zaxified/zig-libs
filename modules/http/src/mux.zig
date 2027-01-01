@@ -648,7 +648,9 @@ pub const Job = struct {
     over_cap: bool = false,
     /// Its head declares more octets than its limit allows (`bodyCap`): it is
     /// answered 413 before a body octet is kept or a handler runs, and only its
-    /// stream ends (`stopReading`). Set with `over_cap`, on either surface.
+    /// stream ends (`stopReading`, unless its end came first). Its octets are
+    /// dropped uncounted, so it is never short or long by them; a head that is
+    /// malformed is reset as any other. Set with `over_cap`, on either surface.
     too_long: bool = false,
     /// `Options.stream_request` said yes: dispatch at HEADERS, hand the
     /// handler an incremental body reader, replenish on consumption.
@@ -1567,6 +1569,12 @@ pub fn Mux(comptime Session: type) type {
         /// The request ends here. False: its body is shorter than declared, the
         /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
         pub fn takeEnd(job: *Job) bool {
+            // Refused at its head: its octets were dropped uncounted, so it is
+            // not judged by them, and its 413 is still owed.
+            if (job.too_long) {
+                job.complete = true;
+                return true;
+            }
             // Given up: `takeBody` drops what comes for it, so this is not the end
             // of what its reader has. The job is not judged by it either.
             if (job.rst) return true;
@@ -2013,7 +2021,8 @@ pub fn Mux(comptime Session: type) type {
             const over_cap = job.over_cap;
             const too_long = job.too_long;
             const body_cap = job.bodyCap(s.opts.max_body_bytes);
-            const short = job.complete and (job.remaining orelse 0) != 0; // the head ended it
+            // The head ended it. (One refused by its length is not counted.)
+            const short = !too_long and job.complete and (job.remaining orelse 0) != 0;
             // Buffered surface only: the whole body is already in, and nothing
             // appends to a dispatched buffered job (`onData` guards on it), so
             // this slice is stable for the handler's lifetime.
@@ -2021,14 +2030,10 @@ pub fn Mux(comptime Session: type) type {
             const may_bring_more = streaming and !(job.complete and job.unread().len == 0);
             s.gate.unlock();
 
-            if (over_cap) {
+            if (over_cap and !too_long) {
                 // h1 parity: over-limit body → 413 (the rest of the body is
                 // unbounded — never drain it).
-                const answered = respondError(s, id, 413);
-                // Refused by the length it declared: no octet of it holds the
-                // connection's window, so the connection goes on, and
-                // `finishJob` tells the peer to send no more of it.
-                if (too_long) return answered;
+                _ = respondError(s, id, 413);
                 s.gate.lock();
                 defer s.gate.unlock();
                 return s.overCap(id);
@@ -2040,15 +2045,21 @@ pub fn Mux(comptime Session: type) type {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            const rh = switch (checkHead(arena, req_headers.fields, .{
+            const checked = checkHead(arena, req_headers.fields, .{
                 .allow_connect = s.opts.allow_connect,
                 .websocket = s.opts.websocket,
                 .connect_protocols = connectProtocols(s),
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
-                .body_len = if (streaming) null else buffered_body.len,
+                .body_len = if (streaming or too_long) null else buffered_body.len,
                 .needs_authority = Session.protocol == .h3,
                 .fields_checked = comptime @hasDecl(Session, "fields_checked") and Session.fields_checked,
-            }) catch return .close) {
+            }) catch return .close;
+            // Refused by the length it declared, as over HTTP/1.1 once the head
+            // is known to be a request: no octet of it holds the connection's
+            // window, so the connection goes on, and `finishJob` tells the peer
+            // to send no more of it.
+            if (too_long and checked != .malformed) return respondError(s, id, 413);
+            const rh = switch (checked) {
                 .ok => |ok| ok,
                 // §8.1.1: a malformed request is a STREAM ERROR of type
                 // PROTOCOL_ERROR -- RST_STREAM, not a 400. This used to answer 400
