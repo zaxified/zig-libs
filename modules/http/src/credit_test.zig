@@ -618,7 +618,9 @@ test "credit: with max_unread, a request given up under a handler that does not 
         errdefer std.debug.print("{t}, clock {}: the window is open: {}\n", .{ x.way, x.clock, T.open });
         T.open = false;
         T.way = x.way;
-        var calls = [_]Call{.{ .path = if (x.way == .capped) "/capped" else "/", .left = window + 1, .ends = false, .length = window + 1 }};
+        // The body over its limit declares no length: one that does is refused at its head,
+        // and no handler runs.
+        var calls = [_]Call{.{ .path = if (x.way == .capped) "/capped" else "/", .left = window + 1, .ends = false, .length = if (x.way == .capped) null else window + 1 }};
         var c: Client = undefined;
         try c.init(gpa, &calls, buffer);
         defer c.deinit();
