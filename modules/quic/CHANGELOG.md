@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **FIXED (a server that found fault in an honest client):** `Endpoint.accept` returns `Junk`, and
+  makes and says nothing, when what waited authenticates as Initial packets but brings no octet of a ClientHello. A
+  server that had given a handshake up (its first flight arrived after the handshake timeout) got the client's answer,
+  an ACK and padding with the Retry's token still good, as the first datagram of somebody new: it made a connection,
+  found an ACK of packets it never sent, closed with PROTOCOL_VIOLATION and kept the connection through its closing
+  period. Found by the endpoint's fuzz driver (seed 8899 of a run from 7000; the routine 120 seeds do not reach it).
+  A forged Initial without CRYPTO now costs a decryption and no state, where it cost a closing connection and an
+  answer. `AcceptError.Junk`'s meaning is wider by that; callers that treat it as ordinary need no change.
 - **2027-01-01** — **NEW (marks the L4S way, with BBR):** `Config.marks` and `Recovery.Options.marks`
   (`congestion.Marks`: `classic`, the default, or `l4s`). With `l4s` under BBR packets leave as ECT(1) (RFC 9331), the
   peer's ECT(1) count is the one validated, the model answers the share of CE marks once per round trip in place of

@@ -310,6 +310,40 @@ test "endpoint: a place among those that wait is good for ten seconds when other
     try testing.expectEqual(@as(u32, 3), e.stats().waiting);
 }
 
+test "endpoint: an Initial packet without an octet of a ClientHello begins no connection and gets no answer" {
+    // What a client answers a server's first flight with, an ACK and padding under the Initial keys, is the first
+    // a server sees of that client once it gave the handshake up; with a Retry's token it even proves its
+    // address. The ACK names packets a new connection never sent: answered, that would be PROTOCOL_VIOLATION to
+    // an honest client, and a connection kept through its closing period for nothing.
+    for ([_][]const @import("frame.zig").Frame{
+        &.{.{ .ack = .{ .largest = 1, .delay = 0, .first_range = 1 } }},
+        &.{.ping},
+        &.{},
+    }) |frames| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const e = r.server();
+        var first: [2048]u8 = undefined;
+        const sent = try r.initial(.{});
+        const hello = first[0..sent.len];
+        @memcpy(hello, sent);
+        var made: [2048]u8 = undefined;
+        const late = try @import("sim/duo.zig").Duo.forgeOf(r.clientOf(0), r.t.now, &made, frames, .{ .level = .initial, .pad_to = 1200 });
+        const id = r.hit(e, from(1), r.copy(late)).?.incoming;
+        try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+        try testing.expect(e.incoming(id) == null);
+        const s = e.stats();
+        try testing.expectEqual([4]u64{ 0, 0, 1, 0 }, [4]u64{ s.connections, s.half_open.octets, s.junk, s.accepted });
+        try testing.expectEqual(@as(usize, 0), e.inUse());
+        try testing.expectEqual(@as(usize, 0), e.routes.len);
+        try testing.expect(e.next(r.t.now) == null);
+        // The ClientHello itself is taken as ever.
+        const again = r.hit(e, from(1), hello).?.incoming;
+        _ = try e.accept(r.t.now, again, .{ .tls = &r.t.tls });
+        try testing.expectEqual(@as(u64, 1), e.stats().accepted);
+    }
+}
+
 test "endpoint: what is no Initial packet leaves nothing behind" {
     var r: Rig = try .init(.{});
     defer r.deinit();
