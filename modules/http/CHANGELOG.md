@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **TESTS:** `http2: a proxied upload that is answered while a write of it stands still leaves the
+  shared connection to the others` hung the test binary in a tenth of its runs on a busy machine (32 copies side by
+  side on two processors; found by running the whole suite as six copies there). The test's backend
+  (`shared_upload_test.zig`) is a task that the test ends by canceling it, and its loop took every error of a
+  connection for the connection's: a cancelation, which is delivered once, that came while a connection was served
+  was lost, and the loop went back into an `accept` nothing ends (the core dump: the test in `Future.cancel`, the
+  task in `accept4`). On a quiet machine the backend has seen its client close before the cancel comes. The loop now
+  ends on a flag the test sets before it cancels, as `early_answer_test.zig` does. 384 runs under the same load since,
+  none hung. Nothing of the module's code was involved.
 - **2027-01-01** — **TESTS:** `turns: a full socket holds neither a canceled call nor the end of a session` failed in a
   tenth to a third of its runs on a busy machine (32 copies side by side on two processors, in Debug and ReleaseSafe
   alike): a session was left alive after the canceled call. The client was right and the test's `fillSocket` was not:
