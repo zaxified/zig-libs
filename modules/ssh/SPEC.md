@@ -961,11 +961,6 @@ for the message.
 
 ## Backlog / deferred
 
-- **From the exposure audit of 2026-12-31** (read from the code, not run; both after authentication).
-  `serveConnection` never frees channels that close while another channel's `sendData` waits for window (`sweep`
-  runs only from `run`): up to 8 MiB a cycle for a client that opens, fills and closes channels while one is
-  stalled. And `ServerConn.max_channels` is not checked in `accept`: a client gets up to the transport's 319
-  channels where the option says 64.
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

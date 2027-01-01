@@ -71,8 +71,11 @@ pub const Options = struct {
     window_size: u32 = connection.default_window_size,
     /// Largest CHANNEL_DATA payload the client may send in one packet.
     max_packet_size: u32 = connection.default_max_packet_size,
-    /// Channels open at once; one more open is refused with
-    /// `resource_shortage` before the application sees it.
+    /// Channels at once, with the client's opens that the application has not
+    /// answered yet counted in; one more open is refused with
+    /// `resource_shortage` before the application sees it. Channels the
+    /// application opens itself (`openChannel`) take a place and are not
+    /// refused one.
     max_channels: u32 = 64,
     /// Opens, requests and channel state changes queued while the
     /// application is blocked in a call (and not yet taken by `next`).
@@ -593,6 +596,20 @@ pub const ServerConn = struct {
         return false;
     }
 
+    /// Opens of the client queued or given out and not answered: each can
+    /// still become a channel (`NewChannel.accept`), so each has its place
+    /// in `Options.max_channels`.
+    fn opensWaiting(self: *const ServerConn) usize {
+        var n: usize = 0;
+        if (self.current) |q| {
+            if (!self.answered and q.ev == .new_channel) n += 1;
+        }
+        for (self.queue.items[self.queue_head..]) |q| {
+            if (q.ev == .new_channel) n += 1;
+        }
+        return n;
+    }
+
     /// Queue `ev`, which points into `buf` (handed over, freed with it).
     fn enqueue(self: *ServerConn, ev: Event, buf: []u8) Error!void {
         errdefer self.gpa.free(buf);
@@ -650,7 +667,7 @@ pub const ServerConn = struct {
                 const window = try c.uint32();
                 const max_packet = try c.uint32();
                 if (max_packet == 0) return sendOpenFailure(self.t, sender, .connect_failed, "zero maximum packet size");
-                if (self.channels.items.len >= self.opts.max_channels)
+                if (self.channels.items.len + self.opensWaiting() >= self.opts.max_channels)
                     return sendOpenFailure(self.t, sender, .resource_shortage, "too many channels");
                 const buf = try self.gpa.dupe(u8, payload);
                 try self.enqueue(.{ .new_channel = .{
@@ -1285,6 +1302,43 @@ test "serverconn: channel and connection limits are enforced before the applicat
     try testing.expectEqual(@as(usize, 3), out.len);
     try expectMsg(a, out[1], &.{ ty(.SSH_MSG_CHANNEL_OPEN_FAILURE), .{ .u = 2 }, .{ .u = 4 }, .{ .s = "too many channels" }, .{ .s = "" } });
     try expectMsg(a, out[2], &.{ ty(.SSH_MSG_CHANNEL_OPEN_FAILURE), .{ .u = 3 }, .{ .u = 2 }, .{ .s = "zero maximum packet size" }, .{ .s = "" } });
+}
+
+test "serverconn: max_channels counts the opens that wait for the application's answer, queued or given out" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try openSession(a, 1, 100, 100),
+        try openSession(a, 2, 100, 100),
+        try openSession(a, 3, 100, 100),
+        try openSession(a, 4, 100, 100),
+        try openSession(a, 5, 100, 100),
+        try openSession(a, 6, 100, 100),
+    }, .{ .max_channels = 2 });
+    const c = &h.conn;
+    // Three arrive while nobody calls `next`: two wait, the third is refused.
+    for (0..3) |_| try c.pumpPacket();
+    // One given out and not answered still has its place: the fourth is refused.
+    const first = (try c.next()).new_channel;
+    try testing.expectEqual(@as(u32, 1), first.sender);
+    try c.pumpPacket();
+    // A rejected open gives its place back: the fifth waits, the sixth is refused.
+    try first.reject(.administratively_prohibited, "no");
+    try c.pumpPacket();
+    try c.pumpPacket();
+    // What the application was given is what it may have.
+    for ([_]u32{ 2, 5 }) |sender| {
+        const nc = (try c.next()).new_channel;
+        try testing.expectEqual(sender, nc.sender);
+        _ = try nc.accept();
+    }
+    try testing.expectEqual(@as(usize, 2), c.channels.items.len);
+    try testing.expectEqual(Event.disconnected, try c.next());
+    const out = try h.sent();
+    try testing.expectEqual(@as(usize, 6), out.len);
+    for ([_]usize{ 0, 1, 3 }, [_]u32{ 3, 4, 6 }) |i, sender|
+        try expectMsg(a, out[i], &.{ ty(.SSH_MSG_CHANNEL_OPEN_FAILURE), .{ .u = sender }, .{ .u = 4 }, .{ .s = "too many channels" }, .{ .s = "" } });
 }
 
 test "serverconn: channels the server opens, requests it sends, and the client's verdicts" {

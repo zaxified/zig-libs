@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **SECURITY:** two bounds on the channels of an authenticated client that did not hold (exposure
+  audit of 2026-12-31). (1) `serveConnection` frees a channel when it is closed both ways, also while the output of
+  another one waits for window. It did so only between two handlers: a client that kept one channel's window shut
+  and opened, filled and closed others left all of them in memory, up to `ServeConfig.max_input` (8 MiB) each,
+  without end, and `max_sessions` did not count them. (2) `serverconn.Options.max_channels` counts the client's opens
+  that the application has not answered yet: while the application was blocked in a call, up to
+  `max_pending_events` more were queued and could all be accepted (319 channels where the option says 64).
+  **Behavioural:** with 64 channels and opens waiting, the next open is refused with `resource_shortage` at once,
+  before the application sees it.
 - **2026-12-30** — Fix, **BREAKING (error sets):** a key put together by hand that cannot sign (an ed25519 pair made of two pairs' halves, a private scalar out of range, an rsa CRT exponent that does not belong) no longer stops the program with a panic. `HostKey.sign` and `signWithHash` return `error.InvalidPrivateKey` (their set is `HostKey.SignError`, wider than `Allocator.Error` by that one), and so does `certs.sign` (`certs.SignError`). In the client a `publickey` key that cannot sign is skipped like a key the agent refuses and the next one is tried; as the key of `hostbased` it is `error.InvalidAuthConfig`. In the server a host key that fails only at its signature ends the exchange with `error.UnsupportedAlgorithm`, as a key with mismatched stored halves does before it. A key loaded by `fromOpenSSH` always signs; `HostKey.check` tells before the first signature. A caller that switches on every error of these functions adds a case; `try` needs nothing. A key exchange that fails from its signature on wipes the shared secret of its result. No panic is left on the signing path (the arm for an rsa signature without randomness was dead: that signature draws none).
 - **2026-12-29** — Fix, **BEHAVIOURAL:** the per-method server key exchange functions (`curve25519KexServer`,
   `ecdhNistKexServer`, `dhGroupKexServer`, `dhGexKexServer`, `mlkem768x25519KexServer`, `mlkemNistKexServer`, and their

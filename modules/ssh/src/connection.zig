@@ -1495,6 +1495,9 @@ const Server = struct {
     /// `serveSession`: the one channel has been opened (and maybe finished).
     served_one: bool = false,
     disconnected: bool = false,
+    /// The channel whose handler ran and whose output is on its way
+    /// (`runPending`): `sweep` leaves it, whatever its state.
+    serving: ?*ServerChannel = null,
 
     fn init(t: *transport.Transport, gpa: std.mem.Allocator, config: ServeConfig, mode: @FieldType(Server, "mode")) ChannelError!Server {
         return .{ .t = t, .gpa = gpa, .config = config, .mode = mode, .scratch = try gpa.alloc(u8, scratch_len) };
@@ -1545,12 +1548,17 @@ const Server = struct {
         return null;
     }
 
-    /// Free channels closed both ways.
+    /// Free channels closed both ways. Called where a channel becomes so
+    /// (`dispatch`, which also runs while the output of another channel waits
+    /// for window: a client that keeps one channel's window shut and opens,
+    /// fills and closes others would leave every one of them here, `stdin`
+    /// included, until the connection ends), and once more when a handler's
+    /// channel is let go.
     fn sweep(srv: *Server) void {
         var i: usize = 0;
         while (i < srv.channels.items.len) {
             const sc = srv.channels.items[i];
-            if (sc.done()) {
+            if (sc.done() and sc != srv.serving) {
                 sc.deinit(srv.gpa);
                 srv.gpa.destroy(sc);
                 _ = srv.channels.orderedRemove(i);
@@ -1684,6 +1692,7 @@ const Server = struct {
                 const sc = try srv.find(&c);
                 sc.ch.got_close = true;
                 try sendCloseMsg(srv.t, &sc.ch);
+                srv.sweep();
             },
             .SSH_MSG_CHANNEL_REQUEST => {
                 const sc = try srv.find(&c);
@@ -1795,6 +1804,8 @@ const Server = struct {
         const p = sc.pending.?;
         sc.pending = null;
         defer srv.gpa.free(p.command);
+        srv.serving = sc;
+        defer srv.serving = null;
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(srv.gpa);
@@ -4586,6 +4597,90 @@ test "server channels: a client that closes while our output waits on a shut win
     var sink_buf: [4096]u8 = undefined;
     var sink: std.Io.Writer = .fixed(&sink_buf);
     try serveWith(.{ .exec = fuzz_label.handler(), .stdin_mode = .ignore }, &.{ open, exec_req, close }, &sink);
+}
+
+/// An allocator that knows the most that was held of it at once.
+const Held = struct {
+    child: std.mem.Allocator = std.testing.allocator,
+    now: usize = 0,
+    most: usize = 0,
+
+    fn allocator(h: *Held) std.mem.Allocator {
+        return .{ .ptr = h, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn change(h: *Held, from: usize, to: usize) void {
+        h.now = h.now - from + to;
+        h.most = @max(h.most, h.now);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        const p = h.child.rawAlloc(len, alignment, ra) orelse return null;
+        h.change(0, len);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        if (!h.child.rawResize(memory, alignment, new_len, ra)) return false;
+        h.change(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        const p = h.child.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        h.change(memory.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        h.child.rawFree(memory, alignment, ra);
+        h.change(memory.len, 0);
+    }
+};
+
+test "serveConnection: channels the client fills and closes while another one's output waits for window are freed at once" {
+    const t = std.testing;
+    const filled: [2048]u8 = @splat('d');
+    var most: [2]usize = undefined;
+    const closed = [_]u8{ 20, 200 };
+    for (&most, closed) |*m, cycles| {
+        var wire: std.Io.Writer.Allocating = .init(t.allocator);
+        defer wire.deinit();
+        var cipher: transport.CipherState = .plaintext;
+        var b: [4096]u8 = undefined;
+        const w = &wire.writer;
+        // Channel 0 has no window, so the output of its handler waits.
+        try transport.writePacket(w, &cipher, .os, try channelOpenPayload(&b, 0, 0, 1 << 15));
+        try transport.writePacket(w, &cipher, .os, SessionCorpus.execPayload(&b, 0, "id"));
+        try transport.writePacket(w, &cipher, .os, SessionCorpus.onePayload(&b, .SSH_MSG_CHANNEL_EOF, 0));
+        for (1..@as(usize, cycles) + 1) |id| {
+            try transport.writePacket(w, &cipher, .os, openMsg(&b, @intCast(id)));
+            try transport.writePacket(w, &cipher, .os, try dataMsg(&b, @intCast(id), &filled));
+            try transport.writePacket(w, &cipher, .os, SessionCorpus.onePayload(&b, .SSH_MSG_CHANNEL_CLOSE, @intCast(id)));
+        }
+        // Closed while it is served: its memory outlives the wait.
+        try transport.writePacket(w, &cipher, .os, SessionCorpus.onePayload(&b, .SSH_MSG_CHANNEL_CLOSE, 0));
+
+        var sink: std.Io.Writer.Allocating = .init(t.allocator);
+        defer sink.deinit();
+        var r: std.Io.Reader = .fixed(wire.written());
+        var tr = transport.Transport.init(&r, &sink.writer);
+        var held: Held = .{};
+        try serveConnection(&tr, held.allocator(), .{ .exec = fuzz_label.handler(), .max_sessions = 2 });
+        try t.expectEqual(@as(usize, 0), held.now);
+        m.* = held.most;
+        // Every one of them was taken, and answered with our CLOSE.
+        const confirmed = try countPackets(sink.written(), @backingInt(messages.MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION), null, t.allocator);
+        try t.expectEqual(@as(usize, cycles) + 1, confirmed);
+        const closes = try countPackets(sink.written(), @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), null, t.allocator);
+        try t.expectEqual(@as(usize, cycles) + 1, closes);
+    }
+    // Ten times the channels, and not an octet more held at once.
+    try t.expectEqual(most[0], most[1]);
 }
 
 test "envAccepted: an empty pattern is an exact name, never a prefix; `*` alone matches every name" {
