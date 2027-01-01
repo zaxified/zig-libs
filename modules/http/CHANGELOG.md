@@ -5,6 +5,40 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **TESTS:** `http2: a proxied upload that is answered while a write of it stands still leaves the
+  shared connection to the others` hung the test binary in a tenth of its runs on a busy machine (32 copies side by
+  side on two processors; found by running the whole suite as six copies there). The test's backend
+  (`shared_upload_test.zig`) is a task that the test ends by canceling it, and its loop took every error of a
+  connection for the connection's: a cancelation, which is delivered once, that came while a connection was served
+  was lost, and the loop went back into an `accept` nothing ends (the core dump: the test in `Future.cancel`, the
+  task in `accept4`). On a quiet machine the backend has seen its client close before the cancel comes. The loop now
+  ends on a flag the test sets before it cancels, as `early_answer_test.zig` does. 384 runs under the same load since,
+  none hung. Nothing of the module's code was involved.
+- **2027-01-01** — **TESTS:** `turns: a full socket holds neither a canceled call nor the end of a session` failed in a
+  tenth to a third of its runs on a busy machine (32 copies side by side on two processors, in Debug and ReleaseSafe
+  alike): a session was left alive after the canceled call. The client was right and the test's `fillSocket` was not:
+  it took a socket for full after 50 refused writes in a row, while the server's window was still open (40960 octets
+  in each of the 10 failing runs it was read in) and only smaller than the one segment the writes had piled up into
+  (45056). The kernel's timer for a
+  peer that takes nothing sent a window's worth 200 ms later, and the canceled call's RST_STREAM found room. Now a
+  socket is full once its peer has announced a window of 0 and nothing sent is unacknowledged (`staysFull`, from
+  `TCP_INFO`; the test is skipped on a kernel before 5.4, which does not say). 1,280 runs under the same load since,
+  none failed. The same helper fills the socket in `h2_slow_peer_test.zig` and in three tests of `Client.zig`.
+- **2027-01-01** — **TESTS:** two faults of tests that were seen once. (1) The leak of `proxy h2: a request body of
+  undeclared length is bounded as a whole by h2_max_body_bytes` (2026-12-30, the decoded fields of one HEADERS block)
+  was the test's own HTTP/2 backend, not the proxy: when the request's HEADERS and the proxy's RST_STREAM came in one
+  read, the backend's answer to the stream failed and the events it had not looked at yet were dropped unfreed. The
+  backend frees them since later that day (`RawH2Server.serve`). Shown on 2027-01-01 with the old lines behind a
+  switch: 3 of the first 32 runs leaked with the recorded stack; without them none of 18,400 runs did (Debug and
+  ReleaseSafe, up to 48 copies side by side on two processors). No change of the module's code was needed. (2) The
+  hang of `go oracle max_conns` (2026-12-28) was not reproduced (960 runs, 16 copies side by side on two
+  processors). It was not a request waiting in the client: each ends with `total_timeout_ms`, and a wake-up of the
+  pool's that is not sent, or a peer that stops accepting, shows as failed requests (both tried behind a switch).
+  What has no clock is the test's own joins of the peer's threads. The test now watches each case (`MaxConnsWatch`)
+  and ends one that stands for 60 s with a report (the stage, requests ended, the pool's waiters, slots and idle
+  connections, the peer's accepts, its connection threads ended, whether its acceptor still accepts) and a core
+  dump. Checked with two faults behind a switch: an acceptor that is never ended and a connection thread that does
+  not end are reported, and told apart. A passing run prints nothing.
 - **2027-01-01** — **ADDED** (`Server`): the limits of one route's body over HTTP/1.1. `Options.body_limits` and
   `StreamOptions.body_limits` take the function HTTP/2 and HTTP/3 already have (`BodyLimitsFn`, answering
   `BodyLimits{ timeout, rate, max_bytes }`); `Options.body_limits` is asked over HTTP/2 too where `h2_body_limits` is

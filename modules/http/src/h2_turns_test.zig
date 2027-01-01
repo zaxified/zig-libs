@@ -1187,17 +1187,57 @@ pub fn fillSocket(io: std.Io, client: std.Io.net.Stream) !void {
         return error.TestUnexpectedResult;
     const junk: [4096]u8 = @splat(0);
     var still: usize = 0;
+    var refused: usize = 0;
     while (still < 50) {
         const rc = linux.sendto(client.socket.handle, &junk, junk.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
         switch (linux.errno(rc)) {
             .SUCCESS => still = 0,
             .AGAIN => {
-                still += 1;
+                // Full for now: the last segment queued takes no more. That
+                // is not yet full for good (`staysFull`).
+                still = if (try staysFull(client.socket.handle)) still + 1 else 0;
+                refused += 1;
+                if (refused == patience_ms) return error.TestTimedOut;
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
             else => return error.TestUnexpectedResult,
         }
     }
+}
+
+/// Whether a socket that refused a write refuses the next ones too, as long as
+/// its peer does not read: the peer's window is shut and nothing that left is
+/// still to be acknowledged.
+///
+/// A refusal alone does not say it, however many in a row (50 over 50 ms were
+/// taken for it until 2027-01-01, and a third of the runs of 32 side by side on
+/// two processors then found room). On a busy machine the writes here pile up
+/// into one segment while the peer's end is behind; the kernel sends a segment
+/// only whole, so one larger than the window the peer has left waits, with that
+/// window open. About 200 ms later the kernel's timer for a peer that takes
+/// nothing cuts off as much as the window holds and sends it, and what stays
+/// queued has room again (seen: 45056 octets queued and none sent when the
+/// writes were refused, 4096 and a canceled call's 13 left 160 ms later).
+fn staysFull(fd: std.posix.fd_t) !bool {
+    const linux = std.os.linux;
+    var queued: c_int = 0;
+    var not_sent: c_int = 0;
+    if (linux.errno(linux.ioctl(fd, linux.SIOCOUTQ, @intFromPtr(&queued))) != .SUCCESS) return error.TestUnexpectedResult;
+    if (linux.errno(linux.ioctl(fd, linux.SIOCOUTQNSD, @intFromPtr(&not_sent))) != .SUCCESS) return error.TestUnexpectedResult;
+    if (queued != not_sent) return false;
+    return try peerWindow(fd) == 0;
+}
+
+/// The window a socket's peer last announced, in octets (`tcpi_snd_wnd` of
+/// the kernel's `struct tcp_info`, Linux 5.4 and later; std has no such type).
+fn peerWindow(fd: std.posix.fd_t) !u32 {
+    const linux = std.os.linux;
+    const at = 228; // 8 octets of flags, 24 u32, 4 u64, 6 u32, 4 u64, 2 u32, 2 u64, 3 u32
+    var info: [at + 4]u8 align(8) = undefined;
+    var len: linux.socklen_t = info.len;
+    if (linux.errno(linux.getsockopt(fd, linux.IPPROTO.TCP, linux.TCP.INFO, &info, &len)) != .SUCCESS) return error.TestUnexpectedResult;
+    if (len != info.len) return error.SkipZigTest; // a kernel that does not say
+    return std.mem.readInt(u32, info[at..][0..4], @import("builtin").cpu.arch.endian());
 }
 
 const Calls = struct {

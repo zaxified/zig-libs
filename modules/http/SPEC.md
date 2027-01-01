@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3186/3565, 379 eq) · src 8e9fc59b81ce536a
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3186/3565, 379 eq) · src bd66464f7b4bd249
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -1092,6 +1092,19 @@ under *Anchoring*.
   that line removed the four HTTP/2 early connections fail and the eleven others pass (run by hand, 2027-01-01),
   and the test lane stays green (the recording has no ALPN). With the listener's probe made to answer false, every
   early connection fails.
+- **Source re-pin 2027-01-01, second (no run, `162328a1ead627a0` → `bd66464f7b4bd249`):** tests only. The backend of
+  `shared_upload_test.zig`, a task the test ends by canceling it, leaves its loop on a flag set before the cancel: a
+  cancelation that came while a connection was served was taken for the connection's error, and the loop then stood
+  in `accept` for good (`http2: a proxied upload that is answered while a write of it stands still leaves the shared
+  connection to the others` hung in a tenth of 32 runs side by side on two processors; 384 such runs since, none).
+  After both re-pins the whole suite ran as six copies side by side on two processors twice, 12 runs, all green.
+- **Source re-pin 2027-01-01 (no run, `8e9fc59b81ce536a` → `162328a1ead627a0`):** tests only. `fillSocket` of
+  `h2_turns_test.zig` takes a socket for full once its peer has announced a window of 0 and nothing sent is
+  unacknowledged (`staysFull`, `peerWindow`): 50 refused writes in a row were not it on a busy machine, where the
+  window was open and only smaller than the segment queued, and `turns: a full socket holds neither a canceled call
+  nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
+  since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
+  and the peer counts its connection threads that ended and says how its acceptor ended.
 - **Delta mutation 2027-01-01 of the body limits of one route over HTTP/1.1 and of the refusal at the head** (the
   production lines of that change in `mux.zig` and `Server.zig`: `RequestPreview` for an HTTP/1.1 head, `too_long` in
   `admit`, `takeEnd`, `takeBody`, `finishJob` and `serveJob`, the two options handed on in `connMain`, `BodyClock`,
@@ -1669,11 +1682,16 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   there (`checkOriginPath`, `normalizePathInto` on `:path` before the hooks are asked). Size: S.
 - **A CONNECT's `head.content_length` is not held to the octets received** (2026-12-29, a review): a handler that passes it
   on to an HTTP/1.1 upstream must not trust it. To document. Size: S.
-- **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side); not in 180 runs since, cause unknown.
-- **Test `proxy h2: a request body of undeclared length is bounded as a whole by h2_max_body_bytes` leaked once** (2026-12-30,
-  beside two other test lanes): the decoded fields of a HEADERS block (`h2.Connection.recv` → `hpack.decodeBlock`), 2
-  allocations, in one run of three that day. Which side kept the event, the proxy's client session or the test's
-  backend, was not traced; the test passes otherwise. Size: S.
+- **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side), cause unknown: not in 180 runs
+  then, nor in 960 on 2027-01-01 (sixteen copies side by side on two processors). It was not a request that waited
+  in the client: each ends with `total_timeout_ms` (30 s), and a wake-up of the pool's that is not sent, or a peer
+  that stops accepting, shows as failed requests (both tried behind a switch). The client's wait for a slot was read
+  as well, without a finding. What has no clock is the test's own: it joins the peer's connection threads, which
+  read until the client closes its end, and the acceptor, which ends only by a dial of the test's. Since 2027-01-01
+  a case that stands for 60 s ends the test binary with a report (`MaxConnsWatch`: the stage, requests ended, the
+  pool's waiters, slots and idle connections, the peer's accepts, its connection threads ended, whether its acceptor
+  still accepts) and a core dump with every thread's stack. To do at the next report: the thread it names; a
+  connection thread that reads on would mean the client left a socket open. Size: S.
 - **HTTP/2: octets that came before a reset or the loss of the connection and were not read yet are dropped** (`mux`, `StreamBody`); HTTP/1.1
   delivers them. A WebSocket client that sends its Close and cuts the connection at once can so read as `ReadFailed` in place of
   `Closed`. LOW, older than the WebSocket work; seen once, 2026-12-25, and which side lost the octets was not traced.
