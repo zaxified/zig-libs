@@ -24,6 +24,7 @@ const tlsserver = @import("tlsserver");
 const serve = @import("serve.zig");
 const datagram = @import("datagram.zig");
 const server = @import("server.zig");
+const host_share = @import("host_share.zig");
 const Carrier = @import("carrier.zig").Carrier;
 const code = @import("error_code.zig");
 
@@ -47,6 +48,15 @@ const Peer = struct {
     tls: tlsserver.Config = undefined,
     /// `Admission.proved` waits for the proof of its address. The worker's.
     unproved: bool = false,
+    /// The shares of its host wait for the proof of its address (`App.place`). The worker's.
+    unplaced: bool = false,
+    /// Counted in `App.hosts` under this name. The worker's.
+    host: ?u64 = null,
+    /// Where its handlers count in `App.shares`: for all whose address is not proved yet together, then for its host.
+    /// The worker writes it, once; read with the gate held, on any thread.
+    home: std.atomic.Value(u32) = .init(host_share.Handlers.nowhere),
+    /// Handlers of its that are counted with the unproved. With the gate held.
+    early: u32 = 0,
     /// For handlers. Not there before the end of the handshake, and from then on it stays: one that began
     /// with early data may look while the worker brings it.
     facts: std.atomic.Value(?*const Facts) = .init(null),
@@ -164,6 +174,40 @@ const Peer = struct {
         const p: *Peer = @ptrCast(@alignCast(ctx.?));
         if (p.orphan.load(.acquire)) p.app.look() else p.link.wake();
     }
+
+    /// `Dispatcher.spawn` where hosts have a share of the pool: with the gate held, on the worker's thread or on that of
+    /// a handler that returns. A host that has its share is told what a full pool is told.
+    fn spawn(ctx: ?*anyopaque, task: http.mux.Task) bool {
+        const p: *Peer = @ptrCast(@alignCast(ctx.?));
+        const a = p.app;
+        const shares = a.shares.?;
+        const where = p.home.load(.acquire);
+        if (!shares.begin(where)) {
+            _ = a.rejected_address.fetchAdd(1, .monotonic);
+            if (a.http.rejected) |n| _ = n.fetchAdd(1, .monotonic);
+            return false;
+        }
+        // Before it is handed over: the handler ends behind the gate, so it finds this.
+        if (where == host_share.Handlers.nowhere) p.early += 1;
+        const d = &a.dispatcher.?;
+        if (d.spawn(d.ctx, task)) return true;
+        if (where == host_share.Handlers.nowhere) p.early -= 1;
+        shares.end(where);
+        return false;
+    }
+
+    /// `Dispatcher.finished` of the same: with the gate held. Which of its handlers ends is not told and does not
+    /// matter: as many end with the unproved as began there.
+    fn finished(ctx: ?*anyopaque) void {
+        const p: *Peer = @ptrCast(@alignCast(ctx.?));
+        const a = p.app;
+        if (p.early != 0) {
+            p.early -= 1;
+            a.shares.?.end(host_share.Handlers.nowhere);
+        } else a.shares.?.end(p.home.load(.acquire));
+        const d = &a.dispatcher.?;
+        if (d.finished) |f| f(d.ctx);
+    }
 };
 
 const App = struct {
@@ -174,6 +218,15 @@ const App = struct {
     /// That of `http`, or what `attach` brought.
     dispatcher: ?http.mux.Dispatcher,
     admission: ?serve.Admission,
+    /// `Connections.per_address`: the connections of each host here. The worker's.
+    hosts: host_share.Connections,
+    /// `Handlers.per_address`: what each host has of the server's pool, for all workers. Null: no pool, or no share.
+    shares: ?*host_share.Handlers,
+    /// How hosts are named in both.
+    names: *const [host_share.key_length]u8,
+    /// Clients and connections turned away for `hosts`, by the worker; requests rejected for `shares`, on any thread.
+    refused_address: std.atomic.Value(u64) = .init(0),
+    rejected_address: std.atomic.Value(u64) = .init(0),
     random: std.Random.DefaultCsprng,
     /// What every connection has of the engine, with the certificate of `Options.tls`.
     tls: tlsserver.Config,
@@ -228,10 +281,17 @@ const App = struct {
     pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
         var how: serve.Admission.Accept = .{};
         var tell = false;
+        // Not `.new_token`: whoever saw that token can send it for a day, with the address on the packet that it is for.
+        // Its first use (`.fresh_token`, with `Options.remembered_tokens`) nobody can have copied.
+        const proved = in.validated.proved();
+        const host = if (proved) host_share.hostOf(a.names, &in.remote) else undefined;
+        // Before anybody is asked: for a host at its bound there is nothing to decide.
+        if (proved and a.hosts.most != 0 and a.hosts.of(host) >= a.hosts.most) {
+            _ = a.refused_address.fetchAdd(1, .monotonic);
+            return .refuse;
+        }
         if (a.admission) |x| {
-            // Not `.new_token`: whoever saw that token can send it for a day, with the address on the packet that it is for.
-            // Its first use (`.fresh_token`, with `Options.remembered_tokens`) nobody can have copied.
-            const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated.proved() };
+            const client: serve.Admission.Client = .{ .address = in.remote, .proved = proved };
             switch (x.admit(x.ctx, a.index, &client)) {
                 .accept => |y| {
                     how = y;
@@ -249,8 +309,32 @@ const App = struct {
         };
         if (a.counts) _ = a.shared.octets.fetchAdd(@sizeOf(Peer), .monotonic);
         p.* = .{ .app = a, .token = .init(how.token), .unproved = tell };
+        if (!proved) {
+            p.unplaced = a.hosts.most != 0 or a.shares != null;
+        } else if (!a.place(p, host)) {
+            // No memory to count it: the bound was looked at above.
+            a.discard(p);
+            return .refuse;
+        }
         if (how.tls) |own| p.tls = a.configure(own);
         return .{ .accept = .{ .tls = if (how.tls != null) &p.tls else &a.tls, .arg = p } };
+    }
+
+    /// The client of `p` has proved its address, which is of `host`: from here on it is one of that host's, in
+    /// `hosts` and in `shares`. False: the host has its connections at this worker, or there is no memory to count
+    /// one more host, and `p` is not to stay.
+    fn place(a: *App, p: *Peer, host: u64) bool {
+        p.unplaced = false;
+        if (a.hosts.most != 0) switch (a.hosts.enter(a.gpa, host)) {
+            .in => p.host = host,
+            .full => {
+                _ = a.refused_address.fetchAdd(1, .monotonic);
+                return false;
+            },
+            .no_memory => return false,
+        };
+        p.home.store(host_share.Handlers.placeOf(host), .release);
+        return true;
     }
 
     /// `own` with what is the engine's in it.
@@ -280,6 +364,13 @@ const App = struct {
         o.dispatcher = a.dispatcher;
         o.wake = Peer.wake;
         o.wake_ctx = p;
+        if (a.shares) |x| if (o.dispatcher) |*d| {
+            d.ctx = p;
+            d.spawn = Peer.spawn;
+            d.finished = Peer.finished;
+            // A connection alone waits at its host's share, as at its own: only several of a host are rejected there.
+            d.max_concurrent_handlers = @min(d.max_concurrent_handlers, x.most);
+        };
         if (a.counts) {
             a.onOwner();
             p.held = .{ .child = a.gpa, .all = &a.shared.octets, .unsettled = &a.unsettled, .owner = a.owner.?, .soon = .{ .all = &a.shared.soon } };
@@ -309,9 +400,15 @@ const App = struct {
     pub fn drive(a: *App, conn: *Conn, c: *Connection, now: quic.Instant) quicio.Turn {
         const h3 = &conn.*.h3;
         defer a.settle();
-        if (conn.*.unproved and !c.isOver()) if (c.provedAddress()) |address| {
-            conn.*.unproved = false;
-            if (!a.tellProved(conn.*, address)) h3.close(&conn.*.carrier, code.excessive_load);
+        if ((conn.*.unproved or conn.*.unplaced) and !c.isOver()) if (c.provedAddress()) |address| {
+            const p = conn.*;
+            // The server's own bound first: who is over it is not the gate's to count.
+            var stays = !p.unplaced or a.place(p, host_share.hostOf(a.names, &address));
+            if (p.unproved) {
+                p.unproved = false;
+                stays = stays and a.tellProved(p, address);
+            }
+            if (!stays) h3.close(&p.carrier, code.excessive_load);
         };
         const turn = h3.drive(&conn.*.carrier, now);
         // What a handler still has after `.done` is no longer the connection's to give back.
@@ -372,6 +469,7 @@ const App = struct {
             a.gpa.free(f.bytes());
         }
         const token = p.token.raw;
+        if (p.host) |host| a.hosts.leave(host);
         a.gpa.destroy(p);
         if (a.counts) _ = a.shared.octets.fetchSub(size, .monotonic);
         a.giveBack(token);
@@ -528,6 +626,9 @@ pub const Engine = struct {
                 .http = setup.http,
                 .dispatcher = setup.http.dispatcher,
                 .admission = o.admission,
+                .hosts = .{ .most = n.per_address orelse @max(1, n.max / 4) },
+                .shares = setup.shares,
+                .names = setup.host_names,
                 .counts = n.max_memory != 0,
                 .random = .init(seed),
                 .tls = tls,
@@ -580,6 +681,9 @@ pub const Engine = struct {
             // And every octet that was counted for a connection is counted back, on whatever thread: together, because
             // a handler that outlived its worker on the worker's thread has nobody who settles for it.
             std.debug.assert(a.shared.octets.load(.monotonic) +% a.unsettled == 0);
+            // Every connection that was counted for a host has left it.
+            std.debug.assert(a.hosts.hosts.count() == 0);
+            a.hosts.deinit(e.gpa);
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
         }
         e.gpa.free(e.apps);
@@ -705,11 +809,13 @@ pub const Engine = struct {
         ended catch return error.NetworkFailed;
     }
 
-    pub const Counts = struct { open: u64, opened: u64, transport: serve.Traffic };
+    pub const Counts = struct { open: u64, opened: u64, refused_address: u64 = 0, rejected_address: u64 = 0, transport: serve.Traffic };
 
     pub fn counts(e: *const Engine) Counts {
         var c: Counts = .{ .open = 0, .opened = 0, .transport = .{} };
         for (e.apps, 0..) |*a, i| {
+            c.refused_address += a.refused_address.load(.monotonic);
+            c.rejected_address += a.rejected_address.load(.monotonic);
             const w = e.group.stats(i);
             const t = &c.transport;
             t.sent += w.packets_sent;
@@ -899,6 +1005,8 @@ test "a client there is no memory for is refused, and `Admission.gone` has its t
     a.gpa = std.testing.failing_allocator;
     a.index = 7;
     a.counts = false;
+    a.hosts = .{ .most = 0 };
+    a.shares = null;
     a.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
     var in: quic.endpoint.Incoming = undefined;
     in.remote = .{ .ip4 = .loopback(443) };
@@ -922,4 +1030,193 @@ test "a configuration of a connection has early data only with tickets of its ow
     try std.testing.expectEqual(null, a.configure(&own).early_data);
     own.tickets = &tickets;
     try std.testing.expectEqual(@as(@TypeOf(own.early_data), &early), a.configure(&own).early_data);
+}
+
+test "a proved client whose host has its connections is refused before anybody is asked; one that is let in counts until it is gone; one that proved nothing waits for its place; and without memory to count a host nobody of it is let in" {
+    const t = std.testing;
+    const Door = struct {
+        asked: u32 = 0,
+        back: u32 = 0,
+
+        fn admit(ctx: ?*anyopaque, _: usize, _: *const serve.Admission.Client) serve.Admission.Verdict {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            d.asked += 1;
+            return .{ .accept = .{ .token = d } };
+        }
+
+        fn gone(ctx: ?*anyopaque, _: usize, token: ?*anyopaque) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(token == @as(?*anyopaque, d));
+            d.back += 1;
+        }
+    };
+    var door: Door = .{};
+    const names: [host_share.key_length]u8 = @splat(3);
+    var shares: host_share.Handlers = .{ .most = 1 };
+    var a: App = undefined;
+    a.gpa = t.allocator;
+    a.index = 0;
+    a.counts = false;
+    a.names = &names;
+    a.shares = null;
+    a.hosts = .{ .most = 1 };
+    defer a.hosts.deinit(t.allocator);
+    a.refused_address = .init(0);
+    a.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
+    var in: quic.endpoint.Incoming = undefined;
+    in.remote = .{ .ip4 = .loopback(443) };
+    in.validated = .retry;
+    const host = host_share.hostOf(&names, &in.remote);
+
+    const first = a.incoming(&in);
+    try t.expect(first == .accept);
+    const p: *Peer = @ptrCast(@alignCast(first.accept.arg.?));
+    try t.expectEqual(@as(?u64, host), p.host);
+    try t.expect(!p.unplaced);
+    try t.expectEqual(host_share.Handlers.placeOf(host), p.home.load(.monotonic));
+    try t.expectEqual(@as(u32, 1), a.hosts.of(host));
+
+    // The host is full, at whatever port: refused, and the door does not hear of it.
+    in.remote = .{ .ip4 = .loopback(444) };
+    try t.expect(a.incoming(&in) == .refuse);
+    try t.expectEqual(@as(u32, 1), door.asked);
+    try t.expectEqual(@as(u64, 1), a.refused_address.load(.monotonic));
+
+    // Who proved nothing is not counted, and waits for the proof wherever a host has a share of something.
+    in.validated = .new_token;
+    for ([_]struct { most: u32, shares: ?*host_share.Handlers, waits: bool }{
+        .{ .most = 1, .shares = null, .waits = true },
+        .{ .most = 0, .shares = &shares, .waits = true },
+        .{ .most = 0, .shares = null, .waits = false },
+    }) |case| {
+        a.hosts.most = case.most;
+        a.shares = case.shares;
+        const unproved = a.incoming(&in);
+        try t.expect(unproved == .accept);
+        const q: *Peer = @ptrCast(@alignCast(unproved.accept.arg.?));
+        try t.expectEqual(case.waits, q.unplaced);
+        try t.expectEqual(@as(?u64, null), q.host);
+        try t.expectEqual(host_share.Handlers.nowhere, q.home.load(.monotonic));
+        a.unopened(q);
+    }
+    a.hosts.most = 1;
+    a.shares = null;
+    try t.expectEqual(@as(u32, 1), a.hosts.of(host));
+    try t.expectEqual(@as(u32, 4), door.asked);
+    try t.expectEqual(@as(u32, 3), door.back);
+
+    // Its place comes back with it.
+    a.unopened(p);
+    try t.expectEqual(@as(u32, 0), a.hosts.of(host));
+    try t.expectEqual(@as(u32, 4), door.back);
+
+    // Memory for the client and none for the table, which is empty and has to grow.
+    a.hosts.deinit(t.allocator);
+    a.hosts = .{ .most = 1 };
+    var some = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    a.gpa = some.allocator();
+    in.validated = .fresh_token;
+    try t.expect(a.incoming(&in) == .refuse);
+    try t.expectEqual(@as(u32, 5), door.asked);
+    try t.expectEqual(@as(u32, 5), door.back);
+    try t.expectEqual(@as(u32, 0), a.hosts.of(host));
+    // Not the host's doing.
+    try t.expectEqual(@as(u64, 1), a.refused_address.load(.monotonic));
+}
+
+test "the handlers of a connection count with the unproved until its address is proved and for its host from then on; each end takes one from where one began; a refusal of the pool leaves nothing counted" {
+    const t = std.testing;
+    const Inner = struct {
+        taken: u32 = 0,
+        over: u32 = 0,
+        full: bool = false,
+
+        fn spawn(ctx: ?*anyopaque, _: http.mux.Task) bool {
+            const x: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (x.full) return false;
+            x.taken += 1;
+            return true;
+        }
+
+        fn finished(ctx: ?*anyopaque) void {
+            const x: *@This() = @ptrCast(@alignCast(ctx.?));
+            x.over += 1;
+        }
+    };
+    const nowhere = host_share.Handlers.nowhere;
+    var inner: Inner = .{};
+    var shares: host_share.Handlers = .{ .most = 2 };
+    var rejected: std.atomic.Value(u64) = .init(0);
+    var options: server.Options = undefined;
+    options.rejected = &rejected;
+    const names: [host_share.key_length]u8 = @splat(3);
+    var a: App = undefined;
+    a.gpa = t.allocator;
+    a.http = &options;
+    a.names = &names;
+    a.shares = &shares;
+    a.hosts = .{ .most = 0 };
+    a.rejected_address = .init(0);
+    a.dispatcher = .{ .ctx = &inner, .spawn = Inner.spawn, .finished = Inner.finished };
+    const task: http.mux.Task = undefined;
+    var p: Peer = .{ .app = &a };
+
+    // Early data: its address is anybody's.
+    try t.expect(Peer.spawn(&p, task));
+    try t.expectEqual(@as(u32, 1), shares.of(nowhere));
+    try t.expectEqual(@as(u32, 1), p.early);
+
+    const host: u64 = 5 | 9 << 32;
+    const at = host_share.Handlers.placeOf(host);
+    try t.expect(a.place(&p, host));
+    // Nobody counts connections here.
+    try t.expectEqual(@as(?u64, null), p.host);
+    try t.expectEqual(at, p.home.load(.monotonic));
+
+    // Two of the host now, beside the early one, and no third.
+    try t.expect(Peer.spawn(&p, task));
+    try t.expect(Peer.spawn(&p, task));
+    try t.expect(!Peer.spawn(&p, task));
+    try t.expectEqual(@as(u32, 2), shares.of(at));
+    try t.expectEqual(@as(u32, 1), shares.of(nowhere));
+    try t.expectEqual(@as(u32, 1), p.early);
+    try t.expectEqual(@as(u32, 3), inner.taken);
+    try t.expectEqual(@as(u64, 1), a.rejected_address.load(.monotonic));
+    try t.expectEqual(@as(u64, 1), rejected.load(.monotonic));
+
+    // The first end is the early one's, whichever handler it is.
+    Peer.finished(&p);
+    try t.expectEqual(@as(u32, 0), shares.of(nowhere));
+    try t.expectEqual(@as(u32, 2), shares.of(at));
+    try t.expectEqual(@as(u32, 0), p.early);
+    Peer.finished(&p);
+    try t.expectEqual(@as(u32, 1), shares.of(at));
+    try t.expectEqual(@as(u32, 2), inner.over);
+
+    // The pool is full: it says so and counts that itself.
+    inner.full = true;
+    var q: Peer = .{ .app = &a };
+    try t.expect(!Peer.spawn(&p, task));
+    try t.expect(!Peer.spawn(&q, task));
+    try t.expectEqual(@as(u32, 1), shares.of(at));
+    try t.expectEqual(@as(u32, 0), shares.of(nowhere));
+    try t.expectEqual(@as(u32, 0), q.early);
+    try t.expectEqual(@as(u64, 1), a.rejected_address.load(.monotonic));
+    try t.expectEqual(@as(u64, 1), rejected.load(.monotonic));
+    inner.full = false;
+
+    // All the unproved have one share together.
+    var r: Peer = .{ .app = &a };
+    try t.expect(Peer.spawn(&q, task));
+    try t.expect(Peer.spawn(&r, task));
+    try t.expect(!Peer.spawn(&q, task));
+    try t.expectEqual(@as(u64, 2), a.rejected_address.load(.monotonic));
+    try t.expectEqual(@as(u64, 2), rejected.load(.monotonic));
+    Peer.finished(&q);
+    Peer.finished(&r);
+    Peer.finished(&p);
+    try t.expectEqual(@as(u32, 0), shares.of(nowhere));
+    try t.expectEqual(@as(u32, 0), shares.of(at));
+    try t.expectEqual(@as(u32, 5), inner.over);
+    try t.expectEqual(@as(u32, 5), inner.taken);
 }

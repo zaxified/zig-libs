@@ -765,7 +765,8 @@ test "a connection has no more handlers than it may, and its other requests wait
 test "what the pool has no room for is rejected, and may be sent again" {
     const narrow = struct {
         fn f(o: *serve.Options) void {
-            o.handlers = .{ .threads = 1, .queued = 1 };
+            // The pool's own room, not the host's share of it.
+            o.handlers = .{ .threads = 1, .queued = 1, .per_address = 0 };
         }
     };
     var r: Rig = undefined;

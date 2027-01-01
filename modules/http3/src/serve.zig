@@ -12,6 +12,7 @@ const tlsserver = @import("tlsserver");
 const tlsresume = @import("tlsresume");
 const workerpool = @import("workerpool");
 const server = @import("server.zig");
+const host_share = @import("host_share.zig");
 const UserEngine = @import("user_engine.zig").Engine;
 
 const mux = http.mux;
@@ -102,12 +103,35 @@ pub const Options = struct {
         queued: u32 = 1024,
         /// Handlers of one connection at once; its other requests wait in the connection.
         per_connection: u32 = 8,
+        /// Handlers of one client address at once (an IPv4 address or an IPv6 /64, at any port), those that wait for a thread
+        /// among them, whatever worker its connections are at. Null: all `threads` but a quarter of them (24 of 32; one of
+        /// one), so that a host alone never holds the pool and the others have that quarter whatever it does. One more
+        /// is rejected with H3_REQUEST_REJECTED, and its client may send it again; a connection alone never comes to
+        /// that, because it has no more than this at once, whatever `per_connection` says. 0: no share, and four
+        /// connections of one host can hold a pool of 32 (with answers their client does not take, as long as
+        /// `http.write_rate` is 0).
+        ///
+        /// Counted for addresses that are proved (`Admission.Client.proved`, or the end of the handshake). Handlers of
+        /// early data begin before that, and those of all such clients together have one share of this size. For a server
+        /// behind a proxy of its own every client is one host: set 0 there.
+        per_address: ?u32 = null,
     };
 
     pub const Connections = struct {
         /// Of each worker. A new client then gets no answer (`stats().transport.no_room`); one that brings a
         /// token is refused. With `max_memory` there may be room for fewer: see there.
         max: u32 = 10_000,
+        /// Of each worker, for one client address (an IPv4 address or an IPv6 /64, at any port). Null: a quarter of `max`.
+        /// A client that proved its address with its first packet (`Admission.Client.proved`) and finds its host at the
+        /// bound is refused; one that proves it by its handshake is closed then with H3_EXCESSIVE_LOAD, before a request
+        /// of it is taken, and meanwhile it is one of the handshakes under way, of which `quic` gives a host its share.
+        /// `stats().refused_address` counts both. 0: no bound, and one host that keeps its connections alive with
+        /// PINGs can have all of `max`. For a server behind a proxy of its own every client is one host: set 0 there,
+        /// or what the proxy needs.
+        ///
+        /// The server's own, before `admission` is asked, which can keep a tighter one or one of another kind. The count
+        /// is by address as it was when it was proved: a client that goes on elsewhere stays with its first host.
+        per_address: ?u32 = null,
         /// Silence after which a connection is over. 0: none.
         idle_timeout_ms: u32 = 30_000,
         /// For a handshake, and once more for the first proof of an address by a client that changed its own on the way, so that
@@ -225,7 +249,7 @@ pub const Admission = struct {
     /// any other verdict it has forgotten it: the rest of its first flight (which is two datagrams with a
     /// post-quantum key share), what it sends again, and its return from a `.prove` are asked about anew. So
     /// count what you accept, not the questions. Not asked once the server stops, nor for clients the server turns
-    /// away itself (too many handshakes).
+    /// away itself (too many handshakes; a proved address that has `Connections.per_address` connections).
     admit: *const fn (ctx: ?*anyopaque, worker: usize, client: *const Client) Verdict,
     /// Exactly once for each `.accept`: neither the connection nor a handler of it is there any more, and
     /// nothing of the verdict is used from here on. Also when the client got no connection after all, which may be
@@ -239,7 +263,8 @@ pub const Admission = struct {
     /// handshakes are under way, or to everybody (`AddressCheck.retry_from`). So each accepted client is counted once, in
     /// `admit` when `proved` is true there, and here when it was not.
     ///
-    /// At most once for each `.accept`, before `gone`. As a rule it comes at the end of the handshake, before a request is taken
+    /// At most once for each `.accept`, before `gone`, and not for a client that the server closes at that moment because its
+    /// address has `Connections.per_address` connections. As a rule it comes at the end of the handshake, before a request is taken
     /// that was not early data. A client whose address changed during the handshake may have proved none by then: its requests are
     /// served, within the limit for such addresses, until it does, or its connection is over after another
     /// `Connections.handshake_timeout_ms`. One that goes elsewhere later is not told of again.
@@ -384,6 +409,12 @@ pub const Stats = struct {
     /// taken, or, with `Connections.max_memory`, more of them waiting than their connection may hold.
     requests: u64,
     rejected: u64,
+    /// Among `rejected`: those whose client address had `Handlers.per_address` handlers already.
+    rejected_address: u64,
+    /// First packets refused, and connections closed at the end of their handshake, because their address had
+    /// `Connections.per_address` connections at that worker. Of the first it counts what arrived, not clients: a first
+    /// flight of two datagrams is two.
+    refused_address: u64,
     /// Handlers that run, and requests that wait for a thread; 0 with the caller's dispatcher.
     running: usize,
     waiting: usize,
@@ -479,6 +510,10 @@ pub const Setup = struct {
     /// Complete: what each connection gets, but for `wake` and `wake_ctx`.
     http: *const server.Options,
     replay: ?tlsserver.server.ReplayGuard,
+    /// `Handlers.per_address` of the server's own pool, or null: no such pool, or no share.
+    shares: ?*host_share.Handlers,
+    /// For `host_share.hostOf`: one for all workers, so that a host has one name in `shares`.
+    host_names: *const [host_share.key_length]u8,
 };
 
 pub const Server = struct {
@@ -494,6 +529,9 @@ pub const Server = struct {
     draining: std.atomic.Value(bool) = .init(false),
     requests: std.atomic.Value(u64) = .init(0),
     rejected: std.atomic.Value(u64) = .init(0),
+    /// With the pool and `Handlers.per_address`: what each host has of it.
+    shares: ?host_share.Handlers = null,
+    host_names: [host_share.key_length]u8 = undefined,
     engine: union(enum) { user: UserEngine },
 
     const Seat = struct {
@@ -538,9 +576,12 @@ pub const Server = struct {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.ThreadsUnavailable,
             };
+            const share = h.per_address orelse @max(1, h.threads - @max(1, h.threads / 4));
+            if (share != 0) s.shares = .{ .most = share };
             break :blk .{ .ctx = s.pool.?, .spawn = submit, .max_concurrent_handlers = h.per_connection };
         };
         errdefer if (s.pool) |p| p.deinit();
+        io.randomSecure(&s.host_names) catch return error.EntropyUnavailable;
         s.http.dispatcher = s.dispatcher;
         s.http.dispatcher.?.ctx = s;
         s.http.dispatcher.?.spawn = spawn;
@@ -550,6 +591,8 @@ pub const Server = struct {
             .options = &s.options,
             .http = &s.http,
             .replay = if (options.early_data) |e| e.replay orelse s.replay.?.guard() else null,
+            .shares = if (s.shares) |*x| x else null,
+            .host_names = &s.host_names,
         };
         switch (options.engine) {
             .user => {
@@ -732,6 +775,8 @@ pub const Server = struct {
             .connections_opened = c.opened,
             .requests = s.requests.load(.monotonic),
             .rejected = s.rejected.load(.monotonic),
+            .rejected_address = c.rejected_address,
+            .refused_address = c.refused_address,
             .running = if (s.pool) |p| p.workingCount() else 0,
             .waiting = if (s.pool) |p| p.queuedCount() else 0,
         };

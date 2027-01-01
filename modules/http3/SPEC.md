@@ -45,6 +45,7 @@ the project's public reputation, not read or measured.
 | bounds on a hostile peer: resets, glitches, stuck readers (`src/session.zig:97`, `:99`) | done |
 | a second way to drive the server, from the owner's loop: `Options.driver = .loops`, `attach`, `turn` (`src/serve.zig`) | done |
 | admission by client address, a certificate chosen for each client, bound for one address: `Options.admission` | done |
+| a share of one client address of the connections and of the handler threads, by default: `connections.per_address`, `handlers.per_address` | done |
 | who is on the connection, for a handler: server name, client certificate (quic-go `r.TLS`): `Server.peerOf` | done |
 | qlog: `quic.Config.qlog` is there, `Options` do not reach it | missing here, nobody would who has a capture and the key log (S, both) |
 | HTTP datagrams (RFC 9297), bound to a request of extended CONNECT: `Server.datagrams`, `Client.datagrams` (waits with a time, a listener, a short wait for one that is ahead of its request); capsules over the stream (`http3.capsule`) | done, opt-in |
@@ -546,14 +547,15 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 
 | What it does | Bound (default) | At the bound |
 |---|---|---|
-| many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
+| many connections | `connections.max` 10 000 for each worker; of them one address `connections.per_address`, a quarter, and what `admission` says besides | no answer (`transport.no_room`); refused with a token. Above the address's part: refused when the address was proved with the first packet, else closed with H3_EXCESSIVE_LOAD at the end of the handshake (`refused_address`) |
 | an address it does not have | `address_check`: at most three octets for one until the address is proved, or one for one, headers counted; from 1000 handshakes under way at a worker on, or always, a Retry first (`quic` SPEC, "Paths" and "Bounds"); `address_check.retries_per_second` Retry packets a worker, 100,000, which is more than it gets done | nothing more is sent; past the rate of Retries no answer, and the client sends its first packet again |
 | junk that asks for answers without a connection: packets for connections nobody has, versions nobody speaks, first packets for a server that is full | a hundred stateless resets, refusals and Version Negotiations each in a second at a worker; of each one client address (an IPv4 address or an IPv6 /64, at any port) has a quarter, 25 at once and 25 a second (`quic`'s `answers_per_second` and `answers_per_address`, at their defaults; no option here). Retries have their own rate above and no share: clients behind one address have to get in | no answer (`transport.unsaid`; `transport.unsaid_address` for what one address asked above its share), and the others still have theirs; junk under forged addresses is bounded by the worker's rate alone |
 | a connection it keeps with PINGs and does not use | `http.request_idle_timeout`, off | drained |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
-| slow handlers | `handlers.per_connection` 8 of 32 threads: four connections can have all of them | its others wait in the connection |
-| … from many connections | `handlers.queued` 1024 | H3_REQUEST_REJECTED: may be sent again |
+| slow handlers | `handlers.per_connection` 8 of 32 threads | its others wait in the connection |
+| … from many connections of one address | `handlers.per_address` 24 of the 32, those that wait for a thread among them: a quarter of the pool is the others' | H3_REQUEST_REJECTED: may be sent again (`rejected_address`) |
+| … from many addresses | `handlers.queued` 1024 | H3_REQUEST_REJECTED: may be sent again |
 | octets nobody reads yet | `connections.max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | the client waits |
 | all of it at once, from many connections | `connections.max_memory` for each worker, none by default; see below | slower, then refused, then closed |
 | answers it does not take | "Bounds of the server": 60 s without an octet, then the request ends and with it the handler's wait | reset |
@@ -562,6 +564,36 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 The pool is the narrow place. A handler holds its thread while its client takes the answer, so whoever serves slow
 clients or event streams wants more threads, a `dispatcher` with fibers, or answers left open (`ResponseWriter.detach`), which
 hold a record of the connection and no thread.
+
+**The shares of one address** (2027-01-01; `host_share.zig`). Before, one host could be all of a worker's connections, kept
+with PINGs, and four connections of eight answers that their client does not take held the whole pool. Now a host, which is
+what an address token names (an IPv4 address or the /64 of an IPv6 address, at any port), has a part of each, and what is
+left is the others' whatever it does:
+
+- *Connections*, `connections.per_address`, null: a quarter of `max`, 0: no bound. Each worker counts its own, by name, in a
+  table that is as large as the hosts that are there: a quarter of a worker's places is a quarter whichever workers the
+  system deals a host's connections to. A host is named by a SipHash of its octets under a key the process draws, so
+  nobody outside can choose where it lies in the table. Without memory to count one more host its client is refused.
+- *Handlers* of the server's own pool, `handlers.per_address`, null: all threads but a quarter of them, 0: no share. One
+  count for all workers, of handlers that run and that wait for a thread, in two rows of 1024 sums: a host has a place in
+  each and is held to the smaller of the two, so it takes a host that meets it in both rows to be counted with it. A
+  pool's sums are few (its threads and its line), which is why rows do here and a table is kept for connections. A
+  request above the share is told what a full pool says, and not made to wait as at `per_connection`: what waits would
+  have to be woken by the end of a handler of another connection, at another worker. A connection alone does wait, for
+  it is given no more handlers at once than its host may have.
+- *Only a proved address counts,* for the reason "Who is let in" gives: with the first packet when the client has come
+  back from a Retry or shows a token for the first time, else at the end of the handshake, before `admission`'s `proved`
+  and before a request is taken. Until then a connection is one of the handshakes under way, of which `quic` gives a
+  host its share (its SPEC, "The share of one host of the handshakes"). Handlers of early data begin before the proof:
+  those of all such clients together have one share of the same size, and each ends where it began.
+- *The first address stays:* a client that goes on elsewhere is counted with the host it came from. It can only go where
+  it receives, so that is a host of its own too.
+
+What they do not do. They stop one host, not a few: an attacker with four addresses has the pool as before, and one with
+a /56 is 256 hosts. There is no share of handlers with the caller's `dispatcher` or with `Driver.loops`: those handlers
+hold no thread of the server's. Memory has no share: `max_memory` bounds all of it, and one host can still be most of it.
+And **whoever has all clients behind one address, a proxy of their own or a load test from one machine, has to set both
+to 0,** or sees H3_REQUEST_REJECTED with three quarters of the pool busy.
 
 **The memory of all connections** (`connections.max_memory`, 2026-12-27). The rows above bound one client, and 10 000 times that is no bound. Slow clients are not enough of a sign: 240 octets a second pass every rate. So a worker counts what
 its connections hold: state, streams and keys by `quic` (its SPEC, "The ceiling"), and everything `ServerConnection` allocates by an allocator that counts, for each connection and for all, on whatever thread. The worker's own thread, which makes nearly all of these allocations (all of them where handlers are fibers of a loop), counts without a locked instruction and
@@ -601,7 +633,7 @@ the handlers of a closed connection have for themselves, some 36 KB each with th
 and then acknowledge nothing hold it for one `write_timeout`**, 60 s: some 41 to 59 of them for each 64 MiB (`quic` SPEC, measured), and meanwhile new clients are refused and others are slower (a download beside 36 took 3.9 to 11.3 s instead of 1.3 s). Then each is closed as a whole. Before 2026-12-27 one answer
 after the other was reset, and each reset let the next begin: 14 such clients with 20 answers of 4 MB each held 3 of 4 MiB for 25 s with a `write_timeout` of 3 s; now all they hold, 3.7 MB, is free after 3.0 s, also when the transport has their answers whole (a test). One that acknowledges a little now and
 then holds on longer. `write_rate` ends its answers one by one, and no sooner than each had its window: at 240 octets a second a window of 60 s asks for 14,400 octets of an answer, and 256 KiB of one lie there, so by reckoning (nothing shows it) it can keep what it has for some 17 windows. Since 2026-12-31 one answer of a client that took fast first may hold two congestion windows of its connection where that is more (`quic`, "What one stream holds"), up to the 4 MiB of a connection that sixteen answers held before: the memory a client can hold is the same, one answer keeps it for as many windows as there are 14,400 octets in it. So the same 41 to 59 clients
-can hold 64 MiB for about a quarter of an hour, and no rule here ends that. What helps besides: a larger `max_memory`, a shorter `write_timeout`, and a limit of connections for each address in front of the server.
+can hold 64 MiB for about a quarter of an hour, and no rule here ends that. What helps besides: a larger `max_memory`, a shorter `write_timeout`, and a `connections.per_address` far below its default where one address has few clients (41 to 59 connections are within a quarter of any `max` worth the name).
 Idle connections: 12,125 octets each and the 16 KiB laid aside, so about 2,300 for each 64 MiB before new ones are refused (203 in 6 MiB, measured; without AES of the CPU 31,165 octets each, for std's portable AES keeps some 3 KiB for each key); for the 10,000 of `connections.max` on a worker that is some 280 MiB. **An answer longer than what may be ready holds its handler until
 its client takes it:** from half of `max_memory` on that begins some 32 KiB past what the client gives credit for, below half some 320 KiB past it, so slow clients have all threads of a small pool sooner. Give it threads for them, or fibers.
 
@@ -1498,10 +1530,9 @@ over a kernel's QUIC sockets has to answer these.
 - **What the exposure audit of 2026-12-31 read and did not fix** (from the code, not run). The server's own
   refusals (reset and glitch budgets, timeouts, 431 and 413) are not counted in `Server.stats()`, so an operator
   under attack sees `quic`'s counters only. Three known or documented ones were confirmed as the ways one host
-  takes the server from the others at the defaults: all 10,000 connection places held with PINGs
-  (`request_idle_timeout` 0, no ceiling per host; the entry on a limit of connections for each address, below);
-  four connections of eight slow readers hold all 32 handler threads (`write_rate` and `body_rate` 0, README); no
-  bound on the memory of all connections (`ceiling` null, `max_memory` 0, README).
+  takes the server from the others at the defaults. Two are closed since 2027-01-01 ("The shares of one address"):
+  all 10,000 connection places held with PINGs, and four connections of eight slow readers that hold all 32 handler
+  threads. The third is open: no bound on the memory of all connections (`ceiling` null, `max_memory` 0, README).
 - **A body that begins while the owner has no rest has no looks until the next rest** (2026-12-30, read in the
   mutation run over `body_limits`, not reproduced). `looks_due` is worked out in `nextClock`, which `rest` calls only
   when a turn ends in `.wait`. A body with a rate that begins in a run of turns that all end in `.again` is not looked
@@ -1620,7 +1651,12 @@ over a kernel's QUIC sockets has to answer these.
   other connections wait meanwhile (some 400 ms in a Debug build; a whole request with a new connection took 37 to 117 ms
   to three public servers with ReleaseSafe, 2026-12-25).
 - **Client over QUIC sockets of the kernel**, a second `Options.Engine`.
-- **A bound for one client address** of the server's own. `admission` lets the caller keep one, with `proved` also without a round trip (2026-12-26).
+- **A bound for one client address of the server's own: done 2027-01-01** (`connections.per_address`, `handlers.per_address`; "The shares of
+  one address"). What is left: **(a)** a request above the host's share of the pool is rejected, and making it wait in its connection needs a wake
+  from the end of a handler of another connection, at another worker. Size: M. **(b)** The figures do not show `quic`'s own share of one host of
+  the handshakes under way (`dropped_address`): `quicio`'s worker figures do not carry it, so such drops are in `transport.no_room` with the
+  rest. Size: S, in `quicio` first. **(c)** Memory has no share for a host, and several hosts (a /56, four addresses) are not one. **(d)** The
+  early-data path of the handlers' share is tested on the record of a connection alone, not over the network.
 - **`admission` decides at once** (2026-12-26). One that has to ask somebody else first would need a client that waits, which `quic.Endpoint`
   has and `quicio` does not hand on. Size: S to M, when somebody needs it.
 - **Blocked sections of a connection that is over:** with a QPACK table (`qpack_max_table_capacity`, off by default) the decoder keeps

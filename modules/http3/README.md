@@ -227,6 +227,14 @@ thread until it returns, also while it waits for a slow client. **An event strea
 therefore holds one of the 32 for as long as its client stays:** with many of them, either leave the answer open
 (below), or bring your own scheduler (`http.dispatcher`, an `http.mux.Dispatcher`: a larger pool, or fibers).
 
+**One client address** (an IPv4 address or an IPv6 /64, at any port) has a share of both, so that a host alone does not
+take the server from the others: `handlers.per_address`, 24 of the 32 threads, counted over all its connections, and
+`connections.per_address`, a quarter of `connections.max` at each worker. A request above the first is rejected like
+one the pool has no room for (`stats().rejected_address`); a client above the second is refused, or closed with
+H3_EXCESSIVE_LOAD at the end of its handshake (`stats().refused_address`). **Behind a proxy of your own, and in a load
+test from one machine, every client is that one address: set both to 0 there**, or to what the proxy needs. The shares
+stop one host, not many: an attacker with a few addresses is met by `admission`, the rates below and `max_memory`.
+
 **An answer without a thread.** The handler begins it and calls `rw.detach()`; `http.on_detached` then hands out a
 `Detached`, through which anybody pushes:
 
@@ -340,7 +348,7 @@ needs three, and RFC 9114 section 6.2 asks for room beside them for streams of t
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
 
-`stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
+`stats` may be asked from any thread. Beside connections and requests (`rejected`, and among them `rejected_address`; `refused_address`) it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `unsaid` and `unsaid_address` (stateless resets, refusals and Version Negotiations left out by their rate, and those among them that one client address asked for above its quarter of it), `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
 (lost to a socket buffer that was too small), and with `max_memory` `memory_held` (now, as each worker saw it in its last turn: a quiet one shows what a handler allocated since only when something wakes it), `memory_refused`, `memory_closed`. `http3.Client.stats().transport` has the client's side: packets and octets both ways, `lost` and `kernel_drops`.
@@ -462,6 +470,9 @@ fn proved(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client
 
 `proved` comes before a request is taken, but for early data, and but for a client whose address changed during its handshake: that one may ask
 until it has proved an address, which it has to within another `connections.handshake_timeout_ms`.
+
+The server's own `connections.per_address` comes first. A client with a proved address whose host is at that bound is refused and `admit` is not asked;
+one that `admit` let in unproved and whose host is at the bound at the end of its handshake is closed, `proved` is not called for it, and `gone` is.
 
 A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
 client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.
