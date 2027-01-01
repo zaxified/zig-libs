@@ -1,0 +1,13 @@
+# CrowdSec parser for the lines that `crowdsec.Events` posts to an `http` data source.
+# The data source hands the whole JSON text on as the log line, and no parser of the hub looks inside.
+# This one takes the line out of {"message": "<line>"}. It goes to /etc/crowdsec/parsers/s00-raw/ under this name: the
+# files of a stage run in the order of their names, and the hub's `non-syslog.yaml` would take the line first.
+filter: "evt.Line.Module == 'http' && evt.Line.Raw startsWith '{\"message\":' && UnmarshalJSON(evt.Line.Raw, evt.Unmarshaled, 'zig_libs') in ['', nil]"
+onsuccess: next_stage
+name: zig-libs/message
+description: "Take the log line out of {\"message\": \"<line>\"}"
+statics:
+  - parsed: message
+    expression: evt.Unmarshaled.zig_libs.message
+  - parsed: program
+    expression: evt.Line.Labels.type

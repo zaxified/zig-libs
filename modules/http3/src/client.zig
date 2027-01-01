@@ -256,7 +256,7 @@ pub const Traffic = struct {
 pub const Stats = struct {
     connections: u64 = 0,
     connections_opened: u64 = 0,
-    /// With the ticket of an earlier connection, and with requests the server took before the handshake was done.
+    /// With the ticket of an earlier connection, and with early data the server took, also where no request was in it.
     resumed: u64 = 0,
     early: u64 = 0,
     waiting: u64 = 0,
@@ -766,7 +766,7 @@ const Trip = struct {
             .bundle => |b| try b.load(c.gpa, c.io),
             .self_signed, .insecure => {},
         }
-        var early = c.options.tls.early_data and t.req.upgrade == null and t.req.body == null and t.req.stream == null and safe(t.req.method);
+        var early = c.options.tls.early_data and !t.req.no_early_data and t.req.upgrade == null and t.req.body == null and t.req.stream == null and safe(t.req.method);
         var again = true;
         while (true) {
             const asked_gzip = t.asksGzip();
