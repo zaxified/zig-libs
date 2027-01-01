@@ -80,7 +80,7 @@ fn plain(l: net.Link) net.Profile {
 
 fn burst(comptime n: usize, s: Send) [n]Send {
     var out: [n]Send = @splat(s);
-    for (&out, 0..) |*x, i| x.fill = @intCast(i);
+    for (&out, 0..) |*x, i| x.fill = @truncate(i);
     return out;
 }
 
@@ -138,6 +138,50 @@ test "net: a CE mark at the threshold and not below it, on ECN-capable datagrams
     defer done(p);
     for (p.got.items, [5]api.Ecn{ .ect0, .ect0, .ce, .ce, .not_ect }) |g, want| try testing.expectEqual(want, g.ecn);
     try testing.expectEqual(@as(u64, 2), p.n.stats.marked);
+}
+
+test "net: CoDel marks when the queue stood for an interval, then faster, and goes on from there soon after" {
+    // A datagram takes a millisecond, so the nth of a burst waits n. At 5 ms the target is passed (the 5th), 100 ms
+    // later the first mark is due, the next after 100, 100/sqrt(2) and so on. The second burst comes while CoDel
+    // remembers the first and begins with the second distance.
+    const profile = plain(.{ .rate = 100_000, .queue_limit = 1000, .codel = .{} });
+    const sends = burst(300, .{}) ++ burst(300, .{ .at = 400_000, .ecn = .ect1 }) ++ burst(1, .{ .at = 800_000 });
+    const p = try run(&profile, 1, null, &sends);
+    defer done(p);
+    try testing.expectEqual(@as(usize, 601), p.got.items.len);
+    var at: [7]usize = undefined;
+    var n: usize = 0;
+    for (p.got.items, 0..) |g, i| if (g.ecn == .ce) {
+        try testing.expect(n < at.len);
+        at[n] = i;
+        n += 1;
+    };
+    try testing.expectEqualSlices(usize, &.{ 105, 205, 276, 300 + 105, 300 + 176, 300 + 234, 300 + 284 }, at[0..n]);
+    try testing.expectEqual(@as(u64, 7), p.n.stats.marked);
+
+    // What cannot be marked is dropped, and takes no time of the link.
+    const plain_sends = burst(150, .{ .ecn = .not_ect });
+    const d = try run(&profile, 1, null, &plain_sends);
+    defer done(d);
+    try testing.expectEqual(@as(u64, 1), d.n.stats.drops(.queue));
+    try testing.expectEqual(@as(usize, 149), d.got.items.len);
+    try testing.expectEqual(@as(u64, 149_000 + 10_000), d.got.items[148].at);
+}
+
+test "net: a queue that marks by chance, none at the one end and all from the other" {
+    const profile = plain(.{ .rate = 100_000, .queue_limit = 1000, .red = .{ .from_us = 20_000, .to_us = 220_000, .most_pm = 500 } });
+    const sends = burst(300, .{});
+    const p = try run(&profile, 1, null, &sends);
+    defer done(p);
+    var between: usize = 0;
+    for (p.got.items, 0..) |g, i| {
+        if (i <= 20) try testing.expectEqual(.ect0, g.ecn);
+        if (i >= 220) try testing.expectEqual(.ce, g.ecn);
+        if (i > 20 and i < 220) between += @intFromBool(g.ecn == .ce);
+    }
+    // A quarter of 199 in the mean.
+    try testing.expect(between > 30 and between < 70);
+    try testing.expectEqual(between + 80, p.n.stats.marked);
 }
 
 test "net: a path that erases ECN, and one that falsifies it" {

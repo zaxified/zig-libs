@@ -52,6 +52,9 @@ const End = struct {
     /// What the sender itself learnt of its spurious losses: packets, and windows taken back.
     late: usize = 0,
     undone: usize = 0,
+    /// Under BBR: ACK frames after `measure_from_us`, and those that came while the queue was judged classic.
+    asked: usize = 0,
+    judged: usize = 0,
     violation: bool = false,
 
     fn deinit(e: *End, gpa: std.mem.Allocator) void {
@@ -195,6 +198,13 @@ const World = struct {
                 if (sim.timeNow() >= w.s.measure_from_us and node == 1) f.counted += mss;
                 const rest = a.bytes[@sizeOf(Header)..];
                 if (rest.len > 0 and rest[0] != 0) {
+                    if (sim.timeNow() >= w.s.measure_from_us) switch (e.r.path().congestion) {
+                        .bbr => |*b| if (b.model) |m| {
+                            e.asked += 1;
+                            e.judged += @intFromBool(m.queue.classic);
+                        },
+                        else => {},
+                    };
                     const parsed = try frame.parse(rest);
                     const out = try e.r.ackReceived(w.gpa, now, .application, &parsed.frame.ack, &e.l);
                     e.late += out.spurious;
@@ -587,7 +597,10 @@ test "bottleneck: where the queue marks whatever waits, BBR with marks the L4S w
             // The packets left as ECT(1), the path took them, and the model went by the share.
             try testing.expectEqual(.ect1, r.ecnToSend());
             const m = r.path().congestion.bbr.model.?;
-            try testing.expect(m.by_share and m.mark_at == null and m.mark_share < 1024);
+            try testing.expect(m.by_share and m.mark_share < 1024);
+            // (20 packets are 24 ms of this link, which is no L4S queue: two flows let most of them stand, and it is
+            // judged classic for part of the time.)
+            if (c.p.up.mark_at.? != 20) try testing.expect(m.mark_at == null and !m.queue.classic);
             try testing.expect(m.full_bw_reached);
             try testing.expectEqual(@as(usize, 0), w.spurious(i));
         }
@@ -595,6 +608,83 @@ test "bottleneck: where the queue marks whatever waits, BBR with marks the L4S w
         try testing.expect(w.n.stats.marked > 0);
         try testing.expectEqual(@as(u64, 0), w.n.stats.drops(.queue));
     };
+}
+
+test "bottleneck: a classic ECN queue is told from one of the L4S kind, and the flow beside it keeps its share" {
+    // RFC 9331 §4.3 (3). Measured 2027-01-01 (share of the other flow in percent: judged, not judged, and beside BBR
+    // with classic marks; seed 2, the last 10 of 25 s):
+    //                          10 Mbit/s, 40 ms     50 Mbit/s, 20 ms
+    //   CoDel, CUBIC           36, 6, 31            40, 4, 41
+    //   CoDel, NewReno         34, 7, 34            43, 4, 37
+    //   CoDel, CUBIC 12 s late 39, 7, 30            44, 3, 44
+    //   RED, CUBIC             35, 10, 32           38, 4, 34
+    //   RED, NewReno           31, 12, 34           37, 4, 39
+    // and where the queue is of the L4S kind (a step at a millisecond, two datagrams at least) the judgement was never
+    // `classic`: 4 to 50 Mbit/s, 10 to 100 ms, one, two and four flows, 1 % loss, up to 3 ms of jitter. At 10 ms of
+    // jitter it was, for what the path adds looks like waiting: the flow then has what classic marks give it.
+    const Case = struct { name: []const u8, l: net.Link, other: ?congestion.Algorithm, late: u64 = 0, classic: bool };
+    for ([_]Case{
+        .{ .name = "l4s beside cubic, CoDel", .l = .{ .codel = .{} }, .other = .cubic, .classic = true },
+        .{ .name = "l4s beside new_reno, RED", .l = .{ .red = .{} }, .other = .new_reno, .classic = true },
+        .{ .name = "l4s beside a late cubic, CoDel", .l = .{ .codel = .{} }, .other = .cubic, .late = 12, .classic = true },
+        .{ .name = "l4s alone, a step at two datagrams", .l = .{ .mark_at = 2 }, .other = null, .classic = false },
+        .{ .name = "l4s beside l4s, a step at two datagrams", .l = .{ .mark_at = 2 }, .other = .bbr, .classic = false },
+        .{ .name = "l4s alone, a step at two datagrams, 3 ms of jitter", .l = .{ .mark_at = 2, .jitter_us = 3_000 }, .other = null, .classic = false },
+    }) |c| {
+        var l = c.l;
+        l.queue_limit = 1_000_000;
+        const profile = link(l);
+        const algorithms: []const congestion.Algorithm = if (c.other) |o| &.{ .bbr, o } else &.{.bbr};
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = algorithms, .seconds = 25, .second_starts_us = c.late * sec, .measure_from_us = 15 * sec, .marks = .l4s, .seed = 2 });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        const e = &w.flows[0].ends[0];
+        errdefer std.debug.print("{s}: judged classic for {d} of {d} ACK frames\n", .{ c.name, e.judged, e.asked });
+        try testing.expect(e.asked > 1000);
+        if (c.classic) {
+            try testing.expectEqual(e.asked, e.judged);
+            try testing.expect(w.utilization(1) >= 25);
+            try testing.expect(w.utilization(0) + w.utilization(1) >= 90);
+            // The answer changed, the codepoint did not (RFC 9331 §4.3).
+            try testing.expectEqual(.ect1, e.r.ecnToSend());
+        } else try testing.expectEqual(@as(usize, 0), e.judged);
+    }
+}
+
+test "bottleneck: a classic ECN queue is told where this flow has a small part of the link, and no L4S queue taken for one" {
+    // A flow's own rate says less the more others there are: two and a half packets at 1 Mbit/s are 24 ms, longer than
+    // these queues are. Without an end to that allowance (`classic_queue.longest`) the first case was never judged
+    // classic, and CUBIC had 18 % of the link. A minute each, so that the model's shortest round trip is renewed
+    // several times; measured are the last 20 s. SPEC, *Which kind of queue it is*, has the whole table, with the
+    // cases that are not told.
+    const Case = struct { name: []const u8, l: net.Link, octets_per_second: u64, others: u8, least: u64, classic: bool };
+    for ([_]Case{
+        .{ .name = "beside cubic, RED, 2 Mbit/s", .l = .{ .red = .{} }, .octets_per_second = 250_000, .others = 1, .least = 30, .classic = true },
+        .{ .name = "beside four cubic, CoDel, 4 Mbit/s", .l = .{ .codel = .{} }, .octets_per_second = 500_000, .others = 4, .least = 60, .classic = true },
+        .{ .name = "beside eight cubic, CoDel, 10 Mbit/s", .l = .{ .codel = .{} }, .octets_per_second = 1_250_000, .others = 8, .least = 65, .classic = true },
+        .{ .name = "beside seven l4s, a step at two datagrams, 2 Mbit/s", .l = .{ .mark_at = 2 }, .octets_per_second = 250_000, .others = 7, .least = 65, .classic = false },
+    }) |c| {
+        var l = c.l;
+        l.queue_limit = 1_000_000;
+        l.delay_us = 20_000;
+        l.rate = c.octets_per_second / scale;
+        const profile: net.Profile = .{ .name = "shared bottleneck", .up = l, .down = .{ .delay_us = 20_000 } };
+        var algorithms: [9]congestion.Algorithm = @splat(if (c.classic) .cubic else .bbr);
+        algorithms[0] = .bbr;
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = algorithms[0 .. 1 + c.others], .seconds = 60, .measure_from_us = 40 * sec, .marks = .l4s, .seed = 2 });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        var others: u64 = 0;
+        for (1..1 + c.others) |i| others += w.utilization(i);
+        const e = &w.flows[0].ends[0];
+        errdefer std.debug.print("{s}: judged classic for {d} of {d} ACK frames, {d} % left to the others\n", .{ c.name, e.judged, e.asked, others });
+        try testing.expect(e.asked > 200);
+        try testing.expectEqual(if (c.classic) e.asked else 0, e.judged);
+        try testing.expect(others >= c.least);
+        if (!c.classic) for (w.flows) |*f| try testing.expectEqual(@as(usize, 0), f.ends[0].judged);
+    }
 }
 
 /// 1 Mbit/s and 40 ms: a bandwidth delay product of four packets.
@@ -613,7 +703,6 @@ test "bottleneck: on a slow link the bursts of an application leave BBR 20 ms of
     //                                      this bucket           a bucket of ten datagrams
     //   queue of one BDP (4 packets)       6 dropped (mean)      78 dropped (mean)
     //   queue of ten BDP                   6 packets at most     13 packets at most
-    // (CUBIC, whose pacer keeps the ten datagrams, seed 1: 23 dropped, and 42 at most in the long queue.)
     const Case = struct { name: []const u8, queue_limit: u32, dropped: u64, peak: usize };
     for ([_]Case{
         .{ .name = "bbr, 1 Mbit/s, bursts, queue of one BDP", .queue_limit = 4, .dropped = 25, .peak = 4 },
@@ -636,6 +725,33 @@ test "bottleneck: on a slow link the bursts of an application leave BBR 20 ms of
         try testing.expect(dropped <= c.dropped);
         try testing.expect(w.queue_peak <= c.peak);
         // No burst was held back for it: all 400 packets left (what arrived counts the end of the bulk data too).
+        try testing.expect(arrived + dropped >= 400);
+    };
+}
+
+test "bottleneck: on a slow link the bursts of an application leave CUBIC and NewReno a few datagrams at a time" {
+    // The bursts of the test above. Measured 2027-01-01 at a queue of one BDP, the 400 packets, six seeds:
+    //                 this bucket       a bucket of ten datagrams
+    //   CUBIC         9 to 10 dropped   23 dropped
+    //   NewReno       13 to 16          23
+    // At a queue of ten BDP (42 packets) both buckets are the same: 0 and 1 dropped. The bulk data leave a window
+    // of 24 to 48 packets there, and a window that large is a high rate once the queue is empty.
+    const Case = struct { algorithm: congestion.Algorithm, dropped: u64 };
+    for ([_]Case{
+        .{ .algorithm = .cubic, .dropped = 13 },
+        .{ .algorithm = .new_reno, .dropped = 19 },
+    }) |c| for ([_]u64{ 1, 2, 3 }) |seed| {
+        const profile = slowLink(.{ .queue_limit = 4 });
+        const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{c.algorithm}, .seconds = 30, .seed = seed, .measure_from_us = 10 * sec, .burst = .{ .packets = 20, .every_us = sec, .after_us = 10 * sec } });
+        defer w.deinit();
+        try w.run();
+        w.say(@tagName(c.algorithm));
+        const dropped = w.n.stats.drops(.queue) - w.dropped_before_bursts.?;
+        const arrived = w.flows[0].counted / mss;
+        const p = w.flows[0].ends[0].r.path();
+        if (testkit.getEnv("QUIC_RECOVERY_STATS") != null) std.debug.print("  {t}, seed {d}: dropped {d}, arrived {d}, burst {d}, window {d}\n", .{ c.algorithm, seed, dropped, arrived, p.pacer.burst(), p.congestion.window() });
+        try testing.expect(dropped <= c.dropped);
+        try testing.expect(p.pacer.burst() >= 2 * mss and p.pacer.burst() < 4 * mss);
         try testing.expect(arrived + dropped >= 400);
     };
 }

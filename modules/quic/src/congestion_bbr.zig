@@ -20,15 +20,17 @@
 //! nothing by itself. The marks of a round trip are counted against the packets the peer counted
 //! (`onCounts`), and when a round trip begins the bound on what may be in flight falls by a third
 //! of their smoothed share (`roundOfMarks`): a queue that marks from a millisecond of waiting marks
-//! often, and each mark says little. Off, the model is ngtcp2's to the octet.
+//! often, and each mark says little. Where the queue turns out to be a classic one (`classic_queue`), each
+//! mark is answered as without the option. Off, the model is ngtcp2's to the octet.
 //!
-//! The state is 512 octets, and a connection has it only when it runs BBR: `Bbr`, the arm of
+//! The state is 536 octets, and a connection has it only when it runs BBR: `Bbr`, the arm of
 //! `congestion.Controller`, is a window and a pointer.
 
 const std = @import("std");
 const types = @import("types.zig");
 const congestion = @import("congestion.zig");
 const delivery_rate = @import("delivery_rate.zig");
+const ClassicQueue = @import("classic_queue.zig").ClassicQueue;
 const Instant = types.Instant;
 const Sample = delivery_rate.Sample;
 const mulDiv = delivery_rate.mulDiv;
@@ -267,6 +269,8 @@ pub const Model = struct {
     mark_share: u16 = share_one,
     /// Round trips of Startup in a row with half the packets marked or more.
     startup_mark_rounds: u8 = 0,
+    /// With `by_share`: whether the queue that marks is of the kind that wants the other answer.
+    queue: ClassicQueue = .{},
     prior_window: u64 = 0,
     undo_state: ?State = null,
     undo_bw_shortterm: u64 = 0,
@@ -415,6 +419,7 @@ pub const Model = struct {
     /// With `by_share`: a frame acknowledged `capable` packets that had left marked as capable, and
     /// reported `ce` more of them marked CE than the one before.
     pub fn onCounts(m: *Model, capable: u32, ce: u32) void {
+        m.queue.counts(capable, ce);
         m.capable_in_round +|= capable;
         m.ce_in_round +|= ce;
     }
@@ -432,7 +437,8 @@ pub const Model = struct {
         m.mark_share = @intCast((@as(u32, m.mark_share) * (share_gain_den - 1) + share) / share_gain_den);
         const high = @as(u64, ce) * share_high_den >= @as(u64, capable) * share_high_num;
         if (m.state == .startup and high) m.startup_mark_rounds += 1 else m.startup_mark_rounds = 0;
-        if (ce == 0) return;
+        // Each mark was answered by itself (`handleMark`).
+        if (ce == 0 or m.queue.classic) return;
         if (m.isProbing()) {
             if (!high) return;
             if (m.state == .startup) {
@@ -448,7 +454,7 @@ pub const Model = struct {
     /// One reaction per round trip: 70 % of the window before this frame is the most that may be in
     /// flight until the next probe.
     fn handleMark(m: *Model, now: Instant, sent_at: Instant, prior_window: u64) void {
-        if (m.by_share) return;
+        if (m.by_share and !m.queue.classic) return;
         if (m.mark_at) |at| if (sent_at <= at) return;
         m.mark_at = now;
         m.inflight_shortterm = @min(m.inflight_shortterm, @max(prior_window * beta_num / beta_den, m.minPipe()));
@@ -483,7 +489,15 @@ pub const Model = struct {
 
         m.updateLatestDeliverySignals(&s);
         m.updateCongestionSignals(&s);
-        if (m.by_share and m.round_start) m.roundOfMarks(a.now, a.in_flight, s.app_limited);
+        if (m.by_share) {
+            // Against the shortest round trip the path ever had: the model's own is of the last ten seconds, and a
+            // queue that others keep standing is part of it by then.
+            m.queue.frame(
+                if (a.path_rtt) |t| t -| a.min_rtt else null,
+                @as(u64, m.max_datagram) * std.time.ns_per_s / @max(1, m.bw),
+            );
+            if (m.round_start) m.roundOfMarks(a.now, a.in_flight, s.app_limited);
+        }
         m.updateAckAggregation(a.now, a.delivered);
         m.checkFullBwReached(&s);
         m.checkStartupHighLoss(&s, n.sent);
@@ -502,6 +516,9 @@ pub const Model = struct {
 
         m.leaveRecovery(n.sent);
         if (mark) |sent_at| m.handleMark(a.now, sent_at, prior_window);
+        // Judged when the marks of the round trip are answered, so that each is answered once: the judgement is for
+        // those to come.
+        if (m.by_share and m.round_start) m.queue.round();
 
         m.setPacingRate(m.pacing_gain);
         m.send_quantum = @max(@min(64 * 1024, m.pacing_rate / std.time.ms_per_s), 2 * @as(u64, m.max_datagram));
@@ -974,7 +991,7 @@ pub const Bbr = struct {
 };
 
 test "the model is what a BBR path costs beside its packets" {
-    try std.testing.expectEqual(@as(usize, 512), @sizeOf(Model));
+    try std.testing.expectEqual(@as(usize, 536), @sizeOf(Model));
     // The arm itself is two words, so a path with another controller pays nothing for this one.
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Bbr));
 }
@@ -1392,6 +1409,121 @@ test "marks by their share are looked at when a round trip begins, in place of t
     try expect(c.mark_share == share_one and c.capable_in_round == 10);
     try expectEqual(@as(u64, 63_000), c.inflight_shortterm);
     try expectEqual(@as(?Instant, 10 * test_ms), c.mark_at);
+}
+
+test "marks by their share: at a queue judged classic each mark is answered by itself, and the share is kept for later" {
+    for ([_]State{ .drain, .probe_bw_up, .startup }) |state| {
+        var m = fresh();
+        m.by_share = true;
+        m.queue.classic = true;
+        m.queue.score = 2000;
+        m.state = state;
+        m.startup_mark_rounds = 1;
+        m.window = 90_000;
+        m.onMark(5 * test_ms);
+        m.onCounts(10, 10);
+        m.onAcked(&rateless(10 * test_ms, 1200, 50_000));
+        // 70 % of the window, not two thirds of it.
+        try expectEqual(@as(u64, 63_000), m.inflight_shortterm);
+        try expectEqual(@as(?Instant, 10 * test_ms), m.mark_at);
+        try expectEqual(@as(u16, share_one), m.mark_share);
+        // Nor does a round trip full of marks say that so much in flight is too much.
+        try expect(!m.prev_probe_too_high and m.inflight_longterm == unbounded);
+        // The round trip spoke against it: ten marks of ten packets.
+        try expectEqual(@as(i16, 2000 - 256), m.queue.score);
+    }
+}
+
+test "marks by their share: the marks of a round trip are answered once, also when the judgement changes at its end" {
+    // Nine of ten packets waited long and came without a mark: from here on classic. This round trip's mark was
+    // answered by nobody yet, so the share answers it.
+    var m = fresh();
+    m.by_share = true;
+    m.state = .drain;
+    m.window = 90_000;
+    m.queue.score = 200;
+    var a = rateless(10 * test_ms, 1200, 50_000);
+    a.path_rtt = 30 * test_ms;
+    a.min_rtt = 20 * test_ms;
+    m.onMark(5 * test_ms);
+    m.onCounts(10, 1);
+    m.onAcked(&a);
+    try expect(m.round_start and m.queue.classic);
+    try expect(m.mark_at == null and m.mark_share < share_one);
+    try expectEqual(90_000 - mulDiv(90_000, m.mark_share, share_one * share_cut_den), m.inflight_shortterm);
+    // The next one is answered by itself, in the frame that brings it.
+    const before = m.inflight_shortterm;
+    m.window = 50_000;
+    a.now = 20 * test_ms;
+    m.next_round_delivered = 1 << 40;
+    m.onMark(15 * test_ms);
+    m.onCounts(1, 1);
+    m.onAcked(&a);
+    try expect(!m.round_start and before > 35_000);
+    try expectEqual(@as(u64, 35_000), m.inflight_shortterm);
+    try expectEqual(@as(?Instant, 20 * test_ms), m.mark_at);
+
+    // And back: the mark was answered by itself, and the share does not cut a second time.
+    var b = fresh();
+    b.by_share = true;
+    b.state = .drain;
+    b.window = 90_000;
+    b.queue.score = 100;
+    b.queue.classic = true;
+    b.onMark(5 * test_ms);
+    b.onCounts(10, 10);
+    b.onAcked(&rateless(10 * test_ms, 1200, 50_000));
+    try expect(b.round_start and !b.queue.classic);
+    try expectEqual(@as(u64, 63_000), b.inflight_shortterm);
+    try expectEqual(@as(?Instant, 10 * test_ms), b.mark_at);
+}
+
+test "the queue is judged by what each frame waited beyond the shortest round trip, a round trip at a time" {
+    var m = fresh();
+    m.by_share = true;
+    m.state = .probe_bw_cruise;
+    // The model's own, of the last ten seconds, has a queue in it that others keep standing; the path's does not.
+    m.min_rtt = 44 * test_ms;
+    m.min_rtt_at = 0;
+    // 1200 octets take a millisecond.
+    m.max_bw = 1_200_000;
+    m.bw = 1_200_000;
+    m.bw_shortterm = 1_200_000;
+    var a = rateless(50 * test_ms, 2400, 50_000);
+    a.newest.?.sent = 5 * test_ms;
+    a.min_rtt = 40 * test_ms;
+    // So that the sample's rate leaves the model's where it is.
+    a.newest.?.snapshot.app_limited = true;
+    m.next_round_delivered = 1 << 40;
+    // At two and a half milliseconds it is what the packets themselves take; above it they waited.
+    a.path_rtt = 42 * test_ms + test_ms / 2;
+    m.onCounts(3, 0);
+    m.onAcked(&a);
+    try expect(m.queue.packets == 3 and m.queue.long_unmarked == 0);
+    a.path_rtt = 42 * test_ms + test_ms / 2 + 1;
+    m.onCounts(4, 1);
+    m.onAcked(&a);
+    try expect(m.queue.packets == 7 and m.queue.marks == 1 and m.queue.long_unmarked == 3);
+    // Shorter than the shortest (the peer's delay is taken off here and not there), or not known: it did not wait.
+    a.path_rtt = 30 * test_ms;
+    m.onCounts(2, 0);
+    m.onAcked(&a);
+    a.path_rtt = null;
+    m.onCounts(1, 0);
+    m.onAcked(&a);
+    try expect(m.queue.packets == 10 and m.queue.marks == 1 and m.queue.long_unmarked == 3);
+    // The round trip ends: (3 - 1) / 10.
+    m.next_round_delivered = 0;
+    m.onAcked(&a);
+    try expect(m.round_start and m.queue.packets == 0);
+    try expectEqual(@as(i16, -2048 + 51), m.queue.score);
+
+    // Without the option nobody asks.
+    var c = fresh();
+    c.onCounts(4, 1);
+    a.path_rtt = 90 * test_ms;
+    c.onAcked(&a);
+    try expect(c.queue.packets == 0 and c.queue.score == -2048);
 }
 
 test "Drain ends after its third round trip even when what is in flight has not come down, also where the 32 bits of the count wrap" {

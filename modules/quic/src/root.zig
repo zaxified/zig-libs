@@ -99,6 +99,7 @@ test {
     _ = @import("sent_packets.zig");
     _ = @import("congestion_cubic.zig");
     _ = @import("congestion_bbr.zig");
+    _ = @import("classic_queue.zig");
     _ = @import("delivery_rate.zig");
     _ = @import("pacer.zig");
     _ = @import("recovery_parts_test.zig");
