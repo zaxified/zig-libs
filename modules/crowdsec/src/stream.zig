@@ -246,6 +246,8 @@ test "durations: the texts a daemon writes, and Go's others" {
         .{ "0.00000000000000000000000000000000000000000001s", 0 },
         .{ "999999999999999999999999999999999999999999999h", std.math.maxInt(i64) },
         .{ "-999999999999999999999999999999999999999999999h", -std.math.maxInt(i64) },
+        // 2^128 and four: what is past the end of the count is not a small number.
+        .{ "340282366920938463463374607431768211460s", std.math.maxInt(i64) },
         .{ "", null },
         .{ "-", null },
         .{ "h", null },
@@ -346,7 +348,8 @@ test "a decision that is not whole is counted, and the ones beside it are read" 
         \\{"id":11,"duration":"1s","scope":"Ip","type":"ban","value":"192.0.2.11","simulated":true,"until":{"a":[1]}},
         \\{"id":12,"duration":"1s","scope":"Ip","type":"ban","value":"192.0.2.12","simulated":false,"origin":null},
         \\{"id":13,"id":"x","duration":"1s","scope":"Ip","type":"ban","value":"192.0.2.13"},
-        \\{"id":14,"duration":"1s","scope":"\u0049p","type":"b\u0061n","value":"192.0.2.\u0031\u0034","origin":"\"\u00e9\ud83d\ude00\n"}
+        \\{"id":14,"duration":"1s","scope":"\u0049p","type":"b\u0061n","value":"192.0.2.\u0031\u0034","origin":"\"\u00e9\ud83d\ude00\n"},
+        \\{"id":15,"duration":"1s","scope":"Ip","type":"ban","value":"192.0.2.15","simulated":{"value":"x"}}
         \\],"deleted":[]}
     ;
     const text, const bad = try Seen.of(body, 64);
@@ -357,18 +360,28 @@ test "a decision that is not whole is counted, and the ones beside it are read" 
         \\new 12 1000 Ip 192.0.2.12 ban -
         \\new 14 1000 Ip 192.0.2.14 ban "é😀
         \\
+        \\new 15 1000 Ip 192.0.2.15 ban -
         \\
     , text);
 }
 
 test "what is no such answer is refused, and so is one that ends early wherever it is cut" {
     for ([_][]const u8{
-        "",                       "[]",                                "null",                     "<html>",
-        "{\"new\":{}}",           "{\"new\":[1]}",                     "{\"new\":[[]]}",           "{\"new\":\"\"}",
-        "{\"new\":[]} x",         "{\"new\":[]}{}",                    "{\"deleted\":[{\"id\":1]", "{\"message\":\"no\"",
-        "{\"new\":[{\"id\":1}}}", "{\"new\":[],,1}",                   "{}",                       "{\"status\":\"ok\"}",
-        "{\"new\":[]}",           "{\"deleted\":null,\"deleted\":[]}",
+        "",                             "[]",                                "null",                          "<html>",
+        "{\"new\":{}}",                 "{\"new\":[1]}",                     "{\"new\":[[]]}",                "{\"new\":\"\"}",
+        "{\"new\":[]} x",               "{\"new\":[]}{}",                    "{\"deleted\":[{\"id\":1]",      "{\"message\":\"no\"",
+        "{\"new\":[{\"id\":1}}}",       "{\"new\":[],,1}",                   "{}",                            "{\"status\":\"ok\"}",
+        "{\"new\":[]}",                 "{\"deleted\":null,\"deleted\":[]}",
+        // With both lists there, so that nothing but the one fault is left.
+        "{\"new\":\"\",\"deleted\":[]}", "{\"new\":1,\"deleted\":[]}",
+        "{\"new\":[1],\"deleted\":[]}", "{\"new\":[],\"deleted\":[null]}",   "{\"new\":[],\"deleted\":[]}{}", "{\"new\":[],\"deleted\":[]} x",
     }) |body| try testing.expectError(error.Malformed, Seen.of(body, 16));
+    // Nothing of a body that is no object is handed on before that is known.
+    var body: std.Io.Reader = .fixed("[\"new\",[{\"id\":1,\"duration\":\"1s\",\"scope\":\"Ip\",\"type\":\"ban\",\"value\":\"v\"}]]");
+    var seen: Seen = .{ .out = .init(testing.allocator) };
+    defer seen.out.deinit();
+    try testing.expectError(error.Malformed, read(testing.allocator, &body, &seen, Seen.each));
+    try testing.expectEqualStrings("", seen.out.written());
     for (0..live.len) |n| try testing.expectError(error.Malformed, Seen.of(live[0..n], 32));
 }
 

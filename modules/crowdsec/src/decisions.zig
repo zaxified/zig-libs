@@ -708,6 +708,38 @@ test "against a list that is looked through: any order of changes and questions"
     }
 }
 
+test "the lock: a reader waits for the writer, and the writer for the readers that are there" {
+    const Other = struct {
+        fn read(l: *Lock, in: *std.atomic.Value(bool)) void {
+            l.read();
+            in.store(true, .release);
+            l.readDone();
+        }
+        fn write(l: *Lock, in: *std.atomic.Value(bool)) void {
+            l.write();
+            in.store(true, .release);
+            l.writeDone();
+        }
+    };
+    for ([_]bool{ true, false }) |writing_first| {
+        var l: Lock = .{};
+        var in: std.atomic.Value(bool) = .init(false);
+        if (writing_first) l.write() else l.read();
+        const thread = try std.Thread.spawn(.{}, struct {
+            fn run(lock: *Lock, entered: *std.atomic.Value(bool), reads: bool) void {
+                if (reads) Other.read(lock, entered) else Other.write(lock, entered);
+            }
+        }.run, .{ &l, &in, writing_first });
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        const early = in.load(.acquire);
+        if (writing_first) l.writeDone() else l.readDone();
+        thread.join();
+        try testing.expect(!early);
+        try testing.expect(in.load(.acquire));
+        try testing.expectEqual(0, l.state.load(.monotonic));
+    }
+}
+
 test "questions from many threads while one writes: what stays banned is banned in every answer" {
     var d: Decisions = .init(gpa, 20_000);
     defer d.deinit();

@@ -55,14 +55,21 @@ const Daemon = struct {
     /// Requests from this one on (the first is 1) wait for their answer while it is so.
     silent_from: std.atomic.Value(u32) = .init(never),
     goes_on: std.atomic.Value(bool) = .init(false),
+    connections: std.atomic.Value(u32) = .init(0),
 
     const never = std.math.maxInt(u32);
+
+    fn connected(ctx: ?*anyopaque, _: std.Io.net.IpAddress) http.Server.ConnDecision {
+        const d: *Daemon = @ptrCast(@alignCast(ctx.?));
+        _ = d.connections.fetchAdd(1, .monotonic);
+        return .accept;
+    }
 
     fn start(d: *Daemon) !void {
         d.* = .{ .threaded = .init(gpa, .{}), .server = undefined, .thread = undefined, .client = undefined, .url = undefined };
         errdefer d.threaded.deinit();
         const io_ = d.io();
-        d.server = .init(io_, gpa, .{ .handler = handle, .context = d });
+        d.server = .init(io_, gpa, .{ .handler = handle, .context = d, .on_connect = connected, .on_connect_ctx = d });
         errdefer d.server.deinit();
         d.server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
         d.url = try gpa.print("http://127.0.0.1:{d}", .{d.server.boundAddress().getPort()});
@@ -333,9 +340,51 @@ test "an answer that stands still in the middle is given up" {
     try f.start(.{ .api_key = key, .silence_ms = 50 });
     defer f.stop();
     try f.daemon.answer(&.{ .{ .body = "{\"new\": [", .stands_still = true }, empty });
+    const began = std.Io.Clock.awake.now(f.daemon.io());
     try testing.expectError(error.Unreachable, f.b.pull());
+    // By the 50 ms, not by a limit of the client's own.
+    try testing.expect(began.durationTo(std.Io.Clock.awake.now(f.daemon.io())).toMilliseconds() < 10_000);
     f.daemon.goes_on.store(true, .release);
     _ = try f.b.pull();
+}
+
+test "what ends while the daemon is away takes no room" {
+    var f: Fixture = undefined;
+    try f.start(.{ .api_key = key });
+    defer f.stop();
+    try f.daemon.answer(&.{ first_answer, .{ .status = 500 } });
+    _ = try f.b.pull();
+    f.pass(30_000);
+    try testing.expectEqual(3, f.b.stats().decisions);
+    try testing.expectError(error.UnexpectedStatus, f.b.pull());
+    try testing.expectEqual(2, f.b.stats().decisions);
+}
+
+test "a decision that is simulated, over already or not whole is passed over" {
+    var f: Fixture = undefined;
+    try f.start(.{ .api_key = key });
+    defer f.stop();
+    try f.daemon.answer(&.{answerOf(
+        "{\"duration\":\"1h\",\"id\":1,\"scope\":\"Ip\",\"type\":\"ban\",\"value\":\"192.0.2.10\",\"simulated\":true}" ++ sep ++
+            decision("2", "0s", "cscli", "Ip", "ban", "192.0.2.11") ++ sep ++ "{\"id\":3}",
+        "",
+    )});
+    try testing.expectEqual(crowdsec.Pulled{ .all = true, .passed = 3 }, try f.b.pull());
+    try testing.expectEqual(0, f.b.stats().decisions);
+}
+
+test "what an answer for everything says is deleted takes nothing out of the set that is in force" {
+    var f: Fixture = undefined;
+    try f.start(.{ .api_key = key });
+    defer f.stop();
+    const one = comptime decision("1", "1h", "cscli", "Ip", "ban", "192.0.2.10");
+    try f.daemon.answer(&.{ first_answer, .{ .body = "{\"deleted\": [" ++ one ++ "]" }, answerOf(one, one) });
+    _ = try f.b.pull();
+    f.b.need_all = true;
+    try testing.expectError(error.Malformed, f.b.pull());
+    try testing.expect(f.b.refuses(ip("192.0.2.10")));
+    try testing.expectEqual(crowdsec.Pulled{ .all = true, .new = 1 }, try f.b.pull());
+    try testing.expect(f.b.refuses(ip("192.0.2.10")));
 }
 
 test "a long list, as it comes from a live daemon: in chunks" {
@@ -546,6 +595,20 @@ test "what was refused is told once, by origin" {
     try testing.expectEqual(.metrics_sent, std.meta.activeTag(told.list[2]));
 }
 
+test "what was refused before the first answer is told as nobody's, and a key that is refused is said" {
+    var f: Fixture = undefined;
+    try f.start(.{ .api_key = key, .until_known = .refuse });
+    defer f.stop();
+    try f.daemon.answer(&.{ .{ .status = 403 }, .{ .status = 201 } });
+    for (0..2) |_| try testing.expect(f.b.refuses(ip("192.0.2.1")));
+    try testing.expectError(error.Denied, f.b.sendMetrics());
+    // No time has passed, and a window of none is not one the daemon takes.
+    try f.b.sendMetrics();
+    try testing.expectEqualStrings(
+        \\{"processed/request":2,"dropped/request/other":2,"type":"zig-libs-crowdsec","version":"1","window":1}
+    , try metricsText(f.daemon.last().body));
+}
+
 var text_buf: [2048]u8 = undefined;
 
 /// The figures of a body in one line, and the rest of it checked against what a live daemon asks for.
@@ -601,6 +664,25 @@ test "the task asks at once, and ends also while the daemon says nothing" {
     try f.b.start();
     try f.daemon.waitCount(4);
     try testing.expectEqualStrings("/v1/decisions/stream?startup=true&dedup=false&scopes=ip,range", f.daemon.request(4).target);
+}
+
+test "the task tells the daemon nothing when it is not to, and ends also in the middle of telling" {
+    for ([_]bool{ false, true }) |tells| {
+        var f: Fixture = undefined;
+        try f.start(.{ .api_key = key, .metrics_every_ms = @intFromBool(tells) });
+        defer f.stop();
+        try f.daemon.answer(&.{empty});
+        f.b.options.interval_ms = 1;
+        f.pass(5);
+        if (tells) f.daemon.silent_from.store(2, .release);
+        try f.b.start();
+        try f.daemon.waitCount(if (tells) 2 else 3);
+        f.b.stop();
+        if (tells) {
+            try testing.expectEqualStrings("/v1/usage-metrics", f.daemon.request(2).target);
+            try testing.expectEqual(1, f.b.stats().pulls);
+        } else for (1..4) |i| try testing.expect(std.mem.startsWith(u8, f.daemon.request(i).target, "/v1/decisions/"));
+    }
 }
 
 // ── servers ─────────────────────────────────────────────────────────────────
@@ -1012,7 +1094,150 @@ test "the task sends what was reported, from many threads too" {
     try testing.expectEqual(1, x.s.stats().failures);
 }
 
+test "the task ends also in the middle of a request, and what it was sending waits on" {
+    for ([_]bool{ true, false }) |in_the_answer| {
+        var x: SignalFixture = undefined;
+        var o = machine;
+        o.gather_ms = 1;
+        try x.start(o);
+        defer x.stop();
+        const begun: Answer = .{ .status = 201, .body = "[", .stands_still = true };
+        try x.f.daemon.answer(&.{ login_answer, begun });
+        if (!in_the_answer) x.f.daemon.silent_from.store(1, .release);
+        try testing.expectEqual(.queued, x.s.report(slow("203.0.113.5")));
+        try x.s.start();
+        try x.f.daemon.waitCount(if (in_the_answer) 2 else 1);
+        // Time for the head of the answer to arrive.
+        if (in_the_answer) try x.f.daemon.io().sleep(.fromMilliseconds(50), .awake);
+        x.s.group.cancel(x.s.io);
+        x.s.running = false;
+        // To be told to end is no failure of the daemon.
+        try testing.expectEqual(crowdsec.SignalsStats{ .sent = 0, .full = 0, .rejected = 0, .failures = 0, .pending = 1 }, x.s.stats());
+    }
+}
+
+test "an offence of no events is one" {
+    var x: SignalFixture = undefined;
+    try x.start(machine);
+    defer x.stop();
+    try x.f.daemon.answer(&.{ login_answer, taken });
+    var one = slow("203.0.113.5");
+    one.events = 0;
+    try testing.expectEqual(.queued, x.s.report(one));
+    try x.s.flush();
+    try testing.expect(std.mem.find(u8, x.f.daemon.last().body, "\"events_count\":1,") != null);
+    try testing.expectEqual(0, x.s.stats().pending);
+}
+
+test "a place in its quiet time is given away only when there is no other" {
+    var x: SignalFixture = undefined;
+    var o = machine;
+    o.max_pending = 2;
+    try x.start(o);
+    defer x.stop();
+    try x.f.daemon.answer(&.{ login_answer, taken });
+    _ = x.s.report(slow("203.0.113.1"));
+    try x.s.flush();
+    try testing.expectEqual(.queued, x.s.report(slow("203.0.113.2")));
+    try testing.expectEqual(.merged, x.s.report(slow("203.0.113.1")));
+}
+
+test "how often an alert was refused is forgotten with the alert" {
+    const refused: Answer = .{ .status = 500 };
+    for ([_]bool{ true, false }) |by_verdict| {
+        var x: SignalFixture = undefined;
+        try x.start(machine);
+        defer x.stop();
+        x.s.options.bouncer = &x.f.b;
+        try x.f.daemon.answer(&.{ login_answer, refused, refused, if (by_verdict) answerOf(decision("20", "30s", "crowdsec", "Ip", "ban", "203.0.113.5"), "") else taken, refused });
+        _ = x.s.report(slow("203.0.113.5"));
+        for (0..2) |_| try testing.expectError(error.UnexpectedStatus, x.s.flush());
+        if (by_verdict) _ = try x.f.b.pull();
+        try x.s.flush();
+        try testing.expectEqual(0, x.s.stats().pending);
+        x.f.pass(60_000);
+        try testing.expectEqual(.queued, x.s.report(slow("203.0.113.5")));
+        for (0..2) |_| {
+            try testing.expectError(error.UnexpectedStatus, x.s.flush());
+            try testing.expectEqual(1, x.s.stats().pending);
+        }
+        try testing.expectEqual(0, x.s.stats().rejected);
+    }
+}
+
+test "the graver word that came while an alert did not arrive goes with its next attempt, and an alert that did leaves nothing behind" {
+    var x: SignalFixture = undefined;
+    try x.start(machine);
+    defer x.stop();
+    try x.f.daemon.answer(&.{ login_answer, .{ .status = 503 }, taken });
+    var one = slow("203.0.113.5");
+    one.remediation = false;
+    _ = x.s.report(one);
+    x.f.daemon.silent_from.store(2, .release);
+    {
+        const thread = try std.Thread.spawn(.{}, flushOn, .{&x.s});
+        defer thread.join();
+        defer x.f.daemon.silent_from.store(Daemon.never, .release);
+        try x.f.daemon.waitCount(2);
+        one.remediation = true;
+        one.ban_s = 90;
+        try testing.expectEqual(.merged, x.s.report(one));
+    }
+    try x.s.flush();
+    for ([_][]const u8{ "\"events_count\":2,", "\"remediation\":true", "\"duration\":\"90s\"" }) |part|
+        try testing.expect(std.mem.find(u8, x.f.daemon.last().body, part) != null);
+
+    x.f.pass(60_000);
+    x.wall.advance(60 * std.time.ns_per_s);
+    one.remediation = false;
+    one.ban_s = 0;
+    try testing.expectEqual(.queued, x.s.report(one));
+    try x.s.flush();
+    for ([_][]const u8{ "\"events_count\":1,", "\"start_at\":\"2027-01-01T09:39:57Z\"", "\"remediation\":false", "\"decisions\":[]" }) |part|
+        try testing.expect(std.mem.find(u8, x.f.daemon.last().body, part) != null);
+}
+
 // ── Events ──────────────────────────────────────────────────────────────────
+
+test "a body goes when it is as long as it may be, and all of them over one connection" {
+    var d: Daemon = undefined;
+    try d.start();
+    defer d.stop();
+    try d.answer(&.{.{ .body = "OK" }});
+    const line = "{\"message\":\"one\"}\n";
+    var e: Events = undefined;
+    try e.init(gpa, &d.client, .{ .url = d.url, .header = .{ .name = "X-Log-Key", .value = "v" }, .max_body = line.len });
+    defer e.deinit();
+    for (1..4) |n| {
+        try e.writer().writeAll("one\n");
+        try testing.expectEqual(n, d.seen.items.len);
+        try testing.expectEqualStrings(line, d.last().body);
+    }
+    try testing.expectEqual(1, d.connections.load(.monotonic));
+}
+
+test "a line there is no memory for is lost whole and counted, and the ones beside it go" {
+    var d: Daemon = undefined;
+    try d.start();
+    defer d.stop();
+    try d.answer(&.{.{ .body = "OK" }});
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var e: Events = undefined;
+    try e.init(failing.allocator(), &d.client, .{ .url = d.url, .header = .{ .name = "X-Log-Key", .value = "v" } });
+    defer e.deinit();
+    try e.writer().writeAll("one\n");
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try e.writer().splatByteAll('x', 4000);
+    try e.writer().writeAll("\n");
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(1, e.stats().lost);
+    try e.writer().writeAll("three\n");
+    try e.writer().flush();
+    try testing.expectEqualStrings("{\"message\":\"one\"}\n{\"message\":\"three\"}\n", d.last().body);
+    try testing.expectEqual(2, e.stats().sent);
+}
 
 test "log lines go out as JSON, one for each, whole or cut but never broken" {
     var d: Daemon = undefined;
