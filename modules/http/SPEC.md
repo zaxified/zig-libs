@@ -1092,6 +1092,23 @@ under *Anchoring*.
   that line removed the four HTTP/2 early connections fail and the eleven others pass (run by hand, 2027-01-01),
   and the test lane stays green (the recording has no ALPN). With the listener's probe made to answer false, every
   early connection fails.
+- **Delta mutation 2027-01-01 of the body limits of one route over HTTP/1.1 and of the refusal at the head** (the
+  production lines of that change in `mux.zig` and `Server.zig`: `RequestPreview` for an HTTP/1.1 head, `too_long` in
+  `admit`, `takeEnd`, `takeBody`, `finishJob` and `serveJob`, the two options handed on in `connMain`, `BodyClock`,
+  `bodyClocks`, `bodyOver`, the linger, the three places of `streamFn`, `serveOne` and `routeBodyCap`), ReleaseSafe,
+  schemata, the tests of the change, `credit_test.zig` and the octet corpus for each: 77 mutants, 73 killed, 3
+  equivalent, 1 unobservable, 0 open. The first run left 7 survivors. Three were gaps in the tests and have one
+  now: a refused request that brings more octets than it declared, `Options.body_limits` asked over HTTP/2 where
+  `h2_body_limits` is null and not where it is set, and the linger under its own clock. Two lines were cost only and
+  are gone (`takeEnd` marking a refused request complete; `max_bytes = maxInt(u64)` turned into "no limit" over
+  HTTP/1.1). Equivalent: the early return of `bodyClocks` without a reaper, where nothing reads what it would set.
+  Unobservable: the arming of a read for the end of the rate's window, since the stall timeout of a rated body is
+  that window and ends it one window later at most; a test would need a clock of its own with a tolerance under
+  300 ms. A read-only review of the change (2027-01-01) had one HIGH finding, which the run confirms: a refused
+  request that arrives whole in one write was reset and not answered, and the mutant that takes `takeEnd`'s branch
+  out fails the test written for it. Its two MEDIUM findings (the drain of an unread body on a route with
+  `timeout = 0` had no clock; no test held the request's deadline where a route leaves it) and the LOW ones are
+  fixed with tests.
 - **Delta mutation 2027-01-01 of 0-RTT on the TLS listener** (the production lines of that change in `Server.zig`,
   `h2_server.zig` and `tls_listener.zig`: the probe and its three uses, the listener's answer, `ReplayLock`, the two
   lines removed from `bind` and from the session put back), ReleaseSafe, schemata, the tests of `widen_test.zig` and
