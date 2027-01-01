@@ -8447,6 +8447,17 @@ test "mutation 2026-12-28: the keep-alive interval counts from the last write" {
 
 // ── the share of one client address ────────────────────────────────────────
 
+test "max_sessions_per_address: the name of an address is under a key its table draws, so two tables name one address differently" {
+    var x: HostNames = .{ .key = @splat(0) };
+    var y: HostNames = .{ .key = @splat(0) };
+    const a = try std.Io.net.IpAddress.parse("192.0.2.1", 1);
+    const in_x = x.of(a);
+    try testing.expect(in_x != y.of(a));
+    try testing.expect(!std.mem.eql(u8, &x.key, &y.key));
+    // One table names it the same every time.
+    try testing.expectEqual(in_x, x.of(a));
+}
+
 test "max_sessions_per_address: an address has so many sessions and is refused the next while they are in use; another address is served; a session that ends gives its place back" {
     const gpa = testing.allocator;
     const parse = std.Io.net.IpAddress.parse;
@@ -8535,6 +8546,59 @@ test "max_sessions_per_address: past its share an address gets the place of its 
     try testing.expectError(error.TooManySessions, s.createFor(true, a));
     try testing.expectEqual(@as(u64, 2), s.refusedForAddress());
     try testing.expect(s.hasTag(a4.tag) and s.hasTag(a5.tag));
+}
+
+test "max_sessions_per_address: a session that ends anywhere in its address's order leaves the order of the rest" {
+    const gpa = testing.allocator;
+    var s = Sessions.init(gpa);
+    defer s.deinit();
+    s.max_sessions = 16;
+    s.max_sessions_per_address = 3;
+    s.max_idle_ns = 0;
+    const a = try std.Io.net.IpAddress.parse("192.0.2.1", 1000);
+
+    const x1 = try s.createFor(false, a);
+    const x2 = try s.createFor(false, a);
+    const x3 = try s.createFor(false, a);
+    // The one in the middle ends, then the newer of the two that are left, and the address
+    // still knows its oldest.
+    try testing.expectEqual(@as(?u64, x2.tag), s.destroy(x2.id));
+    try testing.expectEqual(@as(?u64, x3.tag), s.destroy(x3.id));
+    const y2 = try s.createFor(false, a);
+    const y3 = try s.createFor(false, a);
+    const y4 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x1.tag), y4.evicted);
+    const y5 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, y2.tag), y5.evicted);
+    // Again from three: `y3`, `y4`, `y5` stand for `x1`, `x2`, `x3` below.
+    return orderOfTheRest(&s, a, y3, y4, y5);
+}
+
+fn orderOfTheRest(s: *Sessions, a: std.Io.net.IpAddress, x1: Sessions.Created, x2: Sessions.Created, x3: Sessions.Created) !void {
+    try testing.expectEqual(@as(?u64, x2.tag), s.destroy(x2.id));
+    const x4 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, null), x4.evicted);
+    const x5 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x1.tag), x5.evicted);
+    // The newest ends.
+    try testing.expectEqual(@as(?u64, x5.tag), s.destroy(x5.id));
+    const x6 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, null), x6.evicted);
+    const x7 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x3.tag), x7.evicted);
+    const x8 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x4.tag), x8.evicted);
+    // The newest is used again, which moves nothing; then the oldest, which makes it the newest.
+    try testing.expectEqual(@as(?u64, x8.tag), s.tagOf(x8.id));
+    try testing.expectEqual(@as(?u64, x6.tag), s.tagOf(x6.id));
+    const x9 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x7.tag), x9.evicted);
+    const x10 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x8.tag), x10.evicted);
+    const x11 = try s.createFor(false, a);
+    try testing.expectEqual(@as(?u64, x6.tag), x11.evicted);
+    try testing.expectEqual(@as(usize, 3), s.sessionsOf(a));
+    try testing.expectEqual(@as(usize, 3), s.map.count());
 }
 
 test "max_sessions_per_address: null is a quarter of `max_sessions` and at least 1; 0 counts nothing; a request without an address is counted for nobody; an IPv6 address is its /64" {
