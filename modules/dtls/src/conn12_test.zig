@@ -329,6 +329,12 @@ test "dtls12: RFC 6347 §4.2.1 HelloVerifyRequest — stateless server, cookie b
     // The right server accepts it: ServerHello carries message_seq 1.
     const f4 = try server.handleFlight(ch2, rnd, 0, &bufs.b);
     try testing.expectEqual(@as(u16, 1), (try handshake.decodeHeader(f4.out[record.plaintext_header_len..])).message_seq);
+    // The address is proved: a part of that ClientHello again is a duplicate
+    // like any other, and the flight is sent once more.
+    var part: [64]u8 = undefined;
+    var resent: [4096]u8 = undefined;
+    const dup = try server.handleFlight(try fragmentRecord(&part, 0, m12.HandshakeType.client_hello, 1, 2048, 0, 1), rnd, 0, &resent);
+    try testing.expectEqual(f4.out.len, dup.out.len);
     const f5 = try client.handleFlight(f4.out, rnd, 0, &bufs.a);
     const f6 = try server.handleFlight(f5.out, rnd, 0, &bufs.b);
     try testing.expect(f6.done);
@@ -356,7 +362,7 @@ test "dtls12: refuse_fragmented_client_hello: a cookie server keeps nothing of a
     var open = strict;
     open.hello_retry = null;
     const ch_type = m12.HandshakeType.client_hello;
-    var b: [7][64]u8 = undefined;
+    var b: [8][64]u8 = undefined;
     const cases = [_]struct { dg: []const u8, err: anyerror }{
         // 26 octets: the first octet of a ClientHello of 2048.
         .{ .dg = try fragmentRecord(&b[0], 0, ch_type, 0, 2048, 0, 1), .err = error.FragmentedClientHello },
@@ -366,6 +372,9 @@ test "dtls12: refuse_fragmented_client_hello: a cookie server keeps nothing of a
         // A later message, whole (it would be queued), and a part of one.
         .{ .dg = try fragmentRecord(&b[3], 0, m12.HandshakeType.client_key_exchange, 1, 20, 0, 20), .err = error.UnexpectedMessage },
         .{ .dg = try fragmentRecord(&b[4], 0, m12.HandshakeType.client_key_exchange, 1, 20, 0, 2), .err = error.UnexpectedMessage },
+        // A part of another message in the ClientHello's place (it would be
+        // the message in progress).
+        .{ .dg = try fragmentRecord(&b[7], 0, m12.HandshakeType.client_key_exchange, 0, 20, 0, 2), .err = error.UnexpectedMessage },
         // A record of the epoch after the handshake (it would be dropped).
         .{ .dg = try fragmentRecord(&b[5], 1, ch_type, 0, 20, 0, 20), .err = error.UnexpectedMessage },
         .{ .dg = "", .err = error.UnexpectedMessage },

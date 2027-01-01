@@ -1016,6 +1016,14 @@ stopped the timer for a connected peer; two of them survived, nothing reads that
 was removed. The 1.2 fix (the timer kept at the ServerHello) removed a line and has none to mutate; its test failed
 before the fix.
 
+**Delta mutation 2027-01-01, third** (`HelloRetryConfig.keepsNothing` and what each engine refuses by it,
+`checkWholeClientHello`, the numbers a HelloRetryRequest puts back): 25 mutants, 21 killed, 4 equivalent, 0 open.
+Four survived the first run, the whole suite included, and are killed by tests added here: both engines give back
+what a part of another message left behind, and past its start a server takes a part of a flight as any other does.
+The first of them found a defect: a 1.3 server kept after its HelloRetryRequest did not answer the first
+ClientHello again. Equivalent: the check of the role, three times (a client at its start is refused with
+`WrongState` before), and a fragment offset with the whole length (`decodeHeader` refuses it).
+
 ## Backlog / deferred
 
 Nothing is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs

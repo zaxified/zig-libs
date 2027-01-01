@@ -5089,6 +5089,12 @@ pub const Connection = struct {
         // server side, so it is not state the handshake depends on — which
         // matters, because this object is meant to be thrown away.
         self.saw_hello_retry_request = true;
+        // For the caller that keeps it all the same: the numbers go back to
+        // where a brand-new connection has them, so the first ClientHello
+        // again (this answer was lost) gets the same octets again. Left
+        // behind, they made it an old message that nobody answered.
+        self.peer_message_seq = null;
+        self.hs0.send_seq = 0;
         return .{ .out = record_bytes, .done = false };
     }
 
@@ -12571,7 +12577,7 @@ test "hello_retry.refuse_fragmented_client_hello (default true): a fragmented Cl
 }
 
 test "hello_retry.refuse_fragmented_client_hello: an ACK in front of the ClientHello changes nothing, and alone it leaves nothing" {
-    var cc = hrrClientConfig("hrr-psk");
+    var cc = hrrClientConfig(hrr_psk);
     var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x8a)));
     const rnd = seededForTest(&csprng);
     var b1: [4096]u8 = undefined;
@@ -12609,6 +12615,27 @@ test "hello_retry.refuse_fragmented_client_hello: an ACK in front of the ClientH
         // Before a whole one: answered.
         @memcpy(dg[front.len..][0..whole.len], whole);
         _ = try expectHelloRetryRequest((try server.handleFlight(dg[0 .. front.len + whole.len], rnd, 0, &out)).out);
+    }
+    // A part of some other message: nothing of it is left either. The number
+    // it claims, far ahead, would make the genuine ClientHello an old one.
+    {
+        const part = [_]u8{ content_type_handshake, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 13 } ++
+            [_]u8{ @backingInt(messages.HandshakeType.finished), 0, 0, 20, 0, 5, 0, 0, 0, 0, 0, 1, 0x42 };
+        var server = try Connection.serverInit(strict);
+        defer server.deinit();
+        try testing.expectError(error.UnexpectedMessage, server.handleFlight(&part, rnd, 0, &out));
+        try testing.expectEqual(@as(usize, 0), server.rx_flight_len);
+        // The ClientHello again, the answer having been lost: the same octets.
+        const hrr = (try server.handleFlight(whole, rnd, 0, &out)).out;
+        _ = try expectHelloRetryRequest(hrr);
+        var again: [1024]u8 = undefined;
+        try testing.expectEqualSlices(u8, hrr, (try server.handleFlight(whole, rnd, 0, &again)).out);
+        // With the address proved the server waits for the rest of a flight
+        // as any other does.
+        const ch2 = try whole_client.handleFlight(hrr, rnd, 0, &dg);
+        _ = try server.handleFlight(ch2.out, rnd, 0, &out);
+        try testing.expectEqual(State.wait_finished, server.state);
+        try testing.expect((try server.handleFlight("", rnd, 0, &dg)).need_more_data);
     }
     // Without the option, or without cookies, the rest is waited for.
     for ([_]Config{ loose, open }) |cfg| {
