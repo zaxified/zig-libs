@@ -84,6 +84,7 @@
 
 const std = @import("std");
 const keyedhash = @import("keyedhash");
+const host_table = @import("hosts.zig");
 const testkit = @import("testkit");
 const packet = @import("packet.zig");
 const topic = @import("topic.zig");
@@ -5584,9 +5585,123 @@ pub const TcpServer = struct {
     /// `TcpServer` is one listener: run one per port against the same broker,
     /// as Mosquitto's `listener 1883` and `listener 8883`.
     secure: ?Secure = null,
+    /// The most connections one client address may have at this listener at
+    /// once, counted from `accept` (one that is in its TLS handshake is one).
+    /// An address is an IPv4 address or an IPv6 /64, at any port. null, the
+    /// default: a quarter of `Config.max_connections`, at least 1. 0: no
+    /// bound. A socket past it is closed at once, before anything is started
+    /// for it (`refused().address`).
+    /// ⚠ Behind a TCP proxy or a NAT all clients are one address: set it to
+    /// what that address is to have, or to 0.
+    max_connections_per_address: ?u32 = null,
+    /// The caller's word about every accepted socket (see `Admission`);
+    /// null = everybody is let in. Set before `serve`.
+    admission: ?Admission = null,
+    /// The connections of each address, for `max_connections_per_address`.
+    hosts: host_table.Hosts = .{},
+    refused_full: std.atomic.Value(u64) = .init(0),
+    refused_address: std.atomic.Value(u64) = .init(0),
+    refused_admission: std.atomic.Value(u64) = .init(0),
 
     /// Standard MQTT port (1883; 8883 is MQTT over TLS).
     pub const default_port = 1883;
+
+    /// The caller's word about each accepted socket, before a task, a TLS
+    /// handshake or a byte of memory is spent on it: the place for a ban
+    /// list, or for a count of the caller's own (`abuseguard.Guard.admit`
+    /// and `connClosed` fit it).
+    pub const Admission = struct {
+        ctx: ?*anyopaque = null,
+        /// Called on the accept thread: it must not wait, the listener
+        /// accepts nobody else meanwhile. Not called for a socket that the
+        /// listener's own bounds refused.
+        admit: *const fn (ctx: ?*anyopaque, address: *const std.Io.net.IpAddress) Verdict,
+        /// Called once for every `.accept`, with its token: from the
+        /// connection's task when it is over, or from the accept thread when
+        /// it could not be started. null: there is nothing to give back.
+        gone: ?*const fn (ctx: ?*anyopaque, address: *const std.Io.net.IpAddress, token: usize) void = null,
+
+        pub const Verdict = union(enum) {
+            /// Serve it. The token comes back in `gone`.
+            accept: usize,
+            /// Close the socket. Nothing is sent.
+            refuse,
+        };
+    };
+
+    /// Accepted sockets that were closed at once, since `init`.
+    pub const Refused = struct {
+        /// The listener had `Config.max_connections` sockets, or there was no
+        /// memory to count one more address.
+        full: u64,
+        /// Its address had `max_connections_per_address`.
+        address: u64,
+        /// `admission` said so.
+        admission: u64,
+    };
+
+    pub fn refused(s: *const TcpServer) Refused {
+        return .{
+            .full = s.refused_full.load(.monotonic),
+            .address = s.refused_address.load(.monotonic),
+            .admission = s.refused_admission.load(.monotonic),
+        };
+    }
+
+    /// What `max_connections_per_address` comes to; 0 = no bound.
+    pub fn perAddress(s: *const TcpServer) u32 {
+        return s.max_connections_per_address orelse
+            @intCast(@max(1, @min(s.broker.config.max_connections / 4, std.math.maxInt(u32))));
+    }
+
+    /// What an accepted socket holds until its task is over.
+    const Entry = struct {
+        host: ?host_table.Host = null,
+        token: ?usize = null,
+    };
+
+    /// Whether the socket of `address` is served, and what it holds then.
+    fn admit(s: *TcpServer, address: *const std.Io.net.IpAddress) ?Entry {
+        // Sockets whose task is not over: each is one of the broker's
+        // connections or may yet be. Here and not only in `Broker.accept`,
+        // which a connection reaches after its TLS handshake: without this
+        // any number of handshakes ran at once, each to be refused there.
+        if (s.active.load(.acquire) >= s.broker.config.max_connections) {
+            _ = s.refused_full.fetchAdd(1, .monotonic);
+            return null;
+        }
+        var entry: Entry = .{};
+        const most = s.perAddress();
+        if (most != 0) {
+            const host = host_table.hostOf(address);
+            switch (s.hosts.enter(s.broker.allocator, host, most)) {
+                .in => entry.host = host,
+                .full => {
+                    _ = s.refused_address.fetchAdd(1, .monotonic);
+                    return null;
+                },
+                .no_memory => {
+                    _ = s.refused_full.fetchAdd(1, .monotonic);
+                    return null;
+                },
+            }
+        }
+        if (s.admission) |a| switch (a.admit(a.ctx, address)) {
+            .accept => |token| entry.token = token,
+            .refuse => {
+                _ = s.refused_admission.fetchAdd(1, .monotonic);
+                if (entry.host) |host| s.hosts.leave(host);
+                return null;
+            },
+        };
+        return entry;
+    }
+
+    /// Gives back what `admit` gave.
+    fn release(s: *TcpServer, address: *const std.Io.net.IpAddress, entry: Entry) void {
+        if (entry.token) |token| if (s.admission) |a| if (a.gone) |gone| gone(a.ctx, address, token);
+        if (entry.host) |host| s.hosts.leave(host);
+    }
 
     pub fn init(io: std.Io, broker: *Broker) TcpServer {
         // A broker that holds no subscription yet gets a key from `io`. Under
@@ -5601,6 +5716,7 @@ pub const TcpServer = struct {
 
     pub fn deinit(s: *TcpServer) void {
         if (s.listener) |*l| l.deinit(s.io);
+        s.hosts.deinit(s.broker.allocator);
         s.* = undefined;
     }
 
@@ -5672,13 +5788,18 @@ pub const TcpServer = struct {
                 },
             };
             backoff_ms = 10;
+            const entry = s.admit(&stream.socket.address) orelse {
+                stream.close(s.io);
+                continue;
+            };
             _ = s.active.fetchAdd(1, .acq_rel);
-            s.group.concurrent(s.io, connTask, .{ s, stream }) catch {
+            s.group.concurrent(s.io, connTask, .{ s, stream, entry }) catch {
                 // A failed spawn must never run the handler inline on this
                 // accept thread — a client that never completes CONNECT
                 // (keep_alive_s == 0 ⇒ waitReadable blocks forever) would then
                 // wedge accept() permanently. Reject the stream and keep going.
                 _ = s.active.fetchSub(1, .acq_rel);
+                s.release(&stream.socket.address, entry);
                 stream.close(s.io);
                 continue;
             };
@@ -5695,9 +5816,12 @@ pub const TcpServer = struct {
         }
     }
 
-    fn connTask(s: *TcpServer, stream: std.Io.net.Stream) void {
+    fn connTask(s: *TcpServer, stream: std.Io.net.Stream, entry: Entry) void {
         // After everything `connMain` defers, so a zero count means closed.
         defer if (s.active.fetchSub(1, .acq_rel) == 1) s.io.futexWake(u32, &s.active.raw, 1);
+        // Before the count falls: a `serve` that saw zero may be followed by
+        // `deinit`.
+        defer s.release(&stream.socket.address, entry);
         s.connMain(stream);
     }
 
@@ -12733,4 +12857,142 @@ test "a connection for which no task starts is closed and not waited for" {
     guard.await(io);
     try testing.expectError(error.EndOfStream, got);
     try served;
+}
+
+test "accept: the listener's sockets against `max_connections` first, then the address against its share, then `admission`; a refusal leaves nothing counted and what was given comes back once" {
+    const parse = std.Io.net.IpAddress.parse;
+    const Door = struct {
+        asked: u32 = 0,
+        refusing: bool = false,
+        back: u32 = 0,
+        tokens: usize = 0,
+        last: std.Io.net.IpAddress = undefined,
+
+        fn admit(ctx: ?*anyopaque, address: *const std.Io.net.IpAddress) TcpServer.Admission.Verdict {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            d.asked += 1;
+            d.last = address.*;
+            return if (d.refusing) .refuse else .{ .accept = 100 + d.asked };
+        }
+
+        fn gone(ctx: ?*anyopaque, address: *const std.Io.net.IpAddress, token: usize) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(address.eql(&d.last));
+            d.back += 1;
+            d.tokens += token;
+        }
+    };
+    var door: Door = .{};
+    var b = Broker.init(testing.allocator, .{ .max_connections = 8 });
+    defer b.deinit();
+    var s: TcpServer = .{ .io = testing.io, .broker = &b };
+    defer s.hosts.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), s.perAddress());
+    s.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
+
+    const a = try parse("2001:db8:0:1::1", 1000);
+    const same = try parse("2001:db8:0:1:ffff::2", 2000);
+    const other = try parse("2001:db8:0:2::1", 1000);
+    const host = host_table.hostOf(&a);
+
+    const first = s.admit(&a).?;
+    try testing.expectEqual(@as(?host_table.Host, host), first.host);
+    try testing.expectEqual(@as(?usize, 101), first.token);
+    const second = s.admit(&same).?;
+    try testing.expectEqual(@as(?usize, 102), second.token);
+    try testing.expectEqual(@as(u32, 2), s.hosts.of(host));
+    // The address has its share: closed, and nobody is asked.
+    try testing.expect(s.admit(&a) == null);
+    try testing.expectEqual(@as(u32, 2), door.asked);
+    try testing.expectEqual(TcpServer.Refused{ .full = 0, .address = 1, .admission = 0 }, s.refused());
+    try testing.expectEqual(@as(u32, 2), s.hosts.of(host));
+    // Another address is not counted with it.
+    const third = s.admit(&other).?;
+    try testing.expectEqual(@as(?usize, 103), third.token);
+    try testing.expect(door.last.eql(&other));
+
+    // What `admission` refuses has no place.
+    door.refusing = true;
+    try testing.expect(s.admit(&other) == null);
+    try testing.expectEqual(@as(u32, 4), door.asked);
+    try testing.expectEqual(TcpServer.Refused{ .full = 0, .address = 1, .admission = 1 }, s.refused());
+    try testing.expectEqual(@as(u32, 1), s.hosts.of(host_table.hostOf(&other)));
+    try testing.expectEqual(@as(u32, 0), door.back);
+    door.refusing = false;
+
+    // As many sockets as the broker has connections: nothing else is looked at.
+    s.active.store(8, .release);
+    try testing.expect(s.admit(&other) == null);
+    try testing.expectEqual(@as(u32, 4), door.asked);
+    try testing.expectEqual(TcpServer.Refused{ .full = 1, .address = 1, .admission = 1 }, s.refused());
+    try testing.expectEqual(@as(u32, 1), s.hosts.of(host_table.hostOf(&other)));
+    s.active.store(7, .release);
+    const fourth = s.admit(&other).?;
+    try testing.expectEqual(@as(?usize, 105), fourth.token);
+    s.active.store(0, .release);
+
+    // Each gives back its place and its token, once.
+    door.last = a;
+    s.release(&a, first);
+    try testing.expectEqual(@as(u32, 1), s.hosts.of(host));
+    try testing.expectEqual(@as(u32, 1), door.back);
+    s.release(&a, second);
+    try testing.expectEqual(@as(usize, 1), s.hosts.count());
+    door.last = other;
+    s.release(&other, third);
+    s.release(&other, fourth);
+    try testing.expectEqual(@as(usize, 0), s.hosts.count());
+    try testing.expectEqual(@as(u32, 4), door.back);
+    try testing.expectEqual(@as(usize, 101 + 102 + 103 + 105), door.tokens);
+
+    // No bound for an address: nothing is counted, and the rest is as before.
+    s.max_connections_per_address = 0;
+    try testing.expectEqual(@as(u32, 0), s.perAddress());
+    for (0..5) |_| {
+        const e = s.admit(&a).?;
+        try testing.expectEqual(@as(?host_table.Host, null), e.host);
+        s.release(&a, e);
+    }
+    try testing.expectEqual(@as(usize, 0), s.hosts.count());
+    try testing.expectEqual(@as(u32, 9), door.back);
+
+    // And without `admission` there is no token, and nobody to tell.
+    s.admission = null;
+    s.max_connections_per_address = 1;
+    const alone = s.admit(&a).?;
+    try testing.expectEqual(@as(?usize, null), alone.token);
+    try testing.expect(s.admit(&same) == null);
+    s.release(&a, alone);
+    try testing.expectEqual(@as(u32, 9), door.back);
+    try testing.expectEqual(TcpServer.Refused{ .full = 1, .address = 2, .admission = 1 }, s.refused());
+}
+
+test "accept: without memory to count an address its socket is refused, and that is not the address's doing" {
+    var none = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var b = Broker.init(none.allocator(), .{});
+    defer b.deinit();
+    var s: TcpServer = .{ .io = testing.io, .broker = &b };
+    const a = try std.Io.net.IpAddress.parse("192.0.2.1", 1000);
+    try testing.expect(s.admit(&a) == null);
+    try testing.expectEqual(TcpServer.Refused{ .full = 1, .address = 0, .admission = 0 }, s.refused());
+    try testing.expectEqual(@as(usize, 0), s.hosts.count());
+}
+
+test "max_connections_per_address: null is a quarter of `Config.max_connections` and at least 1; a number is that number; 0 is no bound" {
+    for ([_]struct { max: usize, given: ?u32, most: u32 }{
+        .{ .max = 1024, .given = null, .most = 256 },
+        .{ .max = 8, .given = null, .most = 2 },
+        .{ .max = 7, .given = null, .most = 1 },
+        .{ .max = 3, .given = null, .most = 1 },
+        .{ .max = 0, .given = null, .most = 1 },
+        .{ .max = std.math.maxInt(usize), .given = null, .most = @intCast(@min(std.math.maxInt(usize) / 4, std.math.maxInt(u32))) },
+        .{ .max = 1024, .given = 5, .most = 5 },
+        .{ .max = 4, .given = 4096, .most = 4096 },
+        .{ .max = 1024, .given = 0, .most = 0 },
+    }) |case| {
+        var b = Broker.init(testing.allocator, .{ .max_connections = case.max });
+        defer b.deinit();
+        const s: TcpServer = .{ .io = testing.io, .broker = &b, .max_connections_per_address = case.given };
+        try testing.expectEqual(case.most, s.perAddress());
+    }
 }

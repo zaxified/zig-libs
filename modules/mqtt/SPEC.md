@@ -470,6 +470,35 @@ std's fixed Wyhash a client could subscribe to colliding levels and make each
 SUBSCRIBE and PUBLISH walk them one by one under the broker lock. Iteration order
 of a node's children is not observable.
 
+## Who the listener lets in
+
+`TcpServer` decides about a socket on the accept thread, before it starts a task for it, in this order
+(`TcpServer.admit`):
+
+1. **The listener's sockets against `Config.max_connections`.** A socket whose task is not over is one of the
+   broker's connections or may yet be, so the listener has no more of them than the broker has places. Before
+   2027-01-01 the bound was met only in `Broker.accept`, which a connection reaches after `Secure.openFn`: with
+   `secure` set, any number of sockets sat in their TLS handshake at once, two tasks each, and any number of
+   complete handshakes were paid for and then refused.
+2. **The address against its share**, `max_connections_per_address`: null (the default) is a quarter of
+   `Config.max_connections` and at least 1, 0 is no bound. An address is an IPv4 address or the /64 of an IPv6
+   one (`hosts.zig`; an IPv4-mapped IPv6 address is the IPv4 address): one host opening `max_connections` sockets
+   with keep-alive 0 held every place of the broker, and the caller had no way to stop it short of its own accept
+   loop. The table (`hosts.Hosts`) holds the addresses that have a socket now, under a spin lock taken at accept
+   and at the end of a connection's task, and a hash key of its own (`keyedhash`), so its size and the length of a
+   lookup are not the client's to choose. Without memory for one more address the socket is refused.
+3. **`admission`**, the caller's word with the address: `.accept` with a token, or `.refuse`. `gone` gives the
+   token back once, from the connection's task when it is over, or from the accept thread when no task could be
+   started. It is not asked about a socket that 1 or 2 refused, and what it refuses takes no place in 2.
+
+A refused socket is closed with nothing sent (a CONNACK needs the CONNECT first, which is what the refusal is
+there not to wait for). `refused()` counts them by reason. The share is counted from accept to the end of the
+connection's task, so a connection that is being torn down still has its place for that moment.
+
+The default bites where many clients are one address: behind a TCP proxy (the broker reads no PROXY header) or a
+NAT. That is said at the option and in the README; the other choice, no bound unless asked for, is what the
+audit found.
+
 ## Anchoring
 
 **Anchor grade:** class A · oracle EXTERNAL
@@ -545,14 +574,15 @@ retried with a back-off of 10 ms to 1 s.
 
 ## Backlog / deferred
 
-- **`TcpServer` counts connections after the TLS handshake, and has no share per address** (2026-12-31, exposure
-  audit; read from the code, not run). `connMain` starts the watchdog task, runs `Secure.openFn`, starts the
-  outbox, and only then calls `Broker.accept`, where `max_connections` is; `acceptUntilShutdown` starts a task
-  for every accepted socket without a check. With `secure` set, any number of sockets that send nothing sit in the
-  handshake for up to its timeout, each with two tasks, and any number of complete handshakes are paid for before
-  the refusal. There is no limit per address and no hook at accept. The failing test: `max_connections = 2`, a
-  `Secure` whose `openFn` counts and blocks, ten connections; the count must not pass 2. Size: S for the count,
-  M with a hook.
+- **`TcpServer` counted connections after the TLS handshake, and had no share per address: done 2027-01-01**
+  (exposure audit of 2026-12-31; "Who the listener lets in" above). What is left of it:
+  (a) the count at accept is each listener's own, and `Config.max_connections` is the broker's: two listeners
+  of one broker can have that many sockets in their handshake each, and an address its share at each. One table
+  for a broker's listeners needs them to know of each other, which they do not. Size: S.
+  (b) The rule for what one address is (IPv4 address or IPv6 /64) is written here, in `quic` and in `http3`:
+  one place in the collection for it, when a fourth module wants it. Size: S.
+  (c) Nothing is counted for an authenticated client: the share is of an address, which a NAT's clients have
+  together. A share by user name would need the CONNECT, so it can only bound what comes after it.
 
 
 None open.

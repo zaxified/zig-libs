@@ -152,6 +152,8 @@ test {
     _ = acl;
     _ = @import("ws_recipe_test.zig");
     _ = @import("tls_recipe_test.zig");
+    _ = @import("hosts.zig");
+    _ = @import("listener_hosts_test.zig");
     _ = bridge;
     _ = @import("bridge_test.zig");
     _ = @import("fuzz_session_test.zig");
