@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3113/3488, 375 eq) · src 7cb90ba3c5fc1267
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3186/3565, 379 eq) · src 8e9fc59b81ce536a
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -1092,6 +1092,23 @@ under *Anchoring*.
   that line removed the four HTTP/2 early connections fail and the eleven others pass (run by hand, 2027-01-01),
   and the test lane stays green (the recording has no ALPN). With the listener's probe made to answer false, every
   early connection fails.
+- **Delta mutation 2027-01-01 of the body limits of one route over HTTP/1.1 and of the refusal at the head** (the
+  production lines of that change in `mux.zig` and `Server.zig`: `RequestPreview` for an HTTP/1.1 head, `too_long` in
+  `admit`, `takeEnd`, `takeBody`, `finishJob` and `serveJob`, the two options handed on in `connMain`, `BodyClock`,
+  `bodyClocks`, `bodyOver`, the linger, the three places of `streamFn`, `serveOne` and `routeBodyCap`), ReleaseSafe,
+  schemata, the tests of the change, `credit_test.zig` and the octet corpus for each: 77 mutants, 73 killed, 3
+  equivalent, 1 unobservable, 0 open. The first run left 7 survivors. Three were gaps in the tests and have one
+  now: a refused request that brings more octets than it declared, `Options.body_limits` asked over HTTP/2 where
+  `h2_body_limits` is null and not where it is set, and the linger under its own clock. Two lines were cost only and
+  are gone (`takeEnd` marking a refused request complete; `max_bytes = maxInt(u64)` turned into "no limit" over
+  HTTP/1.1). Equivalent: the early return of `bodyClocks` without a reaper, where nothing reads what it would set.
+  Unobservable: the arming of a read for the end of the rate's window, since the stall timeout of a rated body is
+  that window and ends it one window later at most; a test would need a clock of its own with a tolerance under
+  300 ms. A read-only review of the change (2027-01-01) had one HIGH finding, which the run confirms: a refused
+  request that arrives whole in one write was reset and not answered, and the mutant that takes `takeEnd`'s branch
+  out fails the test written for it. Its two MEDIUM findings (the drain of an unread body on a route with
+  `timeout = 0` had no clock; no test held the request's deadline where a route leaves it) and the LOW ones are
+  fixed with tests.
 - **Delta mutation 2027-01-01 of 0-RTT on the TLS listener** (the production lines of that change in `Server.zig`,
   `h2_server.zig` and `tls_listener.zig`: the probe and its three uses, the listener's answer, `ReplayLock`, the two
   lines removed from `bind` and from the session put back), ReleaseSafe, schemata, the tests of `widen_test.zig` and
@@ -1503,8 +1520,16 @@ under the connection's limits (what the hook's presence alone changes is the las
   `State.body`, neither while the server collects it nor while its handler waits for it (`Gate.awaiting_body`). Its octets
   still count in `Waits.received`: on a connection with another body that is late they pass for that one's, as any
   second stream's do.
-- `max_bytes` stands in for `max_body_bytes`; `std.math.maxInt(u64)` is "none". It is held to the octets as they arrive, as
-  the connection's is: a `content-length` over it is not refused at the head. For a body a handler reads it is that
+- `max_bytes` stands in for `max_body_bytes`; `std.math.maxInt(u64)` is "none". A request whose head declares more than its
+  limit, the route's or else the connection's, is answered 413 when the head is taken in (`Job.too_long`, set in `admit`):
+  no octet of its body is kept, its handler does not run, and only its stream ends (RST_STREAM with NO_ERROR after the
+  answer over HTTP/2, a request to stop over HTTP/3), because nothing of it holds the connection's window. Its octets are
+  dropped uncounted, so a request that arrives whole before it is answered (a small body in one write) is not short or
+  long by them: its end is taken (`takeEnd`), the 413 follows, and nothing is left to stop. The head is checked first
+  (`checkHead`): one that is malformed is reset as any other, and any other refusal of it gives way to the 413, the
+  order of HTTP/1.1. A request whose
+  head ends it is not judged by what it declares. Beyond that the limit is held to the octets as they arrive, as
+  the connection's is. For a body a handler reads it is that
   request's own count (`StreamBody`'s budget). For a body the server collects, the request's own octets are held to it, and
   the connection's sum of collected bodies to the larger of it and the connection's value: one connection can make the
   server hold the largest limit a route has, not that times the streams. (With `max_body_bytes = null` there is no sum to
@@ -1523,9 +1548,57 @@ under the connection's limits (what the hook's presence alone changes is the las
   then have a rate: two more takes of the lock around each such wait, as with `body_rate`. Over HTTP/3 that is seen in one
   more place, whatever the hook answers: a handler that has answered and waits for more of its body is then known to wait,
   and counts as one that starves beside octets held back for others (`hungry`), as it does with `body_rate`.
-- HTTP/1.1 has no such hook (`Server.Options.max_body_bytes` and the read timeouts hold for every route): backlog.
 
-Tests: `mux_test.zig` "body_limits …" (three: out of the clock, collected and read, with a dispatcher and without, and when
+**Over HTTP/1.1** (2027-01-01; `Server.Options.body_limits`, which HTTP/2 is asked through as well where `h2_body_limits`
+is null, and `StreamOptions.body_limits`). The same function type and the same answer. `RequestPreview` has no field list
+there (`fields` is empty) but the parsed head (`first`), and `get`, `method` and `path` answer from it under the names of
+HTTP/2: `:method`, `:path` (the target in origin form, as sent), `:authority` (the host), `:scheme`, and any field,
+whatever its case on the wire. So one function serves the three protocols. Asked in `serveOne` once the head passed its
+framing checks, for a request with a body only (a length that is not 0, or chunked), before the 413 for a declared length
+and so before a `100 Continue`.
+
+- `max_bytes` stands in for `max_body_bytes` in both places that one is used: the refusal of a declared length before the
+  handler runs, and the count a chunked body is read against (`RequestBody.Capped`). It may be larger than the
+  connection's; over HTTP/1.1 nothing is summed, the body is never held. `Server.BodyLimit` in a handler still only lowers it.
+- The clocks of a body over HTTP/1.1 are not those of the rule above: the handler always reads it, and the server has
+  `read_timeout_ms` for one read that stands and `request_timeout_ms` for head and body together, which is its bound on
+  a body that dribbles. `timeout` stands in for the first while the body is read (`TimeoutReader.body.stall_ms`); `rate`
+  for the second. `rate = 0` takes the request's deadline off. A rate takes it off and puts the rule of HTTP/2 in its
+  place: the time that reads of the body waited is summed (`BodyClock.waited_ns`), and whenever it reaches the window
+  (`timeout`, else `read_timeout_ms`) the octets those reads brought are held to `rate` times the window; enough begins
+  the next window at nothing. Time in which the handler does not read is not counted, as over HTTP/2 the clock stands
+  while nobody waits. Each read is armed for the earliest moment at which the body would be late if nothing more came
+  (the rest of the window, or with enough octets already the end of the next), so the reaper ends a read that stands;
+  a body that is late between two reads is found at the next. `timeout = 0` takes all three off. `rate` left null keeps
+  the request's deadline, so `timeout` and `max_bytes` alone do not let an upload take longer than `request_timeout_ms`.
+- A rate needs a time to be judged by: on a server with `read_timeout_ms = 0` and no `timeout` from the route it does
+  nothing and the deadline stays. Counted are octets as the socket gives them: the framing of a chunked body and, under
+  TLS, the records, not the plaintext. So a rate bounds what the client has to send, and `max_bytes` what the body
+  comes to.
+- The clocks are set on the socket loop's reader through `ConnControl`, and hold while the handler has the request.
+  When it is done they are gone (`TimeoutReader.bodyOver`): what it left unread is read under the server's clocks, with
+  the request's deadline back where the route took it off and the handler set none. That is the drain before the next
+  request, which a route with `timeout = 0` would otherwise leave without any clock (a handler that answers 401
+  without reading, a client that then stops: the connection held for good). The second a connection lingers before a
+  close (`lingerUnread`) has its own clock and not the route's either. A stream served by `serveStream` has none (the
+  caller's transport has its own); `max_bytes` holds there.
+  A server without any timeout runs no reaper, and the clocks do nothing, as `Request.setReadDeadline`.
+- `path()` of the preview is the path the handler is routed on (`Request.path`, dot segments removed), so a way around
+  in dot segments is the same route; `get(":path")` is the target as sent. Over HTTP/2 and HTTP/3 `path()` is still
+  `:path` as sent (backlog).
+
+Tests: `route_body_test.zig` "body_limits over HTTP/1.1: …" (three: the size above and below the connection's, declared
+and chunked, and whether the handler ran; when it is asked and what it sees, `100 Continue`; on a `Server` with a socket
+the server's own two clocks for a route the hook leaves alone, `timeout = 0`, a `timeout` with `rate = 0`, a `timeout`
+alone, a rate that a fast body meets for three times the request's deadline and a slow one does not, the next
+request of the connection under the server's clocks again, and a body its handler left unread that dribbles past the
+request's deadline). In `Server.zig` two more without a socket: what each answer of the hook sets on the reader and the
+end of the handler takes back, and the arithmetic of the rate's windows. `mux_test.zig` "a content-length over a
+body's limit is answered at the head, and the connection goes on" (the route's limit and the connection's, collected
+and read, with a dispatcher and without, a length equal to the limit, a route without one, the whole request in one
+write, fewer octets than declared, a malformed head).
+
+Tests of the hook over HTTP/2: `mux_test.zig` "body_limits …" (three: out of the clock, collected and read, with a dispatcher and without, and when
 the hook is asked; a rate, a longer time, a time where the connection has none, and no rate where it has one; `max_bytes`
 below, above, none, and the sum of two collected bodies), `h2_server.zig` "waits: a body that body_limits left without a
 clock …", `Client.zig` "Server.Options.h2_body_limits reaches …" (a `Server` over h2c), and `http3`
@@ -1587,14 +1660,13 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   HTTP/1.1 still pays 90 instructions a request (11.71 → 11.80 thousand), because `Server.zig` builds every
   `ResponseWriter` with `usableAltSvc(opts.alt_svc)`, which runs `h1.isValidFieldValue` over the option each time;
   `mux` checks it once a connection (`admit`). Wanted there: once a connection, or when the options are taken. Size: S.
-- **HTTP/1.1 has no body limits for one route** (2026-12-30; HTTP/2 and HTTP/3 have `body_limits`). `Server.Options.max_body_bytes`
-  is checked against `Content-Length` before the handler runs and holds for every route; nginx has `client_max_body_size`
-  for a location, Go `http.MaxBytesReader` in a handler. The hook would need a preview of an HTTP/1.1 head
-  (`RequestPreview` holds HPACK fields), or a call on `Request` that raises the budget of `req.reader()` before the first
-  read, plus a way to skip the pre-dispatch 413. Size: M.
-- **`body_limits.max_bytes` is not held to a declared `content-length` at the head** (2026-12-30), as the connection's
-  `max_body_bytes` is not over HTTP/2 and HTTP/3: the 413 comes when the octets do. A streamed request's declared length
-  is known in `admit` (`Job.remaining`), so the refusal could come before a body octet; HTTP/1.1 does that. Size: S.
+- **The refusal of a declared length at the head has no test over HTTP/3** (2027-01-01). The code is `mux`'s and runs
+  for both protocols; `mux_test.zig` runs it over HTTP/2, `http3`'s suite passes with it and has no test of its own
+  for it (a request to stop, and the connection going on). Size: S.
+- **Over HTTP/2 and HTTP/3 the preview of `body_limits` and `stream_request` has the path as sent** (2027-01-01): a
+  hook that tells routes apart by prefix does not see `/a/../upload` as the handler will, so a route with a smaller
+  limit than the rest can be reached under the rest's. Over HTTP/1.1 `path()` is the handler's path. Wanted: the same
+  there (`checkOriginPath`, `normalizePathInto` on `:path` before the hooks are asked). Size: S.
 - **A CONNECT's `head.content_length` is not held to the octets received** (2026-12-29, a review): a handler that passes it
   on to an HTTP/1.1 upstream must not trust it. To document. Size: S.
 - **Test `go_oracle` max_conns hung once** (2026-12-28, four copies side by side); not in 180 runs since, cause unknown.

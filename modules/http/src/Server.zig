@@ -931,10 +931,49 @@ pub const Options = struct {
     h2_stream_request: ?H2StreamRequestFn = null,
     /// The limits of a request's body for one route over HTTP/2, where they
     /// differ from `h2_limits.body_timeout`, `h2_limits.body_rate` and
-    /// `max_body_bytes`: see `h2_server.Options.body_limits`. HTTP/1.1 has no
-    /// such hook: its bodies are bounded by `max_body_bytes` and the read
-    /// timeouts of the connection.
+    /// `max_body_bytes`: see `h2_server.Options.body_limits`. Null: `body_limits`
+    /// is asked over HTTP/2 as well.
     h2_body_limits: ?H2BodyLimitsFn = null,
+    /// The limits of a request's body for one route, over HTTP/1.1 and (where
+    /// `h2_body_limits` is null) over HTTP/2: asked once for a request that
+    /// brings a body, with `context` and a preview of its head, before a body
+    /// octet is looked at and before a `100 Continue` invites one. A field of
+    /// the answer left null keeps the server's value. Over HTTP/1.1:
+    ///
+    /// - `max_bytes` stands in for `max_body_bytes`, above it or below: a
+    ///   `Content-Length` over it is answered 413 before the handler runs, a
+    ///   chunked body is held to it as it is read. `std.math.maxInt(u64)`: no
+    ///   limit.
+    /// - `timeout` (nanoseconds, taken up to the next millisecond) stands in
+    ///   for `read_timeout_ms` while the body is read: the longest one read of
+    ///   it may wait for an octet. 0: the body has no clock at all, neither
+    ///   this one nor `request_timeout_ms` nor a rate.
+    /// - `rate` (octets a second) stands in for `request_timeout_ms`, which is
+    ///   this protocol's bound on a body that comes an octet at a time. 0: no
+    ///   such bound, an octet in every `timeout` is enough. Otherwise the
+    ///   body is judged as over HTTP/2: whenever its reads have waited for
+    ///   `timeout` together (the route's, else `read_timeout_ms`), fewer
+    ///   octets than `rate` times that are too few, and the connection ends
+    ///   as for any read that timed out. Time in which nobody reads the body
+    ///   is not counted. A rate without any such time to judge it by does
+    ///   nothing, and `request_timeout_ms` stays. The octets counted are the
+    ///   connection's: the framing of a chunked body and, under TLS, of its
+    ///   records are among them, so the rate bounds what the client has to
+    ///   send, and `max_bytes` what the body comes to.
+    ///
+    /// The route's clocks hold while its handler has the request. What the
+    /// handler leaves unread is read under the server's again, with the
+    /// request's deadline back (before the next request), or for the second
+    /// a connection lingers before it closes.
+    ///
+    /// The clocks need the server's own (any of its timeouts set), as
+    /// `Request.setReadDeadline` does, which moves the deadline of a request
+    /// from its handler all the same. The hook runs on the connection's task:
+    /// a decision on the fields, nothing that waits. Over HTTP/1.1 the
+    /// preview's `path()` is the path the handler is routed on; over HTTP/2
+    /// it is `:path` as sent, with its dot segments, so there a route is to be
+    /// told from the others toward the stricter side.
+    body_limits: ?BodyLimitsFn = null,
     /// Hand HTTP/2 `CONNECT` to the handler (the stream is the tunnel) instead
     /// of answering 501: see `h2_server.Options.allow_connect`.
     h2_allow_connect: bool = false,
@@ -974,6 +1013,12 @@ pub const H2BodyLimits = h2s.BodyLimits;
 
 /// Re-export of `h2_server.RequestPreview` — what `h2_stream_request` sees.
 pub const H2RequestPreview = h2s.RequestPreview;
+
+/// The same three for `Options.body_limits` and `StreamOptions.body_limits`,
+/// which are asked over HTTP/1.1 too.
+pub const BodyLimitsFn = h2s.BodyLimitsFn;
+pub const BodyLimits = h2s.BodyLimits;
+pub const RequestPreview = h2s.RequestPreview;
 
 /// Re-export of `h2_server.Dispatcher` for `Options.h2_dispatcher`.
 pub const H2Dispatcher = h2s.Dispatcher;
@@ -2060,7 +2105,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 // is documented as h1-only for that reason.
                 .limits = o.h2_limits,
                 .stream_request = o.h2_stream_request,
-                .body_limits = o.h2_body_limits,
+                .body_limits = o.h2_body_limits orelse o.body_limits,
                 .allow_connect = o.h2_allow_connect,
                 .websocket = o.h2_websocket,
                 .priorities = o.h2_priorities,
@@ -2088,6 +2133,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         .early = if (tls_sess) |t| t.early() else null,
         .max_request_line_bytes = o.max_request_line_bytes,
         .max_body_bytes = o.max_body_bytes,
+        .body_limits = o.body_limits,
         .on_conn_state = o.on_conn_state,
         .on_conn_state_ctx = o.on_conn_state_ctx,
         .on_error = o.on_error,
@@ -2195,6 +2241,8 @@ const max_unread_linger = 1024 * 1024;
 /// nothing is waited for then.
 fn lingerUnread(io: std.Io, stream: net.Stream, tr: *TimeoutReader) void {
     if (tr.watch == null) return;
+    // Its own clock alone: not the request's, nor its route's (`body_limits`).
+    tr.body = .{};
     tr.deadline_ns = 0;
     tr.keep_alive_wait = false;
     tr.phase = .body;
@@ -2383,6 +2431,10 @@ const TimeoutReader = struct {
     keep_alive_wait: bool = false,
     /// A request head has arrived on this connection.
     had_request: bool = false,
+    /// What `Options.body_limits` said of the clocks of the request in hand.
+    /// Set when its head is in (`bodyClocks`), gone when its handler is done
+    /// (`bodyOver`): no connection waits for a next request with it.
+    body: BodyClock = .{},
     reader: Reader,
     timed_out: bool = false,
     /// The read that failed last did so because its task was canceled. The
@@ -2407,6 +2459,83 @@ const TimeoutReader = struct {
                 .end = 0,
             },
         };
+    }
+
+    /// One route's clocks for a body over HTTP/1.1 (`Options.body_limits`).
+    const BodyClock = struct {
+        /// In place of `timeout_ms` for a read of the body. Null: that one.
+        stall_ms: ?u32 = null,
+        /// The rate: the octets that `window_ns` of waiting has to bring.
+        /// 0: no rate.
+        need: u64 = 0,
+        window_ns: u64 = 0,
+        /// How long reads have waited in the window, and what they brought.
+        waited_ns: u64 = 0,
+        octets: u64 = 0,
+        /// The request's deadline that the route took off (`deadline_ns`),
+        /// for what is read of the body after its handler (`bodyOver`).
+        took_deadline_ns: u64 = 0,
+
+        /// How long a read that begins to wait now may wait before the body
+        /// is late by its rate. Null: it is late.
+        fn left(b: *BodyClock) ?u64 {
+            if (b.waited_ns >= b.window_ns) {
+                if (b.octets < b.need) return null;
+                b.waited_ns = 0;
+                b.octets = 0;
+            }
+            const rest = b.window_ns - b.waited_ns;
+            // With enough already, the window that ends first is the next one, with nothing in it.
+            return if (b.octets >= b.need) rest + b.window_ns else rest;
+        }
+
+        /// A read waited for `ns` and brought `n` octets.
+        fn count(b: *BodyClock, ns: u64, n: usize) void {
+            b.waited_ns += ns;
+            if (b.waited_ns >= b.window_ns and b.octets >= b.need) {
+                // The window ended within this wait, with enough: what came
+                // now came at the end of the wait, into the next one.
+                b.waited_ns -= b.window_ns;
+                b.octets = 0;
+            }
+            b.octets += n;
+        }
+    };
+
+    /// The head of a request is in and its route has limits of its own. See
+    /// `Options.body_limits` for what each field means here.
+    fn bodyClocks(t: *TimeoutReader, limits: BodyLimits) void {
+        t.body = .{};
+        if (t.watch == null) return;
+        if (limits.timeout) |ns| {
+            if (ns == 0) {
+                // No clock at all, the request's deadline included.
+                t.body.stall_ms = 0;
+                t.body.took_deadline_ns = t.deadline_ns;
+                t.deadline_ns = 0;
+                return;
+            }
+            t.body.stall_ms = std.math.cast(u32, std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable) orelse std.math.maxInt(u32);
+        }
+        const rate = limits.rate orelse return;
+        const window_ms: u64 = t.body.stall_ms orelse t.timeout_ms;
+        // Nothing to judge a rate by: the request's deadline stays.
+        if (rate != 0 and window_ms == 0) return;
+        t.body.took_deadline_ns = t.deadline_ns;
+        t.deadline_ns = 0;
+        if (rate == 0) return;
+        t.body.window_ns = window_ms * std.time.ns_per_ms;
+        t.body.need = @max(1, @as(u64, rate) * window_ms / std.time.ms_per_s);
+    }
+
+    /// The handler is done with the request. What it left of the body is
+    /// read under the server's clocks (the drain before the next request,
+    /// the linger before a close): nobody asked for those octets, so the
+    /// route's patience is not theirs. The request's deadline is back where
+    /// the route took it off and the handler set none of its own.
+    fn bodyOver(t: *TimeoutReader) void {
+        if (t.deadline_ns == 0) t.deadline_ns = t.body.took_deadline_ns;
+        t.body = .{};
     }
 
     /// Start the whole-request read budget (Go ReadTimeout shape): from
@@ -2528,10 +2657,15 @@ const TimeoutReader = struct {
         };
         var armed: ?*Watch = null;
         defer if (armed) |watch| watch.read_deadline_ns.store(0, .release);
+        // Since when this read counts as a wait of a body with a rate.
+        var waits_since: ?u64 = null;
         if (t.watch) |watch| if (in.bufferedLen() == 0) {
             const deadline_ns = t.earliestDeadlineNs();
-            // An idle deadline replaces the stall timeout for the wait.
-            const stall_ms: u32 = if (t.phase == .idle and t.keep_alive_wait and t.idle_timeout_ms != 0) 0 else t.timeout_ms;
+            // An idle deadline replaces the stall timeout for the wait, and a
+            // route's own (`body`, unset outside a body) the server's.
+            const stall_ms: u32 = if (t.phase == .idle and t.keep_alive_wait and t.idle_timeout_ms != 0) 0 else t.body.stall_ms orelse t.timeout_ms;
+            // (A rate has a stall timeout with it: its window is one.)
+            const rated = t.body.need != 0;
             if (stall_ms != 0 or deadline_ns != 0) {
                 const now = nowNs(t.io);
                 if (deadline_ns != 0 and now >= deadline_ns) {
@@ -2540,6 +2674,14 @@ const TimeoutReader = struct {
                 }
                 var until: u64 = if (stall_ms != 0) now + @as(u64, stall_ms) * std.time.ns_per_ms else std.math.maxInt(u64);
                 if (deadline_ns != 0) until = @min(until, deadline_ns);
+                if (rated) {
+                    const rest = t.body.left() orelse {
+                        t.timed_out = true;
+                        return error.ReadFailed;
+                    };
+                    until = @min(until, now + rest);
+                    waits_since = now;
+                }
                 watch.read_deadline_ns.store(until, .release);
                 armed = watch;
             }
@@ -2553,6 +2695,7 @@ const TimeoutReader = struct {
             error.WriteFailed => return error.WriteFailed,
             error.ReadFailed => return t.readFailure(),
         };
+        if (waits_since) |since| t.body.count(nowNs(t.io) -| since, n);
         // Octets arrived while the connection waits for a request. Over TLS
         // they need not hold a single octet of one (a record that never ends,
         // records with nothing in them), so the request's first octet may
@@ -2871,6 +3014,11 @@ pub const StreamOptions = struct {
     /// unlimited (default here so plain codec runs stay permissive; the
     /// socket serving loop passes the hardened `Options` default).
     max_body_bytes: ?u64 = null,
+    /// One route's limits for its body (see `Options.body_limits`). Of the
+    /// answer `max_bytes` holds wherever the stream is served; `timeout` and
+    /// `rate` are clocks of the socket loop (`control`), and a caller with a
+    /// transport of its own keeps its own.
+    body_limits: ?BodyLimitsFn = null,
     /// Optional lifecycle observer — see `ConnState`. Driven socket-free,
     /// the whole stream counts as one connection.
     on_conn_state: ?ConnStateFn = null,
@@ -3343,11 +3491,19 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // A graceful stop does too, asked when the head is written (`writeHead`).
     const keep_alive = (!head.http1_0 or head.connection_keep_alive) and !head.connection_close and !force_close;
 
+    const has_body = head.chunked or (head.content_length orelse 0) != 0;
+    // The limit of this request's body: its route's (`body_limits`, which
+    // also sets the route's clocks), else the connection's.
+    const max_body: ?u64 = if (has_body and opts.body_limits != null)
+        routeBodyCap(&opts, &head, target, path)
+    else
+        opts.max_body_bytes;
+
     // Body cap, declared-length half: refuse before the handler runs (and
     // before any 100-continue invites the body onto the wire) — the nginx
     // `client_max_body_size` behavior. Chunked bodies (length unknown) are
     // capped while streaming, below.
-    if (opts.max_body_bytes) |max| {
+    if (max_body) |max| {
         if ((head.content_length orelse 0) > max)
             return respondError(opts, out, date, 413, is_head);
     }
@@ -3363,7 +3519,6 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
         return respondError(opts, out, date, 415, is_head);
 
-    const has_body = head.chunked or (head.content_length orelse 0) != 0;
     // The body scratch is touched only when there is a body, and a
     // Content-Length body cannot put more than that into it; a chunked one
     // may fill all of it and the trailer capture.
@@ -3374,7 +3529,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         used.request_body = @intCast(@min(head.content_length.?, bufs.request_body.len));
     }
 
-    var body: RequestBody = if (opts.max_body_bytes) |max|
+    var body: RequestBody = if (max_body) |max|
         .initCappedWithTrailers(&head, in, bufs.request_body, max, bufs.trailers)
     else
         .initWithTrailers(&head, in, bufs.request_body, bufs.trailers);
@@ -3519,7 +3674,9 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     if (rw.connectionMustClose() or !keep_alive) return .close;
 
     // Drain what the handler left of the request body so the next head
-    // parses; beyond a sanity cap just close (Go behavior).
+    // parses; beyond a sanity cap just close (Go behavior). Under the
+    // server's clocks, whatever the route's were (`bodyOver`).
+    if (opts.body_limits != null) if (opts.control) |c| if (c.tr) |t| t.bodyOver();
     var drained: u64 = 0;
     const r = body.reader();
     while (true) {
@@ -3552,6 +3709,16 @@ noinline fn requestEncodingOf(head: *const h1.RequestHead) gzip.RequestEncoding 
         if (lines > 1) return .unsupported;
     }
     return gzip.requestContentEncoding(first);
+}
+
+/// `StreamOptions.body_limits` is asked for a request with a body: the most
+/// octets that body may have, and its clocks go to the socket loop's reader.
+/// Out of line: the serving frame is budgeted (`frame_probe`).
+noinline fn routeBodyCap(opts: *const StreamOptions, head: *const h1.RequestHead, target: []const u8, path: []const u8) ?u64 {
+    const limits = opts.body_limits.?(opts.context, .{ .first = .{ .head = head, .target = target, .path = path, .tls = opts.is_tls } });
+    if (opts.control) |c| if (c.tr) |t| t.bodyClocks(limits);
+    // (`maxInt(u64)`, "no limit", is a limit no body reaches.)
+    return limits.max_bytes orelse opts.max_body_bytes;
 }
 
 /// Did the request body's framing decoder refuse the wire bytes? Out of line:
@@ -4027,7 +4194,8 @@ pub const Upgraded = struct {
 /// `exceeded`; a declared `Content-Length` above it fails the first read
 /// before a byte is taken (and before a `100 Continue` invites the body).
 /// Either way the response closes the connection, as Go's does: the rest of
-/// the body is not drained. The limit only ever lowers the server's cap.
+/// the body is not drained. The limit only ever lowers the request's cap
+/// (`max_body_bytes`, or its route's `body_limits.max_bytes`).
 pub const BodyLimit = struct {
     max: u64,
     remaining: u64,
@@ -16089,6 +16257,131 @@ test "mutation-a: earliestDeadlineNs is the smallest armed deadline, and 0 only 
         t.phase_deadline_ns = c.p;
         try testing.expectEqual(c.want, t.earliestDeadlineNs());
     }
+}
+
+test "body_limits over HTTP/1.1: what a route's timeout and rate set on the connection's reader, and the end of its handler takes back" {
+    const ms = std.time.ns_per_ms;
+    var watch: Watch = .{ .stream = undefined };
+    var t: TimeoutReader = undefined;
+    t.watch = &watch;
+    const Want = struct { stall: ?u32, need: u64 = 0, window_ms: u64 = 0, deadline: u64 };
+    const cases = [_]struct { read_ms: u32 = 200, limits: BodyLimits, want: Want }{
+        // Nothing said: the server's clocks, the request's deadline among them.
+        .{ .limits = .{}, .want = .{ .stall = null, .deadline = 7 } },
+        // A timeout alone is one read's, up to the next millisecond.
+        .{ .limits = .{ .timeout = 900 * ms }, .want = .{ .stall = 900, .deadline = 7 } },
+        .{ .limits = .{ .timeout = 1 }, .want = .{ .stall = 1, .deadline = 7 } },
+        .{ .limits = .{ .timeout = ms + 1 }, .want = .{ .stall = 2, .deadline = 7 } },
+        .{ .limits = .{ .timeout = std.math.maxInt(u64) }, .want = .{ .stall = std.math.maxInt(u32), .deadline = 7 } },
+        // 0: no clock at all, whatever the rate.
+        .{ .limits = .{ .timeout = 0, .rate = 500 }, .want = .{ .stall = 0, .deadline = 0 } },
+        // A rate of 0 takes the deadline off and puts nothing in its place.
+        .{ .limits = .{ .rate = 0 }, .want = .{ .stall = null, .deadline = 0 } },
+        .{ .read_ms = 0, .limits = .{ .rate = 0 }, .want = .{ .stall = null, .deadline = 0 } },
+        .{ .limits = .{ .timeout = 900 * ms, .rate = 0 }, .want = .{ .stall = 900, .deadline = 0 } },
+        // A rate is judged over the route's timeout, else the server's.
+        .{ .limits = .{ .timeout = 300 * ms, .rate = 500 }, .want = .{ .stall = 300, .need = 150, .window_ms = 300, .deadline = 0 } },
+        .{ .limits = .{ .rate = 500 }, .want = .{ .stall = null, .need = 100, .window_ms = 200, .deadline = 0 } },
+        // Less than an octet a window asks for one.
+        .{ .limits = .{ .rate = 1 }, .want = .{ .stall = null, .need = 1, .window_ms = 200, .deadline = 0 } },
+        // Nothing to judge it by: no rate, and the deadline stays.
+        .{ .read_ms = 0, .limits = .{ .rate = 500 }, .want = .{ .stall = null, .deadline = 7 } },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        t.timeout_ms = c.read_ms;
+        t.deadline_ns = 7;
+        // What the request before it left is not this one's.
+        t.body = .{ .stall_ms = 5, .need = 5, .window_ns = 5, .waited_ns = 5, .octets = 5 };
+        t.bodyClocks(c.limits);
+        try testing.expectEqual(c.want.stall, t.body.stall_ms);
+        try testing.expectEqual(c.want.need, t.body.need);
+        try testing.expectEqual(c.want.window_ms * ms, t.body.window_ns);
+        try testing.expectEqual(0, t.body.waited_ns);
+        try testing.expectEqual(0, t.body.octets);
+        try testing.expectEqual(c.want.deadline, t.deadline_ns);
+        // Its handler is done: the server's clocks again, the deadline back.
+        t.bodyOver();
+        try testing.expectEqual(TimeoutReader.BodyClock{}, t.body);
+        try testing.expectEqual(7, t.deadline_ns);
+    }
+    // A deadline the handler set (`Request.setReadDeadline`) is not replaced.
+    t.timeout_ms = 200;
+    t.deadline_ns = 7;
+    t.bodyClocks(.{ .timeout = 0 });
+    t.deadline_ns = 99;
+    t.bodyOver();
+    try testing.expectEqual(99, t.deadline_ns);
+}
+
+test "body_limits over HTTP/1.1: a rate is judged over windows of the time its reads waited" {
+    const Clock = TimeoutReader.BodyClock;
+    const fresh: Clock = .{ .need = 150, .window_ns = 300 };
+
+    // Nothing yet: the read may wait to the window's end, and no longer.
+    var b = fresh;
+    try testing.expectEqual(300, b.left());
+    b.count(299, 0);
+    try testing.expectEqual(1, b.left());
+
+    // The window ends with one octet too few: late.
+    b = fresh;
+    b.count(300, 149);
+    try testing.expectEqual(null, b.left());
+
+    // It ends with exactly enough: the next window, with nothing in it yet.
+    b = fresh;
+    b.count(300, 150);
+    try testing.expectEqual(300, b.left());
+    b.count(100, 0);
+    try testing.expectEqual(200, b.left());
+
+    // Enough before its end: the window that can end a wait is the next one.
+    b = fresh;
+    b.count(100, 150);
+    try testing.expectEqual(200 + 300, b.left());
+    // A wait that ends in the next window: the time past the end and what
+    // the wait brought are the next window's, which 10 octets do not fill.
+    b.count(450, 10);
+    try testing.expectEqual(50, b.left());
+    b.count(50, 139);
+    try testing.expectEqual(null, b.left());
+
+    // A wait that ends with the window, with enough: the octets it brought
+    // are the next one's too.
+    b = fresh;
+    b.count(100, 150);
+    b.count(200, 5);
+    b.count(10, 145);
+    try testing.expectEqual(290 + 300, b.left());
+}
+
+test "body_limits over HTTP/1.1: the linger before a close is not under a route's clocks" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try cancelListener(io);
+    defer server.deinit(io);
+    var pair = try SilentPeer.open(io, &server);
+    defer pair.close(io);
+
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var watch: Watch = .{ .stream = pair.conn };
+    var tr: TimeoutReader = .init(&sr, io, &watch, 600, 0, &buf);
+    // A route's rate whose window is spent with too few octets (a chunked
+    // body that ran into its limit, say): a read under it is late at once.
+    tr.body = .{ .need = 1, .window_ns = 1, .waited_ns = 1 };
+    // The client sends what it still had and ends.
+    var pw = pair.peer.writer(io, &.{});
+    try pw.interface.writeAll("the rest of the body");
+    try pw.interface.flush();
+    try pair.peer.shutdown(io, .send);
+    // Read and dropped to the client's end, by the linger's own clock.
+    lingerUnread(io, pair.conn, &tr);
+    try testing.expect(!tr.timed_out);
+    try testing.expectEqual(TimeoutReader.BodyClock{}, tr.body);
 }
 
 fn maStalledReaderTimeout(opts: Options, want: anyerror) !void {

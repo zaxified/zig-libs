@@ -10664,12 +10664,37 @@ fn countHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void 
     try rw.writer().print("{d}", .{try req.reader().discardRemaining()});
 }
 
-test "Server.Options.h2_body_limits reaches the HTTP/2 connections of a server: a route's own max_bytes beside the server's" {
+fn noRoute(_: ?*anyopaque, _: http.mux.RequestPreview) http.mux.BodyLimits {
+    return .{};
+}
+
+test "Server.Options.h2_body_limits and body_limits reach the HTTP/2 connections of a server: a route's own max_bytes beside the server's" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var server = Server.init(io, gpa, .{ .handler = countHandler, .enable_h2c = true, .max_body_bytes = 8, .h2_body_limits = largeRoute, .read_timeout_ms = 4000 });
+    const Hooks = struct { h2: ?Server.BodyLimitsFn = null, all: ?Server.BodyLimitsFn = null };
+    for ([_]Hooks{
+        .{ .h2 = largeRoute },
+        // The one option for every version a `Server` speaks is asked where
+        // HTTP/2 has none of its own, and not where it has.
+        .{ .all = largeRoute },
+        .{ .h2 = largeRoute, .all = noRoute },
+    }, 0..) |hooks, i| {
+        errdefer std.debug.print("hooks {d}\n", .{i});
+        try expectLargeRouteOverH2(io, gpa, hooks.h2, hooks.all);
+    }
+}
+
+fn expectLargeRouteOverH2(io: std.Io, gpa: std.mem.Allocator, h2_hook: ?Server.BodyLimitsFn, hook: ?Server.BodyLimitsFn) !void {
+    var server = Server.init(io, gpa, .{
+        .handler = countHandler,
+        .enable_h2c = true,
+        .max_body_bytes = 8,
+        .h2_body_limits = h2_hook,
+        .body_limits = hook,
+        .read_timeout_ms = 4000,
+    });
     defer server.deinit();
     server.bind() catch |err| return testkit.loopbackSkip("bind failed ({t})", .{err});
     const thread = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
@@ -10683,7 +10708,6 @@ test "Server.Options.h2_body_limits reaches the HTTP/2 connections of a server: 
         url.* = try std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/{s}", .{ server.boundAddress().getPort(), path });
     try primeH2c(&client, urls[0]);
     const body: [50]u8 = @splat('b');
-    // The route's own first: the 413 of the other ends the connection.
     for (urls, [_]u16{ 200, 413 }) |url, status| {
         var res = try client.request(.post, url, .{ .body = &body });
         defer res.deinit();
