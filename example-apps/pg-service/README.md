@@ -16,8 +16,8 @@ Take this directory and nothing else — it is a self-contained project, and the
 rest of the collection arrives as a pinned dependency, not as a checkout:
 
 ```sh
-curl -L https://github.com/zaxified/zig-libs/archive/refs/tags/2026-11-11.tar.gz \
-  | tar -xz --strip-components=2 'zig-libs-2026-11-11/example-apps/pg-service'
+curl -L https://github.com/zaxified/zig-libs/archive/refs/tags/2027-01-01.tar.gz \
+  | tar -xz --strip-components=2 'zig-libs-2027-01-01/example-apps/pg-service'
 cd pg-service
 ```
 
