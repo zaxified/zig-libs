@@ -59,7 +59,9 @@
 //! (fail2ban `ignoreip`), `banPrefix` bans ranges, and `snapshot` /
 //! `restore` (+ a text codec) carry bans across a restart. The
 //! middleware can optionally key on the `ratelimit` trusted-XFF chain for
-//! behind-proxy deployments (`Options.middleware_key`).
+//! behind-proxy deployments (`Options.middleware_key`); there every
+//! connection is the proxy's, so a client's ban or greylist is enforced by
+//! the middleware, which answers 403 to its requests (`Guard.refuses`).
 //!
 //! Thread-safety: internally synchronized — `on_connect` runs on the accept
 //! loop, `on_conn_state`/middleware on every connection task. The lock is a
@@ -271,7 +273,9 @@ pub const Options = struct {
     /// strike is accounted as usual, but `admit` answers `.admitted` (or
     /// `.admitted_untracked` when it could not track the peer) instead of
     /// rejecting, and reports the rejection it would have made as a
-    /// `.dry_run_reject` event. For rolling out caps and thresholds on live
+    /// `.dry_run_reject` event. `middleware()` likewise serves the request
+    /// it would have answered 403 and reports it, once per such request.
+    /// For rolling out caps and thresholds on live
     /// traffic before enforcing them.
     /// ⚠ The `.banned`/`.greylisted` events still fire (the accounting is
     /// real): an `on_event` hook that mirrors bans into a firewall enforces
@@ -280,8 +284,8 @@ pub const Options = struct {
     /// Called on every reputation change, after the guard's lock is
     /// released (fail2ban `actionban` / `actionunban`: push a ban into an
     /// nftables set, alert, log). See `Event`. Runs on the thread that
-    /// caused the change — the accept loop for `.dry_run_reject` — so keep
-    /// it short; it may call back into the Guard.
+    /// caused the change — the accept loop, or a request's task, for
+    /// `.dry_run_reject` — so keep it short; it may call back into the Guard.
     on_event: ?EventHook = null,
 };
 
@@ -325,7 +329,8 @@ pub const Event = struct {
         prefix_unbanned,
         /// `unbanAll` cleared every ban, greylist and range.
         all_cleared,
-        /// `Options.dry_run`: `admit` let in what it would have refused.
+        /// `Options.dry_run`: `admit` let in what it would have refused, or
+        /// `middleware()` served a request it would have answered 403.
         dry_run_reject,
     };
 };
@@ -398,6 +403,8 @@ pub const Guard = struct {
     /// Live admitted connections across all IPs (the global cap's counter).
     /// Invariant: `total_conns == Σ active_conns + untracked_conns`.
     total_conns: usize = 0,
+    /// `refusedRequests`.
+    refused_requests: std.atomic.Value(u64) = .init(0),
     /// Live connections admitted with no entry (`.admitted_untracked`).
     untracked_conns: usize = 0,
     /// `banPrefix` ranges: canonical (`masked`, unmapped), unique, at most
@@ -841,6 +848,32 @@ pub const Guard = struct {
         return now_ns < e.greylisted_until_ns;
     }
 
+    /// What reputation refuses `ip` for now: `.banned` (its key's ban or a
+    /// `banPrefix` range), `.greylisted`, or null. The same answer `admit`
+    /// gives a connection's peer before it looks at any cap, so an
+    /// `Options.allow` member is never refused, whatever is stored for it;
+    /// `Options.default_deny` and the caps are about connections and are not
+    /// asked here. Makes no entry, counts nothing and leaves the store's
+    /// order alone. `middleware()` asks it of every request's client; a
+    /// caller with a client address of its own (a protocol that is not HTTP
+    /// behind a proxy) asks it the same way. Thread-safe.
+    pub fn refuses(g: *Guard, ip: netaddr.Ip) ?AdmitVerdict {
+        const now_ns = g.options.clock.now();
+        lockSpin(&g.lock);
+        defer g.lock.unlock();
+        if (g.isAllowed(ip)) return null;
+        if (g.inPrefixBan(ip)) return .banned;
+        const e = g.lookup(g.keyOf(ip)) orelse return null;
+        if (e.banned) return .banned;
+        return if (now_ns < e.greylisted_until_ns) .greylisted else null;
+    }
+
+    /// Requests `middleware()` answered 403 because their client was banned
+    /// or greylisted. Thread-safe.
+    pub fn refusedRequests(g: *const Guard) u64 {
+        return g.refused_requests.load(.monotonic);
+    }
+
     // ── range bans, persistence ─────────────────────────────────────────
 
     /// Ban every address in `p` (permanent until `unbanPrefix`; new
@@ -1020,10 +1053,15 @@ pub const Guard = struct {
 
     // ── the middleware ──────────────────────────────────────────────────
 
-    /// A `router.Middleware` that runs the rest of the chain, then strikes
+    /// A `router.Middleware` that answers 403 to a request whose client is
+    /// banned or greylisted (`refuses`; counted in `refusedRequests`, and no
+    /// strike), and otherwise runs the rest of the chain, then strikes
     /// the client when the response status is 4xx (`Options.strike_4xx`) or
     /// specifically 429 (`Options.strike_429`) — repeat offenders escalate
-    /// to an accept-time greylist/ban with zero app code. Register it
+    /// to a greylist/ban with zero app code. The refusal per request is what
+    /// enforces them behind a proxy, where every connection is the proxy's
+    /// and admission never sees the client, and on a connection that was
+    /// open when its client was greylisted. Register it
     /// **first** (`router.use` order = outermost first) so it also observes
     /// statuses produced by inner middleware (e.g. `ratelimit`'s 429) and
     /// the router's own 404/405. Handler errors (the server's 500 path) are
@@ -1277,6 +1315,22 @@ fn ipOf(peer: net.IpAddress) netaddr.Ip {
 
 fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
     const g: *Guard = @ptrCast(@alignCast(state.?));
+    const client = strikeIp(g, ctx.req); // null: socket-free + keyless
+    // Admission asked about the socket's peer, once, when it connected. The
+    // client of this request may be somebody else (behind a proxy every
+    // connection is the proxy's), or may have been greylisted since.
+    if (client) |ip| if (g.refuses(ip)) |why| {
+        if (!g.options.dry_run) {
+            _ = g.refused_requests.fetchAdd(1, .monotonic);
+            ctx.res.setStatus(403);
+            try ctx.res.setHeader("Content-Type", "text/plain");
+            try ctx.res.writeAll("Forbidden\n");
+            return; // not a strike: it is what the strikes came to
+        }
+        var pending: Guard.Pending = .{};
+        g.dryRunReject(ip, why, &pending);
+        g.deliver(&pending);
+    };
     try next.run(ctx); // errors → server's 500: not the client's fault
     const status = ctx.res.status;
     const weight: u32 = if (status == 429)
@@ -1286,8 +1340,7 @@ fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerr
     else
         return;
     if (weight == 0) return;
-    const ip = strikeIp(g, ctx.req) orelse return; // socket-free + keyless
-    g.record(ip, weight);
+    g.record(client orelse return, weight);
 }
 
 /// The IP `middleware()` strikes, per `Options.middleware_key`. The
@@ -4854,4 +4907,144 @@ test "sweep: calls in any order, any options, allocations that fail: no panic, c
             try testing.expect(g.trackedCount() <= g.options.max_tracked_ips);
         }
     }
+}
+
+// ── tests: the middleware refuses a request of a banned or greylisted client ─
+
+test "middleware behind a proxy: a client its strikes greylisted is answered 403 on the proxy's connection, the proxy's other clients are served, and a refusal is no strike" {
+    var tc: TestClock = .{};
+    var g = try Guard.init(testing.allocator, .{
+        .ban_threshold = 2,
+        .strike_decay_ms = 0,
+        .greylist_ttl_ms = 1000,
+        .ban_after_offenses = 0,
+        .middleware_key = .{ .forwarded_ip_trusted = .loopback },
+        .clock = tc.clock(),
+    });
+    defer g.deinit();
+    var r = try guardedRouter(&g);
+    defer r.deinit();
+    var buf: [1024]u8 = undefined;
+    const proxy = mkPeer4("127.0.0.1", 4242);
+    const bad = "X-Forwarded-For: 192.0.2.9\r\n";
+    const good = "X-Forwarded-For: 192.0.2.10\r\n";
+
+    // Every connection is the proxy's, and admission has nothing against the proxy.
+    try testing.expectEqual(AdmitVerdict.admitted, g.admit(mkIp("127.0.0.1")));
+    try expectStatus(runWirePeer(&r, wire("/nope", bad), &buf, proxy), "404");
+    try expectStatus(runWirePeer(&r, wire("/nope", bad), &buf, proxy), "404");
+    try testing.expect(g.isGreylisted(mkIp("192.0.2.9")));
+    try testing.expectEqual(AdmitVerdict.admitted, g.admit(mkIp("127.0.0.1")));
+
+    // The client's next request, to a path that exists, is not handed to the handler.
+    const refused = runWirePeer(&r, wire("/ok", bad), &buf, proxy);
+    try expectStatus(refused, "403");
+    try testing.expect(std.mem.endsWith(u8, refused, "\r\n\r\nForbidden\n"));
+    try testing.expectEqual(@as(u64, 1), g.refusedRequests());
+    try expectStatus(runWirePeer(&r, wire("/ok", good), &buf, proxy), "200");
+    try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, proxy), "200");
+    try testing.expectEqual(@as(u64, 1), g.refusedRequests());
+
+    // Refusals are not strikes: five of them later in the greylist do not start it again.
+    tc.advanceMs(600);
+    for (0..5) |_| try expectStatus(runWirePeer(&r, wire("/nope", bad), &buf, proxy), "403");
+    try testing.expectEqual(@as(u64, 6), g.refusedRequests());
+    tc.advanceMs(400);
+    try testing.expect(!g.isGreylisted(mkIp("192.0.2.9")));
+    try expectStatus(runWirePeer(&r, wire("/ok", bad), &buf, proxy), "200");
+    try testing.expectEqual(@as(u64, 6), g.refusedRequests());
+}
+
+test "middleware: a ban and a banned range are refused per request, an allowed client never, and the headers of an untrusted peer name nobody" {
+    var tc: TestClock = .{};
+    const allow = [_]netaddr.Prefix{mkPrefix("192.0.2.64/26")};
+    var g = try Guard.init(testing.allocator, .{
+        .allow = &allow,
+        .middleware_key = .{ .forwarded_ip_trusted = .loopback },
+        .clock = tc.clock(),
+    });
+    defer g.deinit();
+    var r = try guardedRouter(&g);
+    defer r.deinit();
+    var buf: [1024]u8 = undefined;
+    const proxy = mkPeer4("127.0.0.1", 4242);
+
+    try g.ban(mkIp("192.0.2.9"));
+    try g.banPrefix(mkPrefix("198.51.100.0/24"));
+    try g.ban(mkIp("192.0.2.70")); // stored, and not held against a member of `allow`
+    try testing.expectEqual(@as(?AdmitVerdict, .banned), g.refuses(mkIp("192.0.2.9")));
+    try testing.expectEqual(@as(?AdmitVerdict, .banned), g.refuses(mkIp("198.51.100.77")));
+    try testing.expectEqual(@as(?AdmitVerdict, null), g.refuses(mkIp("192.0.2.70")));
+    try testing.expectEqual(@as(?AdmitVerdict, null), g.refuses(mkIp("192.0.2.10")));
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 192.0.2.9\r\n"), &buf, proxy), "403");
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 198.51.100.77\r\n"), &buf, proxy), "403");
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 192.0.2.70\r\n"), &buf, proxy), "200");
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 192.0.2.10\r\n"), &buf, proxy), "200");
+    try testing.expectEqual(@as(u64, 2), g.refusedRequests());
+    g.unban(mkIp("192.0.2.9"));
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 192.0.2.9\r\n"), &buf, proxy), "200");
+
+    // A client that connects itself and is greylisted while its connection is open: its next request on it.
+    const direct = mkPeer4("203.0.113.5", 4242);
+    try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, direct), "200");
+    try g.greylist(mkIp("203.0.113.5"), null);
+    try testing.expectEqual(@as(?AdmitVerdict, .greylisted), g.refuses(mkIp("203.0.113.5")));
+    try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, direct), "403");
+    // It cannot name somebody clear to be served, and another cannot be refused by naming a banned address.
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 192.0.2.10\r\n"), &buf, direct), "403");
+    try expectStatus(runWirePeer(&r, wire("/ok", "X-Forwarded-For: 198.51.100.77\r\n"), &buf, mkPeer4("203.0.113.6", 4242)), "200");
+    try testing.expectEqual(@as(u64, 4), g.refusedRequests());
+}
+
+test "middleware: in a dry run a request that would be refused is served and reported; a request without a peer is asked nothing" {
+    var tc: TestClock = .{};
+    var log: EvLog = .{};
+    var g = try Guard.init(testing.allocator, .{ .dry_run = true, .on_event = log.hook(), .clock = tc.clock() });
+    defer g.deinit();
+    var r = try guardedRouter(&g);
+    defer r.deinit();
+    var buf: [1024]u8 = undefined;
+    const ip = mkIp("203.0.113.5");
+    try g.ban(ip);
+    try testing.expectEqual(@as(usize, 1), log.n);
+
+    try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, mkPeer4("203.0.113.5", 4242)), "200");
+    try testing.expectEqual(@as(u64, 0), g.refusedRequests());
+    try testing.expectEqual(@as(usize, 2), log.n);
+    try testing.expectEqual(Event.Kind.dry_run_reject, log.evs[1].kind);
+    try testing.expectEqual(@as(?AdmitVerdict, .banned), log.evs[1].verdict);
+    try testing.expect(log.evs[1].prefix.eql(.{ .addr = ip, .bits = 32 }));
+    // A client nothing is held against is not reported.
+    try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, mkPeer4("203.0.113.6", 4242)), "200");
+    try testing.expectEqual(@as(usize, 2), log.n);
+
+    try expectStatus(runWirePeer(&r, wire("/ok", ""), &buf, null), "200");
+    try testing.expectEqual(@as(usize, 2), log.n);
+}
+
+test "refuses: a greylist until it runs out, a key as wide as the options say, and no entry made for the question" {
+    var tc: TestClock = .{};
+    var g = try Guard.init(testing.allocator, .{ .clock = tc.clock() });
+    defer g.deinit();
+
+    try testing.expectEqual(@as(?AdmitVerdict, null), g.refuses(mkIp("192.0.2.1")));
+    try testing.expectEqual(@as(usize, 0), g.trackedCount());
+
+    try g.greylist(mkIp("192.0.2.1"), 500);
+    try testing.expectEqual(@as(?AdmitVerdict, .greylisted), g.refuses(mkIp("192.0.2.1")));
+    tc.advanceMs(499);
+    try testing.expectEqual(@as(?AdmitVerdict, .greylisted), g.refuses(mkIp("192.0.2.1")));
+    tc.advanceMs(1);
+    try testing.expectEqual(@as(?AdmitVerdict, null), g.refuses(mkIp("192.0.2.1")));
+
+    // A ban outlasts a greylist of the same key and is the answer while both stand.
+    try g.greylist(mkIp("192.0.2.2"), 500);
+    try g.ban(mkIp("192.0.2.2"));
+    try testing.expectEqual(@as(?AdmitVerdict, .banned), g.refuses(mkIp("192.0.2.2")));
+    try testing.expectEqual(@as(?AdmitVerdict, .banned), g.refuses(mkIp("::ffff:192.0.2.2")));
+    try testing.expectEqual(@as(?AdmitVerdict, null), g.refuses(mkIp("192.0.2.3")));
+
+    try g.ban(mkIp("2001:db8:1::1"));
+    try testing.expectEqual(@as(?AdmitVerdict, .banned), g.refuses(mkIp("2001:db8:1:0:ffff::2")));
+    try testing.expectEqual(@as(?AdmitVerdict, null), g.refuses(mkIp("2001:db8:1:1::1")));
 }
