@@ -290,15 +290,11 @@ fn gssLoop(case: LoopCase, out: *LoopOut) !void {
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var port: u16 = 0;
-    var listener = for (0..32) |_| {
-        var pb: [2]u8 = undefined;
-        io.random(&pb);
-        port = 20000 + (std.mem.readInt(u16, &pb, .big) % 20000);
-        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-        if (addr.listen(io, .{ .reuse_address = true })) |l| break l else |_| {}
-    } else return error.SkipZigTest;
+    // The kernel picks the port (see `listenLoopback` in `server.zig` for why).
+    const any_port = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = any_port.listen(io, .{}) catch return error.SkipZigTest;
     defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
 
     var peer: LoopPeer = .{ .port = port, .case = case, .out = out };
     const th = try std.Thread.spawn(.{}, LoopPeer.run, .{&peer});

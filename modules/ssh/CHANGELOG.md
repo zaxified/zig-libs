@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NO CONSUMER-VISIBLE CHANGE:** the loopback tests listen on a port the kernel picks. They took a
+  random one with `reuse_address`, which sets SO_REUSEPORT too: two test processes on one machine could share a port,
+  and a client of one reached the listener of the other. Two tests more for the two bounds below. Test only.
 - **2027-01-01** — **SECURITY:** two bounds on the channels of an authenticated client that did not hold (exposure
   audit of 2026-12-31). (1) `serveConnection` frees a channel when it is closed both ways, also while the output of
   another one waits for window. It did so only between two handlers: a client that kept one channel's window shut

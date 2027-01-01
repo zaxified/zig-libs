@@ -2084,18 +2084,12 @@ fn testFillRandom(buf: []u8) void {
     }
 }
 
+/// On a port the kernel picks (see `listenLoopback` in `server.zig` for why).
 fn testListenLoopback(io: std.Io, port_out: *u16) !std.Io.net.Server {
-    var tries: usize = 0;
-    while (tries < 32) : (tries += 1) {
-        var pb: [2]u8 = undefined;
-        testFillRandom(&pb);
-        const port: u16 = 20000 + (std.mem.readInt(u16, &pb, .big) % 20000);
-        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-        const s = addr.listen(io, .{ .reuse_address = true }) catch continue;
-        port_out.* = port;
-        return s;
-    }
-    return error.SkipZigTest;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = addr.listen(io, .{}) catch return error.SkipZigTest;
+    port_out.* = listener.socket.address.getPort();
+    return listener;
 }
 
 /// ⭐ `accept` that cannot wait forever — see the twin in `server.zig` for the
@@ -4681,6 +4675,42 @@ test "serveConnection: channels the client fills and closes while another one's 
         try t.expectEqual(@as(usize, cycles) + 1, closes);
     }
     // Ten times the channels, and not an octet more held at once.
+    try t.expectEqual(most[0], most[1]);
+}
+
+test "serveConnection: a channel closed while its handler's output waits is freed when the handler is done, before the next one comes, and not while it is served" {
+    const t = std.testing;
+    const filled: [2048]u8 = @splat('d');
+    var most: [2]usize = undefined;
+    for (&most, [_]u32{ 1, 3 }) |*m, rounds| {
+        var wire: std.Io.Writer.Allocating = .init(t.allocator);
+        defer wire.deinit();
+        var cipher: transport.CipherState = .plaintext;
+        var b: [4096]u8 = undefined;
+        const w = &wire.writer;
+        for (0..rounds) |i| {
+            const id: u8 = @intCast(i);
+            // No window: the output waits, and the CLOSE is read meanwhile.
+            try transport.writePacket(w, &cipher, .os, try channelOpenPayload(&b, id, 0, 1 << 15));
+            for (0..8) |_| try transport.writePacket(w, &cipher, .os, try dataMsg(&b, id, &filled));
+            try transport.writePacket(w, &cipher, .os, SessionCorpus.execPayload(&b, id, "id"));
+            try transport.writePacket(w, &cipher, .os, SessionCorpus.onePayload(&b, .SSH_MSG_CHANNEL_EOF, id));
+            try transport.writePacket(w, &cipher, .os, SessionCorpus.onePayload(&b, .SSH_MSG_CHANNEL_CLOSE, id));
+        }
+        var sink: std.Io.Writer.Allocating = .init(t.allocator);
+        defer sink.deinit();
+        var r: std.Io.Reader = .fixed(wire.written());
+        var tr = transport.Transport.init(&r, &sink.writer);
+        // Memory given back is gone from the address space: a channel freed
+        // while it is served is a crash here, not a read of what was in it.
+        var held: Held = .{ .child = std.heap.page_allocator };
+        try serveConnection(&tr, held.allocator(), .{ .exec = fuzz_label.handler() });
+        try t.expectEqual(@as(usize, 0), held.now);
+        m.* = held.most;
+        const closes = try countPackets(sink.written(), @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), null, t.allocator);
+        try t.expectEqual(@as(usize, rounds), closes);
+    }
+    try t.expect(most[0] > 8 * filled.len);
     try t.expectEqual(most[0], most[1]);
 }
 

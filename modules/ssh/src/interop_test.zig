@@ -539,18 +539,12 @@ fn testHostKey(seed_byte: u8) server.HostKey {
     return .{ .ed25519 = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable };
 }
 
+/// On a port the kernel picks (see `server.zig`'s twin for why).
 fn listenLoopback(io: std.Io, port_out: *u16) !std.Io.net.Server {
-    var tries: usize = 0;
-    while (tries < 32) : (tries += 1) {
-        var pb: [2]u8 = undefined;
-        fillRandom(&pb);
-        const port: u16 = 20000 + (std.mem.readInt(u16, &pb, .big) % 20000);
-        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-        const s = addr.listen(io, .{ .reuse_address = true }) catch continue;
-        port_out.* = port;
-        return s;
-    }
-    return error.SkipZigTest;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = addr.listen(io, .{}) catch return error.SkipZigTest;
+    port_out.* = listener.socket.address.getPort();
+    return listener;
 }
 
 /// `accept` with a deadline (see `connection.zig`'s twin for why poll(2)).

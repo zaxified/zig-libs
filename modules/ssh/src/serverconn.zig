@@ -1341,6 +1341,27 @@ test "serverconn: max_channels counts the opens that wait for the application's 
         try expectMsg(a, out[i], &.{ ty(.SSH_MSG_CHANNEL_OPEN_FAILURE), .{ .u = sender }, .{ .u = 4 }, .{ .s = "too many channels" }, .{ .s = "" } });
 }
 
+test "serverconn: an event that is no open, queued or given out, takes no place of max_channels" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "one" }, .{ .b = 0 } }),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "two" }, .{ .b = 0 } }),
+        try openSession(a, 1, 100, 100),
+    }, .{ .max_channels = 1 });
+    const c = &h.conn;
+    // One given out and not answered, one that waits, and then the open.
+    try testing.expectEqualStrings("one", (try c.next()).global_request.kind);
+    try c.pumpPacket();
+    try c.pumpPacket();
+    try testing.expectEqualStrings("two", (try c.next()).global_request.kind);
+    _ = try (try c.next()).new_channel.accept();
+    const out = try h.sent();
+    try testing.expectEqual(@as(usize, 1), out.len);
+    try testing.expectEqual(@backingInt(messages.MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION), out[0][0]);
+}
+
 test "serverconn: channels the server opens, requests it sends, and the client's verdicts" {
     var h = harness();
     defer h.deinit();
@@ -1662,15 +1683,11 @@ test "serverconn loopback: our client's session, direct-tcpip, streamlocal and r
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var port: u16 = 0;
-    var listener = for (0..32) |_| {
-        var pb: [2]u8 = undefined;
-        io.random(&pb);
-        port = 20000 + (std.mem.readInt(u16, &pb, .big) % 20000);
-        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-        if (addr.listen(io, .{ .reuse_address = true })) |l| break l else |_| {}
-    } else return error.SkipZigTest;
+    // The kernel picks the port (see `listenLoopback` in `server.zig` for why).
+    const any_port = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = any_port.listen(io, .{}) catch return error.SkipZigTest;
     defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
 
     var client: LoopClient = .{ .port = port };
     const th = try std.Thread.spawn(.{}, LoopClient.run, .{&client});

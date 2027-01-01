@@ -874,6 +874,12 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
 - **Delta mutation 2026-12-29** (the check of a hybrid host key's two halves at each of the server's six key
   exchange entry points): 6 mutants, ReleaseSafe, schemata: 6 killed, 0 open. Each is one call removed, and the
   test that walks every entry point with a key whose halves do not match sees each. Source → `e4a97fbad8bdde55`.
+- **Delta mutation 2027-01-01** (the two bounds of the exposure audit: `Server.sweep` and where `serveConnection`
+  calls it, `serving`, and `ServerConn.opensWaiting` with the check it feeds): 13 mutants, ReleaseSafe, schemata: 13
+  killed, 0 open. Six survived the first run, the whole suite included, and are killed by two tests added here: a
+  channel closed while its handler's output waits is freed when the handler is done, before the next channel's data
+  comes, and not before (freed pages leave the address space there, so a use of them is a crash), and an event that
+  is no open takes no place of `max_channels`.
 - **Delta mutation 2026-12-30** (the lines changed since the run of 2026-12-29: a key that cannot sign in
   `HostKey.sign`, `signExchangeHash` and the client's `authenticateWith`, and the wipe of a key exchange's result
   when it fails): 17 mutants, ReleaseSafe, schemata: 14 killed, 3 unobservable, 0 open. Nine survived the first
