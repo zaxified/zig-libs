@@ -17,6 +17,7 @@ const hpack = @import("hpack.zig");
 const gzip = @import("gzip.zig");
 const zeroize = @import("zeroize.zig");
 const priority = @import("priority.zig");
+pub const LeftTunnel = @import("left_tunnel.zig").LeftTunnel;
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -417,6 +418,8 @@ pub const Gate = struct {
     /// Requests with `Job.tunnel` in `jobs`. Changed by whoever changes `jobs`,
     /// under the lock.
     tunnels: u32 = 0,
+    /// Requests with `Job.left` in `jobs`, under the lock as well.
+    left: u32 = 0,
     /// The peer said which responses it wants first (RFC 9218): they are started
     /// and their DATA is sent in the order of `Job.rank`. False costs nothing.
     ordered: bool = false,
@@ -663,8 +666,14 @@ pub const Job = struct {
     cut: bool = false,
     /// `Admission.early_data`.
     early_data: bool = false,
-    /// The handler is running against this job right now.
+    /// The handler is running against this job right now, or it has left its
+    /// tunnel to the connection: `left` is in the handler's place then, and
+    /// what may not touch the job of a handler may not touch this one.
     dispatched: bool = false,
+    /// `Server.Upgraded.leave`: who hears the octets of this tunnel.
+    left: ?*LeftTunnel = null,
+    /// With `left`: the handler has returned.
+    returned: bool = false,
     /// The stream died under us while it was being served (peer RST_STREAM,
     /// or a stream-scoped violation we recovered from). The job survives
     /// until the handler returns — `serveJob` holds slices into it — so the
@@ -1228,6 +1237,10 @@ fn checkTransport(comptime S: type) void {
         checkFn(who, S, "pump", fn (*S) error{Closed}!void);
         checkFn(who, S, "sendStaged", fn (*S) Writer.Error!void);
     }
+    if (@hasDecl(S, "stageLeft") or @hasDecl(S, "unlockLeft")) {
+        checkFn(who, S, "stageLeft", fn (*S, Id, []const u8) LeftTunnel.SendError!void);
+        checkFn(who, S, "unlockLeft", fn (*S) void);
+    }
 }
 
 fn checkField(comptime who: []const u8, comptime S: type, comptime name: []const u8, comptime T: type) void {
@@ -1376,6 +1389,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `awaitsBody` | optional, with `wantsWaits`: `awaitsBody(id, begins)`, the handler of this stream begins to wait for octets of its body, or stops. Before `publishIdle` |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
+/// | `stageLeft`, `unlockLeft` | optional, both or neither: tunnels whose handler has returned (`Server.Upgraded.leave`). `stageLeft(id, bytes)` takes all of the octets or answers `WouldBlock`, and is called on any task, the owner's too. `unlockLeft()` lets the gate go in place of `unlock`, and sees that what was staged leaves, without waiting for the peer. The owner calls `takeLeft(false)` with the gate held after each batch of the peer's, and `endLeft` with what it gave once the gate is free |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
 /// | `sendStaged` | only with `inline_handlers = true`: a handler flushes, and nobody else sends what is staged before it returns |
 ///
@@ -1459,11 +1473,122 @@ pub fn Mux(comptime Session: type) type {
         /// that one parked in `Gate.wait` stops waiting for a task that has left.
         pub fn drain(s: *Session) void {
             s.gate.gone.store(true, .release);
+            const over = over: {
+                s.gate.lock();
+                defer s.gate.unlock();
+                killWatched(s);
+                s.gate.announce(); // wakes workers parked in `Gate.wait`
+                s.gate.waitIdle();
+                break :over takeLeft(s, true);
+            };
+            // Whoever sends into one of these holds a lock that its `on_end`
+            // takes, so once they are all told nobody is in the session.
+            endLeft(over);
+        }
+
+        // ── tunnels without a handler (`Server.Upgraded.leave`) ──────────
+
+        /// A session takes them if it can send without waiting: `stageLeft` and
+        /// `unlockLeft`.
+        const takes_left = @hasDecl(Session, "stageLeft");
+
+        const left_vtable: LeftTunnel.VTable = .{ .send = leftSend, .finish = leftFinish };
+
+        /// The tunnels that are over and have no handler any more, or all
+        /// (`every`: the connection ends, and no handler runs), out of `jobs`.
+        /// **Caller holds the lock**, and hands them to `endLeft` without it.
+        pub fn takeLeft(s: *Session, every: bool) ?*LeftTunnel {
+            var list: ?*LeftTunnel = null;
+            if (s.gate.left == 0) return list;
+            var i: usize = 0;
+            while (i < s.jobs.count()) {
+                const job = &s.jobs.values()[i];
+                const t = job.left orelse {
+                    i += 1;
+                    continue;
+                };
+                if (!every and !(job.returned and (job.rst or job.complete))) {
+                    i += 1;
+                    continue;
+                }
+                t.why = if (t.ended) .ended else if (job.rst) .reset else if (job.complete) .peer_ended else .closed;
+                t.next = list;
+                list = t;
+                const id = s.jobs.keys()[i];
+                // The client's end is answered with ours.
+                if (t.why == .peer_ended) stageLeftEnd(s, id, if (t.midway) .reset else .end, true);
+                forgetLeft(s, job);
+                job.dispatched = false;
+                removeJob(s, id);
+            }
+            return list;
+        }
+
+        /// Tells them. **Without the lock.**
+        pub fn endLeft(list: ?*LeftTunnel) void {
+            var at = list;
+            while (at) |t| {
+                at = t.next; // the memory is the owner's once it is told
+                t.on_end(t, t.why);
+            }
+        }
+
+        fn forgetLeft(s: *Session, job: *Job) void {
+            job.left = null;
+            s.gate.left -= 1;
+        }
+
+        /// The stream of a tunnel that ends by our own word. **Caller holds the
+        /// lock.**
+        fn stageLeftEnd(s: *Session, id: StreamId, how: LeftTunnel.Next, complete: bool) void {
+            if (how == .reset) {
+                _ = s.abort(id, .canceled);
+                return;
+            }
+            _ = s.sendEnd(id);
+            if (!complete) s.stopReading(id);
+        }
+
+        /// What the client sent goes to whoever has the tunnel, and its window is
+        /// given back at once. **Caller holds the lock.**
+        fn giveLeft(s: *Session, id: StreamId, t: *LeftTunnel, bytes: []const u8) void {
+            const next = t.on_data(t, bytes);
+            if (next == .proceed) return;
+            const job = s.jobs.getPtr(id).?;
+            stageLeftEnd(s, id, next, job.complete);
+            t.ended = true;
+            job.rst = true;
+        }
+
+        fn leftSend(ctx: *anyopaque, id: u62, bytes: []const u8, held_already: bool) LeftTunnel.SendError!void {
+            if (comptime !takes_left) unreachable;
+            const s: *Session = @ptrCast(@alignCast(ctx));
+            if (!held_already) s.gate.lock();
+            defer if (!held_already) s.unlockLeft();
+            if (s.gate.gone.load(.acquire)) return error.Closed;
+            const sid: StreamId = @intCast(id);
+            const job = s.jobs.getPtr(sid) orelse return error.Closed;
+            if (job.left == null or job.rst or job.complete) return error.Closed;
+            return s.stageLeft(sid, bytes);
+        }
+
+        fn leftFinish(ctx: *anyopaque, id: u62, how: LeftTunnel.Next) bool {
+            if (comptime !takes_left) unreachable;
+            const s: *Session = @ptrCast(@alignCast(ctx));
             s.gate.lock();
-            defer s.gate.unlock();
-            killWatched(s);
-            s.gate.announce(); // wakes workers parked in `Gate.wait`
-            s.gate.waitIdle();
+            defer s.unlockLeft();
+            if (s.gate.gone.load(.acquire)) return false;
+            const sid: StreamId = @intCast(id);
+            const job = s.jobs.getPtr(sid) orelse return false;
+            if (job.left == null or job.rst or job.complete) return false;
+            stageLeftEnd(s, sid, how, false);
+            forgetLeft(s, job);
+            if (job.returned) {
+                job.dispatched = false;
+                removeJob(s, sid);
+            } else job.rst = true; // its handler still runs, and `finishJob` has the rest
+            s.publishIdle();
+            return true;
         }
 
         pub fn fireConnState(s: *Session, state: Server.ConnState) void {
@@ -1587,6 +1712,13 @@ pub fn Mux(comptime Session: type) type {
         pub fn takeBody(s: *Session, job: *Job, bytes: []const u8) bool {
             // Refused at its head: nothing of it is kept, on either surface.
             if (job.too_long) return true;
+            if (job.left) |t| {
+                if (job.rst) return true;
+                const id: StreamId = @intCast(job.id);
+                giveLeft(s, id, t, bytes);
+                s.credit(id, bytes.len); // nobody reads later
+                return true;
+            }
             if (job.streaming) {
                 // Given up. What is kept is still read, so nothing may follow a gap.
                 if (job.rst) return true;
@@ -1839,6 +1971,13 @@ pub fn Mux(comptime Session: type) type {
                 fireConnState(s, .idle);
                 s.gate.lock();
                 finishJob(s, id, disp);
+                // It may have been over before its handler was. (`inflight` still
+                // counts this task: the session outlives the call.)
+                if (takeLeft(s, false)) |over| {
+                    s.gate.unlock();
+                    endLeft(over);
+                    s.gate.lock();
+                }
                 if (disp == .close) {
                     s.gate.closing = true;
                     // Before `inflight` drops: until then the connection task
@@ -1975,6 +2114,10 @@ pub fn Mux(comptime Session: type) type {
         /// handler which never reads the body from wedging the connection.
         pub fn finishJob(s: *Session, id: StreamId, disp: Disposition) void {
             if (s.jobs.getPtr(id)) |job| {
+                if (job.left != null) {
+                    job.returned = true; // and the tunnel goes on
+                    return;
+                }
                 // A job given up (`rst`) is not stopped again: its peer reset
                 // the stream, or whoever called `dropJob` aborted it. `takeBody`
                 // gives one up too, and a handler that swallows the failed read
@@ -2324,6 +2467,18 @@ pub fn Mux(comptime Session: type) type {
                 failed = true;
                 handler_err = err;
             };
+            if (framer.left) {
+                if (!failed) return .keep;
+                reportError(s, .handler_failed, handler_err, 0);
+                s.gate.lock();
+                defer s.gate.unlock();
+                const at = s.jobs.getPtr(id) orelse return .keep;
+                if (at.left != null and !at.rst) {
+                    stageLeftEnd(s, id, .reset, at.complete);
+                    at.rst = true;
+                }
+                return .keep;
+            }
             // A detach intercepts BEFORE `rw.end`, which would terminate the
             // response the handler is asking to keep open. Where the framing
             // cannot keep one, the flag is ignored and the response ends
@@ -2553,6 +2708,8 @@ pub fn Mux(comptime Session: type) type {
             /// The request is an extended CONNECT; `tunnel`: the handler took it.
             asks_tunnel: bool,
             tunnel: bool = false,
+            /// The handler left it to the connection: nothing more comes through here.
+            left: bool = false,
             /// The request is a CONNECT without a `:protocol`.
             connects: bool,
             /// It was answered with a 2xx and not taken: nothing of that is sent.
@@ -2595,7 +2752,39 @@ pub fn Mux(comptime Session: type) type {
             /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
             /// text is produced or parsed anywhere on the way.
             fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .undo = sinkUndo, .cut = sinkCut };
+                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .undo = sinkUndo, .cut = sinkCut, .leave = sinkLeave };
+            }
+
+            /// `Server.Upgraded.leave`, with everything written before it flushed.
+            fn sinkLeave(ctx: *anyopaque, t: *LeftTunnel, pending: []const u8) LeftTunnel.LeaveError!void {
+                if (comptime !takes_left) return error.Unsupported;
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                const s = f.s;
+                if (!s.gate.threaded) return error.Unsupported;
+                if (f.dead) return error.Closed;
+                std.debug.assert(f.tunnel and f.headers_sent and !f.left);
+                s.gate.lock();
+                defer s.gate.unlock();
+                if (s.gate.gone.load(.acquire)) return error.Closed;
+                const job = s.jobs.getPtr(f.id) orelse return error.Closed;
+                if (job.rst or job.cut) return error.Closed;
+                t.session = s;
+                t.vtable = &left_vtable;
+                t.id = f.id;
+                t.ended = false;
+                t.next = null;
+                job.left = t;
+                s.gate.left += 1;
+                f.left = true;
+                // What came before, in its order: first what the handler's reader
+                // had taken already, then what waits here.
+                if (pending.len != 0) giveLeft(s, f.id, t, pending);
+                const unread = job.unread();
+                if (unread.len == 0) return;
+                if (!job.rst) giveLeft(s, f.id, t, unread);
+                const n = unread.len;
+                job.consume(n);
+                s.credit(f.id, n);
             }
 
             fn sinkCommit(ctx: *anyopaque) void {
@@ -2770,7 +2959,7 @@ pub fn Mux(comptime Session: type) type {
             /// what arrives is either the body itself or, when the response is chunked,
             /// the body inside chunked framing that this strips back off.
             fn feed(f: *Framer, bytes: []const u8) Writer.Error!void {
-                if (f.dead) return error.WriteFailed;
+                if (f.dead or f.left) return error.WriteFailed;
                 // A body before a head would mean a `ResponseWriter` that drained
                 // without calling `writeHead`, which it does not do.
                 std.debug.assert(f.head_done);

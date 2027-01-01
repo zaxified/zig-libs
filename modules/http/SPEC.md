@@ -750,6 +750,30 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   (`Io.Batch.awaitConcurrent`); with another the timeout holds as without a tunnel. `max_h2c_connection_ms` (4 h) holds for tunnels too: raise it
   for WebSockets that live longer. `Server.shutdownGraceful(timeout)` waits for tunnels as for any request, and then
   closes them.
+- *Extended CONNECT of other protocols over HTTP/2* (`h2_server.Options.connect_protocols`,
+  `Server.Options.h2_connect_protocols`, 2027-01-01): every rule of the table above with the names given in place of
+  `websocket`, compared without case. `http3`'s server has the same option.
+- *A tunnel without a handler* (`Server.Upgraded.leave`, `Server.LeftTunnel`, `left_tunnel.zig`, 2027-01-01; over HTTP/2
+  with a dispatcher). A handler that stays in a tunnel costs a task for as long as the tunnel lives, and a second one
+  when both directions move by themselves. Left to the connection a tunnel is its entry in `jobs` and what its owner
+  keeps.
+
+  | What holds | Where | Test (`left_tunnel_test.zig`, `left: …`) |
+  |---|---|---|
+  | the job stays where it is with `dispatched` set, so nobody takes it for one without a handler; `finishJob` only notes that the handler returned | `mux` | `twelve tunnels hold no handler…` |
+  | the client's octets go to `on_data` on the task that reads the connection, under the gate, in their order; what came before `leave` is told inside it; the window is given back at once | `mux.takeBody`, `Framer.sinkLeave` | `what the client sent before comes first…` |
+  | `on_end` is called once, without the gate, never before the handler returned, and not after an `end` or `reset` that answered true | `mux.takeLeft`, `endLeft`, `leftFinish` | `the end comes only after the handler…`, `on_data, end and reset say how…` |
+  | nobody sends into a session that is gone: a sender holds a lock of its own around `send` and `on_end` takes the same one, so once `drain` has told every tunnel no sender is inside. Order of locks: the owner's, then the gate; therefore `on_data`, which runs under the gate, may not take the owner's | `mux.drain` | `the end of the connection is told to every tunnel, while others send` |
+  | `send` never waits for the client and takes all or nothing: octets are staged, and a task of the dispatcher, one for the connection and only while something is staged, writes them. 128 KiB are staged at the most (`left_backlog_max`), and never more than the client's windows; beyond it, and when the dispatcher has no task to give, `WouldBlock` | `h2_server.stageLeft`, `callCarrier`, `carryLeft` | `a send takes all of its octets or none…`, `what waits for a connection is bounded…`, `a dispatcher that is full…` |
+  | the carrier counts in `Gate.leaving`, which the session waits for, and takes turns with handlers that send | `h2_server.carryLeft` | `a tunnel sends while a handler sends…` |
+  | the client ends its side: ours ends. In the middle of something (`midway`, said by `on_data`): CANCEL, since an end there is a message cut short (RFC 9297 §3.3 for capsules) | `mux.takeLeft` | `a client that ends in the middle…` |
+
+  One `send` is one DATA frame or more on the wire and one unit for its owner; it has to fit the client's window for the
+  stream, so what is longer than that window ever gets is never taken. The bounds of a tunnel above hold for it, but
+  for the handler. With `Dispatcher.io` set to a fiber engine, `send`, `end` and `reset` belong to tasks of that `Io`:
+  they take the gate, and a thread of another kind cannot wait for it there. Over HTTP/1.1 the handler's task *is* the
+  connection, and `http3`'s session does not have the two hooks yet (`mux` table, `stageLeft` and `unlockLeft`): both
+  answer `error.Unsupported`.
 - *Client, `RequestOptions.upgrade`:* a pooled h2 connection whose server offers extended CONNECT carries it as one more
   stream; one that does not is left to others and HTTP/1.1 is dialled. A new connection waits for the server's first
   SETTINGS within the connect and total time limits before it knows. GET without a body only. No redirect is retried as an
@@ -1765,7 +1789,10 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   which no test or text here promises. Wanted, any one: (a) that promise, with a test; (b) `Upgraded.wake()`, which
   makes the parked read return 0 octets; (c) the duplex form of `Detached`: a tunnel left open after the handler
   returns, whose arriving octets go to a hook, so an idle WebSocket holds no fiber. Go has `SetReadDeadline` on a
-  hijacked connection, tokio `select!` over a read and a channel. Size: (a) S, (b) M, (c) L.
+  hijacked connection, tokio `select!` over a read and a channel. Size: (a) S, (b) M, (c) L. **(c) is there over HTTP/2
+  since 2027-01-01** (`Upgraded.leave`, `LeftTunnel`); over HTTP/3 it waits for `http3`'s two session hooks, and
+  `websocket` has no form of it yet (its reader pulls octets, and frames would have to be put together from what is
+  pushed).
 - **`Options.alt_svc` costs 270 instructions an answer over HTTP/1.1 and 430 over HTTP/2** (2026-12-29, measured by a
   consumer: 11.73 → 12.00 and 15.25 → 15.68 thousand user instructions a request). Every answer scans its fields
   for one of that name (`ResponseWriter.altSvcToAdd`, `eqlIgnoreCase` on each) and prints the line (h1) or codes the

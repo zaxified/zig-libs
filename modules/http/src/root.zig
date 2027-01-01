@@ -723,6 +723,7 @@ test {
     _ = @import("priority.zig");
     _ = @import("priority_test.zig");
     _ = @import("h2_gate_test.zig");
+    _ = @import("left_tunnel_test.zig");
     _ = @import("addresses_test.zig");
     _ = @import("anchors_test.zig");
     _ = @import("h1_once_test.zig");

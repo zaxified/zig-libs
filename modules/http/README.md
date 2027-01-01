@@ -816,7 +816,28 @@ and of the answer only `max_bytes` is used.
   reads a balancer's HAProxy header so `Request.peerAddress` is the real client's. **h2 CONNECT:**
   `Options.h2_allow_connect` hands the tunnel to the handler (501 otherwise). **WebSocket over HTTP/2** (RFC 8441):
   `Options.h2_websocket = true` with an `h2_dispatcher`; the handler is the one of HTTP/1.1 (`websocket.accept`), and holds
-  one of the dispatcher's `max_concurrent_handlers` (8 by default) for as long as the WebSocket lives.
+  one of the dispatcher's `max_concurrent_handlers` (8 by default) for as long as the WebSocket lives. **Other protocols
+  of an extended CONNECT over HTTP/2** (`connect-udp`, `connect-ip`, your own): `Options.h2_connect_protocols` names
+  them, and the handler takes one with `ResponseWriter.upgrade`. **A tunnel without a handler:**
+  `Request.upgraded(rw).?.leave(&tunnel)` as the handler's last call leaves the tunnel to its connection, so that it
+  holds no task. `tunnel` is a `Server.LeftTunnel` inside a struct of yours:
+
+  ```zig
+  const Mine = struct {
+      left: http.Server.LeftTunnel = .{ .on_data = onData, .on_end = onEnd },
+      lock: std.Io.Mutex = .init,
+
+      // On the connection's task and under its lock: take the octets and go. `left.reply` may answer from here.
+      fn onData(l: *http.Server.LeftTunnel, bytes: []const u8) http.Server.LeftTunnel.Next { ... }
+      // Once, after the handler has returned; then the memory is yours again.
+      fn onEnd(l: *http.Server.LeftTunnel, why: http.Server.LeftTunnel.End) void { ... }
+  };
+  // From any other task, under `lock`, which `onEnd` takes too: all of `bytes`, or WouldBlock and none. Never waits.
+  mine.left.send(bytes) catch |err| ...;
+  ```
+
+  Over HTTP/1.1 and HTTP/3 `leave` is `error.Unsupported` with nothing changed, and the handler stays in the tunnel as
+  ever. [`connectudp`](../connectudp/README.md) and [`connectip`](../connectip/README.md) serve their tunnels so.
 
 ## Multicore accept engine (SO_REUSEPORT thread-per-core)
 

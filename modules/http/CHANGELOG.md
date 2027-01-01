@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **ADDITIVE:** extended CONNECT of any protocol over HTTP/2, and tunnels that hold no handler.
+  `Server.Options.h2_connect_protocols` (`h2_server.Options.connect_protocols`) names protocols beside WebSocket that an
+  HTTP/2 client may open a tunnel for (`connect-udp`, `connect-ip`); it needs `h2_dispatcher`, as `h2_websocket` does.
+  `Upgraded.leave(t)` leaves an accepted tunnel to its connection, so that the handler returns: the new
+  `Server.LeftTunnel` is told what the client sends (`on_data`) and of the end (`on_end`), and `send` gives octets to
+  the client from any task, all or none, without ever waiting for it. Over HTTP/2 only: an upgrade over HTTP/1.1 and a
+  stream of HTTP/3 answer `error.Unsupported` and keep their handler. A session of `mux` of your own may offer it
+  with two optional declarations, `stageLeft` and `unlockLeft`.
 - **2027-01-01** — **ADDITIVE:** TLS resumption and early data in the client, both off by default.
   `Client.TlsOptions.sessions` takes a session cache (`Client.SessionCache` over `Client.TlsSession` entries), so a new
   connection to a server seen before resumes. `TlsOptions.early_data` (needs `sessions`, else

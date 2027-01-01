@@ -166,6 +166,8 @@ pub const PeerWatch = held_mod.PeerWatch;
 pub const Hold = held_mod.Hold;
 pub const GoneHook = held_mod.GoneHook;
 pub const PeerWatchError = held_mod.StartError;
+/// A tunnel whose handler has returned (`Upgraded.leave`).
+pub const LeftTunnel = @import("left_tunnel.zig").LeftTunnel;
 const flate = std.compress.flate;
 const net = std.Io.net;
 const Reader = std.Io.Reader;
@@ -989,6 +991,9 @@ pub const Options = struct {
     /// Take WebSockets over HTTP/2: see `h2_server.Options.websocket`. Only with
     /// `h2_dispatcher`.
     h2_websocket: bool = false,
+    /// Take extended CONNECT of these protocols over HTTP/2: see
+    /// `h2_server.Options.connect_protocols`. Only with `h2_dispatcher`.
+    h2_connect_protocols: []const []const u8 = &.{},
     /// Send the responses of an HTTP/2 connection in the order its client asks
     /// for (RFC 9218): see `h2_server.Options.priorities`. A response waits for
     /// the more urgent ones for as long as those move, without a clock of its own.
@@ -2121,6 +2126,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .body_limits = o.h2_body_limits orelse o.body_limits,
                 .allow_connect = o.h2_allow_connect,
                 .websocket = o.h2_websocket,
+                .connect_protocols = o.h2_connect_protocols,
                 .priorities = o.h2_priorities,
                 .dispatcher = o.h2_dispatcher,
             }, app_in, app_out);
@@ -4271,6 +4277,26 @@ pub const Upgraded = struct {
         try u.writer.flush();
         t.share();
     }
+
+    /// Leaves the tunnel to its connection, so that it holds no task: the
+    /// handler calls this last and returns, and from then on `t` is told what
+    /// the client sends (`LeftTunnel.on_data`), sends the other way from any
+    /// task, and hears of the end. What the client sent before comes first,
+    /// before this returns; what the handler wrote is out before it. Neither
+    /// `reader` nor `writer` is of use afterwards. A handler that fails after it
+    /// resets the tunnel.
+    ///
+    /// `error.Unsupported`, with nothing changed, for what has to keep its
+    /// handler: an upgrade over HTTP/1.1, whose connection is the handler's
+    /// task, and a stream of HTTP/3.
+    pub fn leave(u: Upgraded, t: *LeftTunnel) LeftTunnel.LeaveError!void {
+        const sink = u.sink orelse return error.Unsupported;
+        const leaveFn = sink.leave orelse return error.Unsupported;
+        try u.writer.flush();
+        const pending = u.reader.buffered();
+        try leaveFn(sink.ctx, t, pending);
+        u.reader.tossBuffered();
+    }
 };
 
 /// A request body capped below the server's `max_body_bytes` for one
@@ -6282,6 +6308,9 @@ pub const ResponseWriter = struct {
         undo: ?*const fn (ctx: *anyopaque) void = null,
         /// `Upgraded.shutdown` of that tunnel, from any task. Null: it does nothing.
         cut: ?*const fn (ctx: *anyopaque) void = null,
+        /// `Upgraded.leave` of it, with the octets its reader holds. Null: it
+        /// cannot be left.
+        leave: ?*const fn (ctx: *anyopaque, t: *LeftTunnel, pending: []const u8) LeftTunnel.LeaveError!void = null,
 
         fn dropInterim(_: *anyopaque, _: u16, _: []const http.Header) Writer.Error!void {}
     };

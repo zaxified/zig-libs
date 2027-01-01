@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+
+//! A tunnel without a handler: one that an extended CONNECT opened and whose handler has returned
+//! (`Server.Upgraded.leave`). The connection's task brings what the client sends, any task sends the other way, and
+//! nothing stands in between, so that thousands of tunnels cost their memory and no thread.
+
+/// Embed it in what the tunnel has of its own, and come back to that with `@fieldParentPtr`. It stays where it is from
+/// `leave` until the tunnel is over: until `on_end` has returned, or `end` or `reset` has answered true.
+pub const LeftTunnel = struct {
+    /// Octets of the client, in the order it sent them and cut anywhere; `bytes` lasts for the call. Called on the
+    /// task that reads the connection (for what had come before, on the handler's, inside `leave`), one call at a
+    /// time, **with the lock of the whole connection held**: take what is there and go, wait for nothing, and call
+    /// nothing of this tunnel but `reply`. The client's window is given back as the call returns, so what is not
+    /// taken here is lost: a tunnel that cannot keep up drops, or ends.
+    on_data: *const fn (t: *LeftTunnel, bytes: []const u8) Next,
+    /// The tunnel is over, and this is the last call for it: on the task of the connection or the handler's, without
+    /// the lock, and never before the handler has returned. Afterwards the memory is the caller's. Not called after
+    /// an `end` or `reset` that answered true.
+    ///
+    /// `send` may not run any more once this has returned. Who sends from another task holds a lock of its own around
+    /// the call, and takes the same lock here.
+    on_end: *const fn (t: *LeftTunnel, why: End) void,
+    /// For `on_data` to say: the client is in the middle of something and may not end its side here. If it does, the
+    /// stream is reset and not ended in order. `on_end` is told `peer_ended` all the same.
+    midway: bool = false,
+
+    // ── the connection's, from `leave` on ────────────────────────────────
+    session: *anyopaque = undefined,
+    vtable: *const VTable = undefined,
+    id: u62 = 0,
+    /// `on_data` ended it.
+    ended: bool = false,
+    why: End = .closed,
+    next: ?*LeftTunnel = null,
+
+    /// What `on_data` wants to become of the tunnel.
+    pub const Next = enum {
+        proceed,
+        /// Close it in order: our side ends, and the client is told to send no more. `on_end` follows.
+        end,
+        /// Break it off: the client broke a rule of what is spoken in the tunnel. `on_end` follows.
+        reset,
+    };
+
+    pub const End = enum {
+        /// The client ended its side; ours is ended with it (or reset: `midway`).
+        peer_ended,
+        /// The client reset the stream or broke a rule of HTTP, or the handler failed after `leave`.
+        reset,
+        /// The connection is over.
+        closed,
+        /// `on_data` asked for it.
+        ended,
+    };
+
+    pub const SendError = error{
+        /// There is no room now: the client's window, or what waits for the connection already. Nothing was taken.
+        WouldBlock,
+        /// The tunnel takes nothing more. `on_end` comes, or has come.
+        Closed,
+    };
+
+    pub const LeaveError = error{
+        /// Not an extended CONNECT, or a connection that runs its handlers one after another.
+        Unsupported,
+        /// The tunnel is over already.
+        Closed,
+        WriteFailed,
+    };
+
+    pub const VTable = struct {
+        send: *const fn (session: *anyopaque, id: u62, bytes: []const u8, held: bool) SendError!void,
+        finish: *const fn (session: *anyopaque, id: u62, how: Next) bool,
+    };
+
+    /// `bytes` to the client, all of them or none. From any task but not from `on_data` or `on_end`, and it never
+    /// waits for the client: a task of the connection's dispatcher carries the octets to the socket, one for all
+    /// tunnels of a connection and only while there is something to carry.
+    pub fn send(t: *LeftTunnel, bytes: []const u8) SendError!void {
+        return t.vtable.send(t.session, t.id, bytes, false);
+    }
+
+    /// `send` from inside `on_data`.
+    pub fn reply(t: *LeftTunnel, bytes: []const u8) SendError!void {
+        return t.vtable.send(t.session, t.id, bytes, true);
+    }
+
+    /// Ends our side in order and tells the client to send no more. True: the tunnel is over, no call for it runs
+    /// or comes, and the memory is the caller's again. False: it was over before, and `on_end` comes, or runs.
+    /// Not from `on_data` or `on_end`.
+    pub fn end(t: *LeftTunnel) bool {
+        return t.vtable.finish(t.session, t.id, .end);
+    }
+
+    /// As `end`, and the client sees a tunnel that broke off.
+    pub fn reset(t: *LeftTunnel) bool {
+        return t.vtable.finish(t.session, t.id, .reset);
+    }
+};

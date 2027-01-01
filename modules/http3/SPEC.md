@@ -1798,9 +1798,10 @@ over a kernel's QUIC sockets has to answer these.
   - **A tunnel that outlives its handler.** A detached response has no datagrams, and cannot have: `http.mux` ends
     an upgraded stream when its handler returns (`serveJob` does not detach what was handed over), and answers 501 to
     a 2xx of an extended CONNECT whose handler did not `upgrade`. So a tunnel costs a handler's thread for as long as it
-    lasts, also when a listener does all the work. Leaving a tunnel to the owner is a change in `http` first
-    (`ResponseWriter`, `mux.detachJob` and `stopReading`, the idle clocks, the same for HTTP/2), then `Detached` here
-    gets `datagrams()`.
+    lasts, also when a listener does all the work. `http` has its part since 2027-01-01 (`Server.Upgraded.leave`, done
+    over HTTP/2): the session here needs `stageLeft` and `unlockLeft` (table of `mux.Mux`; sending is staged, so the
+    worker sends and no carrier task is needed), `run` has to call `takeLeft` and `endLeft`, and the handle of
+    `datagrams()` has to outlive the handler until `on_end`.
   - **One over the bound when sending:** while the owner has a datagram out of the queue and in its hand, a sender
     finds room for one more than `queue` says. Harmless as a bound (one datagram), not what the option says.
   - **The wait ahead of a head is a time, not a round trip**, as the session does not know the connection's; and it
