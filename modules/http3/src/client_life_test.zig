@@ -989,6 +989,16 @@ test "a ticket brings the client back without a certificate, and early if it may
         const got = try res.readAllAlloc(gpa, 100);
         defer gpa.free(got);
         try testing.expectEqualStrings("false", got);
+        try r.quiet();
+        // Nor what its caller keeps out, as an intermediary does for its clients (RFC 8470 section 5.2).
+        var kept = try r.http.request(.get, r.url("/early"), .{ .no_early_data = true });
+        defer kept.deinit();
+        const said = try kept.readAllAlloc(gpa, 100);
+        defer gpa.free(said);
+        try testing.expectEqualStrings("false", said);
+        // On a connection that had room for it: the server took the early data of all three.
+        try testing.expectEqual(3, r.h3.stats().resumed);
+        try testing.expectEqual(@as(u64, if (early) 3 else 0), r.h3.stats().early);
     }
 }
 

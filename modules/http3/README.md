@@ -109,7 +109,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
-  methods without a body go early, to servers visited before.
+  methods without a body go early, to servers visited before; `RequestOptions.no_early_data` of `http` takes one request
+  out (`http.ProxyHandler` sets it on all of its own).
 - **Trust for tests:** `.tls = .{ .trust = .self_signed }`.
 - **Many new connections to many servers** (a crawler, a proxy): `tls.chain_threads` names threads that check each
   server's certificate chain in place of the workers, which go on with their other connections meanwhile. 0, the

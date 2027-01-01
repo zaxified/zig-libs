@@ -195,6 +195,7 @@ pub const module_list = [_]Module{
     .{ .name = "router", .libs = &.{"web"}, .deps = &.{ "http", "regex" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "abuseguard", .libs = &.{"web"}, .deps = &.{ "http", "netaddr", "ratelimit", "router", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "crowdsec", .libs = &.{"web"}, .deps = &.{ "http", "router", "netaddr", "clock", "keyedhash" }, .test_deps = &.{ "testkit", "accesslog" }, .loopback = true }, // accesslog (tests): the queue before `Events`
     .{ .name = "throttle", .libs = &.{"web"}, .deps = &.{ "router", "http", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     // Importable as @import("security-headers") — module names are plain
     // strings, the hyphen is fine (cf. the community's "known-folders").
