@@ -13,7 +13,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   Now GOAWAY(NO_ERROR) goes out at once, the streams taken by then
   finish (a request whose body was still arriving included: it was cut), later ones are refused with
   REFUSED_STREAM, and the connection closes when the last one is done; with a dispatcher at once too, where it
-  waited for the client's next frame or the read timeout (a shutdown's as well). A peer that opens more than ten times
+  waited for the client's next frame or the read timeout (a shutdown's as well), and without one when
+  `on_detached_idle` closes the last response left open, where it waited in the same way. A peer that opens more than ten times
   `max_concurrent_streams` streams above a GOAWAY of ours (this one, a shutdown's) loses the connection with
   GOAWAY(ENHANCE_YOUR_CALM); such streams were refused one by one for as long as it liked. A connection that
   has said GOAWAY already (a shutdown) does not say it again at the cap. **`ProxyHandler` compares a field with at most 32 names of `Connection`.** It asked

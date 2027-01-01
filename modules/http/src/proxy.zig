@@ -3640,11 +3640,12 @@ test "proxy: the names Connection lists are gathered once for a message: a long 
         try testing.expect(Listed.compared <= 2 * (said + fields) + 64);
     }
     // The request: 32 different names go on, with 33 it is the proxy's 400
-    // and no backend hears of it. A name said again counts once.
+    // and no backend hears of it. A name said again counts once, and an
+    // empty element of the list is no name.
     for ([_]usize{ 32, 33 }) |names| {
         wire.clearRetainingCapacity();
         try w.writeAll("GET /x HTTP/1.1\r\nHost: t\r\n");
-        for (0..names) |i| try w.print("Connection: n{d}, N{d}\r\n", .{ i, i });
+        for (0..names) |i| try w.print("Connection: , n{d},, N{d} ,\r\n", .{ i, i });
         try w.writeAll("N31: listed\r\nN32: listed by the 33rd\r\n\r\n");
         var out: HopOut = .{};
         try freeHop(&out, .{ .wire = wire.written(), .error_handler = .{ .func = echoFailure } });

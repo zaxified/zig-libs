@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-12-25 · mutation 2027-01-01 (3226/3608, 382 eq) · src 75ed7ae96e2253b6
+**Audit:** review 2026-12-25 · mutation 2027-01-01 (3262/3646, 384 eq) · src ac7d64484c2e29a2
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -1127,6 +1127,17 @@ under *Anchoring*.
   nor the end of a session` failed in a tenth to a third of 32 runs side by side on two processors (1,280 such runs
   since, none failed). `go_oracle.zig`: `MaxConnsWatch` ends a case of `max_conns` that stands for 60 s with a report,
   and the peer counts its connection threads that ended and says how its acceptor ended.
+- **Delta mutation 2027-01-01 of the cap on a connection's streams and of the names `Connection` lists**
+  (`h2_server.zig`: `takeNoMore` and its two calls, `isDone`, the wake of the reading task, the streams refused above
+  a GOAWAY; `proxy.zig`: `Listed` and its four uses): 38 mutants, ReleaseSafe, schemata: 36 killed (one by time limit:
+  the connection that waits for its read timeout), 1 equivalent, 1 unobservable, 0 open. Seven of a first round of 33
+  survived with the tests of the change. One was the whole suite's to kill. Four are killed by new cases: a body that
+  comes after the GOAWAY over a real socket (a wake too early closes the receive side), a shutdown that begins in a
+  handler and is said before the idle hook waits, an empty element in the list. Equivalent: the wake without a
+  dispatcher, where the loop returns before it reads. Unobservable: the mark that the GOAWAY of a flood was the last
+  word, set already unless a shutdown begins within microseconds. Looking at them found a defect: without a
+  dispatcher a connection at its cap read once more after `on_detached_idle` closed the last response left open, and
+  waited there for the client; fixed with a test, and the corpus record moved with it (166 sessions).
 - **Delta mutation 2027-01-01 of the clocks of an HTTP/2 request head, of the lifetime cap on writes and of an
   upgraded connection** (`h2_server.zig`: the late-head path of `pump`, `startClocks`, `stopClocks`, `headIsLate`;
   `Server.zig`: `Upgraded.setReadTimeout` and `setReadDeadline`, `TimeoutWriter.earliestNs` and its use, the cap

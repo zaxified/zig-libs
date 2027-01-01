@@ -953,6 +953,11 @@ const Session = struct {
         return if (s.opts.draining) |d| d.load(.monotonic) else false;
     }
 
+    /// No more streams are to come and none is left. **Caller holds the lock.**
+    fn isDone(s: *const Session) bool {
+        return (s.peer_goaway or s.local_goaway) and s.jobs.count() == 0 and s.detached.items.len == 0;
+    }
+
     /// Bring `Options.idle` and `Options.waits` up to date. **Caller holds the
     /// lock.** Called wherever the set of open streams, or what one of them waits
     /// for, may have changed and the connection task may be about to wait, or
@@ -1058,8 +1063,7 @@ const Session = struct {
             // Graceful shutdown: the peer said GOAWAY and nothing is left.
             // A GOAWAY forbids NEW streams; a live detached stream is an
             // existing one and keeps the connection open (§6.8).
-            const drained = (s.peer_goaway or s.local_goaway) and s.jobs.count() == 0 and
-                s.detached.items.len == 0;
+            const drained = s.isDone();
             // Answer the peer's GOAWAY with ours before closing (§6.8: an
             // endpoint SHOULD send one before it closes), so a client that
             // races a request against the close learns none was processed.
@@ -1088,6 +1092,9 @@ const Session = struct {
                     // The hook may have closed the last one. (No lock: this
                     // branch is the sequential engine's.)
                     s.publishIdle();
+                    // And with it the connection, when it takes no more: the
+                    // read below would wait for a peer that has nothing to say.
+                    if (s.isDone()) continue;
                 }
             }
             // Nothing open: the connection is idle while it waits, and a
@@ -9718,7 +9725,7 @@ test "dispatcher: a connection at its cap of streams ends with the last of them,
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
     try peer.conn.sendPreface(&peer.wire);
-    _ = try stageGet(&peer, "/one");
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/one"), false);
 
     const T = struct {
         var end: std.atomic.Value(u8) = .init(0xff);
@@ -9726,11 +9733,16 @@ test "dispatcher: a connection at its cap of streams ends with the last of them,
 
         var clock: std.Io = undefined;
 
-        /// Ends after the client has read the GOAWAY: the connection task has
-        /// nothing to do but to read.
-        fn handler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        /// Takes the body, which comes after the GOAWAY, and ends after the
+        /// client has read that it did: the connection task has nothing to do
+        /// but to read.
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            var body: [8]u8 = undefined;
+            const n = try req.reader().readSliceShort(&body);
+            try rw.writer().writeAll(body[0..n]);
+            try rw.flush();
             try awaitFlag(clock, &go);
-            try rw.writeAll("one");
+            try rw.writer().writeAll(" one");
         }
         fn closed(_: ?*anyopaque, sum: Server.ConnSummary) void {
             end.store(@backingInt(sum.end), .release);
@@ -9770,10 +9782,14 @@ test "dispatcher: a connection at its cap of streams ends with the last of them,
         var sw = stream.writer(io, &wbuf);
         try peer.sendWire(&sw.interface);
         while (peer.goaway == null) try peer.pumpSocket(&sr.interface);
+        // What was open when the GOAWAY was said is still read to its end.
+        try peer.conn.sendData(&peer.wire, sid, "body", true);
+        try peer.sendWire(&sw.interface);
+        while ((if (peer.resps.getPtr(sid)) |r| r.body.items.len else 0) < 4) try peer.pumpSocket(&sr.interface);
         T.go.store(true, .release);
         // To the end of the connection; not a word more from the client.
         while (peer.pumpSocket(&sr.interface)) |_| {} else |_| {}
-        try testing.expectEqualStrings("one", peer.resp(1).body.items);
+        try testing.expectEqualStrings("body one", peer.resp(sid).body.items);
     }
     // Not the read's 20 s ended it.
     try testing.expectEqual(@backingInt(@as(@FieldType(Server.ConnSummary, "end"), .normal)), T.end.load(.acquire));

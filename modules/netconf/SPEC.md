@@ -6,7 +6,7 @@
 
 **Scope:** core — ncclient 0.7.1 (client) and libnetconf2 4.4 (C, client+server) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2027-01-01 (165/168, 3 eq) · src ce598e22a23e8995
+**Audit:** review 2026-09-10 · mutation 2027-01-01 (169/172, 3 eq) · src 4bcec978ed30bc51
 
 **Hardening:** fuzz 2026-10-10 (`netconf-wire` 200,000-run budget clean; `netconf-client` at `.scale` 2 = 100,000 runs — a whole session whose peer bytes are tampered at one read; NETCONF_FUZZ; the hello and framer harnesses are unchanged) · ct n/a — the SSH password is handed straight to `ssh.userauth`; framing/RPC carry no key, MAC or compare (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; nothing to fix, 2 LOW noted)
 
@@ -394,6 +394,8 @@ are byte-exact in the strong sense.
 
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Delta mutation 2027-01-01** (the octets of notifications a client holds, `max_queued_notification_bytes`): 4
+  mutants, ReleaseSafe, schemata: 4 killed, 0 open.
 - **Delta mutation 2026-11-25:** 21 mutants, 21 killed, 0 open; four new client tests over the fake peer.
 
 ## Provenance

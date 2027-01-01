@@ -98,6 +98,10 @@ const F = hpack.Field;
 /// the responses of the handlers that still run (or in one write with them), where it came after
 /// them or never; the streams up to its last one are answered with the same frames, later ones
 /// are refused, where a handler that read its body had let them in.
+/// Then 163 sessions of `detached` and 3 of `random`, without a dispatcher, after a GOAWAY of either
+/// side: the connection ends when the idle hook closes the last response left open, where it read
+/// once more. What that read had brought is not answered: a PING, a stream above our GOAWAY, and
+/// in 8 a request the client sent after its own GOAWAY.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
     .{ .group = "malformed", .sessions = 756, .all = 0x5d32bb5334d6ebbc, .part = 0x896143dc8af557f5 },
@@ -108,8 +112,8 @@ const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u
     .{ .group = "resets", .sessions = 2304, .all = 0x69829427d190c9a4, .part = 0x498ca54f52eada06 },
     .{ .group = "ends", .sessions = 444, .all = 0xb08b74aa9a7dbf45, .part = 0x36f71d045faabd40 },
     .{ .group = "limits", .sessions = 852, .all = 0x16c564ae99d33dbc, .part = 0x2b210eea26c0d7a1 },
-    .{ .group = "detached", .sessions = 2112, .all = 0xa7ced29687643069, .part = 0xfe414f58a209f673 },
-    .{ .group = "random", .sessions = 3000, .all = 0x9380124494f59458, .part = 0xf35c87adfea64908 },
+    .{ .group = "detached", .sessions = 2112, .all = 0xfc0cd39f1a8871c2, .part = 0x00fdefd9e97c5800 },
+    .{ .group = "random", .sessions = 3000, .all = 0xded376c726370edf, .part = 0xf35c87adfea64908 },
     .{ .group = "threads", .sessions = 400, .all = 0x9267883f1d6cfaa9, .part = 0x864ff2b8e1bb3052 },
 };
 

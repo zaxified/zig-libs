@@ -1259,6 +1259,57 @@ test "max_streams_per_connection without a dispatcher: a peer that always has th
     try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), p.on(7).reset);
 }
 
+test "max_streams_per_connection: a response left open is the last stream too: the connection ends when `on_detached_idle` closes it, not with the peer's next word" {
+    const T = struct {
+        var id: u64 = 0;
+        /// A shutdown that begins while the handler runs, in place of the cap.
+        var drains: bool = false;
+        var draining: std.atomic.Value(bool) = .init(false);
+        var play: *Play = undefined;
+        /// What the client has read when the hook, which may wait long, runs.
+        var said: ?h2.ErrorCode = null;
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            id = req.stream_id.?;
+            try rw.writeAll("ok");
+            try rw.flush();
+            rw.detach();
+            if (drains) draining.store(true, .monotonic);
+        }
+
+        fn idle(_: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+            play.take() catch return .close;
+            said = play.goaway;
+            d.close(@intCast(id));
+            d.flush() catch {};
+            return .proceed;
+        }
+
+        fn script(p: *Play) !void {
+            switch (p.step) {
+                0 => _ = try p.open("GET", "/left-open", true),
+                else => return error.ReadAfterTheEnd,
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |drains| {
+        errdefer std.debug.print("drains: {}\n", .{drains});
+        T.drains = drains;
+        T.draining.store(false, .monotonic);
+        T.said = null;
+        var p: Play = undefined;
+        T.play = &p;
+        try p.run(.{ .handler = T.handler, .on_detached_idle = T.idle, .draining = &T.draining, .limits = .{
+            .max_streams_per_connection = if (drains) 100 else 1,
+        } }, 0, T.script);
+        try testing.expect(!p.done);
+        try testing.expectEqual(@as(?h2.ErrorCode, .no_error), T.said);
+        try testing.expectEqual(@as(?h2.ErrorCode, .no_error), p.goaway);
+        try testing.expectEqual(@as(usize, 2), p.on(1).octets);
+        try testing.expect(p.on(1).ended);
+    }
+}
+
 test "head_timeout: a header block that comes an octet at a time ends the connection, and only the time reads waited for that block counts" {
     const T = struct {
         const Case = enum {
