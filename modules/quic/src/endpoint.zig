@@ -205,6 +205,14 @@ pub const Config = struct {
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
     drop_from: Load = .{ .handshakes = 4000, .octets = 128 << 20 },
+    /// Server: what the clients of one host may have of the handshakes under way, those that wait for `accept`
+    /// included. A host is an IPv4 address, or the /64 of an IPv6 one, at any port. From here on its new clients are
+    /// not answered, as past `drop_from`, and what is left of `drop_from` stays the others'. Counted are the clients
+    /// whose Initial brought a token, of a Retry or of an earlier visit: an address that proved nothing can be
+    /// forged, so a count of those would let anybody use up the share of somebody else's host; their bound is
+    /// `retry_from`. Null: a quarter of `drop_from`, one handshake at least. 0 handshakes: no share for one host.
+    /// Clients behind one address share it: give more where many come through one gateway.
+    handshakes_per_address: ?Load = null,
     /// What all connections may hold together. Null: nothing but the bounds of each. `connect` is not held back by it.
     ceiling: ?Ceiling = null,
     /// Octets of a connection ID of ours, 8 to 20. An endpoint without `server` may take 0: then it
@@ -438,6 +446,9 @@ pub const Stats = struct {
     dropped_unknown: u64 = 0,
     /// New clients there was no place for.
     dropped_full: u64 = 0,
+    /// Those of `dropped_full` that were dropped because their host had its share of the handshakes under way
+    /// (`Config.handshakes_per_address`).
+    dropped_address: u64 = 0,
     /// First datagrams of new clients turned away because of `Config.ceiling`, also those that `answers_per_second` left without an
     /// answer, and connections closed for it.
     memory_refused: u64 = 0,
@@ -538,6 +549,9 @@ const Slot = struct {
     paths_seen: u32 = 0,
     /// While `half_open`: what it holds.
     octets: i64 = 0,
+    /// While `half_open`: it is counted at its host (`Endpoint.host_loads`), in these places.
+    counted: bool = false,
+    places: [2]u16 = undefined,
     /// Closed for the ceiling: about what will come back once it is gone.
     going: u64 = 0,
     /// With `Config.ceiling`: what is laid aside for it.
@@ -559,6 +573,9 @@ const Waiting = struct {
     incoming: Incoming = undefined,
     factor: u8 = undefined,
     count: u8 = 0,
+    /// It is counted at its host (`Endpoint.host_loads`), in these places.
+    counted: bool = false,
+    places: [2]u16 = undefined,
     kept: [max_waiting_datagrams]struct { chunk: [*]u8, len: u32, weight: u32, ecn: types.Ecn } = undefined,
 };
 
@@ -633,11 +650,21 @@ pub const Endpoint = struct {
     /// found by the hash that the routes are keyed with and never looked for further. Two hosts that fall into
     /// one place share it, which the key keeps from being arranged; nothing is stored of a host but that time.
     hosts: [hosts_len]Bucket = @splat(.{}),
+    /// What single hosts have of the handshakes under way, `Config.handshakes_per_address`: a host has a place in
+    /// each of the two rows, found by the routes' keyed hash of the host, and what it has is the smaller of the two
+    /// places. Others that fall into one of them are counted there too, so a host is held to less than its share
+    /// only when in both rows it meets hosts that have much, which the key keeps from being arranged. Nothing is
+    /// stored of a host but these sums.
+    host_loads: [2][host_loads_len]Load = @splat(@splat(.{ .handshakes = 0, .octets = 0 })),
     counters: Stats = .{},
 
     const max_own = 4;
     /// A power of two. 4 KiB in the endpoint, allocated with it.
     pub const hosts_len = 512;
+    /// A power of two. 16 KiB in the endpoint, allocated with it.
+    pub const host_loads_len = 512;
+    /// What `Routes.ofHost` is asked with for `host_loads`: none of `Answer`.
+    const host_load_kind = 0x80;
 
     /// Everything the endpoint itself needs is allocated here, for `max_connections`. `seed` is 32
     /// octets from `io.randomSecure`, used for nothing else; it is not kept.
@@ -1180,6 +1207,18 @@ pub const Endpoint = struct {
             e.counters.dropped_full += 1;
             return null;
         }
+        // A host that is known to be where it says has its share of the handshakes, and no more: the rest is the
+        // others'. One that proved nothing is not counted, or anybody could use up a host's share under its name.
+        const share = if (in.validated != .no) e.hostShare() else null;
+        const places: [2]u16 = if (share != null) e.hostPlaces(&d.remote) else undefined;
+        if (share) |most| {
+            const has = e.hostLoad(places);
+            if (has.handshakes >= most.handshakes or has.octets >= most.octets) {
+                e.counters.dropped_full += 1;
+                e.counters.dropped_address += 1;
+                return null;
+            }
+        }
         if (in.validated == .no and e.reached(e.retryFrom())) {
             return .{ .reply = e.retryTo(now, &in, reply) orelse return null };
         }
@@ -1193,7 +1232,8 @@ pub const Endpoint = struct {
         const k = e.waiting_free;
         const w = &e.waiting[k];
         e.waiting_free = w.next;
-        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in, .factor = e.check.unproved_factor };
+        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in, .factor = e.check.unproved_factor, .counted = share != null, .places = places };
+        if (w.counted) e.hostBegin(places);
         if (e.line.last == none) e.line.first = k else e.waiting[e.line.last].next = k;
         e.line.last = k;
         e.waiting_count += 1;
@@ -1230,6 +1270,45 @@ pub const Endpoint = struct {
         return e.half_open.handshakes + e.waiting_count >= l.handshakes or e.half_open.octets >= l.octets;
     }
 
+    /// `Config.handshakes_per_address`. Null: no host has a share of its own.
+    fn hostShare(e: *const Endpoint) ?Load {
+        const all = e.cfg.drop_from;
+        const l = e.cfg.handshakes_per_address orelse Load{ .handshakes = @max(1, all.handshakes / 4), .octets = all.octets / 4 };
+        return if (l.handshakes == 0) null else l;
+    }
+
+    fn hostPlaces(e: *const Endpoint, remote: *const Address) [2]u16 {
+        var host: [17]u8 = undefined;
+        token_mod.hostOctets(&host, remote);
+        const h = e.routes.ofHost(host_load_kind, &host);
+        return .{ @intCast(h & (host_loads_len - 1)), @intCast((h >> 16) & (host_loads_len - 1)) };
+    }
+
+    /// What the host of these places has, at most.
+    fn hostLoad(e: *const Endpoint, at: [2]u16) Load {
+        const a = e.host_loads[0][at[0]];
+        const b = e.host_loads[1][at[1]];
+        return .{ .handshakes = @min(a.handshakes, b.handshakes), .octets = @min(a.octets, b.octets) };
+    }
+
+    /// One more client of the host: one that waits, which holds nothing that is counted yet.
+    fn hostBegin(e: *Endpoint, at: [2]u16) void {
+        for (&e.host_loads, at) |*row, k| row[k].handshakes += 1;
+    }
+
+    /// A handshake of the host holds `now` octets where it held `before`.
+    fn hostHolds(e: *Endpoint, at: [2]u16, before: u64, now: u64) void {
+        for (&e.host_loads, at) |*row, k| row[k].octets = row[k].octets - before + now;
+    }
+
+    /// One client of the host fewer, and what it held.
+    fn hostEnd(e: *Endpoint, at: [2]u16, held: u64) void {
+        for (&e.host_loads, at) |*row, k| {
+            row[k].handshakes -= 1;
+            row[k].octets -= held;
+        }
+    }
+
     fn keep(e: *Endpoint, w: *Waiting, d: *const connection.Datagram) void {
         const chunk = if (w.count == max_waiting_datagrams or d.bytes.len > e.pool.chunk_size) null else e.pool.get() catch null;
         const to = chunk orelse {
@@ -1244,6 +1323,7 @@ pub const Endpoint = struct {
     fn forget(e: *Endpoint, k: u32) void {
         const w = &e.waiting[k];
         for (w.kept[0..w.count]) |x| e.pool.put(x.chunk, x.len);
+        if (w.counted) e.hostEnd(w.places, 0);
         e.routes.remove(w.hash, .{ .row = .waiting, .slot = @intCast(k) });
         if (w.prev == none) e.line.first = w.next else e.waiting[w.prev].next = w.next;
         if (w.next == none) e.line.last = w.prev else e.waiting[w.next].prev = w.prev;
@@ -1304,6 +1384,10 @@ pub const Endpoint = struct {
         const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
         const hash = w.hash;
         const by = in.validated;
+        // Its place at its host goes on to the connection.
+        const counted = w.counted;
+        const places = w.places;
+        w.counted = false;
         e.forget(id.index);
         // An Initial that is no beginning: every client's first one holds the start of its ClientHello (RFC 9000
         // §17.2.2). What has none is late, from a handshake this server gave up or never had (the ACK a client
@@ -1312,6 +1396,7 @@ pub const Endpoint = struct {
         // handshake is confirmed.)
         const began = c.cryptoOf(.initial).?.in.high() != 0;
         if (!began) {
+            if (counted) e.hostEnd(places, 0);
             e.counters.junk += 1;
             // There is no connection to ask any more.
             e.counters.unproved_octets_received += c.stats.unproved_octets_received;
@@ -1324,8 +1409,11 @@ pub const Endpoint = struct {
         const s = &e.slots[i];
         s.half_open = true;
         s.octets = octets;
+        s.counted = counted;
+        s.places = places;
         e.half_open.handshakes += 1;
         e.half_open.octets += @intCast(@max(0, octets));
+        if (counted) e.hostHolds(places, 0, @intCast(@max(0, octets)));
         e.counters.accepted += 1;
         e.counters.token_clients += @intFromBool(by == .new_token or by == .fresh_token);
         e.counters.retry_clients += @intFromBool(by == .retry);
@@ -1675,7 +1763,10 @@ pub const Endpoint = struct {
         const s = &e.slots[i];
         const old = s.octets;
         s.octets += @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
-        e.half_open.octets = e.half_open.octets - @as(u64, @intCast(@max(0, old))) + @as(u64, @intCast(@max(0, s.octets)));
+        const before_it: u64 = @intCast(@max(0, old));
+        const after_it: u64 = @intCast(@max(0, s.octets));
+        e.half_open.octets = e.half_open.octets - before_it + after_it;
+        if (s.counted) e.hostHolds(s.places, before_it, after_it);
         const c = s.c.?;
         // The keys for what comes after the handshake are the last a server gets, with the client's Finished. One
         // that failed before keeps its memory until its `release`, and stays counted; one that failed since,
@@ -1700,8 +1791,11 @@ pub const Endpoint = struct {
 
     fn forgetLoad(e: *Endpoint, s: *Slot) void {
         s.half_open = false;
+        const held: u64 = @intCast(@max(0, s.octets));
         e.half_open.handshakes -= 1;
-        e.half_open.octets -= @intCast(@max(0, s.octets));
+        e.half_open.octets -= held;
+        if (s.counted) e.hostEnd(s.places, held);
+        s.counted = false;
     }
 
     /// What the owner did with the connection `get` gave out is over.

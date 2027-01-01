@@ -85,6 +85,11 @@ while (e.next(now)) |h| {
 - **Answers without a connection** (Version Negotiation, stateless resets, refusals) have a rate, `Config.answers_per_second` (100 of each kind), and of it one
   host has a share, `Config.answers_per_address`: a quarter by default, so one sender of junk does not use up what the others need to hear. A host is an IPv4 address or an
   IPv6 /64, at any port. `Stats.unsaid` counts what the rate left unsaid, `unsaid_address` what of it was one host's share. Retries have their own rate and no share.
+- **Handshakes under way** have two bounds for all clients together, `Config.retry_from` (from there on a Retry is asked) and `drop_from` (from there on new clients are
+  not answered), and of the second one host has a share, `Config.handshakes_per_address`: a quarter by default, of the handshakes and of the octets they hold. So a host that
+  answers every Retry and then says nothing does not keep the others out; what it asks for above its share is not answered (`Stats.dropped_address`). Clients behind one
+  address share it: give more where many come through one gateway, or `.{ .handshakes = 0, .octets = 0 }` for no share. Not counted are addresses that proved nothing,
+  which can be forged (their bound is `retry_from`), and somebody with several hosts has a share for each: four at the default fill `drop_from` as one did.
 - **Memory of all connections.** Each is bounded, by some megabytes; for all together set `Config.ceiling = .{ .octets = … }`. A connection may then hold an eighth of what is free, and
   from half of the ceiling on no more octets to send than can go soon; with next to nothing free new clients are refused. Closed is only who sent octets that nobody reads. `Stats.memory_held` says where it stands. An idle connection needs its state
   and 16 KiB laid aside: see SPEC, "The ceiling", for how many have a place, what is not counted and what is not promised.

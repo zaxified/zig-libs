@@ -43,6 +43,7 @@ const Label = enum {
     untried,
     junk,
     full,
+    host_full,
     early_dropped,
     waiting_dropped,
     unsaid,
@@ -542,7 +543,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         }
         if (x.e.inUse() != 0 or x.e.routes.len != 0 or x.e.timers.len != 0 or s.half_open.octets != 0) return error.SomethingLeft;
         if (x.e.nextTimeout() != null) return error.WaitsForNothing;
-        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid }, .{ "memory_refused", .memory_refused }, .{ "memory_closed", .memory_closed }, .{ "cid_fallbacks", .cid_fallback } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
+        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_address", .host_full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid }, .{ "memory_refused", .memory_refused }, .{ "memory_closed", .memory_closed }, .{ "cid_fallbacks", .cid_fallback } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
     }
     for (t.ends.items) |end| switch (end) {
         .running => {},

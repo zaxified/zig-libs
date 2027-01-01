@@ -988,6 +988,24 @@ pub fn audit(e: *Endpoint) !void {
             if (e.findReset(e.routes.ofReset(from.token, from.remote), from.token, from.remote) == null) return error.LostReset;
         }
     }
+    // What single hosts have of the handshakes: the counted ones, each in its two places, and nothing else.
+    var hosts: [2][Endpoint.host_loads_len]endpoint.Load = @splat(@splat(.{ .handshakes = 0, .octets = 0 }));
+    for (e.slots) |*x| {
+        if (!x.counted) continue;
+        if (!x.half_open) return error.CountedAndNoHandshake;
+        for (&hosts, x.places) |*row, k| {
+            row[k].handshakes += 1;
+            row[k].octets += @intCast(@max(0, x.octets));
+        }
+    }
+    for (e.waiting) |*w| {
+        if (!w.counted) continue;
+        if (!w.used) return error.CountedAndNobodyWaits;
+        for (&hosts, w.places) |*row, k| row[k].handshakes += 1;
+    }
+    for (&hosts, &e.host_loads) |*want, *has| for (want, has) |x, y| {
+        if (x.handshakes != y.handshakes or x.octets != y.octets) return error.WrongHostLoad;
+    };
     var going: u64 = 0;
     for (e.slots) |*x| {
         going += x.going;

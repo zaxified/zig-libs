@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NEW (a share of the handshakes for one host; CHANGED default):** one host that answered every
+  Retry and then said nothing (some 400 Initials a second) filled `drop_from` within the handshake timeout, and from
+  then on no new client was answered, whoever it was (exposure audit of 2026-12-31). New
+  `endpoint.Config.handshakes_per_address: ?Load`: what the clients of one host (an IPv4 address or an IPv6 /64, at any
+  port) may have of the handshakes under way, those that wait for `accept` included, in handshakes and in the octets
+  they hold. Null, the default: a quarter of `drop_from`, one handshake at least. From there on the host's new clients
+  are not answered, as past `drop_from` (`Stats.dropped_address`, counted in `dropped_full` too), and the rest stays the
+  others'. Counted are clients whose Initial brought a token, of a Retry or of an earlier visit; an address that
+  proved nothing can be forged and has `retry_from` for its bound. **What changes for a caller:** a server whose
+  clients all come from one address (a load generator, a proxy in front of all clients) and that has more than a
+  quarter of `drop_from` in handshakes at once sets `handshakes_per_address` to a number of its own, or to
+  `.{ .handshakes = 0, .octets = 0 }` for no share. 16 KiB more in an `Endpoint`, nothing allocated.
 - **2027-01-01** — **FIXED (a server that found fault in an honest client):** `Endpoint.accept` returns `Junk`, and
   makes and says nothing, when what waited authenticates as Initial packets but brings no octet of a ClientHello. A
   server that had given a handshake up (its first flight arrived after the handshake timeout) got the client's answer,

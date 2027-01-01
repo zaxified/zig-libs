@@ -127,6 +127,9 @@ test "attack: clients with an address of their own stop at the second limit" {
     var c = base;
     c.retry_from = .{ .handshakes = 5, .octets = 1 << 30 };
     c.drop_from = .{ .handshakes = 15, .octets = 1 << 30 };
+    // They all come from one host here: the limit of all is what is looked at, not the share of one
+    // (`endpoint_hosts_test.zig` has that).
+    c.handshakes_per_address = .{ .handshakes = 0, .octets = 0 };
     var r: Rig = try .init(.{ .server = c });
     defer r.deinit();
     const e = r.server();
