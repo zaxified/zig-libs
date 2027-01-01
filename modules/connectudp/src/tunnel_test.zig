@@ -1185,6 +1185,28 @@ test "what is dropped: another Context ID, no Context ID, a payload over the pro
     try testing.expect(t.finish(10_000));
 }
 
+test "in capsules too a payload of the target over the proxy's limit is dropped and counted, and the next one goes on" {
+    for (Way.streams) |way| {
+        errdefer way.told();
+        var rig: Rig = undefined;
+        try rig.start(.{ .way = way, .proxy = .{ .policy = loopback_policy, .max_payload = 16 } });
+        defer rig.stop();
+        const peer: Peer = try .init();
+        defer peer.deinit();
+        var t = try rig.open("127.0.0.1", peer.port, .{});
+        defer t.deinit();
+        var buf: [64]u8 = undefined;
+        var from: u16 = 0;
+        try t.send("where");
+        _ = try peer.receive(&buf, &from);
+        try peer.sendTo(from, "seventeen octets!");
+        try peer.sendTo(from, "sixteen octets!!");
+        try testing.expectEqualStrings("sixteen octets!!", (try t.receive(&buf)).?);
+        try rig.settles("dropped_to_client", 1);
+        try rig.settles("to_client", 1);
+    }
+}
+
 test "capsules on the stream: unknown ones are skipped, a datagram too long for the proxy is read through, one too long for UDP resets" {
     for (Way.streams) |way| {
         errdefer way.told();

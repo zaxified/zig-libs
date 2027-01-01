@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **NO CONSUMER-VISIBLE CHANGE:** unit tests inside `proxy.zig` for the thread that the tunnels over
+  HTTP/2 share (events of a place that is used again, the idle time, a thread that sleeps, a stop beside a handler).
 - **2027-01-01** — The proxy serves tunnels over HTTP/2 (an extended CONNECT to an `http.Server` with
   `h2_connect_protocols = &.{connectudp.token}` and an `h2_dispatcher`), in capsules on the stream. New `Proxy.start`
   and `Proxy.stop`: one thread for the sockets of all tunnels over HTTP/2, which then hold no handler and no thread

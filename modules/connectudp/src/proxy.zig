@@ -912,19 +912,139 @@ const Tunnel = struct {
 };
 
 const testing = std.testing;
+const Peer = @import("peer_test.zig").Peer;
+const here: netaddr.Ip = .{ .v4 = .{ 127, 0, 0, 1 } };
+
+/// Plays the connection that a tunnel was left to.
+const Connection = struct {
+    sends: std.atomic.Value(u32) = .init(0),
+    ends: u32 = 0,
+    /// What it answers to an end: false when the tunnel was over before.
+    takes_end: bool = true,
+
+    const vtable: http.Server.LeftTunnel.VTable = .{ .send = send, .finish = finish };
+
+    fn send(ctx: *anyopaque, _: u62, _: []const u8, _: bool) http.Server.LeftTunnel.SendError!void {
+        const c: *Connection = @ptrCast(@alignCast(ctx));
+        _ = c.sends.fetchAdd(1, .release);
+    }
+
+    fn finish(ctx: *anyopaque, _: u62, _: http.Server.LeftTunnel.Next) bool {
+        const c: *Connection = @ptrCast(@alignCast(ctx));
+        c.ends += 1;
+        return c.takes_end;
+    }
+
+    /// As `serve` counts and holds a tunnel.
+    fn held(p: *Proxy, port: u16) !*Held {
+        _ = p.open.fetchAdd(1, .acq_rel);
+        return (try p.hold(here, port)).?;
+    }
+
+    fn take(c: *Connection, h: *Held) void {
+        h.left.session = c;
+        h.left.vtable = &vtable;
+        h.left.over.store(false, .release);
+    }
+};
+
+fn findLocked(p: *Proxy, named: u64) ?*Held {
+    p.shared.lock.lockUncancelable(p.io);
+    defer p.shared.lock.unlock(p.io);
+    return p.shared.find(named);
+}
+
+test "the shared thread: an event is for the tunnel it was asked for, and one is idle when its time is up and not before" {
+    const io = testing.io;
+    const idle_ms = 3_600_000; // the thread's own looks end nobody here
+    var proxy: Proxy = try .init(testing.allocator, io, .{ .idle_ms = idle_ms });
+    try proxy.start();
+    defer proxy.stop();
+    const peer: Peer = try .init();
+    defer peer.deinit();
+    var c: Connection = .{};
+    const first = try Connection.held(&proxy, peer.port);
+    const place = first.place;
+    const named = Shared.name(place, proxy.shared.places[place].turn);
+    // Its handler is at the answer: no event is for it, and no time runs.
+    try testing.expectEqual(null, findLocked(&proxy, named));
+    proxy.endIdle(socket.nowMs() + 2 * idle_ms);
+    c.take(first);
+    proxy.arm(first);
+    try testing.expectEqual(first, findLocked(&proxy, named).?);
+    try peer.sendTo(first.sock.localPort(), "a payload");
+    for (0..10_000) |_| {
+        if (c.sends.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(1, c.sends.load(.acquire));
+    // That counts from the next look on, which may be the thread's.
+    while (first.passed.load(.acquire) == 0) std.Thread.yield() catch {};
+    proxy.endIdle(socket.nowMs());
+    const since = since: {
+        proxy.shared.lock.lockUncancelable(io);
+        defer proxy.shared.lock.unlock(io);
+        break :since first.since;
+    };
+    proxy.endIdle(since + idle_ms - 1);
+    try testing.expectEqual(0, c.ends);
+    proxy.endIdle(since + idle_ms);
+    try testing.expectEqual(1, c.ends);
+    try testing.expectEqual(1, proxy.stats().ended_idle);
+    try testing.expectEqual(0, proxy.stats().open);
+
+    // The next one has the same place, and an event of the first is none of its.
+    const second = try Connection.held(&proxy, peer.port);
+    try testing.expectEqual(place, second.place);
+    c.take(second);
+    proxy.arm(second);
+    try testing.expectEqual(null, findLocked(&proxy, named));
+    try testing.expectEqual(second, findLocked(&proxy, Shared.name(place, proxy.shared.places[place].turn)).?);
+}
+
+test "the shared thread sleeps while nothing is to be done: after a wake, and beside sockets that nobody is to read" {
+    const io = testing.io;
+    var proxy: Proxy = try .init(testing.allocator, io, .{ .idle_ms = 0 });
+    try proxy.start();
+    defer proxy.stop();
+    const peer: Peer = try .init();
+    defer peer.deinit();
+    const nobody = port: {
+        const gone: Peer = try .init();
+        defer gone.deinit();
+        break :port gone.port;
+    };
+    // The handler of this one is at the answer, and its target is not there, which the socket says at once.
+    const unarmed = try Connection.held(&proxy, nobody);
+    defer proxy.drop(unarmed);
+    _ = unarmed.sock.send("anybody?");
+    // This one was over before the proxy ended it, and waits to be told so, while its target still sends.
+    var c: Connection = .{ .takes_end = false };
+    const over = try Connection.held(&proxy, peer.port);
+    defer proxy.drop(over);
+    c.take(over);
+    proxy.arm(over);
+    {
+        proxy.shared.lock.lockUncancelable(io);
+        defer proxy.shared.lock.unlock(io);
+        try testing.expect(!proxy.finish(over));
+    }
+    try peer.sendTo(over.sock.localPort(), "still here");
+    proxy.shared.wake();
+    const before = cpuMs();
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try testing.expect(cpuMs() - before < 100);
+    try testing.expectEqual(0, c.sends.load(.acquire));
+}
+
+/// The time this process has worked.
+fn cpuMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
 
 test "a stop waits for a handler that has left its tunnel and not armed it yet, and lets no other begin" {
-    const Connection = struct {
-        ends: u32 = 0,
-
-        fn send(_: *anyopaque, _: u62, _: []const u8, _: bool) http.Server.LeftTunnel.SendError!void {}
-
-        fn finish(ctx: *anyopaque, _: u62, _: http.Server.LeftTunnel.Next) bool {
-            const c: *@This() = @ptrCast(@alignCast(ctx));
-            c.ends += 1;
-            return true;
-        }
-    };
     const Stop = struct {
         done: std.atomic.Value(bool) = .init(false),
 
@@ -936,13 +1056,9 @@ test "a stop waits for a handler that has left its tunnel and not armed it yet, 
     const io = testing.io;
     var proxy: Proxy = try .init(testing.allocator, io, .{});
     try proxy.start();
-    const here: netaddr.Ip = .{ .v4 = .{ 127, 0, 0, 1 } };
-    _ = proxy.open.fetchAdd(1, .acq_rel); // as `serve` does before
-    const h = (try proxy.hold(here, 9)).?;
+    const h = try Connection.held(&proxy, 9);
     var c: Connection = .{};
-    h.left.session = &c;
-    h.left.vtable = &.{ .send = Connection.send, .finish = Connection.finish };
-    h.left.over.store(false, .release);
+    c.take(h);
 
     var s: Stop = .{};
     const thread = try std.Thread.spawn(.{}, Stop.run, .{ &s, &proxy });
