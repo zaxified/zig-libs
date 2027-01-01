@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2027-01-01 · mutation 2027-01-01 (457/489, 32 eq) · src c4a782643b8547d0
+**Audit:** review 2027-01-01 · mutation 2027-01-01 (501/537, 36 eq) · src 872e585db94be65d
 
 **Hardening:** fuzz 2027-01-01 (CONNECTIP_FUZZ, ReleaseSafe: any octets and changed lists as each of the three capsules against a walk by hand, with fewer entries kept than read, drawn lists written and read back, IPv4 and IPv6 packets of drawn headers and extension chains against a second reading, any octets as a datagram, scopes through templates and back, templates of drawn pieces; 2,000,000 inputs, every label reached; the proxy's and the client's reading of a stream, the device and netlink are not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and the connection under it is encrypted by `http`
 

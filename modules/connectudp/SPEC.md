@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-31 · mutation 2026-12-31 (335/346, 11 eq) · src 4e4a9c4127042e27
+**Audit:** review 2027-01-01 · mutation 2027-01-01 (378/396, 18 eq) · src a550fb76ae3fa2e0
 
 **Hardening:** fuzz 2026-12-31 (CONNECTUDP_FUZZ, ReleaseSafe: targets through templates and back, requests with one octet changed, templates of drawn pieces, any octets as a datagram, the default policy on drawn addresses; 400,000 seeds, every label reached; the proxy's and the client's reading of a stream is not in it) · ct n/a — holds no key or secret: what a tunnel carries is the application's, and already encrypted by whoever cares
 
