@@ -813,9 +813,11 @@ test "RTT: the peer's delay is taken off down to the minimum and not below" {
     const Rtt = recovery_path.Rtt;
     for ([_][2]u64{ .{ 10, 50 }, .{ 11, 60 }, .{ 9, 51 } }) |c| {
         var r: Rtt = .init(333 * ms);
-        r.update(0, 50 * ms, 0);
+        r.update(0, 50 * ms, 20 * ms);
+        try testing.expectEqual(50 * ms, r.latestWithout(20 * ms));
         r.update(0, 60 * ms, c[0] * ms);
         try testing.expectEqual((7 * 50 * ms + c[1] * ms) / 8, r.smoothed);
+        try testing.expect(r.latest == 60 * ms and r.latestWithout(c[0] * ms) == c[1] * ms);
     }
 }
 
@@ -873,19 +875,30 @@ fn paced(p: *Pacer, from: u64, span: u64, size: u16, waits: *usize, longest: *u6
     return sent;
 }
 
-test "pacer: the rate is kept, in bursts of at most 10 datagrams or 64 KiB" {
+test "pacer: the rate is kept, in bursts of at most 10 datagrams, 20 ms of a slow path, or 64 KiB" {
     const Case = struct { window: u64, rtt: u64, slow: bool = false, want: u64, burst: u64 };
     for ([_]Case{
         // 1.25 windows per round trip.
         .{ .window = 120_000, .rtt = 100 * ms, .want = 1_500_000, .burst = 12_000 },
         .{ .window = 120_000, .rtt = 100 * ms, .slow = true, .want = 2_400_000, .burst = 12_000 },
-        .{ .window = 2_400, .rtt = 1000 * ms, .want = 3_000, .burst = 12_000 },
+        // After slow start the ten datagrams are 20 ms of a window per round trip at most, the quarter
+        // that the rate has on top not counted: below 4.8 Mbit/s.
+        .{ .window = 60_000, .rtt = 100 * ms, .want = 750_000, .burst = 12_000 },
+        .{ .window = 59_990, .rtt = 100 * ms, .want = 749_875, .burst = 11_998 },
+        .{ .window = 30_000, .rtt = 100 * ms, .want = 375_000, .burst = 6_000 },
+        .{ .window = 30_000, .rtt = 100 * ms, .slow = true, .want = 600_000, .burst = 12_000 },
+        // Two datagrams at least, which is the least window too.
+        .{ .window = 12_000, .rtt = 100 * ms, .want = 150_000, .burst = 2_400 },
+        .{ .window = 6_000, .rtt = 100 * ms, .want = 75_000, .burst = 2_400 },
+        .{ .window = 2_400, .rtt = 1000 * ms, .want = 3_000, .burst = 2_400 },
+        .{ .window = 2_400, .rtt = 1000 * ms, .slow = true, .want = 4_800, .burst = 12_000 },
         // 1 Gbit/s: a millisecond is 125 kB, a burst one GSO send.
         .{ .window = 1_250_000, .rtt = 10 * ms, .want = 156_250_000, .burst = 65_536 },
         .{ .window = 1 << 32, .rtt = 1, .want = 0, .burst = 65_536 },
     }) |c| {
         var p: Pacer = .init(1200);
         p.update(0, c.window, c.rtt, c.slow, 1200);
+        try testing.expectEqual(c.burst, p.burst());
         var waits: usize = 0;
         var longest: u64 = 0;
         if (c.want == 0) {

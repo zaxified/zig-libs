@@ -281,7 +281,7 @@ little. On a simulated link of 10 Mbit/s and 40 ms, 30 s each:
 
 Choose it for a path that loses without being full (radio, a tunnel over one) or one with a deep queue where delay
 matters. It is not the default: beside a CUBIC flow at a queue of one round trip it takes about two thirds of the
-link, its first second overflows a short queue, and it was measured on simulated links only. It costs 512 octets a
+link, its first second overflows a short queue, and it was measured on simulated links only. It costs 536 octets a
 path from the first packet sent and 72 octets instead of 32 for a packet in flight. `Info.delivery_rate` is the rate
 it measured.
 
@@ -293,8 +293,12 @@ For a network whose queues mark the L4S way (RFC 9332: a CE mark from about a mi
 when the queue is full). Packets then leave as ECT(1), the reduction follows the share of packets that came marked,
 and no more than a millisecond of the rate leaves at once. On the simulated link with a queue that marks whatever
 waits, one flow keeps 95 % of the link with a packet queued on average, where the default's answer to a mark keeps
-16 %. Only with BBR, and **not for the open Internet**: RFC 9331 requires a sender there to notice a queue that marks
-the classic way and to give way to it as to a loss, and that part is not written (SPEC, *Marks the L4S way*).
+16 %. Only with BBR. A queue that marks the classic way is noticed within about ten round trips of waiting in it, and
+its marks are then answered as the default answers them, so that the flows beside this one keep their share (RFC 9331
+§4.3 requires that on the open Internet). Where the fair share of a flow is below half a megabit or so it is not
+noticed, and this sender takes up to twice its share there. A path whose delay jumps by 10 ms by itself is taken for
+such a queue as well.
+All of it was measured on simulated links, none of it on a real queue (SPEC, *Marks the L4S way*).
 
 ## Statistics of a connection
 

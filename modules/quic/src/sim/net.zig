@@ -39,6 +39,12 @@ pub const Link = struct {
     queue_limit: u32 = 100,
     /// An ECN-capable datagram that finds this many in the queue is marked CE.
     mark_at: ?u32 = null,
+    /// A queue that CoDel (RFC 8289) keeps: what it would drop it marks CE if that is ECN-capable, as RFC 3168
+    /// has it: ECT(1) is nothing else to it than ECT(0).
+    codel: ?struct { target_us: u64 = 5_000, interval_us: u64 = 100_000 } = null,
+    /// A queue that marks by chance, as RED does, by what the datagram will have waited: none below `from_us`,
+    /// `most_pm` at `to_us`, and all of them above it. What it would mark and cannot, it drops.
+    red: ?struct { from_us: u64 = 5_000, to_us: u64 = 30_000, most_pm: u16 = 100 } = null,
     loss_pm: u16 = 0,
     dup_pm: u16 = 0,
     reorder_pm: u16 = 0,
@@ -124,10 +130,50 @@ const Queue = struct {
     left: std.ArrayList(u64) = .empty,
     head: usize = 0,
     busy_until: u64 = 0,
+    /// The state of CoDel, by the names of RFC 8289 §5.3.
+    first_above: u64 = 0,
+    drop_next: u64 = 0,
+    count: u32 = 0,
+    last_count: u32 = 0,
+    dropping: bool = false,
 
     fn occupancy(q: *Queue, now: u64) usize {
         while (q.head < q.left.items.len and q.left.items[q.head] <= now) q.head += 1;
         return q.left.items.len - q.head;
+    }
+
+    /// RFC 8289 §5.3 to §5.5 for one datagram that is taken out at `now` after `waited`. Each datagram is asked
+    /// about when it comes, in the order they are taken out in: what each will have waited is known by then.
+    fn codel(q: *Queue, now: u64, waited: u64, target: u64, interval: u64) bool {
+        const above = if (waited < target) blk: {
+            q.first_above = 0;
+            break :blk false;
+        } else if (q.first_above == 0) blk: {
+            q.first_above = now + interval;
+            break :blk false;
+        } else now >= q.first_above;
+        if (q.dropping) {
+            if (!above) {
+                q.dropping = false;
+                return false;
+            }
+            if (now < q.drop_next) return false;
+            q.count += 1;
+            q.drop_next += spacing(interval, q.count);
+            return true;
+        }
+        if (!above) return false;
+        q.dropping = true;
+        const since = q.count - q.last_count;
+        q.count = if (since > 1 and now -| q.drop_next < 16 * interval) since else 1;
+        q.last_count = q.count;
+        q.drop_next = now + spacing(interval, q.count);
+        return true;
+    }
+
+    /// interval / sqrt(count), to a thousandth.
+    fn spacing(interval: u64, count: u32) u64 {
+        return interval * 1024 / std.math.sqrt(@as(u64, count) << 20);
     }
 };
 
@@ -252,6 +298,7 @@ pub const Net = struct {
         const trunc_to = r.belowWide(@max(payload.len, 1));
         var delay = link.delay_us + r.belowWide(link.jitter_us +| 1);
         if (path == 1) delay += link.path2_extra_us;
+        const chance = r.below(1000);
 
         const now = sim.timeNow();
         if (payload.len > link.mtu) return n.stats.drop(.mtu);
@@ -278,6 +325,17 @@ pub const Net = struct {
                     mark = .ce;
                     n.stats.marked += 1;
                 }
+            }
+            const taken = @max(now, q.busy_until);
+            const waits = taken - now;
+            var hit = if (link.codel) |c| q.codel(taken, waits, c.target_us, c.interval_us) else false;
+            if (link.red) |red| {
+                hit = hit or waits >= red.to_us or chance < (waits -| red.from_us) * red.most_pm / (red.to_us - red.from_us);
+            }
+            if (hit) {
+                if (mark != .ect0 and mark != .ect1) return n.stats.drop(.queue);
+                mark = .ce;
+                n.stats.marked += 1;
             }
             const tx = std.math.divCeil(u64, @as(u64, payload.len) * 1_000_000, rate) catch unreachable;
             q.busy_until = @max(now, q.busy_until) + tx;

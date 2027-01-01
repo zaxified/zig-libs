@@ -6,7 +6,7 @@
 
 **Scope:** parity — ngtcp2 1.27.0, quinn, quic-go, quiche (surveyed 2026-12-26; what the survey says a user would notice is there)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (3965/4126, 161 eq) · src 8f00dda189a1fa8c
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (3999/4160, 161 eq) · src b6c05828e1c91edd
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep) · 2026-12-27: panic sweep of `migrate` / `abandonMigration` (now in the connection driver, both ends, at any time; 4,000 seeds), DATAGRAM (sizes to 70,000, empty queue bounds), `Connection.info` and the other reads after every step, `Ceiling` (also without end), `AddressCheck` changed while running and `cid_generator` (now in the endpoint driver; 2,000 seeds), no panic
 
@@ -54,7 +54,7 @@ the project's public reputation, not read or measured.
 | multipath: none of ngtcp2, quinn, quiche, quic-go in these versions *(verified by search)* | nobody does |
 | reliable stream reset (quic-go, off by default; for WebTransport drafts) | missing, nobody would |
 | pluggable congestion control, a cap on the send rate | missing, nobody would |
-| L4S (RFC 9331): packets as ECT(1) and a reduction by the share of CE marks. quic-go has Prague; ngtcp2's BBR answers a mark with a fixed cut *(verified in its source)*; the others were not checked | partly, off by default: `Config.marks = .l4s`, with BBR only, for networks known to mark the L4S way. Missing: noticing a classic ECN queue, which RFC 9331 §4.3 requires on the open Internet (section "BBR", *Marks the L4S way*) |
+| L4S (RFC 9331): packets as ECT(1) and a reduction by the share of CE marks. quic-go has Prague; ngtcp2's BBR answers a mark with a fixed cut *(verified in its source)*; the others were not checked | partly, off by default: `Config.marks = .l4s`, with BBR only; a classic ECN queue is noticed except among many flows on a slow link (section "BBR", *Which kind of queue it is*). Missing: the other requirements of RFC 9331 §4.3 (*What is not there*) |
 | compatible version negotiation (RFC 9368 §2.3) | missing, nobody would |
 
 **Where we are ahead:** nothing claimed. **Where we are behind:** no row is marked *a user would notice*.
@@ -419,7 +419,7 @@ whatever the caller needs to find a packet's contents again; the handler gets it
 
 `@sizeOf(Recovery(u64))` is about 2.8 KiB (2,896 octets), 1 KiB of it the bitmap, 336 what recognising a spurious
 loss takes. The ring comes on top, 32 octets per packet in
-flight, 256 octets at least; with BBR 72 octets per packet and the model of 512.
+flight, 256 octets at least; with BBR 72 octets per packet and the model of 536.
 
 **Constants.**
 
@@ -439,8 +439,9 @@ flight, 256 octets at least; with BBR 72 octets per packet and the model of 512.
 | CUBIC C, beta | 0.4, 0.7 | RFC 9438 §5 |
 | HyStart++ | 4 to 16 ms, 8 samples, growth / 4, 5 rounds | RFC 9406 §4.3 |
 | pacing gain | 2 in slow start, 1.25 after | ngtcp2, Linux; RFC 9002 §7.7 asks for "small" |
-| pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB; under BBR the 10 only as far as 20 ms of the rate; under BBR with `Marks.l4s` 1 ms of the rate, at least 1 datagram | our choice: one GSO batch; the 20 ms measured (→ *BBR*, at low rates), the millisecond too (→ *Marks the L4S way*) |
+| pacing burst | 1 ms of the rate, at least 10 datagrams, at most 64 KiB; the 10 only as far as 20 ms of BBR's rate, or of a window per round trip after slow start (2 at least); under BBR with `Marks.l4s` 1 ms of the rate, at least 1 datagram | our choice: one GSO batch; the 20 ms measured (→ *BBR*, at low rates), the millisecond too (→ *Marks the L4S way*) |
 | answer to the share of CE marks (`Marks.l4s`) | smoothed share: 1/16 of the way per round trip, from 1; cut: a third of it; half a round trip marked while probing = too much in flight; two such round trips end Startup | BBR version 2 as its authors presented it; in no RFC |
+| a classic ECN queue (`Marks.l4s`) | long: over 2 ms and over 2.5 packets, over 5 ms in any case; score −8 to 8, classic at 1, not at 0 | ours, measured (→ *Which kind of queue it is*) |
 | ECN test | 10 packets or 3 probe timeouts | RFC 9000 appendix A.4 |
 | largest window | 4 GiB | ours: every product fits 64 bits |
 
@@ -456,7 +457,7 @@ ahead, the number that is left out, one of another space) and changes nothing.
 - The window grows only for packets that were under way while it was in full use (§7.8). The caller says so by asking
   `mayTransmit`, which is why it is to be asked only with something to send. A full window counts. A refusal of the
   pacer counts only when the window is nearly used (in slow start half of it, after it within one burst of the
-  pacer): §7.8 exempts a paced sender only if it would have filled the window, and what the caller still has is not
+  pacer or ten datagrams, which is more on a slow path): §7.8 exempts a paced sender only if it would have filled the window, and what the caller still has is not
   known here. Counting every refusal let the window of a sender of 150 datagrams per round trip grow from 24 KB to
   39 MB in 300 round trips with 180 KB in flight at most. The same rule, in effect, as Linux's test of whether the
   window limits the sender.
@@ -593,7 +594,7 @@ about 57 %.
 ngtcp2 v1.27.0 (MIT, see NOTICE) so that the two can be compared sample by sample; what ties them to a connection is
 written here:
 
-- **The model is a separate piece of memory**, 512 octets, that only a path running BBR has. The arm itself is a
+- **The model is a separate piece of memory**, 536 octets, that only a path running BBR has. The arm itself is a
   window and a pointer (16 octets), so a connection with CUBIC grew by 16 octets (the `models` of `Recovery`). The
   model comes with the first packet sent (`packetSent` returns `OutOfMemory` and has changed nothing if there is
   none; `reserve` gets its memory with the packet's place, so a packet that had room reserved does not fail), is begun anew in place when another path takes its index or a Retry starts the connection again, and is
@@ -661,8 +662,18 @@ reading, not measured apart: a sender that the window held back sends what it mi
 samples of the delivery rate fall, and the model with them). Beside CUBIC it also took 70 to 74 % at a queue of one
 product (65 to 70 % with ten datagrams) and 64 to 77 % at a quarter (53 to 63 %): with CUBIC's bucket made as small
 for the measurement the shares were 69 to 71 % and 55 to 59 %, so it is CUBIC's own bursts of ten that overflow the
-queue. The bound of 20 ms leaves every figure at 10 Mbit/s where it was and keeps the gain at 1 Mbit/s. CUBIC on
-the slow link, with its ten datagrams: 23 of the 400 dropped, and the queue of 42 full (→ backlog).
+queue. The bound of 20 ms leaves every figure at 10 Mbit/s where it was and keeps the gain at 1 Mbit/s.
+
+CUBIC and NewReno have the same bound since 2027-01-01, after slow start only. They know no rate of the link; what
+stands for it is the window per smoothed round trip, without the quarter the pacer adds. In slow start that is up to
+twice what the path carries and the first flight is not to be slowed, so the ten datagrams stay. On the same slow link,
+the same bursts, six seeds: at a queue of 4 CUBIC loses 9 to 10 of the 400 packets (23 with ten datagrams), NewReno 13 to
+16 (23). At the queue of 42 nothing changes (0 and 1 lost, the queue full of what the bulk data left): the window is
+24 to 48 packets by then, and with the queue empty that is a rate at which a burst leaves at once whatever the bucket
+holds. At 10 Mbit/s, where the bound bites only when loss holds the window down, one flow uses the link as before, to
+a point or three, and of two flows the first had 49 to 60 % (48 to 58 before; two runs each, so no more than that). A
+refusal of the pacer goes on counting for the window's growth within ten datagrams of it: by the smaller burst alone a
+window stood still that was to grow (RFC 9002 §7.8, the oracle).
 
 Over netem's links (`quicio`'s SPEC, *Over a link*; BBR to our receiver, one or two transfers each) the bound costs
 nothing and, in one bulk transfer, gains nothing either: 1 Mbit/s 5.44 and 5.45 s (5.44 and 5.45 with ten
@@ -675,7 +686,7 @@ time seldom lets the bucket fill; what the bound is for is the one that pauses.
 another controller goes on as `classic`). A queue of the L4S kind (RFC 9332, RFC 9331) marks from about a millisecond
 of waiting instead of dropping late, and expects a sender that answers many marks with small steps. The 70 % of the
 window per round trip, which is right for a queue that marks seldom, leaves such a link nearly idle (the table
-below). With the option three things change:
+below). With the option four things change:
 
 - **Packets leave as ECT(1)**, the identifier RFC 9331 §4.1 requires, and the validation of RFC 9000 §13.4.2 holds
   the peer's ECT(1) count against them (`Recovery.ect`; an ECT(0) count from the peer then fails the validation, as
@@ -691,6 +702,8 @@ below). With the option three things change:
 - **The pacer's bucket is a millisecond of the rate**, one datagram at least, and neither ten datagrams nor BBR's
   send quantum (`Controller.sendQuantum` is null, `Pacer.setRate` takes that): a queue that marks whatever waits
   marks the second datagram of every two that leave together. RFC 9331 sets no limit in numbers.
+- **A classic ECN queue is noticed, and its marks are answered the classic way** (2027-01-01, `ClassicQueue`;
+  → *Which kind of queue it is* below).
 
 On the simulated bottleneck (10 Mbit/s, 40 ms, 30 s unless said; a queue without end that marks from so many packets
 waiting on; at 10 Mbit/s a packet is 1.2 ms; share of the link, three seeds for L4S, one for classic):
@@ -710,14 +723,75 @@ five. What the option costs where nothing marks (classic → L4S, three seeds, t
 at a queue of one product the same 98 % with 39 packets dropped instead of 15, at a quarter 248 instead of 219, at
 1 % random loss 81 % instead of 84, at 2 % 52 % instead of 58: the small bucket, as the send quantum alone above.
 
-**What is not there**, and why the option is for networks known to mark the L4S way (a data centre, an access network
-whose operator says so):
+**Which kind of queue it is** (2027-01-01, `classic_queue.zig`). RFC 9331 §4.3 (3): "In uncontrolled environments,
+monitoring MUST be implemented to support detection of problems with an ECN-capable AQM at the path bottleneck that
+appears not to support L4S", and a function that detects them "MUST also be implemented and used". An AQM of
+RFC 3168 takes ECT(1) for ECT(0) and marks one packet where it would have dropped one; the other flows give way to
+that as to a loss, and a sender that gives way by the share takes the link (the table: 4 % are left to CUBIC).
 
-- **No detection of a classic ECN queue.** RFC 9331 §4.3 (3): "In uncontrolled environments, monitoring MUST be
-  implemented to support detection of problems with an ECN-capable AQM at the path bottleneck that appears not to
-  support L4S", and a function that detects them "MUST also be implemented and used". Nothing here looks for such
-  a queue (one that marks ECT(1) where it would have dropped): before it this sender gives way less than the
-  classic flows it shares the queue with.
+- **What is counted.** Each ACK frame says how long its newest packet took; without the peer's delay and the shortest
+  round trip the path ever had, that is what it waited. (Not the model's shortest: that is of the last ten seconds,
+  and a queue that others keep standing is part of it by then. The price: a path that became longer for good looks
+  like one with a queue, and the flow gives way.) *Long* is more than 2 ms and more than two and a half packets take at
+  the model's rate (an L4S queue cannot mark before one or two are there), and in any case more than 5 ms: the model's
+  rate is this flow's, which among others is a small part of the link's. Over a round trip the packets that waited
+  long and came without a mark are held against the marks; (the first − the second) / all packets is the step of a
+  score between −8 and 8. At 1 the queue counts as classic, at 0 no longer. So it takes about ten round trips from the
+  first mark when all of them are long, and up to eight that are all marked to come back.
+- **Each mark is answered once.** The judgement of a round trip holds from its end on: its own marks were answered the
+  way that held while they came.
+- **Nothing is reckoned before the first mark**, nor while the score is at −8 and no mark comes: a long queue that
+  drops is no matter of marks.
+- **What changes then:** each mark is answered by 70 % of the window, once per round trip, as with `classic`; the share
+  is smoothed on, so that it is there when the judgement is taken back. Packets go on as ECT(1) (§4.3 expects that of a
+  sender that adapts for a time) and the bucket stays a millisecond.
+
+On the simulated link (`sim/net.zig`: CoDel of RFC 8289, 5 and 100 ms; RED by the time of waiting, 0 to 10 % from 5 to
+30 ms, all above), share of the other flow in percent, the last 10 of 25 s, seed 2:
+
+| Beside BBR | 10 Mbit/s, 40 ms: judged | not judged | classic marks | 50 Mbit/s, 20 ms: judged | not judged | classic marks |
+|---|--:|--:|--:|--:|--:|--:|
+| CUBIC, CoDel | 36 | 6 | 31 | 40 | 4 | 41 |
+| NewReno, CoDel | 34 | 7 | 34 | 43 | 4 | 37 |
+| CUBIC 12 s later, CoDel | 39 | 7 | 30 | 44 | 3 | 44 |
+| CUBIC, RED | 35 | 10 | 32 | 38 | 4 | 34 |
+| NewReno, RED | 31 | 12 | 34 | 37 | 4 | 39 |
+| CUBIC, RED from 1 to 10 ms | 24 | 13 | 33 | 31 | 10 | 29 |
+
+At 4 to 50 Mbit/s and 10 to 100 ms (six links) every CoDel queue was judged classic, with the flow alone and beside one
+or three others, and no L4S queue was (a step at a millisecond, two datagrams at least), with one, two and four flows,
+with 1 % loss and with up to 3 ms of jitter. What is known to go wrong: **10 ms of jitter** on a path with an L4S queue
+looks like waiting, and the flow falls back (at 10 Mbit/s from 78 to 46 % of the link, at 50 from 59 to 35 %). So does,
+by its making, a second queue on the path that is long and does not mark. Both err to the side of giving way.
+
+Among many flows (60 s, of which the last 20, 40 ms, one seed; share of BBR and of each CUBIC flow in percent):
+
+| Others | Link | CoDel: BBR, each other | with classic marks | RED: BBR, each other | with classic marks |
+|---|---|--:|--:|--:|--:|
+| 1 | 2 Mbit/s | 60, 35 | 63, 32 | 62, 35 | 61, 36 |
+| 4 | 2 Mbit/s | **47, 13 (not judged classic)** | 33, 15 | **53, 11 (not judged)** | 31, 16 |
+| 8 | 2 Mbit/s | **31, 8 (not judged)** | 20, 9 | **33, 8 (not judged)** | 20, 9 |
+| 4 | 4 Mbit/s | 23, 18 | 28, 17 | 27, 17 | 28, 17 |
+| 8 | 4 Mbit/s | **38, 7 (for 11 % of the time)** | 19, 9 | **41, 7 (not judged)** | 21, 9 |
+| 4 | 10 Mbit/s | 28, 17 | 34, 15 | 37, 15 | 37, 15 |
+| 8 | 10 Mbit/s | 17, 9 | 22, 9 | 23, 9 | 20, 9 |
+
+So where a flow's fair share is below half a megabit or so **the detection does not find a classic queue**: the flow
+takes 1.4 to 2 times what it takes with classic marks, and the others lose up to a third of theirs. No L4S queue (a
+step at two datagrams; one, two and eight flows; 2 to 20 Mbit/s) was taken for a classic one. Without the 5 ms RED at
+2 Mbit/s was not told even beside one flow, which then had 18 %. That the shortest round trip is the path's and not
+the model's changed nothing in these runs; it is for a queue that never empties, which none of them had.
+
+Not measured: more than 50 Mbit/s, a real AQM.
+
+*Not the published way.* "TCP Prague Fall-back on Detection of a Classic ECN AQM" (arXiv 1911.00710v3, §3.2 to §3.4)
+judges by the mean deviation of the round trip (750 µs) and the depth (2 ms). It was written first, as in the paper,
+and judged every CoDel queue right, but 13 of 18 L4S queues wrong for more than half the time: BBR fills the
+queue itself when it probes, by a quarter of a round trip, and that is a deviation of milliseconds on any queue. Two
+things are from there: the score with a stretch to either side, and the silence before the first mark.
+
+**What is not there:**
+
 - **The other requirements of §4.3 were not held against this sender**: a loss response that coexists with Reno
   (2; the loss response is BBR's, unchanged by the option), a rate independent of the round trip (4),
   responsiveness at round trips far below the Internet's (5), loss detection that tolerates reordering over a
@@ -2088,6 +2162,12 @@ verdict is in and whose connection ends before the handshake is confirmed, which
 turn. Equivalent: `Handshake.chainRequest` without its look at the handshake's own failure. A client's handshake is
 marked failed only where its TLS has failed, and that has no request then; the look was removed after the run.
 
+**Mutation 2027-01-01, delta of the classic queue and of the bucket after slow start (34 mutants, ReleaseSafe: 15 of
+`classic_queue.zig`, 9 of `congestion_bbr.zig`, 4 of `pacer.zig`, 3 each of `recovery.zig` and `recovery_path.zig`; the
+tests of these files and the two bottleneck groups for each):** 34 killed, 0 open, on the code after the review. The
+first run, of 30 before it, left one: how near the window a refusal counts where a burst is more than ten datagrams;
+the test of that rule has the case now. No defect behind it.
+
 **Source re-pin 2026-12-25 (no run, `a8cfba44d7cbdc90` → `bc96096dc026751b`):** the doc comment of the clearings in `src/burn.zig`; no code changed.
 
 ### Sockets
@@ -2294,19 +2374,16 @@ not change.
   stack's BBR. (b) Beside CUBIC at a queue
   of one bandwidth delay product it takes 69 to 71 % of the link, and its Startup drops 219 packets in 30 s at a
   queue of a quarter (CUBIC 41); both are BBR version 3 as ngtcp2 has it, and a change would leave the oracle.
-  (c) Marks the L4S way (`Config.marks = .l4s`, 2027-01-01) are for networks known to mark that way: no detection
-  of a classic ECN queue, which RFC 9331 §4.3 requires on the open Internet (M: the heuristic published for TCP Prague looks at how the round
-  trip moves with the marks; nothing of it is begun); two flows at a marking
-  threshold of one or two packets leave a fifth to two fifths of the link; no run through a real L4S queue or
-  against another stack (→ *Marks the L4S way*, what is not there).
-- **The bucket of CUBIC and NewReno on a slow path** — still ten datagrams at least, however low the rate (BBR's is
-  bound to 20 ms of it since 2026-12-31, → *BBR*, at low rates): on the simulated link of 1 Mbit/s the bursts of an
-  application lose 23 of 400 packets at a queue of one bandwidth delay product and fill a queue of ten. Tried
-  2026-12-31 and taken back: two datagrams once the path has a round trip (`update` told so). Nine tests of the
-  suite went red, which is the work: the window's growth against the RFC 9002 oracle, three of the MTU search, the
-  endpoint's ceiling and its fuzz reach, CUBIC's times and two of the bottleneck. A window-based sender has no
-  rate of the link, only window over round trip, which in slow start is twice what the path carries; the bound
-  wants that settled first (20 ms of window / round trip without the gain is the candidate). Size M.
+  (c) Marks the L4S way (`Config.marks = .l4s`, 2027-01-01; a classic ECN queue is noticed since the same day, → *Which
+  kind of queue it is*): two flows at a marking threshold of one or two packets leave a fifth to two fifths of the
+  link; a classic queue is not told where a flow's fair share is below half a megabit or so, and the sender then takes
+  up to twice its share; no run through a real queue of either kind (DualPI2, CoDel, `fq_codel` with `ce_threshold`) or against another
+  stack; the requirements of RFC 9331 §4.3 other than (1) and (3) were not held against this sender (→ *Marks the L4S
+  way*, what is not there).
+- **The window of CUBIC and NewReno after a standing queue** — their bucket is bound on a slow path since 2027-01-01
+  (→ *BBR*, at low rates), which does nothing for an application that turned from bulk data to bursts behind a deep
+  queue: the window the queue had grown stays, and each burst leaves at the rate it stands for. RFC 7661 (experimental)
+  lets a window that is not used shrink. Not begun. Size M.
 - **ACK_FREQUENCY** (draft 14) — done 2026-12-30, and the delay, §6.1, §7 and §8.4 on 2026-12-31 (→ *How often
   packets are acknowledged*). What is left, none of it begun: (a) what an ACK frame's 32 ranges cannot name is
   guarded for packets that come in order (an ACK after 15 that began a range); with reordering on top of gaps a

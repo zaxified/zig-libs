@@ -5,6 +5,22 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **CHANGED (CUBIC and NewReno on slow paths):** after slow start the pacer's bucket is ten datagrams
+  only as far as they are no more than 20 ms of a window per round trip, two datagrams at least; BBR has had that bound
+  since 2026-12-31. On the simulated link of 1 Mbit/s with a queue of one bandwidth delay product the bursts of an
+  application lose 9 to 10 of 400 packets under CUBIC and 13 to 16 under NewReno (23 both). Above 4.8 Mbit/s (datagrams
+  of 1200) nothing changes, nor does slow start. How near the window a refusal of the pacer counts for its growth is
+  ten datagrams as before. SPEC, *BBR*, at low rates.
+- **2027-01-01** — **NEW (a classic ECN queue is noticed, with `Config.marks = .l4s`):** a queue of RFC 3168 marks a
+  packet where it would have dropped it, and a sender that answers by the share of marks takes the link from the flows
+  beside it: 3 to 13 % were left to CUBIC or NewReno on the simulated link. BBR with marks the L4S way now counts the
+  packets that waited long and came without a mark against the marks (`classic_queue.zig`), and answers each mark with
+  70 % of the window while the first are more; the other flow then has 24 to 44 %, about what it has beside BBR with
+  classic marks. Packets go on as ECT(1). This is the detection RFC 9331 §4.3 (3) requires on the open Internet, with
+  limits: where a flow's fair share is below half a megabit or so a classic queue is not told, and a path with 10 ms
+  of jitter of its own is taken for one. All of it was measured on simulated links. The model
+  grew from 512 to 536 octets; `congestion.Acked` has `path_rtt`, `Rtt` has `latestWithout`. Without the option nothing
+  changes. SPEC, *Which kind of queue it is*.
 - **2027-01-01** — **NEW (a client's check of the server's chain, made elsewhere):** with
   `tlsclient.quic.Options.chain_elsewhere` in a client connection's TLS options, `Connection.notice` gives the new
   `Notice.chain_needed` when the server's flight is here and the path of its chain to a root is still owed.
