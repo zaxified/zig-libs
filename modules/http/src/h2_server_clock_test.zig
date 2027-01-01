@@ -1175,6 +1175,9 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
             /// As `trickled`, and the server begins to drain while the read
             /// that finds the head late waits.
             draining,
+            /// As `trickled`, with a handler of another stream at work all
+            /// the while: the connection ends all the same, at once.
+            busy,
         };
         var case: Case = .trickled;
         var draining: std.atomic.Value(bool) = .init(false);
@@ -1207,12 +1210,12 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
         fn script(p: *Play) !void {
             const times: i96 = if (case == .off) 10 else 1;
             switch (p.step) {
-                0 => _ = try p.open("GET", "/first", true),
+                0 => _ = try p.open("GET", if (case == .busy) "/idle" else "/first", true),
                 // A long time with no header block open, and the block begins at
                 // the end of a read that waited as long: neither is its time.
                 1 => Play.pass(100 * second),
                 2 => {
-                    try testing.expectEqual(@as(u16, 200), p.on(1).status);
+                    try testing.expectEqual(@as(u16, if (case == .busy) 0 else 200), p.on(1).status);
                     try head(p, "/a/path/long/enough/to/come/in/parts");
                     first_len = held.items.len;
                     try testing.expect(first_len > 9 + 8);
@@ -1242,11 +1245,14 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
                 },
                 5 => switch (case) {
                     // The sixtieth second.
-                    .trickled, .continuation, .draining => {
+                    .trickled, .continuation, .draining, .busy => {
                         try testing.expectEqual(null, p.goaway);
                         Play.pass(second);
                         try give(p, 1);
                         if (case == .draining) draining.store(true, .release);
+                        // The handler may go once the connection is over:
+                        // nothing is read after this, so nothing else lets it.
+                        if (case == .busy) p.go.post(p.co.io());
                     },
                     // The rest of the first head and the beginning of the second, at once.
                     .in_time, .off => try give(p, first_len - at + 10),
@@ -1270,7 +1276,7 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
         }
     };
     defer T.held.deinit(gpa);
-    for ([_]T.Case{ .trickled, .continuation, .in_time, .off, .draining }) |case| {
+    for ([_]T.Case{ .trickled, .continuation, .in_time, .off, .draining, .busy }) |case| {
         errdefer std.debug.print("{t}\n", .{case});
         T.case = case;
         T.held.clearRetainingCapacity();
@@ -1282,7 +1288,7 @@ test "head_timeout: a header block that comes an octet at a time ends the connec
         try p.run(.{ .handler = site, .on_error = T.onError, .draining = &T.draining, .limits = .{
             .head_timeout = if (case == .off) 0 else 60 * second,
         } }, 1, T.script);
-        const late = case == .trickled or case == .continuation or case == .draining;
+        const late = case == .trickled or case == .continuation or case == .draining or case == .busy;
         // The one GOAWAY, and the last: a server that drains says no NO_ERROR after it.
         try testing.expectEqual(@as(?h2.ErrorCode, if (late) .enhance_your_calm else null), p.goaway);
         try testing.expectEqual(@as(usize, @intFromBool(late)), T.timeouts);
