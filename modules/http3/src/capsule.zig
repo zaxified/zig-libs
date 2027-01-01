@@ -233,6 +233,17 @@ test "Assembler: a header of eight-octet integers, and a value that never ends i
         }
         try testing.expect(!a.between());
     }
+    // As long as the room is the last that is given whole.
+    for ([_][]const u8{ "sixteen octets..", "seventeen octets." }, [_][]const u8{ "sixteen octets..", "seventee" }) |said, given| {
+        var a: Assembler = .{ .buf = &buf };
+        var out: [32]u8 = undefined;
+        var w: Writer = .fixed(&out);
+        try writeDatagram(&w, said);
+        var bytes: []const u8 = w.buffered();
+        const c = a.take(&bytes).?;
+        try testing.expectEqual(said.len, c.len);
+        try testing.expectEqualStrings(given, c.value);
+    }
 }
 
 test "capsules read back: datagrams, others skipped, an oversize one dropped, cut ones refused" {

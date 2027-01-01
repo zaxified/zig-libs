@@ -80,6 +80,8 @@ const Rig = struct {
     template: root.Template,
     /// `Serve.policy` of every request, when a test sets it.
     judge: ?root.Policy,
+    /// The handler leaves no room for a field of the proxy's in its answer.
+    crowded: bool,
     /// What the last request carried.
     authorization: [32]u8,
     authorization_len: usize,
@@ -102,6 +104,7 @@ const Rig = struct {
     fn start(rig: *Rig, how: How) !void {
         rig.how = how;
         rig.judge = null;
+        rig.crowded = false;
         rig.authorization_len = 0;
         rig.said_capsules = false;
         rig.returned = .init(0);
@@ -201,6 +204,7 @@ const Rig = struct {
         rig.authorization_len = @min(authorization.len, rig.authorization.len);
         @memcpy(rig.authorization[0..rig.authorization_len], authorization[0..rig.authorization_len]);
         rig.said_capsules = if (req.header(capsule.header_name)) |v| std.mem.eql(u8, v, "?1") else false;
+        if (rig.crowded) while (true) rw.addHeader("x-more", "1") catch break;
         const result = rig.proxy.serve(req, rw, .{
             .datagrams = if (rig.how.way.over == .h3) rig.server3.datagrams(req) else null,
             .policy = rig.judge,
@@ -562,6 +566,32 @@ test "the proxy's own stop ends what it holds while the server runs, and its tun
     _ = try exchange(&t, &peer);
     const s = rig.proxy.stats();
     try testing.expectEqual(0, s.ended_idle + s.ended_by_target + s.ended_stalled + s.refused);
+}
+
+test "an answer that cannot be made gives back what its tunnel had already" {
+    for ([_]bool{ false, true }) |held| {
+        var rig: Rig = undefined;
+        try rig.start(.{ .way = .{ .over = .h2, .held = held } });
+        defer rig.stop();
+        const peer: Peer = try .init();
+        defer peer.deinit();
+        var path_buf: [64]u8 = undefined;
+        const path = try std.mem.print(&path_buf, "/.well-known/masque/udp/127.0.0.1/{d}/", .{peer.port});
+        rig.crowded = true;
+        // The connection is there before the count.
+        try testing.expectEqual(500, (try rig.ask(path, root.token)).status);
+        try rig.settles("open", 0);
+        const before = peers.openDescriptors();
+        try testing.expectEqual(500, (try rig.ask(path, root.token)).status);
+        try testing.expectEqual(@as(?anyerror, error.TooManyHeaders), try rig.served(2));
+        try rig.settles("open", 0);
+        try testing.expectEqual(before, peers.openDescriptors());
+        try testing.expectEqual(0, rig.proxy.stats().opened);
+        rig.crowded = false;
+        var t = try rig.open("127.0.0.1", peer.port, .{});
+        defer t.deinit();
+        _ = try exchange(&t, &peer);
+    }
 }
 
 test "a stop among tunnels that are opened, used and ended leaves none behind" {
@@ -933,6 +963,13 @@ test "a tunnel nothing passes through is ended after the idle time, and one in u
         try testing.expectEqual(1, rig.proxy.stats().ended_idle);
         try testing.expectEqual(0, rig.proxy.stats().ended_by_target);
         try testing.expectEqual(@as(?anyerror, null), try rig.served(1));
+        // One that is never used has its time as well, from where it began.
+        const opened = Io.Clock.awake.now(io);
+        var unused = try rig.open("127.0.0.1", peer.port, .{});
+        defer unused.deinit();
+        try testing.expectEqual(null, try unused.receive(&buf));
+        try testing.expect(rig.elapsedMs(opened) >= 299);
+        try rig.settles("ended_idle", 2);
     }
 }
 

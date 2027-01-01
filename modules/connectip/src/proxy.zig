@@ -1088,6 +1088,89 @@ test "the address at a place in a pool carries over the octets" {
     try testing.expect(offset(netaddr.parseIp("2001:db8::ffff:ffff").?, 1).eql(netaddr.parseIp("2001:db8::1:0:0").?));
 }
 
+test "a tunnel without a thread answers in the order it was asked, at once when nothing waits, and breaks off for a rule broken" {
+    const gpa = testing.allocator;
+    // A connection that has room, has none, or is over. It keeps the Request ID of each answer it took.
+    const Connection = struct {
+        state: enum { room, full, over } = .room,
+        ids: [16]u8 = undefined,
+        n: usize = 0,
+
+        const vtable: http.Server.LeftTunnel.VTable = .{ .send = send, .finish = finish };
+
+        fn send(ctx: *anyopaque, _: u62, bytes: []const u8, _: bool) http.Server.LeftTunnel.SendError!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            switch (c.state) {
+                .room => {},
+                .full => return error.WouldBlock,
+                .over => return error.Closed,
+            }
+            // ADDRESS_ASSIGN with one refusal: the type, the length, the Request ID.
+            if (bytes.len != 9 or bytes[0] != 1) @panic("not an answer");
+            c.ids[c.n] = bytes[2];
+            c.n += 1;
+        }
+
+        fn finish(_: *anyopaque, _: u62, _: http.Server.LeftTunnel.Next) bool {
+            return true;
+        }
+
+        fn heard(c: *const @This()) []const u8 {
+            return c.ids[0..c.n];
+        }
+    };
+    var proxy = try Proxy.init(gpa, testing.io, .{ .routes = &.{} });
+    defer proxy.deinit();
+    proxy.waker = try .init();
+    defer proxy.waker.deinit();
+    const Asks = struct {
+        fn one(h: *Held, id: u8) http.Server.LeftTunnel.Next {
+            return Held.onData(&h.left, &.{ 2, 7, id, 4, 0, 0, 0, 0, 32 });
+        }
+    };
+    var c: Connection = .{};
+    const h = try Held.create(&proxy, null, .{}, undefined);
+    defer h.destroy();
+    h.left.session = &c;
+    h.left.vtable = &Connection.vtable;
+    h.left.over.store(false, .release);
+
+    // More at once than may wait: none of them has to.
+    for (1..7) |id| try testing.expectEqual(.proceed, Asks.one(h, @intCast(id)));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, c.heard());
+    try testing.expect(h.pay());
+    // There is room again before anybody has sent what waits: the next one goes behind it.
+    c.state = .full;
+    try testing.expectEqual(.proceed, Asks.one(h, 7));
+    try testing.expect(!h.pay());
+    c.state = .room;
+    try testing.expectEqual(.proceed, Asks.one(h, 8));
+    try testing.expectEqual(6, c.n);
+    try testing.expect(h.pay());
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, c.heard());
+    // Nothing waits for a client that is gone.
+    c.state = .over;
+    for (0..6) |_| try testing.expectEqual(.proceed, Asks.one(h, 9));
+    try testing.expectEqual(h.made.load(.acquire), h.paid.load(.acquire));
+    try testing.expectEqual(8, c.n);
+
+    // A header alone: of an unknown type and as long as it likes, it is waited for; of a request it is not.
+    try testing.expectEqual(.proceed, Held.onData(&h.left, &.{ 0x17, 0x50, 0x00 }));
+    try testing.expect(h.left.midway);
+    try testing.expectEqual(.proceed, Held.onData(&h.left, &@as([0x1000]u8, @splat(0))));
+    try testing.expect(!h.left.midway);
+    try testing.expectEqual(.reset, Held.onData(&h.left, &.{ 2, 0x50, 0x00 }));
+    // With its first octets there as well.
+    h.capsules = .{ .buf = h.capsules.buf };
+    try testing.expectEqual(.reset, Held.onData(&h.left, &.{ 2, 0x50, 0x00, 1, 2, 3, 4, 5, 6, 7, 8 }));
+    h.capsules = .{ .buf = h.capsules.buf };
+    // Four wait, and a fifth is one too many: an end in order.
+    c.state = .full;
+    for (0..4) |_| try testing.expectEqual(.proceed, Asks.one(h, 10));
+    try testing.expectEqual(.end, Asks.one(h, 10));
+    try testing.expectEqual(1, proxy.stats().ended_stalled);
+}
+
 test "options that cannot be served are refused at the start" {
     const gpa = testing.allocator;
     const io = testing.io;

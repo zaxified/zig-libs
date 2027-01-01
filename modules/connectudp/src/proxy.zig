@@ -910,3 +910,55 @@ const Tunnel = struct {
         return true;
     }
 };
+
+const testing = std.testing;
+
+test "a stop waits for a handler that has left its tunnel and not armed it yet, and lets no other begin" {
+    const Connection = struct {
+        ends: u32 = 0,
+
+        fn send(_: *anyopaque, _: u62, _: []const u8, _: bool) http.Server.LeftTunnel.SendError!void {}
+
+        fn finish(ctx: *anyopaque, _: u62, _: http.Server.LeftTunnel.Next) bool {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.ends += 1;
+            return true;
+        }
+    };
+    const Stop = struct {
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(s: *@This(), p: *Proxy) void {
+            p.stop();
+            s.done.store(true, .release);
+        }
+    };
+    const io = testing.io;
+    var proxy: Proxy = try .init(testing.allocator, io, .{});
+    try proxy.start();
+    const here: netaddr.Ip = .{ .v4 = .{ 127, 0, 0, 1 } };
+    _ = proxy.open.fetchAdd(1, .acq_rel); // as `serve` does before
+    const h = (try proxy.hold(here, 9)).?;
+    var c: Connection = .{};
+    h.left.session = &c;
+    h.left.vtable = &.{ .send = Connection.send, .finish = Connection.finish };
+    h.left.over.store(false, .release);
+
+    var s: Stop = .{};
+    const thread = try std.Thread.spawn(.{}, Stop.run, .{ &s, &proxy });
+    const shared = &proxy.shared;
+    while (true) {
+        shared.lock.lockUncancelable(io);
+        defer shared.lock.unlock(io);
+        if (shared.state == .stopping) break;
+    }
+    try testing.expectError(error.Stopping, proxy.hold(here, 9));
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!s.done.load(.acquire));
+    try testing.expectEqual(0, c.ends);
+    try testing.expectEqual(1, proxy.stats().open);
+    proxy.arm(h); // which ends it
+    thread.join();
+    try testing.expectEqual(1, c.ends);
+    try testing.expectEqual(0, proxy.stats().open);
+}

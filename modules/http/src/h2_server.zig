@@ -11514,6 +11514,7 @@ test "WebSocket over h2: off, or without a dispatcher, nothing is announced and 
                 .handler = TunnelHandler.handler,
                 .context = &state,
                 .websocket = on,
+                .connect_protocols = if (on) &.{"websocket"} else &.{},
                 .allow_connect = allow_connect,
                 // On and with a dispatcher is the test above.
                 .dispatcher = if (on) null else pd.iface(2),
