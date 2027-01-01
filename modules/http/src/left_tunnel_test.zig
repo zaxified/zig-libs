@@ -273,6 +273,42 @@ const Extra = struct {
     draining: ?*std.atomic.Value(bool) = null,
     idle: ?*std.atomic.Value(bool) = null,
     waits: ?*h2_server.Waits = null,
+    gpa: std.mem.Allocator = testing.allocator,
+};
+
+/// How much is out, and whether a block went back with `needle` in it: from any task.
+const Watched = struct {
+    needle: []const u8,
+    out: std.atomic.Value(usize) = .init(0),
+    dirty: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(w: *Watched) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Watched = @ptrCast(@alignCast(ctx));
+        const block = testing.allocator.rawAlloc(len, alignment, ra) orelse return null;
+        _ = w.out.fetchAdd(len, .monotonic);
+        return block;
+    }
+
+    // Neither in place: what grows or shrinks goes back by `free`.
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const w: *Watched = @ptrCast(@alignCast(ctx));
+        // (Seen in an optimized build only: `Allocator.free` has overwritten it before in the others.)
+        if (std.mem.find(u8, memory, w.needle) != null) w.dirty.store(true, .release);
+        _ = w.out.fetchSub(memory.len, .monotonic);
+        testing.allocator.rawFree(memory, alignment, ra);
+    }
 };
 
 fn start(r: *Rig, app: *App, extra: Extra) !void {
@@ -289,7 +325,7 @@ fn start(r: *Rig, app: *App, extra: Extra) !void {
     };
     try app.pool.start();
     for (&app.tunnels) |*t| t.io = testing.io;
-    if (extra.settings) |s| try r.startWith(options, s, null) else try r.start(options);
+    if (extra.settings) |s| try r.startWith(options, s, null) else try r.startOn(extra.gpa, options);
 }
 
 fn stop(r: *Rig, app: *App) void {
@@ -382,6 +418,34 @@ test "left: what the client sent before comes first, from the handler's reader a
         try say(&r, id, i * 8000, 8000, false);
     }
     try app.tunnels[0].waitHeard(480_000);
+}
+
+test "left: what waited for the tunnel is wiped, and its memory goes back while the tunnel lives" {
+    var go: std.atomic.Value(bool) = .init(false);
+    var app: App = .{};
+    const t = &app.tunnels[0];
+    t.hold = &go;
+    t.act = .swallow;
+    // Octets from the middle of what waits.
+    var needle: [32]u8 = undefined;
+    for (&needle, 50_000..) |*o, at| o.* = sending.octet(at);
+    var memory: Watched = .{ .needle = &needle };
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .gpa = memory.allocator() });
+    defer stop(&r, &app);
+    const id = try open(&r, 0);
+    for (0..7) |i| try say(&r, id, i * 8000, 8000, false);
+    try expectServes(&r);
+    // (What carried them in, and copies as it grew, are not the tunnel's.)
+    memory.dirty.store(false, .release);
+    const before = memory.out.load(.acquire);
+    try testing.expect(before > 50_000);
+    go.store(true, .release);
+    try t.waitHeard(56_000);
+    try until(&r, &t.returned);
+    try app.waitQuiet(0);
+    try testing.expect(memory.out.load(.acquire) < before - 50_000);
+    try testing.expect(!memory.dirty.load(.acquire));
 }
 
 test "left: a tunnel that on_data ends hears no more, of what was there before and of what came with it" {
