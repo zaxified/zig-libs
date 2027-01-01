@@ -67,6 +67,9 @@ pub const Progress = struct {
     early: ?bool = null,
     /// The certificate key is elsewhere: answer `signatureRequest` with `provideSignature`.
     signature_needed: bool = false,
+    /// Client with `tlsclient.quic.Options.chain_elsewhere`: the path of the server's chain is judged
+    /// elsewhere: answer `chainRequest` with `provideChain`.
+    chain_needed: bool = false,
 };
 
 pub const CreateError = error{ OutOfMemory, InvalidConfig };
@@ -96,6 +99,8 @@ pub const Handshake = struct {
     params_given: bool = false,
     early_reported: bool = false,
     failed: bool = false,
+    /// Client: `Progress.chain_needed` was said and `provideChain` has not been called.
+    chain_out: bool = false,
     /// Client: `connection.Config.client_key_log`, set before `start`.
     key_log: ?tlsserver.KeyLog = null,
     /// The longest message taken from the peer.
@@ -217,9 +222,7 @@ pub const Handshake = struct {
                     return p;
                 };
                 p.early = r.early_data;
-                p.done = r.handshake_done;
-                try h.pump(sink);
-                if (p.done) if (e.tls.peerTransportParameters()) |b| h.parameters(sink, b);
+                try h.clientStep(e, &r, &p, sink);
             },
             .server => |e| {
                 const r = e.tls.quicFeed(@fromBackingInt(@backingInt(level)), octets) catch {
@@ -264,6 +267,43 @@ pub const Handshake = struct {
             return;
         };
         try h.pump(sink);
+    }
+
+    fn clientStep(h: *Handshake, e: *ClientEngine, r: *const tlsclient.quic.Result, p: *Progress, sink: anytype) error{OutOfMemory}!void {
+        p.done = r.handshake_done;
+        p.chain_needed = r.chain_needed;
+        if (r.chain_needed) h.chain_out = true;
+        try h.pump(sink);
+        if (p.done) if (e.tls.peerTransportParameters()) |b| h.parameters(sink, b);
+    }
+
+    /// What to judge while `Progress.chain_needed` is unanswered (`tlsclient.quic.checkChain`, on any thread). Its
+    /// chain lies in this object's memory, unchanged until `destroy`.
+    pub fn chainRequest(h: *const Handshake) ?tlsclient.quic.ChainRequest {
+        return switch (h.engine) {
+            .client => |e| if (h.failed) null else e.tls.chainRequest(),
+            .server => null,
+        };
+    }
+
+    /// A request went out and no verdict has come: whoever judges it may still read the chain.
+    pub fn chainOwed(h: *const Handshake) bool {
+        return h.chain_out;
+    }
+
+    /// The verdict; the client's flight, its secrets and the server's parameters go to the sink, or the alert
+    /// of a chain that is not trusted. Ignored when nothing was asked for.
+    pub fn provideChain(h: *Handshake, verdict: *const tlsclient.quic.ChainVerdict, sink: anytype) error{OutOfMemory}!Progress {
+        var p: Progress = .{};
+        h.chain_out = false;
+        if (h.chainRequest() == null) return p;
+        const e = h.engine.client;
+        const r = e.tls.provideChain(verdict) catch {
+            h.dead(sink, if (e.tls.errorCode()) |c| @fromBackingInt(@intCast(c)) else .internal_error);
+            return p;
+        };
+        try h.clientStep(e, &r, &p, sink);
+        return p;
     }
 
     /// The protocol agreed on, or offered for 0-RTT; null before.

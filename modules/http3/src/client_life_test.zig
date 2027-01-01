@@ -948,6 +948,67 @@ test "a ticket brings the client back without a certificate, and early if it may
     }
 }
 
+test "tls.chain_threads: a server's chain is judged off the worker, once for a connection and not for one that comes back with a ticket; one that is not trusted fails as without" {
+    var t: h.Tickets = undefined;
+    try t.init();
+    const Own = struct {
+        var tls: *const tlsserver.Config = undefined;
+        fn f(o: *serve.Options) void {
+            o.tls = tls;
+        }
+    };
+    Own.tls = &t.tls;
+    var o = ch.plain;
+    o.connections.idle_ms = 60;
+    o.tls.chain_threads = 2;
+    {
+        var r: Rig = undefined;
+        try r.init(o, .{}, Own.f);
+        defer r.deinit();
+        for (0..2) |_| try r.expect("/early", "false");
+        var s = r.h3.stats();
+        try testing.expectEqual(1, s.connections_opened);
+        try testing.expectEqual(1, s.chains_elsewhere);
+        // The ticket stands for the chain that was judged then: nothing is asked of the threads.
+        try r.quiet();
+        try r.expect("/early", "false");
+        s = r.h3.stats();
+        try testing.expectEqual(2, s.connections_opened);
+        try testing.expectEqual(1, s.resumed);
+        try testing.expectEqual(1, s.chains_elsewhere);
+    }
+    // Without the threads nothing is counted, and the same requests are answered.
+    {
+        var none = o;
+        none.tls.chain_threads = 0;
+        var r: Rig = undefined;
+        try r.init(none, .{}, Own.f);
+        defer r.deinit();
+        try r.expect("/early", "false");
+        try testing.expectEqual(0, r.h3.stats().chains_elsewhere);
+    }
+    // A certificate that signs itself, under the roots of the system: the verdict of a thread is the error
+    // that the worker's own check is, and no connection counts as opened.
+    {
+        var strict = o;
+        strict.tls.trust = .system;
+        strict.connections.handshake_ms = 5_000;
+        var r: Rig = undefined;
+        try r.init(strict, .{}, null);
+        defer r.deinit();
+        try testing.expectError(error.TlsFailed, r.get("/hello"));
+        const s = r.h3.stats();
+        try testing.expectEqual(0, s.connections_opened);
+        try testing.expectEqual(1, s.chains_elsewhere);
+        try testing.expectEqual(0, r.site.entered.load(.acquire));
+    }
+    // More threads than a client may have.
+    var many = o;
+    many.tls.chain_threads = 257;
+    var h3: client.Client = undefined;
+    try testing.expectError(error.InvalidOptions, h3.init(gpa, ch.v4(), many));
+}
+
 test "a name whose first address is dead: the next connection begins with the one that answered, resumed and early" {
     // "localhost" has "::1" in front, and the server is at 127.0.0.1 alone. Without IPv6 there is nothing to see.
     {

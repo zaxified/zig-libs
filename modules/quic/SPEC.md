@@ -792,7 +792,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
 | `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does. A `close` after `closed` was taken frees what is left |
 
-**The order of news.** `notice` gives `signature_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
+**The order of news.** `notice` gives `signature_needed`, `chain_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
 each: a newer one replaces an older one that nobody took. `event` gives `early_data_rejected`, then
 `streams_available`, then the events of the streams, then `closed`, once and last. Whoever drives the connection
 takes the notices before it runs the session: then `connected` (with the ALPN, whether a session was resumed, and whether 0-RTT was accepted) comes
@@ -807,6 +807,18 @@ nothing is awaited or the connection is over, so an answer that comes late is ha
 carries the answer across threads names the connection by `endpoint.Handle` and not by its address: the place may be
 another connection's by then, which waits for a signature of its own (`quicio` does so). Checked by `connection_unit_test`
 "a key the server holds is signed with on another thread".
+**A chain that is judged elsewhere** (2027-01-01). The same for a client, whose expensive step is the check of the
+server's chain: with `tlsclient.quic.Options.chain_elsewhere` in the connection's TLS options, `chain_needed` comes when
+the server's whole flight is here and the path of its chain to a root is still owed. `chainRequest()` gives what is to be
+judged (the chain where it lies in the handshake's buffer, and the trust), `tlsclient.quic.checkChain` judges it on any
+thread, and `provideChain(&verdict)` on the thread that drives the connection goes on: `connected` follows, or the
+connection closes with the alert the check in the handshake would have given (a verdict for another chain included).
+`chainFailed()` is the answer of a caller that could not ask anybody. Until then nothing of the client's last flight has
+gone out; the connection answers, times out by `handshake_timeout_ms`, and may be closed, and its TLS state (with the
+buffer the request points into) stays until the answer or `deinit`, also when the connection is over. A checker on
+another thread therefore copies the request (`ChainRequest.copyInto`) and names the connection by `endpoint.Handle`, as
+for a signature. A caller that never sets the option never sees the notice. Checked by `connection_unit_test` "the path
+of the server's chain is judged elsewhere, and its verdict is right, refuses, is another chain's, is none, or never comes".
 **One exception: a server that accepts 0-RTT** gives `streams_available` and the streams of the peer, which can be read
 and answered, while the handshake goes on. Then `earlyData()` is true and `alpn()` is known; `connected` with `early`
 follows, or `closed` without it. So a server makes its session at `connected` or at the first event, whichever comes
@@ -2246,9 +2258,6 @@ not change.
 
 ## Backlog / deferred
 
-- **A client's chain check made elsewhere** (2026-12-31, a design, not built): `Notice.chain_needed` with
-  `Connection.chainRequest`, `provideChain` and `chainFailed`, as `signature_needed` is for a server. It waits for the hook
-  in `tlsclient` (its SPEC, Backlog, "Chain check off the caller's thread"). Size: S.
 - **The first congestion window as an option** (2026-12-31, from the links of `quicio`'s `tools/link.zig`). It is
   the 10 datagrams of RFC 9002 §7.2 (12,000 octets), and nothing sets another. quic-go begins with 32 packets, and
   over a round trip of 300 ms its 4 MB arrived half a second before ours (5.0 to 5.3 s against 5.6 to 5.7 s), which

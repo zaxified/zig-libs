@@ -223,6 +223,21 @@ Nothing else changes for the App: it is not told, and the handshake goes on when
 - Without `threads` (the default) nothing is taken: `Notice.signature_needed` goes to `App.notice`, as for a key
   that is not in the configuration at all (an HSM), which stays the App's to answer with or without signers.
 
+**A client's side** has no signature that costs, but the check of every server's chain. The same threads take it
+for a connection whose TLS options say so, and nothing else changes for the App:
+
+```zig
+var tls: tlsclient.quic.Options = .{ .host = …, .ca = .{ .bundle = … }, … };
+tls.chain_elsewhere = true;
+try group.init(gpa, io, &apps, .{ .address = address, .endpoint = endpoint, .signers = .{ .threads = 2 } });
+```
+
+- **The trust lives until `Group.deinit`**: the bundle and the `anchors` of those options are read by a signer, also
+  after the connection has gone.
+- **Nothing is refused**: without threads, with `waiting` jobs of the worker out, or without memory for the job, the
+  worker checks the chain itself, as without the option (`Stats.chains_here`; `Stats.chains` are those a signer
+  judged, `Stats.chains_late` the verdicts whose connection had ended).
+
 SPEC.md, "Signatures on other threads", has the order of the end and what is measured.
 
 ## The end

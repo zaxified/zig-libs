@@ -16,6 +16,7 @@ const hello = @import("hello.zig");
 const ech = @import("ech.zig");
 const session = @import("session.zig");
 const quic = @import("quic.zig");
+const verify = @import("verify.zig");
 const ClientKeyPair = @import("keypair.zig").ClientKeyPair;
 const QuicClient = quic.QuicClient;
 const Server = tlsserver.Server;
@@ -283,6 +284,8 @@ pub const Seen = struct {
     early_data: ?bool = null,
     handshake_done: usize = 0,
     tickets: usize = 0,
+    /// Times the path of the server's chain was judged outside `feed`.
+    chain_needed: usize = 0,
     /// The server's view of the client's parameters.
     client_params: bool = false,
 
@@ -362,7 +365,21 @@ pub fn drive(c: *QuicClient, s: *Server, cut: Cut, seen: *Seen) !void {
                 .every => |k| @min(k, o.data.len),
                 .random => r.intRangeAtMost(usize, 1, o.data.len),
             };
-            try result(seen, try c.feed(@fromBackingInt(@backingInt(o.level)), o.data[0..n]));
+            var got = try c.feed(@fromBackingInt(@backingInt(o.level)), o.data[0..n]);
+            if (got.chain_needed) {
+                // `Options.chain_elsewhere`: the Finished is the last octet of
+                // its level, and nothing of the server is believed yet.
+                try testing.expectEqual(o.data.len, n);
+                try testing.expect(!got.handshake_done and c.output() == null);
+                try testing.expect(c.secret(.read, .application) == null and c.secret(.write, .application) == null);
+                try result(seen, got);
+                seen.chain_needed += 1;
+                const req = c.chainRequest().?;
+                const verdict = quic.checkChain(&req);
+                got = try c.provideChain(&verdict);
+                try testing.expect(!got.chain_needed and c.chainRequest() == null);
+            }
+            try result(seen, got);
             // Refused: its secret goes at once.
             if (seen.early_data == false) try testing.expect(c.secret(.write, .early) == null);
             s.discardOutput(n);
@@ -3540,17 +3557,38 @@ test "quic: no input panics -- random octets and random calls in every state" {
     try g.connected(&c);
     const connected = try Snapshot.take(&c);
     defer testing.allocator.destroy(connected);
+    // The Finished held for a verdict (`Options.chain_elsewhere`).
+    elsewhere(&g);
+    const req = try heldAt(&g, &c);
+    const waiting = try Snapshot.take(&c);
+    defer testing.allocator.destroy(waiting);
+    const good = quic.checkChain(&req);
+    g.opts.chain_elsewhere = false;
+    g.base_ready = false;
     for (0..3000) |round| {
-        switch (round % 4) {
+        switch (round % 5) {
             0 => try g.client(&c),
             1 => hello_done.restore(&c),
             2 => {
                 hello_done.restore(&c);
                 _ = try c.feed(.handshake, g.hs[0..r.uintLessThan(usize, g.hs.len)]);
             },
+            3 => waiting.restore(&c),
             else => connected.restore(&c),
         }
         for (0..4) |_| {
+            // A verdict at any time: the right one, one for nothing, a refusal.
+            if (r.uintLessThan(u8, 4) == 0) {
+                var v = good;
+                if (r.boolean()) r.bytes(&v.of);
+                if (r.boolean()) v.err = error.TlsCertificateNotVerified;
+                if (c.chainRequest()) |q| try testing.expectEqual(req.chain_len, q.chain_len);
+                const held = c.chainRequest() != null;
+                if (c.provideChain(&v)) |res| {
+                    try testing.expectEqual(held, res.handshake_done);
+                } else |_| {}
+                try testing.expect(c.chainRequest() == null);
+            }
             r.bytes(&junk);
             const n = r.uintAtMost(usize, junk.len);
             // A plausible header more often than chance gives one.
@@ -3571,6 +3609,415 @@ test "quic: no input panics -- random octets and random calls in every state" {
             c.exportKeyingMaterial(junk[0..r.uintAtMost(usize, junk.len)], null, km[0..r.uintAtMost(usize, km.len)]) catch {};
         }
         c.deinit();
+    }
+}
+
+// ── the chain's path judged elsewhere (`Options.chain_elsewhere`) ───────────
+
+/// `g`'s flight again, for a client that has the path judged elsewhere: its
+/// hello is the same one.
+fn elsewhere(g: *Genuine) void {
+    g.opts.chain_elsewhere = true;
+    g.base_ready = false;
+}
+
+/// A client with `g`'s whole flight fed: the Finished is held.
+fn heldAt(g: *Genuine, c: *QuicClient) !quic.ChainRequest {
+    try g.client(c);
+    _ = try c.feed(.initial, g.sh);
+    const r = try c.feed(.handshake, g.hs);
+    try testing.expect(r.chain_needed and !r.handshake_done);
+    return c.chainRequest().?;
+}
+
+/// The verdict ends the connection with `err`, and for good.
+fn expectVerdictRefused(c: *QuicClient, v: *const quic.ChainVerdict, err: quic.Error, code: u64) !void {
+    try testing.expectError(err, c.provideChain(v));
+    try testing.expectEqual(@as(?u64, code), c.errorCode());
+    try testing.expectError(err, c.provideChain(v));
+    try testing.expectError(err, c.feed(.handshake, "\x14"));
+    try testing.expect(c.chainRequest() == null and c.output() == null);
+    try expectWiped(c);
+}
+
+test "chain_elsewhere: the Finished is held until the verdict -- no path check in feed, no application secret; then the flight of a client that checked in feed" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var g: Genuine = undefined;
+    try g.make(w, .{}, 300);
+    elsewhere(&g);
+    var c: QuicClient = undefined;
+    try g.client(&c);
+    try testing.expect(c.chainRequest() == null);
+    _ = try c.feed(.initial, g.sh);
+    try testing.expect(c.chainRequest() == null);
+    const hello_done = try Snapshot.take(&c);
+    defer testing.allocator.destroy(hello_done);
+    const chain = w.chain.certifiedKey().chain;
+    var i: usize = 0;
+    while (i <= g.hs.len) : (i += if (i < 6 or i + 40 > g.hs.len) 1 else 97) {
+        hello_done.restore(&c);
+        const before = verify.signature_checks.load(.monotonic);
+        const a = try c.feed(.handshake, g.hs[0..i]);
+        try testing.expectEqual(i == g.hs.len, a.chain_needed);
+        try testing.expectEqual(a.chain_needed, c.chainRequest() != null);
+        const b = try c.feed(.handshake, g.hs[i..]);
+        try testing.expect(a.chain_needed != b.chain_needed and !a.handshake_done and !b.handshake_done);
+        // Nothing was judged, nothing is believed, nothing is said.
+        try testing.expectEqual(before, verify.signature_checks.load(.monotonic));
+        try testing.expect(c.output() == null);
+        try testing.expect(c.secret(.read, .application) == null and c.secret(.write, .application) == null);
+        try testing.expect(c.secret(.read, .handshake) != null and c.secret(.write, .handshake) != null);
+        var km: [8]u8 = undefined;
+        try testing.expectError(error.ExporterUnavailable, c.exportKeyingMaterial("x", null, &km));
+        // Waiting is a state: no input changes nothing.
+        try testing.expectEqual(quic.Result{}, try c.feed(.handshake, ""));
+        const req = c.chainRequest().?;
+        try testing.expectEqual(chain.len, req.chain().len);
+        var octets: usize = 0;
+        for (chain, req.chain()) |want, got| {
+            try testing.expectEqualSlices(u8, want, got);
+            octets += want.len;
+        }
+        try testing.expectEqual(octets, req.octets());
+        try testing.expect(req.ca == .bundle and !req.record);
+        // The client may move while the chain is judged: the request does not
+        // point into it.
+        var moved = c;
+        c.deinit();
+        defer moved.deinit();
+        // Every other time from a copy of the chain: its verdict is the
+        // request's.
+        var copied: [4096]u8 = undefined;
+        const apart = req.copyInto(copied[0..req.octets()]);
+        for (chain, apart.chain()) |want, got| {
+            try testing.expectEqualSlices(u8, want, got);
+            try testing.expect(@intFromPtr(got.ptr) >= @intFromPtr(&copied) and @intFromPtr(got.ptr) < @intFromPtr(&copied) + copied.len);
+        }
+        const v = quic.checkChain(if (i % 2 == 1) &apart else &req);
+        try testing.expectEqual(before + 1, verify.signature_checks.load(.monotonic));
+        try testing.expectEqual(@as(?quic.Error, null), v.err);
+        const done = try moved.provideChain(&v);
+        try testing.expect(done.handshake_done and !done.chain_needed and done.transport_parameters == null);
+        try testing.expectEqual(quic.Level.handshake, moved.output().?.level);
+        try testing.expectEqualSlices(u8, g.client_finished[0..36], moved.output().?.data);
+        try testing.expect(moved.secret(.read, .application) != null and moved.secret(.read, .handshake) == null);
+        try moved.exportKeyingMaterial("x", null, &km);
+        // A verdict has one use.
+        try testing.expect(moved.chainRequest() == null);
+        try testing.expectEqual(quic.Result{}, try moved.provideChain(&v));
+        try testing.expectEqualSlices(u8, g.client_finished[0..36], moved.output().?.data);
+        try testing.expectEqual(before + 1, verify.signature_checks.load(.monotonic));
+    }
+}
+
+test "chain_elsewhere: whole handshakes -- every key type and trust, a client certificate, cut every way: the secrets of a client that checked in feed" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const p256_key: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = client_p256_der[7..39].* };
+    inline for (.{ .chain, .p256, .p384, .ed25519, .rsa2048, .mldsa65 }, 0..) |cert, i| {
+        var want: ?Seen = null;
+        for ([_]?Cut{ null, .whole, .{ .every = 1 }, .{ .random = 5 + i } }) |cut| {
+            // The same randomness every time: where the path is judged may not
+            // change the result.
+            w.csprng = .init(@splat(0x53));
+            const p: *Peer = try .create(w, .{ .cert = cert, .client_auth = .optional, .tickets = true });
+            defer p.destroy();
+            const entropy = entropyOf(310 + i);
+            var o = w.options(&entropy);
+            if (cert == .chain) {
+                o.client_auth = .{ .certificate_chain = &.{derFromPem(@embedFile("testdata/client-p256.pem"))}, .key = &p256_key };
+            } else {
+                o.host = .no_verification;
+                o.server_name = "localhost";
+                o.ca = .self_signed;
+            }
+            o.chain_elsewhere = cut != null;
+            var c: QuicClient = undefined;
+            const seen = connect(&c, p, &o, cut orelse .whole) catch |e| {
+                std.debug.print("certificate {t}\n", .{@as(@FieldType(ServerSetup, "cert"), cert)});
+                return e;
+            };
+            defer c.deinit();
+            try testing.expectEqual(@as(usize, if (cut != null) 1 else 0), seen.chain_needed);
+            try testing.expectEqual(cert == .chain, p.server.peerCertificate() != null);
+            if (want) |*f| {
+                for (0..2) |d| for (2..4) |l| try testing.expectEqualSlices(u8, f.client[d][l].buf[0..f.client[d][l].len], seen.client[d][l].buf[0..seen.client[d][l].len]);
+            } else want = seen;
+        }
+    }
+}
+
+test "chain_elsewhere: a chain that does not check is the error and the code feed gives, from provideChain; another name is still feed's refusal" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const e = entropyOf(330);
+    const Case = struct { cert: @FieldType(ServerSetup, "cert"), name: []const u8, at_s: i64, self_signed: bool = false, asked: usize = 1 };
+    for ([_]Case{
+        .{ .cert = .chain, .name = "bad.example.test", .at_s = 0, .asked = 0 },
+        // An issuer nobody trusts.
+        .{ .cert = .p256, .name = "localhost", .at_s = 0 },
+        .{ .cert = .chain, .name = host, .at_s = 20 * 365 * 24 * 3600 },
+        .{ .cert = .p256, .name = "localhost", .at_s = 50 * 365 * 24 * 3600, .self_signed = true },
+    }) |case| {
+        var want: ?quic.Error = null;
+        var code: ?u64 = null;
+        for (0..2) |round| {
+            const p: *Peer = try .create(w, .{ .cert = case.cert });
+            defer p.destroy();
+            var o = w.options(&e);
+            o.host = .{ .explicit = case.name };
+            o.realtime_now = at(case.at_s);
+            if (case.self_signed) o.ca = .self_signed;
+            o.chain_elsewhere = round == 1;
+            var c: QuicClient = undefined;
+            try c.initInto(&o, buffers(&o));
+            defer c.deinit();
+            var seen: Seen = .{};
+            if (drive(&c, &p.server, .whole, &seen)) |_| return error.TestExpectedRefusal else |err| {
+                try testing.expectEqual(@as(?quic.Error, @errorCast(err)), c.failed);
+            }
+            try testing.expectEqual(round * case.asked, seen.chain_needed);
+            if (round == 0) {
+                want = c.failed;
+                code = c.errorCode();
+                try testing.expect(code.? >= 0x100);
+            } else {
+                try testing.expectEqual(want, c.failed);
+                try testing.expectEqual(code, c.errorCode());
+            }
+            try testing.expectEqual(@as(usize, 0), seen.handshake_done);
+            try testing.expect(c.chainRequest() == null and c.output() == null);
+            try testing.expect(!p.server.isConnected());
+            try expectWiped(&c);
+        }
+    }
+}
+
+test "chain_elsewhere: a verdict is taken for the chain it judged, under the trust it judged -- a refusal, an error, another chain's, another trust's end the connection" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var g: Genuine = undefined;
+    try g.make(w, .{}, 360);
+    elsewhere(&g);
+    var c: QuicClient = undefined;
+    const req = try heldAt(&g, &c);
+    const waiting = try Snapshot.take(&c);
+    defer testing.allocator.destroy(waiting);
+    const good = quic.checkChain(&req);
+    try testing.expectEqual(@as(?quic.Error, null), good.err);
+
+    // The caller could not have it judged.
+    try expectVerdictRefused(&c, &quic.refused(&req), error.TlsCertificateNotVerified, 0x100 + 42);
+    // What the check found is what the connection ends with.
+    var v = good;
+    v.err = error.CertificateExpired;
+    waiting.restore(&c);
+    try expectVerdictRefused(&c, &v, error.CertificateExpired, 0x100 + 45);
+    // Cancelled at the bundle's lock: this side's trouble, internal_error.
+    v.err = error.Canceled;
+    waiting.restore(&c);
+    try expectVerdictRefused(&c, &v, error.Canceled, 0x100 + 80);
+    // Not this chain's verdict.
+    v = good;
+    v.of[31] ^= 1;
+    waiting.restore(&c);
+    try expectVerdictRefused(&c, &v, error.TlsCertificateNotVerified, 0x100 + 42);
+    // A request that was changed on its way: the leaf alone has no issuer
+    // here, and a verdict for it opens nothing even when it says yes.
+    var cut = req;
+    cut.chain_len = 1;
+    v = quic.checkChain(&cut);
+    try testing.expect(v.err != null);
+    v.err = null;
+    waiting.restore(&c);
+    try expectVerdictRefused(&c, &v, error.TlsCertificateNotVerified, 0x100 + 42);
+    // Requests that cannot be: refused, whatever they hold.
+    cut = req;
+    cut.ca = .no_verification;
+    try testing.expectEqual(@as(?quic.Error, error.TlsCertificateNotVerified), quic.checkChain(&cut).err);
+    cut = req;
+    cut.chain_len = 0;
+    try testing.expectEqual(@as(?quic.Error, error.TlsCertificateNotVerified), quic.checkChain(&cut).err);
+    cut.chain_len = req.chain_buf.len + 1;
+    try testing.expectEqual(@as(?quic.Error, error.TlsCertificateNotVerified), quic.checkChain(&cut).err);
+
+    // Another connection's chain, which its own trust accepts: a self-signed
+    // certificate under `.self_signed`.
+    var s: Genuine = undefined;
+    s.w = w;
+    s.entropy = entropyOf(361);
+    s.opts = w.options(&s.entropy);
+    const bundle = s.opts.ca;
+    s.opts.host = .no_verification;
+    s.opts.server_name = "localhost";
+    s.opts.ca = .self_signed;
+    try s.record(.{ .cert = .p256 });
+    elsewhere(&s);
+    var other: QuicClient = undefined;
+    const self_req = try heldAt(&s, &other);
+    const self_good = quic.checkChain(&self_req);
+    try testing.expectEqual(@as(?quic.Error, null), self_good.err);
+    other.deinit();
+    waiting.restore(&c);
+    try expectVerdictRefused(&c, &self_good, error.TlsCertificateNotVerified, 0x100 + 42);
+    // The same certificate before a client that trusts a bundle: "it signs
+    // itself" is not what that client asked.
+    s.opts.ca = bundle;
+    s.base_ready = false;
+    const strict_req = try heldAt(&s, &other);
+    try testing.expectEqualSlices(u8, self_req.chain()[0], strict_req.chain()[0]);
+    try testing.expect(quic.checkChain(&strict_req).err != null);
+    try expectVerdictRefused(&other, &self_good, error.TlsCertificateNotVerified, 0x100 + 42);
+    other.deinit();
+
+    // A copy of the request is all a checker reads of the connection's memory:
+    // the buffers may be anything by the time it runs.
+    waiting.restore(&c);
+    var copied: [4096]u8 = undefined;
+    const apart = req.copyInto(copied[0..req.octets()]);
+    @memset(&in_static, 0xaa);
+    const from_copy = quic.checkChain(&apart);
+    try testing.expectEqual(@as(?quic.Error, null), from_copy.err);
+    try testing.expectEqualSlices(u8, &good.of, &from_copy.of);
+
+    // The verdict is a value: it outlived all of the above.
+    waiting.restore(&c);
+    defer c.deinit();
+    const done = try c.provideChain(&good);
+    try testing.expect(done.handshake_done);
+    try testing.expectEqualSlices(u8, g.client_finished[0..36], c.output().?.data);
+}
+
+test "chain_elsewhere: while the verdict is awaited every octet is refused -- of the handshake level as octets after its last message, of another as unexpected" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var g: Genuine = undefined;
+    try g.make(w, .{ .tickets = true }, 340);
+    elsewhere(&g);
+    var c: QuicClient = undefined;
+    const Case = struct { level: quic.Level, err: quic.Error, code: u64 };
+    for ([_]Case{
+        .{ .level = .handshake, .err = error.QuicDataAfterKeyChange, .code = 0x0a },
+        .{ .level = .initial, .err = error.QuicDataAfterKeyChange, .code = 0x0a },
+        .{ .level = .application, .err = error.TlsUnexpectedMessage, .code = 0x10a },
+        .{ .level = .early, .err = error.TlsUnexpectedMessage, .code = 0x10a },
+    }) |case| {
+        const req = try heldAt(&g, &c);
+        // A ticket before the client's Finished went out, a second Finished.
+        try testing.expect(g.nst.len != 0);
+        try expectFailure(&c, case.level, if (case.level == .application) g.nst else "\x14", case.err, case.code);
+        // The verdict comes too late.
+        const v = quic.checkChain(&req);
+        try testing.expectEqual(@as(?quic.Error, null), v.err);
+        try testing.expectError(case.err, c.provideChain(&v));
+        try testing.expect(c.chainRequest() == null and c.output() == null);
+        c.deinit();
+    }
+    // One octet behind the Finished, in the call that brought it.
+    @memcpy(g.hs_buf[g.hs.len..][0..1], "\x04");
+    try g.client(&c);
+    _ = try c.feed(.initial, g.sh);
+    try expectFailure(&c, .handshake, g.hs_buf[0 .. g.hs.len + 1], error.QuicDataAfterKeyChange, 0x0a);
+    try testing.expect(c.chainRequest() == null);
+    c.deinit();
+}
+
+test "chain_elsewhere: where it does not apply the path is judged in feed and nothing is asked -- no verification, a session view, no room for the chain, a resumption; the verdict's record is the session's" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const big: [3000]u8 = @splat(7);
+    for (0..5) |round| {
+        var setup: ServerSetup = .{ .tickets = true };
+        const e = entropyOf(350 + round);
+        var o = w.options(&e);
+        o.chain_elsewhere = true;
+        var b = buffers(&o);
+        var info_buf: [16 * 1024]u8 = undefined;
+        var info: Client.ConnectionInfo = .init(&info_buf);
+        // Verdicts asked for, and path checks with signatures made anywhere.
+        var asked: usize = 0;
+        var checks: usize = 1;
+        switch (round) {
+            0 => {
+                o.ca = .no_verification;
+                checks = 0;
+            },
+            1 => o.connection_info = &info,
+            2 => {
+                // The parameters, the chain and the room a CertificateVerify
+                // needs are more than there is.
+                b.in = b.in[0..quic.min_input_len];
+                setup.transport_parameters = &big;
+            },
+            // A full handshake that leaves a session ...
+            3 => {
+                o.session_cache = &cache;
+                asked = 1;
+            },
+            // ... and its resumption: no Certificate, and the path the verdict
+            // recorded is there, so the kept chain costs no signature.
+            else => {
+                o.session_cache = &cache;
+                checks = 0;
+            },
+        }
+        const p: *Peer = try .create(w, setup);
+        defer p.destroy();
+        const before = verify.signature_checks.load(.monotonic);
+        var c: QuicClient = undefined;
+        try c.initInto(&o, b);
+        defer c.deinit();
+        var seen: Seen = .{ .want_params = setup.transport_parameters };
+        try drive(&c, &p.server, .whole, &seen);
+        try testing.expectEqual(@as(usize, 1), seen.handshake_done);
+        try testing.expectEqual(asked, seen.chain_needed);
+        try testing.expectEqual(before + checks, verify.signature_checks.load(.monotonic));
+        try testing.expectEqual(round == 4, c.didResume());
+        try testing.expect(c.chainRequest() == null);
+        switch (round) {
+            1 => try testing.expectEqual(@as(usize, 2), info.peerCertificates().len),
+            3 => {
+                try testing.expect(seen.tickets != 0);
+                const entry = cache.findKind(.quic, host).?;
+                // What a check in `feed` leaves: the leaf and the
+                // intermediate under the root.
+                const root = derFromPem(@embedFile("testdata/root.pem"));
+                try testing.expectEqual(@as(u8, 2), entry.path.len);
+                try testing.expectEqual(@as(u32, @intCast(root.len)), entry.path.anchor_len);
+            },
+            else => {},
+        }
+    }
+}
+
+test "chain_elsewhere: ECH declined -- the public name's chain is judged first; trusted, ech_required, and not trusted, the chain's error" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var none: std.crypto.Certificate.Bundle = .empty;
+    for (0..2) |round| {
+        const p: *Peer = try .create(w, .{ .ech = .wrong_key });
+        defer p.destroy();
+        const e = entropyOf(370 + round);
+        var o = w.options(&e);
+        o.host = .{ .explicit = "secret.example.test" };
+        o.ech_config_list = try w.echList(host);
+        if (round == 1) o.ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &none } };
+        o.chain_elsewhere = true;
+        var c: QuicClient = undefined;
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        var seen: Seen = .{};
+        if (drive(&c, &p.server, .whole, &seen)) |_| return error.TestExpectedRefusal else |err| {
+            try testing.expectEqual(round == 0, err == error.EchRejected);
+        }
+        try testing.expectEqual(@as(usize, 1), seen.chain_needed);
+        try testing.expectEqual(@as(?u64, if (round == 0) 0x100 + 121 else 0x100 + 42), c.errorCode());
+        try testing.expect(c.output() == null);
+        try expectWiped(&c);
     }
 }
 

@@ -631,6 +631,7 @@ fn sameCid(said: ?Cid, seen: ?Cid) bool {
 pub fn progress(c: *Connection, p: handshake.Progress) void {
     if (c.isOver()) return;
     if (p.signature_needed) c.notices.signature = true;
+    if (p.chain_needed) c.notices.chain = true;
     if (p.early) |accepted| earlyAnswer(c, accepted);
     if (p.done) completed(c);
 }

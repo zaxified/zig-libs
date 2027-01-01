@@ -34,8 +34,12 @@ const Unit = struct {
     var finished: Value(u32) = .init(0);
 
     fn init(u: *Unit, n: u64, scheme: u16) void {
-        u.* = .{ .message = undefined, .job = .{ .done = done, .scheme = scheme, .key = .{ .ed25519 = &secret }, .message = &u.message, .out = &u.room } };
+        u.* = .{ .message = undefined, .job = .{ .done = done, .what = .{ .signature = .{ .scheme = scheme, .key = .{ .ed25519 = &secret }, .message = &u.message, .out = &u.room } } } };
         std.mem.writeInt(u64, &u.message, n, .little);
+    }
+
+    fn made(u: *const Unit) []const u8 {
+        return u.job.what.signature.made;
     }
 
     fn done(job: *signers.Job) void {
@@ -46,10 +50,10 @@ const Unit = struct {
     }
 
     fn verifies(u: *const Unit) !void {
-        try testing.expectEqual(signers.Job.Result.signed, u.job.result);
-        try testing.expectEqual(@as(usize, 64), u.job.signature.len);
+        try testing.expectEqual(signers.Job.Result.done, u.job.result);
+        try testing.expectEqual(@as(usize, 64), u.made().len);
         const pair: Ed25519.KeyPair = try .fromSecretKey(secret);
-        try Ed25519.Signature.fromBytes(u.job.signature[0..64].*).verify(&u.message, pair.public_key);
+        try Ed25519.Signature.fromBytes(u.made()[0..64].*).verify(&u.message, pair.public_key);
     }
 
     fn all(n: u32) !void {
@@ -81,7 +85,7 @@ const Gate = struct {
     fn hold(job: *signers.Job) void {
         const mine = entered.load(.acquire) + 1;
         entered.store(mine, .release);
-        if (mine == spoil) job.out = job.out[0..0];
+        if (mine == spoil) job.what.signature.out = job.what.signature.out[0..0];
         while (released.load(.acquire) < mine) {
             if (stopping) |s| if (s.load(.acquire)) return;
             app.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -166,7 +170,7 @@ test "pool: a key that cannot sign what is asked is refused, and the next job is
     for (&units) |*u| try testing.expect(pool.submit(&u.job));
     try Unit.all(2);
     try testing.expectEqual(signers.Job.Result.refused, units[0].job.result);
-    try testing.expectEqual(@as(usize, 0), units[0].job.signature.len);
+    try testing.expectEqual(@as(usize, 0), units[0].made().len);
     try units[1].verifies();
 }
 
@@ -198,7 +202,7 @@ test "pool: stop finishes the signature that is being computed, hands the waitin
     try units[0].verifies();
     try testing.expect(units[0].by != std.Thread.getCurrentId());
     for (units[1..3]) |*u| {
-        try testing.expectEqual(signers.Job.Result.unsigned, u.job.result);
+        try testing.expectEqual(signers.Job.Result.untaken, u.job.result);
         // On the thread of `stop`.
         try testing.expectEqual(std.Thread.getCurrentId(), u.by);
     }
@@ -729,6 +733,253 @@ test "signers: the group ends with signatures out, its worker never having left:
     try testing.expectEqual(@as(u64, 0), s.signatures_out);
     try testing.expectEqual(@as(u64, 1), sum(s));
     try testing.expectEqual(@as(usize, 0), held(&p));
+}
+
+// ── the other kind of job: a server's chain, for a client ───────────────────
+
+const tlsclient = @import("tlsclient");
+
+/// A chain job of a test's own.
+const Verdict = struct {
+    job: signers.Job,
+    by: std.Thread.Id = undefined,
+    finished: Value(bool) = .init(false),
+
+    fn init(v: *Verdict, now_sec: i64) void {
+        var req: tlsclient.quic.ChainRequest = .{ .chain_buf = undefined, .chain_len = 1, .ca = .self_signed, .anchors = &.{}, .now_sec = now_sec, .record = false };
+        req.chain_buf[0] = &tlsserver.test_fixtures.ed25519_cert;
+        v.* = .{ .job = .{ .done = done, .what = .{ .chain = .{ .request = req } } } };
+    }
+
+    fn done(job: *signers.Job) void {
+        const v: *Verdict = @alignCast(@fieldParentPtr("job", job));
+        v.by = std.Thread.getCurrentId();
+        v.finished.store(true, .release);
+    }
+
+    fn wait(v: *const Verdict) !void {
+        for (0..20_000) |_| {
+            if (v.finished.load(.acquire)) return;
+            try app.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Stuck;
+    }
+};
+
+test "pool: a chain is judged on a signer's thread, between signatures; one that is not trusted is a verdict too" {
+    Gate.reset();
+    var pool: signers.Pool = undefined;
+    try pool.init(testing.allocator, app.io, 1);
+    defer pool.deinit();
+    const now = std.Io.Clock.real.now(app.io).toSeconds();
+    var good: Verdict = undefined;
+    good.init(now);
+    var expired: Verdict = undefined;
+    // A hundred years on.
+    expired.init(now + 100 * 365 * 24 * 3600);
+    var units: [2]Unit = undefined;
+    units[0].init(0, ed25519);
+    units[1].init(1, ed25519);
+    try testing.expect(pool.submit(&units[0].job));
+    try testing.expect(pool.submit(&good.job));
+    try testing.expect(pool.submit(&expired.job));
+    try testing.expect(pool.submit(&units[1].job));
+    try Unit.all(2);
+    try good.wait();
+    try expired.wait();
+    for (&units) |*u| try u.verifies();
+    try testing.expectEqual(units[0].by, good.by);
+    inline for (.{ &good, &expired }) |v| try testing.expectEqual(signers.Job.Result.done, v.job.result);
+    const verdict = &good.job.what.chain.verdict;
+    try testing.expectEqual(null, verdict.err);
+    // What the caller's own thread would have said.
+    const here = tlsclient.quic.checkChain(&good.job.what.chain.request);
+    try testing.expectEqualSlices(u8, &here.of, &verdict.of);
+    try testing.expectEqual(@as(?tlsclient.quic.Error, error.CertificateExpired), expired.job.what.chain.verdict.err);
+}
+
+fn chainsOf(s: root.Stats) u64 {
+    return s.chains + s.chains_late + s.chains_here + s.signatures_out;
+}
+
+fn clientHeld(p: *const Pair) usize {
+    return p.apps[Pair.most].held.octets.load(.acquire);
+}
+
+fn clientOneOut(p: *Pair) bool {
+    return p.client.stats(0).signatures_out == 1;
+}
+
+fn clientThreeOut(p: *Pair) bool {
+    return p.client.stats(0).signatures_out == 3;
+}
+
+fn clientOneLate(p: *Pair) bool {
+    return p.client.stats(0).chains_late == 1;
+}
+
+test "chains: the chain of a server is judged on a signer's thread, and its worker hands the verdict to the connection" {
+    Gate.reset();
+    Tally.calls.store(0, .release);
+    var p: Pair = .{};
+    try p.init(.{ .client_signers = .{ .threads = 2 }, .client_ceiling = 64 << 20 });
+    defer p.deinit();
+    p.client.signers.hold = Tally.hold;
+    try p.start();
+    var jobs: [5]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 1000, .tls = &app.client_tls_elsewhere };
+    try p.run(&jobs);
+    const s = p.client.stats(0);
+    try testing.expectEqual(@as(u64, 5), s.chains);
+    try testing.expectEqual(@as(u64, 5), chainsOf(s));
+    try testing.expectEqual(@as(u32, 5), Tally.calls.load(.acquire));
+    // What was counted for the jobs is counted back, and the server saw clients like any other.
+    try testing.expectEqual(@as(usize, 0), clientHeld(&p));
+    try testing.expectEqual(@as(u64, 0), sum(p.server.stats(0)) + chainsOf(p.server.stats(0)));
+}
+
+test "chains: without the option nothing is asked; without signers, without memory for the job, or when they have stopped, the worker judges the chain itself" {
+    for ([_]enum { no_option, no_signers, no_memory, stopped }{ .no_option, .no_signers, .no_memory, .stopped }) |how| {
+        Tally.calls.store(0, .release);
+        var p: Pair = .{};
+        try p.init(.{ .client_signers = .{ .threads = if (how == .no_signers) 0 else 1 }, .client_ceiling = 64 << 20 });
+        defer p.deinit();
+        if (how != .no_signers) p.client.signers.hold = Tally.hold;
+        if (how == .no_memory) p.client.shared.signing_fails.store(true, .release);
+        try p.start();
+        if (how == .stopped) p.client.signers.stop();
+        var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 100 }, .{ .remote = p.server.address(), .octets = 100 } };
+        if (how != .no_option) for (&jobs) |*j| {
+            j.tls = &app.client_tls_elsewhere;
+        };
+        // Each is a connection like any other: nothing is refused for want of a thread.
+        try p.run(&jobs);
+        const s = p.client.stats(0);
+        try testing.expectEqual(@as(u64, if (how == .no_option) 0 else 2), s.chains_here);
+        try testing.expectEqual(s.chains_here, chainsOf(s));
+        try testing.expectEqual(@as(u32, 0), Tally.calls.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), clientHeld(&p));
+    }
+}
+
+test "chains: with as many jobs out as the bound says the worker judges the next chain itself, and the others go on" {
+    Gate.reset();
+    var p: Pair = .{};
+    try p.init(.{ .client_signers = .{ .threads = 1, .waiting = 1 }, .client_ceiling = 64 << 20 });
+    var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 10, .tls = &app.client_tls_elsewhere }, .{ .remote = p.server.address(), .octets = 10, .tls = &app.client_tls_elsewhere } };
+    defer p.deinit();
+    p.client.signers.hold = Gate.hold;
+    Gate.stopping = &p.client.signers.stopping;
+    try p.start();
+    try p.begin(jobs[0..1]);
+    try p.wait(&p, clientOneOut);
+    try p.wait({}, Gate.inOne);
+    // One block: the job and the certificate behind it.
+    const one = clientHeld(&p);
+    try testing.expect(one > tlsserver.test_fixtures.ed25519_cert.len);
+    // The second is not kept waiting behind the first, and nothing is allocated for it.
+    try p.run(jobs[1..2]);
+    var s = p.client.stats(0);
+    try testing.expectEqual(@as(u64, 1), s.chains_here);
+    try testing.expectEqual(@as(u64, 1), s.signatures_out);
+    try testing.expectEqual(@as(u64, 0), s.chains);
+    try testing.expectEqual(one, clientHeld(&p));
+    // The first has not moved meanwhile: no verdict, no connection.
+    try testing.expectEqual(Job.State.waiting, jobs[0].state.load(.acquire));
+
+    Gate.released.store(1, .release);
+    try p.wait(@as([]Job, jobs[0..1]), app.allOver);
+    try testing.expectEqual(@as(u64, 10), jobs[0].back);
+    s = p.client.stats(0);
+    try testing.expectEqual(@as(u64, 1), s.chains);
+    try testing.expectEqual(@as(u64, 2), chainsOf(s));
+    try testing.expectEqual(@as(usize, 0), clientHeld(&p));
+}
+
+test "chains: a verdict that comes back for a connection that is gone is dropped, and the next chain is judged" {
+    Gate.reset();
+    var p: Pair = .{};
+    try p.init(.{ .client_signers = .{ .threads = 1 }, .client_ceiling = 64 << 20 });
+    var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 10, .tls = &app.client_tls_elsewhere, .config = &impatient }, .{ .remote = p.server.address(), .octets = 10, .tls = &app.client_tls_elsewhere } };
+    defer p.deinit();
+    p.client.signers.hold = Gate.hold;
+    Gate.stopping = &p.client.signers.stopping;
+    try p.start();
+    try p.begin(jobs[0..1]);
+    try p.wait({}, Gate.inOne);
+    // The client gives the handshake up while the signer has its chain.
+    try p.wait(@as([]Job, jobs[0..1]), app.allOver);
+    try testing.expectEqual(.handshake_timeout, jobs[0].closed.?);
+    try testing.expectEqual(@as(u64, 0), jobs[0].back);
+    try testing.expectEqual(@as(u64, 1), p.client.stats(0).signatures_out);
+    try testing.expect(clientHeld(&p) != 0);
+
+    // The copy of the chain is the job's: the verdict is computed though the connection is gone, and is nobody's.
+    Gate.released.store(1, .release);
+    try p.wait(&p, clientOneLate);
+    try testing.expectEqual(@as(u64, 0), p.client.stats(0).chains);
+    Gate.released.store(2, .release);
+    try p.run(jobs[1..2]);
+    const s = p.client.stats(0);
+    try testing.expectEqual(@as(u64, 1), s.chains);
+    try testing.expectEqual(@as(u64, 1), s.chains_late);
+    try testing.expectEqual(@as(u64, 2), chainsOf(s));
+    try testing.expectEqual(@as(usize, 0), clientHeld(&p));
+}
+
+test "chains: a chain that is not trusted ends that handshake with the alert the worker's own check gives, and the next one is served" {
+    var lock: std.Io.RwLock = .init;
+    var none: std.crypto.Certificate.Bundle = .empty;
+    var strict = app.client_tls;
+    // A bundle that holds nothing: the server's certificate has no issuer in it.
+    strict.ca = .{ .bundle = .{ .gpa = testing.allocator, .io = app.io, .lock = &lock, .bundle = &none } };
+    var code: [2]u62 = undefined;
+    for (&code, 0..) |*seen, round| {
+        strict.chain_elsewhere = round == 1;
+        Tally.calls.store(0, .release);
+        var p: Pair = .{};
+        try p.init(.{ .client_signers = .{ .threads = 1 }, .client_ceiling = 64 << 20 });
+        defer p.deinit();
+        p.client.signers.hold = Tally.hold;
+        try p.start();
+        var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 10, .tls = &strict }, .{ .remote = p.server.address(), .octets = 10, .tls = &app.client_tls_elsewhere } };
+        try p.begin(jobs[0..1]);
+        try p.wait(@as([]Job, jobs[0..1]), app.allOver);
+        try testing.expectEqual(.local, jobs[0].closed.?);
+        try testing.expectEqual(@as(u64, 0), jobs[0].back);
+        seen.* = jobs[0].code;
+        try testing.expectEqual(@as(u32, @intCast(round)), Tally.calls.load(.acquire));
+        // It went into its handshake, whatever it said.
+        try testing.expectEqual(@as(u64, round), p.client.stats(0).chains);
+        try p.run(jobs[1..2]);
+        try testing.expectEqual(@as(u64, round + 1), p.client.stats(0).chains);
+        try testing.expectEqual(@as(usize, 0), clientHeld(&p));
+    }
+    // An alert of TLS, and the same one.
+    try testing.expect(code[0] >= 0x100 and code[0] < 0x200);
+    try testing.expectEqual(code[0], code[1]);
+}
+
+test "chains: the group ends with chains out: the signers are joined and every job is freed" {
+    Gate.reset();
+    var p: Pair = .{};
+    try p.init(.{ .client_signers = .{ .threads = 1 }, .client_ceiling = 64 << 20 });
+    var jobs: [3]Job = undefined;
+    defer p.deinit();
+    p.client.signers.hold = Gate.hold;
+    Gate.stopping = &p.client.signers.stopping;
+    try p.start();
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 10, .tls = &app.client_tls_elsewhere };
+    try p.begin(&jobs);
+    try p.wait(&p, clientThreeOut);
+    try p.wait({}, Gate.inOne);
+    try testing.expect(clientHeld(&p) != 0);
+
+    // The workers' threads end first; then the signer finishes the one it has, and nobody takes the other two.
+    p.client.end();
+    try testing.expectEqual(@as(u32, 1), Gate.entered.load(.acquire));
+    try testing.expectEqual(@as(?std.Thread, null), p.client.signers.signers[0].thread);
+    try testing.expectEqual(@as(usize, 0), clientHeld(&p));
 }
 
 test "signers: a group that cannot have its signers gives everything back, and a bound of none is refused" {

@@ -1650,7 +1650,11 @@ over a kernel's QUIC sockets has to answer these.
   `Server` hands neither on. Size: S.
 - **Client: speed.** Not measured. A chain of certificates is checked on the worker, and again when a ticket is used: its
   other connections wait meanwhile (some 400 ms in a Debug build; a whole request with a new connection took 37 to 117 ms
-  to three public servers with ReleaseSafe, 2026-12-25).
+  to three public servers with ReleaseSafe, 2026-12-25). **Since 2027-01-01 the first of the two can leave the worker**:
+  `tls.chain_threads` (0 by default) names threads that judge a new connection's chain while the worker goes on
+  (`quicio`'s signers, `tlsclient`'s `chain_elsewhere`; `Stats.chains_elsewhere`; `client_life_test`
+  "tls.chain_threads: …"). What is left: the check of the kept chain when a ticket is used stays on the worker
+  (`tlsclient`'s SPEC, Backlog), and neither the check nor the hand-over is measured (`quicio`'s SPEC, Backlog).
 - **Client over QUIC sockets of the kernel**, a second `Options.Engine`.
 - **A bound for one client address of the server's own: done 2027-01-01** (`connections.per_address`, `handlers.per_address`; "The shares of
   one address"). What is left: **(a)** a request above the host's share of the pool is rejected, and making it wait in its connection needs a wake

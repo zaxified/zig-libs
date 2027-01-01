@@ -100,6 +100,9 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
   methods without a body go early, to servers visited before.
 - **Trust for tests:** `.tls = .{ .trust = .self_signed }`.
+- **Many new connections to many servers** (a crawler, a proxy): `tls.chain_threads` names threads that check each
+  server's certificate chain in place of the workers, which go on with their other connections meanwhile. 0, the
+  default: the worker checks. What is trusted is the same either way.
 - The addresses of a name are tried 250 ms apart, IPv6 and IPv4 in turn. The one that answered last goes first at the next connections, for ten
   minutes, unless it fails, turns out to be of no use, or the machine sends from another address (it is in another network). So a server whose
   IPv6 address is dead costs those 250 ms once in ten minutes, and 0-RTT works there, too. An address where the network says that

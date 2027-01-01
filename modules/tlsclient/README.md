@@ -193,6 +193,11 @@ fn handshake(c: *QuicClient, conn: *Conn, options: *const quic.Options, in: []u8
   *QUIC*, has the table of what to copy before the object is released.
 - **What is lent** (`Options`) can go at `handshake_done`, but for the session cache and the two buffers, which stay until `deinit`.
 - The stack needs some 400 KiB while a certificate chain is verified (`initInto`).
+- **The chain's check on another thread** (`Options.chain_elsewhere`), for a thread that drives many connections:
+  `feed` returns `Result.chain_needed` at the server's Finished, with nothing sent for it yet;
+  `quic.checkChain(&c.chainRequest().?)` judges the path to a root on any thread, and `c.provideChain(&verdict)`
+  goes on, or fails as `feed` would have. `SPEC.md`, *QUIC*, says where it does not apply and what a checker that
+  outlives the connection copies.
 
 ## Not provided
 

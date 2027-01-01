@@ -150,6 +150,9 @@ pub const Setup = struct {
     key_away: bool = false,
     /// Server: the key is here, and signs wherever the caller likes (`tlsserver.Config.sign_elsewhere`).
     key_elsewhere: bool = false,
+    /// Client: the path of the server's chain is judged wherever the caller likes
+    /// (`tlsclient.quic.Options.chain_elsewhere`).
+    chain_elsewhere: bool = false,
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
     /// Client: `World.long_client_chain`.
     long_chain: bool = false,
@@ -236,6 +239,7 @@ pub const Subject = struct {
                 .client_auth = if (setup.client_auth) .{ .certificate_chain = if (setup.long_chain) &w.long_client_chain else &w.client_chain, .key = &w.client_key } else null,
                 .key_share_groups = if (setup.wide) &.{.x25519_ml_kem768} else &.{.x25519},
                 .groups = if (setup.wide) &.{ .x25519_ml_kem768, .x25519 } else &.{ .x25519, .secp256r1 },
+                .chain_elsewhere = setup.chain_elsewhere,
             };
             break :blk .{ .client = &held.options };
         } else blk: {
@@ -339,6 +343,8 @@ pub const Subject = struct {
             },
             .handshake_confirmed => return .handshake_confirmed,
             .signature_needed => return .signature_needed,
+            // The story has one thread: judged here, as a caller with more would have it judged there.
+            .chain_needed => if (s.c.chainRequest()) |req| s.c.provideChain(&tlsclient.quic.checkChain(&req)),
             .new_token => |t| return .{ .new_token = t },
             .path_changed => |a| return .{ .path_changed = a },
             // The simulation's story does not send datagrams, and its clients are moved by a NAT only.
