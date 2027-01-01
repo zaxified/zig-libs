@@ -3823,6 +3823,15 @@ test "chain_elsewhere: a verdict is taken for the chain it judged, under the tru
     v.of[31] ^= 1;
     waiting.restore(&c);
     try expectVerdictRefused(&c, &v, error.TlsCertificateNotVerified, 0x100 + 42);
+    // A chain of the same lengths that differs in one octet: the mark is of
+    // what the certificates hold, so a yes for that one opens nothing here.
+    waiting.restore(&c);
+    var near_buf: [4096]u8 = undefined;
+    const near = req.copyInto(near_buf[0..req.octets()]);
+    near_buf[req.octets() - 1] ^= 1;
+    v = quic.refused(&near);
+    v.err = null;
+    try expectVerdictRefused(&c, &v, error.TlsCertificateNotVerified, 0x100 + 42);
     // A request that was changed on its way: the leaf alone has no issuer
     // here, and a verdict for it opens nothing even when it says yes.
     var cut = req;
@@ -3858,6 +3867,14 @@ test "chain_elsewhere: a verdict is taken for the chain it judged, under the tru
     const self_req = try heldAt(&s, &other);
     const self_good = quic.checkChain(&self_req);
     try testing.expectEqual(@as(?quic.Error, null), self_good.err);
+    // Under this trust the first certificate is all that is read: a request
+    // without one, or with more than a chain can have, is refused before that.
+    var odd = self_req;
+    odd.chain_len = 0;
+    try testing.expectEqual(@as(?quic.Error, error.TlsCertificateNotVerified), quic.checkChain(&odd).err);
+    for (&odd.chain_buf) |*der| der.* = self_req.chain()[0];
+    odd.chain_len = odd.chain_buf.len + 1;
+    try testing.expectEqual(@as(?quic.Error, error.TlsCertificateNotVerified), quic.checkChain(&odd).err);
     other.deinit();
     waiting.restore(&c);
     try expectVerdictRefused(&c, &self_good, error.TlsCertificateNotVerified, 0x100 + 42);
