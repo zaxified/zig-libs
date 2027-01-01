@@ -246,7 +246,7 @@ fn markKnown(text: []const u8, host: []const u8, port: u16, algorithms: []const 
     var buf: [keys.max_blob_len]u8 = undefined;
     var it = Iterator.init(text);
     while (it.next(&buf)) |e| {
-        if (e.marker == .revoked or !matchPatterns(e.patterns, name) or isRevoked(text, e.key)) continue;
+        if (!matchPatterns(e.patterns, name) or isRevoked(text, e.key)) continue;
         for (algorithms, known) |algorithm, *k| {
             k.* = k.* or if (certs.algorithmFor(algorithm) != null)
                 e.marker == .cert_authority

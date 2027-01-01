@@ -4081,7 +4081,6 @@ pub const Transport = struct {
     /// the connection: a re-exchange has to offer the same order, or the
     /// server would answer it with another of its keys, and that is refused.
     fn noteKnownHostKeys(t: *Transport, policy: HostKeyPolicy) void {
-        t.known_host_keys = .empty;
         const ask = policy.verifier.knownFn orelse return;
         const algs = t.algorithms.host_keys;
         // `validate` has passed: no duplicate, and each name is in the ceiling.

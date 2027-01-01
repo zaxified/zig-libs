@@ -8,6 +8,11 @@ field `Fp`, the extension tower `Fp2`/`Fp6`/`Fp12`, the scalar field
 `Fr`, the pairing groups `G1`/`G2`, the optimal-ate pairing itself, the
 EVM precompile entry points themselves, and a Groth16 zk-SNARK verifier.
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, proofs checked on it can be
+> forged. This curve is also the weaker of the two here: about 100 bits, not 128, by the estimates since 2016. Do not build new
+> long-lived secrets or credentials on it.
+
 **Status: all 6 parts complete.** Full field-tower arithmetic (`add`/
 `sub`/`neg`/`mul`/`square`/`inv`/`pow`/`sqrt`/Frobenius at every tower
 level) plus `G1`/`G2` Jacobian group arithmetic (`add`/`double`/

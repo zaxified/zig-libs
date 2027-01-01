@@ -12,6 +12,11 @@ beacons: **quicknet** (`bls-unchained-g1-rfc9380` — signatures in `G1`,
 master key in `G2`) and the chained **default** network
 (`pedersen-bls-chained` — signatures in `G2`, master key in `G1`).
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, rounds can be forged and
+> known ahead. Do not build new
+> long-lived secrets or credentials on it.
+
 **Transport-agnostic — by design.** This module never opens a socket or
 speaks TLS. The caller fetches the `/info` and `/public/<round>`
 response bytes with their own HTTPS client and hands them here to be

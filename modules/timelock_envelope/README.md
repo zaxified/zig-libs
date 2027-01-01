@@ -25,6 +25,12 @@ negatives, per-region tamper detection, a malformed-input fuzz harness,
 and permanent positive controls that prove the AND is genuinely bound
 into the key (see [SPEC.md](SPEC.md)).
 
+## ⚠️ The time lock rests on a pairing
+
+ODNI, ONCD, NSA, CISA and NIST named pairing-based cryptography on 2026-12-30 among what to "mitigate immediately". They
+gave no reason, and no public attack is known. If the curve breaks, the time lock opens early; the content stays closed
+to everyone without the recipient's HQC key. The same holds for a quantum computer:
+
 ## ⚠️ The time lock is NOT post-quantum
 
 `tlock` is pairing-based (BLS12-381) and therefore breakable by a

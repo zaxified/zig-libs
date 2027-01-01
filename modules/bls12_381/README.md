@@ -5,6 +5,11 @@ KZG polynomial commitments, and threshold-BLS schemes — the base field
 `Fp`, the extension tower `Fp2`/`Fp6`/`Fp12`, the scalar field `Fr`, the
 two pairing groups `G1`/`G2`, and the pairing `e: G1 x G2 -> Gt`.
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, signatures, aggregates and
+> KZG proofs made on it can be forged. Do not build new
+> long-lived secrets or credentials on it.
+
 The module is built in six parts, all in this package:
 
 1. **Field tower and groups** (`fp.zig`, `fp2.zig`, `fp6.zig`, `fp12.zig`, `scalar.zig`, `g1.zig`,

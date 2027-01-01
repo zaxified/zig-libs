@@ -8,6 +8,11 @@ private key on demand. Encrypt to an identity before its holder has
 ever contacted the PKG; decrypt once the private key has been
 extracted.
 
+> **⚠ Pairing-based cryptography is to be replaced.** ODNI, ONCD, NSA, CISA and NIST named it on 2026-12-30 among what to
+> "mitigate immediately". They gave no reason, and no public attack is known. If the curve breaks, the generator's master key is
+> known, and with it every message to every identity, those recorded today included. Do not build new
+> long-lived secrets or credentials on it.
+
 **How it is anchored.** The encrypt/decrypt *assembly* is checked
 against a foreign artifact: `ibe.Scheme` is a `comptime` seam over the
 ciphersuite, and the tests instantiate this module's own

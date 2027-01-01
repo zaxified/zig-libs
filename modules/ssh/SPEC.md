@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSH 10.x (client/server), Go `x/crypto/ssh` as library yardstick (surveyed 2026-09-30; re-assessed 2026-12-04: every row of the Go parity table below is done, or omitted or deferred with a stated reason)
 
-**Audit:** review 2026-10-06 · mutation 2027-01-01 (1502/1671, 169 eq) · src c9172bf762391790
+**Audit:** review 2026-10-06 · mutation 2027-01-01 (1528/1697, 169 eq) · src 73525936513f236a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-12-13 (ctgrind; host-key PEM target `pem` added 2026-10-18, ECDSA host-key targets `ecload` and `ecsign` 2026-12-13) · panic 2026-12-04 (sweep of every pub entry point of `messages`, `transport`, `server`, `userauth`, `connection`, `keys`, `knownhosts`, `mldsa_ed25519`: every `@intCast` / `.?` / `unreachable` / `assert` / `@panic` / unchecked slice outside tests read against what reaches it. Peer bytes: none reaches one — every decoder is `messages.Cursor`, a message's body is sliced only after its type byte dispatched it, enum conversions are over non-exhaustive `MessageType`, copied peer strings are `@min`-clamped, channel windows are checked before they are subtracted, every peer string and count is capped (`max_*`), the pending queue by `max_pending_bytes`, auth by `max_attempts` / `max_auth_requests` / `max_kbd_rounds`, the client by `max_client_auth_steps`. Caller contracts, three findings fixed: `writePacket` cast a payload's length to `u32` before its frame check (a 4 GiB payload: UB in ReleaseFast), now `PacketTooLarge` first; `Transport.installCipher` before the first exchange unwrapped a null session id, now `KexFailed`; `messages.writeString` / `writeMpint` / `writeNameList` of 4 GiB or more and `SessionId.from` over 64 bytes are checked panics with a message instead of `@intCast`. Kept as checked panics: a host-key signature failing on a key validated at load (`server.zig`, the delta audit 2026-12-04's verdict; an error, `InvalidPrivateKey`, since 2026-12-30) and the OS entropy source failing. Delta sweep, same day, of the S2 additions (`serverconn`, streamlocal, the legacy CBC/3DES/SHA-1 paths, `gssapi-with-mic`): no peer value reaches a panic — `serverconn` decodes through `Cursor`, its window arithmetic is checked before subtraction, an open-failure reason is a non-exhaustive enum, message text is `@min`-clamped; a streamlocal path is capped at `max_socket_path_len` before its `@intCast`; `cbcRun`'s block-multiple assert holds because every caller checked `% blockLen()` first or padded to it; the GSS exchange caps OIDs (32), tokens (`max_gss_token_len`), rounds (`gssapi.max_rounds`) and builds the MIC field in a buffer sized for the longest user and service, failing with `NameTooLong` otherwise)
 
@@ -749,6 +749,12 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   equivalent/unobservable verdict. No defect was found in a MAC, signature, host-key, strict-KEX, userauth
   or `known_hosts` check.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
+- **Delta review and mutation 2027-01-01 (the default orders and `HostKeyVerifier.knownFn`):** an independent reader (read-only): 0 HIGH,
+  2 MEDIUM, 4 LOW over `ssh`, `dtls` and `netconf`. Fixed here: `CertChecker` put certificates first for a host without a trusted CA, and
+  a key under a `@revoked` line still pulled its type to the front. Kept and said in the docs: a list of the caller's own is reordered too.
+  28 mutants (`noteKnownHostKeys`, `hostKeyOffer` and its two callers, `CertChecker.knownHostKeys`, `markKnown`, `isRevoked`, the
+  `known` functions and `hasFn`): 26 killed, 2 survived on lines that did nothing (a reset of a field that is empty, a second test of
+  the revoked marker); both lines were removed, 0 open.
 - **Delta mutation 2026-12-15 (ECDSA and ECDH on P-256 / P-384 through the `p256` / `p384` modules, d1d57df36):** 37 mutants
   over `server.zig` (the three `sign` arms, `signEcdsa`, `writeEcdsaSig`, `ecdsaPairFromScalar`, `ecdsaPairBody`, the
   `parseEcdsaBody` call) and `transport.zig` (`EcdhNistKeyPair.fromScalar`, `ecdhNistShared`): 29 killed, 5 equivalent, 3 unobservable
