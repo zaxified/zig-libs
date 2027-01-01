@@ -866,6 +866,33 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   all (`insecure_no_verify`), the anchors are not looked at. Tests: `src/anchors_test.zig` (the anchor alone and
   beside the system store, another name, no anchor, somebody else's, seventeen, a shared bundle that holds the
   server's certificate). The HTTP/3 client is another module's and has its own trust.
+- *TLS sessions and early data of the client (2027-01-01; RFC 8446 §2.3, RFC 8470; Go's client has the first as
+  `tls.Config.ClientSessionCache` and no early data):* `TlsOptions.sessions` is a caller's `tlsclient` session cache,
+  handed to every handshake; null keeps none, as before. `TlsOptions.early_data` sends a request with the ClientHello.
+  - *Which request.* The one a connection is being made for (`Where.early`), when its method is safe
+    (`Method.isSafe`), it has no body (`body = ""` is one) and asks for no upgrade (`RequestOptions.upgrade`, or the
+    two fields of one), and neither the client nor the request forbids it. A pooled connection needs none. `requestStreaming`, `putFile` and `warm` never do it. `ProxyHandler`
+    sets `RequestOptions.no_early_data`: an intermediary must not add the risk its own client did not take (RFC 8470
+    §5.2); a request that did come early it forwards after the handshake, marked `Early-Data: 1`, as before.
+  - *How.* `tlsclient` asks for the octets once it knows the session's protocol (`EarlySend.give`). HTTP/1.1: the
+    head as it is always written. HTTP/2: the session is made then and there with its writer turned to a buffer
+    (`H2Conn.early`): preface, SETTINGS, the connection's WINDOW_UPDATE and the HEADERS. Taken: the session goes on
+    with the connection as its writer, and the request's stream goes to the exchange that is opened right after the
+    dial, before the pool has the connection (`H2Conn.early_sid`). Not taken: that session is thrown away and the
+    connection begins as any other, in the protocol chosen now, which may be the other one.
+  - *When it goes wrong.* Refused by the server: the request goes after the handshake on the same connection. A 425
+    to an early request: once more without early data, on the same connection with HTTP/2 and on a new one with
+    HTTP/1.1; a 425 to a request that was not early is the caller's. The handshake fails after early data was given
+    (RFC 8446 appendix D.3, or a server that drops such a connection): one more dial without, unless the request was
+    canceled or its time is over. The connection ends before an answer: once more without, as for a pooled connection
+    (`judgeRetry`; the method is safe). A server may therefore get the request twice, and over HTTP/2 three times: when
+    it drops the connection in the handshake, having read the request, and then the one made without early data before
+    an answer, since a request lost with an HTTP/2 connection is made again on any.
+  - *A limit.* After an early answer the server's next ticket comes behind it. The pool reads it when it hands the
+    connection out again; a connection closed before that leaves the old ticket, which resumes but carries no early
+    data a second time.
+  - Tests: `src/early_data_test.zig`, against the module's own listener and, for connections that fail or stand
+    still, a scripted one; over HTTP/1.1 and HTTP/2 wherever the version makes a difference.
 - *`Options.inline_blocking`* runs every blocking phase on the calling thread (the module doc says the blocking
   phases otherwise run on the `Io`'s pool: make the `Io` after the sandbox). std's `HostName.connect` starts the
   lookup and one connect per address as tasks, so with the option the client calls `HostName.lookup` directly
@@ -1110,10 +1137,10 @@ under *Anchoring*.
   are written by other tasks), five connections each: a full handshake (not early), the ticket with one request as
   early data and one after the handshake on the same connection (early, then not), the same ticket again (rejected
   by the guard, not early), a guarded route after a full handshake (runs) and as early data (425, does not run): 15
-  of 15. This phase is the only place where the socket server's HTTP/2 line that hands the probe on is tested: with
-  that line removed the four HTTP/2 early connections fail and the eleven others pass (run by hand, 2027-01-01),
-  and the test lane stays green (the recording has no ALPN). With the listener's probe made to answer false, every
-  early connection fails.
+  of 15. With the socket server's HTTP/2 line that hands the probe on removed, the four HTTP/2 early connections fail
+  and the eleven others pass (run by hand, 2027-01-01); with the listener's probe made to answer false, every early
+  connection fails. Since the same day the test lane has whole round trips too, with this module's own client
+  (`src/early_data_test.zig`, HTTP/1.1 and HTTP/2).
 - **Source re-pin 2027-01-01, second (no run, `162328a1ead627a0` → `bd66464f7b4bd249`):** tests only. The backend of
   `shared_upload_test.zig`, a task the test ends by canceling it, leaves its loop on a flag set before the cancel: a
   cancelation that came while a connection was served was taken for the connection's error, and the loop then stood
@@ -1816,13 +1843,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
   used again. To wipe them costs every request; measure first, and only what was written.
-- **No client of the collection sends early data over TCP** (2026-12-31): `tlsclient` offers 0-RTT for QUIC only, so
-  the module's own tests of the listener's 0-RTT rest on `tlsserver`'s recorded OpenSSL session: replayed at the TLS
-  level, and its ClientHello sent to the socket server with one early record the test seals itself (HTTP/1.1; the
-  recording has no ALPN, so HTTP/2 over the socket server is not reached). A whole round trip with early data, the
-  answer read and the handshake completed, and HTTP/2 as early data over real TLS run only in `tools/early.zig`
-  (OpenSSL's `s_client`, the interop lane). With a client that sends it (`tlsclient` backlog), `Client` could offer
-  early data for safe methods (RFC 8470 section 4) and both could move into the test lane.
 - **`requestStreaming*` over a round tripper** (2026-12-23): its body is pushed by the caller (`Upload.writer`), a round
   tripper pulls one (`RoundTripRequest.stream`), so the call goes to the network even when `round_tripper` is set. For the
   HTTP/3 client to settle: a pushed upload needs a transport interface of its own (open, writer, finish, abort), which is

@@ -1167,6 +1167,22 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   Client; `tls.verify = .insecure_no_verify` opt-out for testing. A server behind a private CA:
   `tls.anchors = &.{ca_der}` adds DER certificates (at most sixteen) to the trusted ones, and
   `tls.system_roots = false` leaves the system store (and a `shared_ca`) out, so the anchors are all that is trusted.
+- **Resumption and early data** (both off by default): with `tls.sessions = &cache` a new connection to a server
+  seen before resumes (no certificates, no signature). With `tls.early_data = true` beside it, a request goes out
+  with the ClientHello of such a connection, a round trip sooner:
+
+  ```zig
+  var entries: [16]http.Client.TlsSession = undefined; // some 20 KB each, one per host name
+  var mutex: std.Io.Mutex = .init;
+  var cache: http.Client.SessionCache = .init(&entries, .{ .io = io, .mutex = &mutex });
+  defer cache.deinit(); // after the client: it holds secrets
+  var client: http.Client = .init(io, gpa, .{ .tls = .{ .sessions = &cache, .early_data = true } });
+  ```
+
+  **Whoever records such a request can send it to the server again** (RFC 8470). So only requests of a safe method
+  (GET, HEAD, OPTIONS, TRACE, QUERY) without a body go early, `RequestOptions.no_early_data` takes one out, and
+  `ProxyHandler` sends none. A server that refuses, answers 425 or fails gets the request once more without;
+  `Response.sentEarly()` says how it went.
 - **Plaintext-only entry points:** `requestPlain`/`requestStreamingPlain`/
   `putFilePlain` never reference the TLS client at all (see "Plaintext-only
   client" above) — use them when every target is `http://` and binary size
