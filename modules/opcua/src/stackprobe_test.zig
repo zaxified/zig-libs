@@ -65,7 +65,7 @@ fn setup() !void {
         .insecure_allow_key_length_outside_policy = true,
         .common_name = "opcua-probe-client",
         .not_before = "260101000000Z",
-        .not_after = "270101000000Z",
+        .not_after = "490101000000Z", // the server driver checks it against the day's date: a near one ends the probes on that day
     };
     try security.ClientCredentials.generateSelfSigned(gpa, prng.random(), opts, &client);
     var sopts = opts;
@@ -129,7 +129,7 @@ test "STACKPROBE: no channel key, RSA key or password residue after any entry po
         .insecure_allow_key_length_outside_policy = true,
         .common_name = "opcua-probe-generated",
         .not_before = "260101000000Z",
-        .not_after = "270101000000Z",
+        .not_after = "490101000000Z", // the server driver checks it against the day's date: a near one ends the probes on that day
     };
     _ = try P.run("ClientCredentials.generateSelfSigned", security.ClientCredentials.generateSelfSigned, .{ gpa, prng.random(), opts, &generated }, &[_][]const u8{std.mem.asBytes(&generated.private_key)}, .{});
 }
@@ -297,7 +297,7 @@ test "STACKPROBE: live Basic256Sha256 SignAndEncrypt client path leaves no chann
         .modulus_bits = 2048,
         .common_name = "opcua-probe-live-client",
         .not_before = "260101000000Z",
-        .not_after = "270101000000Z",
+        .not_after = "490101000000Z", // the server driver checks it against the day's date: a near one ends the probes on that day
         .application_uri = "urn:zig-libs:opcua:probe-client",
     }, &live_client);
     const sec: security.SecurityContext = .{
@@ -534,7 +534,7 @@ test "STACKPROBE: server-side Connection.tick leaves no channel key or server RS
         .modulus_bits = 2048,
         .common_name = "opcua-probe-server-side-client",
         .not_before = "260101000000Z",
-        .not_after = "270101000000Z",
+        .not_after = "490101000000Z", // the server driver checks it against the day's date: a near one ends the probes on that day
         .application_uri = "urn:zig-libs:opcua:probe-client",
     }, &client_creds);
 
@@ -700,7 +700,7 @@ test "STACKPROBE: server-side Connection.feed / tick leave no channel key or ser
         .modulus_bits = 2048,
         .common_name = "opcua-probe-per-call-client",
         .not_before = "260101000000Z",
-        .not_after = "270101000000Z",
+        .not_after = "490101000000Z", // the server driver checks it against the day's date: a near one ends the probes on that day
         .application_uri = "urn:zig-libs:opcua:probe-client",
     }, &client_creds);
 
