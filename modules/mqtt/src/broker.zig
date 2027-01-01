@@ -5599,9 +5599,12 @@ pub const TcpServer = struct {
     admission: ?Admission = null,
     /// The connections of each address, for `max_connections_per_address`.
     hosts: host_table.Hosts = .{},
-    refused_full: std.atomic.Value(u64) = .init(0),
-    refused_address: std.atomic.Value(u64) = .init(0),
-    refused_admission: std.atomic.Value(u64) = .init(0),
+    // ⛔ `usize`, not `u64`: a 32-bit target (`check-portable`'s `.linux32`,
+    // which this module declares) has no 64-bit atomic read-modify-write.
+    // There they wrap at 2^32.
+    refused_full: std.atomic.Value(usize) = .init(0),
+    refused_address: std.atomic.Value(usize) = .init(0),
+    refused_admission: std.atomic.Value(usize) = .init(0),
 
     /// Standard MQTT port (1883; 8883 is MQTT over TLS).
     pub const default_port = 1883;
@@ -5629,7 +5632,8 @@ pub const TcpServer = struct {
         };
     };
 
-    /// Accepted sockets that were closed at once, since `init`.
+    /// Accepted sockets that were closed at once, since `init`. On a 32-bit
+    /// target each count wraps at 2^32.
     pub const Refused = struct {
         /// The listener had `Config.max_connections` sockets, or there was no
         /// memory to count one more address.
