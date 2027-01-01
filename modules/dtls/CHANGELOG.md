@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-01** — **BREAKING, SECURITY:** `poll` sends one handshake flight again a counted number of times. New `Config.max_flight_retransmissions` (default 6: 1, 3, 7, 15, 31 and 63 s after the flight); the expiry after the last one (123 s) is the new `error.HandshakeTimedOut` in `HandshakeError`, in DTLS 1.3 and 1.2, client and server. Before, a flight went out every 60 s for as long as the caller polled: a server with cookies off (the default) kept sending its flight to the forged source address of one ClientHello, and a client had no end of its own for a server that is gone. The error sends nothing and leaves the connection as it was; the caller drops it. Not counted: a flight the peer asks for again, and the retransmission of a KeyUpdate or connection ID message once connected. `flight.RetransmitTimer` gains the field `timeouts`. To migrate: handle the new error from `poll` (drop the connection), and add it where `HandshakeError` is switched on.
 - **2026-12-24** — Fix: arm64 ReleaseSmall left AES-256-GCM key octets below the 4 KiB clearing of the record protection calls (5.4 KiB measured); that build now clears 8 KiB. Other builds are unchanged.
 - **2026-12-23** — Docs: the contracts of `UseSrtp.profile` and `SessionTicket*.identity`.
 

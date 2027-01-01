@@ -84,6 +84,10 @@ pub const RetransmitTimer = struct {
     max_timeout_ms: u64,
     current_timeout_ms: u64,
     deadline_ms: ?u64 = null,
+    /// `onTimeout` calls since `init` or the last `reset`: how many times the
+    /// current flight was sent again. The engines compare it with
+    /// `Config.max_flight_retransmissions`.
+    timeouts: u32 = 0,
 
     pub fn init(initial_timeout_ms: u64, max_timeout_ms: u64) RetransmitTimer {
         return .{
@@ -113,13 +117,16 @@ pub const RetransmitTimer = struct {
     /// Call this when `isExpired` was true and the flight is being resent.
     pub fn onTimeout(self: *RetransmitTimer, now_ms: u64) void {
         self.current_timeout_ms = @min(self.current_timeout_ms *| 2, self.max_timeout_ms);
+        self.timeouts +|= 1;
         self.arm(now_ms);
     }
 
-    /// Resets to `initial_timeout_ms` — call when moving on to a new flight.
+    /// Resets to `initial_timeout_ms` and a count of zero — call when moving
+    /// on to a new flight.
     pub fn reset(self: *RetransmitTimer) void {
         self.current_timeout_ms = self.initial_timeout_ms;
         self.deadline_ms = null;
+        self.timeouts = 0;
     }
 };
 
@@ -246,10 +253,17 @@ test "RetransmitTimer: doubles on timeout, caps at max, resets" {
     try testing.expectEqual(@as(u64, 4000), t.current_timeout_ms);
     t.onTimeout(7000); // current -> 8000 capped to 4000
     try testing.expectEqual(@as(u64, 4000), t.current_timeout_ms);
+    try testing.expectEqual(@as(u32, 3), t.timeouts);
 
     t.reset();
     try testing.expectEqual(@as(u64, 1000), t.current_timeout_ms);
     try testing.expect(!t.isArmed());
+    try testing.expectEqual(@as(u32, 0), t.timeouts);
+
+    // The count stops at its largest value instead of wrapping to zero.
+    t.timeouts = std.math.maxInt(u32);
+    t.onTimeout(0);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), t.timeouts);
 }
 
 test "FlightTracker: mark sent/acked, pending shrinks" {

@@ -371,6 +371,81 @@ test "dtls12: retransmission under loss (RFC 6347 §4.2.4) — lost flight 4, lo
     try exchangeData(&client, &server);
 }
 
+/// The default schedule of one flight, in ms after it first went out: 1 s,
+/// doubled up to 60 s, `Config.max_flight_retransmissions` (6) times, and the
+/// expiry after the last of them.
+const default_retransmissions_at = [_]u64{ 1_000, 3_000, 7_000, 15_000, 31_000, 63_000 };
+const default_handshake_timeout_at = 123_000;
+
+/// Polls `conn` every 250 ms from `from_ms`. Its flight has to come out again
+/// at the times `at` (after `from_ms`) and at no other, and the poll at
+/// `end` is the first to answer `error.HandshakeTimedOut`; from then on every
+/// poll answers the same and sends nothing.
+fn expectRetransmissionsThenTimeout(conn: *Connection12, from_ms: u64, at: []const u64, end: u64) !void {
+    var out: [8192]u8 = undefined;
+    var sent: usize = 0;
+    var after: u64 = 0;
+    while (after < end) : (after += 250) {
+        if (try conn.poll(from_ms + after, &out)) |bytes| {
+            try testing.expect(bytes.len > 0);
+            try testing.expect(sent < at.len);
+            try testing.expectEqual(at[sent], after);
+            sent += 1;
+        }
+    }
+    try testing.expectEqual(at.len, sent);
+    try testing.expectError(error.HandshakeTimedOut, conn.poll(from_ms + end, &out));
+    try testing.expectError(error.HandshakeTimedOut, conn.poll(from_ms + end, &out));
+    try testing.expectError(error.HandshakeTimedOut, conn.poll(from_ms + end + 3_600_000, &out));
+}
+
+test "dtls12: a server's flight 4 to an address that never answers goes out again six times, then error.HandshakeTimedOut" {
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(8)));
+    const rnd = seeded(&csprng);
+    var client = try Connection12.clientInit(ecdsaClientConfig(&.{.ecdhe_ecdsa_with_aes_128_gcm_sha256}));
+    var server = try Connection12.serverInit(ecdsaServerConfig(&.{.ecdhe_ecdsa_with_aes_128_gcm_sha256}));
+    var bufs: Bufs = .{};
+    // Cookies are off (the default): one ClientHello of a few hundred octets
+    // buys the certificate flight, and its sender says nothing more.
+    const ch = try client.startHandshake(rnd, 0, &bufs.a);
+    const f4 = try server.handleFlight(ch, rnd, 0, &bufs.b);
+    try testing.expect(f4.out.len > ch.len);
+    var f4_copy: [8192]u8 = undefined;
+    @memcpy(f4_copy[0..f4.out.len], f4.out);
+
+    try expectRetransmissionsThenTimeout(&server, 0, &default_retransmissions_at, default_handshake_timeout_at);
+    try testing.expect(!server.isConnected());
+
+    // The error ended nothing inside the connection: a client that answers
+    // after all is still served, and its own flight 5 starts from a count of
+    // zero although its ClientHello had gone out three times.
+    try testing.expect((try client.poll(1_000, &bufs.a)) != null);
+    try testing.expect((try client.poll(3_000, &bufs.a)) != null);
+    const f5 = try client.handleFlight(f4_copy[0..f4.out.len], rnd, 200_000, &bufs.a);
+    var f5_copy: [8192]u8 = undefined;
+    @memcpy(f5_copy[0..f5.out.len], f5.out);
+    try expectRetransmissionsThenTimeout(&client, 200_000, &default_retransmissions_at, default_handshake_timeout_at);
+    const f6 = try server.handleFlight(f5_copy[0..f5.out.len], rnd, 400_000, &bufs.b);
+    try testing.expect(f6.done and server.isConnected());
+}
+
+test "dtls12: max_flight_retransmissions sets the count; 0 ends at the first expiry" {
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(9)));
+    const rnd = seeded(&csprng);
+    var bufs: Bufs = .{};
+    var cfg = ecdsaClientConfig(&.{.ecdhe_ecdsa_with_aes_128_gcm_sha256});
+
+    cfg.max_flight_retransmissions = 2;
+    var twice = try Connection12.clientInit(cfg);
+    _ = try twice.startHandshake(rnd, 0, &bufs.a);
+    try expectRetransmissionsThenTimeout(&twice, 0, &.{ 1_000, 3_000 }, 7_000);
+
+    cfg.max_flight_retransmissions = 0;
+    var once = try Connection12.clientInit(cfg);
+    _ = try once.startHandshake(rnd, 0, &bufs.a);
+    try expectRetransmissionsThenTimeout(&once, 0, &.{}, 1_000);
+}
+
 test "dtls12: a tampered epoch-1 Finished fails and leaves the connection as it was" {
     var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(8)));
     const rnd = seeded(&csprng);

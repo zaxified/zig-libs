@@ -168,7 +168,11 @@ Off by default, which is *not* what RFC 9147 §5.1 recommends ("The default
 SHOULD be that the exchange is performed") — the default is chosen for source
 compatibility. A server reachable from the open internet that leaves it off
 is an amplifier: a spoofed ClientHello makes it spray a much larger flight at
-the victim.
+the victim. What is bounded without cookies is only the timer's part: `poll`
+sends one handshake flight again `Config.max_flight_retransmissions` times (6
+by default, 1 to 63 s after the flight) and then answers
+`error.HandshakeTimedOut`, in both roles and both versions; the caller drops
+the connection. A flight the peer asks for again is not counted.
 
 ## Reassembly across datagrams (RFC 9147 §5.2)
 
