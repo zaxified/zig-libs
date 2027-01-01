@@ -549,7 +549,9 @@ pub const Connection12 = struct {
         return .{ .out = o.slice(), .done = done, .need_more_data = o.len == 0 and !done };
     }
 
-    /// Caller-clocked retransmission (RFC 6347 §4.2.4). Once connected it
+    /// Caller-clocked retransmission (RFC 6347 §4.2.4), at most
+    /// `Config.max_flight_retransmissions` times for one flight; the expiry
+    /// after that is `error.HandshakeTimedOut`. Once connected it
     /// returns the last flight once after `recv` reported a peer
     /// retransmission (`resend_pending`).
     pub fn poll(self: *Connection12, now_ms: u64, out: []u8) HandshakeError!?[]const u8 {
@@ -566,6 +568,7 @@ pub const Connection12 = struct {
             return o.slice();
         }
         if (self.state == .start or !self.timer.isExpired(now_ms)) return null;
+        if (self.timer.timeouts >= self.config.max_flight_retransmissions) return error.HandshakeTimedOut;
         try self.emitFlight(&o);
         self.timer.onTimeout(now_ms);
         return o.slice();
@@ -969,7 +972,11 @@ pub const Connection12 = struct {
                         try self.clientServerHello(body);
                         try self.appendTranscript(t, seq, body);
                         self.last_rank = 0;
-                        self.timer.reset();
+                        // The timer of the ClientHello goes on: it is our last
+                        // flight until the server's is whole (RFC 6347 section
+                        // 4.2.4), and a ServerHello is not authenticated. To
+                        // stop it here left a client without an end when the
+                        // rest of the flight never came.
                         if (self.abbreviated) {
                             // RFC 5246 §7.3: the session's master secret, new
                             // keys from the new randoms; the server's

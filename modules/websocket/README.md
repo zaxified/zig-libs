@@ -83,6 +83,28 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
+**How long a client may be quiet.** Over HTTP/1.1 `accept` gives the connection three clocks, all of
+`ServerAcceptOptions` and all on by default: a client that sends nothing for `idle_timeout_ms` (two minutes) ends
+with `error.ReadFailed` from `readMessage`, one that takes nothing of a write for `write_timeout_ms` (ten seconds)
+with `error.WriteFailed`, and a close begun with `ws.close(&c, code, reason)` gives the client `close_timeout_ms`
+(five seconds) to answer, whatever else it sends. 0 turns one off. Nothing pings a client for you, and browsers send
+no pings of their own: where clients are alive and silent for longer than the idle time, raise the option. A handler
+with one task (an echo, a request and its answer) has no other way. One with a second task that writes can ping from
+it (`c.ping("")`; the pong is what renews the clock), if that task's writes are serialized against the pongs and the
+close that `readMessage` writes itself, and over TLS after `ws.up.share()`, called before the second task exists.
+`ws.close` is for the task that reads: a read that another task stands in keeps the idle time it began with. The
+clocks need a server that runs one (any `*_timeout_ms` of `http.Server.Options`, as by default), and a second
+`req.upgraded(rw)` takes them off again. Over HTTP/2 and HTTP/3 the stream lives by its connection's clocks and the
+three options do nothing.
+
+```zig
+const ws = try websocket.accept(req, rw, .{ .idle_timeout_ms = 45_000 }); // clients ping every 30 s
+var c: websocket.conn.Conn = try .init(.server, ws.reader(), ws.writer(), &message, .{});
+// …
+try ws.close(&c, 1001, "going away"); // not `c.close`: that one starts no clock
+while (c.readMessage()) |_| {} else |_| {} // `error.Closed`, or `error.ReadFailed` five seconds later
+```
+
 The same call on the client's side. Which version carries it is the `http.Client`'s business: HTTP/1.1 as it stands, a
 stream of its HTTP/2 connection with `.http2 = .alpn()` when the server takes WebSockets there (else HTTP/1.1), HTTP/3 with
 an `http3.Client` as its `round_tripper`.

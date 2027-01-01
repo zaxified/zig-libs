@@ -25,12 +25,13 @@
 //! resource); a later block whose tags differ from the operation's, or that
 //! belongs to no operation, must not be added to a body (4.08 Request Entity
 //! Incomplete, RFC 7959 §2.9.2). `RequestTagTracker` keeps that table over caller
-//! storage.
+//! storage, and forgets an operation that saw no block for its lifetime.
 
 const std = @import("std");
 const coap = @import("root.zig");
 const block = @import("block.zig");
 const options = @import("options.zig");
+const reliability = @import("reliability.zig");
 const server = @import("server.zig");
 
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -126,9 +127,22 @@ pub fn challenge(
 // ── Request-Tag ──────────────────────────────────────────────────────────────
 
 /// Block-wise request operations in progress, one per `(peer, resource)`.
+///
+/// An operation that sees no block for `lifetime_ms` is forgotten, so a client
+/// that started uploads and went away does not hold the table for good. While
+/// the table is full of operations that are alive, a new one is refused
+/// (`.full`), not put in place of one of them: on plain UDP anybody can start
+/// an operation under any address, and must not be able to end another's that
+/// way. What bounds such a sender is the proof of its address (`challenge`)
+/// before the first block is taken.
 pub const RequestTagTracker = struct {
     entries: []Entry,
     len: usize = 0,
+    /// How long an operation is kept after its last accepted block (ms of the
+    /// caller's clock). The default is EXCHANGE_LIFETIME (RFC 7252 §4.8.2), the
+    /// longest a client may still be retransmitting the block it sent.
+    /// `maxInt(u64)` keeps every operation until it ends or `dropPeer`.
+    lifetime_ms: u64 = reliability.exchange_lifetime_ms,
 
     /// Room for the Request-Tag values of one operation: at most this many
     /// octets in total, as `max_tags` values of up to 8 octets each, joined with
@@ -143,6 +157,8 @@ pub const RequestTagTracker = struct {
         tag: [max_tags][options.request_tag_max_len]u8 = undefined,
         /// The block the operation expects next.
         next_num: u32 = 0,
+        /// From when on the operation is forgotten.
+        expiry_ms: u64 = 0,
 
         fn matches(e: *const Entry, tags: []const []const u8) bool {
             if (e.n_tags != tags.len) return false;
@@ -195,22 +211,38 @@ pub const RequestTagTracker = struct {
         self.len -= 1;
     }
 
+    /// Forgets the operations whose last accepted block is `lifetime_ms` or
+    /// more before `now_ms`. `onBlock` does this first; a caller needs it only
+    /// for a `count` that is current between blocks.
+    pub fn expire(self: *RequestTagTracker, now_ms: u64) void {
+        var i: usize = 0;
+        while (i < self.len) {
+            if (self.entries[i].expiry_ms <= now_ms) self.remove(i) else i += 1;
+        }
+    }
+
     /// Judges one Block1 request block of `(peer, resource)` carrying the
     /// Request-Tag values `tags` (in order, as `options.requestTags` yields
-    /// them) and the Block1 descriptor `b1`. An accepted final block (M = 0) ends
-    /// the operation. Blocks must arrive in order: only the NUM the operation
-    /// expects (or a retransmission of the previous one, which is accepted
-    /// without moving on) is taken.
+    /// them) and the Block1 descriptor `b1`, received at `now_ms` of the
+    /// caller's clock (any origin, not going back). An accepted final block
+    /// (M = 0) ends the operation. Blocks must arrive in order: only the NUM the
+    /// operation expects (or a retransmission of the previous one, which is
+    /// accepted without moving on) is taken. Each accepted block gives its
+    /// operation `lifetime_ms` more; a block of one that was forgotten meanwhile
+    /// is `no_operation`.
     pub fn onBlock(
         self: *RequestTagTracker,
         peer: u64,
         resource: u64,
         tags: []const []const u8,
         b1: block.Block,
+        now_ms: u64,
     ) Error!Verdict {
         if (tags.len > max_tags) return error.TooManyTags;
         for (tags) |t| if (t.len > options.request_tag_max_len) return error.TooManyTags;
+        self.expire(now_ms);
         const idx = self.findIndex(peer, resource);
+        const expiry_ms = now_ms +| self.lifetime_ms;
 
         if (b1.num == 0) {
             // A new operation replaces an unfinished one of the same client for
@@ -218,7 +250,7 @@ pub const RequestTagTracker = struct {
             if (idx) |i| self.remove(i);
             if (!b1.more) return .started; // a one-block body needs no tracking
             if (self.len == self.entries.len) return .full;
-            var e: Entry = .{ .peer = peer, .resource = resource, .n_tags = @intCast(tags.len), .next_num = 1 };
+            var e: Entry = .{ .peer = peer, .resource = resource, .n_tags = @intCast(tags.len), .next_num = 1, .expiry_ms = expiry_ms };
             for (tags, 0..) |t, k| {
                 e.tag_len[k] = @intCast(t.len);
                 @memcpy(e.tag[k][0..t.len], t);
@@ -231,12 +263,17 @@ pub const RequestTagTracker = struct {
         const i = idx orelse return .no_operation;
         const e = &self.entries[i];
         if (!e.matches(tags)) return .tag_mismatch;
-        if (b1.num + 1 == e.next_num) return .accept; // a retransmission of the previous block
+        if (b1.num + 1 == e.next_num) {
+            // A retransmission of the previous block: its sender is still there.
+            e.expiry_ms = expiry_ms;
+            return .accept;
+        }
         if (b1.num != e.next_num) return .no_operation;
         if (!b1.more) {
             self.remove(i);
         } else {
             e.next_num += 1;
+            e.expiry_ms = expiry_ms;
         }
         return .accept;
     }
@@ -352,20 +389,20 @@ test "Request-Tag: blocks of one operation are accepted, a different tag is not 
     const b = tagList(1, .{"B2"});
     const none = [_][]const u8{};
 
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, .{ .num = 0, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, .{ .num = 0, .more = true, .szx = 2 }, 0));
     try testing.expectEqual(@as(usize, 1), t.count());
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 2 }, 0));
     // A block of another operation (other tag) is not mixed in; the operation survives.
-    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 10, &b, .{ .num = 2, .more = true, .szx = 2 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 10, &none, .{ .num = 2, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 10, &b, .{ .num = 2, .more = true, .szx = 2 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 10, &none, .{ .num = 2, .more = true, .szx = 2 }, 0));
     // A retransmission of the previous block is accepted without moving on.
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 2 }, 0));
     // A skipped block is refused.
-    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &a, .{ .num = 3, .more = true, .szx = 2 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 2, .more = false, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &a, .{ .num = 3, .more = true, .szx = 2 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 2, .more = false, .szx = 2 }, 0));
     // The final block ended the operation: a straggler belongs to nothing.
     try testing.expectEqual(@as(usize, 0), t.count());
-    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &a, .{ .num = 3, .more = false, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &a, .{ .num = 3, .more = false, .szx = 2 }, 0));
 }
 
 test "Request-Tag: operations are per peer and resource, NUM 0 restarts, the table is bounded" {
@@ -373,22 +410,22 @@ test "Request-Tag: operations are per peer and resource, NUM 0 restarts, the tab
     var t = RequestTagTracker.init(&store);
     const a = tagList(1, .{"A"});
     const b = tagList(1, .{"B"});
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, .{ .num = 0, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 10, &b, .{ .num = 0, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, .{ .num = 0, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 10, &b, .{ .num = 0, .more = true, .szx = 0 }, 0));
     // Same resource, different peers: independent.
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 10, &b, .{ .num = 1, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 10, &b, .{ .num = 1, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 0 }, 0));
     // A third operation does not fit.
-    try testing.expectEqual(RequestTagTracker.Verdict.full, try t.onBlock(3, 10, &a, .{ .num = 0, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.full, try t.onBlock(3, 10, &a, .{ .num = 0, .more = true, .szx = 0 }, 0));
     // Same peer, another resource: also a new operation (and full).
-    try testing.expectEqual(RequestTagTracker.Verdict.full, try t.onBlock(1, 11, &a, .{ .num = 0, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.full, try t.onBlock(1, 11, &a, .{ .num = 0, .more = true, .szx = 0 }, 0));
     // NUM 0 with a new tag replaces the peer's unfinished operation for the resource.
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &b, .{ .num = 0, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &b, .{ .num = 0, .more = true, .szx = 0 }, 0));
     try testing.expectEqual(@as(usize, 2), t.count());
-    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &b, .{ .num = 1, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 10, &a, .{ .num = 1, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &b, .{ .num = 1, .more = true, .szx = 0 }, 0));
     // A one-block body is no operation, and clears an unfinished one.
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, .{ .num = 0, .more = false, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, .{ .num = 0, .more = false, .szx = 0 }, 0));
     try testing.expectEqual(@as(usize, 1), t.count());
     // dropPeer forgets one peer's operations.
     t.dropPeer(2);
@@ -403,20 +440,20 @@ test "Request-Tag: tag sets, limits, and collectTags over a parsed request" {
     const ab = tagList(2, .{ "a", "b" });
     const ba = tagList(2, .{ "b", "a" });
     const a = tagList(1, .{"a"});
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 1, &ab, .{ .num = 0, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 1, &ba, .{ .num = 1, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 1, &a, .{ .num = 1, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 1, &ab, .{ .num = 1, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 1, &ab, .{ .num = 0, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 1, &ba, .{ .num = 1, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(1, 1, &a, .{ .num = 1, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 1, &ab, .{ .num = 1, .more = true, .szx = 0 }, 0));
     // An empty tag is a tag, distinct from none.
     const empty_tag = tagList(1, .{""});
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 2, &empty_tag, .{ .num = 0, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(2, 2, &.{}, .{ .num = 1, .more = true, .szx = 0 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 2, &empty_tag, .{ .num = 1, .more = true, .szx = 0 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 2, &empty_tag, .{ .num = 0, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(2, 2, &.{}, .{ .num = 1, .more = true, .szx = 0 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 2, &empty_tag, .{ .num = 1, .more = true, .szx = 0 }, 0));
     // Limits.
     const five = tagList(5, .{ "1", "2", "3", "4", "5" });
-    try testing.expectError(error.TooManyTags, t.onBlock(3, 3, &five, .{ .num = 0, .more = true, .szx = 0 }));
+    try testing.expectError(error.TooManyTags, t.onBlock(3, 3, &five, .{ .num = 0, .more = true, .szx = 0 }, 0));
     const long = tagList(1, .{"123456789"});
-    try testing.expectError(error.TooManyTags, t.onBlock(3, 3, &long, .{ .num = 0, .more = true, .szx = 0 }));
+    try testing.expectError(error.TooManyTags, t.onBlock(3, 3, &long, .{ .num = 0, .more = true, .szx = 0 }, 0));
     // collectTags reads the repeatable option in order.
     const opts = [_]coap.Option{
         .{ .number = options.number.request_tag, .value = "x" },
@@ -451,19 +488,73 @@ test "RequestTagTracker: limits at equality, block order right after the start, 
     const b8 = "01234567";
     const four = [_][]const u8{ b8, b8, "a", "" };
     const five = [_][]const u8{ b8, b8, "a", "", "x" };
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &four, .{ .num = 0, .more = true, .szx = 2 }));
-    try testing.expectError(error.TooManyTags, t.onBlock(1, 10, &five, .{ .num = 0, .more = true, .szx = 2 }));
-    try testing.expectError(error.TooManyTags, t.onBlock(1, 10, &.{"012345678"}, .{ .num = 0, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &four, .{ .num = 0, .more = true, .szx = 2 }, 0));
+    try testing.expectError(error.TooManyTags, t.onBlock(1, 10, &five, .{ .num = 0, .more = true, .szx = 2 }, 0));
+    try testing.expectError(error.TooManyTags, t.onBlock(1, 10, &.{"012345678"}, .{ .num = 0, .more = true, .szx = 2 }, 0));
     // NUM 2 right after the start skips block 1.
-    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &four, .{ .num = 2, .more = true, .szx = 2 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &four, .{ .num = 1, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &four, .{ .num = 2, .more = true, .szx = 2 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &four, .{ .num = 1, .more = true, .szx = 2 }, 0));
     // A second peer, then dropping the first leaves it alone.
-    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 11, &.{"z"}, .{ .num = 0, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 11, &.{"z"}, .{ .num = 0, .more = true, .szx = 2 }, 0));
     try testing.expectEqual(@as(usize, 2), t.count());
     t.dropPeer(1);
     try testing.expectEqual(@as(usize, 1), t.count());
-    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 11, &.{"z"}, .{ .num = 1, .more = true, .szx = 2 }));
-    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &four, .{ .num = 2, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 11, &.{"z"}, .{ .num = 1, .more = true, .szx = 2 }, 0));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &four, .{ .num = 2, .more = true, .szx = 2 }, 0));
+}
+
+test "RequestTagTracker: an operation without a block for lifetime_ms is forgotten, and its place is free again" {
+    var store: [2]RequestTagTracker.Entry = undefined;
+    var t = RequestTagTracker.init(&store);
+    try testing.expectEqual(reliability.exchange_lifetime_ms, t.lifetime_ms);
+    t.lifetime_ms = 1000;
+    const a = [_][]const u8{"a"};
+    const first: block.Block = .{ .num = 0, .more = true, .szx = 0 };
+    const second: block.Block = .{ .num = 1, .more = true, .szx = 0 };
+    const third: block.Block = .{ .num = 2, .more = true, .szx = 0 };
+
+    // Two clients start and go away: the table is full for a third.
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &a, first, 5000));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 10, &a, first, 5400));
+    try testing.expectEqual(RequestTagTracker.Verdict.full, try t.onBlock(3, 10, &a, first, 5999));
+    try testing.expectEqual(@as(usize, 2), t.count());
+    // At its lifetime, not a millisecond before, the first is gone, the second stays.
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(3, 10, &a, first, 6000));
+    try testing.expectEqual(@as(usize, 2), t.count());
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &a, second, 6000));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 10, &a, second, 6399));
+
+    // An accepted block gives its operation the whole lifetime again: the second
+    // client's, taken at 6399, holds until 7399; the third's first block until 7000.
+    t.expire(7000);
+    try testing.expectEqual(@as(usize, 1), t.count());
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 10, &a, third, 7398));
+    // So does a block that is sent again: the one before the next is taken, and renews.
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 10, &a, third, 8397));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 10, &a, .{ .num = 3, .more = true, .szx = 0 }, 9396));
+    t.expire(10395);
+    try testing.expectEqual(@as(usize, 1), t.count());
+    t.expire(10396);
+    try testing.expectEqual(@as(usize, 0), t.count());
+    // Two that lie side by side go in one pass.
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(6, 10, &a, first, 11000));
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(7, 10, &a, first, 11001));
+    t.expire(12001);
+    try testing.expectEqual(@as(usize, 0), t.count());
+
+    // A block that is refused renews nothing.
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(4, 10, &a, first, 20000));
+    try testing.expectEqual(RequestTagTracker.Verdict.tag_mismatch, try t.onBlock(4, 10, &.{"b"}, second, 20900));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(4, 10, &a, third, 20950));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(4, 10, &a, second, 21000));
+
+    // No lifetime, and a clock at the top of its range: nothing overflows, nothing is forgotten.
+    t.lifetime_ms = std.math.maxInt(u64);
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(5, 10, &a, first, 30000));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(5, 10, &a, second, std.math.maxInt(u64) - 1));
+    t.lifetime_ms = 1000;
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(5, 10, &a, third, std.math.maxInt(u64) - 1));
+    try testing.expectEqual(@as(usize, 1), t.count());
 }
 
 test "collectTags: a table exactly as large as the tags holds them" {

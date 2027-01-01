@@ -34,6 +34,18 @@ pub const Options = struct {
     /// (gorilla's `SetPingHandler`/`SetPongHandler`/`SetCloseHandler`,
     /// coder's `OnPingReceived`/`OnPongReceived`). Default: none.
     hooks: Hooks = .{},
+    /// How many octets of frames `readMessage` takes after THIS side's
+    /// `close` went out, before the peer's close: past it,
+    /// `error.TooManyFramesAfterClose`, sticky. A peer may finish what it was
+    /// sending (§5.5.1), and what was on its way when our close left is
+    /// still to be read: socket buffers of both ends and the path between,
+    /// megabytes on a fast stream and any number of small frames, which is
+    /// why this counts octets and the default is far above that. One that
+    /// answers a close with pings for ever, or goes on talking, is not read
+    /// for ever. It is a count, not a clock: the time comes from the
+    /// transport (`over_http.Accepted.close` over HTTP/1.1). The frame that
+    /// passes it is read whole first (a frame is `max_frame_size` at most).
+    max_octets_after_close: u64 = 64 << 20,
 };
 
 /// Seen by `readMessage` before it acts on a control frame. Each payload is
@@ -157,6 +169,9 @@ pub const Conn = struct {
     /// the frame was still in the reader's buffer leaves the buffer intact,
     /// and a retry reads on.
     sticky: ?ReadError = null,
+    /// Octets of the frames taken since this side's close went out
+    /// (`Options.max_octets_after_close`).
+    octets_after_close: u64 = 0,
 
     /// A `.client` needs `opts.mask_random` (every client frame is masked,
     /// RFC 6455 §5.3): `error.MissingMaskRandom` without one.
@@ -208,6 +223,15 @@ pub const Conn = struct {
                     return err;
                 };
                 if (direct) |d| r = d;
+            }
+            // Our close is out and this is one more frame that is not the
+            // peer's answer to it. (`readDirect` has counted its own.)
+            if (c.conn.close_sent and r.event != .close) {
+                c.octets_after_close +|= r.consumed;
+                if (c.octets_after_close > c.opts.max_octets_after_close) {
+                    c.sticky = error.TooManyFramesAfterClose;
+                    return error.TooManyFramesAfterClose;
+                }
             }
             switch (r.event) {
                 .need_more => {
@@ -304,6 +328,7 @@ pub const Conn = struct {
             filled = @min(dest.len, done + direct_step);
             try c.reader.readSliceAll(dest[done..filled]);
         }
+        if (c.conn.close_sent) c.octets_after_close +|= h.len + dest.len;
         return try c.conn.receiveFrame(.{
             .fin = h.fin,
             .opcode = h.opcode,
@@ -604,6 +629,140 @@ test "Conn: hooks edge cases -- 125-byte ping, a hook that sends, a pong after o
         try testing.expectEqual(@as(usize, 0), log.pings);
         try testing.expectEqualSlices(u8, "\x88\x02\x03\xea", out.written());
     }
+}
+
+test "Conn: the octets of frames after our own close are counted -- a peer that answers it with pings or data for ever is not read for ever" {
+    const gpa = testing.allocator;
+    const key: [4]u8 = .{ 9, 8, 7, 6 };
+
+    // Each frame here is 7 octets (2 of header, 4 of mask key, 1 of
+    // payload). 21 are allowed: two pings (answered), one text message
+    // (returned), and the ping after them is the error, which stays. With 20
+    // the text message is it already.
+    {
+        var in: std.Io.Writer.Allocating = .init(gpa);
+        defer in.deinit();
+        try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "1", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "2", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .text, .payload = "x", .mask_key = key });
+        var r_in = pipe(&in);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [64]u8 = undefined;
+        var server: Conn = try .init(.server, &r_in, &out.writer, &msg, .{ .max_octets_after_close = 20 });
+        try server.close(1000, "");
+        try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
+        try testing.expectEqual(@as(u64, 21), server.octets_after_close);
+    }
+    {
+        var in: std.Io.Writer.Allocating = .init(gpa);
+        defer in.deinit();
+        try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "1", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "2", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .text, .payload = "x", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "3", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .close, .payload = "", .mask_key = key });
+        var r_in = pipe(&in);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [64]u8 = undefined;
+        var log: HookLog = .{};
+        var server: Conn = try .init(.server, &r_in, &out.writer, &msg, .{ .hooks = log.hooks(), .max_octets_after_close = 21 });
+        try server.close(1000, "");
+        try testing.expectEqualStrings("x", (try server.readMessage()).payload);
+        try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
+        try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
+        // The error stays without another look at what came: the ping that
+        // was too much is counted once.
+        try testing.expectEqual(@as(u64, 28), server.octets_after_close);
+        // The third ping reached no hook and got no pong.
+        try testing.expectEqual(@as(usize, 2), log.pings);
+        try testing.expectEqualSlices(u8, "\x88\x02\x03\xe8" ++ "\x8a\x011" ++ "\x8a\x012", out.written());
+        try testing.expect(server.peer_close == null);
+    }
+
+    // The peer's close is not counted: with the count used up to its last
+    // octet (three empty pongs of 6) it is still the answer.
+    {
+        var in: std.Io.Writer.Allocating = .init(gpa);
+        defer in.deinit();
+        for (0..3) |_| try frame.writeFrame(&in.writer, .{ .opcode = .pong, .payload = "", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .close, .payload = "", .mask_key = key });
+        var r_in = pipe(&in);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [64]u8 = undefined;
+        var server: Conn = try .init(.server, &r_in, &out.writer, &msg, .{ .max_octets_after_close = 18 });
+        try server.close(1000, "");
+        try testing.expectError(error.Closed, server.readMessage());
+        try testing.expectEqual(@as(u64, 18), server.octets_after_close);
+    }
+
+    // A frame that is read straight into the message buffer (it is bigger
+    // than the reader's) counts with its header: 6 and 100 octets.
+    for ([_]struct { most: u64, fits: bool }{ .{ .most = 106, .fits = true }, .{ .most = 105, .fits = false } }) |case| {
+        var wire: std.Io.Writer.Allocating = .init(gpa);
+        defer wire.deinit();
+        const big: [100]u8 = @splat('b');
+        try frame.writeFrame(&wire.writer, .{ .opcode = .binary, .payload = &big, .mask_key = key });
+        try frame.writeFrame(&wire.writer, .{ .opcode = .close, .payload = "", .mask_key = key });
+        var src = pipe(&wire);
+        var small: [32]u8 = undefined;
+        var in: std.Io.Reader = .{ .vtable = &.{ .stream = trickle }, .buffer = &small, .seek = 0, .end = 0 };
+        trickle_src = &src;
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [256]u8 = undefined;
+        var server: Conn = try .init(.server, &in, &out.writer, &msg, .{ .max_octets_after_close = case.most });
+        try server.close(1000, "");
+        if (case.fits) {
+            try testing.expectEqualSlices(u8, &big, (try server.readMessage()).payload);
+            try testing.expectError(error.Closed, server.readMessage());
+        } else {
+            try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
+        }
+        try testing.expectEqual(@as(u64, 106), server.octets_after_close);
+    }
+    // The same frame before our close counts nothing.
+    {
+        var wire: std.Io.Writer.Allocating = .init(gpa);
+        defer wire.deinit();
+        const big: [100]u8 = @splat('b');
+        try frame.writeFrame(&wire.writer, .{ .opcode = .binary, .payload = &big, .mask_key = key });
+        var src = pipe(&wire);
+        var small: [32]u8 = undefined;
+        var in: std.Io.Reader = .{ .vtable = &.{ .stream = trickle }, .buffer = &small, .seek = 0, .end = 0 };
+        trickle_src = &src;
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [256]u8 = undefined;
+        var server: Conn = try .init(.server, &in, &out.writer, &msg, .{ .max_octets_after_close = 0 });
+        try testing.expectEqualSlices(u8, &big, (try server.readMessage()).payload);
+        try testing.expectEqual(@as(u64, 0), server.octets_after_close);
+    }
+
+    // Before our close nothing is counted, and every fragment of a message
+    // counts: with 0, the first frame after the close is the error.
+    {
+        var in: std.Io.Writer.Allocating = .init(gpa);
+        defer in.deinit();
+        for (0..5) |_| try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .text, .payload = "a", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .text, .payload = "b", .mask_key = key, .fin = false });
+        var r_in = pipe(&in);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var msg: [64]u8 = undefined;
+        var server: Conn = try .init(.server, &r_in, &out.writer, &msg, .{ .max_octets_after_close = 0 });
+        try testing.expectEqualStrings("a", (try server.readMessage()).payload);
+        try testing.expectEqual(@as(u64, 0), server.octets_after_close);
+        try server.close(1000, "");
+        try testing.expectError(error.TooManyFramesAfterClose, server.readMessage());
+    }
+
+    // The default is far above what is on its way when a fast stream is
+    // closed: 64 MiB.
+    try testing.expectEqual(@as(u64, 64 << 20), (Options{}).max_octets_after_close);
 }
 
 var trickle_src: *std.Io.Reader = undefined;
