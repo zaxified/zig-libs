@@ -237,10 +237,10 @@ chachapoly	ReleaseSafe	poly1305	1	>=1	c9e4962406cd23b5	ff3ba8f00b851bdf
 # is consumed in Debug, and CONVENTIONS §7.1 narrowed the Debug CI lane to
 # compile-only in 2026-08-15 on the same kind of measurement. See
 # `scripts/checks/ctgrind.sh` § MODES.
-chachapoly	ReleaseFast	aead	1	6	b8fd435de90509c5	835447835c45afe8
-chachapoly	ReleaseFast	xaead	1	6	b8fd435de90509c5	b8e31007e13e23b8
-chachapoly	ReleaseSafe	aead	1	>=1	b8fd435de90509c5	835447835c45afe8
-chachapoly	ReleaseSafe	xaead	1	>=1	b8fd435de90509c5	b8e31007e13e23b8
+chachapoly	ReleaseFast	aead	1	6	eb7254d8c80a2da7	835447835c45afe8
+chachapoly	ReleaseFast	xaead	1	6	eb7254d8c80a2da7	b8e31007e13e23b8
+chachapoly	ReleaseSafe	aead	1	>=1	eb7254d8c80a2da7	835447835c45afe8
+chachapoly	ReleaseSafe	xaead	1	>=1	eb7254d8c80a2da7	b8e31007e13e23b8
 # oscore — added 2026-09-08. SPEC.md § "Threat model / limits" claims the key
 # material is routed ONLY through std's constant-time HMAC/AES-CCM, with no
 # comparison or branch on key bytes in this module's own code; until today that
@@ -1024,8 +1024,8 @@ hpke	ReleaseFast	open	1	1	62d7078be7fd7ba3	59883c70dcd08ee6
 # hpke p521 (2026-10-10): DHKEM(P-521, HKDF-SHA512) decap / authDecap, skR tainted,
 # group through the `p521` module's ecdhInto: 0 in-file (p521's range/identity verdicts
 # are declassified there, see modules/p521/SPEC.md).
-hpke	ReleaseFast	p521_decap	1	0	76537ee7e72ee5fe	f9c48b1e130f8af6
-hpke	ReleaseFast	p521_authdecap	1	0	76537ee7e72ee5fe	f00506c9b354a23b
+hpke	ReleaseFast	p521_decap	1	0	68fcf18c8d010e76	f9c48b1e130f8af6
+hpke	ReleaseFast	p521_authdecap	1	0	68fcf18c8d010e76	f00506c9b354a23b
 # hpke x448 (2026-11-21) — DHKEM(X448, HKDF-SHA512) on ed448's x448, skR (and skS) tainted.
 # Itemized with --stacks (2026-11-21), per X448 DH two contexts: (1) ed448 field.zig `Fe.invert`'s
 # `isZero` test on z_2 in x448.zig's final inversion (the point-at-infinity case of a small-order
@@ -1036,8 +1036,8 @@ hpke	ReleaseFast	p521_authdecap	1	0	76537ee7e72ee5fe	f00506c9b354a23b
 # a third, unattributed context (ctgrind_harness.zig:210, full CI 44922862032) until the harness
 # declassified the returned error code (2026-11-21); authdecap: 4 in-file = both contexts for each of its two DHs. Witness
 # 2 each: the hex print of the shared secret. No branch on a scalar bit.
-hpke	ReleaseFast	x448_decap	1	2	76537ee7e72ee5fe	c94ae9fab2a935ca
-hpke	ReleaseFast	x448_authdecap	1	4	76537ee7e72ee5fe	da63850068c269fd
+hpke	ReleaseFast	x448_decap	1	2	68fcf18c8d010e76	c94ae9fab2a935ca
+hpke	ReleaseFast	x448_authdecap	1	4	68fcf18c8d010e76	da63850068c269fd
 # hpke pq KEMs and the one-stage schedule (2026-10-31). Tainted: the serialized seed, std
 # ML-KEM's expanded private state (`sk.sk`, `sk.z`) and, for the hybrids, the curve scalar.
 # In-file contexts are all std's or a sibling module's, none in pq.zig/kdf.zig/schedule.zig:
@@ -1049,12 +1049,12 @@ hpke	ReleaseFast	x448_authdecap	1	4	76537ee7e72ee5fe	da63850068c269fd
 #   mlkem1024_p384 1: that verdict (the P-384 half is the p384 module: declassified, 0).
 #   onestage 0: SHAKE256 labeledDerive over the tainted shared secret, 4 witness contexts.
 # 2026-11-01 — hpke on the `mlkem` module (0b84d2aa): std ml_kem.zig `ctneq` FO verdict gone (mlkem's verdict is declassified in-module) -> mlkem768/1024/xwing/mlkem1024_p384 0, mlkem768_p256 1 (p256 mulCtWindowed). Re-pinned from full CI 41323098008.
-hpke	ReleaseFast	mlkem768_decap	1	0	18e634330c74dbaf	48572d2832a0c066
-hpke	ReleaseFast	mlkem1024_decap	1	0	18e634330c74dbaf	7987e730d9990e8a
-hpke	ReleaseFast	xwing_decap	1	0	18e634330c74dbaf	a1bdb379c24261c4
-hpke	ReleaseFast	mlkem768_p256_decap	1	1	18e634330c74dbaf	8138f7d1f156cb12
-hpke	ReleaseFast	mlkem1024_p384_decap	1	0	18e634330c74dbaf	7ed0df34eb9be0f8
-hpke	ReleaseFast	onestage	1	0	70f537b3f5833db1	98f6996d0d949c61
+hpke	ReleaseFast	mlkem768_decap	1	0	34ad1d6008839a8d	48572d2832a0c066
+hpke	ReleaseFast	mlkem1024_decap	1	0	34ad1d6008839a8d	7987e730d9990e8a
+hpke	ReleaseFast	xwing_decap	1	0	34ad1d6008839a8d	a1bdb379c24261c4
+hpke	ReleaseFast	mlkem768_p256_decap	1	1	34ad1d6008839a8d	8138f7d1f156cb12
+hpke	ReleaseFast	mlkem1024_p384_decap	1	0	34ad1d6008839a8d	7ed0df34eb9be0f8
+hpke	ReleaseFast	onestage	1	0	732cc3334c887117	98f6996d0d949c61
 # 2026-12-06 — signal split into xeddsa / x3dh / doubleratchet: same counts, same contexts (calculateKeyPair select; std X25519 ladder + chachapoly tag verdict); only paths changed -> digests re-pinned.
 xeddsa	ReleaseFast	sign	1	1	b9d35fa80c654829	b2a0053066d93a75
 # 2026-12-06 — doubleratchet generic over Suite (default suite byte-identical): same counts, same contexts (std X25519 ladder + chachapoly tag verdict) -> digest re-pinned. CBC-HMAC / chains paths have no ctgrind target yet.
@@ -2376,18 +2376,18 @@ tls13	ReleaseFast	sign_rsa	1	2	c0c151752e79a863	15b034e3d63aca72
 # KeyGen (kem.zig: it is published in ek), so SampleNTT's rejection loop
 # over it is not counted. fromBytesN (2026-11-12): SecretKey.fromBytes with the s vector and z
 # tainted (ek and H(ek) are public); in-file 0 pins fromNttBytes' range check as branch-free.
-mlkem	ReleaseFast	keygen512	1	0	ba16ddb4621238dc	c8287b52d3e5f778
-mlkem	ReleaseFast	keygen768	1	0	ba16ddb4621238dc	eb016d7e8c3cc899
-mlkem	ReleaseFast	keygen1024	1	0	ba16ddb4621238dc	7aff6ff648180dbf
-mlkem	ReleaseFast	encaps512	1	0	ba16ddb4621238dc	aaf60090db82bd9b
-mlkem	ReleaseFast	encaps768	1	0	ba16ddb4621238dc	da25956af0f64e4b
-mlkem	ReleaseFast	encaps1024	1	0	ba16ddb4621238dc	4f3a04ae41de05ac
-mlkem	ReleaseFast	decaps512	1	0	ba16ddb4621238dc	1cc002f740d266a9
-mlkem	ReleaseFast	decaps768	1	0	ba16ddb4621238dc	69dbd1230a031721
-mlkem	ReleaseFast	decaps1024	1	0	ba16ddb4621238dc	38f8642262218d87
-mlkem	ReleaseFast	fromBytes512	1	0	ba16ddb4621238dc	a8d5466e804a363d
-mlkem	ReleaseFast	fromBytes768	1	0	ba16ddb4621238dc	8cbe1dfd1b2d618c
-mlkem	ReleaseFast	fromBytes1024	1	0	ba16ddb4621238dc	856d03c6374f92c1
+mlkem	ReleaseFast	keygen512	1	0	6e59bcf44f4d431f	c8287b52d3e5f778
+mlkem	ReleaseFast	keygen768	1	0	6e59bcf44f4d431f	eb016d7e8c3cc899
+mlkem	ReleaseFast	keygen1024	1	0	6e59bcf44f4d431f	7aff6ff648180dbf
+mlkem	ReleaseFast	encaps512	1	0	6e59bcf44f4d431f	aaf60090db82bd9b
+mlkem	ReleaseFast	encaps768	1	0	6e59bcf44f4d431f	da25956af0f64e4b
+mlkem	ReleaseFast	encaps1024	1	0	6e59bcf44f4d431f	4f3a04ae41de05ac
+mlkem	ReleaseFast	decaps512	1	0	6e59bcf44f4d431f	1cc002f740d266a9
+mlkem	ReleaseFast	decaps768	1	0	6e59bcf44f4d431f	69dbd1230a031721
+mlkem	ReleaseFast	decaps1024	1	0	6e59bcf44f4d431f	38f8642262218d87
+mlkem	ReleaseFast	fromBytes512	1	0	6e59bcf44f4d431f	a8d5466e804a363d
+mlkem	ReleaseFast	fromBytes768	1	0	6e59bcf44f4d431f	8cbe1dfd1b2d618c
+mlkem	ReleaseFast	fromBytes1024	1	0	6e59bcf44f4d431f	856d03c6374f92c1
 # keycodec (2026-11-06) — the key codec under every PEM/PKCS#8/SEC1 reader of jwt, tlsserver,
 # acme, rsa and ssh. Seven OpenSSL keys (EC P-256 SEC1, P-384 PKCS#8, P-521 SEC1, Ed25519,
 # X25519, ML-DSA-44 both, ML-KEM-512 seed); RSA left to `rsa` (its secret is the whole PKCS#1).
@@ -2738,7 +2738,7 @@ voprf	ReleaseFast	p521-server	1	26	b3a594972255ef05	5a0178ab968c5fe9	cpu=x86_64
 ct25519	ReleaseFast	x25519	1	1	801502c2b929fad7	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
-hpke	ReleaseFast	xwing_decap	1	1	18e634330c74dbaf	a1bdb379c24261c4	cpu=x86_64
+hpke	ReleaseFast	xwing_decap	1	1	34ad1d6008839a8d	a1bdb379c24261c4	cpu=x86_64
 tlsclient	ReleaseFast	kex	1	5	f8e9fafa5d482108	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
 tlsclient	ReleaseFast	cv	1	23	564f4fa98d6c29e1	a92e71f50313cf2b	cpu=x86_64
 # tlsclient quic (2026-12-23): 5 against native 4. The fifth is std's X25519 `ladder` (curve25519.zig:77), which ct25519

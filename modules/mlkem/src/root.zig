@@ -54,6 +54,7 @@ test {
 }
 
 const testing = std.testing;
+const withEachEngine = @import("poly.zig").withEachEngine;
 
 fn diffStd(comptime Ours: type, comptime Std: type, iterations: usize) !void {
     var prng = std.Random.DefaultPrng.init(0x6d6c6b656d);
@@ -90,9 +91,9 @@ fn diffStd(comptime Ours: type, comptime Std: type, iterations: usize) !void {
 
 test "byte-identical to std ml_kem.nist on random seeds (all three sets)" {
     const nist = std.crypto.kem.ml_kem;
-    try diffStd(MLKem512, nist.MLKem512, 50);
-    try diffStd(MLKem768, nist.MLKem768, 50);
-    try diffStd(MLKem1024, nist.MLKem1024, 50);
+    try withEachEngine(diffStd, .{ MLKem512, nist.MLKem512, 50 });
+    try withEachEngine(diffStd, .{ MLKem768, nist.MLKem768, 50 });
+    try withEachEngine(diffStd, .{ MLKem1024, nist.MLKem1024, 50 });
 }
 
 test "SecretKey.fromBytes rejects a dk whose H(ek) does not match" {

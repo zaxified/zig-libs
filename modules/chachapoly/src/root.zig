@@ -190,7 +190,8 @@ const delegate_max_bytes = 64;
 
 const builtin = @import("builtin");
 
-/// Which engine a call used: std's (short input) or this module's wide one.
+/// Which engine a call used: std's (short stream input; everything on a target
+/// without vector registers) or one of this module's own.
 pub const Path = enum { std_delegated, wide, short };
 
 const Witness = if (builtin.is_test) Path else void;
@@ -226,9 +227,24 @@ inline fn note(w: *Witness, p: Path) void {
 const ForceWide = if (builtin.is_test) bool else void;
 pub var force_wide: ForceWide = if (builtin.is_test) false else {};
 
-/// The effective delegation threshold: `n`, or 0 while a test is forcing this
-/// module's own engine.
+/// The target has vector registers. Without them (MIPS, plain RISC-V or ARM,
+/// wasm without simd128) LLVM expands this module's 8-block group into scalar
+/// code, unrolled: about 270 KB on MIPS32. Every call is std's there.
+pub const vectors = std.simd.suggestVectorLength(u32) != null;
+
+/// Test-only: take the route of a target without vector registers.
+pub var force_std: ForceWide = if (builtin.is_test) false else {};
+
+/// Comptime-known outside a test build, so the engines not taken are not built.
+inline fn stdOnly() bool {
+    if (builtin.is_test) return (force_std or !vectors) and !force_wide;
+    return !vectors;
+}
+
+/// The effective delegation threshold for the stream cipher: `n`; every length
+/// without vector registers; 0 while a test is forcing this module's own engine.
 inline fn delegateLimit(comptime n: usize) usize {
+    if (stdOnly()) return math.maxInt(usize);
     if (builtin.is_test) return if (force_wide) 0 else n;
     return n;
 }
@@ -702,7 +718,7 @@ fn ChaChaStream(comptime rounds: comptime_int, comptime layout: Layout) type {
             //
             // Branch on the message LENGTH, which is public (it is on the wire
             // before a byte is decrypted). Never on key or plaintext.
-            if (in.len <= delegateLimit(delegate_max_bytes)) {
+            if (stdOnly() or in.len <= delegateLimit(delegate_max_bytes)) {
                 note(&chacha_path, .std_delegated);
                 return Std.xor(out, in, counter, key.*, nonce);
             }
@@ -777,7 +793,7 @@ fn ChaChaStream(comptime rounds: comptime_int, comptime layout: Layout) type {
             // See `counterWouldWrap`: in every build, not just the safe ones.
             if (wouldWrap(out.len, counter)) @panic(counter_wrap_message);
             // Short whole call -> std; see the matching note in `xor`.
-            if (out.len <= delegateLimit(delegate_max_bytes)) {
+            if (stdOnly() or out.len <= delegateLimit(delegate_max_bytes)) {
                 note(&chacha_path, .std_delegated);
                 return Std.stream(out, counter, key.*, nonce);
             }
@@ -993,7 +1009,9 @@ noinline fn burnStack(comptime bytes: usize) void {
 /// `short`: the call took std's short path (the public length test the body
 /// makes). `stackprobe_test.zig` goes red when either path outgrows its size.
 inline fn burnFor(short: bool) void {
-    if (short) burnStack(short_path_burn) else burnStack(wide_path_burn);
+    // A target without vector registers: one size, the larger. Its std frames
+    // were measured on MIPS32 only.
+    if (short and !stdOnly()) burnStack(short_path_burn) else burnStack(wide_path_burn);
 }
 
 /// `burnFor` for `ChaCha20Poly1305`'s own entry points: the short engine's
@@ -1085,6 +1103,7 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
         /// The engine `encryptBody`/`decryptBody` take for these lengths, for the
         /// burn size (the body's test).
         inline fn burnKind(in: []const u8, ad: []const u8) AeadBurn {
+            if (stdOnly()) return .wide; // std's frames are deeper than the short engine's
             return if (in.len + ad.len <= delegateLimit(aead_short_max)) .short else .wide;
         }
 
@@ -1135,6 +1154,13 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
         /// `encrypt`'s body, one frame down so `burnFor` reaches what it left.
         noinline fn encryptBody(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) void {
             checkSameLen(c.len, m.len);
+
+            if (stdOnly()) {
+                note(&aead_path, .std_delegated);
+                // std asserts this; see `counterWouldWrap` for why it panics here.
+                if (counterWouldWrap(m.len, 1)) @panic(counter_wrap_message);
+                return Std.encrypt(c, tag, m, ad, npub, k.*);
+            }
 
             // Short total -> the short engine. See `aead_short_max`.
             // The branch is on the two LENGTHS, both of which are public: a
@@ -1214,6 +1240,14 @@ fn ChaChaPoly(comptime rounds: comptime_int) type {
 
         noinline fn decryptBody(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: *const [key_length]u8) AuthenticationError!void {
             checkSameLen(c.len, m.len);
+
+            if (stdOnly()) {
+                note(&aead_path, .std_delegated);
+                if (refuseTooLong(m, c.len)) return error.AuthenticationFailed;
+                // std leaves `m` undefined on failure; the contract here is zeros.
+                errdefer std.crypto.secureZero(u8, m);
+                return Std.decrypt(m, c, tag, ad, npub, k.*);
+            }
 
             // Same public-length branch as `encrypt`; see `aead_short_max`.
             if (c.len + ad.len <= delegateLimit(aead_short_max)) {
@@ -1610,6 +1644,11 @@ test "RFC 8439 §2.8.2 AEAD encrypt + tag" {
 
 // ── tests: differential vs std (the oracle), across block-boundary edges ──────
 
+/// The engine a shipped build takes where one with vectors takes `p`.
+fn shipped(p: Path) Path {
+    return if (vectors) p else .std_delegated;
+}
+
 const edge_lens = [_]usize{ 0, 1, 15, 16, 17, 31, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1000, 4096 };
 
 test "differential ChaCha20 stream vs std across edge lengths" {
@@ -1935,12 +1974,12 @@ test "delegation thresholds route each length to the engine it was measured for"
         .{ .len = grp + delegate_max_bytes + 1, .want = .wide, .why = "tail one past it" },
     }) |c| {
         ChaCha20.xor(out[0..c.len], buf[0..c.len], 1, key, nonce);
-        testing.expectEqual(c.want, chacha_path) catch |e| {
+        testing.expectEqual(shipped(c.want), chacha_path) catch |e| {
             std.debug.print("xor routed {d} B ({s}) to {s}\n", .{ c.len, c.why, @tagName(chacha_path) });
             return e;
         };
         ChaCha20.stream(out[0..c.len], 1, key, nonce);
-        testing.expectEqual(c.want, chacha_path) catch |e| {
+        testing.expectEqual(shipped(c.want), chacha_path) catch |e| {
             std.debug.print("stream routed {d} B ({s}) to {s}\n", .{ c.len, c.why, @tagName(chacha_path) });
             return e;
         };
@@ -1969,14 +2008,14 @@ test "delegation thresholds route each length to the engine it was measured for"
         .{ .m = 0, .ad = aead_short_max + 1, .want = .wide, .why = "ad only, one past" },
     }) |c| {
         ChaCha20Poly1305.encrypt(out[0..c.m], &tag, buf[0..c.m], buf[0..c.ad], nonce, key);
-        testing.expectEqual(c.want, aead_path) catch |e| {
+        testing.expectEqual(shipped(c.want), aead_path) catch |e| {
             std.debug.print("seal routed m={d} ad={d} ({s}) to {s}\n", .{ c.m, c.ad, c.why, @tagName(aead_path) });
             return e;
         };
         // Same case through `open`, which carries its own copy of the
         // comparison and is the side that sees attacker-chosen input.
         try ChaCha20Poly1305.decrypt(dec[0..c.m], out[0..c.m], tag, buf[0..c.ad], nonce, key);
-        testing.expectEqual(c.want, aead_path) catch |e| {
+        testing.expectEqual(shipped(c.want), aead_path) catch |e| {
             std.debug.print("open routed c={d} ad={d} ({s}) to {s}\n", .{ c.m, c.ad, c.why, @tagName(aead_path) });
             return e;
         };
@@ -2006,12 +2045,12 @@ test "delegation thresholds route each length to the engine it was measured for"
         .{ .len = 512 + 65, .want = .wide, .why = "512 B group + 65 B tail" },
     }) |c| {
         ChaCha20.xor(out[0..c.len], buf[0..c.len], 1, key, nonce);
-        testing.expectEqual(c.want, chacha_path) catch |e| {
+        testing.expectEqual(shipped(c.want), chacha_path) catch |e| {
             std.debug.print("xor routed {d} B ({s}) to {s}\n", .{ c.len, c.why, @tagName(chacha_path) });
             return e;
         };
         ChaCha20.stream(out[0..c.len], 1, key, nonce);
-        testing.expectEqual(c.want, chacha_path) catch |e| {
+        testing.expectEqual(shipped(c.want), chacha_path) catch |e| {
             std.debug.print("stream routed {d} B ({s}) to {s}\n", .{ c.len, c.why, @tagName(chacha_path) });
             return e;
         };
@@ -2025,16 +2064,71 @@ test "delegation thresholds route each length to the engine it was measured for"
         .{ .m = 0, .ad = 193, .want = .wide, .why = "AD alone crosses 192" },
     }) |c| {
         ChaCha20Poly1305.encrypt(out[0..c.m], &tag, buf[0..c.m], buf[0..c.ad], nonce, key);
-        testing.expectEqual(c.want, aead_path) catch |e| {
+        testing.expectEqual(shipped(c.want), aead_path) catch |e| {
             std.debug.print("seal routed m={d} ad={d} ({s}) to {s}\n", .{ c.m, c.ad, c.why, @tagName(aead_path) });
             return e;
         };
         try ChaCha20Poly1305.decrypt(dec[0..c.m], out[0..c.m], tag, buf[0..c.ad], nonce, key);
-        testing.expectEqual(c.want, aead_path) catch |e| {
+        testing.expectEqual(shipped(c.want), aead_path) catch |e| {
             std.debug.print("open routed c={d} ad={d} ({s}) to {s}\n", .{ c.m, c.ad, c.why, @tagName(aead_path) });
             return e;
         };
         try testing.expectEqualSlices(u8, buf[0..c.m], dec[0..c.m]);
+    }
+}
+
+test "the route of a target without vector registers: std's engines, this module's contracts" {
+    defer {
+        force_std = false;
+        force_wide = false;
+        test_hooks.force_refuse = false;
+    }
+    const key: [32]u8 = @splat(0x6b);
+    const nonce: [12]u8 = @splat(0x17);
+    var in: [2 * 64 * wide]u8 = undefined;
+    for (&in, 0..) |*b, i| b.* = @truncate(i *% 167);
+    var want: [in.len]u8 = undefined;
+    var got: [in.len]u8 = undefined;
+    for (edge_lens) |len| {
+        if (len > in.len) continue;
+        for ([_]usize{ 0, 13, 200 }) |ad_len| {
+            // Oracle: this module's wide engine, not std (the route IS std).
+            var want_tag: [16]u8 = undefined;
+            var tag: [16]u8 = undefined;
+            force_wide = true;
+            ChaCha20Poly1305.encrypt(want[0..len], &want_tag, in[0..len], in[0..ad_len], nonce, key);
+            force_wide = false;
+            force_std = true;
+            ChaCha20Poly1305.encrypt(got[0..len], &tag, in[0..len], in[0..ad_len], nonce, key);
+            try testing.expectEqual(Path.std_delegated, aead_path);
+            try testing.expectEqualSlices(u8, want[0..len], got[0..len]);
+            try testing.expectEqualSlices(u8, &want_tag, &tag);
+
+            // In place, good and forged; then the length refusal before the MAC.
+            try ChaCha20Poly1305.decrypt(got[0..len], got[0..len], tag, in[0..ad_len], nonce, key);
+            try testing.expectEqual(Path.std_delegated, aead_path);
+            try testing.expectEqualSlices(u8, in[0..len], got[0..len]);
+            var forged = tag;
+            forged[len % 16] ^= 1;
+            try testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(got[0..len], want[0..len], forged, in[0..ad_len], nonce, key));
+            try testing.expect(mem.allEqual(u8, got[0..len], 0));
+            @memset(got[0..len], 0xaa);
+            test_hooks.force_refuse = true;
+            try testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(got[0..len], want[0..len], tag, in[0..ad_len], nonce, key));
+            test_hooks.force_refuse = false;
+            try testing.expect(mem.allEqual(u8, got[0..len], 0));
+        }
+        // The stream cipher, both forms.
+        force_wide = true;
+        ChaCha20.xor(want[0..len], in[0..len], 7, key, nonce);
+        force_wide = false;
+        force_std = true;
+        ChaCha20.xor(got[0..len], in[0..len], 7, key, nonce);
+        try testing.expectEqual(Path.std_delegated, chacha_path);
+        try testing.expectEqualSlices(u8, want[0..len], got[0..len]);
+        ChaCha20.stream(got[0..len], 7, key, nonce);
+        try testing.expectEqual(Path.std_delegated, chacha_path);
+        for (got[0..len], in[0..len], want[0..len]) |k, p, c| try testing.expectEqual(c, k ^ p);
     }
 }
 
@@ -2564,7 +2658,7 @@ test "Wycheproof chacha20_poly1305_test.json: valid vectors seal and open, inval
     // Pinned so a regenerated table that silently lost a class shows here.
     try testing.expectEqual(@as(usize, 256), counts[1]);
     try testing.expectEqual(@as(usize, 60), counts[0]);
-    try testing.expectEqual(@as(usize, 18), shipped_wide);
+    try testing.expectEqual(@as(usize, if (vectors) 18 else 0), shipped_wide);
 }
 
 test "Wycheproof chacha20_poly1305_test.json: the RFC 8439 MAC input tags right at every lane width" {
@@ -2659,9 +2753,13 @@ test "every stream variant: xor and stream byte-exact vs std, both engines, edge
             [_]u32{ 0, 1, 7, math.maxInt(u32) - 80 };
         for (counters) |ctr| {
             for (variant_lens) |len| {
-                for ([_]bool{ false, true }) |fw| {
+                for ([_]bool{ false, true, false }, 0..) |fw, route| {
                     force_wide = fw;
-                    defer force_wide = false;
+                    force_std = route == 2;
+                    defer {
+                        force_wide = false;
+                        force_std = false;
+                    }
                     var ours: [4103]u8 = undefined;
                     var theirs: [4103]u8 = undefined;
                     Ours.xor(ours[0..len], msg[0..len], ctr, key, nonce);
@@ -2693,9 +2791,13 @@ test "every AEAD variant: seal/open/tamper byte-exact vs std, both engines" {
         rand.bytes(&nonce);
         for ([_]usize{ 0, 13, 300 }) |ad_len| {
             for (variant_lens) |len| {
-                for ([_]bool{ false, true }) |fw| {
+                for ([_]bool{ false, true, false }, 0..) |fw, route| {
                     force_wide = fw;
-                    defer force_wide = false;
+                    force_std = route == 2;
+                    defer {
+                        force_wide = false;
+                        force_std = false;
+                    }
                     var c: [4103]u8 = undefined;
                     var c_std: [4103]u8 = undefined;
                     var tag: [16]u8 = undefined;
@@ -2773,9 +2875,13 @@ test "libsodium goldens: original 64-bit-nonce ChaCha20, XChaCha20 stream, XChaC
         counts[@backingInt(row.kind)] += 1;
         var want: [32]u8 = undefined;
         _ = try std.fmt.hexToBytes(&want, row.sha256);
-        for ([_]bool{ false, true }) |fw| {
+        for ([_]bool{ false, true, false }, 0..) |fw, route| {
             force_wide = fw;
-            defer force_wide = false;
+            force_std = route == 2;
+            defer {
+                force_wide = false;
+                force_std = false;
+            }
             const out = switch (row.kind) {
                 .nonce64 => blk: {
                     sodium.fillSlice(msg[0..row.len], 1);
@@ -2827,9 +2933,13 @@ test "Wycheproof xchacha20_poly1305_test.json: valid vectors seal and open, inva
         var out_buf: [1024]u8 = undefined;
         const out = out_buf[0..msg.len];
 
-        for ([_]bool{ false, true }) |fw| {
+        for ([_]bool{ false, true, false }, 0..) |fw, route| {
             force_wide = fw;
-            defer force_wide = false;
+            force_std = route == 2;
+            defer {
+                force_wide = false;
+                force_std = false;
+            }
             if (v.valid) {
                 var t: [16]u8 = undefined;
                 XChaCha20Poly1305.encrypt(out, &t, msg, ad, iv, key);

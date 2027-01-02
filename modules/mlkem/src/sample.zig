@@ -20,7 +20,11 @@ const xof_first_blocks = 3;
 /// SampleNTT(ρ ‖ i ‖ j) (= Âᵀ[i][j]). The k² entries are expanded four at a
 /// time with the 4-way Keccak; the last batch (k = 3: 9 = 4 + 4 + 1) runs
 /// through the same x4 path with dummy lanes (a copy of lane 0, ignored).
+///
+/// Without vector registers four states at once gain nothing and the dummy
+/// lanes cost their share: one entry at a time, over std's Keccak.
 pub fn matrix(comptime k: usize, m: *[k][k]Poly, rho: *const [32]u8, transposed: bool) void {
+    if (poly.scalarOnly()) return matrixScalar(k, m, rho, transposed);
     const n = k * k;
     var base: usize = 0;
     while (base < n) : (base += 4) {
@@ -124,7 +128,16 @@ const NoiseJob = struct { p: *Poly, nonce: u8, eta: u2 };
 
 /// Run `jobs` four at a time through the 4-way SHAKE256. A batch squeezes
 /// two blocks when any of its jobs has η = 3 (192 bytes), else one (128).
+/// One at a time without vector registers (see `matrix`).
 fn noiseBatched(jobs: []const NoiseJob, s: *const [32]u8) void {
+    if (poly.scalarOnly()) {
+        for (jobs) |job| switch (job.eta) {
+            2 => noisePoly(2, job.p, s, job.nonce),
+            3 => noisePoly(3, job.p, s, job.nonce),
+            else => unreachable,
+        };
+        return;
+    }
     var i: usize = 0;
     while (i < jobs.len) : (i += 4) {
         const lanes = @min(4, jobs.len - i);

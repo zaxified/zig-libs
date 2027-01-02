@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const poly = @import("poly.zig");
 
 const testing = std.testing;
 const sha3 = std.crypto.hash.sha3;
@@ -203,15 +204,15 @@ fn runLine(kind: []const u8, pname: []const u8, it: *std.mem.TokenIterator(u8, .
 }
 
 test "CCTV: modulus check (all 2592 bad encapsulation keys)" {
-    try runFile(@embedFile("testdata/cctv.txt"));
+    try poly.withEachEngine(runFile, .{@embedFile("testdata/cctv.txt")});
 }
 
 test "NIST ACVP-Server: keyGen, encaps, decaps, ek/dk checks" {
-    try runFile(@embedFile("testdata/acvp.txt"));
+    try poly.withEachEngine(runFile, .{@embedFile("testdata/acvp.txt")});
 }
 
 test "Wycheproof: seeds, rejection-heavy matrices, malleable ciphertexts, key checks" {
-    try runFile(@embedFile("testdata/wycheproof.txt"));
+    try poly.withEachEngine(runFile, .{@embedFile("testdata/wycheproof.txt")});
 }
 
 // ---- accumulated stream (CCTV protocol) ------------------------------------
