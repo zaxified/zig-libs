@@ -14367,4 +14367,16 @@ test "integer bounds: what stays with an f64, the upper end of a u128 and a limi
     var r = try parseInto(I, testing.allocator, body);
     defer r.deinit();
     try expectError(&r.invalid, "n", "less_than_equal");
+    // And so does the derived schema by itself, for each type whose limit an f64 rounds up.
+    var misses: usize = 0;
+    inline for (.{ i64, u64, u54 }) |T| {
+        const limit = comptime digitsOf(std.math.maxInt(T));
+        const c: EdgeCase = .{ .text = limit ++ ".0", .code = "less_than_equal", .param = limit };
+        misses += try edgeJson(T, "validateJson", c, "{\"n\":" ++ limit ++ ".0}", comptime rulesFor(struct { n: T }), "n");
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+    // A u128 inside its type, spelled as a float from 2^127 up.
+    var wide = try parseInto(U, testing.allocator, "{\"n\":2e38}");
+    defer wide.deinit();
+    try testing.expectEqualStrings("invalid", wide.invalid.errors[0].code);
 }

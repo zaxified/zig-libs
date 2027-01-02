@@ -261,15 +261,16 @@ allocation, never a panic.
   required (matches std.json's decoder, which errors on other missing
   fields); `?U` → `allow_null`; integers get `min`/`max` from the type, and
   `min_int`/`max_int` where an f64 would round the limit (a value past the
-  type is a pathed bound error naming the exact limit; only past the upper end
-  of a `u128` can it be a root-level `invalid`, never a crash); enums → `one_of` of the tag names; nested structs/slices recurse.
+  type is a pathed bound error naming the exact limit; only a `u128` or wider
+  has values that end as a root-level `invalid`: an integer just past the type, or a float-spelled one
+  from 2^127 up; never a crash); enums → `one_of` of the tag names; nested structs/slices recurse.
   Unknown fields are ignored on decode.
 - **Query strings** are percent-decoded (`+` = space; invalid escapes pass
   through literally), first duplicate key wins (Go `net/url` semantics), and
   values are coerced per the rule kind before the shared checks run. Path
   params arrive raw (the router matches byte-for-byte, its documented
   policy). `array`/`object` kinds are not representable in a query string.
-- **Bounds**: an integer value is compared with its bound exactly. `min`/`max`
+- **Bounds**: an integer value within `i128` is compared with its bound exactly. `min`/`max`
   are f64 and so name an integer exactly only up to 2^53; write a larger one
   as `min_int`/`max_int` (`?i128`). With both set, both hold, and the tighter
   is the one reported and exported.
