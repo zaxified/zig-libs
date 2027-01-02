@@ -14,6 +14,8 @@
 //!   - A second copy of the program, running all the time, is not disturbed.
 //!   - `minisign -V` accepts the manifest `publish` signed; a manifest signed
 //!     by `minisign -S` is accepted here.
+//!   - The same in both directions for the second signature (SLH-DSA), with the
+//!     program of minisign 2.x; what `publishBoth` wrote passes both programs.
 //!
 //! ## Usage
 //!
@@ -21,7 +23,9 @@
 //!
 //! ## What it needs
 //!
-//!   - `minisign` (ISC) for the last check; a black box, not distributed.
+//!   - `minisign` (ISC) for the signatures; a black box, not distributed.
+//!   - minisign 2.x for the second one: the path in `MINISIGN2`, or `minisign2`
+//!     in the search path. Not there: that step is skipped and says so.
 //!
 //! The versions are one program: this file, copied, with its version written
 //! behind its end.
@@ -38,7 +42,7 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len > 1 and std.mem.eql(u8, args[1], "run")) return program(init.io, init.gpa, a, args[2..]);
-    return drive(init.io, init.gpa, a);
+    return drive(init.io, init.gpa, a, init.environ_map.get("MINISIGN2") orelse "minisign2");
 }
 
 // ---- the program that updates itself --------------------------------------
@@ -164,7 +168,7 @@ const Run = struct {
     }
 };
 
-fn drive(io: Io, gpa: std.mem.Allocator, a: std.mem.Allocator) !u8 {
+fn drive(io: Io, gpa: std.mem.Allocator, a: std.mem.Allocator, minisign2: []const u8) !u8 {
     // beside this program, in the build's cache: not a tmpfs mounted noexec
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const self = try a.dupe(u8, buf[0..try std.process.executablePath(io, &buf)]);
@@ -247,9 +251,52 @@ fn drive(io: Io, gpa: std.mem.Allocator, a: std.mem.Allocator) !u8 {
         check(selfupdate.verify(a, &.{key.publicKey()}, m, s) == error.BadSignature, "another key was accepted", .{});
     } else |_| {}
 
+    try second(gpa, io, a, r, dir, &key, minisign2);
+
     if (failures > 0) return 1;
     step("ok");
     return 0;
+}
+
+fn second(gpa: std.mem.Allocator, io: Io, a: std.mem.Allocator, r: Run, dir: Io.Dir, key: *const minisign.KeyPair, program2: []const u8) !void {
+    const version = std.process.run(a, io, .{ .argv = &.{ program2, "-v" } }) catch |e| {
+        std.debug.print("interop-selfupdate: SKIP the second signature: {s}: {t} (set MINISIGN2)\n", .{ program2, e });
+        return;
+    };
+    check(std.mem.startsWith(u8, version.stdout, "minisign 2."), "not minisign 2.x: {s}", .{version.stdout});
+
+    step("minisign 2 verifies both of ours");
+    try dir.createDirPath(io, "both");
+    var both = try dir.openDir(io, "both", .{});
+    defer both.close(io);
+    const slh = minisign.slh;
+    var ours: slh.KeyPair = undefined;
+    slh.KeyPair.generate(&ours, io);
+    var pub_file: Io.Writer.Allocating = .init(a);
+    try minisign.writePublicKeyFile(&pub_file.writer, "interop", ours.publicKey());
+    try dir.writeFile(io, .{ .sub_path = "ours2.pub", .data = pub_file.written() });
+    try selfupdate.publishBoth(gpa, io, key, &ours, &.{
+        .app = "interop",
+        .version = "1.3.0",
+        .released = Io.Clock.real.now(io).toSeconds(),
+        .files = &.{.{ .target = selfupdate.native_target, .path = r.path("built/1.2.0") }},
+    }, both);
+    const manifest = r.path("both/manifest.json");
+    check(try r.tool(&.{ program2, "-V", "-p", r.path("ours2.pub"), "-m", manifest }), "minisign 2 refuses the second signature", .{});
+    check(try r.tool(&.{ program2, "-V", "-P", r.key_text, "-m", manifest }), "minisign 2 refuses the first signature", .{});
+    check(try r.tool(&.{ "minisign", "-V", "-H", "-P", r.key_text, "-m", manifest }), "minisign refuses the first signature", .{});
+
+    step("and signs one for us");
+    check(try r.tool(&.{ program2, "-G", "-W", "-p", r.path("k2.pub"), "-s", r.path("k2.key") }), "minisign 2 -G", .{});
+    check(try r.tool(&.{ program2, "-S", "-W", "-s", r.path("k2.key"), "-m", manifest }), "minisign 2 -S", .{});
+    const theirs = try slh.parsePublicKeyFile(try dir.readFileAlloc(io, "k2.pub", a, .limited(4096)));
+    const m = try both.readFileAlloc(io, selfupdate.manifest_name, a, .limited(1 << 20));
+    const s1 = try both.readFileAlloc(io, selfupdate.signature_name, a, .limited(1 << 20));
+    const s2 = try both.readFileAlloc(io, selfupdate.signature_pq_name, a, .limited(1 << 20));
+    if (selfupdate.verifyBoth(a, &.{key.publicKey()}, &.{theirs.key}, m, s1, s2)) |x| {
+        check(std.mem.eql(u8, x.version, "1.3.0"), "{s}", .{x.version});
+    } else |e| check(false, "theirs: {t}", .{e});
+    check(selfupdate.verifyBoth(a, &.{key.publicKey()}, &.{ours.publicKey()}, m, s1, s2) == error.BadSignature, "another second key was accepted", .{});
 }
 
 fn publish(gpa: std.mem.Allocator, io: Io, key: *const minisign.KeyPair, source: Io.Dir, r: Run, version: []const u8) !void {

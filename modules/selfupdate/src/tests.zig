@@ -519,11 +519,15 @@ const Web = struct {
     /// What a program's file is answered with instead.
     instead: ?[]const u8 = null,
     missing: []const u8 = "",
+    /// What the missing file is answered with.
+    missing_status: u16 = 404,
+    asked_second: usize = 0,
 
     fn trip(ctx: ?*anyopaque, c: *http.Client, req: http.Client.RoundTripRequest) http.Client.Error!http.Client.Response {
         const w: *Web = @ptrCast(@alignCast(ctx.?));
         const name = std.mem.cutPrefix(u8, req.url.path, "/shop/") orelse return c.synthetic(.{ .status = 404 });
-        if (std.mem.eql(u8, name, w.missing)) return c.synthetic(.{ .status = 404, .body = "not here" });
+        if (std.mem.eql(u8, name, selfupdate.signature_pq_name)) w.asked_second += 1;
+        if (std.mem.eql(u8, name, w.missing)) return c.synthetic(.{ .status = w.missing_status, .body = "not here" });
         if (w.instead) |x| if (std.mem.startsWith(u8, name, "shop-")) return c.synthetic(.{ .body = x });
         const path = w.t.a().print("source/{s}", .{name}) catch return error.OutOfMemory;
         return c.synthetic(.{ .body = w.t.read(path) catch return c.synthetic(.{ .status = 404 }) });
@@ -2359,4 +2363,307 @@ test "a cancel arriving at the rollback does not lose it" {
     // The second rename: the first stores the state, this one brings the file back.
     try cancelArrivesAt(1, canceledRollback, .{&u});
     try testing.expectEqualStrings("version 1.0.0", try t.read("app/shop"));
+}
+
+// ---- the second signature (SLH-DSA, minisign 2.0) ------------------------------
+// Signing takes seconds in a Debug build: two tests sign, the others start from `bothRelease`.
+
+const slh = minisign.slh;
+const vectors = @import("second_vectors.zig");
+const sig1 = "source/" ++ selfupdate.signature_name;
+const sig2 = "source/" ++ selfupdate.signature_pq_name;
+
+fn keyPq() !slh.KeyPair {
+    var raw: minisign.ParsedSecretKey = undefined;
+    try slh.parseSecretKeyFile(&raw, vectors.key_a);
+    var key: slh.KeyPair = undefined;
+    try slh.openSecretKey(testing.allocator, &key, &raw.key, null);
+    return key;
+}
+
+fn publishBoth(t: *Trial, with: std.Io, key_pq: *const slh.KeyPair, version: []const u8) !void {
+    const r = try t.release(version);
+    var dir = try t.tmp.dir.openDir(io, "source", .{});
+    defer dir.close(io);
+    try selfupdate.publishBoth(testing.allocator, with, &t.key, key_pq, &r, dir);
+}
+
+/// Options of a program that requires both signatures.
+fn optionsBoth(t: *Trial, version: []const u8, keys_pq: []const []const u8) selfupdate.Options {
+    var o = t.options(version);
+    o.public_keys_pq = keys_pq;
+    return o;
+}
+
+/// Release 1.1.0 as `publishBoth` left it, made by the first test that asks for it.
+const Shared = struct {
+    var key: minisign.KeyPair = undefined;
+    var files: ?[3][]const u8 = null;
+    /// What the directory got, in order.
+    var order: [8][]const u8 = undefined;
+    var renamed: usize = 0;
+    var vtable: std.Io.VTable = undefined;
+
+    fn rename(ctx: ?*anyopaque, old_dir: std.Io.Dir, old: []const u8, new_dir: std.Io.Dir, new: []const u8) std.Io.Dir.RenameError!void {
+        for ([_][]const u8{ selfupdate.signature_pq_name, selfupdate.signature_name, selfupdate.manifest_name }) |name| {
+            if (std.mem.eql(u8, new, name)) {
+                order[renamed] = name;
+                renamed += 1;
+            }
+        }
+        return io.vtable.dirRename(ctx, old_dir, old, new_dir, new);
+    }
+};
+
+/// A trial whose source is release 1.1.0 with both signatures: by `t.key` and by `vectors.key_a`.
+fn bothRelease(t: *Trial) !void {
+    try t.init();
+    errdefer t.deinit();
+    const names = [_][]const u8{ "source/manifest.json", sig1, sig2 };
+    if (Shared.files) |files| {
+        t.key = Shared.key;
+        t.key_text = try keyText(t.a(), &t.key);
+        for (names, files) |name, text| try t.write(name, text);
+        try t.write("source/shop-1.1.0-x86_64-linux", "version 1.1.0");
+        return;
+    }
+    // the second signature is introduced where a release with one is
+    try t.publish("1.0.5");
+    try testing.expect(!t.exists(sig2));
+    Shared.vtable = io.vtable.*;
+    Shared.vtable.dirRename = Shared.rename;
+    try publishBoth(t, .{ .userdata = io.userdata, .vtable = &Shared.vtable }, &try keyPq(), "1.1.0");
+    Shared.key = t.key;
+    var files: [3][]const u8 = undefined;
+    for (names, &files) |name, *text| text.* = try std.heap.page_allocator.dupe(u8, try t.read(name));
+    Shared.files = files;
+}
+
+test "second signature: a program that requires both takes only a release with both" {
+    var t: Trial = undefined;
+    try bothRelease(&t);
+    defer t.deinit();
+    var u = try t.updaterWith(optionsBoth(&t, "1.0.0", &.{vectors.pub_a}));
+    defer u.deinit();
+    const text = try t.read("source/manifest.json");
+    const first = try t.read(sig1);
+    const second = try t.read(sig2);
+    try testing.expect(second.len < selfupdate.max_signature_pq);
+    {
+        // a program from before the second key reads the same place
+        var old = try t.updater("1.0.0");
+        defer old.deinit();
+        try testing.expectEqualStrings("1.1.0", (try old.check(t.a())).?.version);
+    }
+
+    // signed by the first key alone: what a thief of that key can make
+    try t.tmp.dir.deleteFile(io, sig2);
+    try testing.expectError(error.BadSignature, u.check(t.a()));
+    // each in the other's place
+    try t.write(sig2, first);
+    try testing.expectError(error.BadSignature, u.check(t.a()));
+    try t.write(sig1, second);
+    try t.write(sig2, second);
+    try testing.expectError(error.BadSignature, u.check(t.a()));
+    try t.tmp.dir.deleteFile(io, sig1);
+    try testing.expectError(error.Unreachable, u.check(t.a()));
+    try t.write(sig1, first);
+
+    // too long to be one
+    const long = try t.a().alloc(u8, selfupdate.max_signature_pq + 1);
+    @memset(long, 'a');
+    try t.write(sig2, long);
+    try testing.expectError(error.Unreachable, u.check(t.a()));
+    try t.write(sig2, second);
+
+    // another text signed by the first key only, then one signed by the second key only
+    const other = try std.mem.concat(t.a(), u8, &.{ text, "\n" });
+    try t.write("source/manifest.json", other);
+    try t.write(sig1, try selfupdate.signManifest(t.a(), &t.key, other, "x"));
+    try testing.expectError(error.BadSignature, u.check(t.a()));
+    try t.write("source/manifest.json", vectors.manifest);
+    try t.write(sig1, first);
+    try t.write(sig2, vectors.signature);
+    try testing.expectError(error.BadSignature, u.check(t.a()));
+
+    // all three together again
+    try t.write("source/manifest.json", text);
+    try t.write(sig2, second);
+    const offer = (try u.check(t.a())).?;
+    try testing.expectEqualStrings("1.1.0", offer.version);
+    try u.download(&offer, null);
+    try u.install();
+    try testing.expectEqualStrings("version 1.1.0", try t.read("app/shop"));
+}
+
+test "second signature: the files are written before the manifest, the second one first" {
+    var t: Trial = undefined;
+    try bothRelease(&t);
+    defer t.deinit();
+    try testing.expectEqual(3, Shared.renamed);
+    for ([_][]const u8{ "manifest.json.minisig2", "manifest.json.minisig", "manifest.json" }, Shared.order[0..3]) |want, got|
+        try testing.expectEqualStrings(want, got);
+}
+
+test "second signature: one made by minisign 2.0.1; damage and foreign keys" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var key: minisign.KeyPair = undefined;
+    minisign.KeyPair.generate(&key, io);
+    const text = vectors.manifest;
+    const second = vectors.signature;
+    const first = try selfupdate.signManifest(a, &key, text, "x");
+    const k1 = [_]minisign.RawPublicKey{key.publicKey()};
+    const k2 = [_]minisign.RawPublicKey{try slh.parsePublicKeyBase64(vectors.pub_a)};
+    const other = try slh.parsePublicKeyBase64(vectors.pub_b);
+    try testing.expectEqualStrings("2.0.0", (try selfupdate.verifyBoth(a, &k1, &k2, text, first, second)).version);
+    const bad = error.BadSignature;
+    // no key accepts nothing, and a key of one list does not serve in the other
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &.{}, text, first, second));
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &.{}, &k2, text, first, second));
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k2, &k2, text, second, second));
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &k1, text, first, first));
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &k2, text, second, first));
+    // another key, and another key under the right number
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &.{other}, text, first, second));
+    var posing = other;
+    posing.key_number = k2[0].key_number;
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &.{posing}, text, first, second));
+    // while the key is changed the list has two, in any order
+    _ = try selfupdate.verifyBoth(a, &k1, &.{ other, k2[0] }, text, first, second);
+    _ = try selfupdate.verifyBoth(a, &k1, &.{ k2[0], other }, text, first, second);
+    // the file cut anywhere, a byte of the signature or of the trusted comment changed
+    var i: usize = 0;
+    while (i < second.len - 1) : (i += 1009) try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &k2, text, first, second[0..i]));
+    const sig_line = std.mem.findScalar(u8, second, '\n').? + 1;
+    const trusted = std.mem.find(u8, second, "trusted comment: shop 2.0.0").?;
+    for ([_]usize{ sig_line + 20, sig_line + 5000, trusted + "trusted comment: ".len }) |at| {
+        const changed = try a.dupe(u8, second);
+        changed[at] = if (changed[at] == 'A') 'B' else 'A';
+        try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &k2, text, first, changed));
+    }
+    // the signatures decide before the text is read
+    const junk = "{}";
+    try testing.expectError(bad, selfupdate.verifyBoth(a, &k1, &k2, junk, try selfupdate.signManifest(a, &key, junk, "x"), second));
+}
+
+test "second signature: options, a key of the other kind is refused at once" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_][]const []const u8{ &.{t.key_text}, &.{"RWQ"}, &.{""}, &.{ vectors.pub_a, t.key_text } }) |keys|
+        try testing.expectError(error.BadOptions, t.updaterWith(optionsBoth(&t, "1.0.0", keys)));
+    var o = t.options("1.0.0");
+    o.public_keys = &.{vectors.pub_a};
+    try testing.expectError(error.BadOptions, t.updaterWith(o));
+    // the second list does not stand in for the first
+    o.public_keys = &.{};
+    o.public_keys_pq = &.{vectors.pub_a};
+    try testing.expectError(error.BadOptions, t.updaterWith(o));
+}
+
+test "second signature: the second key is changed over one release that knows both" {
+    var t: Trial = undefined;
+    try bothRelease(&t); // signed by the new key, `a`
+    defer t.deinit();
+    {
+        var u = try t.updaterWith(optionsBoth(&t, "1.0.0", &.{vectors.pub_b}));
+        defer u.deinit();
+        try testing.expectError(error.BadSignature, u.check(t.a()));
+    }
+    var u = try t.updaterWith(optionsBoth(&t, "1.0.1", &.{ vectors.pub_b, vectors.pub_a }));
+    defer u.deinit();
+    try testing.expectEqualStrings("1.1.0", (try u.check(t.a())).?.version);
+}
+
+test "second signature: publish refuses to drop it or to replace a foreign one" {
+    var t: Trial = undefined;
+    try bothRelease(&t);
+    defer t.deinit();
+    const key = try keyPq();
+    const text = try t.read("source/manifest.json");
+    const first = try t.read(sig1);
+    const second = try t.read(sig2);
+
+    try testing.expectError(error.SecondKeyNeeded, t.publish("1.2.0"));
+    var other = key;
+    other.key_number[0] ^= 1;
+    try testing.expectError(error.ForeignManifest, publishBoth(&t, io, &other, "1.2.0"));
+    const own = t.key;
+    minisign.KeyPair.generate(&t.key, io);
+    try testing.expectError(error.ForeignManifest, publishBoth(&t, io, &key, "1.2.0"));
+    t.key = own;
+    try testing.expectError(error.NotNewer, publishBoth(&t, io, &key, "1.1.0"));
+    // none of it touched what programs read
+    try testing.expectEqualStrings(text, try t.read("source/manifest.json"));
+    try testing.expectEqualStrings(first, try t.read(sig1));
+    try testing.expectEqualStrings(second, try t.read(sig2));
+    // the manifest gone, the second signature still says what the place is
+    try t.tmp.dir.deleteFile(io, "source/manifest.json");
+    try testing.expectError(error.SecondKeyNeeded, t.publish("1.2.0"));
+    try t.write("source/manifest.json", text);
+
+    // the next release, over this one
+    try publishBoth(&t, io, &key, "1.2.0");
+    var u = try t.updaterWith(optionsBoth(&t, "1.0.0", &.{vectors.pub_a}));
+    defer u.deinit();
+    try testing.expectEqualStrings("1.2.0", (try u.check(t.a())).?.version);
+}
+
+test "second signature: caught before it arrived, the release is read again after retry_ms" {
+    var t: Trial = undefined;
+    try bothRelease(&t);
+    defer t.deinit();
+    const good = try t.read(sig2);
+    try t.tmp.dir.deleteFile(io, sig2);
+    const Late = struct {
+        t: *Trial,
+        sig: []const u8,
+        fn run(l: *@This()) void {
+            io.sleep(.fromMilliseconds(40), .awake) catch return;
+            l.t.write(sig2, l.sig) catch {};
+        }
+    };
+    var late: Late = .{ .t = &t, .sig = good };
+    var o = optionsBoth(&t, "1.0.0", &.{vectors.pub_a});
+    o.retry_ms = 1000;
+    var u = try t.updaterWith(o);
+    defer u.deinit();
+    const th = try std.Thread.spawn(.{}, Late.run, .{&late});
+    defer th.join();
+    try testing.expectEqualStrings("1.1.0", (try u.check(t.a())).?.version);
+}
+
+test "second signature: over HTTPS" {
+    var t: Trial = undefined;
+    try bothRelease(&t);
+    defer t.deinit();
+    var web: Web = .{ .t = &t };
+    var o = optionsBoth(&t, "1.0.0", &.{vectors.pub_a});
+    o.source = "https://updates.example/shop";
+    o.client.round_tripper = .{ .ctx = &web, .round_trip = Web.trip };
+    var u = try t.updaterWith(o);
+    defer u.deinit();
+    try testing.expectEqualStrings("1.1.0", (try u.check(t.a())).?.version);
+    try testing.expectEqual(1, web.asked_second);
+    // not there: this release is not for us; a server in trouble: ask later
+    web.missing = selfupdate.signature_pq_name;
+    for ([_]u16{ 404, 410, 403, 500, 503 }) |status| {
+        web.missing_status = status;
+        try testing.expectError(if (status == 404 or status == 410) error.BadSignature else error.Unreachable, u.check(t.a()));
+    }
+    // the first signature decides before the second is asked for
+    web = .{ .t = &t };
+    const first = try t.read(sig1);
+    try t.write(sig1, "no signature");
+    try testing.expectError(error.BadSignature, u.check(t.a()));
+    try testing.expectEqual(0, web.asked_second);
+    try t.write(sig1, first);
+    // and a program without a second key never asks
+    o.public_keys_pq = &.{};
+    var old = try t.updaterWith(o);
+    defer old.deinit();
+    _ = (try old.check(t.a())).?;
+    try testing.expectEqual(0, web.asked_second);
 }

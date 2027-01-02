@@ -65,14 +65,30 @@ pub const Error = error{
     BadRelease,
     /// The directory offers this version or a newer one.
     NotNewer,
-    /// What is in the directory is not signed with this key.
+    /// What is in the directory is not signed with this key (for `publishBoth`:
+    /// with these keys; a directory without a second signature yet is fine).
     ForeignManifest,
+    /// The directory has a second signature and `publish` was called, which
+    /// makes none: programs that require both would take no update from then on.
+    SecondKeyNeeded,
 };
 
 /// Copies the files as `<app>-<version>-<target>`, then writes and signs the
 /// manifest, last, so that nobody sees a version whose files are not there.
 /// Files of older versions stay: somebody may be downloading one.
 pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *const Release, to: Io.Dir) !void {
+    return publishWith(gpa, io, key, null, release, to);
+}
+
+/// `publish` with a second, post-quantum signature in `manifest.json.minisig2`,
+/// for programs with `public_keys_pq`; others do not look at it. Signing takes
+/// on the order of a second. Keep the two keys in different places: whoever has
+/// one of them alone cannot sign an update for a program that requires both.
+pub fn publishBoth(gpa: Allocator, io: Io, key: *const minisign.KeyPair, key_pq: *const minisign.slh.KeyPair, release: *const Release, to: Io.Dir) !void {
+    return publishWith(gpa, io, key, key_pq, release, to);
+}
+
+fn publishWith(gpa: Allocator, io: Io, key: *const minisign.KeyPair, key_pq: ?*const minisign.slh.KeyPair, release: *const Release, to: Io.Dir) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -90,7 +106,7 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
         if (!selfupdate.goodName(name)) return error.BadRelease;
         if (f.from.len != 0 and !selfupdate.goodName(try patchName(a, name, @splat('0')))) return error.BadRelease;
     }
-    if (try current(a, io, key, to)) |m| {
+    if (try current(a, io, key, key_pq, to)) |m| {
         if (!std.mem.eql(u8, m.app, release.app)) return error.ForeignManifest;
         const there = parseVersion(m.version) orelse return error.ForeignManifest;
         if (version.order(there) != .gt) return error.NotNewer;
@@ -113,7 +129,10 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
     };
     const text = try a.print("{f}\n", .{std.json.fmt(m, .{ .whitespace = .indent_2 })});
     if (text.len >= selfupdate.max_manifest) return error.BadRelease;
-    const signature = try sign(a, key, text, try a.print("{s} {s}", .{ release.app, release.version }));
+    const comment = try a.print("{s} {s}", .{ release.app, release.version });
+    const signature = try sign(a, key, text, comment);
+    // both made before either is written: a program meets them together
+    if (key_pq) |k| try swapping.writeWhole(io, to, selfupdate.signature_pq_name, try signPq(a, io, k, text, comment));
     try swapping.writeWhole(io, to, selfupdate.signature_name, signature);
     try swapping.writeWhole(io, to, selfupdate.manifest_name, text);
 }
@@ -136,10 +155,29 @@ pub fn sign(a: Allocator, key: *const minisign.KeyPair, text: []const u8, commen
     return out.written();
 }
 
-fn current(a: Allocator, io: Io, key: *const minisign.KeyPair, to: Io.Dir) !?Manifest {
+/// The text of `manifest.json.minisig2`, as the minisign 2.x program writes it.
+pub fn signPq(a: Allocator, io: Io, key: *const minisign.slh.KeyPair, text: []const u8, comment: []const u8) ![]const u8 {
+    var s: minisign.slh.RawSignature = undefined;
+    try minisign.slh.signFile(a, io, &s, key, text, comment);
+    var out: Io.Writer.Allocating = .init(a);
+    try minisign.slh.writeSignatureFile(&out.writer, minisign.slh.default_signature_comment, &s, comment);
+    return out.written();
+}
+
+fn current(a: Allocator, io: Io, key: *const minisign.KeyPair, key_pq: ?*const minisign.slh.KeyPair, to: Io.Dir) !?Manifest {
+    const second: ?[]const u8 = to.readFileAlloc(io, selfupdate.signature_pq_name, a, .limited(selfupdate.max_signature_pq)) catch |e| switch (e) {
+        error.FileNotFound => null,
+        else => return e,
+    };
+    if (second != null and key_pq == null) return error.SecondKeyNeeded;
     const text = to.readFileAlloc(io, selfupdate.manifest_name, a, .limited(selfupdate.max_manifest)) catch |e| return if (e == error.FileNotFound) null else e;
     const signature = to.readFileAlloc(io, selfupdate.signature_name, a, .limited(selfupdate.max_manifest)) catch |e| return if (e == error.FileNotFound) error.ForeignManifest else e;
-    return selfupdate.verify(a, &.{key.publicKey()}, text, signature) catch |e| if (e == error.OutOfMemory) e else error.ForeignManifest;
+    const keys = [_]minisign.RawPublicKey{key.publicKey()};
+    const m = if (second) |s|
+        selfupdate.verifyBoth(a, &keys, &.{key_pq.?.publicKey()}, text, signature, s)
+    else
+        selfupdate.verify(a, &keys, text, signature);
+    return m catch |e| if (e == error.OutOfMemory) e else error.ForeignManifest;
 }
 
 fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8, zstd_level: ?i32) !Manifest.File {

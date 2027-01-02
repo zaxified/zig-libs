@@ -22,6 +22,7 @@ var u: selfupdate.Updater = try .init(gpa, io, .{
     .version = "1.4.0",                           // of this build
     .source = "//server/apps/billing",            // or https://updates.example/billing
     .public_keys = &.{"RWQf6LRCGA9i53ml…"},       // the second line of minisign.pub
+    .public_keys_pq = &.{"U0zu9nLhN9Uqa6HU…"},    // of minisign2.pub: both signatures are required
 }, state_dir);                                    // the user's own directory
 defer u.deinit();
 if (try u.begin() == .restart) return u.restart(args); // on Windows it returns: end the process
@@ -64,8 +65,24 @@ try selfupdate.publish(gpa, io, &key_pair, &.{
 
 It copies the files, writes `manifest.json` and `manifest.json.minisig`, and refuses a version that is
 not newer than the published one. The result is plain files for any web server. The key is a minisign
-key (`minisign -G`); keep it away from the place the files are in: **whoever has the key can run
+key (`minisign -G`; with minisign 2.x `minisign -G -E`); keep it away from the place the files are in: **whoever has the key can run
 programs on every user's computer, whoever has only the place cannot.**
+
+### Two signatures
+
+An Ed25519 key can be broken by a quantum computer, and an update key is public and lives long. `publishBoth`
+takes a second key pair, SLH-DSA (FIPS 205, `minisign -G` of minisign 2.x or `minisign.slh.KeyPair.generate`), and
+writes `manifest.json.minisig2` too. A program with `public_keys_pq` requires **both** signatures: a missing, damaged
+or foreign second one is `BadSignature`, and no setting turns that off. `public_keys_pq` left empty: the second file is not
+even asked for.
+
+- **Introducing it:** sign release N with both keys; its program carries the second public key. Programs from before N
+  read the first signature only and take N as any other release; from N on a program requires both, so **every release
+  after N has to be made by `publishBoth`**. `publish` into a directory with a second signature is `SecondKeyNeeded`; into
+  an empty directory (a release page) nothing can warn you.
+- **Keep the two secret keys in different places**, or the second adds nothing against a thief.
+- **Back the second key up before N.** Without it the programs in the field cannot be updated any more, as with the first.
+- Signing takes about a second in an optimized build, much longer in Debug; checking a few milliseconds.
 
 ### Compressed files
 
@@ -113,8 +130,8 @@ The source is a URL, and the manifest does not care who serves it: a release's a
 The program follows redirects (`http`'s client, up to 10 hops, any scheme change from `https` to `http`
 refused), so the address that GitHub, GitLab or Gitea give for "the latest release" works as it is.
 
-1. `publish` into an empty directory (the files of one release: `manifest.json`, `manifest.json.minisig`
-   and one file per target).
+1. `publish` (or `publishBoth`) into an empty directory (the files of one release: `manifest.json`,
+   `manifest.json.minisig`, with two keys `manifest.json.minisig2`, and one file per target).
 2. Upload **all** of them as the assets of one release (GitHub: `gh release create v1.5.0 dist/*`, or a
    draft that is published after the upload), or to the bucket, **`manifest.json` last**, so that nobody
    sees a version whose file is not there yet.
@@ -128,13 +145,14 @@ The redirect is tested against a local server that answers 302 to another path
 (`hosting on a release page` in `src/tests.zig`); nothing here calls GitHub, and a real release page was **not** tried.
 
 A key is changed over two releases: one signed with the old key whose `public_keys` has both, then the
-next signed with the new key.
+next signed with the new key. The same holds for `public_keys_pq`, in its own list.
 
 ## Verify
 
 ```
 scripts/modtest selfupdate         # no socket, no process: folders, a web in memory, the swap as Windows allows it
-zig build interop-selfupdate       # real processes that replace themselves; the minisign program
+zig build interop-selfupdate       # real processes that replace themselves; the minisign program;
+                                   # MINISIGN2=<path of minisign 2.x> for the second signature
 ```
 
 Provenance: original work of the zig-libs authors (MIT). Sparkle (MIT), Velopack (MIT) and the TUF
