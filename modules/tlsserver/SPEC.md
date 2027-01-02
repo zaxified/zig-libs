@@ -8,7 +8,7 @@
 
 **Ahead:** feature — Encrypted Client Hello server, RFC 9849: 45 BoGo ECH-Server tests, Go 1.26's ECH client live and replayed (measured 2026-10-22) · feature — offloaded asynchronous CertificateVerify signing for HSM/KMS or a signing thread: BoGo's 49 Async tests through it (measured 2026-10-22) · feature — delegated credentials, RFC 9345: BoGo's DelegatedCredentials server tests (measured 2026-10-22) · feature — sealed connection migration to another process, serialize and deserialize (measured 2026-10-22) · feature — 0-RTT on stateless tickets with a replay guard (measured 2026-10-22) · feature — RFC 8449 record_size_limit: tlsfuzzer test-record-size-limit, every TLS 1.3 case (measured 2026-10-22) · feature — dynamic record sizing with an idle reset (measured 2026-10-22) · feature — the JA4 client fingerprint (measured 2026-10-22)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-31 (1972/2097, 125 eq) · src 6e8ce31519996885
+**Audit:** review 2026-11-12 · mutation 2027-01-02 (1981/2106, 125 eq) · src 483b879a04854ea7
 
 **Hardening:** fuzz 2026-10-22 (after the grade-1 features, ReleaseSafe driver, 4 jobs: `tlsserver-ech` 1,000,000 runs clean, new — the inner hello rebuilt from a model, every fault refused with its error; `tlsserver-hello` 4,000,000, `tlsserver-server` 160,000 (ECH recordings included), `tlsserver-keyupdate` 400,000 (its model fixed: an empty record no longer refills the budget), `tlsserver-quic` 800,000, `tlsserver-record` 8,000,000, `tlsserver-inbound` 1,200,000, `tlsserver-keys` 400,000, `tlsserver-clientauth` 1,200,000, all clean; earlier: `tlsserver-quic`, 800,000 runs, clean, TLSSERVER_FUZZ: recorded Go QUICClient sessions whole, in pieces, flipped, at a wrong level, cut short; reach 8/8 in 400 seeds; `tlsserver-record`, 12,000,000-run budget, clean, TLSSERVER_FUZZ; 5 planted mutants all caught; `tlsserver-inbound`, 1,200,000 runs, clean, 5 planted mutants caught; `tlsserver-hello`, 4,000,000 runs, clean, 6 planted mutants caught; `tlsserver-server`, 160,000 runs, clean, 5 planted mutants caught) · ct 2026-12-13 (ctgrind, target `load` added: ECDSA key files with the scalar tainted, 13 in-file, all public verdicts and scans; 2026-10-22 target `ech` added: the recorded Go ECH sessions with the ECH private key tainted, 456 in-file contexts all on the decrypted inner hello, none on the key; hs/app/ticket unchanged 28/8/77; earlier the ClientHello to the first flight with the randomness and certificate key tainted, record seal/open per suite with the traffic secret tainted, ticket issue + resumption with the STEK tainted; `hs` 28 / `app` 8 / `ticket` 77 in-file, none a branch on a key — signing/kex verdicts below `tls13`/`p256`/std, AEAD/binder/Finished verdicts, the padding scan and the parse of decrypted tickets and records) · panic 2026-10-28 (independent sweep of every pub entry point: ECH retry-config buffer, `findShare` linear, caller-contract asserts made total or errors; hello 300,000 + server 30,000 driver runs clean after it)
 
@@ -135,7 +135,8 @@ those the key can make and the client offers); the suite is the client's first e
 group is an enabled hybrid (`hybrid_groups`) the client sent a share for (`Config.prefer_hybrid`,
 default on since 2026-12-26: post-quantum protection whenever it costs no round trip; rustls 0.23.49
 and BoringSSL went to the server's strength order, which may ask for a share), else
-the client's first `supported_groups` entry the server enables (with
+the client's first `supported_groups` entry the server enables, and where that is X25519 or P-256, an
+enabled P-384 share of the client in its place (`Config.prefer_p384`, *Why P-384 is not asked for* below) (with
 `Config.server_order`, suite and group go by the server's lists instead, BoringSSL
 `SSL_OP_CIPHER_SERVER_PREFERENCE`; `Config.server_suite_order` does that for the suite only,
 so the group still follows the client and costs no HelloRetryRequest, and
@@ -734,7 +735,8 @@ the record layer, ticket handling and the decrypted ECH inner hello under tainte
 second-hello check too (`helloDigest`, +75 contexts on 2026-11-21): branches on the decrypted inner hello's
 extension types and lengths, the client's plaintext the server parses anyway, not key material. The
 search for a hybrid among its key shares (`prefer_hybrid`) added 3 of the same kind on 2026-12-26, and hashing with
-`sha2` 37 on 2026-12-28 (32 on the x86_64 baseline): its `update` and `final` on the length of that hello.
+`sha2` 37 on 2026-12-28 (32 on the x86_64 baseline): its `update` and `final` on the length of that hello. The search
+for a P-384 share (`prefer_p384`, 2027-01-02) added 2, on the group ids of that hello.
 
 Dead stack (`CONVENTIONS.md` §2.1.1): secrets in by `*const`, key state held in the caller's
 `Protection`, wiped by `Protection.wipe`. `init` / `initKeyIv` run under a 1 KiB burn (their
@@ -973,6 +975,7 @@ The receive side's refusals are the table under *Wire format*. Record protection
   answers 89 or does not know is not owed), with each test's flags captured by running the pinned runner once per test
   against a stub shim; the result is `tools/bogo/rustls-owed.txt`, and `--bogo` prints `GAP` for each owed test that neither
   passes nor is disabled. The list is re-derived with the script when the rustls reference moves.
+  The shim sets `prefer_p384 = false`: the runner expects BoringSSL's client order. Last full run 2027-01-02: 480 pass, 0 fail.
 
 **Anchor grade:** class A · oracle EXTERNAL
 
@@ -1131,6 +1134,8 @@ Test classes, by area:
   the test of sends under the guard), an unreadable `notAfter` read as far off, and formats 8 and 9 of the ticket (the
   round trip had no QUIC ticket with an X.509 leaf). Equivalent: the reset of `peer_not_after` for a new ClientHello, and
   its value for a raw public key (it is read only for a connection with an X.509 leaf, and every way to one sets it first).
+- **Delta mutation 2027-01-02** (`prefer_p384` in `chooseGroup`, `enabledShare`): 9 mutants, all killed by the tests of
+  `prefer_p384` and `prefer_hybrid`, 0 open.
 - **Delta mutation 2026-12-28, after the key exchange repairs** (SHA-2 on `sha2`, the second-hello digest computed only
   around a HelloRetryRequest; `onClientHello`, `helloRetry` and the two traffic key derivations, whole): 77 mutants; 72
   killed, 5 equivalent, 0 open. Equivalent: the checks of a second hello's SNI, record size limit and suite (the digest
@@ -1221,12 +1226,17 @@ around the client's work); its bulk rows run on a live connection renewed every 
 renewal's server handshake timed, as on the other sides. Not measured: ChaCha20-Poly1305 and P-384 rows, small
 records (where the per-record burn weighs most).
 
+**Why P-384 is not asked for (2027-01-02).** NIST deprecated curves below 384 bits on 2026-12-30, so a P-384 share goes
+before X25519 and P-256. A client without a hybrid usually sends an X25519 share alone and lists P-384 behind it. Asking
+it for P-384 costs one more round trip on every such connection and 2.3 times the server's CPU. Measured with the replay of
+`tools/bench.zig` (ECDSA P-256 certificate, server only, best of 7 × 1500 handshakes, one
+core, three rounds within 1.5 %): X25519 87 µs, X25519MLKEM768 113 µs, P-384 200 µs, P-384 after a HelloRetryRequest
+204 µs and the round trip.
+So the server takes P-384 only when the share is there. A server that must not use a 256-bit curve sets `Config.groups` to
+the hybrid and P-384 and pays the round trip knowingly. `default_groups` keeps its order, which decides only under `server_order`.
+
 ## Backlog / deferred
 
-- **NEXT: P-384 before X25519 for a client without a hybrid group** (owner 2027-01-01; NIST deprecated curves below 384 bits on
-  2026-12-30). `default_groups` is X25519MLKEM768, X25519, P-256, P-384. MEASURE FIRST: a client that sends only an X25519
-  share would pay one more round trip (HelloRetryRequest) and P-384 costs more CPU. If that is too much, prefer P-384 only
-  when the client sent a share for it, and say so here. The hybrid stays first either way.
 - **Empty application-data records that open are not limited** (2026-12-31, exposure audit; LOW, read from the
   code). A record with a valid tag and no content costs the peer an AEAD operation and yields nothing; a caller
   whose read timeout every record renews is kept busy by them. `http` bounds it since 2026-12-31 (the request's
