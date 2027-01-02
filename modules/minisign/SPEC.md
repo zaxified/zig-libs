@@ -249,7 +249,7 @@ below and `example/main.zig`'s `digestFile`).
 
 - **Run:** `scripts/modtest minisign` (heavy: the scrypt cases).
 - **SLH-DSA:** `slh.zig` verifies signatures and opens both secret keys written by the released minisign 2.0.1 binary
-  and rewrites the key files byte for byte. Our own signatures were not checked by that binary.
+  and rewrites the key files byte for byte. That binary accepts our own signature (2027-01-02, `interop-selfupdate`).
 - **Strict verification:** std's published "cofactored vs cofactorless" signature and a signature with a torsioned
   `R` are refused.
 

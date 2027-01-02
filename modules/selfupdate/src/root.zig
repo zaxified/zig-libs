@@ -21,6 +21,8 @@
 //!     }
 //!
 //! Only the signature is trusted, never the place: `publish` makes the files.
+//! With `public_keys_pq` a program also requires a post-quantum signature
+//! (SLH-DSA, the format of minisign 2.0) beside it: `publishBoth`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,10 +38,12 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Release = publishing.Release;
 pub const PublishError = publishing.Error;
 pub const publish = publishing.publish;
+pub const publishBoth = publishing.publishBoth;
 pub const signManifest = publishing.sign;
+pub const signManifestPq = publishing.signPq;
 
 pub const meta = .{
-    .doc = "A program that updates itself from a shared folder or HTTPS: a manifest signed with minisign (two keys for rotation, no downgrade, optional expiry), the download checked by size and SHA-256, the swap by renaming, the previous version kept until the new one has run and brought back when it does not; and the publishing half. Sparkle, Velopack and TUF as the model",
+    .doc = "A program that updates itself from a shared folder or HTTPS: a manifest signed with minisign (two keys for rotation, a second post-quantum signature when the program asks for it, no downgrade, optional expiry), the download checked by size and SHA-256, the swap by renaming, the previous version kept until the new one has run and brought back when it does not; and the publishing half. Sparkle, Velopack and TUF as the model",
     .platform_note = "Linux, Windows (compiled, not yet run)",
     .targets = .{ .linux64, .windows },
     .platform = .any,
@@ -51,8 +55,12 @@ pub const meta = .{
 
 pub const manifest_name = "manifest.json";
 pub const signature_name = "manifest.json.minisig";
+/// The SLH-DSA signature, as `minisign` 2.x names it.
+pub const signature_pq_name = "manifest.json.minisig2";
 /// A manifest and its signature are shorter than this.
 pub const max_manifest = 256 * 1024;
+/// The SLH-DSA signature file is shorter than this (10.5 KB and two comments).
+pub const max_signature_pq = 32 * 1024;
 
 /// `x86_64-linux`: what a build is for.
 pub const native_target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
@@ -152,7 +160,8 @@ pub const Offer = struct {
 pub const CheckError = Allocator.Error || Io.Cancelable || error{
     /// The place cannot be read (no network, no such directory, 404).
     Unreachable,
-    /// Not signed by a key of the program, or changed since.
+    /// Not signed by a key of the program, or changed since; with
+    /// `public_keys_pq` also when the second signature is not there.
     BadSignature,
     /// Signed, but not a manifest this version understands.
     BadManifest,
@@ -208,6 +217,12 @@ pub const Options = struct {
     /// minisign public keys (the base64 line). Two while a key is changed:
     /// the version that knows both is signed with the old one.
     public_keys: []const []const u8,
+    /// SLH-DSA public keys of minisign 2.x (the base64 line of `minisign2.pub`).
+    /// Not empty: BOTH signatures must be good, each by a key of its own list,
+    /// and a missing second one is `BadSignature`. Empty: the second file is not
+    /// even asked for. A release that a program with this set is to take has to
+    /// be made by `publishBoth`.
+    public_keys_pq: []const []const u8 = &.{},
     target: []const u8 = native_target,
     max_size: u64 = 512 << 20,
     /// The program's file; null: this process's own. (The directory must be
@@ -218,7 +233,7 @@ pub const Options = struct {
     /// The clock, for tests; null: the system's.
     now: ?i64 = null,
     /// The wait before a manifest with a wrong signature is read again: it
-    /// may have been caught between its two files.
+    /// may have been caught between its files.
     retry_ms: u32 = 1000,
     client: http.Client.Options = .{ .body_read_timeout_ms = 30_000 },
 };
@@ -263,6 +278,7 @@ pub const Updater = struct {
     options: Options,
     running: std.SemanticVersion,
     keys: []const minisign.RawPublicKey,
+    keys_pq: []const minisign.RawPublicKey,
     /// Absolute, read once: after a swap the system would name the old file.
     program_path: []const u8,
     /// The program's directory and name.
@@ -287,6 +303,9 @@ pub const Updater = struct {
         const keys = try gpa.alloc(minisign.RawPublicKey, options.public_keys.len);
         errdefer gpa.free(keys);
         for (options.public_keys, keys) |text, *k| k.* = minisign.parsePublicKeyBase64(text) catch return error.BadOptions;
+        const keys_pq = try gpa.alloc(minisign.RawPublicKey, options.public_keys_pq.len);
+        errdefer gpa.free(keys_pq);
+        for (options.public_keys_pq, keys_pq) |text, *k| k.* = minisign.slh.parsePublicKeyBase64(text) catch return error.BadOptions;
 
         const path = if (options.program) |p| try gpa.dupe(u8, p) else blk: {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -305,6 +324,7 @@ pub const Updater = struct {
             .options = options,
             .running = running,
             .keys = keys,
+            .keys_pq = keys_pq,
             .program_path = path,
             .place = place,
             .name = std.fs.path.basename(path),
@@ -316,6 +336,7 @@ pub const Updater = struct {
         u.place.close(u.io);
         u.states.close(u.io);
         u.gpa.free(u.keys);
+        u.gpa.free(u.keys_pq);
         u.gpa.free(u.program_path);
         u.* = undefined;
     }
@@ -485,9 +506,27 @@ pub const Updater = struct {
     }
 
     fn manifest(u: *Updater, arena: Allocator) CheckError!Manifest {
-        const text = try u.fetch(arena, manifest_name);
-        const signature = try u.fetch(arena, signature_name);
-        return verify(arena, u.keys, text, signature);
+        const text = u.fetch(arena, manifest_name, max_manifest) catch |e| return notThere(e);
+        const signature = u.fetch(arena, signature_name, max_manifest) catch |e| return notThere(e);
+        try checkSignature(arena, u.keys, text, signature);
+        if (u.keys_pq.len != 0) {
+            const second = u.fetch(arena, signature_pq_name, max_signature_pq) catch |e| return switch (e) {
+                // not a source that is away: the release lacks what this program requires
+                error.NotThere => error.BadSignature,
+                else => |x| x,
+            };
+            try checkSignaturePq(arena, u.keys_pq, text, second);
+        }
+        return parse(arena, text);
+    }
+
+    const FetchError = Allocator.Error || Io.Cancelable || error{ Unreachable, NotThere };
+
+    fn notThere(e: FetchError) CheckError {
+        return switch (e) {
+            error.NotThere => error.Unreachable,
+            else => |x| x,
+        };
     }
 
     fn isUrl(u: *const Updater) bool {
@@ -498,30 +537,43 @@ pub const Updater = struct {
         return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, u.options.source, "/"), name });
     }
 
-    fn fetch(u: *Updater, arena: Allocator, name: []const u8) CheckError![]const u8 {
+    fn fetch(u: *Updater, arena: Allocator, name: []const u8, limit: usize) FetchError![]const u8 {
         if (u.isUrl()) {
             var client: http.Client = .init(u.io, u.gpa, u.options.client);
             defer client.deinit();
-            return client.getAlloc(arena, try u.url(arena, name), max_manifest) catch |e| switch (e) {
+            return get(&client, arena, try u.url(arena, name), limit) catch |e| switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Canceled => error.Canceled,
+                error.NotThere => error.NotThere,
                 else => error.Unreachable,
             };
         }
         var dir = Io.Dir.cwd().openDir(u.io, u.options.source, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer dir.close(u.io);
         try u.onlyFile(dir, name);
-        return dir.readFileAlloc(u.io, name, arena, .limited(max_manifest)) catch |e| switch (e) {
+        return dir.readFileAlloc(u.io, name, arena, .limited(limit)) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             else => error.Unreachable,
         };
     }
 
+    fn get(client: *http.Client, arena: Allocator, address: []const u8, limit: usize) ![]const u8 {
+        var res = try client.request(.get, address, .{});
+        defer res.deinit();
+        if (res.status == 404 or res.status == 410) return error.NotThere;
+        if (res.status < 200 or res.status >= 300) return error.UnexpectedStatus;
+        return res.readAllAlloc(arena, limit);
+    }
+
     /// A source file has to be a regular one: opening a FIFO for reading
     /// waits for a writer that need not come.
-    fn onlyFile(u: *const Updater, dir: Io.Dir, name: []const u8) (Io.Cancelable || error{Unreachable})!void {
-        const st = dir.statFile(u.io, name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
+    fn onlyFile(u: *const Updater, dir: Io.Dir, name: []const u8) (Io.Cancelable || error{ Unreachable, NotThere })!void {
+        const st = dir.statFile(u.io, name, .{}) catch |e| return switch (e) {
+            error.Canceled => error.Canceled,
+            error.FileNotFound => error.NotThere,
+            else => error.Unreachable,
+        };
         if (st.kind != .file) return error.Unreachable;
     }
 
@@ -650,7 +702,7 @@ pub const Updater = struct {
         }
         var dir = Io.Dir.cwd().openDir(u.io, u.options.source, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer dir.close(u.io);
-        try u.onlyFile(dir, form.name);
+        u.onlyFile(dir, form.name) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         const from = dir.openFile(u.io, form.name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer from.close(u.io);
         var buf: [4096]u8 = undefined;
@@ -808,14 +860,50 @@ pub const Updater = struct {
     }
 };
 
+pub const VerifyError = error{ OutOfMemory, BadSignature, BadManifest };
+
 /// Parses a manifest after its signature was found good with one of `keys`.
-pub fn verify(arena: Allocator, keys: []const minisign.RawPublicKey, text: []const u8, signature: []const u8) error{ OutOfMemory, BadSignature, BadManifest }!Manifest {
+/// A program that has a second key calls `verifyBoth`.
+pub fn verify(arena: Allocator, keys: []const minisign.RawPublicKey, text: []const u8, signature: []const u8) VerifyError!Manifest {
+    try checkSignature(arena, keys, text, signature);
+    return parse(arena, text);
+}
+
+/// `verify` with the SLH-DSA signature required as well: one of `keys` and one
+/// of `keys_pq` each. An empty list accepts nothing.
+pub fn verifyBoth(
+    arena: Allocator,
+    keys: []const minisign.RawPublicKey,
+    keys_pq: []const minisign.RawPublicKey,
+    text: []const u8,
+    signature: []const u8,
+    signature_pq: []const u8,
+) VerifyError!Manifest {
+    try checkSignature(arena, keys, text, signature);
+    try checkSignaturePq(arena, keys_pq, text, signature_pq);
+    return parse(arena, text);
+}
+
+fn checkSignaturePq(arena: Allocator, keys: []const minisign.RawPublicKey, text: []const u8, signature: []const u8) error{ OutOfMemory, BadSignature }!void {
+    const s = minisign.slh.parseSignatureFile(signature) catch return error.BadSignature;
+    for (keys) |k| {
+        if (!std.mem.eql(u8, &k.key_number, &s.signature.key_number)) continue;
+        return minisign.slh.verifyFile(arena, k, text, &s) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.BadSignature;
+    }
+    return error.BadSignature;
+}
+
+fn checkSignature(arena: Allocator, keys: []const minisign.RawPublicKey, text: []const u8, signature: []const u8) error{ OutOfMemory, BadSignature }!void {
     const s = minisign.parseSignatureFile(signature) catch return error.BadSignature;
     for (keys) |k| {
         if (!std.mem.eql(u8, &k.key_number, &s.signature.key_number)) continue;
-        minisign.verifyFile(arena, k, text, s) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadSignature;
-        break;
-    } else return error.BadSignature;
+        return minisign.verifyFile(arena, k, text, s) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.BadSignature;
+    }
+    return error.BadSignature;
+}
+
+/// A manifest whose signatures are good.
+fn parse(arena: Allocator, text: []const u8) error{ OutOfMemory, BadManifest }!Manifest {
     // (the number alone first: a later format may differ in anything else)
     const Head = struct { format: u32 = 1 };
     const head = std.json.parseFromSliceLeaky(Head, arena, text, .{ .ignore_unknown_fields = true }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadManifest;

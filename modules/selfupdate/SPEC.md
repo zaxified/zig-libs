@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-23 (251/266, 12 eq) · src c2e47a2c74dc5151
+**Audit:** review 2027-01-02 · mutation 2027-01-02 (277/292, 12 eq) · src 0e48bbac5d89c593
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign` · panic 2026-12-22 (every pub entry point read; a pre-release number past `usize` in a version, rollback for a program name with a space, and releases `publish` wrote that no program takes fixed; LOW noted)
 
@@ -61,7 +61,9 @@ A single-file program in a directory its user may write to, updated from a place
 ## The files
 
 `manifest.json` (UTF-8 JSON, at most 256 KiB; unknown fields are ignored, `format` other than 1 is
-refused) and `manifest.json.minisig`, the prehashed minisign signature of its bytes. Fields: `format`,
+refused), `manifest.json.minisig`, the prehashed minisign signature of its bytes, and optionally
+`manifest.json.minisig2`, the SLH-DSA signature of the same bytes as minisign 2.x writes it (read up to 32 KiB, only by a
+program with `public_keys_pq`). Fields of the manifest: `format`,
 `app`, `version`, `min_version?`, `notes`, `released`, `expires?`, `files[]{target, name, size, sha256}`.
 A file's name is a plain one (`goodName`), in the same directory. A file may also carry `encoding`
 (`"zstd"`, nothing else) and `stored_size` (required with it, refused without; at most `size + size/128 + 1024`):
@@ -86,7 +88,21 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
   `Stale`.
 - **A manifest of another program of the same key** is refused by `app`.
 - **The manifest and its signature are two files**, so a reader can meet a new one beside an old one: a wrong
-  signature is read once more after `retry_ms`.
+  signature is read once more after `retry_ms`. With two signatures there are three files and the same one repeat.
+- **Two signatures** (2027-01-02, owner: SLH-DSA in the format of minisign 2.0, not ML-DSA in one of our own). Ed25519 is
+  deprecated by NIST since 2026-12-30 and an update key is public and long-lived. The format, the key files and the
+  publisher's tool exist, and it rests on SHA-256 alone; 7.9 KB and a second of signing do not matter once per release.
+  - `public_keys_pq` not empty means BOTH, each by a key of its own list. No fallback and no setting for one: whoever broke
+    Ed25519 would only have to leave the second file out. So a second file that is **not there** (no such file, 404, 410)
+    is `BadSignature`, not `Unreachable`; any other failure to get it is `Unreachable`.
+  - The first signature is checked before the second is fetched, both before the JSON is parsed.
+  - `publishBoth` makes both signatures, then writes `.minisig2`, `.minisig`, `manifest.json`. `publish` into a directory
+    with a `.minisig2` is `SecondKeyNeeded` even when the manifest is gone: programs that require both would stop updating
+    with no word to the publisher. An existing `.minisig2` has to be good with the given key (`ForeignManifest`); none
+    there is the introduction. The publisher changes a key by starting in an empty directory, as with the first key.
+  - The step from a program without the second key to one with it rests on Ed25519 alone; it cannot be otherwise. That
+    includes a file the older program had downloaded and recorded as ready: the newer one installs it by its recorded
+    hash, without asking for signatures again.
 - **The swap** (`src/swap.zig`). POSIX: hard link (or copy) to `.old`, then one rename over the program: its
   name never points to nothing. Windows: a running program cannot be deleted or replaced but renamed; two
   renames, the first taken back when the second fails. A crash between the two leaves the program under
@@ -155,6 +171,9 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
 
 ## Limits and refusals
 
+- A publisher killed between its last writes leaves signatures and a manifest that do not belong together: programs get
+  `BadSignature`, and the next `publish` or `publishBoth` is `ForeignManifest`. Put the files of the last good release
+  back, or delete the manifest and its signatures, and publish again.
 - `check` and `download` from a folder block as long as the file system does (a dead network share):
   run them in a task that can be cancelled.
 - Two copies of a program started at once both count as starts of the new version; `confirm` early (the
@@ -190,7 +209,8 @@ applied by `download` (test `a patch made by the zstd command`), `publish` at le
 `publish makes the patch the zstd command makes`), and a unit test runs `zstd -d --patch-from` on a patch `publish`
 made at another level and size (skipped when the command is not installed or on Windows). `tools/interop.zig`: processes on Linux that replace themselves (same process id, arguments kept, a running
 second copy, the way back after two failed starts), the minisign 0.12 program verifying what `publish`
-signed and signing what `verify` accepts. The Windows order of renames is tested against a model of what
+signed and signing what `verify` accepts; the same for the second signature with the minisign 2.0.1 program (`MINISIGN2`,
+skipped without it). `src/second_vectors.zig`: a manifest signed by that program, accepted by `verifyBoth`. The Windows order of renames is tested against a model of what
 Windows refuses. Not anchored: Windows itself (compiled, never run), a real web server.
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -203,7 +223,8 @@ In `begin`, from marking a version bad to bringing the previous file back a canc
 
 - `src/fuzz_test.zig` (`SELFUPDATE_FUZZ=<runs>`): a manifest from drawn parts, signed inside the harness with a fresh key; the
   undamaged one verifies, damaged text or a foreign or damaged signature is `BadSignature`, any signed text (JSON half) is a
-  format-1 manifest or `BadManifest`.
+  format-1 manifest or `BadManifest`. `verifyBoth` over a manifest signed by minisign 2.0.1: the good pair is accepted,
+  swapped, foreign or damaged signatures are refused.
 - `selfupdate-download` (same variable): a payload stored as it is or as one to three zstd frames (levels -5 to 9,
   with and without checksum), handed to `download` by an offer written by hand, undamaged or with the stored file
   cut, one byte changed, extended; the signed size smaller or larger, or the hash another. The undamaged file is
@@ -277,18 +298,21 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 
 **Source re-pin 2026-12-23 (no run, `ff049fdf236731a7` → `c2e47a2c74dc5151`):** four methods of the swap's file operations lost their `pub`; no behaviour changed, so no mutant was run.
 
+- **Mutation 2027-01-02 (delta: the second signature, 26 mutants in `root.zig` and `publish.zig`, schemata build, ReleaseSafe, baseline
+  first):** 26 killed, none open, none equivalent. They drop either check in `check` and in `verifyBoth`, ask for the second file
+  always or never, skip the key number or the verification or the refusal of an unknown key for each of the two signatures, change what a
+  missing file, each HTTP status and the size limit mean, leave out the two frees of the key list, and in `publish` drop
+  `SecondKeyNeeded`, the check of the existing second signature and the writing of the new one. Found missing: a status below 200
+  (test added), and the fuzz harness accepted a damaged second signature that nobody had verified; it compares the signature and the
+  trusted comment now and has a key of another pair, and catches four of four planted faults.
+- **Fuzz 2027-01-02:** `SELFUPDATE_FUZZ`, 24,000 runs of each harness in ReleaseSafe, clean.
+
 **The swap and what is around it (2026-12-23).** The state directory and the program's directory are synced after their renames (best effort; not on Windows). The part is renamed while its lock is held. A swap whose record was lost is recognised from the files (the download gone, the old file kept). Source files must be regular files. On Windows the swap is two renames with no one-step form; the gap is stated at `swap.forward`.
 
 ## Backlog / deferred
 
-- **NEXT: a second, post-quantum signature beside minisign** (owner 2027-01-01; DESIGN FIRST, shown to the owner before code).
-  minisign is Ed25519, which NIST deprecated on 2026-12-30, and an update key is public and long-lived: whoever breaks it signs
-  an update. Proposal: ML-DSA-65 over the same bytes in a file of its own, and a program that holds both keys requires BOTH
-  signatures. This replaces "Deliberately not: a signature scheme other than minisign" below for this one scheme. To settle:
-  the file format and its domain separation (FIPS 204 context), key files and their protection at rest, `publish` signing
-  twice, how a program in the field gets the second key (in an update signed by the old one, after which both are required),
-  old programs ignoring the extra file, key rotation. Other consumers verify minisign files without this module, so the
-  signature part should be usable alone.
+- ~~**A second, post-quantum signature**~~ — done 2027-01-02, see "Two signatures". Left: `minisign` with an encrypted
+  second key is opened by the caller (`minisign.slh.openSecretKey`), this module takes the key pair.
 - ~~Compressed files (`zstd`)~~ — done 2026-12-22, see "The hash covers the installed bytes". One format by choice
   (go-selfupdate and self_update take zip, gz, tar.gz, xz).
 - ~~**Delta updates**~~ — done 2026-12-22, see "Delta updates: the patch is the installed file as a zstd prefix".
@@ -301,7 +325,7 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
   items above (compressed files, deltas, macOS, hosting); the Windows item stands. The rest:
   - **Deliberately not: a second network layer or source API** (GitHub/GitLab/Gitea/S3 clients in
     go-selfupdate, self_update): a folder or an HTTPS URL; a release page is covered by the hosting item.
-  - **Deliberately not: a signature scheme other than minisign** (ECDSA, PGP, zipsign, Sparkle's
+  - **Deliberately not: a signature format other than minisign's two** (ECDSA, PGP, zipsign, Sparkle's
     EdDSA format): one tool for the publisher, checked against its real program.
   - **Deliberately not: an installer, install modes, elevation, a progress UI** (Velopack, Tauri,
     Sparkle): the `Never` line; a byte counter (`done`) is there for the caller's own bar.
