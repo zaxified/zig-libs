@@ -1887,16 +1887,15 @@ fn appendTypeError(b: *Builder, path: []const u8, kind: Kind) Allocator.Error!vo
     try b.append(path, ce[0], ce[1]);
 }
 
-/// Numeric value for bounds checks. Returns `null` when the value has no
-/// parseable numeric meaning — an unparseable `.number_string` — so the caller
-/// can fail closed instead of silently substituting 0. Well-formed but
-/// out-of-range number strings still saturate to ±inf, which orders correctly
-/// against finite bounds.
-/// Order of `v` (numeric value `n`) against the bound `m`; null for NaN.
+/// Order of `v` against the bound `m`, exactly; null for NaN. `n` is
+/// `numValue(v)`, the f64 nearest to `v`: rounding keeps the order, so where
+/// `n` and `m` differ `v` is on the same side of `m` as `n`. Only a tie needs
+/// the integer itself, and the conversion of `m` to an i128 that goes with it.
 fn boundOrder(v: Value, n: f64, m: f64) ?std.math.Order {
-    if (exactInt(v)) |a| return intFloatOrder(a, m);
+    if (n < m) return .lt;
+    if (n > m) return .gt;
     if (std.math.isNan(n) or std.math.isNan(m)) return null;
-    return std.math.order(n, m);
+    return if (exactInt(v)) |a| intFloatOrder(a, m) else .eq;
 }
 
 /// `boundOrder` against an integer bound: exact for an integer of any size
@@ -1925,6 +1924,11 @@ fn upperBound(rule: *const Rule) ?NumBound {
     return if ((intFloatOrder(i, f) orelse .gt) == .gt) .{ .float = f } else .{ .int = i };
 }
 
+/// Numeric value for bounds checks. Returns `null` when the value has no
+/// parseable numeric meaning — an unparseable `.number_string` — so the caller
+/// can fail closed instead of silently substituting 0. Well-formed but
+/// out-of-range number strings still saturate to ±inf, which orders correctly
+/// against finite bounds.
 fn numValue(v: Value) ?f64 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
@@ -14295,6 +14299,51 @@ test "min_int/max_int beside min/max: both hold, one error names the tighter" {
     }, &out.writer);
     try testing.expect(std.mem.find(u8, out.written(), "\"a\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":100}") != null);
     try testing.expect(std.mem.find(u8, out.written(), "\"b\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":100.5}") != null);
+}
+
+test "min_int/max_int beside min/max past 2^53: the tighter f64 refuses a value that rounds to it" {
+    const lte = "less_than_equal";
+    const gte = "greater_than_equal";
+    const two60 = 1 << 60;
+    // The f64 is the tighter one; the value is one past it and the same double.
+    const f64_max = [_]Rule{.{ .field = "n", .kind = .int, .max = 0x1p60, .max_int = two60 + 1 }};
+    const f64_min = [_]Rule{.{ .field = "n", .kind = .int, .min = -0x1p60, .min_int = -two60 - 1 }};
+    // The integer is the tighter one, by one, under the same double.
+    const int_max = [_]Rule{.{ .field = "n", .kind = .int, .max = 0x1p60, .max_int = two60 - 1 }};
+    const int_min = [_]Rule{.{ .field = "n", .kind = .int, .min = -0x1p60, .min_int = -two60 + 1 }};
+    const Case = struct { schema: []const Rule, edge: EdgeCase };
+    for ([_]Case{
+        .{ .schema = &f64_max, .edge = .{ .text = "1152921504606846977", .code = lte, .param = "1152921504606847000" } },
+        .{ .schema = &f64_max, .edge = .{ .text = "1152921504606846976" } },
+        .{ .schema = &f64_min, .edge = .{ .text = "-1152921504606846977", .code = gte, .param = "-1152921504606847000" } },
+        .{ .schema = &f64_min, .edge = .{ .text = "-1152921504606846976" } },
+        .{ .schema = &int_max, .edge = .{ .text = "1152921504606846976", .code = lte, .param = "1152921504606846975" } },
+        .{ .schema = &int_max, .edge = .{ .text = "1152921504606846975" } },
+        .{ .schema = &int_min, .edge = .{ .text = "-1152921504606846976", .code = gte, .param = "-1152921504606846975" } },
+        .{ .schema = &int_min, .edge = .{ .text = "-1152921504606846975" } },
+    }) |c| {
+        var buf: [64]u8 = undefined;
+        const body = try std.mem.print(&buf, "{{\"n\":{s}}}", .{c.edge.text});
+        try testing.expectEqual(@as(usize, 0), try edgeJson(i64, "tighter", c.edge, body, c.schema, "n"));
+    }
+}
+
+test "boundOrder: the nearest double decides as the integer itself would" {
+    // `intFloatOrder` never rounds the integer: it is the reference. Every
+    // power of two and its neighbours, either side of every double near it.
+    for (0..127) |e| {
+        const p = @as(i128, 1) << @intCast(e);
+        for ([_]i128{ p - 1, p, p + 1, p + @divFloor(p, 3) }) |mag| for ([_]i128{ mag, -mag }) |a| {
+            var buf: [48]u8 = undefined;
+            const text = try std.mem.print(&buf, "{d}", .{a});
+            const v: Value = if (std.math.cast(i64, a)) |i| .{ .integer = i } else .{ .number_string = text };
+            const n = numValue(v).?;
+            const inf = std.math.inf(f64);
+            for ([_]f64{ n, std.math.nextAfter(f64, n, inf), std.math.nextAfter(f64, n, -inf), -n, 0, inf, -inf, std.math.nan(f64) }) |m| {
+                try testing.expectEqual(intFloatOrder(a, m), boundOrder(v, n, m));
+            }
+        };
+    }
 }
 
 test "integer bounds: what stays with an f64, the upper end of a u128 and a limit spelled as a float" {
