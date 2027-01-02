@@ -108,19 +108,26 @@ const F = hpack.Field;
 /// Then 26 sessions of `ends` and 6 of `random`, with handlers beside the reading and a GOAWAY of the
 /// client: when the last stream ends while the connection waits for the client, ours is said there too
 /// (2027-01-02). One GOAWAY(NO_ERROR) more at the end, with its flush, and nothing else.
+/// Then what `on_error` hears, in every group but `status` and `detached`: a refused request has
+/// a name, those the server had refused in silence are told, and so is a broken stream or
+/// connection; a handler that fails for it is not told beside it. Only `on_error` lines differ:
+/// with those left out every trace is the old one.
+/// Then 110 sessions of `resets` and 12 of `ends` without a dispatcher: after a violation of the
+/// connection it is not read again. One read, the same GOAWAY a second time and a second report
+/// of it are gone, and nothing else.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
-    .{ .group = "malformed", .sessions = 756, .all = 0x5d32bb5334d6ebbc, .part = 0x896143dc8af557f5 },
-    .{ .group = "length", .sessions = 1275, .all = 0x6b42f69e10178679, .part = 0xd52239e3493b1b5b },
-    .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
-    .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },
-    .{ .group = "coding", .sessions = 3696, .all = 0x27c7ff56aefe8504, .part = 0x1bb0c5b10f6ebbe8 },
-    .{ .group = "resets", .sessions = 2304, .all = 0x95d05f30a41b299b, .part = 0x74f950dedbaa36d8 },
-    .{ .group = "ends", .sessions = 444, .all = 0x6cda498698341ba7, .part = 0xb746fe769142c7b4 },
-    .{ .group = "limits", .sessions = 852, .all = 0x16c564ae99d33dbc, .part = 0x2b210eea26c0d7a1 },
+    .{ .group = "malformed", .sessions = 756, .all = 0x69582c1eb8ba29df, .part = 0xf887b5835eb558d9 },
+    .{ .group = "length", .sessions = 1275, .all = 0xeeddcc6d5cdb2179, .part = 0xe17c68e2605fbff0 },
+    .{ .group = "bodies", .sessions = 4230, .all = 0x87646068579cd52c, .part = 0x5519328191a7633e },
+    .{ .group = "trailers", .sessions = 972, .all = 0xe3b235eeca751367, .part = 0x8e5119a59c565c59 },
+    .{ .group = "coding", .sessions = 3696, .all = 0xecd5bad58592beae, .part = 0x70017c6d7ed2a91b },
+    .{ .group = "resets", .sessions = 2304, .all = 0x98b4feaf85d08225, .part = 0xadcf0cbd1054cda4 },
+    .{ .group = "ends", .sessions = 444, .all = 0x345b958e2bab9184, .part = 0xc349804fc5b704fb },
+    .{ .group = "limits", .sessions = 852, .all = 0x49ac14553eff3258, .part = 0x2caa62d5a03aa7de },
     .{ .group = "detached", .sessions = 2112, .all = 0xfc0cd39f1a8871c2, .part = 0x00fdefd9e97c5800 },
-    .{ .group = "random", .sessions = 3000, .all = 0x475dde40b2808ee7, .part = 0x0e12f06c1312c523 },
-    .{ .group = "threads", .sessions = 400, .all = 0x9267883f1d6cfaa9, .part = 0x864ff2b8e1bb3052 },
+    .{ .group = "random", .sessions = 3000, .all = 0x45f67b0898a8ecf9, .part = 0xb4ba138344c44555 },
+    .{ .group = "threads", .sessions = 400, .all = 0xcb06ef8ae31ff3e2, .part = 0x38edff6ec0ce52a8 },
 };
 
 // ── the client's side ───────────────────────────────────────────────────────

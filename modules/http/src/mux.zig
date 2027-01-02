@@ -86,7 +86,7 @@ pub const Detached = struct {
     /// round of pushes is done. `error.StreamGone` means the stream is dead,
     /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
     /// to retire it. `error.Overloaded`: not taken either, for a reason that no
-    /// event tells the end of (more octets than the peer, or this side, ever gave
+    /// event tells the end of (more octets than the peer, or this side, may ever have
     /// room for at once; memory; nobody to send it): send less, try again later, or
     /// close the stream. `WouldBlock` has an event, but a peer may keep a stream
     /// without room for ever: a time limit for that is the embedder's.
@@ -709,6 +709,12 @@ pub const Job = struct {
     /// dropped uncounted, so it is never short or long by them; a head that is
     /// malformed is reset as any other. Set with `over_cap`, on either surface.
     too_long: bool = false,
+    /// `over_cap` for want of memory, not for what the client sent.
+    no_memory: bool = false,
+    /// The request was refused for what the client sent, and `Options.on_error`
+    /// hears so (`refused`): what else is wrong with it, and what its handler's
+    /// read of the body fails with for that, is no second report.
+    reported: bool = false,
     /// `Options.stream_request` said yes: dispatch at HEADERS, hand the
     /// handler an incremental body reader, replenish on consumption.
     streaming: bool = false,
@@ -1133,6 +1139,56 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         .gzip = decode_gzip and !is_connect and protocol == null,
         .connect_protocol = protocol,
     } };
+}
+
+/// What was wrong with a head that `checkHead`, or the session before it, did
+/// not take, by name (`Server.ErrorKind.request_refused`). It looks at the
+/// fields once more, which only a refused request pays. A head with several
+/// faults has the name of one of them.
+pub fn headFault(fields: []const hpack.Field, opts: struct {
+    /// What `checkHead` answers with; null: `.malformed`.
+    status: ?u16 = null,
+    /// As `checkHead` was given them.
+    needs_authority: bool,
+    body_len: ?usize = null,
+    /// An extended CONNECT is taken, for some protocol.
+    extended_connect: bool,
+}) Server.RefusedError {
+    var method: []const u8 = "";
+    var target: ?[]const u8 = null;
+    var scheme: []const u8 = "";
+    var authority: ?[]const u8 = null;
+    var host: ?[]const u8 = null;
+    var length: ?u64 = null;
+    var extended = false;
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.name, ":method")) method = f.value;
+        if (std.mem.eql(u8, f.name, ":path")) target = f.value;
+        if (std.mem.eql(u8, f.name, ":scheme")) scheme = f.value;
+        if (std.mem.eql(u8, f.name, ":authority")) authority = f.value;
+        if (std.mem.eql(u8, f.name, ":protocol")) extended = true;
+        if (std.mem.eql(u8, f.name, "host")) host = f.value;
+        if (std.mem.eql(u8, f.name, "content-length")) length = h1.parseContentLengthStrict(f.value) catch null;
+    }
+    // An extended one has the target of a GET.
+    const connect = !extended and std.mem.eql(u8, method, "CONNECT");
+    if (opts.status) |status| switch (status) {
+        414 => return error.TargetTooLong,
+        415 => return error.UnsupportedContentEncoding,
+        501 => return if (extended) error.UnsupportedConnectProtocol else error.TunnelNotServed,
+        else => {},
+    };
+    if (extended and !opts.extended_connect) return error.UnsupportedConnectProtocol;
+    if (authority) |a| if (host) |h| if (!std.ascii.eqlIgnoreCase(a, h)) return error.HostMismatch;
+    if (!connect) if (target) |t| if (t.len != 0) {
+        const any = std.mem.eql(u8, t, "*");
+        if (if (any) !std.mem.eql(u8, method, "OPTIONS") else t[0] != '/') return error.BadTarget;
+        if (opts.status != null) return error.ForbiddenPath;
+        const web = std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https");
+        if (opts.needs_authority and web and authority == null and host == null) return error.MissingHost;
+    };
+    if (opts.body_len) |len| if (length) |n| if (n != len) return error.BodyLengthMismatch;
+    return error.MalformedHead;
 }
 
 fn takenProtocol(p: []const u8, websocket: bool, named: []const []const u8) bool {
@@ -1657,8 +1713,21 @@ pub fn Mux(comptime Session: type) type {
             if (s.opts.on_conn_state) |hook| hook(s.opts.on_conn_state_ctx, s.opts.peer, state);
         }
 
-        fn reportError(s: *Session, kind: Server.ErrorKind, err: ?anyerror, status: u16) void {
+        /// `Options.on_error`. **Without the gate.**
+        pub fn reportError(s: *Session, kind: Server.ErrorKind, err: ?anyerror, status: u16) void {
             if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, kind, err, status, s.opts.peer);
+        }
+
+        /// The owner ends the stream `id` for what the client sent, and reports
+        /// that itself (`reportError`, once it has let the gate go): a handler
+        /// whose read of the body fails for it is not reported again. Before
+        /// `dropJob`. False: the request was reported before, and is not to be
+        /// once more. **Caller holds the gate.**
+        pub fn refused(s: *Session, id: StreamId) bool {
+            const job = s.jobs.getPtr(id) orelse return true;
+            if (job.reported) return false;
+            job.reported = true;
+            return true;
         }
 
         /// What is checked once per connection. `admit` does it: no response can
@@ -1830,6 +1899,7 @@ pub fn Mux(comptime Session: type) type {
             };
             zeroize.appendSliceWiped(s.gpa, &job.body, bytes) catch {
                 job.over_cap = true; // overloaded: shed like an over-limit body
+                job.no_memory = true;
             };
             return true;
         }
@@ -2225,6 +2295,7 @@ pub fn Mux(comptime Session: type) type {
             const req_headers = job.headers;
             const over_cap = job.over_cap;
             const too_long = job.too_long;
+            const no_memory = job.no_memory;
             const body_cap = job.bodyCap(s.opts.max_body_bytes);
             const short = job.complete and (job.remaining orelse 0) != 0; // the head ended it
             // Buffered surface only: the whole body is already in, and nothing
@@ -2237,24 +2308,28 @@ pub fn Mux(comptime Session: type) type {
             if (over_cap and !too_long) {
                 // h1 parity: over-limit body → 413 (the rest of the body is
                 // unbounded — never drain it).
-                _ = respondError(s, id, 413);
+                if (no_memory) {
+                    reportError(s, .server_failed, error.OutOfMemory, 413);
+                    _ = respondError(s, id, 413);
+                } else _ = refuseRequest(s, id, error.BodyTooLarge, 413);
                 s.gate.lock();
                 defer s.gate.unlock();
                 return s.overCap(id);
             }
 
-            if (short) return protocolError(s, id);
+            if (short) return protocolError(s, id, error.BodyLengthMismatch);
 
             var arena_state = std.heap.ArenaAllocator.init(s.gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
+            const whole_body: ?usize = if (streaming or too_long) null else buffered_body.len;
             const checked = checkHead(arena, req_headers.fields, .{
                 .allow_connect = s.opts.allow_connect,
                 .websocket = s.opts.websocket,
                 .connect_protocols = connectProtocols(s),
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
-                .body_len = if (streaming or too_long) null else buffered_body.len,
+                .body_len = whole_body,
                 .needs_authority = Session.protocol == .h3,
                 .fields_checked = comptime @hasDecl(Session, "fields_checked") and Session.fields_checked,
             }) catch return .close;
@@ -2262,7 +2337,7 @@ pub fn Mux(comptime Session: type) type {
             // is known to be a request: no octet of it holds the connection's
             // window, so the connection goes on, and `finishJob` tells the peer
             // to send no more of it.
-            if (too_long and checked != .malformed) return respondError(s, id, 413);
+            if (too_long and checked != .malformed) return refuseRequest(s, id, error.BodyTooLarge, 413);
             const rh = switch (checked) {
                 .ok => |ok| ok,
                 // §8.1.1: a malformed request is a STREAM ERROR of type
@@ -2270,8 +2345,16 @@ pub fn Mux(comptime Session: type) type {
                 // with a body, which a client reads as a response to a request it
                 // never fully made; every h2 conformance suite (h2spec 8.1.2.x)
                 // expects the reset, and so does every peer.
-                .malformed => return protocolError(s, id),
-                .status => |status| return respondError(s, id, status),
+                .malformed => return protocolError(s, id, headFault(req_headers.fields, .{
+                    .needs_authority = Session.protocol == .h3,
+                    .body_len = whole_body,
+                    .extended_connect = s.opts.websocket or connectProtocols(s).len != 0,
+                })),
+                .status => |status| return refuseRequest(s, id, headFault(req_headers.fields, .{
+                    .status = status,
+                    .needs_authority = Session.protocol == .h3,
+                    .extended_connect = s.opts.websocket or connectProtocols(s).len != 0,
+                }), status),
             };
             const authority = rh.authority;
             const content_length = rh.content_length;
@@ -2564,8 +2647,7 @@ pub fn Mux(comptime Session: type) type {
             if (framer.unaccepted) {
                 // The 2xx of a handler that knows of no tunnel. To the client it
                 // would say that one is open (RFC 8441 §5).
-                reportError(s, .request_refused, null, 501);
-                return respondError(s, id, 501);
+                return refuseRequest(s, id, error.TunnelNotServed, 501);
             }
             if (framer.dead) return framer.disp; // stream or connection gone
             if (failed) {
@@ -2574,12 +2656,14 @@ pub fn Mux(comptime Session: type) type {
                     // simply discarded and a clean status takes its place —
                     // exactly the old behavior, which held for every response
                     // because every response was staged whole.
-                    const over = sb.exceeded or (gunzip_scratch != null and gunzip_body.exceeded);
+                    //
                     // As h1 reports it: a body over a cap is the request's fault.
-                    reportError(s, if (over) .request_refused else if (handler_err != null) .handler_failed else .server_failed, if (over) null else handler_err, if (over) 413 else 500);
-                    return respondError(s, id, if (over) 413 else 500);
+                    if (sb.exceeded) return refuseRequest(s, id, error.BodyTooLarge, 413);
+                    if (gunzip_scratch != null and gunzip_body.exceeded) return refuseRequest(s, id, error.DecompressedBodyTooLarge, 413);
+                    if (!sb.cut or !wasReported(s, id)) reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 500);
+                    return respondError(s, id, 500);
                 }
-                reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 0);
+                if (!sb.cut or !wasReported(s, id)) reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 0);
                 // Part of the response IS on the wire and cannot be retracted.
                 // h1 closes the connection here; h2 can do better and kill just
                 // this stream (§5.4.2) — the client sees a failed stream instead
@@ -2606,10 +2690,36 @@ pub fn Mux(comptime Session: type) type {
         /// a peer that sees HEADERS on a stream it is about to have reset has to
         /// guess which of the two is the answer, and the conformance suites
         /// read the first frame.
-        fn protocolError(s: *Session, id: StreamId) Disposition {
+        fn protocolError(s: *Session, id: StreamId, why: Server.RefusedError) Disposition {
+            reportRefusal(s, id, why, 0);
             s.gate.lock();
             defer s.gate.unlock();
             return s.abort(id, .malformed);
+        }
+
+        /// A request that is answered without its handler, or in its place, for
+        /// what the client sent.
+        fn refuseRequest(s: *Session, id: StreamId, why: Server.RefusedError, status: u16) Disposition {
+            reportRefusal(s, id, why, status);
+            return respondError(s, id, status);
+        }
+
+        /// Once for a request: the owner may find another fault in what comes
+        /// behind, or has found one already.
+        fn reportRefusal(s: *Session, id: StreamId, why: Server.RefusedError, status: u16) void {
+            const first = first: {
+                s.gate.lock();
+                defer s.gate.release();
+                break :first refused(s, id);
+            };
+            if (first) reportError(s, .request_refused, why, status);
+        }
+
+        /// `Job.reported`.
+        fn wasReported(s: *Session, id: StreamId) bool {
+            s.gate.lock();
+            defer s.gate.release();
+            return if (s.jobs.getPtr(id)) |job| job.reported else false;
         }
 
         /// Minimal error response on one stream (h1 `respondError` parity:
@@ -3325,6 +3435,9 @@ pub fn Mux(comptime Session: type) type {
             budget: ?u64,
             /// The cap was crossed — `serveJob` answers 413 rather than 500.
             exceeded: bool = false,
+            /// A read failed because the stream is gone: reset by either side, or
+            /// cut. A handler that fails after that may do so for that reason.
+            cut: bool = false,
             /// A staging copy of the octets handed over. The handler's sink can
             /// re-enter `pump` (an echo handler writes into the response framer,
             /// which pumps when the send window shuts), and a slice into the job's
@@ -3406,7 +3519,10 @@ pub fn Mux(comptime Session: type) type {
                         break :blk .wait;
                     };
                     switch (step) {
-                        .fail => return error.ReadFailed,
+                        .fail => {
+                            b.cut = true;
+                            return error.ReadFailed;
+                        },
                         .exceeded => {
                             b.exceeded = true;
                             return error.ReadFailed;

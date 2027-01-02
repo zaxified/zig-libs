@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src 47585cd1651f90f0
+**Audit:** review 2027-01-02 · mutation 2027-01-02 (2176/2290, 114 eq) · src 12eb849434517a50
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -278,6 +278,12 @@ What cuts it short: the client's reset (an answer the transport has whole still 
 not, goes with the request) or `stopBody`; a handler
 that fails before its head (500) or behind it (H3_INTERNAL_ERROR); a head that is no message (H3_INTERNAL_ERROR, told to
 `on_error`); a clock (H3_REQUEST_CANCELLED). The handler's next write or read then fails.
+
+**What `on_error` hears of the client** (2027-01-02). A refused request, by a name of `http.Server.RefusedError`: one answered
+by the server itself, with its status, and one whose stream was reset for what came on it, with 0. The session finds most of the latter and
+says so in `Event.request_fault`, which it returns from the place that resets the stream, so nothing is looked at for a request that is
+right. It comes once for a stream, and `limits.resets` bounds those that had no whole answer yet. Not told: H3_REQUEST_REJECTED (the client may send it again; `Stats` counts), a clock, a reset by the
+client. What ends the whole connection is no request's fault: `Admission.gone_why` has that.
 
 **Rejected means not processed.** After H3_REQUEST_REJECTED, or a GOAWAY id not above it, a client may send the request
 again, also a POST. So the server says it only of a request that no handler has seen and none can see later. The places
@@ -744,6 +750,15 @@ for each `.accept`, after the last handler, and on every way out:
 | got no block (no memory) | `App.incoming`, at once |
 | got no connection: junk, too many handshakes, an invalid configuration, no memory | `App.unopened` |
 | had a connection: closed by either side, silent, refused by TLS, cut off by a stop | the block's end, `App.free` |
+
+`gone_why` comes with it, right before, from the same places, and says how the connection ended (`Admission.End`). It is read from
+`quic.Connection.closed` in `App.gone`, the last moment the connection is there, and waits in the block for the last handler. The
+first end counts: a close of ours that the client answers stays ours. For a server that stops, that is H3_NO_ERROR, or no close at all
+where it left without one. quicgo has the same in the cause of the connection's context (`ApplicationError`, `TransportError`,
+`IdleTimeoutError`), with `Remote` for who said it.
+
+**Whose request it was**: `Options.on_error_of` is `http.on_error` with the token. Where it is set each connection's `on_error` is a
+function of its `Peer`, which outlives the last handler; where it is not, nothing stands between `ServerConnection` and the hook.
 
 QUIC and TLS do not use the configuration after `App.gone`: the connection is over by then or is destroyed without another
 packet, and an object of TLS that is destroyed does not read it.
@@ -1501,6 +1516,10 @@ over a kernel's QUIC sockets has to answer these.
   35 killed, 11 equivalent or unobservable, 0 open. Equivalent: cost only (a look more, the capacity of a buffer: five
   places), and conditions that another one covers (four). Unobservable: a race of a request with `deinit`, and a wipe
   that safe builds overwrite anyway.
+- **Mutation 2027-01-02, delta of the reasons of refusals (30 mutants in `session`, `server`, `user_engine` and `serve`: the
+  names of what a request did wrong, one report for a request, `on_error_of`, `gone_why` and how a connection
+  ended):** 30 killed, 0 open. An independent read-only review of the change found no fault in the code; the example for
+  who bans clients counted ends that are this server's own, which is corrected.
 - **Mutation 2026-12-30, the server's remembered tokens and rate of Retries (12 mutants in `user_engine`,
   ReleaseSafe):** 12 killed, 0 open. What `admit` hears of a first use (only a Retry proves; any token proves), the table
   (never made, not handed to the endpoints, left behind by `deinit` and by an `init` that fails after it, which the

@@ -550,46 +550,75 @@ test "detached: a stream without window is refused and told of room once there i
     try app.hub.expectRight();
 }
 
-test "detached: a push longer than any window the client gave is not one to wait with" {
+test "detached: a push no longer than the window HTTP/2 begins with waits for room, and a longer one only if the client ever gave so much" {
     var app: App = .{};
     var r: Rig = undefined;
-    try start(&r, &app, .{ .window = 10 });
+    // No credit for any stream at first.
+    try start(&r, &app, .{ .window = 0 });
     defer stop(&r, &app);
     const a = try open(&r, &app);
-    try testing.expectError(error.Overloaded, app.hub.push(a, 11));
-    try app.hub.push(a, 10);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 10));
-    try testing.expectError(error.Overloaded, app.hub.push(a, 11));
-    // One that gives its streams more by and by has shown that there may be more.
-    try r.conn.sendWindowUpdate(&r.wire, a, 1000);
+    try testing.expectError(error.WouldBlock, app.hub.push(a, h2.default_initial_window_size));
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 11));
+    // A client that leaves its windows alone would never have room for it. The one before still waits.
+    try testing.expectError(error.Overloaded, app.hub.push(a, h2.default_initial_window_size + 1));
+    try r.conn.sendWindowUpdate(&r.wire, a, 10);
+    try ping(&r);
+    try testing.expectEqual(0, app.hub.get(a).rooms);
+    try r.conn.sendWindowUpdate(&r.wire, a, 1);
     try ping(&r);
     try app.hub.untilRooms(a, 1);
-    try testing.expectError(error.Overloaded, app.hub.push(a, 1001));
-    try app.hub.push(a, 990);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 1000));
-    try testing.expectError(error.Overloaded, app.hub.push(a, 1001));
-    try receiveOctets(&r, a, 1000);
-    try r.conn.sendWindowUpdate(&r.wire, a, 990);
+    try app.hub.push(a, 11);
+    try receiveOctets(&r, a, 11);
+    // One that gives its streams more by its settings.
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 3000));
+    try h2.encodeSettings(testing.allocator, &r.wire, .{ .initial_window_size = 3000 });
+    r.conn.streams.getPtr(a).?.recv_window += 3000; // (`conn` was not told)
     try ping(&r);
     try app.hub.untilRooms(a, 2);
-    try app.hub.push(a, 1000);
-    try receiveOctets(&r, a, 2000);
-    // And by its settings.
-    try h2.encodeSettings(testing.allocator, &r.wire, .{ .initial_window_size = 3000 });
-    try ping(&r);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 3000)); // it has 2990 now
-    try testing.expectError(error.Overloaded, app.hub.push(a, 3001));
-    // The window of the connection is such a bound as well: 2000 of its 65535 are used.
+    try app.hub.push(a, 3000);
+    try receiveOctets(&r, a, 3011);
+    // The stream has room, the connection (3011 of its 65,535 are used) does not.
     const b = try open(&r, &app);
     try r.conn.sendWindowUpdate(&r.wire, b, 1 << 20);
     try ping(&r);
-    try testing.expectError(error.Overloaded, app.hub.push(b, 65_536));
+    try testing.expectError(error.Overloaded, app.hub.push(b, 150_000));
+    try testing.expectError(error.WouldBlock, app.hub.push(b, 65_000));
     try r.conn.sendWindowUpdate(&r.wire, 0, 100_000);
     try ping(&r);
+    try app.hub.untilRooms(b, 1);
     try app.hub.push(b, 150_000);
-    try testing.expectError(error.WouldBlock, app.hub.push(b, 163_535));
-    try testing.expectError(error.Overloaded, app.hub.push(b, 163_536));
     try receiveOctets(&r, b, 150_000);
+    // What was given once may be given again. A stream that had less has to be given it first.
+    try testing.expectError(error.WouldBlock, app.hub.push(b, 150_000));
+    try testing.expectError(error.Overloaded, app.hub.push(a, 150_000));
+    try app.hub.expectRight();
+}
+
+test "detached: a push as long as what the client gives every stream at first waits for room, though the handler has used some of it" {
+    var app: App = .{ .greets = 50_000 };
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .window = 100_000 });
+    defer stop(&r, &app);
+    try r.conn.sendWindowUpdate(&r.wire, 0, 100_000);
+    try ping(&r);
+    const a = try ask(&r, "/events");
+    try receiveOctets(&r, a, 50_000);
+    try app.hub.until(a, .open);
+    try testing.expectError(error.Overloaded, app.hub.push(a, 100_001));
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 100_000));
+    try r.conn.sendWindowUpdate(&r.wire, a, 50_000);
+    try ping(&r);
+    try app.hub.untilRooms(a, 1);
+    try app.hub.push(a, 100_000);
+    try receiveOctets(&r, a, 150_000);
+    // What it gave once is remembered also where no push was refused meanwhile.
+    try r.conn.sendWindowUpdate(&r.wire, a, 140_000);
+    try r.conn.sendWindowUpdate(&r.wire, 0, 150_000);
+    try ping(&r);
+    try app.hub.push(a, 60_000);
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 140_000));
+    try testing.expectError(error.Overloaded, app.hub.push(a, 140_001));
+    try receiveOctets(&r, a, 210_000);
     try app.hub.expectRight();
 }
 
@@ -911,6 +940,54 @@ test "detached: an end there is no memory for is a reset, and without memory for
         }
         try app.hub.expectRight();
     }
+}
+
+test "detached: one that the client resets has given its place to the request behind it" {
+    var app: App = .{};
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .limits = .{ .max_concurrent_streams = 1 } });
+    defer stop(&r, &app);
+    const a = try open(&r, &app);
+    try app.waitQuiet(0);
+    r.conn.remote_settings.max_concurrent_streams = null;
+    // In one flight: nobody can have been told of the end by then.
+    try r.conn.sendRstStream(&r.wire, a, .cancel);
+    const b = try ask(&r, "/events");
+    const s = &r.seen[b / 2 % 16];
+    while (s.status == 0 and s.reset == null) try r.receive();
+    try testing.expectEqual(null, s.reset);
+    try app.hub.until(b, .open);
+    try app.hub.until(a, .gone);
+    try app.hub.expectRight();
+}
+
+test "detached: a client that resets them faster than the hook is told gets no more than twice its streams" {
+    var go: std.atomic.Value(bool) = .init(false);
+    var app: App = .{};
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .limits = .{ .max_concurrent_streams = 1 } });
+    defer stop(&r, &app);
+    defer go.store(true, .release);
+    r.conn.remote_settings.max_concurrent_streams = null;
+    app.hub.stall = &go;
+    // The handler's task is in the hook with this, and nothing else can be told.
+    const a = try ask(&r, "/events");
+    try App.soon(&app.hub.stalls);
+    try r.conn.sendRstStream(&r.wire, a, .cancel);
+    const b = try ask(&r, "/events");
+    const s = &r.seen[b / 2 % 16];
+    while (s.status == 0 and s.reset == null) try r.receive();
+    try testing.expectEqual(null, s.reset);
+    try App.untilCount(&app.pool.busy, 1);
+    // Two that are over and not told: the next has to wait.
+    try r.conn.sendRstStream(&r.wire, b, .cancel);
+    try testing.expectEqual(.refused_stream, (try r.receiveUntilEnd(try ask(&r, "/events"))).reset);
+    go.store(true, .release);
+    try app.hub.until(a, .gone);
+    try app.hub.until(b, .gone);
+    try app.waitQuiet(0);
+    try expectServes(&r);
+    try app.hub.expectRight();
 }
 
 test "detached: what waits for a client that reads nothing is bounded, and who was refused is told when it is out" {

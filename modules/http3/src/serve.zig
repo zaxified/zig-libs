@@ -46,6 +46,9 @@ pub const Options = struct {
     signers: Signers = .{},
     /// Who gets a connection. Null: everybody there is room for.
     admission: ?Admission = null,
+    /// `http.on_error` that is also told whose connection it is. With both set both are called, `http.on_error` first.
+    on_error_of: ?ErrorOfFn = null,
+    on_error_of_ctx: ?*anyopaque = null,
     /// How clients prove their address, and how much goes there before. `Server.setAddressCheck` changes it.
     address_check: AddressCheck = .{},
     /// So many clients that come back within a day with the token of an earlier visit are remembered, and then the first
@@ -263,6 +266,10 @@ pub const Admission = struct {
     /// nothing of the verdict is used from here on. Also when the client got no connection after all, which may be
     /// before `turn` returns. In `deinit` it is called on the thread of that, for workers that had not left.
     gone: ?*const fn (ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void = null,
+    /// How the connection ended. Once for each `.accept`, as `gone`, right before it and with the same token. A
+    /// handler may have kept both waiting: that is when the last one has left, not when the connection closed. `end` is
+    /// good during the call.
+    gone_why: ?*const fn (ctx: ?*anyopaque, worker: usize, token: ?*anyopaque, end: *const End) void = null,
     /// For limits by address that do not cost everybody the round trip of a `.prove`: a client that was accepted with
     /// `Client.proved` false has now proved the address in `client`. From here on it can be held against that address.
     ///
@@ -281,6 +288,34 @@ pub const Admission = struct {
     /// have taken the old one from `peerOf` and still use it, so keep that until `gone`. False: its connection is closed with
     /// H3_EXCESSIVE_LOAD, and `gone` comes as ever.
     proved: ?*const fn (ctx: ?*anyopaque, worker: usize, client: *const Client, token: *?*anyopaque) bool = null,
+
+    /// The first that ended it counts: what the other side says to that is not recorded.
+    pub const End = struct {
+        by: By = .us,
+        /// Who gave `code`.
+        layer: enum {
+            /// QUIC and TLS below it. For a fault of the client, `by` is `.us`: this side found it.
+            transport,
+            /// HTTP/3: `http3.error_code`. A server that is done says H3_NO_ERROR.
+            application,
+        } = .transport,
+        /// What the close said. Null where there was none: `.timeout`, a client that has lost the connection (a
+        /// stateless reset), one that never got it, and one the server left without a word as it stopped.
+        code: ?u62 = null,
+        /// The handshake was over by then.
+        handshake_done: bool = false,
+        /// Of `code`, if TLS gave it: the alert we sent (`.us`), or the client's (`.peer`), such as bad_certificate (42)
+        /// or unknown_ca (48) for a certificate of ours that it does not take.
+        tls_alert: ?u8 = null,
+
+        pub const By = enum {
+            us,
+            peer,
+            /// Nothing was heard for the idle timeout, the handshake took too long, or nobody answers at the client's
+            /// address any more.
+            timeout,
+        };
+    };
 
     pub const Client = struct {
         /// At a socket for both families (`[::]`) a client of IPv4 is `::ffff:a.b.c.d`, an `.ip6`. A list of addresses has
@@ -321,6 +356,11 @@ pub const Admission = struct {
         token: ?*anyopaque = null,
     };
 };
+
+/// `Options.on_error_of`. `token` is that of `Admission.Accept`, or what `Admission.proved` put in its place, and null
+/// without an `admission`. The rest is as `http.Server.ErrorFn` has it. Called on the worker or on a handler's
+/// thread, for one connection on both at once if it comes to that; never after its `Admission.gone`.
+pub const ErrorOfFn = *const fn (ctx: ?*anyopaque, token: ?*anyopaque, kind: http.Server.ErrorKind, err: ?anyerror, status: u16, peer: ?Io.net.IpAddress) void;
 
 /// What is known of the client of a request beside `Request.peer`. The slices are good as long as the handler runs.
 pub const Peer = struct {

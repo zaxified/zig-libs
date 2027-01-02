@@ -55,6 +55,7 @@ test {
     _ = server;
     _ = @import("server_test.zig");
     _ = @import("server_state_test.zig");
+    _ = @import("refusals_test.zig");
     _ = @import("server_info_test.zig");
     _ = @import("server_scenarios_test.zig");
     _ = @import("server_clients_test.zig");
@@ -70,6 +71,7 @@ test {
     _ = @import("serve_hosts_test.zig");
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
+    _ = @import("serve_end_test.zig");
     _ = @import("serve_memory_test.zig");
     _ = @import("serve_memory_crowd_test.zig");
     _ = @import("serve_uni_test.zig");

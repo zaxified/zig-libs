@@ -176,17 +176,23 @@ pub const Rig = struct {
     /// The server's memory comes from `gpa`, which its tasks use at once.
     pub fn startOn(r: *Rig, gpa: std.mem.Allocator, options: h2_server.Options) !void {
         r.gpa = gpa;
-        return r.begin(options, .{ .initial_window_size = 1 << 30 }, 1 << 30, null);
+        return r.begin(options, .{ .initial_window_size = 1 << 30 }, 1 << 30, .{ .stall_ms = null });
+    }
+
+    /// Without a dispatcher: the handlers run on the connection's own task, one by one.
+    pub fn startAlone(r: *Rig, options: h2_server.Options) !void {
+        r.gpa = testing.allocator;
+        return r.begin(options, .{ .initial_window_size = 1 << 30 }, 1 << 30, .none);
     }
 
     /// The connection's own window stays as it is at first. `stall_ms`: the
     /// handlers' clock for a peer that gives no room. A `dispatcher` given is kept.
     pub fn startWith(r: *Rig, options: h2_server.Options, settings: h2.Settings, stall_ms: ?u32) !void {
         r.gpa = testing.allocator;
-        return r.begin(options, settings, 0, stall_ms);
+        return r.begin(options, settings, 0, .{ .stall_ms = stall_ms });
     }
 
-    fn begin(r: *Rig, options: h2_server.Options, settings: h2.Settings, room: u31, stall_ms: ?u32) !void {
+    fn begin(r: *Rig, options: h2_server.Options, settings: h2.Settings, room: u31, tasks: union(enum) { none, stall_ms: ?u32 }) !void {
         const gpa = testing.allocator;
         r.threaded = .init(gpa, .{});
         r.io = r.threaded.io();
@@ -194,10 +200,13 @@ pub const Rig = struct {
         r.to_client = .init(r.io, 8 * 1024, &r.bufs[1]);
         r.threads = .{};
         r.options = options;
-        if (options.dispatcher == null) {
-            r.options.dispatcher = r.threads.dispatcher();
-            r.options.dispatcher.?.stall_timeout_ms = stall_ms;
-        }
+        if (options.dispatcher == null) switch (tasks) {
+            .none => {},
+            .stall_ms => |ms| {
+                r.options.dispatcher = r.threads.dispatcher();
+                r.options.dispatcher.?.stall_timeout_ms = ms;
+            },
+        };
         r.conn = .init(gpa, .client, .{ .settings = settings });
         r.wire = .empty;
         r.events = .empty;

@@ -261,7 +261,7 @@ fn events(req: *Request, rw: *ResponseWriter) !void {
     rw.detach();
 }
 
-fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.DetachedEvent) void {
+fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http.mux.DetachedEvent) void {
     // `d.ptr` is what `connectionOf` gave. Take the lock under which you push: after `.gone` nothing may
     // be pushed any more, for the connection may be freed as soon as this returns.
 }
@@ -493,6 +493,27 @@ one that `admit` let in unproved and whose host is at the bound at the end of it
 
 A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
 client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.
+
+To ban who misbehaves, two more hooks have the token. `on_error_of` is `http.on_error` with it: a refused request has a name of
+`http.Server.RefusedError` (`error.MalformedHead`, `error.BodyTooLarge` …). `Admission.gone_why` comes right before `gone` and says how the
+connection ended: by whom, with which code, and whether TLS refused it. Not every end or refusal is the client's fault: this side also
+closes for limits and failures of its own (H3_EXCESSIVE_LOAD, INTERNAL_ERROR, CONNECTION_REFUSED), and a request in early data that is to be
+sent again is refused with `error.UnsafeEarlyData`. So name what you count.
+
+```zig
+fn refused(ctx: ?*anyopaque, token: ?*anyopaque, kind: http.Server.ErrorKind, err: ?anyerror, status: u16, peer: ?std.Io.net.IpAddress) void {
+    if (kind == .request_refused and err.? != error.UnsafeEarlyData) visitOf(token).strikes(err.?); // on any thread
+}
+fn goneWhy(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque, end: *const http3.Admission.End) void {
+    if (end.by != .us or end.layer != .application) return;
+    switch (end.code orelse return) {
+        http3.error_code.frame_unexpected, http3.error_code.frame_error, http3.error_code.settings_error => visitOf(token).strikes(error.Protocol),
+        else => {},
+    }
+}
+// Options: .on_error_of = refused, .admission = .{ …, .gone_why = goneWhy }
+```
+
 In a handler `server.peerOf(req)` has that token, the name the client asked for (SNI), its certificate and the cipher suite.
 
 And `server.connectionInfo(req)` has the figures of the request's connection, read by its worker during the call:

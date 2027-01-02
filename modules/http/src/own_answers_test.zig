@@ -301,14 +301,14 @@ const Threads = struct {
 /// ignored: RFC 9113 §4.1).
 /// `refused` says that it was asked for: without that a test passes or fails on
 /// whatever else happens to want as much.
-const Starve = struct {
+pub const Starve = struct {
     armed: std.atomic.Value(bool) = .init(false),
 
     refused: std.atomic.Value(u32) = .init(0),
 
     const size = 16384;
 
-    fn allocator(s: *Starve) Allocator {
+    pub fn allocator(s: *Starve) Allocator {
         return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {

@@ -848,7 +848,7 @@ pub fn Pool(comptime E: type) type {
 
         fn took(p: *Self, pl: *Place, event: H3.Event) void {
             switch (event) {
-                .settings, .delivered, .head_too_large => {},
+                .settings, .delivered, .head_too_large, .request_fault => {},
                 .datagram => |d| if (find(pl, d.id)) |x| {
                     x.acquire();
                     defer x.release();

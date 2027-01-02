@@ -63,6 +63,8 @@ const Peer = struct {
     h3: server.ServerConnection(Carrier) = undefined,
     /// With `Connections.max_memory`: what is allocated for `h3`, on any thread.
     held: Held = undefined,
+    /// For `Admission.gone_why`. The worker's.
+    end: serve.Admission.End = .{},
 
     /// Adds what goes through it to a number of its own and to one of the worker.
     ///
@@ -169,6 +171,14 @@ const Peer = struct {
         }
     };
 
+    /// `server.Options.on_error` with `Options.on_error_of`: on the worker, or on a handler's thread, for which `p` stays.
+    fn onError(ctx: ?*anyopaque, kind: http.Server.ErrorKind, err: ?anyerror, status: u16, peer: ?Io.net.IpAddress) void {
+        const p: *Peer = @ptrCast(@alignCast(ctx.?));
+        const a = p.app;
+        if (a.http.on_error) |hook| hook(a.http.on_error_ctx, kind, err, status, peer);
+        a.on_error_of.?(a.on_error_of_ctx, p.token.load(.acquire), kind, err, status, peer);
+    }
+
     /// `server.Options.wake`: on a handler's thread, with the gate held.
     fn wake(ctx: ?*anyopaque) void {
         const p: *Peer = @ptrCast(@alignCast(ctx.?));
@@ -218,6 +228,9 @@ const App = struct {
     /// That of `http`, or what `attach` brought.
     dispatcher: ?http.mux.Dispatcher,
     admission: ?serve.Admission,
+    /// Of `serve.Options`.
+    on_error_of: ?serve.ErrorOfFn,
+    on_error_of_ctx: ?*anyopaque,
     /// `Connections.per_address`: the connections of each host here. The worker's.
     hosts: host_share.Connections,
     /// `Handlers.per_address`: what each host has of the server's pool, for all workers. Null: no pool, or no share.
@@ -304,7 +317,7 @@ const App = struct {
         }
         // Here and not in `open`: the client's configuration has to be somewhere before that.
         const p = a.gpa.create(Peer) catch {
-            a.giveBack(how.token);
+            a.giveBack(how.token, &.{});
             return .refuse;
         };
         if (a.counts) _ = a.shared.octets.fetchAdd(@sizeOf(Peer), .monotonic);
@@ -364,6 +377,10 @@ const App = struct {
         o.dispatcher = a.dispatcher;
         o.wake = Peer.wake;
         o.wake_ctx = p;
+        if (a.on_error_of != null) {
+            o.on_error = Peer.onError;
+            o.on_error_ctx = p;
+        }
         if (a.shares) |x| if (o.dispatcher) |*d| {
             d.ctx = p;
             d.spawn = Peer.spawn;
@@ -386,6 +403,7 @@ const App = struct {
 
     pub fn notice(a: *App, conn: *Conn, c: *Connection, n: quic.connection.Notice) void {
         if (n != .connected) return;
+        conn.*.end.handshake_done = true;
         // Not without them: a handler could not tell a client without a certificate from one it was not told of.
         const facts = Peer.Facts.take(a.gpa, c) catch return c.fail(.internal_error, null);
         if (a.counts) _ = a.shared.octets.fetchAdd(facts.bytes().len, .monotonic);
@@ -438,6 +456,8 @@ const App = struct {
     pub fn gone(a: *App, conn: *Conn) void {
         const p = conn.*;
         defer a.settle();
+        // The connection is there until this returns.
+        if (p.carrier.c.isOver()) endOf(&p.end, p.carrier.c.closed);
         // First: a handler that ends from here on may be the last.
         p.orphan.store(true, .release);
         p.h3.abandon();
@@ -445,6 +465,23 @@ const App = struct {
         if (a.finished(p)) return;
         p.next = a.leaving;
         a.leaving = p;
+    }
+
+    fn endOf(end: *serve.Admission.End, closed: quic.connection.Closed) void {
+        end.by, const why: ?quic.connection.Close = switch (closed) {
+            .local => |x| .{ .us, x },
+            .peer => |x| .{ .peer, x },
+            .stateless_reset => .{ .peer, null },
+            .idle_timeout, .handshake_timeout, .path_lost => .{ .timeout, null },
+            // A client's.
+            .version_mismatch, .peer_unreachable => .{ .peer, null },
+        };
+        const x = why orelse return;
+        end.code = x.code;
+        switch (x.space) {
+            .application => end.layer = .application,
+            .transport => end.tls_alert = quic.TransportError.cryptoAlert(@fromBackingInt(x.code)),
+        }
     }
 
     /// Frees `p` if no handler runs. If one does it will call `Peer.wake`: `drive` said so under the
@@ -469,14 +506,16 @@ const App = struct {
             a.gpa.free(f.bytes());
         }
         const token = p.token.raw;
+        const end = p.end;
         if (p.host) |host| a.hosts.leave(host);
         a.gpa.destroy(p);
         if (a.counts) _ = a.shared.octets.fetchSub(size, .monotonic);
-        a.giveBack(token);
+        a.giveBack(token, &end);
     }
 
-    fn giveBack(a: *App, token: ?*anyopaque) void {
+    fn giveBack(a: *App, token: ?*anyopaque, end: *const serve.Admission.End) void {
         const x = a.admission orelse return;
+        if (x.gone_why) |f| f(x.ctx, a.index, token, end);
         if (x.gone) |f| f(x.ctx, a.index, token);
     }
 
@@ -627,6 +666,8 @@ pub const Engine = struct {
                 .http = setup.http,
                 .dispatcher = setup.http.dispatcher,
                 .admission = o.admission,
+                .on_error_of = o.on_error_of,
+                .on_error_of_ctx = o.on_error_of_ctx,
                 .hosts = .{ .most = n.per_address orelse @max(1, n.max / 4) },
                 .shares = setup.shares,
                 .names = setup.host_names,
@@ -988,6 +1029,7 @@ test "a client there is no memory for is refused, and `Admission.gone` has its t
     const Door = struct {
         given: u32 = 0,
         back: ?*anyopaque = null,
+        why: ?serve.Admission.End = null,
 
         fn admit(ctx: ?*anyopaque, _: usize, _: *const serve.Admission.Client) serve.Admission.Verdict {
             const d: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -997,8 +1039,14 @@ test "a client there is no memory for is refused, and `Admission.gone` has its t
 
         fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void {
             const d: *@This() = @ptrCast(@alignCast(ctx.?));
-            std.debug.assert(worker == 7 and d.back == null);
+            std.debug.assert(worker == 7 and d.back == null and d.why != null);
             d.back = token;
+        }
+
+        fn goneWhy(ctx: ?*anyopaque, _: usize, token: ?*anyopaque, end: *const serve.Admission.End) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(token == ctx and d.why == null);
+            d.why = end.*;
         }
     };
     var door: Door = .{};
@@ -1008,13 +1056,35 @@ test "a client there is no memory for is refused, and `Admission.gone` has its t
     a.counts = false;
     a.hosts = .{ .most = 0 };
     a.shares = null;
-    a.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone };
+    a.admission = .{ .ctx = &door, .admit = Door.admit, .gone = Door.gone, .gone_why = Door.goneWhy };
     var in: quic.endpoint.Incoming = undefined;
     in.remote = .{ .ip4 = .loopback(443) };
     in.validated = .no;
     try std.testing.expect(a.incoming(&in) == .refuse);
     try std.testing.expectEqual(1, door.given);
     try std.testing.expectEqual(@as(?*anyopaque, &door), door.back);
+    try std.testing.expectEqual(serve.Admission.End{ .by = .us }, door.why.?);
+}
+
+test "how a connection ended, of every end that `quic` knows" {
+    const End = serve.Admission.End;
+    const Closed = quic.connection.Closed;
+    for ([_]struct { Closed, End }{
+        .{ .idle_timeout, .{ .by = .timeout } },
+        .{ .handshake_timeout, .{ .by = .timeout } },
+        .{ .path_lost, .{ .by = .timeout } },
+        .{ .stateless_reset, .{ .by = .peer } },
+        .{ .{ .version_mismatch = null }, .{ .by = .peer } },
+        .{ .peer_unreachable, .{ .by = .peer } },
+        .{ .{ .local = .{ .space = .application, .code = 0x128 } }, .{ .by = .us, .layer = .application, .code = 0x128 } },
+        .{ .{ .local = .{ .space = .transport, .code = 0x128 } }, .{ .by = .us, .code = 0x128, .tls_alert = 40 } },
+        .{ .{ .peer = .{ .space = .transport, .code = 0x0a } }, .{ .by = .peer, .code = 0x0a } },
+        .{ .{ .peer = .{ .space = .transport, .code = 0x200 } }, .{ .by = .peer, .code = 0x200 } },
+    }) |c| {
+        var end: End = .{};
+        App.endOf(&end, c[0]);
+        try std.testing.expectEqual(c[1], end);
+    }
 }
 
 test "a configuration of a connection has early data only with tickets of its own" {

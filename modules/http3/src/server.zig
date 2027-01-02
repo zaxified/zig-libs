@@ -57,21 +57,10 @@ pub const Turn = enum {
     done,
 };
 
-/// A response that stays open (`ResponseWriter.detach`), by the id of its stream.
-/// Tags may be added: a `switch` over it in a program wants an `else`.
-pub const DetachedEvent = union(enum) {
-    /// `Detached.push` may be called for it, from any task.
-    open: u62,
-    /// It is over: ended by `Detached.close`, by the peer, by a clock, or with the connection. Comes
-    /// once for each `open`. A push may have found out before (`error.StreamGone`).
-    gone: u62,
-    /// A push said `error.WouldBlock`, and there is room now for as many octets as it had: push again. Once for
-    /// that push, and for the latest one if several said it; a push of as much that succeeds meanwhile takes the
-    /// event away. Never after `gone`. Another push may take the room first. A push that was refused wakes
-    /// nobody: what was pushed before it has to be flushed, or the event waits for something else to happen.
-    /// Only a refused `push` asks for it, not a `writable` that said little.
-    room: u62,
-};
+/// That of `http.mux`, so that one hook serves HTTP/2 and HTTP/3. Here a clock ends a response too (`.gone`), another push may take
+/// the room of a `.room` also while the hook runs, and a push that was refused wakes nobody: what was pushed before it has
+/// to be flushed, or the `.room` waits for something else to happen.
+pub const DetachedEvent = mux.DetachedEvent;
 
 /// The connection of a request, as `Detached.ptr` names it. A handler that leaves its answer open notes this and
 /// `Request.stream_id`, by which `Options.on_detached` knows the answer again: the id alone is one of many
@@ -1163,7 +1152,15 @@ pub fn ServerConnection(comptime T: type) type {
         fn onEvent(c: *Self, q: *T, event: Session.Event) void {
             switch (event) {
                 .head => |h| c.onHead(q, h.id, h.fields, h.early),
-                .head_too_large => |id| c.answerHead(q, @backingInt(id), 431),
+                .head_too_large => |id| c.answerHead(q, @backingInt(id), 431, error.HeadTooLarge),
+                .request_fault => |x| {
+                    const first = first: {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        break :first Core.refused(c, @backingInt(x.id));
+                    };
+                    if (first) Core.reportError(c, .request_refused, x.why, 0);
+                },
                 .body => |id| if (c.find(@backingInt(id))) |o| {
                     o.more_body = true;
                 },
@@ -1239,7 +1236,7 @@ pub fn ServerConnection(comptime T: type) type {
             }
             if (early and c.opts.early_unsafe == .refuse and !isSafe(list.fields)) {
                 list.deinit(c.gpa);
-                return c.answerHead(q, id, 425);
+                return c.answerHead(q, id, 425, error.UnsafeEarlyData);
             }
             const taken = blk: {
                 const o = c.add(id) orelse break :blk false;
@@ -1262,12 +1259,12 @@ pub fn ServerConnection(comptime T: type) type {
         }
 
         /// The server's own answer to a request no handler hears of. Its body is not read.
-        fn answerHead(c: *Self, q: *T, id: u62, status: u16) void {
+        fn answerHead(c: *Self, q: *T, id: u62, status: u16, why: http.Server.RefusedError) void {
             const sid: transport.StreamId = @fromBackingInt(id);
             const o = c.add(id) orelse return c.session.abort(q, sid, code.request_rejected);
             // Of a head that was too large the session reads no more by itself.
             if (status == 431) o.read_over = true else o.stop_reading = true;
-            if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .request_refused, null, status, c.opts.peer);
+            Core.reportError(c, .request_refused, why, status);
             c.gate.lock();
             defer c.gate.unlock();
             // Not a HEAD request: that is safe, and of one too large the method went with the head.

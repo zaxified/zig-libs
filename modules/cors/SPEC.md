@@ -254,6 +254,11 @@ server's (parsing the longer head, writing more headers), which tower-http's net
 
 ## Backlog / deferred
 
+- **`applyActual` replaces a `Vary` that was set before it** (2027-01-02, a consumer's request; read in the code). It uses
+  `setHeaderStatic`, which replaces by name, so what a layer before it said the answer depends on is lost, and a shared cache
+  may give one client the answer of another. Until then run it before everything else that sets `Vary`. Wanted: add to the field
+  without naming `Origin` twice, as rs/cors and tower-http do; the preflight, where nothing else ran, may stay as it is.
+  BEHAVIOURAL. Size: S.
 
 ## Anchoring
 
