@@ -445,4 +445,7 @@ The bench is `zig build bench-staticfiles` (`BENCH_ROUNDS=5`, ReleaseFast); the 
 
 ## Backlog / deferred
 
-None open.
+- **`Vary` replaces one that was set before** (2027-01-02, a consumer's request; read in the code). The handler sets it with
+  `setHeader`, which replaces by name, so what a layer around it said the answer depends on (`Origin`) is lost, and a shared cache may
+  give one origin the answer of another. `cors.applyActual` has the same fault (its SPEC). Wanted: one helper in `http` for both
+  (`ResponseWriter.addVary`, which leaves out a field name that is listed already; RFC 9110 section 12.5.5). BEHAVIOURAL. Size: S.
