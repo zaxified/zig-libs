@@ -9,20 +9,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `Limits.max_concurrent_streams` until its `gone` was told. A client at the limit that reset one and sent its next request in
   the same flight had that refused (REFUSED_STREAM). Only where more than the limit wait to be told, because the hook is slow, do those
   above it count.
-- **2027-01-02** — **BEHAVIOURAL (server, HTTP/2, responses left open beside a dispatcher):** `Detached.push` says
-  `error.WouldBlock`, and `room` follows, for every length the client could still give room for. It said `error.Overloaded`, with no `room`, for
-  one longer than any window the client had given so far, so a client that begins with a window of 0 and gives credit by and
-  by lost its stream to an embedder that closes on that. `Overloaded` is now for more than 2^31 - 1 octets at once, for memory and for a full
-  dispatcher.
+- **2027-01-02** — **BEHAVIOURAL (server, HTTP/2, responses left open beside a dispatcher):** `Detached.push` of up to 65,535 octets,
+  the window HTTP/2 begins with, never says `error.Overloaded` for its length: it is `error.WouldBlock`, and `room` follows when the
+  client gives that much. It said `Overloaded`, with no `room`, for what was longer than any window the client had given so far, so a client
+  that begins with a window of 0 and gives credit by and by lost its stream to an embedder that closes on that. A longer push is
+  `Overloaded` as before unless the client once gave as much: cut it.
 - **2027-01-02** — **BEHAVIOURAL (server):** `on_error` says why a request was refused. `ErrorKind.request_refused` comes with a name of
   the new closed set `Server.RefusedError` (`error.BadTarget`, `error.HostMismatch`, `error.MalformedTrailers` …, each documented there)
   over HTTP/1.1, HTTP/2 and HTTP/3, where `err` was null before: **a hook that took `err == null` for "refused" has to look at `kind`**.
   Over HTTP/2 and HTTP/3 it is now also called for the requests that were refused in silence: those answered at their head
-  (400, 413, 414, 415, 501; the status is told) and those whose stream was reset for what they said (status 0). A handler that
-  fails because its request was refused so is not reported beside it. A collected body there is no memory for is `server_failed` with
+  (400, 413, 414, 415, 501; the status is told) and those whose stream was reset for what they said (status 0). A handler
+  that fails because its read of the body failed for that is not reported beside it. A collected body there is no memory for is `server_failed` with
   `error.OutOfMemory`, still answered 413. Nothing of the request is in the error. The names are those of what the client
   did, so several places have one name; a head with several faults has the name of one of them.
-- **2027-01-02** — **BEHAVIOURAL (server, HTTP/2):** two more tags of `Server.ErrorKind` (an exhaustive `switch` over it needs them).
+- **2027-01-02** — **BREAKING (enum), BEHAVIOURAL (server, HTTP/2):** two more tags of `Server.ErrorKind`: an exhaustive `switch` over it needs them.
   `connection_violated`: the client broke a rule of the whole connection, which ends with GOAWAY; once, with the error of the h2 layer
   (`error.FlowControlError`, `error.CompressionError`, and `error.EnhanceYourCalm` for a flood). `stream_violated`: it broke one of a
   stream, which is reset; the same errors, at most `h2_limits.max_reset_streams` times and once more for a connection. Of the
@@ -30,6 +30,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   embedder has to expect.
 - **2027-01-02** — **FIX (server, HTTP/2 with a dispatcher):** `on_error` is called without the connection's lock for `error.HeadTimeout`
   too. A hook that used `Detached` or a `LeftTunnel` of the connection there waited for itself for ever.
+- **2027-01-02** — **FIX (server, HTTP/2 without a dispatcher):** after a client broke the rules of the connection it is not read
+  again. A handler that read its body then, or the connection's loop behind it, read once more, and the client was sent the same GOAWAY
+  a second time.
 - **2027-01-02** — **ADDITIVE (for a session of `mux` of your own):** `mux.headFault` names what was wrong with a head that
   `mux.checkHead` did not take, `Mux(S).refused` marks a request whose stream the session ends for what the client sent,
   and `Mux(S).reportError` calls `Options.on_error`.

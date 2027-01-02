@@ -993,10 +993,13 @@ const h2_detached_beside = struct {
         const s = t.s;
         const open = s.openResponseWide(id) orelse return error.StreamGone;
         if (bytes.len == 0) return;
+        // (Each push looks, so what the client gave is seen before it is used up.)
+        const most = s.mostEver(open);
         if (bytes.len > s.pushRoom(open)) {
-            // No client can ever give room for as much at once (§6.9.1). Less it may, however
-            // little it gave so far.
-            if (bytes.len > h2.max_window_size) return error.Overloaded;
+            // A client that leaves its windows as they begin never has room for more, and one
+            // that gave more once may again. Less any client may give, however little it gave
+            // so far.
+            if (bytes.len > most) return error.Overloaded;
             open.wanted = bytes.len;
             return error.WouldBlock;
         }
@@ -1108,6 +1111,11 @@ const Session = struct {
     /// The response that is being told of `room`: until the hook returns no other one
     /// takes it.
     offered: ?u31 = null,
+    /// The largest window the client gave the connection (`mostEver`).
+    most_conn: i64 = h2.default_initial_window_size,
+    /// The connection's task has said its last word to the client (`pump`): it
+    /// reads no more, whoever asks it to. A handler on that task may ask again.
+    ended: bool = false,
     /// The connection's task is at a batch of the peer's (`pump`). It asks by
     /// itself afterwards whether the connection is over.
     taking: bool = false,
@@ -1168,6 +1176,8 @@ const Session = struct {
         over: bool = false,
         /// Octets of the last push there was no room for, until `room` is told.
         wanted: usize = 0,
+        /// The largest window its stream was seen with (`mostEver`).
+        most: i64 = h2.default_initial_window_size,
     };
 
     const Fault = struct { kind: Server.ErrorKind, err: anyerror };
@@ -1826,6 +1836,14 @@ const Session = struct {
         return false;
     }
 
+    /// The longest push for `open` that may yet find room: the window every stream
+    /// and connection begins with (§6.9.2), or what the client gave beyond it at some
+    /// time so far. **Caller holds the lock.**
+    fn mostEver(s: *Session, open: *OpenResponse) usize {
+        if (s.conn.stream(open.id)) |st| open.most = @max(open.most, st.send_window);
+        return @intCast(@min(@max(open.most, s.conn.remote_settings.initial_window_size), s.most_conn));
+    }
+
     /// It takes nothing more. `gone` is to be told. **Caller holds the lock.**
     fn retireOpen(s: *Session, open: *OpenResponse) void {
         open.over = true;
@@ -1928,6 +1946,7 @@ const Session = struct {
     /// with `mu` released — that is what keeps PING/SETTINGS/WINDOW_UPDATE
     /// flowing while handlers run.
     pub fn pump(s: *Session) error{Closed}!void {
+        if (s.ended) return error.Closed;
         // Anything `stageWire` left staged goes out BEFORE the blocking read.
         // This is the half that makes staging safe: the peer never waits on
         // bytes that are sitting in `wire` while we wait on the peer.
@@ -1948,7 +1967,10 @@ const Session = struct {
         defer s.gate.announce();
         s.stopClocks();
         s.taking = true;
-        defer s.taking = false;
+        defer {
+            s.taking = false;
+            s.most_conn = @max(s.most_conn, s.conn.conn_send_window);
+        }
         if (s.opts.waits) |w| w.heard.store(w.heard.raw +% 1, .monotonic);
         const bytes = s.in.buffered();
         var chunk: []const u8 = bytes;
@@ -1976,6 +1998,7 @@ const Session = struct {
                 // Every stream stands while a header block is open (§4.3),
                 // so one that takes too long ends the connection, not a stream.
                 if (s.headIsLate()) {
+                    s.ended = true;
                     s.note(.timed_out, error.HeadTimeout);
                     if (s.opts.control) |c| c.head_late = true;
                     s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
@@ -1992,6 +2015,7 @@ const Session = struct {
                 // stream is a peer that goes on, for as long as a handler or
                 // a tunnel keeps the connection.
                 if (s.refused_after_goaway > s.opts.limits.max_concurrent_streams *| 10) {
+                    s.ended = true;
                     s.note(.connection_violated, error.EnhanceYourCalm);
                     s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
                     s.local_goaway = true; // the last word, as above
@@ -2001,8 +2025,7 @@ const Session = struct {
                 return;
             } else |err| {
                 if (s.conn.recoverStreamError()) |v| {
-                    s.note(.stream_violated, err);
-                    core.refused(s, v.stream_id);
+                    if (core.refused(s, v.stream_id)) s.note(.stream_violated, err);
                     h2.encodeRstStream(s.gpa, &s.wire, v.stream_id, v.code) catch
                         return error.Closed;
                     core.dropJob(s, v.stream_id);
@@ -2010,6 +2033,7 @@ const Session = struct {
                     s.flushWire() catch return error.Closed;
                     continue; // drain frames buffered behind the bad one
                 }
+                s.ended = true;
                 if (s.conn.violation) |v| {
                     s.note(.connection_violated, err);
                     s.conn.sendGoaway(&s.wire, v.code, "") catch {};
@@ -2211,8 +2235,7 @@ const Session = struct {
     /// handler at the body sees its read fail, never an end the request did not
     /// have.
     fn malformed(s: *Session, id: u31, why: Server.RefusedError) void {
-        s.note(.request_refused, why);
-        core.refused(s, id);
+        if (core.refused(s, id)) s.note(.request_refused, why);
         _ = s.abort(id, .malformed);
         core.dropJob(s, id);
     }

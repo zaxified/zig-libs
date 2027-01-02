@@ -1154,12 +1154,12 @@ pub fn ServerConnection(comptime T: type) type {
                 .head => |h| c.onHead(q, h.id, h.fields, h.early),
                 .head_too_large => |id| c.answerHead(q, @backingInt(id), 431, error.HeadTooLarge),
                 .request_fault => |x| {
-                    {
+                    const first = first: {
                         c.gate.lock();
                         defer c.gate.unlock();
-                        Core.refused(c, @backingInt(x.id));
-                    }
-                    Core.reportError(c, .request_refused, x.why, 0);
+                        break :first Core.refused(c, @backingInt(x.id));
+                    };
+                    if (first) Core.reportError(c, .request_refused, x.why, 0);
                 },
                 .body => |id| if (c.find(@backingInt(id))) |o| {
                     o.more_body = true;

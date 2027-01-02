@@ -927,7 +927,8 @@ fn withoutADevice(how: Rig.How) !void {
         var out: [64]u8 = undefined;
         try t.send(make.udp4(&out, client4, host4, 4000, 53, "anybody?"));
         try rig.gone();
-        try testing.expectEqual(1, rig.proxy.stats().no_room);
+        // (Counted after the device is said to be gone.)
+        try rig.settles("no_room", 1);
         try testing.expectEqual(0, rig.proxy.stats().to_device);
     }
     a = try rig.ask(path, root.token);

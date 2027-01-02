@@ -367,7 +367,10 @@ pub const ErrorKind = enum {
 /// What a client did that had its request refused: the `err` of
 /// `ErrorKind.request_refused`, the same names over HTTP/1.1, HTTP/2 and
 /// HTTP/3. Nothing of the request is in it. A head can break several rules;
-/// the name is then one of them. Names may be added.
+/// the name is then one of them. Names may be added. What the HTTP/2 layer finds
+/// by itself ends a stream or the connection, and has a name of `h2.Error`: a
+/// header block that is too large is `connection_violated`, trailers that do not
+/// end the stream are `stream_violated`.
 pub const RefusedError = error{
     /// Its head has more octets, or more fields, than are taken (431). Over
     /// HTTP/3 with status 0: a head that had to wait for the table of QPACK

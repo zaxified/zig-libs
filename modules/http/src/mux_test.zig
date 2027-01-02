@@ -159,8 +159,7 @@ const Conn = struct {
     }
 
     fn malformed(s: *Conn, id: StreamId, why: Server.RefusedError) void {
-        s.fault = why;
-        core.refused(s, id);
+        if (core.refused(s, id)) s.fault = why;
         _ = s.abort(id, .malformed);
         core.dropJob(s, id);
     }

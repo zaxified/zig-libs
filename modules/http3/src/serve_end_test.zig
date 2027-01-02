@@ -93,7 +93,7 @@ test "gone_why: who ended a connection, in which layer, with what, and whether i
         var door: Door = .{};
         var o = h.plain(handler, null);
         o.admission = door.admission();
-        if (case == .silence) o.connections.idle_timeout_ms = 200;
+        if (case == .silence) o.connections.idle_timeout_ms = 1000;
         var s: serve.Server = undefined;
         try h.begin(&s, testing.allocator, o);
         defer s.deinit();

@@ -111,7 +111,10 @@ const F = hpack.Field;
 /// Then what `on_error` hears, in every group but `status` and `detached`: a refused request has
 /// a name, those the server had refused in silence are told, and so is a broken stream or
 /// connection; a handler that fails for it is not told beside it. Only `on_error` lines differ:
-/// with those left out, and the handler's put back, every group had its old hash.
+/// with those left out every trace is the old one.
+/// Then 110 sessions of `resets` and 12 of `ends` without a dispatcher: after a violation of the
+/// connection it is not read again. One read, the same GOAWAY a second time and a second report
+/// of it are gone, and nothing else.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
     .{ .group = "malformed", .sessions = 756, .all = 0x69582c1eb8ba29df, .part = 0xf887b5835eb558d9 },
@@ -119,8 +122,8 @@ const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u
     .{ .group = "bodies", .sessions = 4230, .all = 0x87646068579cd52c, .part = 0x5519328191a7633e },
     .{ .group = "trailers", .sessions = 972, .all = 0xe3b235eeca751367, .part = 0x8e5119a59c565c59 },
     .{ .group = "coding", .sessions = 3696, .all = 0xecd5bad58592beae, .part = 0x70017c6d7ed2a91b },
-    .{ .group = "resets", .sessions = 2304, .all = 0xe197e0c4300eb7c0, .part = 0x9462b8fc4e359a8c },
-    .{ .group = "ends", .sessions = 444, .all = 0xc89be71f1f26c525, .part = 0x4cd3d8a3828851be },
+    .{ .group = "resets", .sessions = 2304, .all = 0x98b4feaf85d08225, .part = 0xadcf0cbd1054cda4 },
+    .{ .group = "ends", .sessions = 444, .all = 0x345b958e2bab9184, .part = 0xc349804fc5b704fb },
     .{ .group = "limits", .sessions = 852, .all = 0x49ac14553eff3258, .part = 0x2caa62d5a03aa7de },
     .{ .group = "detached", .sessions = 2112, .all = 0xfc0cd39f1a8871c2, .part = 0x00fdefd9e97c5800 },
     .{ .group = "random", .sessions = 3000, .all = 0x45f67b0898a8ecf9, .part = 0xb4ba138344c44555 },

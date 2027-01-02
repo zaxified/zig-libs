@@ -282,7 +282,7 @@ that fails before its head (500) or behind it (H3_INTERNAL_ERROR); a head that i
 **What `on_error` hears of the client** (2027-01-02). A refused request, by a name of `http.Server.RefusedError`: one answered
 by the server itself, with its status, and one whose stream was reset for what came on it, with 0. The session finds most of the latter and
 says so in `Event.request_fault`, which it returns from the place that resets the stream, so nothing is looked at for a request that is
-right. `limits.resets` bounds them. Not told: H3_REQUEST_REJECTED (the client may send it again; `Stats` counts), a clock, a reset by the
+right. It comes once for a stream, and `limits.resets` bounds those that had no whole answer yet. Not told: H3_REQUEST_REJECTED (the client may send it again; `Stats` counts), a clock, a reset by the
 client. What ends the whole connection is no request's fault: `Admission.gone_why` has that.
 
 **Rejected means not processed.** After H3_REQUEST_REJECTED, or a GOAWAY id not above it, a client may send the request

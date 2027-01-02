@@ -518,6 +518,87 @@ test "on_error, HTTP/2: a request that breaks the rules under its handler is tol
     }
 }
 
+const Busy = struct {
+    begun: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+    reads: bool,
+
+    fn handle(req: *Server.Request, _: *Server.ResponseWriter) anyerror!void {
+        const b: *Busy = @ptrCast(@alignCast(req.context.?));
+        b.begun.store(true, .release);
+        try Hook.until(&b.go);
+        if (b.reads) _ = try req.reader().discardRemaining();
+        return error.DatabaseDown;
+    }
+};
+
+test "on_error, HTTP/2: a request with two faults is told of once, and a handler that failed for a reason of its own is told of beside it" {
+    const host = Client.field(":authority", "t");
+    const length = Client.field("content-length", "5");
+    for ([_]bool{ true, false }) |reads| {
+        var heard: Heard = .{};
+        var busy: Busy = .{ .reads = reads };
+        {
+            var pool: Pool = .{};
+            try pool.start();
+            defer pool.stop();
+            var rig: Rig = undefined;
+            try rig.start(.{
+                .handler = Busy.handle,
+                .context = &busy,
+                .stream_request = streams,
+                .dispatcher = .{ .ctx = &pool, .spawn = Pool.spawn },
+                .on_error = Heard.hook,
+                .on_error_ctx = &heard,
+            });
+            defer rig.stop();
+            defer busy.go.store(true, .release);
+            const id = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", "/stream"), host, length }, false);
+            try rig.send();
+            try Hook.until(&busy.begun);
+            // More than declared, and behind it trailers that are none: both are there before the reset is out.
+            try rig.conn.sendData(&rig.wire, id, "xxxxxx", false);
+            try rig.conn.sendHeaders(&rig.wire, id, &.{Client.field(":path", "/")}, true);
+            try rig.send();
+            while (rig.seen[id / 2 % 16].reset == null) try rig.receive();
+        }
+        const refused: Heard.Event = .{ .kind = .request_refused, .err = error.BodyLengthMismatch, .status = 0 };
+        try heard.expect(if (reads) &.{refused} else &.{ refused, .{ .kind = .handler_failed, .err = error.DatabaseDown, .status = 500 } });
+    }
+}
+
+test "on_error, HTTP/2: a client that goes on after it broke the connection's rules is not read, and not told of again" {
+    const host = Client.field(":authority", "t");
+    var heard: Heard = .{};
+    var reading: Reading = .{};
+    {
+        var rig: Rig = undefined;
+        // (Without a dispatcher the handler itself reads the connection, and behind it its own loop would.)
+        try rig.start(.{
+            .handler = Reading.handle,
+            .context = &reading,
+            .stream_request = streams,
+            .on_error = Heard.hook,
+            .on_error_ctx = &heard,
+        });
+        defer rig.stop();
+        _ = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", "/stream"), host }, false);
+        try rig.send();
+        try Hook.until(&reading.begun);
+        for (0..2) |_| try h2.encodeWindowUpdate(testing.allocator, &rig.wire, 0, (1 << 31) - 1);
+        try rig.send();
+        while (rig.goaways == 0) try rig.receive();
+        try h2.encodeData(testing.allocator, &rig.wire, 9, "x", .{});
+        rig.send() catch {};
+        while (rig.receive()) |_| {} else |_| {}
+        try testing.expectEqual(1, rig.goaways);
+    }
+    // (That the handler's read failed is told too: its request did nothing wrong.)
+    try testing.expectEqual(.connection_violated, heard.events[0].kind);
+    try testing.expectEqualStrings("FlowControlError", Heard.nameOf(heard.events[0].err));
+    for (heard.events[1..heard.n]) |e| try testing.expectEqual(.handler_failed, e.kind);
+}
+
 test "on_error, HTTP/2: a stream that is broken before its handler runs is told of once" {
     const host = Client.field(":authority", "t");
     var client: Client = try .init();

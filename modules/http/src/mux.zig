@@ -86,8 +86,8 @@ pub const Detached = struct {
     /// round of pushes is done. `error.StreamGone` means the stream is dead,
     /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
     /// to retire it. `error.Overloaded`: not taken either, for a reason that no
-    /// event tells the end of (more octets than the protocol, or this side, can
-    /// have room for at once; memory; nobody to send it): send less, try again later, or
+    /// event tells the end of (more octets than the peer, or this side, may ever have
+    /// room for at once; memory; nobody to send it): send less, try again later, or
     /// close the stream. `WouldBlock` has an event, but a peer may keep a stream
     /// without room for ever: a time limit for that is the embedder's.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
@@ -711,9 +711,9 @@ pub const Job = struct {
     too_long: bool = false,
     /// `over_cap` for want of memory, not for what the client sent.
     no_memory: bool = false,
-    /// The stream ended for what the client sent, and `Options.on_error` hears
-    /// so from the owner (`refused`): what its handler fails with for that is no
-    /// second report.
+    /// The request was refused for what the client sent, and `Options.on_error`
+    /// hears so (`refused`): what else is wrong with it, and what its handler's
+    /// read of the body fails with for that, is no second report.
     reported: bool = false,
     /// `Options.stream_request` said yes: dispatch at HEADERS, hand the
     /// handler an incremental body reader, replenish on consumption.
@@ -1719,11 +1719,15 @@ pub fn Mux(comptime Session: type) type {
         }
 
         /// The owner ends the stream `id` for what the client sent, and reports
-        /// that itself (`reportError`, once it has let the gate go): its handler,
-        /// if one runs, fails for it and is not reported again. Before `dropJob`.
-        /// **Caller holds the gate.**
-        pub fn refused(s: *Session, id: StreamId) void {
-            if (s.jobs.getPtr(id)) |job| job.reported = true;
+        /// that itself (`reportError`, once it has let the gate go): a handler
+        /// whose read of the body fails for it is not reported again. Before
+        /// `dropJob`. False: the request was reported before, and is not to be
+        /// once more. **Caller holds the gate.**
+        pub fn refused(s: *Session, id: StreamId) bool {
+            const job = s.jobs.getPtr(id) orelse return true;
+            if (job.reported) return false;
+            job.reported = true;
+            return true;
         }
 
         /// What is checked once per connection. `admit` does it: no response can
@@ -2306,8 +2310,8 @@ pub fn Mux(comptime Session: type) type {
                 // unbounded — never drain it).
                 if (no_memory) {
                     reportError(s, .server_failed, error.OutOfMemory, 413);
-                } else reportError(s, .request_refused, error.BodyTooLarge, 413);
-                _ = respondError(s, id, 413);
+                    _ = respondError(s, id, 413);
+                } else _ = refuseRequest(s, id, error.BodyTooLarge, 413);
                 s.gate.lock();
                 defer s.gate.unlock();
                 return s.overCap(id);
@@ -2656,10 +2660,10 @@ pub fn Mux(comptime Session: type) type {
                     // As h1 reports it: a body over a cap is the request's fault.
                     if (sb.exceeded) return refuseRequest(s, id, error.BodyTooLarge, 413);
                     if (gunzip_scratch != null and gunzip_body.exceeded) return refuseRequest(s, id, error.DecompressedBodyTooLarge, 413);
-                    if (!wasReported(s, id)) reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 500);
+                    if (!sb.cut or !wasReported(s, id)) reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 500);
                     return respondError(s, id, 500);
                 }
-                if (!wasReported(s, id)) reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 0);
+                if (!sb.cut or !wasReported(s, id)) reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 0);
                 // Part of the response IS on the wire and cannot be retracted.
                 // h1 closes the connection here; h2 can do better and kill just
                 // this stream (§5.4.2) — the client sees a failed stream instead
@@ -2687,7 +2691,7 @@ pub fn Mux(comptime Session: type) type {
         /// guess which of the two is the answer, and the conformance suites
         /// read the first frame.
         fn protocolError(s: *Session, id: StreamId, why: Server.RefusedError) Disposition {
-            reportError(s, .request_refused, why, 0);
+            reportRefusal(s, id, why, 0);
             s.gate.lock();
             defer s.gate.unlock();
             return s.abort(id, .malformed);
@@ -2696,8 +2700,19 @@ pub fn Mux(comptime Session: type) type {
         /// A request that is answered without its handler, or in its place, for
         /// what the client sent.
         fn refuseRequest(s: *Session, id: StreamId, why: Server.RefusedError, status: u16) Disposition {
-            reportError(s, .request_refused, why, status);
+            reportRefusal(s, id, why, status);
             return respondError(s, id, status);
+        }
+
+        /// Once for a request: the owner may find another fault in what comes
+        /// behind, or has found one already.
+        fn reportRefusal(s: *Session, id: StreamId, why: Server.RefusedError, status: u16) void {
+            const first = first: {
+                s.gate.lock();
+                defer s.gate.release();
+                break :first refused(s, id);
+            };
+            if (first) reportError(s, .request_refused, why, status);
         }
 
         /// `Job.reported`.
@@ -3420,6 +3435,9 @@ pub fn Mux(comptime Session: type) type {
             budget: ?u64,
             /// The cap was crossed — `serveJob` answers 413 rather than 500.
             exceeded: bool = false,
+            /// A read failed because the stream is gone: reset by either side, or
+            /// cut. A handler that fails after that may do so for that reason.
+            cut: bool = false,
             /// A staging copy of the octets handed over. The handler's sink can
             /// re-enter `pump` (an echo handler writes into the response framer,
             /// which pumps when the send window shuts), and a slice into the job's
@@ -3501,7 +3519,10 @@ pub fn Mux(comptime Session: type) type {
                         break :blk .wait;
                     };
                     switch (step) {
-                        .fail => return error.ReadFailed,
+                        .fail => {
+                            b.cut = true;
+                            return error.ReadFailed;
+                        },
                         .exceeded => {
                             b.exceeded = true;
                             return error.ReadFailed;
