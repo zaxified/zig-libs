@@ -27,7 +27,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2027-01-02** — **ADDITIVE:** a response may stay open behind its handler (`ResponseWriter.detach`) over HTTP/2 with a
   dispatcher too, beside slow handlers and tunnels on the same connection. `h2_server.Options.on_detached` is
   told when one is open, when there is room again after a refused push, and when it is over (`h2_server.DetachedEvent`, which is
-  `mux.DetachedEvent`, with the tags of `http3.server.DetachedEvent`), and `Detached` may then be used from any task: no call of it waits
+  `mux.DetachedEvent`, the type that `http3` has too), and `Detached` may then be used from any task: no call of it waits
   for the client. `h2_server.connectionOf(req)` names the connection to a handler. Such a response counts for
   `Limits.max_concurrent_streams`, and a client that resets it is not charged for a cancelled request. Without
   `on_detached` a `detach` beside a dispatcher ends the response as before, and without a dispatcher nothing

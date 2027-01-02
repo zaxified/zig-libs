@@ -474,9 +474,8 @@ pub const Options = struct {
     /// found none, and when it is over (`DetachedEvent`). The `Detached` it
     /// comes with may be kept and used from any task (with `Dispatcher.io`, of
     /// that `Io`), and none of its calls waits for the client or calls this hook.
-    /// HTTP/3 has the same option with the same three events in a type of its own
-    /// (`http3.server.DetachedEvent`): a hook for both is written over `anytype`. Without it a
-    /// response does not stay open beside a dispatcher.
+    /// HTTP/3 has the same option with the same type of event, so one function may be
+    /// the hook of both. Without it a response does not stay open beside a dispatcher.
     ///
     /// Called without a lock held, one call at a time for a connection, on
     /// whatever task of the connection has it to tell: its own, a handler's after

@@ -86,6 +86,15 @@ fn path(comptime p: []const u8) [4]@TypeOf(get[0]) {
     return f;
 }
 
+test "one function is the hook for responses left open over HTTP/2 and HTTP/3" {
+    const hook = struct {
+        fn f(_: ?*anyopaque, _: http.mux.Detached, _: http.mux.DetachedEvent) void {}
+    }.f;
+    const h2: http.h2_server.Options = .{ .handler = site, .on_detached = hook };
+    const h3: server.Options = .{ .handler = site, .on_detached = hook };
+    try testing.expectEqual(h2.on_detached, h3.on_detached);
+}
+
 test "a dispatcher is not optional" {
     const C = server.ServerConnection(both[0]);
     var c: C = undefined;

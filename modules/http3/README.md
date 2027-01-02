@@ -261,7 +261,7 @@ fn events(req: *Request, rw: *ResponseWriter) !void {
     rw.detach();
 }
 
-fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.DetachedEvent) void {
+fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http.mux.DetachedEvent) void {
     // `d.ptr` is what `connectionOf` gave. Take the lock under which you push: after `.gone` nothing may
     // be pushed any more, for the connection may be freed as soon as this returns.
 }

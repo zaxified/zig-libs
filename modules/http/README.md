@@ -843,8 +843,8 @@ and of the answer only `max_bytes` is used.
 
 - **A response that outlives its handler** (a stream of events), for who serves connections with
   `h2_server.serveStream`. The handler begins the response, calls `rw.detach()` and returns; from then on
-  `h2_server.Detached` pushes to it. With a `dispatcher` from any task (HTTP/3 has the same hook with an
-  event type of its own):
+  `h2_server.Detached` pushes to it. With a `dispatcher` from any task (the same function may be
+  the hook of HTTP/3):
 
   ```zig
   .dispatcher = pool.dispatcher(),

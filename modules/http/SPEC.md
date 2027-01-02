@@ -1872,9 +1872,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   for the socket full leave no room to the responses left open, and no `room` is told meanwhile: they wait until the
   others pause. Wanted: for (a) a bound that only says `Overloaded` above what the client could ever allow, for (b) the
   count without those that are over, for (c) a turn for the one that waits, as handlers give each other. Size: S each.
-- **`http3.server.DetachedEvent` is a type of its own** (2027-01-02), with the tags of `mux.DetachedEvent`. It should be that type
-  (`pub const DetachedEvent = http.mux.DetachedEvent;`), so that one hook function serves both protocols without a copy of its
-  event. Size: S, in `http3`.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

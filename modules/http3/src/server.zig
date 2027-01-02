@@ -57,21 +57,10 @@ pub const Turn = enum {
     done,
 };
 
-/// A response that stays open (`ResponseWriter.detach`), by the id of its stream.
-/// Tags may be added: a `switch` over it in a program wants an `else`.
-pub const DetachedEvent = union(enum) {
-    /// `Detached.push` may be called for it, from any task.
-    open: u62,
-    /// It is over: ended by `Detached.close`, by the peer, by a clock, or with the connection. Comes
-    /// once for each `open`. A push may have found out before (`error.StreamGone`).
-    gone: u62,
-    /// A push said `error.WouldBlock`, and there is room now for as many octets as it had: push again. Once for
-    /// that push, and for the latest one if several said it; a push of as much that succeeds meanwhile takes the
-    /// event away. Never after `gone`. Another push may take the room first. A push that was refused wakes
-    /// nobody: what was pushed before it has to be flushed, or the event waits for something else to happen.
-    /// Only a refused `push` asks for it, not a `writable` that said little.
-    room: u62,
-};
+/// That of `http.mux`, so that one hook serves HTTP/2 and HTTP/3. Here a clock ends a response too (`.gone`), another push may take
+/// the room of a `.room` also while the hook runs, and a push that was refused wakes nobody: what was pushed before it has
+/// to be flushed, or the `.room` waits for something else to happen.
+pub const DetachedEvent = mux.DetachedEvent;
 
 /// The connection of a request, as `Detached.ptr` names it. A handler that leaves its answer open notes this and
 /// `Request.stream_id`, by which `Options.on_detached` knows the answer again: the id alone is one of many
