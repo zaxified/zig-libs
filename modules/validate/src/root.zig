@@ -14275,6 +14275,8 @@ test "min_int/max_int beside min/max: both hold, one error names the tighter" {
         // A NaN bound refuses everything and is the one named.
         .{ .rule = .{ .field = "n", .kind = .int, .max = std.math.nan(f64), .max_int = 7 }, .value = "1", .code = lte, .param = "nan" },
         .{ .rule = .{ .field = "n", .kind = .int, .min = std.math.nan(f64), .min_int = 7 }, .value = "9", .code = gte, .param = "nan" },
+        .{ .rule = .{ .field = "n", .kind = .float, .max = std.math.nan(f64) }, .value = "1.5", .code = lte, .param = "nan" },
+        .{ .rule = .{ .field = "n", .kind = .float, .min = std.math.nan(f64) }, .value = "1.5", .code = gte, .param = "nan" },
     };
     for (cases) |c| {
         var buf: [96]u8 = undefined;
