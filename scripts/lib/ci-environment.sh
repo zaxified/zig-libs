@@ -822,10 +822,18 @@ sudo apt-get install "${APT_QUIET[@]}" dbus dbus-daemon gnome-keyring python3-gi
 /usr/bin/python3 -I -c 'import gi; gi.require_version("Secret", "1"); from gi.repository import Secret' 2>/dev/null \
     && echo "libsecret typelib: OK" || echo "libsecret typelib: MISSING"
 else not_needed secretstore; fi
-# selfupdate: the minisign program signs for ours and checks ours.
+# selfupdate: the minisign program signs for ours and checks ours; 2.x (the second signature) is not packaged.
 if needs selfupdate; then
 sudo apt-get install "${APT_QUIET[@]}" minisign >/dev/null 2>&1 \
     && echo "minisign: OK" || echo "minisign: install failed"
+M2=$(mktemp -d)
+curl -fsSL --retry 3 -o "$M2/m.tar.gz" https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz \
+    && echo "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  $M2/m.tar.gz" | sha256sum -c --quiet \
+    && tar -xzf "$M2/m.tar.gz" -C "$M2" --warning=no-unknown-keyword \
+    && sudo install -m 755 "$M2/minisign-linux/$(uname -m)/minisign" /usr/local/bin/minisign2 \
+    && echo "minisign 2.0.1: OK" || echo "minisign 2.0.1: install failed"
+# named also when the install failed: the interop run then fails instead of skipping
+[[ -n "${GITHUB_ENV:-}" ]] && echo "MINISIGN2=/usr/local/bin/minisign2" >> "$GITHUB_ENV"
 else not_needed selfupdate; fi
 # validate: python-jsonschema is imported by the SYSTEM python3 (version is
 # part of the committed vectors' header: 4.19.2); pydantic is judged in the
