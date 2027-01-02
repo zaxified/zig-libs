@@ -14,7 +14,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `on_detached` a `detach` beside a dispatcher ends the response as before, and without a dispatcher nothing
   changed (`on_detached_idle`). `mux.Dispatcher.spawn` is asked for one task more for such a connection while something is
   to be sent, as it is for tunnels without a handler. A session of `mux` of your own may offer the hook from the tasks of
-  handlers with one optional declaration, `tellDetached`.
+  handlers with one optional declaration, `tellDetached`. From `LeftTunnel.on_data` `Detached` may be used for the same connection only,
+  and without a lock of your own (`mux.Gate.inOnData`).
+- **2027-01-02** — **FIX (server, HTTP/2 with a dispatcher):** once the client has said GOAWAY, the connection ends with its last stream
+  also when that ends in a handler's task, as it did after a GOAWAY of ours. It waited for another frame of the client, or for the
+  read timeout. The client hears our GOAWAY(NO_ERROR) before that end, also where it closed its side meanwhile. **ADDITIVE:** `h2_server.Options.end_read` and `end_read_ctx`, which end the read under way where the transport is
+  the caller's own (`h2_server.serveStream`); without them such a connection waits as before.
 - **2027-01-01** — **FIX:** an HTTP/2 connection remembers the last 128 streams it reset (it was 32), so that the 100 a
   server allows at once by default can all be given up together. Of more than 32, the frames still on their way came
   out as stream errors, and a hundred of those ended the connection. A connection is about 1 KB larger for it.

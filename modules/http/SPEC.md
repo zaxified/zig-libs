@@ -784,6 +784,11 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | the hook never runs on the stack of a call of `Detached` or of a handler's write, whose caller may hold a lock that the hook takes: only between two reads, after a handler has returned, and on the carrier | `tellDetached`, `carryLeft` | the lock of the tests, which every call and every event takes |
   | no push is inside a session that is gone: as for tunnels, the embedder's lock is around its pushes and `gone` takes it. At the end every response is over first, then told, and only then the handlers are waited for; one that detaches after that is refused | `loseDetached`, `detach` | `the connection is cut while others push…`, `the end of the connection is told at once…` |
   | a push takes all or nothing: never more than the client's windows, nor what would bring the octets staged for the connection over 128 KiB (one push is taken whole with nothing staged). Refused, it notes its length, and `room` comes when that much fits. Several that wait get their turns | `pushRoom`, `tellNext` | `a stream without window is refused…`, `what waits for a client that reads nothing…`, `room that several wait for…` |
+  | pushes that never stop keep nothing from the others: the carrier goes once around what is to be told after each batch, and while a response waits only for less to be staged, no other push adds to it (`WouldBlock`, and `room` in its turn). That holds while a batch is on its way too, where nothing is staged for a moment, and the room that one is told of is its own until the hook returns | `carryLeft`, `keptFor`, `offered` | `one that is pushed to without a pause…`, `room is kept for the one that waits…`, `while one waits for less to be staged…` |
+  | a push longer than the client ever gave room for at once, for the stream or the connection, is `Overloaded` and not `WouldBlock`: its `room` might never come. `http3` answers so above its staging limits | `mostEver` | `a push longer than any window…` |
+  | `Detached` works from inside `LeftTunnel.on_data` of the same connection, where the gate is the caller's already: the thread in there is noted, and its calls neither take the gate nor let it go | `Gate.inOnData`, `h2_detached_beside.Turn` | `a tunnel pushes to the responses beside it…` |
+  | after a GOAWAY of either side the last stream to end, a response left open or a handler's, ends the connection without another word of the client, and the client hears our GOAWAY. Over a transport of the caller's own that takes `Options.end_read` | `publishIdle`, `wakeOwner`, `run` | `the peer's GOAWAY…` (three) |
+  | an end that finds no memory for its frame is a reset (INTERNAL_ERROR), and if that finds none the connection ends: no client waits for the end of a response that is over here | `close` | `an end there is no memory for…` |
   | without a task for the carrier a push takes nothing and says `Overloaded`; what `close` staged, and its `gone`, go with what the connection or a handler does next | `push`, `leaveHandler` | `a dispatcher that is full…` |
   | a client that resets such a stream is not charged for it (`Limits.max_reset_streams`): it has no other way to leave, and the work of its request is done. What a handler still works on is charged as ever | `detach`, `h2.Stream.tunnel` | `the client resets one while the embedder pushes…` |
   | it is an open stream: it counts for `max_concurrent_streams`, `idle`, `waits` and both GOAWAYs, and a connection that stops waits until the embedder closes it | `openCount`, `onHeaders` | `what is open counts…`, `a connection that stops…`, `the peer's GOAWAY…` |
@@ -793,6 +798,18 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   Limits. The hook runs on a task of the connection, so a slow one delays that task: what was pushed (the carrier) or the reading (the
   connection's own). A dispatcher that is full for long delays the `gone` of a stream closed on a connection where nothing else
   happens. `Server.Options` has no field for the hook: it is for who serves a connection with `h2_server.serveStream`.
+  Who is told of `room` and pushes only after the hook has returned may find it taken, again and again where others push without a
+  pause: push from inside the hook. DATA of handlers and tunnels is not held back for a response that waits for the backlog, only pushes are. The largest window is
+  what was seen so far, so a client that widens its windows by and by may be told `Overloaded` for a length it would take later.
+  A client that resets such responses as fast as it opens them is bounded by the number of streams at once and in all, and by
+  nothing else: what the embedder started for one it has to stop in `gone`.
+
+  `on_data` stays under the gate, although two connections whose `on_data` push to each other's responses wait for each other for ever
+  (as do an `on_data` that takes the embedder's lock, and a push under that lock). Without the gate, `LeftTunnel.end` and `reset`
+  could not promise that no call runs once they answered true, unless they waited for one, which is the same knot again; what came
+  before `leave` is told on the handler's task and could be overtaken by what the connection's task brings; the gate would be let go in the middle of a batch
+  of the peer's; and every packet of every tunnel would pay for it. So the rule is the embedder's: from `on_data` only to the same
+  connection and without his lock, all else through a queue and another task.
 
   One `send` is one DATA frame or more on the wire and one unit for its owner; it has to fit the client's window for the
   stream, so what is longer than that window ever gets is never taken. The bounds of a tunnel above hold for it, but
@@ -822,7 +839,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   caller-owned counterpart of `ConnControl` (which only the socket server builds). `draining` is read where `control`
   is: h1 when a response head is written (a streamed one included), h2 after every batch of frames and at the top of the
   session loop (GOAWAY once, then the same `drained` test) and when a read ends. The module cannot end a blocked read on a transport it
-  does not own, so `idle` tells the caller when it may: `jobs` and `detached` both empty, stored under the session
+  does not own (beside a `dispatcher` the caller may lend it the means, `end_read`), so `idle` tells the caller when it may: `jobs` and `detached` both empty, stored under the session
   lock at the three places that change it while a read is or will be pending (the loop before it waits, after the
   events and `clocks` of a batch so that a handler on the connection's own task is never reported idle, a worker retiring its
   stream). The caller polls: a worker may publish right after the caller looked. A caller that acts on a stale `true`
@@ -1829,6 +1846,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   `gone`, so what the handler noted for the stream stays until the embedder drops all it has for that connection (when
   `serveStream` has returned). Wanted: one more `mux.DetachedEvent` tag, told once in place of `open`, by both protocols.
   Size: S.
+- **`http3.server.DetachedEvent` is a type of its own** (2027-01-02), with the tags of `mux.DetachedEvent`. It should be that type
+  (`pub const DetachedEvent = http.mux.DetachedEvent;`), so that one hook function serves both protocols without a copy of its
+  event. Size: S, in `http3`.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

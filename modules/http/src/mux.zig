@@ -9,6 +9,7 @@
 //! "HPACK" there speak of what HTTP/2 does with a call.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("root.zig");
 const Server = @import("Server.zig");
 const held = @import("held.zig");
@@ -29,6 +30,13 @@ const Writer = std.Io.Writer;
 /// `Options.on_detached` and may be used from any task, for as long as the
 /// connection has a response whose `DetachedEvent.gone` has not returned. What a
 /// protocol owes for that is at `Mux`.
+///
+/// Each call takes the connection's lock for a moment. **From `LeftTunnel.on_data`, which holds that lock**, it may
+/// be used for responses of the same connection, without the embedder's own lock: who holds that one may be waiting
+/// for the connection's. For those of another connection, or for anything that needs the embedder's lock, note the
+/// octets there and publish them from another task: two connections whose `on_data` push to each other would wait
+/// for each other for ever. Other hooks that run under the connection's lock (`stream_request`, `body_limits`,
+/// `Dispatcher.spawn` and `finished`, `now`) call nothing of it.
 ///
 /// The push model is deliberately all-or-nothing and never queues: an event
 /// that does not fit the stream's send window right now answers
@@ -78,8 +86,10 @@ pub const Detached = struct {
     /// round of pushes is done. `error.StreamGone` means the stream is dead,
     /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
     /// to retire it. `error.Overloaded`: not taken either, for a reason that no
-    /// event tells the end of (memory, or nobody to send it): try again later, or
-    /// close the stream.
+    /// event tells the end of (more octets than the peer, or this side, ever gave
+    /// room for at once; memory; nobody to send it): send less, try again later, or
+    /// close the stream. `WouldBlock` has an event, but a peer may keep a stream
+    /// without room for ever: a time limit for that is the embedder's.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
         return d.vtable.push(d.ptr, id, bytes);
     }
@@ -113,7 +123,8 @@ pub const DetachedEvent = union(enum) {
     /// A push said `error.WouldBlock`, and there is room now for as many octets as
     /// it had: push again. Once for that push, and for the latest one if several
     /// said it; a push of as much that succeeds meanwhile takes the event away.
-    /// Another push may take the room first. Only a refused `push` asks for it, not a
+    /// Another push may take the room first, but for one from inside the hook: until that returns the room is kept
+    /// for this response. Only a refused `push` asks for it, not a
     /// `writable` that said little.
     room: u62,
 };
@@ -459,6 +470,8 @@ pub const Gate = struct {
     yielding: u32 = 0,
     /// Turns of incremental responses, counted.
     turns: u64 = 0,
+    /// The thread that is in `LeftTunnel.on_data`, with the lock held; 0: none.
+    hooked: std.atomic.Value(std.Thread.Id) = .init(0),
     /// Handlers that wait for the peer: for octets of their request's body, and
     /// for credit. Counted only for a session that asks (`wantsWaits`).
     awaiting_body: u32 = 0,
@@ -483,6 +496,14 @@ pub const Gate = struct {
         if (!g.threaded) return;
         if (g.leave) |leave| return leave(g);
         g.release();
+    }
+
+    /// The caller is inside `LeftTunnel.on_data` of this connection, so the lock is his already. Asked without the
+    /// lock: whoever else is in there has another id, and his own a thread reads as it wrote it. (Tasks that share a
+    /// thread have one id. `on_data` waits for nothing, so none of the others runs meanwhile.)
+    pub fn inOnData(g: *const Gate) bool {
+        if (builtin.single_threaded) return false;
+        return g.hooked.load(.monotonic) == std.Thread.getCurrentId();
     }
 
     /// Somebody has the lock; on the sequential path, where there is none, always. For the assertion of a
@@ -1588,7 +1609,9 @@ pub fn Mux(comptime Session: type) type {
         /// What the client sent goes to whoever has the tunnel, and its window is
         /// given back at once. **Caller holds the lock.**
         fn giveLeft(s: *Session, id: StreamId, t: *LeftTunnel, bytes: []const u8) void {
+            if (!builtin.single_threaded) s.gate.hooked.store(std.Thread.getCurrentId(), .monotonic);
             const next = t.on_data(t, bytes);
+            s.gate.hooked.store(0, .monotonic);
             if (next == .proceed) return;
             const job = s.jobs.getPtr(id).?;
             stageLeftEnd(s, id, next, job.complete);

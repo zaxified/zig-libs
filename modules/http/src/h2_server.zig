@@ -335,6 +335,17 @@ pub const Options = struct {
     /// stream may finish right after the first look, and then nothing but the
     /// next one ends the wait.
     idle: ?*std.atomic.Value(bool) = null,
+    /// Ends a read of `in` that is under way, and those after it: shuts the RECEIVE
+    /// side of the caller's transport down. Called, with a `dispatcher`, when the
+    /// connection is over while its task waits for a client that owes nothing:
+    /// its last stream ended after a GOAWAY of either side, a write failed, or a
+    /// response asked for the end. Without it, such a connection returns at the client's next frame, or when
+    /// the read times out. On any task, with the connection's lock held: be quick,
+    /// wait for nothing, call nothing of the connection. It may come more than once.
+    /// (A `Server` has its own way, `control`.)
+    end_read: ?*const fn (?*anyopaque) void = null,
+    /// Passed to `end_read`.
+    end_read_ctx: ?*anyopaque = null,
     /// Published by the connection: what it waits for, and how much of the
     /// bodies has gone by. For a caller that bounds how long a client may take
     /// and owns the clock and the transport, as `idle` is for one that stops
@@ -472,8 +483,20 @@ pub const Options = struct {
     /// the client, as the write of a handler does: the task that reads the client
     /// may be the one that waits for the lock.
     ///
+    /// From `LeftTunnel.on_data`, which runs under the connection's lock, push only to
+    /// responses of the same connection and without that lock of yours; for anything
+    /// else note the octets and publish them from another task (`Detached`).
+    ///
+    /// Work that you start for a response when `open` is told, or that its handler
+    /// left running, **has to be stopped in `gone`**. A client that opens such
+    /// responses and resets them is not charged for it
+    /// (`Limits.max_reset_streams`), since it has no other way to leave; only the
+    /// number of streams at once and in all bounds it. What you do not stop, such a
+    /// client piles up.
+    ///
     /// A connection that stops (`draining`, `Server.shutdownGraceful`) waits for
-    /// these responses as for any other: close them.
+    /// these responses as for any other: close them. So does one whose client said
+    /// GOAWAY, and it ends with the last of them (`end_read`).
     on_detached: ?*const fn (?*anyopaque, Detached, DetachedEvent) void = null,
     /// Passed to `on_detached`.
     on_detached_ctx: ?*anyopaque = null,
@@ -537,6 +560,12 @@ pub const DetachedEvent = mux.DetachedEvent;
 /// which the hook knows the response again: the id alone is one of many
 /// connections. A name to compare, nothing to call. Null for a request that did not
 /// come over HTTP/2, and without a dispatcher.
+///
+/// **The name is used again**: it is an address, and a later connection may have the
+/// same one, with the same ids of streams. Drop a note in `gone`, and every note of
+/// a connection when its `serveStream` has returned, before that task serves another:
+/// a handler whose response ended before it could stay open gets neither `open` nor
+/// `gone`. A new note replaces one of the same name and id.
 pub fn connectionOf(req: *const Server.Request) ?*anyopaque {
     if (req.protocol != .h2) return null;
     return (req.h2_live orelse return null).ctx;
@@ -899,11 +928,38 @@ const h2_detached_beside = struct {
 
     const of = h2_detached.of;
 
+    /// The gate, for a call from anywhere. From inside `LeftTunnel.on_data` it is the
+    /// caller's already, and stays his.
+    const Turn = struct {
+        s: *Session,
+        inside: bool,
+        staged: usize,
+
+        fn begin(ptr: *anyopaque) Turn {
+            const s = of(ptr);
+            const inside = s.gate.inOnData();
+            if (!inside) s.gate.lock();
+            std.debug.assert(s.gate.held());
+            return .{ .s = s, .inside = inside, .staged = s.wire.items.len };
+        }
+
+        /// Nothing was staged.
+        fn end(t: Turn) void {
+            if (!t.inside) t.s.gate.release();
+        }
+
+        fn endStaged(t: Turn) void {
+            if (!t.inside) return t.s.unlockLeft();
+            // As in `stageLeft`: none of what the connection's own task may owe. Whoever
+            // is in `on_data` sends and tells on his way on, as after any batch.
+            t.s.counted += t.s.wire.items.len - t.staged;
+        }
+    };
+
     fn count(ptr: *anyopaque) usize {
-        const s = of(ptr);
-        s.gate.lock();
-        defer s.gate.release();
-        return s.openCount();
+        const t: Turn = .begin(ptr);
+        defer t.end();
+        return t.s.openCount();
     }
 
     /// `DetachedEvent.gone` says it.
@@ -912,19 +968,21 @@ const h2_detached_beside = struct {
     }
 
     fn writable(ptr: *anyopaque, id: u62) usize {
-        const s = of(ptr);
-        s.gate.lock();
-        defer s.gate.release();
-        return s.pushRoom(s.openResponseWide(id) orelse return 0);
+        const t: Turn = .begin(ptr);
+        defer t.end();
+        return t.s.pushRoom(t.s.openResponseWide(id) orelse return 0);
     }
 
     fn push(ptr: *anyopaque, id: u62, bytes: []const u8) Detached.PushError!void {
-        const s = of(ptr);
-        s.gate.lock();
-        defer s.unlockLeft();
+        const t: Turn = .begin(ptr);
+        defer t.endStaged();
+        const s = t.s;
         const open = s.openResponseWide(id) orelse return error.StreamGone;
         if (bytes.len == 0) return;
+        const most = s.mostEver(open);
         if (bytes.len > s.pushRoom(open)) {
+            // A push of as much would wait for a `room` that may never be.
+            if (bytes.len > most) return error.Overloaded;
             open.wanted = bytes.len;
             return error.WouldBlock;
         }
@@ -939,11 +997,17 @@ const h2_detached_beside = struct {
     }
 
     fn close(ptr: *anyopaque, id: u62) void {
-        const s = of(ptr);
-        s.gate.lock();
-        defer s.unlockLeft();
+        const t: Turn = .begin(ptr);
+        defer t.endStaged();
+        const s = t.s;
         const open = s.openResponseWide(id) orelse return;
-        s.conn.sendData(&s.wire, open.id, "", true) catch {};
+        s.conn.sendData(&s.wire, open.id, "", true) catch |err| if (err == error.OutOfMemory) {
+            // The client has to hear that it is over, one way or another.
+            s.conn.sendRstStream(&s.wire, open.id, .internal_error) catch {
+                s.gate.closing = true;
+                s.wakeOwner();
+            };
+        };
         // The response is complete, the request is not (§8.1).
         if (open.incomplete) s.stopReading(open.id);
         s.retireOpen(open);
@@ -952,9 +1016,9 @@ const h2_detached_beside = struct {
 
     /// (What was pushed has its carrier already.)
     fn flush(ptr: *anyopaque) error{Closed}!void {
-        const s = of(ptr);
-        s.gate.lock();
-        defer s.unlockLeft();
+        const t: Turn = .begin(ptr);
+        defer t.endStaged();
+        const s = t.s;
         if (s.broken or s.gate.gone.load(.acquire)) return error.Closed;
     }
 };
@@ -1023,6 +1087,14 @@ const Session = struct {
     /// Where in `detached` to look first, so that a response with much to say
     /// does not take the room from the others.
     tell_from: usize = 0,
+    /// The response that is being told of `room`: until the hook returns no other one
+    /// takes it.
+    offered: ?u31 = null,
+    /// The largest window the client gave the connection (`mostEver`).
+    most_conn: i64 = h2.default_initial_window_size,
+    /// The connection's task is at a batch of the peer's (`pump`). It asks by
+    /// itself afterwards whether the connection is over.
+    taking: bool = false,
     /// Detached streams the peer has reset, waiting for the embedder to
     /// collect them (`Detached.takeClosed`).
     detached_closed: std.ArrayList(u31) = .empty,
@@ -1080,6 +1152,8 @@ const Session = struct {
         over: bool = false,
         /// Octets of the last push there was no room for, until `room` is told.
         wanted: usize = 0,
+        /// The largest send window its stream was seen with.
+        most: i64 = 0,
     };
 
     fn deinit(s: *Session) void {
@@ -1118,7 +1192,7 @@ const Session = struct {
         const none = s.jobs.count() == 0 and s.openCount() == 0;
         // The last stream of a connection that takes no more has ended, maybe
         // in a worker: the connection ends with it, not with the next frame.
-        if (none and s.local_goaway and s.gate.threaded) s.wakeOwner();
+        if (none and s.gate.threaded and (s.local_goaway or (s.peer_goaway and !s.taking))) s.wakeOwner();
         if (s.opts.idle) |flag| flag.store(none, .monotonic);
         const w = s.opts.waits orelse return;
         w.state.store(.{
@@ -1276,10 +1350,11 @@ const Session = struct {
                 // A stop ended the wait: it claimed the idle connection
                 // (`control`; it was draining before it did), or the caller
                 // acted on `Options.idle`. The read side is gone, the write
-                // side may still carry the GOAWAY.
-                if (s.isDraining()) {
-                    s.gate.lock();
-                    defer s.unlockOwner();
+                // side may still carry the GOAWAY. Or the last stream after the
+                // peer's GOAWAY ended it (`publishIdle`), and ours is the answer.
+                s.gate.lock();
+                defer s.unlockOwner();
+                if (s.isDraining() or (s.gate.threaded and s.isDone())) {
                     // A connection error has said its GOAWAY, with the code
                     // the peer has to see last.
                     if (s.conn.violation == null) {
@@ -1654,10 +1729,13 @@ const Session = struct {
         s.gate.lock();
         // In turns with handlers that send: one that waits lets the other go
         // (`awaitStaged`), so nobody is kept by what others stage.
+        // And in turns with what is to be told: once around after each batch, so
+        // neither pushes nor events that never end keep the other back.
         while (true) {
-            if (s.wire.items.len != 0 and !s.broken) {
-                if (s.sending) s.awaitTurn() else s.sendBatch();
-            } else if (s.hasNews()) s.tellNext() else break;
+            const more = s.wire.items.len != 0 and !s.broken;
+            if (more) if (s.sending) s.awaitTurn() else s.sendBatch();
+            if (!more and !s.hasNews()) break;
+            for (0..s.detached.items.len) |_| if (s.hasNews()) s.tellNext() else break;
         }
         s.carrier = false;
         s.gate.leaving -= 1;
@@ -1681,11 +1759,41 @@ const Session = struct {
 
     /// How many octets a push for `open` may have now. **Caller holds the lock.**
     fn pushRoom(s: *const Session, open: *const OpenResponse) usize {
+        const kept = if (s.offered) |id| id != open.id else s.keptFor(open, s.sending);
+        return if (kept) 0 else @min(s.windowFor(open), s.backlogRoom());
+    }
+
+    fn windowFor(s: *const Session, open: *const OpenResponse) usize {
         const st = s.conn.stream(open.id) orelse return 0;
-        const win = @min(s.conn.conn_send_window, st.send_window);
-        if (win <= 0) return 0;
+        return @intCast(@max(0, @min(s.conn.conn_send_window, st.send_window)));
+    }
+
+    fn backlogRoom(s: *const Session) usize {
         const staged = s.wire.items.len;
-        return if (staged == 0) @intCast(win) else @min(@as(usize, @intCast(win)), left_backlog_max -| staged);
+        return if (staged == 0) std.math.maxInt(usize) else left_backlog_max -| staged;
+    }
+
+    /// A response other than `but` waits for nothing but that less is staged. Then
+    /// nobody adds to it by a push, or many short ones would keep a long one out for
+    /// ever. `sending`: also for one that would fit this moment, since what is staged
+    /// while a batch is on its way would be there again when the sender looks.
+    /// (One that is over has no stream any more, so no window.) **Caller holds the
+    /// lock.**
+    fn keptFor(s: *const Session, but: ?*const OpenResponse, sending: bool) bool {
+        const room = s.backlogRoom();
+        for (s.detached.items) |*open| {
+            if (open.wanted == 0 or open == but) continue;
+            if ((sending or open.wanted > room) and open.wanted <= s.windowFor(open)) return true;
+        }
+        return false;
+    }
+
+    /// The most a push for `open` could have had at any time so far: what the client
+    /// gives a stream at first, or has given this one, and the same for the
+    /// connection. **Caller holds the lock.**
+    fn mostEver(s: *Session, open: *OpenResponse) usize {
+        if (s.conn.stream(open.id)) |st| open.most = @max(open.most, st.send_window);
+        return @intCast(@min(@max(open.most, s.conn.remote_settings.initial_window_size), s.most_conn));
     }
 
     /// It takes nothing more. `gone` is to be told. **Caller holds the lock.**
@@ -1702,10 +1810,14 @@ const Session = struct {
     /// The record with something to tell, by its place. **Caller holds the lock.**
     fn newsAt(s: *const Session) ?usize {
         const n = s.detached.items.len;
+        if (n == 0) return null;
+        // One that waits for less to be staged comes before those that fit beside it.
+        const room = if (s.keptFor(null, false)) 0 else s.backlogRoom();
         for (0..n) |k| {
             const i = (s.tell_from + k) % n;
             const open = &s.detached.items[i];
-            if (!open.told_open or open.over or (open.wanted != 0 and open.wanted <= s.pushRoom(open))) return i;
+            if (!open.told_open or open.over) return i;
+            if (open.wanted != 0 and open.wanted <= room and open.wanted <= s.windowFor(open)) return i;
         }
         return null;
     }
@@ -1734,6 +1846,7 @@ const Session = struct {
             }
             open.wanted = 0;
             s.tell_from = i + 1; // the others first, before it is its turn again
+            s.offered = id;
             break :event .{ .room = id };
         };
         s.telling = true;
@@ -1741,6 +1854,7 @@ const Session = struct {
         s.opts.on_detached.?(s.opts.on_detached_ctx, .{ .ptr = s, .vtable = &h2_detached_beside.vtable }, event);
         s.gate.lock();
         s.telling = false;
+        s.offered = null;
     }
 
     /// `mux`, and the connection's own task: all there is to tell. **Caller holds
@@ -1801,6 +1915,11 @@ const Session = struct {
         // a reset) is visible to a woken worker the moment it holds the lock.
         defer s.gate.announce();
         s.stopClocks();
+        s.taking = true;
+        defer {
+            s.taking = false;
+            s.most_conn = @max(s.most_conn, s.conn.conn_send_window);
+        }
         if (s.opts.waits) |w| w.heard.store(w.heard.raw +% 1, .monotonic);
         const bytes = s.in.buffered();
         var chunk: []const u8 = bytes;
@@ -2548,10 +2667,12 @@ const Session = struct {
 
     /// The connection task may sit in a blocking read the peer will not end
     /// (Go closes the connection after GOAWAY instead of waiting on the peer).
-    /// A connection served over a BYO transport has no control: there the task
-    /// leaves at the next frame, or when its read times out.
+    /// A connection served over a BYO transport has no control: there it is
+    /// `Options.end_read`, and without that the task leaves at the next frame, or
+    /// when its read times out.
     pub fn wakeOwner(s: *Session) void {
-        if (s.opts.control) |c| c.wakeRead();
+        if (s.opts.control) |c| return c.wakeRead();
+        if (s.opts.end_read) |end| end(s.opts.end_read_ctx);
     }
 
     pub fn countRequest(s: *Session) void {

@@ -33,6 +33,8 @@ pub const Pipe = struct {
     closed: bool = false,
     /// The read that failed last did so for its task's cancelation. It took nothing.
     read_canceled: bool = false,
+    /// A read got nothing for `patience_ms`, as with a read timeout.
+    timed_out: bool = false,
     /// A writer waits for room.
     full: std.atomic.Value(bool) = .init(false),
     /// Whose octets a writer may have in its hands, uncopied.
@@ -119,6 +121,9 @@ pub const Pipe = struct {
                 return error.ReadFailed;
             };
         }
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        p.timed_out = true;
         return error.ReadFailed;
     }
 
