@@ -128,15 +128,18 @@ test "race: HTTP/3 stands first, the answer comes from there, and what TCP had b
     };
     defer begun.close(io);
     const head_start = since(began);
+    // (Its hello first: on a busy machine it is given up before it has sent one.)
+    var buf: [512]u8 = undefined;
+    var reader = begun.reader(io, &buf);
+    const hello = reader.interface.peekGreedy(1);
     s.frozen.store(false, .release);
     caller.thread.join();
+    _ = try hello;
     try testing.expectEqual(.http3, try caller.got);
     try testing.expect(head_start >= 300);
     try testing.expectEqual(0, o.h3.stats().fallbacks);
     // Its end: the hello of TLS, and then nothing more.
-    var buf: [512]u8 = undefined;
-    var reader = begun.reader(io, &buf);
-    try testing.expect(try reader.interface.discardRemaining() != 0);
+    _ = try reader.interface.discardRemaining();
     try testing.expectEqual(0, o.tcp.poolIdleCount());
 }
 
