@@ -469,7 +469,56 @@ test "on_error, HTTP/2: a client that goes on with requests above the GOAWAY is 
     try testing.expect(!seen.locked);
 }
 
-test "on_error, HTTP/2: a broken stream is told of, once, and its handler's failed read is not" {
+const Reading = struct {
+    begun: std.atomic.Value(bool) = .init(false),
+
+    fn handle(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const r: *Reading = @ptrCast(@alignCast(req.context.?));
+        if (std.mem.eql(u8, req.path, "/stream-answered")) {
+            try rw.writeAll("x");
+            try rw.flush();
+        }
+        r.begun.store(true, .release);
+        _ = try req.reader().discardRemaining();
+    }
+};
+
+test "on_error, HTTP/2: a request that breaks the rules under its handler is told of once, and the handler's failed read is not" {
+    const host = Client.field(":authority", "t");
+    const length = Client.field("content-length", "5");
+    for ([_][]const u8{ "/stream", "/stream-answered" }) |path| {
+        for ([_]Heard.Event{
+            .{ .kind = .stream_violated, .err = error.FlowControlError, .status = 0 },
+            .{ .kind = .request_refused, .err = error.BodyLengthMismatch, .status = 0 },
+        }) |want| {
+            var heard: Heard = .{};
+            var reading: Reading = .{};
+            {
+                var rig: Rig = undefined;
+                try rig.start(.{
+                    .handler = Reading.handle,
+                    .context = &reading,
+                    .stream_request = streams,
+                    .on_error = Heard.hook,
+                    .on_error_ctx = &heard,
+                });
+                // (Joins the handler.)
+                defer rig.stop();
+                const id = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", path), host, length }, false);
+                try rig.send();
+                try Hook.until(&reading.begun);
+                if (want.kind == .stream_violated) {
+                    try h2.encodeWindowUpdate(testing.allocator, &rig.wire, id, (1 << 31) - 1);
+                } else try rig.conn.sendData(&rig.wire, id, "xxxxxx", false);
+                try rig.send();
+                while (rig.seen[id / 2 % 16].reset == null) try rig.receive();
+            }
+            try heard.expect(&.{want});
+        }
+    }
+}
+
+test "on_error, HTTP/2: a stream that is broken before its handler runs is told of once" {
     const host = Client.field(":authority", "t");
     var client: Client = try .init();
     defer client.deinit();

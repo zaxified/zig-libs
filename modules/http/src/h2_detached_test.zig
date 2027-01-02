@@ -557,10 +557,11 @@ test "detached: a push longer than any window the client gave waits for room, an
     try start(&r, &app, .{ .window = 0 });
     defer stop(&r, &app);
     const a = try open(&r, &app);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 11));
     // (Nobody reads it: there is one octet.)
     const octet: [1]u8 = .{'x'};
     const above = @as([*]const u8, &octet)[0 .. h2.max_window_size + 1];
+    try testing.expectError(error.WouldBlock, app.hub.get(a).d.push(a, above[1..]));
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 11));
     try testing.expectError(error.Overloaded, app.hub.get(a).d.push(a, above));
     // The refused one still waits for its room.
     try r.conn.sendWindowUpdate(&r.wire, a, 10);
