@@ -105,6 +105,7 @@ const tag_pool = [_][]const u8{ "pets", "admin", "x" };
 const media_pool = [_][]const u8{ "application/json", "text/plain", "application/problem+json", "" };
 const url_pool = [_][]const u8{ "https://api.example.com", "/v1", "http://localhost:8080" };
 const status_pool = [_]u16{ 200, 201, 204, 404, 500, 0, 999 };
+const event_name_pool = [_][]const u8{ "message", "tick", "user.created", "caf\xc3\xa9", "two\nlines" };
 const schema_name_pool = [_][]const u8{ "Pet", "User", "A.b-c_d", "bad name" };
 const scheme_name_pool = [_][]const u8{ "apiKeyAuth", "basicAuth", "oauth", "oidc", "bearerAuth" };
 
@@ -289,8 +290,34 @@ const Gen = struct {
                 .request_example = if (g.chance(2)) (if (g.chance(8)) "{" else "{\"a\":1}") else null,
             };
             inf.route_extras = extras;
+            extras[0].response_streams = try g.streams();
         }
+        if (g.chance(3)) inf.openapi_version = .@"3.2";
         return inf;
+    }
+
+    fn streams(g: *Gen) ![]const oa.ResponseStream {
+        const out = try g.arena.alloc(oa.ResponseStream, g.cur.ranged(0, 2));
+        for (out) |*s| s.* = .{
+            .status = if (g.chance(4)) 404 else 200,
+            .content = switch (g.cur.ranged(0, 3)) {
+                0 => .{ .ndjson = g.jsonSchema() },
+                1 => .{ .jsonl = g.jsonSchema() },
+                2 => .{ .json_seq = g.jsonSchema() },
+                else => .{ .event_stream = try g.events() },
+            },
+        };
+        return out;
+    }
+
+    fn events(g: *Gen) ![]const oa.StreamEvent {
+        const out = try g.arena.alloc(oa.StreamEvent, g.cur.ranged(0, 3));
+        for (out) |*e| e.* = .{
+            .name = try g.text(&event_name_pool),
+            .description = if (g.chance(2)) try g.text(&desc_pool) else null,
+            .data_schema = if (g.chance(2)) g.jsonSchema() else null,
+        };
+        return out;
     }
 };
 
@@ -337,7 +364,10 @@ pub fn buildHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     // `buildRoutes`'s own self-check.
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, built, .{});
     defer parsed.deinit();
-    try oa.validateOpenApi31(gpa, parsed.value);
+    switch (info.openapi_version) {
+        .@"3.1" => try oa.validateOpenApi31(gpa, parsed.value),
+        .@"3.2" => try oa.validateOpenApi32(gpa, parsed.value),
+    }
     mark(.build_ok);
 }
 

@@ -56,6 +56,9 @@
 //!   parameters, with `required` from the `required` lists and the
 //!   property's schema as its `schema`; anything else fails with
 //!   `error.InvalidQuerySchema`.
+//! - `RouteExtra.response_streams` documents a streamed response
+//!   (`text/event-stream`, NDJSON, JSON Lines, JSON text sequences) by the
+//!   schema of one item: 3.2's `itemSchema`; in 3.1 the media type alone.
 //! - Beyond `RouteDoc`, `Info` carries `servers`, a named-schema registry
 //!   (`schemas` -> `components.schemas`, referenced by `$ref` via
 //!   `schemaRef`), further `security_schemes` (apiKey, basic, bearer, OAuth2,
@@ -106,7 +109,8 @@ const Writer = std.Io.Writer;
 pub const OpenApiVersion = enum {
     @"3.1",
     /// 3.2.0: as 3.1, plus the `query` operation of a Path Item for
-    /// `router`'s QUERY routes.
+    /// `router`'s QUERY routes and the `itemSchema` of a streamed response
+    /// (`RouteExtra.response_streams`).
     @"3.2",
 };
 
@@ -305,11 +309,57 @@ pub const ResponseExample = struct {
     json: []const u8,
 };
 
+/// A response body that is a stream of items, each described by its own schema
+/// (`RouteExtra.response_streams`): a 3.2 document's `itemSchema`. OpenAPI 3.1
+/// cannot describe one item of a stream, so a 3.1 document names the media
+/// type only (`"text/event-stream":{}`).
+pub const ResponseStream = struct {
+    /// A status the route documents (200 when it documents none).
+    status: u16 = 200,
+    content: Content,
+
+    /// The media type and what one item is. The three JSON ones take the
+    /// item's JSON Schema as JSON text.
+    pub const Content = union(enum) {
+        /// `text/event-stream` (server-sent events), one entry for each event
+        /// name. Empty: any event, its `data` a plain string.
+        event_stream: []const StreamEvent,
+        /// `application/x-ndjson`.
+        ndjson: []const u8,
+        /// `application/jsonl`.
+        jsonl: []const u8,
+        /// `application/json-seq` (RFC 7464).
+        json_seq: []const u8,
+
+        pub fn mediaType(c: Content) []const u8 {
+            return switch (c) {
+                .event_stream => "text/event-stream",
+                .ndjson => "application/x-ndjson",
+                .jsonl => "application/jsonl",
+                .json_seq => "application/json-seq",
+            };
+        }
+    };
+};
+
+/// One kind of event of a `text/event-stream` response.
+pub const StreamEvent = struct {
+    /// The `event:` field. An event sent without that field has the name
+    /// `message` (HTML, "dispatch the event"), so only under this name is the
+    /// field optional in the document. Empty, with a line break, or given
+    /// twice in one stream: `error.InvalidStreamEvent`.
+    name: []const u8 = "message",
+    description: ?[]const u8 = null,
+    /// JSON Schema, as JSON text, of the JSON document in `data:`. Null:
+    /// `data` is a plain string.
+    data_schema: ?[]const u8 = null,
+};
+
 /// What `router.RouteDoc` cannot carry, for one route (`Info.route_extras`).
 /// `method` + `pattern` (the raw `Router.add` pattern) pick the route; an
 /// entry matching no registered route is `error.UnknownRouteExtra`, as is a
-/// `response_examples` status the route does not document. First entry for a
-/// route wins.
+/// `response_examples` or `response_streams` status the route does not
+/// document. First entry for a route wins.
 pub const RouteExtra = struct {
     method: http.Method,
     pattern: []const u8,
@@ -322,7 +372,13 @@ pub const RouteExtra = struct {
     /// (the body is emitted for it even without a `request_schema`).
     request_example: ?[]const u8 = null,
     response_examples: []const ResponseExample = &.{},
-    /// The `operationId`, replacing the derived `<method>_<path>` one
+    /// Streamed response bodies, emitted after the content derived from
+    /// `RouteDoc.Response` (when it has a schema or an example). One status
+    /// may have several with different media types; the same media type twice
+    /// for a status, the derived one included, is
+    /// `error.DuplicateResponseContent`.
+    response_streams: []const ResponseStream = &.{},
+    /// The `operationId`,replacing the derived `<method>_<path>` one
     /// (FastAPI's `operation_id`, utoipa's `operation_id`). Derived ids of
     /// other routes step around it (`_2` ...); two routes given the same id
     /// fail the build's self-check (`error.DuplicateOperationId`).
@@ -345,7 +401,8 @@ pub const BuildError = error{
     /// A `RouteDoc.request_schema` is not a JSON Schema (JSON text whose
     /// value is an object or a boolean).
     InvalidRequestSchema,
-    /// A `RouteDoc.Response.schema` is not a JSON Schema.
+    /// A `RouteDoc.Response.schema`, or an item or `data_schema` of a
+    /// `RouteExtra.response_streams` entry, is not a JSON Schema.
     InvalidResponseSchema,
     /// A `RouteDoc.query_schema` is not an object schema whose
     /// `properties` are the parameters (see `writeQueryParameters`).
@@ -386,8 +443,8 @@ pub const BuildError = error{
     InvalidParameterSchema,
     /// A `RouteExtra` example is not valid JSON.
     InvalidExample,
-    /// A `RouteExtra` that matches no registered route, or an example for a
-    /// status the route does not document.
+    /// A `RouteExtra` that matches no registered route, or an example or a
+    /// stream for a status the route does not document.
     UnknownRouteExtra,
     /// A `RouteExtra.path_parameters` name that is no capture of the route.
     UnknownPathParameter,
@@ -396,6 +453,12 @@ pub const BuildError = error{
     DuplicateRequestBody,
     /// A `RouteExtra.request_bodies` media type that is empty.
     InvalidMediaType,
+    /// A `StreamEvent.name` that is empty, holds a line break, or names two
+    /// events of one stream.
+    InvalidStreamEvent,
+    /// Two bodies of one response status with the same media type
+    /// (`RouteExtra.response_streams`, `RouteDoc.Response`).
+    DuplicateResponseContent,
 } || ConformanceError;
 
 // ── the generator ───────────────────────────────────────────────────────────
@@ -659,7 +722,7 @@ pub const Generator = struct {
                     }
                 }
                 if (match) |i| {
-                    try writeOperation(&jw, arena, rs[i], op_ids[i], extra_of[i]);
+                    try writeOperation(&jw, arena, info.openapi_version, rs[i], op_ids[i], extra_of[i]);
                 }
             }
             try jw.endObject();
@@ -852,6 +915,14 @@ fn checkInfoExtrasUtf8(info: Info) BuildError!void {
         if (x.security) |sec| try checkRequirementsUtf8(sec);
         if (x.request_example) |e| try checkUtf8(e);
         for (x.response_examples) |e| try checkUtf8(e.json);
+        for (x.response_streams) |s| switch (s.content) {
+            .event_stream => |events| for (events) |e| {
+                try checkUtf8(e.name);
+                if (e.description) |d| try checkUtf8(d);
+                if (e.data_schema) |t| try checkUtf8(t);
+            },
+            .ndjson, .jsonl, .json_seq => |t| try checkUtf8(t),
+        };
     }
 }
 
@@ -1081,6 +1152,7 @@ fn appendTemplateSegment(arena: Allocator, out: *std.ArrayList(u8), seg: []const
 fn writeOperation(
     jw: *std.json.Stringify,
     arena: Allocator,
+    version: OpenApiVersion,
     rt: router.Route,
     operation_id: []const u8,
     extra: ?*const RouteExtra,
@@ -1105,8 +1177,9 @@ fn writeOperation(
     try jw.write(operation_id);
     try writeParameters(jw, arena, rt, extra);
     try writeRequestBody(jw, arena, rt, extra);
-    if (extra) |x| try checkResponseExamples(arena, rt, x);
+    if (extra) |x| try checkResponseStatuses(arena, rt, x);
     const examples = try responseExamples(arena, extra);
+    const streams = try responseStreams(arena, extra);
     try jw.objectField("responses");
     try jw.beginObject();
     if (rt.doc != null and rt.doc.?.responses.len != 0) {
@@ -1134,21 +1207,7 @@ fn writeOperation(
             try jw.beginObject();
             try jw.objectField("description");
             try jw.write(resp.description);
-            const example_text = examples.get(resp.status);
-            if (resp.schema != null or example_text != null) {
-                const schema: ?std.json.Value = if (resp.schema) |t|
-                    (try parseSchema(arena, t)) orelse return error.InvalidResponseSchema
-                else
-                    null;
-                const example: ?std.json.Value = if (example_text) |t|
-                    (try parseText(arena, t)) orelse return error.InvalidExample
-                else
-                    null;
-                try jw.objectField("content");
-                try jw.beginObject();
-                try writeMediaType(jw, resp.media_type, schema, example);
-                try jw.endObject();
-            }
+            try writeResponseContent(jw, arena, version, resp.media_type, resp.schema, examples.get(resp.status), streams.get(resp.status));
             try jw.endObject();
         }
     } else {
@@ -1157,13 +1216,7 @@ fn writeOperation(
         try jw.beginObject();
         try jw.objectField("description");
         try jw.write("Successful Response");
-        if (examples.get(200)) |t| {
-            const example = (try parseText(arena, t)) orelse return error.InvalidExample;
-            try jw.objectField("content");
-            try jw.beginObject();
-            try writeMediaType(jw, "application/json", null, example);
-            try jw.endObject();
-        }
+        try writeResponseContent(jw, arena, version, "application/json", null, examples.get(200), streams.get(200));
         try jw.endObject();
     }
     try jw.endObject();
@@ -1243,17 +1296,143 @@ fn responseExamples(arena: Allocator, extra: ?*const RouteExtra) Allocator.Error
     return map;
 }
 
-/// Every `response_examples` status must be one the operation documents (the
-/// default 200 when it documents none) -- an example for a response the
-/// document does not have would be silently dropped otherwise.
-fn checkResponseExamples(arena: Allocator, rt: router.Route, x: *const RouteExtra) BuildError!void {
-    if (x.response_examples.len == 0) return;
+const StreamMap = std.AutoHashMapUnmanaged(u16, []const *const ResponseStream);
+
+/// The `response_streams` per status, in their order. One media type twice for
+/// a status is an error, so a list is never longer than there are kinds.
+fn responseStreams(arena: Allocator, extra: ?*const RouteExtra) BuildError!StreamMap {
+    var map: StreamMap = .empty;
+    const x = extra orelse return map;
+    for (x.response_streams) |*s| {
+        const gop = try map.getOrPut(arena, s.status);
+        const earlier: []const *const ResponseStream = if (gop.found_existing) gop.value_ptr.* else &.{};
+        for (earlier) |e| {
+            if (std.meta.activeTag(e.content) == std.meta.activeTag(s.content)) return error.DuplicateResponseContent;
+        }
+        const list = try arena.alloc(*const ResponseStream, earlier.len + 1);
+        @memcpy(list[0..earlier.len], earlier);
+        list[earlier.len] = s;
+        gop.value_ptr.* = list;
+    }
+    return map;
+}
+
+/// A response's `content`: the media type of its schema / example (when it has
+/// either), then its streams. Nothing when it has none of them.
+fn writeResponseContent(
+    jw: *std.json.Stringify,
+    arena: Allocator,
+    version: OpenApiVersion,
+    media_type: []const u8,
+    schema_text: ?[]const u8,
+    example_text: ?[]const u8,
+    streams: ?[]const *const ResponseStream,
+) (BuildError || Writer.Error)!void {
+    const derived = schema_text != null or example_text != null;
+    if (!derived and streams == null) return;
+    try jw.objectField("content");
+    try jw.beginObject();
+    if (derived) {
+        const schema: ?std.json.Value = if (schema_text) |t|
+            (try parseSchema(arena, t)) orelse return error.InvalidResponseSchema
+        else
+            null;
+        const example: ?std.json.Value = if (example_text) |t|
+            (try parseText(arena, t)) orelse return error.InvalidExample
+        else
+            null;
+        try writeMediaType(jw, media_type, schema, example);
+    }
+    for (streams orelse &.{}) |s| {
+        const stream_type = s.content.mediaType();
+        if (derived and std.ascii.eqlIgnoreCase(media_type, stream_type)) return error.DuplicateResponseContent;
+        // Built for 3.1 too: a caller's mistake is the same error in both.
+        const item = try itemSchema(arena, s.content);
+        try jw.objectField(stream_type);
+        try jw.beginObject();
+        // 3.1's Media Type Object has no field for one item, and its `schema`
+        // is about the complete content: the media type alone is what it can
+        // say that is true.
+        if (version != .@"3.1") {
+            try jw.objectField("itemSchema");
+            try jw.write(item);
+        }
+        try jw.endObject();
+    }
+    try jw.endObject();
+}
+
+/// The specification's own generic schema of one `text/event-stream` item
+/// (OAS 3.2.0, "Special Considerations for Server-Sent Events"): the fields as
+/// they are after parsing, `retry` an integer and the rest strings.
+const event_envelope =
+    \\{"type":"object","required":["data"],"properties":{"data":{"type":"string"},"event":{"type":"string"},"id":{"type":"string"},"retry":{"type":"integer","minimum":0}}}
+;
+
+/// The `itemSchema` of a stream. For events: the envelope, plus one `oneOf`
+/// variant for each event name, whose `data` is described with
+/// `contentMediaType` and `contentSchema` (OAS 3.2.0, "Server-Sent Event
+/// Streams"). The names are constants and all different, so an event matches
+/// at most one variant.
+fn itemSchema(arena: Allocator, content: ResponseStream.Content) BuildError!std.json.Value {
+    const events = switch (content) {
+        .ndjson, .jsonl, .json_seq => |t| return (try parseSchema(arena, t)) orelse error.InvalidResponseSchema,
+        .event_stream => |events| events,
+    };
+    var item = (try parseSchema(arena, event_envelope)).?;
+    if (events.len == 0) return item; // `oneOf` may not be empty
+    const names = try arena.alloc([]const u8, events.len);
+    for (names, events) |*n, e| {
+        if (e.name.len == 0 or std.mem.findAny(u8, e.name, "\r\n") != null) return error.InvalidStreamEvent;
+        n.* = e.name;
+    }
+    std.mem.sort([]const u8, names, {}, lessThanBytes);
+    for (names[1..], names[0 .. names.len - 1]) |n, before| {
+        if (std.mem.eql(u8, n, before)) return error.InvalidStreamEvent;
+    }
+    var event_required: std.json.Array = .init(arena);
+    try event_required.append(.{ .string = "event" });
+    var variants: std.json.Array = .init(arena);
+    for (events) |e| {
+        var variant: std.json.ObjectMap = .empty;
+        if (e.description) |d| try variant.put(arena, "description", .{ .string = d });
+        if (!std.mem.eql(u8, e.name, "message")) try variant.put(arena, "required", .{ .array = event_required });
+        var properties: std.json.ObjectMap = .empty;
+        var name: std.json.ObjectMap = .empty;
+        try name.put(arena, "const", .{ .string = e.name });
+        try properties.put(arena, "event", .{ .object = name });
+        if (e.data_schema) |t| {
+            var data: std.json.ObjectMap = .empty;
+            try data.put(arena, "contentMediaType", .{ .string = "application/json" });
+            try data.put(arena, "contentSchema", (try parseSchema(arena, t)) orelse return error.InvalidResponseSchema);
+            try properties.put(arena, "data", .{ .object = data });
+        }
+        try variant.put(arena, "properties", .{ .object = properties });
+        try variants.append(.{ .object = variant });
+    }
+    try item.object.put(arena, "oneOf", .{ .array = variants });
+    return item;
+}
+
+fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// Every `response_examples` and `response_streams` status must be one the
+/// operation documents (the default 200 when it documents none) -- an entry
+/// for a response the document does not have would be silently dropped
+/// otherwise.
+fn checkResponseStatuses(arena: Allocator, rt: router.Route, x: *const RouteExtra) BuildError!void {
+    if (x.response_examples.len == 0 and x.response_streams.len == 0) return;
     const responses: []const router.RouteDoc.Response = if (rt.doc) |d| d.responses else &.{};
     var statuses: std.AutoHashMapUnmanaged(u16, void) = .empty;
+    if (responses.len == 0) try statuses.put(arena, 200, {});
     for (responses) |resp| try statuses.put(arena, resp.status, {});
     for (x.response_examples) |e| {
-        const documented = if (responses.len == 0) e.status == 200 else statuses.contains(e.status);
-        if (!documented) return error.UnknownRouteExtra;
+        if (!statuses.contains(e.status)) return error.UnknownRouteExtra;
+    }
+    for (x.response_streams) |s| {
+        if (!statuses.contains(s.status)) return error.UnknownRouteExtra;
     }
 }
 
@@ -2587,7 +2766,7 @@ const query_schema_text =
 
 // External anchor: `testdata/oas32_document.json` is this output, and it
 // validates against the OpenAPI Initiative's 3.2 JSON Schema
-// (`tools/oas32_check.py`, which pins the schema by hash).
+// (`tools/oas_schema_check.py`, which pins the schema by hash).
 test "generate: 3.2 is opt-in, adds the query operation and passes validateOpenApi32 only" {
     var r = router.Router.init(testing.allocator);
     defer r.deinit();
@@ -3775,6 +3954,7 @@ test "integration: GET /openapi.json over a real socket returns the documented r
 test {
     _ = @import("spec_oracle_test.zig");
     _ = @import("parity_test.zig");
+    _ = @import("stream_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("sweep_test.zig");
 }
@@ -4366,6 +4546,36 @@ test "generate: an allocation failure anywhere in a build is OutOfMemory, never 
             // `Endpoint.spec` then cached for good.
             else => return err,
         }
+    }
+    return error.TestUnexpectedResult;
+}
+
+// The functions themselves, not a whole build: the generator's arena asks its
+// backing allocator so rarely that a sweep over a build never fails in them.
+test "response_streams: every allocation of the item schema and the stream map that fails is OutOfMemory" {
+    const streams = [_]ResponseStream{
+        .{ .content = .{ .event_stream = &.{
+            .{ .description = "d" },
+            .{ .name = "a", .data_schema = "{\"type\":\"object\"}" },
+        } } },
+        .{ .content = .{ .ndjson = "{\"type\":\"object\"}" } },
+    };
+    const extra: RouteExtra = .{ .method = .get, .pattern = "/", .response_streams = &streams };
+    const T = struct {
+        fn run(arena: Allocator, x: *const RouteExtra) BuildError!void {
+            _ = try responseStreams(arena, x);
+            for (x.response_streams) |s| _ = try itemSchema(arena, s.content);
+        }
+    };
+    var n: usize = 0;
+    while (n < 1000) : (n += 1) {
+        var backing: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer backing.deinit();
+        var failing: std.testing.FailingAllocator = .init(backing.allocator(), .{ .fail_index = n });
+        if (T.run(failing.allocator(), &extra)) |_| {
+            try testing.expect(n > 20); // it did fail inside them
+            return;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
     return error.TestUnexpectedResult;
 }
