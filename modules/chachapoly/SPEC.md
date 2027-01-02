@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 8439 ChaCha20-Poly1305 as shipped by OpenSSL 4.0, plus what `std`, libsodium, Go `x/crypto` and RustCrypto add around it: XChaCha20-Poly1305 and the XChaCha20 stream, HChaCha20, the 8/12-round variants and the original 64-bit-nonce ChaCha (surveyed 2026-09-30; new releases re-read 2026-12-25, gaps closed 2026-10-13); libsodium's legacy pre-RFC AEAD and `secretstream` are out of scope
 
-**Audit:** review 2026-09-02 · mutation 2026-12-30 (309/326, 17 eq) · src 62353661d86712f9
+**Audit:** review 2026-09-02 · mutation 2027-01-02 (315/335, 20 eq) · src cf8b39c2c267006d
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, _A_APOLY_FUZZ) · ct 2026-10-13 (ctgrind, re-checked after the variants and the u64-lane pass: counts unchanged, new `xaead` target for XChaCha20-Poly1305 and the 64-bit counter, digests updated) · panic 2026-10-30 (sweep + blind review: length asserts → checked panics, counterWouldWrap overflow-free, over-limit AEAD ciphertext refused before the MAC, aliasing documented; delta audit 11/12 + 1 call site reachable only above 256 GiB)
 
@@ -551,6 +551,20 @@ ends exactly at the deepest byte written. A larger frame turns it red rather tha
   After the run the burning part of `sealFrom`/`openFrom` moved into `sealBurned`/`openBurned` (inline, for
   `check-secret-api`'s burn-frame rule): the same statements, and the bench binary's `.text` is byte for byte the
   one measured, so the mutants were not run again and the card's source hash was taken again by hand.
+
+- **Delta mutation 2027-01-02** (the std route of a target without vector registers): 9
+  mutants, 6 killed, 2 equivalent, 1 unobservable, 0 open. Killed by the ordinary suite: the two bodies
+  not taking std's route, the refusal of a too long ciphertext, `m` left as it was on a failure, `delegateLimit` not knowing the route;
+  by a dead-stack probe in a MIPS32 ReleaseFast build under qemu: the 1 KiB burn instead of 4 KiB for the AEAD.
+  Equivalent: `stdOnly()` skipped in front of the length test of the two stream bodies (`delegateLimit` says the same
+  at run time; the test only lets the compiler drop the wide engine). Unobservable: the counter panic of `encryptBody`
+  (a message above 256 GiB). Besides them, by hand: 2 KiB instead of 4 in `burnFor` stays green on MIPS32 in
+  ReleaseFast, so there the larger size is margin, kept for targets that were not measured.
+- **Targets without vector registers (2027-01-02).** `vectors` false: every call is std's (`stdOnly`), one burn size (4
+  KiB). The suite passed as a big-endian MIPS32 program under qemu in ReleaseFast. In ReleaseSmall one probe is red
+  there: `XChaCha20.xor` and `XChaCha20Poly1305.encrypt`/`decrypt` take the key by value, the MIPS calling convention
+  puts that copy into the caller's frame, and nothing in the callee reaches it. `xorInto`, `encryptInto` and
+  `decryptInto` leave nothing; use them where it matters. No CI lane runs this target.
 
 ## Backlog / deferred
 

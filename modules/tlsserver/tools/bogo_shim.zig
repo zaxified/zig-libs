@@ -718,6 +718,9 @@ fn connection(gpa: std.mem.Allocator, io: std.Io, base: []const tlsserver.Certif
         .certificate = .{ .select = .{ .ctx = &hello_check, .select = HelloCheck.select } },
         .groups = if (o.groups.items.len != 0) o.groups.items else &server_mod.default_groups,
         .server_order = o.server_preference,
+        // BoringSSL keeps the client's order: it asks for X25519 where the hello
+        // holds a P-384 share (`SendHelloRetryRequest-2-TLS13`).
+        .prefer_p384 = false,
         .max_fragment_len = o.max_send_fragment orelse tlsserver.record.max_plaintext_len,
         .alpn_protocols = switch (o.alpn_mode) {
             .select => o.alpn.items,

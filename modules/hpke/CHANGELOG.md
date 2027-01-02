@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — Fix: on a target without vector registers (measured on MIPS32 under qemu) `Context.seal` with
+  AES-GCM and `encap` of DHKEM(P-521) reached below the stack clearing, and AES round keys stayed there; such a
+  build now clears 14 and 48 KiB. Other builds are unchanged. The post-quantum KEMs are also much smaller there, see
+  `mlkem` and `chachapoly`.
 - **2026-12-24** — Fix: arm64 ReleaseSmall left AES-128-GCM key octets below the 2 KiB clearing of `Context.seal`/`open` (3.2 KiB measured), also through `agile`\'s `sealBase`/`openBase`; that build now clears 5 KiB. Other builds are unchanged.
 - **2026-12-09** — **Added:** `validatePublicKey(&pk)` on the post-quantum KEMs (`MlKem512Kem`/`768`/`1024`, `MlKem768P256Kem`, `MlKem1024P384Kem`, `MlKem768X25519Kem`): the admission check `dhkem`'s NIST KEMs already had, refusing exactly the keys `encap` would (non-canonical ML-KEM half, off-curve or non-SEC1 curve half, low-order X25519 half) as `DeserializeError`.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — the deterministic psk/auth/auth-psk senders, `setupPskR` / `setupAuthR` / `setupAuthPskR` and `openPsk` / `openAuth` / `openAuthPsk` (appended to `src/stackprobe3_test.zig`). Clean. Test only.

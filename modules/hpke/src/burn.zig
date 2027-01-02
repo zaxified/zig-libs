@@ -8,7 +8,14 @@
 //! the body's locals. `stackprobe_test.zig` goes red when a body outgrows its
 //! burn.
 
+const std = @import("std");
 const builtin = @import("builtin");
+
+/// A target without vector registers or AES instructions (MIPS, plain RISC-V or
+/// ARM): bitsliced AES and scalar curve code have deeper frames there. Measured
+/// on MIPS32 built for size under qemu, 2027-01-02: `Context.seal` with
+/// AES-128-GCM 9.3 KiB, `encap` of DHKEM(P-521) 33.5 KiB.
+const no_vectors = std.simd.suggestVectorLength(u32) == null;
 
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
@@ -41,7 +48,7 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// `pq.zig` KEMs burn their own `pq_burn_*` below. One size for all keeps the setup/seal/open wrappers,
 /// generic over the KEM, simple; 32 KiB of vector stores is well under a
 /// microsecond next to a scalar multiply.
-pub const kem_burn = 32 * 1024;
+pub const kem_burn = if (no_vectors) 48 * 1024 else 32 * 1024;
 
 /// `Context.seal`/`open`/`exportSecret`: AES-GCM key expansion + GHASH table,
 /// 1.8 KiB at most.
@@ -74,4 +81,9 @@ pub const pq_burn_1024 = 132 * 1024;
 /// arm64 built for size is far deeper (Zig 0.17.1, 2026-12-24, Cortex-A72
 /// ReleaseSmall): `Context.seal` and `open` with AES-128-GCM reach 3.2 KiB
 /// below the burn's top and left key octets under 2 KiB, so 5 KiB there.
-pub const msg_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 5 * 1024 else 2 * 1024;
+pub const msg_burn = if (no_vectors)
+    14 * 1024
+else if (builtin.cpu.arch == .aarch64 and builtin.mode == .small)
+    5 * 1024
+else
+    2 * 1024;

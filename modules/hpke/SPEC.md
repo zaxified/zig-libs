@@ -8,7 +8,7 @@
 
 **Ahead:** feature — psk, auth and auth_psk modes (Go 1.26 `crypto/hpke` is base mode only; one-stage psk per draft-ietf-hpke-hpke §5.1), ML-KEM-512 and the TurboSHAKE128/256 KDFs (Go skips both of its own vectors; here they pass byte-exact, `kat_go_test.zig`) (measured 2026-10-31)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-25 (419/500, 81 eq) · src b23c2ec082b92649
+**Audit:** review 2026-11-01 · mutation 2027-01-02 (421/502, 81 eq) · src 6143d3692cae29ed
 
 **Hardening:** fuzz 2026-10-31 (pq KEMs and one-stage KDFs: `hpke-pq-kem`/`hpke-pq-kdf`, 8 × 100,000 runs clean, every reach label hit, 8 planted mutants caught; RFC 9180 harnesses 2026-10-10, 200,000-run budget, HPKE_FUZZ) · ct 2026-10-31 (ctgrind: pq decap per family + one-stage schedule added, P-384 rows 0 contexts on the `p384` module; every nonzero context attributed; 2026-11-21 X448 decap / authDecap rows added, every context itemized) · panic 2026-10-31 (sweep + blind review: export length past 255·Nh → `LabelTooLong`, `out` zeroed on every error path, i2osp/os2ip checked panics; delta audit 27/27; pq/kdf/schedule blind review 2026-10-31: 2 MED fixed — stale or garbage expanded AES key — and an over-long plaintext refused instead of the AEAD's panic)
 
@@ -644,6 +644,9 @@ fuzz drivers and the stack probe run inside it), `zig build interop-hpke`
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 - **Delta mutation 2026-12-25** (the arm64 ReleaseSmall size of `burn.msg_burn`): 1 mutant, the old 2 KiB in that build; killed by the dead-stack
   probe, 0 open.
+- **Delta mutation 2027-01-02** (`msg_burn` and `kem_burn` without vector registers): 2 mutants, the old sizes; both killed by the
+  dead-stack probes in a MIPS32 ReleaseSmall build under qemu (that run found the fault), 0 open. The suite is green
+  there in ReleaseFast and ReleaseSmall with the new sizes, the pq KEMs' burns unchanged. No CI lane runs this target.
 
 ## Performance
 

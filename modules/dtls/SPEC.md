@@ -1032,11 +1032,12 @@ reader together with `ssh`'s change: nothing HIGH or MEDIUM here.
 ## Backlog / deferred
 
 - **DTLS 1.2 still prefers X25519** (`suite12.groups12`: X25519, P-256, P-384, in both roles; there is no hybrid in 1.2). P-384 first costs
-  every 1.2 handshake with a peer that has it the slower curve, so it is decided together with the same question in `tlsserver`, after the
-  measurement asked for there.
+  every 1.2 handshake with a peer that has it the slower curve, so it stays too, until the check of about
+  2027-03-01 below. `tlsserver` measured 2.3 times the server's CPU for P-384 (2027-01-02).
 - **The share of a fresh ClientHello is X25519 alone** (`Config.key_share_group`), so a server that takes what it is offered runs the whole
   handshake on a 256-bit curve without a post-quantum half; only one that answers with a HelloRetryRequest gets the hybrid or P-384. The
-  hybrid as the default costs a ClientHello of two datagrams at 1200 octets, and a round trip with a server that lacks it. Not decided.
+  hybrid as the default costs a ClientHello of two datagrams at 1200 octets, and a round trip with a server that lacks it. Kept
+  for now (owner 2027-01-02); CHECK AGAIN about 2027-03-01: what OpenSSL, wolfSSL and mbedTLS send by default in DTLS 1.3 by then.
 
 (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES

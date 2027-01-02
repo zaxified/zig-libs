@@ -8,7 +8,7 @@
 
 **Ahead:** speed — 0.48–0.76× aws-lc-rs 1.18.0 (AWS-LC / mlkem-native AVX2 assembly) on keygen, encaps and decaps for all three parameter sets, in portable Zig (measured 2026-11-01)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-04 (544/583, 39 eq) · src 779bb8b4f30af34e
+**Audit:** review 2026-11-12 · mutation 2027-01-02 (586/630, 44 eq) · src c8cefabfe4b5e7ec
 
 
 **Hardening:** fuzz 2026-11-01 (960,000 runs clean, MLKEM_FUZZ, 8 jobs × 40,000 × 3 sets, every reach label hit; std as the differential oracle) · ct 2026-11-01 (ctgrind keygen/encaps/decaps × 3 sets: d‖z, m, dk and the ciphertext tainted, 0 in-file; ρ declassified as public) · panic 2026-11-01 (blind review of every pub entry point: no arithmetic or index panic reachable; the entropy abort of std's infallible `generate`/`encaps` shape has `tryGenerate`/`tryEncaps` twins; keccak4's length asserts moved to comptime)
@@ -177,6 +177,21 @@ input. `decaps` cannot fail (implicit rejection).
 - aarch64 (NEON) speed is unmeasured; the code is portable and tested only on x86-64.
 - `KeyPair` and `SecretKey` are large by-value structs (the cached matrix); the `*Into` forms
   avoid the copies, but the std-shaped by-value forms remain.
+
+**Two engines (2027-01-02).** `poly.vectors` (`std.simd.suggestVectorLength`) selects at comptime: the 16-lane code of
+`poly.zig` with the four-way Keccak, or `scalar.zig` with one sponge at a time. The scalar one uses the same Montgomery
+and Barrett formulas, so every function returns the same representatives; only the order of the NTT domain differs
+(FIPS 203 order, no deinterleaving). In a test build `poly.force_scalar` takes the scalar engine on any host, and
+the KAT files, the std differential and the stack probes run over both. The whole suite also passed as a
+big-endian MIPS32 program under qemu (`-Dtarget=mips-linux-musleabi -Dcpu=mips32+soft_float -fqemu`, ReleaseFast and
+ReleaseSmall, stack probes included); no CI lane runs that.
+
+- **Delta mutation 2027-01-02** (`scalar.zig`, its dispatch in `poly.zig` and `sample.zig`): 47
+  mutants, 42 killed, 5 equivalent, 0 open. Equivalent: the scalar arm skipped in `reduce`, `normalize` and the
+  scaling by `r2` (per coefficient, so the order of the domain does not matter, and both engines return the same
+  representatives) and in the two batch samplers of `sample.zig` (the four-way Keccak gives the same bytes; on a
+  target without vectors only the size changes). Every other dispatch arm is killed: a mixed pair of engines meets two
+  orders of the NTT domain.
 
 ## Backlog / deferred
 

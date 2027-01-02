@@ -90,6 +90,10 @@ other client gets AES-128. `.server_order = true` applies the server's order to 
 
 **Key-exchange group.** An enabled hybrid post-quantum group the client sent a share for is taken first, whatever the client's
 order (`.prefer_hybrid = false` turns that off); otherwise the client's order decides. It never costs a HelloRetryRequest.
+Where that order leads to X25519 or P-256, a P-384 share of the client is taken instead (`.prefer_p384 = false` turns that
+off), at no extra round trip either. Most clients without a hybrid send an X25519 share alone and still get X25519. To serve
+no 256-bit curve at all, set `.groups` to the hybrid and P-384: such a client then pays a HelloRetryRequest, and a client
+without P-384 is refused. The hybrid `X25519MLKEM768` rests on ML-KEM-768 when X25519 falls.
 
 **QUIC.** With `Config.quic` set, a QUIC stack drives a `Server` directly: `setQuicTransportParameters` (this connection's
 own parameters, before the first `quicFeed`), `quicFeed(level, crypto_data)`, `quicOutput` / `discardOutput`, and
