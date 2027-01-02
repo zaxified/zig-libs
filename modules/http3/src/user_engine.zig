@@ -1074,6 +1074,8 @@ test "how a connection ended, of every end that `quic` knows" {
         .{ .handshake_timeout, .{ .by = .timeout } },
         .{ .path_lost, .{ .by = .timeout } },
         .{ .stateless_reset, .{ .by = .peer } },
+        .{ .{ .version_mismatch = null }, .{ .by = .peer } },
+        .{ .peer_unreachable, .{ .by = .peer } },
         .{ .{ .local = .{ .space = .application, .code = 0x128 } }, .{ .by = .us, .layer = .application, .code = 0x128 } },
         .{ .{ .local = .{ .space = .transport, .code = 0x128 } }, .{ .by = .us, .code = 0x128, .tls_alert = 40 } },
         .{ .{ .peer = .{ .space = .transport, .code = 0x0a } }, .{ .by = .peer, .code = 0x0a } },

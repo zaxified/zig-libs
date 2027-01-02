@@ -216,6 +216,34 @@ test "on_error, HTTP/3: a datagram for a request that takes none, behind its hea
     };
 }
 
+test "on_error, HTTP/3: a datagram that is one too many ends the connection, and its request is not told of" {
+    for ([_]bool{ false, true }) |ahead| {
+        var heard: Heard = .{};
+        var o = heard.options();
+        o.datagrams = .{};
+        o.websocket = true;
+        o.limits.resets = .{ .burst = 0, .per_second = 0 };
+        var r: Rig(StreamsTransport) = undefined;
+        try r.init(.{ .options = o, .client = null });
+        defer r.deinit();
+        _ = try r.h.uni(.client, "\x00\x04\x02\x33\x01");
+        r.h.t(.server).datagram_max = 60;
+        try r.run();
+        if (ahead) r.h.t(.server).datagrams_in = &.{"\x00stray"};
+        try r.run();
+        var octets: std.ArrayList(u8) = .empty;
+        defer octets.deinit(testing.allocator);
+        try raw.headersFrame(&octets, testing.allocator, &post);
+        const id = try r.h.open(.client, .bidi);
+        try r.h.write(.client, id, octets.items);
+        try r.run();
+        if (!ahead) r.h.t(.server).datagrams_in = &.{"\x00stray"};
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.excessive_load), r.conn.session.sent_code);
+        try testing.expectEqual(0, heard.n);
+    }
+}
+
 test "a section that waits for the table, above all that is kept of such, is a head or trailers too large" {
     const waits = "\x02\x00" ++ @as([60_000]u8, @splat(0x80));
     for ([_]bool{ false, true }) |trailers| {
