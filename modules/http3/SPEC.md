@@ -279,6 +279,12 @@ not, goes with the request) or `stopBody`; a handler
 that fails before its head (500) or behind it (H3_INTERNAL_ERROR); a head that is no message (H3_INTERNAL_ERROR, told to
 `on_error`); a clock (H3_REQUEST_CANCELLED). The handler's next write or read then fails.
 
+**What `on_error` hears of the client** (2027-01-02). A refused request, by a name of `http.Server.RefusedError`: one answered
+by the server itself, with its status, and one whose stream was reset for what came on it, with 0. The session finds most of the latter and
+says so in `Event.request_fault`, which it returns from the place that resets the stream, so nothing is looked at for a request that is
+right. `limits.resets` bounds them. Not told: H3_REQUEST_REJECTED (the client may send it again; `Stats` counts), a clock, a reset by the
+client. What ends the whole connection is no request's fault: `Admission.gone_why` has that.
+
 **Rejected means not processed.** After H3_REQUEST_REJECTED, or a GOAWAY id not above it, a client may send the request
 again, also a POST. So the server says it only of a request that no handler has seen and none can see later. The places
 where it does, and why that holds:
@@ -744,6 +750,15 @@ for each `.accept`, after the last handler, and on every way out:
 | got no block (no memory) | `App.incoming`, at once |
 | got no connection: junk, too many handshakes, an invalid configuration, no memory | `App.unopened` |
 | had a connection: closed by either side, silent, refused by TLS, cut off by a stop | the block's end, `App.free` |
+
+`gone_why` comes with it, right before, from the same places, and says how the connection ended (`Admission.End`). It is read from
+`quic.Connection.closed` in `App.gone`, the last moment the connection is there, and waits in the block for the last handler. The
+first end counts: a close of ours that the client answers stays ours. For a server that stops, that is H3_NO_ERROR, or no close at all
+where it left without one. quicgo has the same in the cause of the connection's context (`ApplicationError`, `TransportError`,
+`IdleTimeoutError`), with `Remote` for who said it.
+
+**Whose request it was**: `Options.on_error_of` is `http.on_error` with the token. Where it is set each connection's `on_error` is a
+function of its `Peer`, which outlives the last handler; where it is not, nothing stands between `ServerConnection` and the hook.
 
 QUIC and TLS do not use the configuration after `App.gone`: the connection is over by then or is destroyed without another
 packet, and an object of TLS that is destroyed does not read it.

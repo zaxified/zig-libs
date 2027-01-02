@@ -1163,7 +1163,15 @@ pub fn ServerConnection(comptime T: type) type {
         fn onEvent(c: *Self, q: *T, event: Session.Event) void {
             switch (event) {
                 .head => |h| c.onHead(q, h.id, h.fields, h.early),
-                .head_too_large => |id| c.answerHead(q, @backingInt(id), 431),
+                .head_too_large => |id| c.answerHead(q, @backingInt(id), 431, error.HeadTooLarge),
+                .request_fault => |x| {
+                    {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        Core.refused(c, @backingInt(x.id));
+                    }
+                    Core.reportError(c, .request_refused, x.why, 0);
+                },
                 .body => |id| if (c.find(@backingInt(id))) |o| {
                     o.more_body = true;
                 },
@@ -1239,7 +1247,7 @@ pub fn ServerConnection(comptime T: type) type {
             }
             if (early and c.opts.early_unsafe == .refuse and !isSafe(list.fields)) {
                 list.deinit(c.gpa);
-                return c.answerHead(q, id, 425);
+                return c.answerHead(q, id, 425, error.UnsafeEarlyData);
             }
             const taken = blk: {
                 const o = c.add(id) orelse break :blk false;
@@ -1262,12 +1270,12 @@ pub fn ServerConnection(comptime T: type) type {
         }
 
         /// The server's own answer to a request no handler hears of. Its body is not read.
-        fn answerHead(c: *Self, q: *T, id: u62, status: u16) void {
+        fn answerHead(c: *Self, q: *T, id: u62, status: u16, why: http.Server.RefusedError) void {
             const sid: transport.StreamId = @fromBackingInt(id);
             const o = c.add(id) orelse return c.session.abort(q, sid, code.request_rejected);
             // Of a head that was too large the session reads no more by itself.
             if (status == 431) o.read_over = true else o.stop_reading = true;
-            if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .request_refused, null, status, c.opts.peer);
+            Core.reportError(c, .request_refused, why, status);
             c.gate.lock();
             defer c.gate.unlock();
             // Not a HEAD request: that is safe, and of one too large the method went with the head.

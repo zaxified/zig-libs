@@ -39,6 +39,7 @@
 //! (`.closed` with `code` set), as RFC 9114 says which.
 
 const std = @import("std");
+const http = @import("http");
 const quic = @import("quic");
 const qpack = @import("qpack");
 const varint = quic.varint;
@@ -224,6 +225,10 @@ pub fn Session(comptime T: type) type {
             read_abandoned: transport.StreamCode,
             /// The session ended the stream: the peer broke a rule, or time ran out.
             failed: transport.StreamCode,
+            /// Server: the request broke a rule and its stream was reset, here is which. For a
+            /// record, no more: where the request was told of, `.failed` comes for it too. It comes
+            /// at most once for a stream, and `limits.resets` bounds how many a client can cause.
+            request_fault: struct { id: StreamId, why: http.Server.RefusedError },
             /// An HTTP datagram of the request `id`, once. What arrived before the end of the peer's side is told before
             /// `.end`; after a `.reset` what was not told yet may be dropped. `payload` is valid until the next `next`. Comes behind the
             /// events of the streams, so at a server after the `.head`; at a client it may come before it.
@@ -601,6 +606,12 @@ pub fn Session(comptime T: type) type {
             if (s.charge(q, st)) s.fail(q, st, c);
         }
 
+        /// `refuse`, and the event that says why. None after the connection closed.
+        fn refuseFor(s: *Self, q: *T, st: *Stream, c: u62, why: http.Server.RefusedError) ?Event {
+            s.refuse(q, st, c);
+            return if (s.side == .server and s.closed == null) .{ .request_fault = .{ .id = st.id, .why = why } } else null;
+        }
+
         /// A request cancelled before it was answered. False: the peer did that too often.
         fn charge(s: *Self, q: *T, st: *Stream) bool {
             if (s.side != .server or st.charged or st.fin_sent) return true;
@@ -822,7 +833,7 @@ pub fn Session(comptime T: type) type {
                     .none => {
                         q.consumeDatagram();
                         // A cancellation of the peer's making, and counted as every such one.
-                        s.refuse(q, st.?, code.datagram_error);
+                        if (s.refuseFor(q, st.?, code.datagram_error, error.UnexpectedDatagram)) |event| return .{ .event = event };
                         return if (s.closed != null) .none else .again;
                     },
                     .undecided => {
@@ -884,7 +895,7 @@ pub fn Session(comptime T: type) type {
                     },
                     .none => {
                         s.dropAhead(i);
-                        s.refuse(q, st.?, code.datagram_error);
+                        if (s.refuseFor(q, st.?, code.datagram_error, error.UnexpectedDatagram)) |event| return .{ .event = event };
                         return if (s.closed != null) .none else .again;
                     },
                     .refused => s.dropAhead(i),
@@ -1104,7 +1115,7 @@ pub fn Session(comptime T: type) type {
                         st.declared +|= h.len;
                         const too_much = if (st.content_length) |n| st.declared > n else false;
                         if (st.no_content or too_much) {
-                            s.refuse(q, st, code.message_error);
+                            return s.refuseFor(q, st, code.message_error, error.BodyLengthMismatch);
                         } else {
                             st.left = h.len;
                             st.state = .data;
@@ -1140,10 +1151,7 @@ pub fn Session(comptime T: type) type {
                     s.qpackFatal(q, .decompression_failed);
                     return null;
                 },
-                error.BlockedBytesExceeded => {
-                    s.refuse(q, st, code.excessive_load);
-                    return null;
-                },
+                error.BlockedBytesExceeded => return s.refuseFor(q, st, code.excessive_load, if (st.phase == .head) error.HeadTooLarge else error.TrailersTooLarge),
                 error.DecoderStreamBacklog => {
                     s.fatal(q, code.excessive_load);
                     return null;
@@ -1189,9 +1197,16 @@ pub fn Session(comptime T: type) type {
             if (message.check(kind, fields.fields)) |m| {
                 if (m.protocol == null or s.limits.connect_protocol) return s.checked(q, st, fields, kind, m);
             } else |_| {}
+            const why = if (kind == .request) s.headFault(fields.fields) else error.MalformedTrailers;
             fields.deinit(s.gpa);
-            s.refuse(q, st, code.message_error);
-            return null;
+            return s.refuseFor(q, st, code.message_error, why);
+        }
+
+        fn headFault(s: *const Self, fields: []const Field) http.Server.RefusedError {
+            comptime std.debug.assert(@sizeOf(Field) == @sizeOf(http.hpack.Field) and
+                @offsetOf(Field, "name") == @offsetOf(http.hpack.Field, "name") and
+                @offsetOf(Field, "value") == @offsetOf(http.hpack.Field, "value"));
+            return http.mux.headFault(@ptrCast(fields), .{ .needs_authority = true, .extended_connect = s.limits.connect_protocol });
         }
 
         /// A field section that is right.
@@ -1233,8 +1248,7 @@ pub fn Session(comptime T: type) type {
                 s.endReading(q, st, false);
                 return .{ .head_too_large = st.id };
             }
-            s.refuse(q, st, code.excessive_load);
-            return null;
+            return s.refuseFor(q, st, code.excessive_load, error.TrailersTooLarge);
         }
 
         /// The FIN, at a frame's end.
@@ -1243,14 +1257,10 @@ pub fn Session(comptime T: type) type {
                 s.fatal(q, code.frame_error);
                 return null;
             }
-            if (st.phase == .head) {
-                s.refuse(q, st, if (s.side == .server) code.request_incomplete else code.message_error);
-                return null;
-            }
-            if (!st.no_content) if (st.content_length) |n| if (n != st.declared) {
-                s.refuse(q, st, code.message_error);
-                return null;
-            };
+            if (st.phase == .head)
+                return s.refuseFor(q, st, if (s.side == .server) code.request_incomplete else code.message_error, error.IncompleteHead);
+            if (!st.no_content) if (st.content_length) |n| if (n != st.declared)
+                return s.refuseFor(q, st, code.message_error, error.BodyLengthMismatch);
             s.endReading(q, st, true);
             st.ended = true;
             return .{ .end = st.id };

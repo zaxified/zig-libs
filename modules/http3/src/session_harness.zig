@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const http = @import("http");
 const transport = @import("transport.zig");
 const session = @import("session.zig");
 const qpack = @import("qpack");
@@ -45,6 +46,7 @@ pub const Seen = struct {
     stopped: ?u62 = null,
     abandoned: ?u62 = null,
     failed: ?u62 = null,
+    fault: ?http.Server.RefusedError = null,
 
     fn deinit(s: *Seen, gpa: std.mem.Allocator) void {
         s.fields.deinit(gpa);
@@ -211,6 +213,7 @@ pub fn Harness(comptime T: type) type {
                 .stopped => |v| h.seen(side, v.id).stopped = v.code,
                 .read_abandoned => |v| h.seen(side, v.id).abandoned = v.code,
                 .failed => |v| h.seen(side, v.id).failed = v.code,
+                .request_fault => |v| h.seen(side, v.id).fault = v.why,
                 .can_request => e.can_request += 1,
                 .datagram => |v| {
                     const x = h.seen(side, v.id);
