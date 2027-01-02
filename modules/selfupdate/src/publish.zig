@@ -76,6 +76,7 @@ pub const Error = error{
 /// Copies the files as `<app>-<version>-<target>`, then writes and signs the
 /// manifest, last, so that nobody sees a version whose files are not there.
 /// Files of older versions stay: somebody may be downloading one.
+// secret-api-ok: the keys go by pointer to minisign's signers, which clear their stack; only their public halves are read here
 pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *const Release, to: Io.Dir) !void {
     return publishWith(gpa, io, key, null, release, to);
 }
@@ -84,6 +85,7 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
 /// for programs with `public_keys_pq`; others do not look at it. Signing takes
 /// on the order of a second. Keep the two keys in different places: whoever has
 /// one of them alone cannot sign an update for a program that requires both.
+// secret-api-ok: the keys go by pointer to minisign's signers, which clear their stack; only their public halves are read here
 pub fn publishBoth(gpa: Allocator, io: Io, key: *const minisign.KeyPair, key_pq: *const minisign.slh.KeyPair, release: *const Release, to: Io.Dir) !void {
     return publishWith(gpa, io, key, key_pq, release, to);
 }

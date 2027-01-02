@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2027-01-02 · mutation 2027-01-02 (277/292, 12 eq) · src 3df146d2931464d0
+**Audit:** review 2027-01-02 · mutation 2027-01-02 (277/292, 12 eq) · src 0e48bbac5d89c593
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign` · panic 2026-12-22 (every pub entry point read; a pre-release number past `usize` in a version, rollback for a program name with a space, and releases `publish` wrote that no program takes fixed; LOW noted)
 
