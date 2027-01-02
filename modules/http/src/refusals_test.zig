@@ -481,6 +481,14 @@ const Reading = struct {
         r.begun.store(true, .release);
         _ = try req.reader().discardRemaining();
     }
+
+    /// One that does not take a failed read for the end.
+    fn again(req: *Server.Request, _: *Server.ResponseWriter) anyerror!void {
+        const r: *Reading = @ptrCast(@alignCast(req.context.?));
+        r.begun.store(true, .release);
+        _ = req.reader().discardRemaining() catch {};
+        _ = try req.reader().discardRemaining();
+    }
 };
 
 test "on_error, HTTP/2: a request that breaks the rules under its handler is told of once, and the handler's failed read is not" {
@@ -522,9 +530,14 @@ const Busy = struct {
     begun: std.atomic.Value(bool) = .init(false),
     go: std.atomic.Value(bool) = .init(false),
     reads: bool,
+    answers: bool,
 
-    fn handle(req: *Server.Request, _: *Server.ResponseWriter) anyerror!void {
+    fn handle(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         const b: *Busy = @ptrCast(@alignCast(req.context.?));
+        if (b.answers) {
+            try rw.writeAll("x");
+            try rw.flush();
+        }
         b.begun.store(true, .release);
         try Hook.until(&b.go);
         if (b.reads) _ = try req.reader().discardRemaining();
@@ -535,9 +548,10 @@ const Busy = struct {
 test "on_error, HTTP/2: a request with two faults is told of once, and a handler that failed for a reason of its own is told of beside it" {
     const host = Client.field(":authority", "t");
     const length = Client.field("content-length", "5");
-    for ([_]bool{ true, false }) |reads| {
+    // (The second fault: trailers that are none, or one of the stream itself.)
+    for ([_]bool{ true, false }) |reads| for ([_]bool{ true, false }) |answers| for ([_]bool{ true, false }) |trailers| {
         var heard: Heard = .{};
-        var busy: Busy = .{ .reads = reads };
+        var busy: Busy = .{ .reads = reads, .answers = answers };
         {
             var pool: Pool = .{};
             try pool.start();
@@ -556,47 +570,113 @@ test "on_error, HTTP/2: a request with two faults is told of once, and a handler
             const id = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", "/stream"), host, length }, false);
             try rig.send();
             try Hook.until(&busy.begun);
-            // More than declared, and behind it trailers that are none: both are there before the reset is out.
+            // More than declared, and the other behind it: both are there before the reset is out.
             try rig.conn.sendData(&rig.wire, id, "xxxxxx", false);
-            try rig.conn.sendHeaders(&rig.wire, id, &.{Client.field(":path", "/")}, true);
+            if (trailers) {
+                try rig.conn.sendHeaders(&rig.wire, id, &.{Client.field(":path", "/")}, true);
+            } else try h2.encodeWindowUpdate(testing.allocator, &rig.wire, id, (1 << 31) - 1);
             try rig.send();
             while (rig.seen[id / 2 % 16].reset == null) try rig.receive();
         }
         const refused: Heard.Event = .{ .kind = .request_refused, .err = error.BodyLengthMismatch, .status = 0 };
-        try heard.expect(if (reads) &.{refused} else &.{ refused, .{ .kind = .handler_failed, .err = error.DatabaseDown, .status = 500 } });
-    }
+        const failed: Heard.Event = .{ .kind = .handler_failed, .err = error.DatabaseDown, .status = if (answers) 0 else 500 };
+        try heard.expect(if (reads) &.{refused} else &.{ refused, failed });
+    };
 }
 
-test "on_error, HTTP/2: a client that goes on after it broke the connection's rules is not read, and not told of again" {
-    const host = Client.field(":authority", "t");
+test "on_error, HTTP/2: a request whose body breaks the rules before its head was looked at is told of once" {
     var heard: Heard = .{};
-    var reading: Reading = .{};
     {
+        var pool: Pool = .{};
+        var started = false;
+        defer if (started) pool.stop();
         var rig: Rig = undefined;
-        // (Without a dispatcher the handler itself reads the connection, and behind it its own loop would.)
         try rig.start(.{
-            .handler = Reading.handle,
-            .context = &reading,
+            .handler = handler,
             .stream_request = streams,
+            .dispatcher = .{ .ctx = &pool, .spawn = Pool.spawn },
             .on_error = Heard.hook,
             .on_error_ctx = &heard,
         });
         defer rig.stop();
-        _ = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", "/stream"), host }, false);
+        // Its task is taken, and nobody runs it yet.
+        const id = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", "/stream"), Client.field(":authority", "t"), Client.field("host", "other"), Client.field("content-length", "5") }, false);
+        errdefer if (!started) {
+            started = if (pool.start()) |_| true else |_| false;
+        };
         try rig.send();
-        try Hook.until(&reading.begun);
-        for (0..2) |_| try h2.encodeWindowUpdate(testing.allocator, &rig.wire, 0, (1 << 31) - 1);
+        for (0..20_000) |_| {
+            if (pool.busy.load(.acquire) == 1) break;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.NeverTaken;
+        try rig.conn.sendData(&rig.wire, id, "xxxxxx", false);
         try rig.send();
-        while (rig.goaways == 0) try rig.receive();
-        try h2.encodeData(testing.allocator, &rig.wire, 9, "x", .{});
-        rig.send() catch {};
-        while (rig.receive()) |_| {} else |_| {}
-        try testing.expectEqual(1, rig.goaways);
+        while (rig.seen[id / 2 % 16].reset == null) try rig.receive();
+        try pool.start();
+        started = true;
     }
-    // (That the handler's read failed is told too: its request did nothing wrong.)
-    try testing.expectEqual(.connection_violated, heard.events[0].kind);
-    try testing.expectEqualStrings("FlowControlError", Heard.nameOf(heard.events[0].err));
-    for (heard.events[1..heard.n]) |e| try testing.expectEqual(.handler_failed, e.kind);
+    try heard.expect(&.{.{ .kind = .request_refused, .err = error.BodyLengthMismatch, .status = 0 }});
+}
+
+test "on_error, HTTP/2: a client that goes on after the connection is over is not read, and not told of again" {
+    const host = Client.field(":authority", "t");
+    const gpa = testing.allocator;
+    for ([_]Heard.Event{
+        .{ .kind = .connection_violated, .err = error.FlowControlError, .status = 0 },
+        .{ .kind = .connection_violated, .err = error.EnhanceYourCalm, .status = 0 },
+        .{ .kind = .timed_out, .err = error.HeadTimeout, .status = 0 },
+    }, 0..) |want, case| {
+        errdefer std.debug.print("case {d}\n", .{case});
+        var heard: Heard = .{};
+        var reading: Reading = .{};
+        {
+            var rig: Rig = undefined;
+            // (Without a dispatcher the handler itself reads the connection, and behind it its own loop would.)
+            try rig.startAlone(.{
+                .handler = Reading.again,
+                .context = &reading,
+                .stream_request = streams,
+                .limits = .{
+                    .max_concurrent_streams = 1,
+                    .max_streams_per_connection = if (case == 1) 1 else 100,
+                    .head_timeout = if (case == 2) std.time.ns_per_ms else 0,
+                },
+                .on_error = Heard.hook,
+                .on_error_ctx = &heard,
+            });
+            defer rig.stop();
+            _ = try rig.conn.startStream(&rig.wire, &.{ Client.field(":method", "POST"), Client.field(":scheme", "http"), Client.field(":path", "/stream"), host }, false);
+            try rig.send();
+            try Hook.until(&reading.begun);
+            const before: u32 = if (case == 1) 1 else 0; // the one that says it takes no more requests
+            switch (case) {
+                0 => for (0..2) |_| try h2.encodeWindowUpdate(gpa, &rig.wire, 0, (1 << 31) - 1),
+                1 => for (0..11) |_| {
+                    _ = try rig.request("GET", "/", true);
+                },
+                // A head that is never whole.
+                else => {
+                    try h2.encodeRawFrame(gpa, &rig.wire, .headers, 0, 3, "\x82");
+                    try rig.send();
+                    try testing.io.sleep(.fromMilliseconds(20), .awake);
+                    try h2.encodeRawFrame(gpa, &rig.wire, .continuation, 0, 3, "\x86");
+                },
+            }
+            try rig.send();
+            while (rig.goaways <= before) try rig.receive();
+            if (case == 2) {
+                try h2.encodeRawFrame(gpa, &rig.wire, .continuation, 0, 3, "\x84");
+            } else try h2.encodeWindowUpdate(gpa, &rig.wire, 0, 1);
+            rig.send() catch {};
+            while (rig.receive()) |_| {} else |_| {}
+            try testing.expectEqual(before + 1, rig.goaways);
+        }
+        // (That the handler's read failed is told too: its request did nothing wrong.)
+        try testing.expect(heard.n > 0);
+        try testing.expectEqual(want.kind, heard.events[0].kind);
+        try testing.expectEqualStrings(Heard.nameOf(want.err), Heard.nameOf(heard.events[0].err));
+        for (heard.events[1..heard.n]) |e| try testing.expectEqual(.handler_failed, e.kind);
+    }
 }
 
 test "on_error, HTTP/2: a stream that is broken before its handler runs is told of once" {
