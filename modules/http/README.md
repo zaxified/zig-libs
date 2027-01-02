@@ -841,6 +841,32 @@ and of the answer only `max_bytes` is used.
   Over HTTP/1.1 and HTTP/3 `leave` is `error.Unsupported` with nothing changed, and the handler stays in the tunnel as
   ever. [`connectudp`](../connectudp/README.md) and [`connectip`](../connectip/README.md) serve their tunnels so.
 
+- **A response that outlives its handler** (a stream of events), for who serves connections with
+  `h2_server.serveStream`. The handler begins the response, calls `rw.detach()` and returns; from then on
+  `h2_server.Detached` pushes to it. With a `dispatcher` from any task, with the same hook as HTTP/3:
+
+  ```zig
+  .dispatcher = pool.dispatcher(),
+  .on_detached = onDetached,
+  .on_detached_ctx = &hub,
+
+  fn onDetached(ctx: ?*anyopaque, d: http.h2_server.Detached, event: http.h2_server.DetachedEvent) void {
+      const hub: *Hub = @ptrCast(@alignCast(ctx.?));
+      hub.lock(); // the lock that is held around every push, close and flush
+      defer hub.unlock();
+      switch (event) {
+          .open => |id| hub.add(d, id), // `d.ptr` is what `h2_server.connectionOf(req)` was in the handler
+          .room => |id| hub.pushAgain(d, id), // a push said WouldBlock, and as much fits now
+          .gone => |id| hub.remove(d, id), // the last word for this one; `d` may be dead afterwards
+      }
+  }
+  // From anywhere, under that lock: all of `bytes` or none. Never waits for the client.
+  d.push(id, bytes) catch |err| ...; // WouldBlock: wait for `room`; else `d.close(id)`
+  d.flush() catch {};
+  ```
+
+  Without a `dispatcher` it is `on_detached_idle`, called before each blocking read.
+
 ## Multicore accept engine (SO_REUSEPORT thread-per-core)
 
 `Options.accept_threads` (default 1 = the classic single accept loop on the

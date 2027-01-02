@@ -803,7 +803,9 @@ pub const Stream = struct {
     /// wait for, and who has enough of one resets it (RFC 8441 §5), so the
     /// peer's reset of an open one is no cancelled work
     /// (`Options.max_reset_streams`): the connection would end, with every
-    /// tunnel in it, when the hundredth or so was closed.
+    /// tunnel in it, when the hundredth or so was closed. `h2_server` marks a
+    /// response that stays open beside its dispatcher `open` as well: a stream of
+    /// events has no end either, and its request is done with.
     tunnel: Tunnel = .none,
 
     pub const Tunnel = enum { none, asked, open };

@@ -772,6 +772,27 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   The carrier is a task of the dispatcher like a handler's (`spawn`, `finished`), one for a connection at the most and
   beside `max_concurrent_handlers`. A client that reads slowly keeps it in a write for as long as the write timeout
   allows, so a pool of threads needs one for each connection whose tunnels may have such a client.
+- *A response left open beside a dispatcher* (`h2_server.Options.on_detached`, `mux.DetachedEvent`, 2027-01-02). The hook and its
+  three events are those of `http3`, so one embedder's code serves both. Nobody waits for the client on behalf of such a
+  response: `Detached` takes the gate for a moment, and the octets go with the carrier of the tunnels above. Without a dispatcher
+  nothing changed (`on_detached_idle`).
+
+  | What holds | Where (`h2_server`) | Test (`h2_detached_test.zig`, `detached: …`) |
+  |---|---|---|
+  | the handler is gone and its place is free; streams of events, handlers and tunnels go on beside each other, with OS threads and with `Dispatcher.io` | `canDetach`, `detach` | `two streams of events, a slow handler and a tunnel…` |
+  | what is to be told is read from the records under the gate and noted nowhere else. Who changes one tells it or calls the carrier; while another task is in the hook it need not, since that one looks again. So calls come one at a time, `open` first and `gone` last, each once | `hasNews`, `tellNext` | `an embedder that is slow in the hook…`, and the hook of every test |
+  | the hook never runs on the stack of a call of `Detached` or of a handler's write, whose caller may hold a lock that the hook takes: only between two reads, after a handler has returned, and on the carrier | `tellDetached`, `carryLeft` | the lock of the tests, which every call and every event takes |
+  | no push is inside a session that is gone: as for tunnels, the embedder's lock is around its pushes and `gone` takes it. At the end every response is over first, then told, and only then the handlers are waited for; one that detaches after that is refused | `loseDetached`, `detach` | `the connection is cut while others push…`, `the end of the connection is told at once…` |
+  | a push takes all or nothing: never more than the client's windows, nor what would bring the octets staged for the connection over 128 KiB (one push is taken whole with nothing staged). Refused, it notes its length, and `room` comes when that much fits. Several that wait get their turns | `pushRoom`, `tellNext` | `a stream without window is refused…`, `what waits for a client that reads nothing…`, `room that several wait for…` |
+  | without a task for the carrier a push takes nothing and says `Overloaded`; what `close` staged, and its `gone`, go with what the connection or a handler does next | `push`, `leaveHandler` | `a dispatcher that is full…` |
+  | a client that resets such a stream is not charged for it (`Limits.max_reset_streams`): it has no other way to leave, and the work of its request is done. What a handler still works on is charged as ever | `detach`, `h2.Stream.tunnel` | `the client resets one while the embedder pushes…` |
+  | it is an open stream: it counts for `max_concurrent_streams`, `idle`, `waits` and both GOAWAYs, and a connection that stops waits until the embedder closes it | `openCount`, `onHeaders` | `what is open counts…`, `a connection that stops…`, `the peer's GOAWAY…` |
+  | a write that failed ends them all at once, though the client may still be read | `sendBatch` | `once a write to the client failed…` |
+  | what a connection keeps for them goes back | | `a thousand that come and go…` |
+
+  Limits. The hook runs on a task of the connection, so a slow one delays that task: what was pushed (the carrier) or the reading (the
+  connection's own). A dispatcher that is full for long delays the `gone` of a stream closed on a connection where nothing else
+  happens. `Server.Options` has no field for the hook: it is for who serves a connection with `h2_server.serveStream`.
 
   One `send` is one DATA frame or more on the wire and one unit for its owner; it has to fit the client's window for the
   stream, so what is longer than that window ever gets is never taken. The bounds of a tunnel above hold for it, but
@@ -1601,7 +1622,7 @@ and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these
 `http3` over its own server (`http.mux_scenarios`, in test builds only).
 
 **A response left open** (`ResponseWriter.detach`) needs one that has begun, and somebody who goes on with it: without
-`h2_server.Options.on_detached_idle` it ends. So does one without a body (to HEAD, 204, 304; `ResponseWriter.staysOpen`):
+`h2_server.Options.on_detached_idle`, or `on_detached` where a dispatcher is, it ends. So does one without a body (to HEAD, 204, 304; `ResponseWriter.staysOpen`):
 nothing may follow its head. So does a compressed one: the encoder belongs to the writer, which is gone with the handler,
 and `push` sends octets as they are. To let `push` go through the encoder would keep a gzip state (about 290 KiB) or one of
 the encoders of `encoder_provider` for every open stream; an event stream that wants compression stays in its handler
@@ -1803,6 +1824,11 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   `request_timeout_ms`; over HTTP/2 a response that its client takes slowly, each write inside `write_timeout_ms`,
   lasts until the connection's lifetime cap. A bound for one stream's response belongs beside `body_timeout`, as
   a rate or a time for the octets a client takes. Size: S.
+- **A handler whose `detach` came too late is not told** (2027-01-02, as in `http3`'s SPEC). When the client resets the stream
+  between the handler's last flush and its return, or the connection ends there, `on_detached` hears neither `open` nor
+  `gone`, so what the handler noted for the stream stays until the embedder drops all it has for that connection (when
+  `serveStream` has returned). Wanted: one more `mux.DetachedEvent` tag, told once in place of `open`, by both protocols.
+  Size: S.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

@@ -5781,16 +5781,18 @@ pub const ResponseWriter = struct {
     /// Hand the response back to the embedder with its framing left OPEN —
     /// the handler returns, and the response is not ended.
     ///
-    /// On h2 (single task): the stream stays open past the handler and the
+    /// On h2: the stream stays open past the handler and the
     /// embedder pushes DATA on it through `h2_server.Detached` (no
-    /// END_STREAM until it closes the stream). On h1: the serve loop stops
+    /// END_STREAM until it closes the stream): inside
+    /// `h2_server.Options.on_detached_idle`, or with a dispatcher from any task
+    /// (`on_detached`, as on h3). Without that hook the flag is ignored and the
+    /// response finishes normally. On h1: the serve loop stops
     /// without writing the chunked terminator and reports `.close`; an
     /// embedder that detached on purpose keeps writing body bytes — framed
     /// as the response was (chunked, unless the handler declared otherwise)
     /// — and then closes the socket, while one that did not simply closes,
     /// so a stray detach degrades to a truncated-looking close rather than
-    /// a corrupted next response. The h2 dispatcher path ignores the flag
-    /// and finishes normally.
+    /// a corrupted next response.
     ///
     /// Over HTTP/2 and HTTP/3 the response has to have begun, or it ends. The
     /// request may still be arriving: what is left of it is thrown away.
@@ -5799,7 +5801,8 @@ pub const ResponseWriter = struct {
     /// every protocol: nothing may follow its head. So does one the handler
     /// has ended. `staysOpen` says it, after this call. Whoever pushes to such
     /// a stream gets `error.StreamGone` (`mux.Detached.push`), and the
-    /// `on_detached` of HTTP/3 never hears of it; on h1 the connection closes
+    /// `on_detached` hook never hears of it, nor of a stream that its client
+    /// reset before the handler returned; on h1 the connection closes
     /// behind the response.
     ///
     /// Nor does a compressed response stay open: the encoder is this writer's,

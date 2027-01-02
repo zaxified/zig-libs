@@ -171,6 +171,13 @@
 //! `std.Io.Condition`), so an io_uring engine can dispatch each stream to a
 //! fiber of the connection's own thread.
 //!
+//! **Responses that outlive their handler (`Options.on_detached`).** A stream of
+//! events needs no task of its own: its handler begins the response, calls
+//! `ResponseWriter.detach` and returns, and the embedder pushes from wherever its
+//! events come from, beside running handlers and tunnels. A push never waits; one
+//! task of the dispatcher for the connection carries what was pushed to the
+//! socket, and only while there is something (`Session.callCarrier`).
+//!
 //! **Not here: per-user connection rate limiting.** The other half of the
 //! DoS answer (max N new connections/s per user, identified by source IP +
 //! a configured user-ip-list) cannot live in this file — by the time
@@ -430,8 +437,8 @@ pub const Options = struct {
     /// sequential behavior, byte-for-byte — the locking below is compiled
     /// in but never taken. See the module doc's "Concurrent handlers".
     dispatcher: ?Dispatcher = null,
-    /// Detached-stream idle hook (single-task mode only; see
-    /// `ResponseWriter.detach` and `Detached`). Called by the serve loop
+    /// Detached-stream idle hook (single-task mode only, beside a `dispatcher` it
+    /// is `on_detached`; see `ResponseWriter.detach` and `Detached`). Called by the serve loop
     /// right before it would block reading the connection, whenever at least
     /// one detached stream is live (or a detached stream's reset is waiting
     /// to be reported). The embedder owns the wait: push bytes through the
@@ -444,6 +451,32 @@ pub const Options = struct {
     /// Passed to `on_detached_idle`. Separate from `context`, which belongs
     /// to the handler.
     on_detached_idle_ctx: ?*anyopaque = null,
+    /// The same with a `dispatcher`, and only then: told when a response stays
+    /// open (`ResponseWriter.detach`), when there is room again after a push that
+    /// found none, and when it is over (`DetachedEvent`). The `Detached` it
+    /// comes with may be kept and used from any task (with `Dispatcher.io`, of
+    /// that `Io`), and none of its calls waits for the client or calls this hook.
+    /// HTTP/3 has the same option, so one piece of code serves both. Without it a
+    /// response does not stay open beside a dispatcher.
+    ///
+    /// Called without a lock held, one call at a time for a connection, on
+    /// whatever task of the connection has it to tell: its own, a handler's after
+    /// the handler returned, or the one of the dispatcher that sends what was
+    /// pushed. Be quick: that task does nothing else meanwhile. It may push, close and flush
+    /// from inside.
+    ///
+    /// **Who pushes from another task holds a lock of its own around each call,
+    /// and takes the same lock in `gone`.** Once `gone` has returned for the last
+    /// response left open the connection may be gone as well. Order of locks: the
+    /// embedder's, then the connection's. Hold that lock over nothing that waits for
+    /// the client, as the write of a handler does: the task that reads the client
+    /// may be the one that waits for the lock.
+    ///
+    /// A connection that stops (`draining`, `Server.shutdownGraceful`) waits for
+    /// these responses as for any other: close them.
+    on_detached: ?*const fn (?*anyopaque, Detached, DetachedEvent) void = null,
+    /// Passed to `on_detached`.
+    on_detached_ctx: ?*anyopaque = null,
 };
 
 /// What a connection waits for (`Options.waits`). Written by the connection
@@ -497,6 +530,18 @@ pub const Waits = struct {
 };
 
 pub const Detached = mux.Detached;
+pub const DetachedEvent = mux.DetachedEvent;
+
+/// The connection of a request, as `Detached.ptr` names it in `Options.on_detached`.
+/// A handler that leaves its response open notes this and `Request.stream_id`, by
+/// which the hook knows the response again: the id alone is one of many
+/// connections. A name to compare, nothing to call. Null for a request that did not
+/// come over HTTP/2, and without a dispatcher.
+pub fn connectionOf(req: *const Server.Request) ?*anyopaque {
+    if (req.protocol != .h2) return null;
+    return (req.h2_live orelse return null).ctx;
+}
+
 pub const IdleVerdict = mux.IdleVerdict;
 pub const Task = mux.Task;
 pub const Dispatcher = mux.Dispatcher;
@@ -841,6 +886,79 @@ const h2_detached = struct {
     }
 };
 
+/// `Detached` over HTTP/2 with a dispatcher: from any task, beside everything else.
+const h2_detached_beside = struct {
+    const vtable: Detached.VTable = .{
+        .count = count,
+        .takeClosed = takeClosed,
+        .writable = writable,
+        .push = push,
+        .close = close,
+        .flush = flush,
+    };
+
+    const of = h2_detached.of;
+
+    fn count(ptr: *anyopaque) usize {
+        const s = of(ptr);
+        s.gate.lock();
+        defer s.gate.release();
+        return s.openCount();
+    }
+
+    /// `DetachedEvent.gone` says it.
+    fn takeClosed(_: *anyopaque) ?u62 {
+        return null;
+    }
+
+    fn writable(ptr: *anyopaque, id: u62) usize {
+        const s = of(ptr);
+        s.gate.lock();
+        defer s.gate.release();
+        return s.pushRoom(s.openResponseWide(id) orelse return 0);
+    }
+
+    fn push(ptr: *anyopaque, id: u62, bytes: []const u8) Detached.PushError!void {
+        const s = of(ptr);
+        s.gate.lock();
+        defer s.unlockLeft();
+        const open = s.openResponseWide(id) orelse return error.StreamGone;
+        if (bytes.len == 0) return;
+        if (bytes.len > s.pushRoom(open)) {
+            open.wanted = bytes.len;
+            return error.WouldBlock;
+        }
+        // First, so that nothing is taken that nobody would send.
+        if (!s.callCarrier()) return error.Overloaded;
+        s.conn.sendData(&s.wire, open.id, bytes, false) catch |err| return switch (err) {
+            error.OutOfMemory => error.Overloaded,
+            else => error.StreamGone,
+        };
+        if (bytes.len >= open.wanted) open.wanted = 0;
+        s.countSent(bytes.len);
+    }
+
+    fn close(ptr: *anyopaque, id: u62) void {
+        const s = of(ptr);
+        s.gate.lock();
+        defer s.unlockLeft();
+        const open = s.openResponseWide(id) orelse return;
+        s.conn.sendData(&s.wire, open.id, "", true) catch {};
+        // The response is complete, the request is not (§8.1).
+        if (open.incomplete) s.stopReading(open.id);
+        s.retireOpen(open);
+        s.publishIdle();
+    }
+
+    /// (What was pushed has its carrier already.)
+    fn flush(ptr: *anyopaque) error{Closed}!void {
+        const s = of(ptr);
+        s.gate.lock();
+        defer s.unlockLeft();
+        if (s.broken or s.gate.gone.load(.acquire)) return error.Closed;
+    }
+};
+
 const Session = struct {
     const core = mux.Mux(Session);
     pub const StreamId = u31;
@@ -894,9 +1012,17 @@ const Session = struct {
     /// refused (`pump` ends a connection that has too many of them).
     refused_after_goaway: u32 = 0,
     /// Streams a handler detached (`ResponseWriter.detach`): response open,
-    /// request state already freed, DATA pushed through `Detached` between
-    /// pumps. Single-task mode only; the dispatcher path never fills it.
+    /// request state already freed, DATA pushed through `Detached`, between
+    /// pumps or, with a dispatcher, at any time. There one that is over stays
+    /// until `DetachedEvent.gone` is told.
     detached: std.ArrayList(OpenResponse) = .empty,
+    /// Of `detached`, those that are over.
+    detached_over: usize = 0,
+    /// A task is in `Options.on_detached`.
+    telling: bool = false,
+    /// Where in `detached` to look first, so that a response with much to say
+    /// does not take the room from the others.
+    tell_from: usize = 0,
     /// Detached streams the peer has reset, waiting for the embedder to
     /// collect them (`Detached.takeClosed`).
     detached_closed: std.ArrayList(u31) = .empty,
@@ -946,6 +1072,14 @@ const Session = struct {
         unsent: usize,
         /// Declared `content-length` still to come (§8.1.1); null: none was.
         remaining: ?u64,
+
+        // With a dispatcher only.
+
+        told_open: bool = false,
+        /// It takes nothing more, and waits for its `DetachedEvent.gone`.
+        over: bool = false,
+        /// Octets of the last push there was no room for, until `room` is told.
+        wanted: usize = 0,
     };
 
     fn deinit(s: *Session) void {
@@ -968,7 +1102,12 @@ const Session = struct {
 
     /// No more streams are to come and none is left. **Caller holds the lock.**
     fn isDone(s: *const Session) bool {
-        return (s.peer_goaway or s.local_goaway) and s.jobs.count() == 0 and s.detached.items.len == 0;
+        return (s.peer_goaway or s.local_goaway) and s.jobs.count() == 0 and s.openCount() == 0;
+    }
+
+    /// Responses left open that are not over. **Caller holds the lock.**
+    fn openCount(s: *const Session) usize {
+        return s.detached.items.len -| s.detached_over;
     }
 
     /// Bring `Options.idle` and `Options.waits` up to date. **Caller holds the
@@ -976,7 +1115,7 @@ const Session = struct {
     /// for, may have changed and the connection task may be about to wait, or
     /// already waiting.
     pub fn publishIdle(s: *Session) void {
-        const none = s.jobs.count() == 0 and s.detached.items.len == 0;
+        const none = s.jobs.count() == 0 and s.openCount() == 0;
         // The last stream of a connection that takes no more has ended, maybe
         // in a worker: the connection ends with it, not with the next frame.
         if (none and s.local_goaway and s.gate.threaded) s.wakeOwner();
@@ -987,7 +1126,7 @@ const Session = struct {
             .head = s.conn.blockBegun(),
             .body = s.gate.awaiting_body + s.collecting != 0 and s.conn.conn_recv_window > 0,
             .credit = s.gate.awaiting_credit != 0,
-            .detached = s.detached.items.len != 0,
+            .detached = s.openCount() != 0,
             .reading = s.reading,
             .heads = @truncate(s.conn.blocks),
         }, .monotonic);
@@ -1042,7 +1181,11 @@ const Session = struct {
             s.flushWire() catch {};
             s.unlockOwner();
         }
-        defer if (s.gate.threaded) core.drain(s);
+        defer if (s.gate.threaded) {
+            // First, and not behind the last slow handler.
+            s.loseDetached();
+            core.drain(s);
+        };
         if (s.opts.control) |c| c.probe = .{ .ctx = s, .wanted = tunnelsOpen, .ask = askPeer };
         defer if (s.opts.control) |c| {
             c.probe = null;
@@ -1061,6 +1204,8 @@ const Session = struct {
                 const done = s.gate.closing and s.gate.inflight == 0;
                 // Tunnels without a handler that the last batch ended.
                 const over = core.takeLeft(s, false);
+                // And what the batch means for responses left open.
+                s.tellDetached();
                 s.unlockOwner();
                 core.endLeft(over);
                 if (done) return;
@@ -1117,7 +1262,7 @@ const Session = struct {
             // server that drains may close it (it sees `draining` first and
             // says GOAWAY, or claims the socket and the read ends).
             const idle = s.opts.control != null and s.jobs.count() == 0 and s.gate.inflight == 0 and
-                s.detached.items.len == 0;
+                s.openCount() == 0;
             if (idle and !s.opts.control.?.enterIdle()) {
                 if (!s.local_goaway) {
                     s.gate.lock();
@@ -1354,6 +1499,9 @@ const Session = struct {
         std.debug.assert(!busy or s.lent.len == 0);
         g.leaving += 1;
         s.awaitStaged();
+        // That may have made room for a response left open. The hook is not called
+        // on the stack of a handler, which may hold a lock.
+        if (s.hasNews()) _ = s.callCarrier();
         g.leaving -= 1;
         // `waitIdle` waits for this, once the last handler has retired.
         if (g.leaving == 0 and g.inflight == 0 and g.gone.load(.acquire)) g.announce();
@@ -1421,6 +1569,7 @@ const Session = struct {
             // The rest of a frame may be missing on the wire: nothing can follow.
             s.broken = true;
             s.wire.clearRetainingCapacity();
+            s.retireAll();
             s.gate.closing = true;
             s.wakeOwner();
         };
@@ -1439,15 +1588,15 @@ const Session = struct {
         try s.out.flush();
     }
 
-    // ── tunnels without a handler (`mux.LeftTunnel`) ─────────────────────
+    // ── tunnels (`mux.LeftTunnel`) and responses (`Detached`) without a handler
     //
     // Their senders may not wait, so they do not write: a task of the
     // dispatcher does, one for the connection, for as long as there is
-    // something to write.
+    // something to write, or to tell of a response left open.
 
-    /// What may be staged for a connection when a tunnel adds to it. Beyond it a
-    /// send finds no room: the peer takes less than the tunnels bring. With
-    /// nothing staged one send is taken whole, whatever its length.
+    /// What may be staged for a connection when a tunnel or a response left open
+    /// adds to it. Beyond it a send finds no room: the peer takes less than they
+    /// bring. With nothing staged one send is taken whole, whatever its length.
     const left_backlog_max = 128 * 1024;
 
     /// `mux`: all of `bytes` as DATA of a tunnel, or nothing. **Caller holds the
@@ -1476,13 +1625,14 @@ const Session = struct {
         s.countSent(bytes.len);
     }
 
-    /// `mux`: a task that staged for a tunnel lets the gate go. It never waits.
+    /// `mux`: a task that staged for a tunnel or a response left open lets the gate
+    /// go. It never waits, and calls no hook.
     pub fn unlockLeft(s: *Session) void {
         s.owes = false;
         s.counted = s.wire.items.len;
         // The end of a tunnel is staged without asking. Without a carrier (the
         // dispatcher is full) it leaves with what the connection sends next.
-        if (s.wire.items.len != 0 and !s.broken) _ = s.callCarrier();
+        if ((s.wire.items.len != 0 and !s.broken) or s.hasNews()) _ = s.callCarrier();
         s.gate.release();
     }
 
@@ -1504,14 +1654,110 @@ const Session = struct {
         s.gate.lock();
         // In turns with handlers that send: one that waits lets the other go
         // (`awaitStaged`), so nobody is kept by what others stage.
-        while (s.wire.items.len != 0 and !s.broken) {
-            if (s.sending) s.awaitTurn() else s.sendBatch();
+        while (true) {
+            if (s.wire.items.len != 0 and !s.broken) {
+                if (s.sending) s.awaitTurn() else s.sendBatch();
+            } else if (s.hasNews()) s.tellNext() else break;
         }
         s.carrier = false;
         s.gate.leaving -= 1;
         if (s.opts.dispatcher) |d| if (d.finished) |finished| finished(d.ctx);
         if (s.gate.leaving == 0 and s.gate.inflight == 0 and s.gate.gone.load(.acquire)) s.gate.announce();
         s.gate.release();
+    }
+
+    // ── responses left open beside other tasks (`Options.on_detached`) ───
+    //
+    // What is to be told is read from the records, under the gate, and never
+    // noted anywhere else: whoever changes one looks with `hasNews` on his way out
+    // and tells it, or calls the carrier. While another task is telling he need
+    // not: that one looks again before it stops. (The connection's own task looks
+    // after each batch of the peer's. Its sends make no room: there is a lack of it
+    // only while another task sends, and that one looks.)
+
+    fn openResponseWide(s: *Session, id: u62) ?*OpenResponse {
+        return s.openResponse(std.math.cast(u31, id) orelse return null);
+    }
+
+    /// How many octets a push for `open` may have now. **Caller holds the lock.**
+    fn pushRoom(s: *const Session, open: *const OpenResponse) usize {
+        const st = s.conn.stream(open.id) orelse return 0;
+        const win = @min(s.conn.conn_send_window, st.send_window);
+        if (win <= 0) return 0;
+        const staged = s.wire.items.len;
+        return if (staged == 0) @intCast(win) else @min(@as(usize, @intCast(win)), left_backlog_max -| staged);
+    }
+
+    /// It takes nothing more. `gone` is to be told. **Caller holds the lock.**
+    fn retireOpen(s: *Session, open: *OpenResponse) void {
+        open.over = true;
+        open.incomplete = false;
+        s.detached_over += 1;
+    }
+
+    fn retireAll(s: *Session) void {
+        for (s.detached.items) |*open| if (!open.over) s.retireOpen(open);
+    }
+
+    /// The record with something to tell, by its place. **Caller holds the lock.**
+    fn newsAt(s: *const Session) ?usize {
+        const n = s.detached.items.len;
+        for (0..n) |k| {
+            const i = (s.tell_from + k) % n;
+            const open = &s.detached.items[i];
+            if (!open.told_open or open.over or (open.wanted != 0 and open.wanted <= s.pushRoom(open))) return i;
+        }
+        return null;
+    }
+
+    fn hasNews(s: *const Session) bool {
+        return s.gate.threaded and !s.telling and s.newsAt() != null;
+    }
+
+    /// One call of the hook. **Caller holds the lock**, which is let go meanwhile,
+    /// has asked `hasNews`, and is counted in `Gate.inflight` or `leaving`, or is
+    /// the connection's own task: the session outlives the call.
+    fn tellNext(s: *Session) void {
+        const i = s.newsAt() orelse return;
+        const open = &s.detached.items[i];
+        const id = open.id;
+        s.tell_from = i;
+        const event: DetachedEvent = event: {
+            if (!open.told_open) {
+                open.told_open = true;
+                break :event .{ .open = id };
+            }
+            if (open.over) {
+                _ = s.detached.swapRemove(i);
+                s.detached_over -= 1;
+                break :event .{ .gone = id };
+            }
+            open.wanted = 0;
+            s.tell_from = i + 1; // the others first, before it is its turn again
+            break :event .{ .room = id };
+        };
+        s.telling = true;
+        s.gate.release();
+        s.opts.on_detached.?(s.opts.on_detached_ctx, .{ .ptr = s, .vtable = &h2_detached_beside.vtable }, event);
+        s.gate.lock();
+        s.telling = false;
+    }
+
+    /// `mux`, and the connection's own task: all there is to tell. **Caller holds
+    /// the lock**, which is let go around each call.
+    pub fn tellDetached(s: *Session) void {
+        while (s.hasNews()) s.tellNext();
+    }
+
+    /// The connection ends. Nothing is pushed any more, no response stays open
+    /// any more, and each is told `gone`: by this task, or by the one that is
+    /// telling already, for which `drain` waits.
+    fn loseDetached(s: *Session) void {
+        s.gate.lock();
+        defer s.gate.release();
+        s.gate.gone.store(true, .release);
+        s.retireAll();
+        s.tellDetached();
     }
 
     /// `sendData` with a dispatcher: a part of `bytes`, `end` with its last
@@ -1670,7 +1916,10 @@ const Session = struct {
         // (§8.7) — and the connection keeps serving the admitted ones. This
         // also caps in-flight request state (the jobs map): a peer cannot
         // force unbounded buffered streams awaiting the handler.
-        if (s.jobs.count() >= s.opts.limits.max_concurrent_streams) {
+        // (Beside a dispatcher a response left open is one of them. Without one it
+        // never counted.)
+        const left_open = if (s.gate.threaded) s.detached.items.len else 0;
+        if (s.jobs.count() + left_open >= s.opts.limits.max_concurrent_streams) {
             // F11: try to evict an idle, no-progress job to make room before
             // refusing the new stream outright (opt-in, see the field doc).
             if (!s.opts.limits.evict_idle_streams_on_capacity or !s.evictIdleJob()) {
@@ -1812,7 +2061,7 @@ const Session = struct {
     }
 
     fn openResponse(s: *Session, id: u31) ?*OpenResponse {
-        for (s.detached.items) |*open| if (open.id == id) return open;
+        for (s.detached.items) |*open| if (open.id == id and !open.over) return open;
         return null;
     }
 
@@ -1970,6 +2219,7 @@ const Session = struct {
     /// retire it and queue the id
     /// for the embedder (`Detached.takeClosed`). No-op for everything else.
     fn detachedReset(s: *Session, id: u31) void {
+        if (s.gate.threaded) return if (s.openResponse(id)) |open| s.retireOpen(open);
         for (s.detached.items, 0..) |open, i| {
             if (open.id != id) continue;
             _ = s.detached.swapRemove(i);
@@ -2312,14 +2562,16 @@ const Session = struct {
         return if (s.opts.control) |c| c.server else null;
     }
 
-    /// Only the single-task engine: with a dispatcher the connection task
-    /// cannot push for a worker's stream. And only with somebody to push.
+    /// Only with somebody to push.
     pub fn canDetach(s: *const Session) bool {
-        return !s.gate.threaded and s.opts.on_detached_idle != null;
+        return if (s.gate.threaded) s.opts.on_detached != null else s.opts.on_detached_idle != null;
     }
 
     /// The response of `id` stays open for `Detached`.
     pub fn detach(s: *Session, id: u31, rest: mux.Rest) bool {
+        // `loseDetached` has been here, or what goes out is lost: nobody would
+        // hear of it any more.
+        if (s.gate.threaded and (s.broken or s.gate.gone.load(.acquire))) return false;
         s.detached.append(s.gpa, .{
             .id = id,
             .incomplete = rest.incomplete,
@@ -2329,6 +2581,11 @@ const Session = struct {
             .remaining = rest.remaining,
         }) catch return false;
         const open = &s.detached.items[s.detached.items.len - 1];
+        // A client leaves a stream of events by resetting it, and no work is
+        // cancelled by that. (Without a dispatcher it is still charged.)
+        if (s.gate.threaded) if (s.conn.streams.getPtr(id)) |st| {
+            st.tunnel = .open;
+        };
         if (open.incomplete and s.grantRest(open)) s.stageWire() catch {};
         return true;
     }

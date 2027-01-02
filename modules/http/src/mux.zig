@@ -22,10 +22,13 @@ const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
-/// The embedder's handle over one connection's detached streams. Over HTTP/2 it
-/// is valid only inside `Options.on_detached_idle` (single-task mode: nothing
-/// else runs on the connection while the hook does). What a protocol with
-/// handlers on other tasks owes is at `Mux`.
+/// The embedder's handle over one connection's detached streams. Over HTTP/2
+/// without a dispatcher it is valid only inside `Options.on_detached_idle`
+/// (nothing else runs on the connection while the hook does). Where handlers
+/// run on other tasks (HTTP/2 with a dispatcher, HTTP/3) it comes with
+/// `Options.on_detached` and may be used from any task, for as long as the
+/// connection has a response whose `DetachedEvent.gone` has not returned. What a
+/// protocol owes for that is at `Mux`.
 ///
 /// The push model is deliberately all-or-nothing and never queues: an event
 /// that does not fit the stream's send window right now answers
@@ -74,7 +77,9 @@ pub const Detached = struct {
     /// it (`error.WouldBlock`). Staged, not flushed: call `flush` once the
     /// round of pushes is done. `error.StreamGone` means the stream is dead,
     /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
-    /// to retire it.
+    /// to retire it. `error.Overloaded`: not taken either, for a reason that no
+    /// event tells the end of (memory, or nobody to send it): try again later, or
+    /// close the stream.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
         return d.vtable.push(d.ptr, id, bytes);
     }
@@ -92,6 +97,25 @@ pub const Detached = struct {
     pub fn flush(d: Detached) error{Closed}!void {
         return d.vtable.flush(d.ptr);
     }
+};
+
+/// What `Options.on_detached` is told of a response that stays open
+/// (`ResponseWriter.detach`) beside handlers on other tasks, by the id of its
+/// stream. Tags may be added: a `switch` over it in a program wants an `else`.
+pub const DetachedEvent = union(enum) {
+    /// `Detached.push` may be called for it, from any task. Its handler has
+    /// returned.
+    open: u62,
+    /// It is over: ended by `Detached.close`, by the peer, or with the connection.
+    /// Comes once for each `open`, after it, and is the last. A push may have found
+    /// out before (`error.StreamGone`).
+    gone: u62,
+    /// A push said `error.WouldBlock`, and there is room now for as many octets as
+    /// it had: push again. Once for that push, and for the latest one if several
+    /// said it; a push of as much that succeeds meanwhile takes the event away.
+    /// Another push may take the room first. Only a refused `push` asks for it, not a
+    /// `writable` that said little.
+    room: u62,
 };
 
 /// What may still come of a request whose response is left open.
@@ -148,7 +172,10 @@ pub const Dispatcher = struct {
     /// A connection with tunnels that have no handler (`Server.LeftTunnel`)
     /// asks for one task more now and then, beside `max_concurrent_handlers`
     /// and from whatever task sends into a tunnel: it writes what they sent.
-    /// Refused, such a send finds no room (`error.WouldBlock`).
+    /// Refused, such a send finds no room (`error.WouldBlock`). A connection with
+    /// responses left open (`h2_server.Options.on_detached`) asks for the same
+    /// one, from whatever task pushes or closes: refused, a push says
+    /// `error.Overloaded`.
     ///
     /// ⚠ Calling `task.func` inline, on the caller's own stack, self-deadlocks
     /// in either mode: the caller holds the session lock, which the task needs.
@@ -1246,6 +1273,7 @@ fn checkTransport(comptime S: type) void {
         checkFn(who, S, "stageLeft", fn (*S, Id, []const u8) LeftTunnel.SendError!void);
         checkFn(who, S, "unlockLeft", fn (*S) void);
     }
+    if (@hasDecl(S, "tellDetached")) checkFn(who, S, "tellDetached", fn (*S) void);
 }
 
 fn checkField(comptime who: []const u8, comptime S: type, comptime name: []const u8, comptime T: type) void {
@@ -1394,6 +1422,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `awaitsBody` | optional, with `wantsWaits`: `awaitsBody(id, begins)`, the handler of this stream begins to wait for octets of its body, or stops. Before `publishIdle` |
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
+/// | `tellDetached` | optional: called with the gate held on the task of a handler that has returned, and lets it go around each call of `Options.on_detached` that is due. A session whose owner tells them all has none |
 /// | `stageLeft`, `unlockLeft` | optional, both or neither: tunnels whose handler has returned (`Server.Upgraded.leave`). `stageLeft(id, bytes)` takes all of the octets or answers `WouldBlock`, and is called on any task, the owner's too. `unlockLeft()` lets the gate go in place of `unlock`, and sees that what was staged leaves, without waiting for the peer. The owner calls `takeLeft(false)` with the gate held after each batch of the peer's, and `endLeft` with what it gave once the gate is free |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
 /// | `sendStaged` | only with `inline_handlers = true`: a handler flushes, and nobody else sends what is staged before it returns |
@@ -1401,16 +1430,17 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// ## `Detached` over a session with a dispatcher
 ///
 /// `Detached.VTable` belongs to the session, and its functions are called by
-/// whoever holds the `Detached`, never by the code here. HTTP/2 keeps a response
-/// open only without a dispatcher, where nothing else runs, so its functions
-/// take no gate. A session whose `canDetach` is true while handlers run on
-/// other tasks owes more:
+/// whoever holds the `Detached`, never by the code here. Without a dispatcher
+/// nothing else runs, and HTTP/2's functions take no gate. A session whose
+/// `canDetach` is true while handlers run on other tasks owes more:
 ///   * each function of the table takes the gate itself. The caller has not,
-///     and handlers run beside it;
+///     and handlers run beside it. None waits for the peer, and none calls
+///     `Options.on_detached` on the caller's stack: he may hold a lock that the
+///     hook takes;
 ///   * `detach` is called with the gate held, on the task of the handler, after
 ///     everything the handler wrote was taken. The job is removed next. From
 ///     then on the stream is the session's own: it hears of a reset without
-///     `dropJob` and reports it in `takeClosed`;
+///     `dropJob` and reports it (`DetachedEvent.gone`);
 ///   * the request need not be complete (`Rest`). Nobody will read what is left
 ///     of it: a session where that can be said without ending the response is
 ///     told `stopReading` right after `detach`. HTTP/2 cannot say it; it drops
@@ -1986,6 +2016,8 @@ pub fn Mux(comptime Session: type) type {
                     endLeft(over);
                     s.gate.lock();
                 }
+                // That its response stays open, among others.
+                if (comptime @hasDecl(Session, "tellDetached")) s.tellDetached();
                 if (disp == .close) {
                     s.gate.closing = true;
                     // Before `inflight` drops: until then the connection task

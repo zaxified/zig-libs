@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — **ADDITIVE:** a response may stay open behind its handler (`ResponseWriter.detach`) over HTTP/2 with a
+  dispatcher too, beside slow handlers and tunnels on the same connection. `h2_server.Options.on_detached` is
+  told when one is open, when there is room again after a refused push, and when it is over (`h2_server.DetachedEvent`, which is
+  `mux.DetachedEvent`, with the tags of `http3.server.DetachedEvent`), and `Detached` may then be used from any task: no call of it waits
+  for the client. `h2_server.connectionOf(req)` names the connection to a handler. Such a response counts for
+  `Limits.max_concurrent_streams`, and a client that resets it is not charged for a cancelled request. Without
+  `on_detached` a `detach` beside a dispatcher ends the response as before, and without a dispatcher nothing
+  changed (`on_detached_idle`). `mux.Dispatcher.spawn` is asked for one task more for such a connection while something is
+  to be sent, as it is for tunnels without a handler. A session of `mux` of your own may offer the hook from the tasks of
+  handlers with one optional declaration, `tellDetached`.
 - **2027-01-01** — **FIX:** an HTTP/2 connection remembers the last 128 streams it reset (it was 32), so that the 100 a
   server allows at once by default can all be given up together. Of more than 32, the frames still on their way came
   out as stream errors, and a hundred of those ended the connection. A connection is about 1 KB larger for it.
