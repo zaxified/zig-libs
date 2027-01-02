@@ -1014,10 +1014,15 @@ second, optional callback fired once per admitted connection, after
 `errored`, `refused`, and `timeout_phase`: `idle`, `head`, `body` or `write`
 when `end` is `timed_out`, else null) — h1 and h2c alike. `Options.on_error` is Go's
 `ErrorLog` as a callback: a handler error (`handler_failed`, with the
-error), a request refused before its handler (`request_refused`, with the
-status), a server-side failure (`server_failed`: 503 no working memory, 500
-broken framing) and `accept` errors (`accept_failed`) — h1 and h2 alike;
-success never calls it.
+error), a request the server refused (`request_refused`, with the status it
+was answered with, 0 for a stream that was reset, and a name of
+`Server.RefusedError` for what its client did: `error.BadTarget`,
+`error.BodyTooLarge` …), a server-side failure (`server_failed`: 503 no
+working memory, 500 broken framing) and `accept` errors (`accept_failed`) —
+h1, h2 and h3 alike; success never calls it. Over HTTP/2 it also hears of a
+client that broke the protocol itself: `connection_violated` once, before the
+connection ends, and `stream_violated` for a stream that was reset
+(`h2_limits.max_reset_streams` bounds how often).
 
 **Memory per connection.** An idle admitted connection costs about 46 KiB
 before its first byte (its buffer slab and bookkeeping), and the server has

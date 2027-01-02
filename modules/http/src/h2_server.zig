@@ -301,8 +301,14 @@ pub const Options = struct {
     /// connection, .active/.idle around each request stream served.
     on_conn_state: ?Server.ConnStateFn = null,
     on_conn_state_ctx: ?*anyopaque = null,
-    /// Failure observer (see `Server.Options.on_error`): a handler error on a
-    /// stream is reported as `.handler_failed`.
+    /// Failure observer (see `Server.Options.on_error`, `Server.ErrorKind`).
+    /// What one client can have it called for: once for each request, of which
+    /// a connection has `Limits.max_streams_per_connection`;
+    /// `Limits.max_reset_streams` times and once more as `.stream_violated`;
+    /// once as `.connection_violated`. Requests that broke the rules behind
+    /// their head, and streams, are told of up to 15 for one read of the
+    /// connection, and what one read has above that is not. Streams the client
+    /// resets itself, and those refused with REFUSED_STREAM, are not reported.
     on_error: ?Server.ErrorFn = null,
     on_error_ctx: ?*anyopaque = null,
     /// The socket server's connection control (`Server.shutdownGraceful`):
@@ -1084,6 +1090,10 @@ const Session = struct {
     /// Streams the peer opened above the last one our GOAWAY named, each
     /// refused (`pump` ends a connection that has too many of them).
     refused_after_goaway: u32 = 0,
+    /// What the batch in hand has for `Options.on_error`, which is called once the
+    /// lock is let go (`tellFaults`). The connection's task alone has it.
+    faults: [max_faults]Fault = undefined,
+    faults_len: u8 = 0,
     /// Streams a handler detached (`ResponseWriter.detach`): response open,
     /// request state already freed, DATA pushed through `Detached`, between
     /// pumps or, with a dispatcher, at any time. There one that is over stays
@@ -1164,6 +1174,25 @@ const Session = struct {
         /// The largest send window its stream was seen with.
         most: i64 = 0,
     };
+
+    const Fault = struct { kind: Server.ErrorKind, err: anyerror };
+    /// Of one batch of the peer's, which may have hundreds: what is above this is
+    /// not told, and the last place is the connection's own.
+    const max_faults = 16;
+
+    /// **Caller holds the lock.**
+    fn note(s: *Session, kind: Server.ErrorKind, err: anyerror) void {
+        const last = kind != .stream_violated and kind != .request_refused;
+        if (s.faults_len >= @as(usize, if (last) max_faults else max_faults - 1)) return;
+        s.faults[s.faults_len] = .{ .kind = kind, .err = err };
+        s.faults_len += 1;
+    }
+
+    /// **Without the lock.**
+    fn tellFaults(s: *Session) void {
+        for (s.faults[0..s.faults_len]) |f| core.reportError(s, f.kind, f.err, 0);
+        s.faults_len = 0;
+    }
 
     fn deinit(s: *Session) void {
         for (s.jobs.values()) |*job| job.deinit(s.gpa);
@@ -1923,6 +1952,8 @@ const Session = struct {
             s.startClocks();
         }
         _ = s.in.peekGreedy(1) catch return error.Closed; // EOF/timeout/reset
+        // The first of these, so the last to run: behind the unlock.
+        defer if (s.faults_len != 0) s.tellFaults();
         s.gate.lock();
         defer s.unlockOwner();
         // Runs before the unlock: whatever this batch carried (credit, DATA,
@@ -1961,7 +1992,7 @@ const Session = struct {
                 // Every stream stands while a header block is open (§4.3),
                 // so one that takes too long ends the connection, not a stream.
                 if (s.headIsLate()) {
-                    if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, .timed_out, error.HeadTimeout, 0, s.opts.peer);
+                    s.note(.timed_out, error.HeadTimeout);
                     if (s.opts.control) |c| c.head_late = true;
                     s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
                     // The last word: a server that began to drain while this
@@ -1977,14 +2008,17 @@ const Session = struct {
                 // stream is a peer that goes on, for as long as a handler or
                 // a tunnel keeps the connection.
                 if (s.refused_after_goaway > s.opts.limits.max_concurrent_streams *| 10) {
+                    s.note(.connection_violated, error.EnhanceYourCalm);
                     s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
                     s.local_goaway = true; // the last word, as above
                     s.flushWire() catch {};
                     return error.Closed;
                 }
                 return;
-            } else |_| {
+            } else |err| {
                 if (s.conn.recoverStreamError()) |v| {
+                    s.note(.stream_violated, err);
+                    core.refused(s, v.stream_id);
                     h2.encodeRstStream(s.gpa, &s.wire, v.stream_id, v.code) catch
                         return error.Closed;
                     core.dropJob(s, v.stream_id);
@@ -1993,6 +2027,7 @@ const Session = struct {
                     continue; // drain frames buffered behind the bad one
                 }
                 if (s.conn.violation) |v| {
+                    s.note(.connection_violated, err);
                     s.conn.sendGoaway(&s.wire, v.code, "") catch {};
                     s.flushWire() catch {};
                 }
@@ -2023,8 +2058,8 @@ const Session = struct {
         if (s.jobs.getPtr(hd.stream_id)) |job| {
             // A second HEADERS on a live stream is the request trailer
             // section (§8.1); END_STREAM completes the request either way.
-            if (!core.takeTrailers(s, job, &hd.headers) or (hd.end_stream and !core.takeEnd(job)))
-                s.malformed(hd.stream_id);
+            if (!core.takeTrailers(s, job, &hd.headers)) return s.malformed(hd.stream_id, error.MalformedTrailers);
+            if (hd.end_stream and !core.takeEnd(job)) s.malformed(hd.stream_id, error.BodyLengthMismatch);
             return;
         }
         if (s.openResponse(hd.stream_id)) |open| {
@@ -2032,7 +2067,7 @@ const Session = struct {
             // well-formed to its end.
             const ok = mux.trailerBlockIsValid(hd.headers);
             hd.headers.deinit(s.gpa);
-            if (!ok) s.resetOpen(open) else if (hd.end_stream) _ = s.restCounted(open, 0, true);
+            if (!ok) s.resetOpen(open, error.MalformedTrailers) else if (hd.end_stream) _ = s.restCounted(open, 0, true);
             return;
         }
         // After our GOAWAY, a stream above its last-stream-id is one we said
@@ -2162,7 +2197,7 @@ const Session = struct {
         s.conn_unsent += d.data.len;
         job.owed += d.data.len;
         const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
-        if (!whole) return s.malformed(d.stream_id);
+        if (!whole) return s.malformed(d.stream_id, error.BodyLengthMismatch);
         // Streaming is consumption-driven: `StreamBody` returns the stream's
         // credit when the handler actually takes the octets. Buffered is
         // arrival-driven (see above). Padding octets are the layer's own business.
@@ -2188,7 +2223,9 @@ const Session = struct {
     /// The request breaks the rules after its head: a stream error (§8.1.1). A
     /// handler at the body sees its read fail, never an end the request did not
     /// have.
-    fn malformed(s: *Session, id: u31) void {
+    fn malformed(s: *Session, id: u31, why: Server.RefusedError) void {
+        s.note(.request_refused, why);
+        core.refused(s, id);
         _ = s.abort(id, .malformed);
         core.dropJob(s, id);
     }
@@ -2216,7 +2253,7 @@ const Session = struct {
         if (end) open.incomplete = false;
         const left = open.remaining orelse return true;
         if (n > left or (end and n != left)) {
-            s.resetOpen(open);
+            s.resetOpen(open, error.BodyLengthMismatch);
             return false;
         }
         open.remaining = left - n;
@@ -2224,8 +2261,9 @@ const Session = struct {
     }
 
     /// The request of a response left open is malformed. `open` is gone.
-    fn resetOpen(s: *Session, open: *OpenResponse) void {
+    fn resetOpen(s: *Session, open: *OpenResponse, why: Server.RefusedError) void {
         const id = open.id;
+        s.note(.request_refused, why);
         s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
         s.detachedReset(id);
     }
@@ -9188,7 +9226,7 @@ test "mutation run 2: on_error reports what h1 reports — 413 request_refused f
     try testing.expectEqual(@as(?h2.ErrorCode, .internal_error), peer.resp(sid_bigfail).rst);
     try testing.expectEqual(@as(usize, 3), log.n);
     try testing.expectEqual(Server.ErrorKind.request_refused, log.events[0].kind);
-    try testing.expectEqual(@as(?anyerror, null), log.events[0].err);
+    try testing.expectEqual(@as(?anyerror, error.BodyTooLarge), log.events[0].err);
     try testing.expectEqual(@as(u16, 413), log.events[0].status);
     try testing.expectEqual(Server.ErrorKind.handler_failed, log.events[1].kind);
     try testing.expectEqual(@as(?anyerror, error.Boom), log.events[1].err);

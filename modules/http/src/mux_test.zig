@@ -63,6 +63,8 @@ const Conn = struct {
     gpa: Allocator,
     opts: mux.Options,
     gate: mux.Gate,
+    /// For `tell`.
+    fault: ?Server.RefusedError = null,
     jobs: mux.Jobs(StreamId) = .empty,
     req_index: u32 = 0,
 
@@ -139,6 +141,7 @@ const Conn = struct {
     }
 
     fn data(s: *Conn, id: StreamId, bytes: []const u8) void {
+        defer s.tell();
         s.gate.lock();
         defer s.gate.unlock();
         s.received += bytes.len;
@@ -151,27 +154,36 @@ const Conn = struct {
         if (s.starved) |f| f.fail_index = f.alloc_index;
         const whole = core.takeBody(s, job, bytes);
         if (s.starved) |f| f.fail_index = std.math.maxInt(usize);
-        if (!whole) s.malformed(id);
+        if (!whole) s.malformed(id, error.BodyLengthMismatch);
         s.gate.announce();
     }
 
-    fn malformed(s: *Conn, id: StreamId) void {
+    fn malformed(s: *Conn, id: StreamId, why: Server.RefusedError) void {
+        s.fault = why;
+        core.refused(s, id);
         _ = s.abort(id, .malformed);
         core.dropJob(s, id);
     }
 
+    /// The hook runs without the gate.
+    fn tell(s: *Conn) void {
+        if (s.fault) |why| core.reportError(s, .request_refused, why, 0);
+        s.fault = null;
+    }
+
     fn finish(s: *Conn, id: StreamId, trailers: []const F) !void {
+        defer s.tell();
         s.gate.lock();
         defer s.gate.unlock();
         const job = s.jobs.getPtr(id) orelse return;
         if (trailers.len != 0) {
             var list: hpack.HeaderList = .{ .fields = try copyFields(s.gpa, trailers) };
             if (!core.takeTrailers(s, job, &list)) {
-                s.malformed(id);
+                s.malformed(id, error.MalformedTrailers);
                 return s.gate.announce();
             }
         }
-        if (!core.takeEnd(job)) s.malformed(id);
+        if (!core.takeEnd(job)) s.malformed(id, error.BodyLengthMismatch);
         s.gate.announce();
     }
 
@@ -502,8 +514,8 @@ test "mux: a request reads the same over HTTP/2 and over the second protocol" {
         var p3: Probe = .{};
         const three = try overModel(arena, sc, &p3, io);
         try testing.expectEqualStrings(sc.want_h3 orelse sc.want, three);
-        // The hooks heard the same.
-        if (sc.hookVaries()) continue;
+        // The hooks heard the same, but of a request that one of the two refuses.
+        if (sc.hookVaries() or (sc.want_h3 != null and std.mem.eql(u8, sc.want_h3.?, "reset malformed"))) continue;
         try testing.expectEqual(p2.errors.load(.monotonic), p3.errors.load(.monotonic));
         try testing.expectEqual(p2.status.load(.monotonic), p3.status.load(.monotonic));
     };

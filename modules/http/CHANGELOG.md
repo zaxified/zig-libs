@@ -5,6 +5,25 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — **BEHAVIOURAL (server):** `on_error` says why a request was refused. `ErrorKind.request_refused` comes with a name of
+  the new closed set `Server.RefusedError` (`error.BadTarget`, `error.HostMismatch`, `error.MalformedTrailers` …, each documented there)
+  over HTTP/1.1, HTTP/2 and HTTP/3, where `err` was null before: **a hook that took `err == null` for "refused" has to look at `kind`**.
+  Over HTTP/2 and HTTP/3 it is now also called for the requests that were refused in silence: those answered at their head
+  (400, 413, 414, 415, 501; the status is told) and those whose stream was reset for what they said (status 0). A handler that
+  fails because its request was refused so is not reported beside it. A collected body there is no memory for is `server_failed` with
+  `error.OutOfMemory`, still answered 413. Nothing of the request is in the error. The names are those of what the client
+  did, so several places have one name; a head with several faults has the name of one of them.
+- **2027-01-02** — **BEHAVIOURAL (server, HTTP/2):** two more tags of `Server.ErrorKind` (an exhaustive `switch` over it needs them).
+  `connection_violated`: the client broke a rule of the whole connection, which ends with GOAWAY; once, with the error of the h2 layer
+  (`error.FlowControlError`, `error.CompressionError`, and `error.EnhanceYourCalm` for a flood). `stream_violated`: it broke one of a
+  stream, which is reset; the same errors, at most `h2_limits.max_reset_streams` times and once more for a connection. Of the
+  faults of streams that one read of the connection finds up to 15 are told. `h2_server.Options.on_error` has what an
+  embedder has to expect.
+- **2027-01-02** — **FIX (server, HTTP/2 with a dispatcher):** `on_error` is called without the connection's lock for `error.HeadTimeout`
+  too. A hook that used `Detached` or a `LeftTunnel` of the connection there waited for itself for ever.
+- **2027-01-02** — **ADDITIVE (for a session of `mux` of your own):** `mux.headFault` names what was wrong with a head that
+  `mux.checkHead` did not take, `Mux(S).refused` marks a request whose stream the session ends for what the client sent,
+  and `Mux(S).reportError` calls `Options.on_error`.
 - **2027-01-02** — **ADDITIVE:** a response may stay open behind its handler (`ResponseWriter.detach`) over HTTP/2 with a
   dispatcher too, beside slow handlers and tunnels on the same connection. `h2_server.Options.on_detached` is
   told when one is open, when there is room again after a refused push, and when it is over (`h2_server.DetachedEvent`, which is

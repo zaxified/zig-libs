@@ -407,8 +407,15 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   (Go `ResponseController`). The connection's phase (idle → head → body) lives in `TimeoutReader`, moved through
   `StreamOptions.control` (`ConnControl`, whose `tr` is the connection's `TimeoutReader`). `request_timeout_ms` starts at the request's first byte, as Go's `ReadTimeout`.
 - *`on_error`* (Go `ErrorLog`) on `Options`/`StreamOptions`/`h2_server.Options`, `ErrorKind` {handler_failed,
-  request_refused, server_failed, accept_failed, timed_out} (`timed_out` from `reportTimeout`); fired through one `noinline` call so the serving frame stays
-  inside its stack budget.
+  request_refused, connection_violated, stream_violated, server_failed, accept_failed, timed_out} (`timed_out` from `reportTimeout`); fired through one `noinline` call so the serving frame stays
+  inside its stack budget. A refused request has a name of `Server.RefusedError`, one closed set for h1, h2 and h3 (2027-01-02):
+  the names are what the client did, not where the server found it, so places share them, and the status is beside it.
+  Which fault a head had is found out after it was refused (`mux.headFault` reads the fields again), so the check of a
+  head that is right has nothing more to do. Over h2 what a batch of frames did wrong is noted under the lock and told once it is let
+  go (`Session.faults`, 16 places, the last for the connection): an embedder may use `Detached` in the hook, and a batch of
+  hundreds of broken requests is no more than 15 calls. A healthy connection pays one look at that count after each read.
+  Not told: streams refused with REFUSED_STREAM (the client may send them again), streams the client resets, and a
+  stream's own clocks over h2.
 - *Connection summary:* `Options.on_conn_closed(ctx, ConnSummary{peer, requests, duration_ns, end, timeout_phase})`,
   `ConnEnd = normal | timed_out | errored | refused`, fired once per admitted connection from `connMain` after
   `.closed` and `reportTimeout` (so a deadline is `timed_out`); `errored` = the socket failed with no deadline
@@ -1825,10 +1832,10 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   runs the handler, nothing reads the wire meanwhile, and `start` returns `Unsupported`: a handler that waits for
   an event of its own holds the connection for as long as that event does not come. A reset of the stream cannot be
   seen there, but a closed connection can (the socket's `POLLRDHUP`, as on HTTP/1.1). Size: S.
-- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): flood kills and
-  refused streams are not reported through `on_error` (the connection that GOAWAY(ENHANCE_YOUR_CALM) ends for
-  streams above a GOAWAY included); there is one
-  `on_connect` slot and no hook between the PROXY header and the TLS handshake. Closed 2027-01-01: the deadline of
+- **What the exposure audit of 2026-12-31 read and did not fix** (MEDIUM, from the code, not run): streams refused with
+  REFUSED_STREAM are not reported through `on_error`; there is one
+  `on_connect` slot and no hook between the PROXY header and the TLS handshake. Closed 2027-01-02: a flood that ends the
+  connection is reported (`ErrorKind.connection_violated`, streams above a GOAWAY included). Closed 2027-01-01: the deadline of
   an HTTP/2 request head (`Limits.head_timeout`), the lifetime cap on writes, and the clocks of an upgraded
   connection (`Upgraded.setReadTimeout`, `setReadDeadline`; `websocket.accept` sets them, a handler of its own
   still has to); `max_streams_per_connection` (said when reached, whatever runs, with and without `h2_dispatcher`); the fields

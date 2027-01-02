@@ -320,8 +320,13 @@ pub const ErrorKind = enum {
     /// The handler returned `err`. A 500 went out, or — when the head was
     /// already on the wire — the connection was cut.
     handler_failed,
-    /// The request never reached the handler: a malformed or oversized head,
-    /// a bad version, a body over a cap … `status` is what was answered.
+    /// The request was refused for what the client sent, as a rule before a
+    /// handler ran: a malformed or oversized head, a bad version, a body over
+    /// a cap … `err` is one of `RefusedError`, `status` what was answered; 0
+    /// where HTTP/2 or HTTP/3 reset the stream instead. Once for a request.
+    /// A connection turned away before its first request (`proxy_protocol`, a
+    /// TLS handshake that failed) is reported with this kind as well: then
+    /// `err` is of `proxyproto` or `tlsserver`, and `status` 0.
     request_refused,
     /// The server could not serve a request it accepted: no working memory
     /// (503), the response framing broke after the handler (500), or — `err`
@@ -342,12 +347,119 @@ pub const ErrorKind = enum {
     /// (an h2 connection's read). What a server facing the internet logs and
     /// bans on (slowloris, slow readers). Added 2026-10-31.
     timed_out,
+    /// HTTP/2: the client broke the rules of the connection, or went past a
+    /// limit that protects it (a flood of resets is `EnhanceYourCalm`), and it
+    /// ended with a GOAWAY of ours. `err` is one of `h2.Error`, whose code
+    /// `h2.errorCode` gives; `status` 0. Once for a connection, and the last
+    /// of it but for what its handlers still fail with. (HTTP/3 tells how each
+    /// connection ended in a hook of its own, `http3.Admission.gone_why`.)
+    /// Added 2027-01-02.
+    connection_violated,
+    /// HTTP/2: the client broke the rules of one stream, which was reset; the
+    /// connection goes on. `err` and `status` as above. A client can do so
+    /// again and again: at most `h2_limits.max_reset_streams` times, plus one,
+    /// on one connection, which then ends as `connection_violated`. Added
+    /// 2027-01-02.
+    stream_violated,
 };
 
-/// Failure observer — see `Options.on_error`. `err` is set for
-/// `handler_failed` and `accept_failed`; `status` (0 when none was sent) for
-/// the others. `peer` is null for `accept_failed` and socket-free serving.
-/// Runs on the connection's task, after the fact: it cannot change the answer.
+/// What a client did that had its request refused: the `err` of
+/// `ErrorKind.request_refused`, the same names over HTTP/1.1, HTTP/2 and
+/// HTTP/3. Nothing of the request is in it. A head can break several rules;
+/// the name is then one of them. Names may be added.
+pub const RefusedError = error{
+    /// Its head has more octets, or more fields, than are taken (431). Over
+    /// HTTP/3 with status 0: a head that had to wait for the table of QPACK
+    /// with more octets than are kept for that.
+    HeadTooLarge,
+    /// Its head breaks the protocol's rules, in a way none of the names here
+    /// says better (400, or a reset).
+    MalformedHead,
+    /// HTTP/3: the stream ended before a whole head (a reset).
+    IncompleteHead,
+    /// A version of HTTP/1 other than 1.0 and 1.1 (505).
+    UnsupportedVersion,
+    /// The request line is above `Options.max_request_line_bytes`, or the path
+    /// above `max_normalized_path` (414).
+    TargetTooLong,
+    /// A target that its method may not have: `*` but for OPTIONS, neither a
+    /// path nor a URL of http or https, an authority that is none (400, or a
+    /// reset).
+    BadTarget,
+    /// A NUL in the path, `%00` included (400).
+    ForbiddenPath,
+    /// No Host, and no authority in its place (400; over HTTP/3 a reset.
+    /// HTTP/2 serves it).
+    MissingHost,
+    /// Host and the authority of the target differ (400, or a reset).
+    HostMismatch,
+    /// HTTP/1.1: a transfer coding other than `chunked` alone, or any in
+    /// HTTP/1.0 (400).
+    UnsupportedTransferEncoding,
+    /// HTTP/1.1: `Content-Length` beside `Transfer-Encoding` (400).
+    AmbiguousBodyLength,
+    /// The body has more or fewer octets than declared (400, or a reset).
+    BodyLengthMismatch,
+    /// HTTP/1.1: the chunks of the body, or the trailers behind it, could not
+    /// be read (400).
+    MalformedBody,
+    /// HTTP/2, HTTP/3: trailers that break the rules, or where none may be (a
+    /// reset).
+    MalformedTrailers,
+    /// HTTP/3: trailers above the limit of a field section (a reset).
+    TrailersTooLarge,
+    /// A body above the limit, declared or sent (413). Over HTTP/2 and HTTP/3
+    /// also one of several that are above it together.
+    BodyTooLarge,
+    /// A gzip body above `Options.max_decompressed_request_bytes` once it is
+    /// decoded (413).
+    DecompressedBodyTooLarge,
+    /// A content coding that is not decoded here (415).
+    UnsupportedContentEncoding,
+    /// HTTP/3: a request that is not safe to repeat, sent as early data (425).
+    UnsafeEarlyData,
+    /// HTTP/2, HTTP/3: a CONNECT where the server takes none, or that its
+    /// handler answered with success without opening a tunnel (501).
+    TunnelNotServed,
+    /// HTTP/2, HTTP/3: an extended CONNECT for a protocol that the server does
+    /// not take (501, or a reset where it takes none).
+    UnsupportedConnectProtocol,
+    /// HTTP/3: a datagram for a request that has none (a reset).
+    UnexpectedDatagram,
+};
+
+/// What HTTP/1.1 answers for each name; those of the other protocols alone
+/// have here what they would be.
+fn refusedStatus(why: RefusedError) u16 {
+    return switch (why) {
+        error.HeadTooLarge, error.TrailersTooLarge => 431,
+        error.UnsupportedVersion => 505,
+        error.TargetTooLong => 414,
+        error.BodyTooLarge, error.DecompressedBodyTooLarge => 413,
+        error.UnsupportedContentEncoding => 415,
+        error.UnsafeEarlyData => 425,
+        error.TunnelNotServed, error.UnsupportedConnectProtocol => 501,
+        error.MalformedHead,
+        error.IncompleteHead,
+        error.BadTarget,
+        error.ForbiddenPath,
+        error.MissingHost,
+        error.HostMismatch,
+        error.UnsupportedTransferEncoding,
+        error.AmbiguousBodyLength,
+        error.BodyLengthMismatch,
+        error.MalformedBody,
+        error.MalformedTrailers,
+        error.UnexpectedDatagram,
+        => 400,
+    };
+}
+
+/// Failure observer — see `Options.on_error`. `err` is null only for a
+/// `server_failed` that has none; `status` is 0 where none was sent. `peer`
+/// is null for `accept_failed` and socket-free serving. Runs on the
+/// connection's task or, over HTTP/2 and HTTP/3, on that of the handler, with
+/// no lock held, after the fact: it cannot change the answer.
 pub const ErrorFn = *const fn (ctx: ?*anyopaque, kind: ErrorKind, err: ?anyerror, status: u16, peer: ?net.IpAddress) void;
 
 /// Out of line so the serving frame (`frame_probe`) pays one null check, not
@@ -3488,8 +3600,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // nobody looked for.
     if (opts.control) |c| c.unread = true;
     const block = h1.readHead(in, bufs.head) catch |err| switch (err) {
-        error.HeadTooLarge => return respondError(opts, out, date, 431, false),
-        error.MalformedHead => return respondError(opts, out, date, 400, false),
+        error.HeadTooLarge, error.MalformedHead => |e| return refuse(opts, out, date, e, false),
         error.ReadFailed, error.ConnectionClosed => return .close,
     };
     used.head = block.len;
@@ -3501,13 +3612,10 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     if (opts.max_request_line_bytes) |max| {
         const eol = std.mem.findScalar(u8, block, '\n') orelse block.len;
         if (std.mem.trimEnd(u8, block[0..eol], "\r").len > max)
-            return respondError(opts, out, date, 414, false);
+            return refuse(opts, out, date, error.TargetTooLong, false);
     }
 
-    var head = h1.RequestHead.parse(block) catch |err| return respondError(opts, out, date, switch (err) {
-        error.UnsupportedVersion => 505,
-        error.MalformedHead => 400,
-    }, false);
+    var head = h1.RequestHead.parse(block) catch |err| return refuse(opts, out, date, err, false);
 
     // A request without a body is all here. One with a body counts as unread
     // until the connection is kept (the end of this function).
@@ -3521,21 +3629,21 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // methods in the shared vocabulary are dispatched.
     // CONNECT names its authority in the target and needs no Host (Go).
     if (!head.http1_0 and head.host == null and !std.mem.eql(u8, head.method, "CONNECT"))
-        return respondError(opts, out, date, 400, is_head);
-    if (head.has_transfer_encoding and !head.chunked) return respondError(opts, out, date, 400, is_head);
+        return refuse(opts, out, date, error.MissingHost, is_head);
+    if (head.has_transfer_encoding and !head.chunked) return refuse(opts, out, date, error.UnsupportedTransferEncoding, is_head);
     // Request smuggling (RFC 9112 §6.1): a message carrying BOTH a
     // Content-Length and a Transfer-Encoding is ambiguous. The parser lets
     // TE override CL (smuggling-safe for us), but a fronting proxy that
     // instead trusts CL yields a classic CL.TE desync — so reject outright
     // and close, before the handler ever runs.
     if (head.has_transfer_encoding and head.has_content_length)
-        return respondError(opts, out, date, 400, is_head);
+        return refuse(opts, out, date, error.AmbiguousBodyLength, is_head);
     // RFC 9112 §6.1: an HTTP/1.0 message with Transfer-Encoding MUST be
     // treated as having faulty framing (§6.3: 400, then close) -- a 1.0
     // intermediary does not know the coding and frames it some other way.
     // This used to decode it as chunked (Go oracle, 2026-10-05).
     if (head.http1_0 and head.has_transfer_encoding)
-        return respondError(opts, out, date, 400, is_head);
+        return refuse(opts, out, date, error.UnsupportedTransferEncoding, is_head);
     // Every method token reaches the handler (Go; RFC 9110 §9.1 leaves an
     // unrecognized method to the origin): the parser checked it is a token,
     // `.other` + `Request.method_token` carry the ones outside `Method`.
@@ -3558,18 +3666,18 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // OPTIONS' asterisk-form, refused below for every other method.
     const authority_form = method == .connect and target[0] != '/' and !std.mem.eql(u8, target, "*");
     if (authority_form) {
-        if (!h1.isValidHost(target)) return respondError(opts, out, date, 400, is_head);
+        if (!h1.isValidHost(target)) return refuse(opts, out, date, error.BadTarget, is_head);
         target = "";
     } else if (target[0] != '/' and !std.mem.eql(u8, target, "*")) {
-        const scheme_end = std.mem.find(u8, target, "://") orelse return respondError(opts, out, date, 400, is_head);
+        const scheme_end = std.mem.find(u8, target, "://") orelse return refuse(opts, out, date, error.BadTarget, is_head);
         const scheme = target[0..scheme_end];
         if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https"))
-            return respondError(opts, out, date, 400, is_head);
+            return refuse(opts, out, date, error.BadTarget, is_head);
         const rest = target[scheme_end + 3 ..];
         // The authority ends at the first '/' or '?'; a target with neither
         // ("http://host") names an empty path, which is "/" (§3.2.2).
         const end = std.mem.findAny(u8, rest, "/?") orelse rest.len;
-        if (end == 0 or !h1.isValidHost(rest[0..end])) return respondError(opts, out, date, 400, is_head);
+        if (end == 0 or !h1.isValidHost(rest[0..end])) return refuse(opts, out, date, error.BadTarget, is_head);
         // §3.3: the target's authority is authoritative and Host is ignored.
         // Ignoring alone would still leave `Request.header("host")` reading
         // the raw (overridden) Host value — a host-confusion seam when a
@@ -3579,7 +3687,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         const authority = rest[0..end];
         if (head.host) |sent| {
             if (!std.ascii.eqlIgnoreCase(sent, authority))
-                return respondError(opts, out, date, 400, is_head);
+                return refuse(opts, out, date, error.HostMismatch, is_head);
         }
         head.host = authority;
         target = if (end == rest.len) "/" else if (rest[end] == '?') "/" else rest[end..];
@@ -3588,7 +3696,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
             query_of_empty_path = rest[end + 1 ..];
         }
     }
-    if (std.mem.eql(u8, target, "*") and method != .options) return respondError(opts, out, date, 400, is_head);
+    if (std.mem.eql(u8, target, "*") and method != .options) return refuse(opts, out, date, error.BadTarget, is_head);
     var path: []const u8 = target;
     var query: []const u8 = query_of_empty_path;
     if (std.mem.findScalar(u8, target, '?')) |i| {
@@ -3609,9 +3717,9 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // the two protocols cannot drift on what a handler may be routed on.
     var norm_buf: [max_normalized_path]u8 = undefined;
     if (path.len != 0 and path[0] == '/') {
-        checkOriginPath(path) catch |err| return respondError(opts, out, date, switch (err) {
-            error.PathTooLong => 414,
-            error.PathForbidden => 400,
+        checkOriginPath(path) catch |err| return refuse(opts, out, date, switch (err) {
+            error.PathTooLong => error.TargetTooLong,
+            error.PathForbidden => error.ForbiddenPath,
         }, is_head);
         // ⭐⭐ The copy exists so that normalization -- which rewrites in
         // place -- cannot touch the raw target. Where there is nothing to
@@ -3628,7 +3736,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         // the copy, which is the only case that ever needed it.
         // `checkOriginPath` already capped the length at `norm_buf.len`.
         if (pathHasDotSegments(path)) path = normalizePathInto(&norm_buf, path) catch
-            return respondError(opts, out, date, 414, is_head);
+            return refuse(opts, out, date, error.TargetTooLong, is_head);
     }
 
     // Persistence: HTTP/1.1 defaults to keep-alive unless the client asked
@@ -3653,7 +3761,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // capped while streaming, below.
     if (max_body) |max| {
         if ((head.content_length orelse 0) > max)
-            return respondError(opts, out, date, 413, is_head);
+            return refuse(opts, out, date, error.BodyTooLarge, is_head);
     }
 
     // Inbound Content-Encoding (Task 1): a body we cannot decode must never
@@ -3665,7 +3773,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     const decode_gzip = req_encoding == .gzip and
         opts.max_decompressed_request_bytes != 0 and bufs.gunzip != null;
     if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
-        return respondError(opts, out, date, 415, is_head);
+        return refuse(opts, out, date, error.UnsupportedContentEncoding, is_head);
 
     // The body scratch is touched only when there is a body, and a
     // Content-Length body cannot put more than that into it; a chunked one
@@ -3778,16 +3886,16 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         // close (the remaining body is unbounded, never drain it). Same for
         // a gzip body that inflated past the decompressed cap (zip bomb).
         if (body == .capped and body.capped.exceeded)
-            return respondError(opts, out, date, 413, is_head);
+            return refuse(opts, out, date, error.BodyTooLarge, is_head);
         if (decode_gzip and gunzip_body.exceeded)
-            return respondError(opts, out, date, 413, is_head);
+            return refuse(opts, out, date, error.DecompressedBodyTooLarge, is_head);
         // A body whose FRAMING failed (a refused chunk line, a trailer
         // section past its cap, a body cut short of its Content-Length or
         // chunk) is the client's fault too: 400, as nginx answers a
         // malformed chunked body. The decoder's failure is final and the
         // connection closes either way.
-        if (bodyFramingFailed(&body))
-            return respondError(opts, out, date, 400, is_head);
+        if (bodyFramingFault(&body)) |why|
+            return refuse(opts, out, date, why, is_head);
         // `sent_head` was checked above, so this cannot fail; handled rather
         // than asserted so the guard survives ReleaseFast.
         fireError(opts.on_error, opts.on_error_ctx, .handler_failed, err, 500, opts.peer);
@@ -3869,23 +3977,31 @@ noinline fn routeBodyCap(opts: *const StreamOptions, head: *const h1.RequestHead
     return limits.max_bytes orelse opts.max_body_bytes;
 }
 
-/// Did the request body's framing decoder refuse the wire bytes? Out of line:
-/// the serving frame is budgeted (`frame_probe`).
-noinline fn bodyFramingFailed(body: *const RequestBody) bool {
+/// What the request body's framing decoder refused the wire bytes for, if it
+/// did. Out of line: the serving frame is budgeted (`frame_probe`).
+noinline fn bodyFramingFault(body: *const RequestBody) ?RefusedError {
     return switch (body.*) {
-        .chunked => |*c| c.fail_reason != null,
-        .capped => |*c| c.inner.fail_reason != null,
-        .limited => |*l| l.truncated,
-        .none, .external => false,
+        .chunked => |*c| if (c.fail_reason != null) error.MalformedBody else null,
+        .capped => |*c| if (c.inner.fail_reason != null) error.MalformedBody else null,
+        .limited => |*l| if (l.truncated) error.BodyLengthMismatch else null,
+        .none, .external => null,
     };
 }
 
+/// The request's fault: reported by its name, answered by `refusedStatus`.
 /// `head_only`: the request is known to be a HEAD.
+fn refuse(opts: StreamOptions, out: *Writer, date: ?[]const u8, why: RefusedError, head_only: bool) ConnDisposition {
+    return answerError(opts, out, date, .request_refused, why, refusedStatus(why), head_only);
+}
+
+/// The server's failure: 500 is broken framing after the handler, 503 no
+/// working memory.
 fn respondError(opts: StreamOptions, out: *Writer, date: ?[]const u8, status: u16, head_only: bool) ConnDisposition {
-    // 500 here is broken framing after the handler, 503 no working memory:
-    // the server's failure. Everything else is the request's.
-    const kind: ErrorKind = if (status == 500 or status == 503) .server_failed else .request_refused;
-    fireError(opts.on_error, opts.on_error_ctx, kind, null, status, opts.peer);
+    return answerError(opts, out, date, .server_failed, null, status, head_only);
+}
+
+fn answerError(opts: StreamOptions, out: *Writer, date: ?[]const u8, kind: ErrorKind, err: ?anyerror, status: u16, head_only: bool) ConnDisposition {
+    fireError(opts.on_error, opts.on_error_ctx, kind, err, status, opts.peer);
     writeErrorResponse(opts, out, date, status, head_only) catch {};
     out.flush() catch {};
     return .close;
