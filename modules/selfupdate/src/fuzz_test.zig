@@ -157,18 +157,23 @@ pub fn fuzzVerify(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             }
         },
         5 => {
-            const keys_pq = [_]minisign.RawPublicKey{try minisign.slh.parsePublicKeyBase64(second.pub_a)};
+            const kind = src.index(5);
+            const keys_pq = [_]minisign.RawPublicKey{try minisign.slh.parsePublicKeyBase64(if (kind == 4) second.pub_b else second.pub_a)};
             const own = try selfupdate.signManifest(a, &key, second.manifest, "x");
-            const kind = src.index(4);
             const first: []const u8 = if (kind == 1) second.signature else own;
             const other: []const u8 = switch (kind) {
-                0 => second.signature,
+                0, 4 => second.signature,
                 1 => if (src.index(2) == 0) second.signature else own,
                 2 => canned[src.index(canned.len)],
                 else => try damage(S, src, a, second.signature),
             };
             if (selfupdate.verifyBoth(a, &keys, &keys_pq, second.manifest, first, other)) |got| {
-                if (kind == 1 or kind == 2) return error.UnsignedAccepted;
+                if (kind != 0 and kind != 3) return error.UnsignedAccepted;
+                // only the untrusted comment may differ
+                const was = try minisign.slh.parseSignatureFile(second.signature);
+                const is = try minisign.slh.parseSignatureFile(other);
+                if (!std.mem.eql(u8, &was.signature.toBytes(), &is.signature.toBytes()) or
+                    !std.mem.eql(u8, was.trusted_comment, is.trusted_comment)) return error.DamagedSignatureAccepted;
                 if (!std.mem.eql(u8, got.version, "2.0.0")) return error.ManifestChanged;
                 mark(.both_accepted);
             } else |err| {

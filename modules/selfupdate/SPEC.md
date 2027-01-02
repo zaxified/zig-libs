@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-23 (251/266, 12 eq) · src c2e47a2c74dc5151
+**Audit:** review 2027-01-02 · mutation 2027-01-02 (277/292, 12 eq) · src 3df146d2931464d0
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign` · panic 2026-12-22 (every pub entry point read; a pre-release number past `usize` in a version, rollback for a program name with a space, and releases `publish` wrote that no program takes fixed; LOW noted)
 
@@ -100,7 +100,9 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
     with a `.minisig2` is `SecondKeyNeeded` even when the manifest is gone: programs that require both would stop updating
     with no word to the publisher. An existing `.minisig2` has to be good with the given key (`ForeignManifest`); none
     there is the introduction. The publisher changes a key by starting in an empty directory, as with the first key.
-  - The step from a program without the second key to one with it rests on Ed25519 alone; it cannot be otherwise.
+  - The step from a program without the second key to one with it rests on Ed25519 alone; it cannot be otherwise. That
+    includes a file the older program had downloaded and recorded as ready: the newer one installs it by its recorded
+    hash, without asking for signatures again.
 - **The swap** (`src/swap.zig`). POSIX: hard link (or copy) to `.old`, then one rename over the program: its
   name never points to nothing. Windows: a running program cannot be deleted or replaced but renamed; two
   renames, the first taken back when the second fails. A crash between the two leaves the program under
@@ -169,6 +171,9 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
 
 ## Limits and refusals
 
+- A publisher killed between its last writes leaves signatures and a manifest that do not belong together: programs get
+  `BadSignature`, and the next `publish` or `publishBoth` is `ForeignManifest`. Put the files of the last good release
+  back, or delete the manifest and its signatures, and publish again.
 - `check` and `download` from a folder block as long as the file system does (a dead network share):
   run them in a task that can be cancelled.
 - Two copies of a program started at once both count as starts of the new version; `confirm` early (the
@@ -292,6 +297,15 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 **Delta mutation 2026-12-23** (backlog fixes): 6 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 3 open. One killed by the watchdog. Open: cancel protection between the state store and the swap (no hook reaches that point) and the two directory syncs (durability only). Source `ecf349ab495d40c7` → `ff049fdf236731a7`.
 
 **Source re-pin 2026-12-23 (no run, `ff049fdf236731a7` → `c2e47a2c74dc5151`):** four methods of the swap's file operations lost their `pub`; no behaviour changed, so no mutant was run.
+
+- **Mutation 2027-01-02 (delta: the second signature, 26 mutants in `root.zig` and `publish.zig`, schemata build, ReleaseSafe, baseline
+  first):** 26 killed, none open, none equivalent. They drop either check in `check` and in `verifyBoth`, ask for the second file
+  always or never, skip the key number or the verification or the refusal of an unknown key for each of the two signatures, change what a
+  missing file, each HTTP status and the size limit mean, leave out the two frees of the key list, and in `publish` drop
+  `SecondKeyNeeded`, the check of the existing second signature and the writing of the new one. Found missing: a status below 200
+  (test added), and the fuzz harness accepted a damaged second signature that nobody had verified; it compares the signature and the
+  trusted comment now and has a key of another pair, and catches four of four planted faults.
+- **Fuzz 2027-01-02:** `SELFUPDATE_FUZZ`, 24,000 runs of each harness in ReleaseSafe, clean.
 
 **The swap and what is around it (2026-12-23).** The state directory and the program's directory are synced after their renames (best effort; not on Windows). The part is renamed while its lock is held. A swap whose record was lost is recognised from the files (the download gone, the old file kept). Source files must be regular files. On Windows the swap is two renames with no one-step form; the gap is stated at `swap.forward`.
 

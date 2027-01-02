@@ -2649,7 +2649,7 @@ test "second signature: over HTTPS" {
     try testing.expectEqual(1, web.asked_second);
     // not there: this release is not for us; a server in trouble: ask later
     web.missing = selfupdate.signature_pq_name;
-    for ([_]u16{ 404, 410, 403, 500, 503 }) |status| {
+    for ([_]u16{ 404, 410, 403, 500, 503, 199 }) |status| {
         web.missing_status = status;
         try testing.expectError(if (status == 404 or status == 410) error.BadSignature else error.Unreachable, u.check(t.a()));
     }

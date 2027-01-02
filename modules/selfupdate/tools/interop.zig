@@ -25,7 +25,8 @@
 //!
 //!   - `minisign` (ISC) for the signatures; a black box, not distributed.
 //!   - minisign 2.x for the second one: the path in `MINISIGN2`, or `minisign2`
-//!     in the search path. Not there: that step is skipped and says so.
+//!     in the search path. Without either that step is skipped and says so; a
+//!     `MINISIGN2` that does not run is a failure.
 //!
 //! The versions are one program: this file, copied, with its version written
 //! behind its end.
@@ -42,7 +43,7 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len > 1 and std.mem.eql(u8, args[1], "run")) return program(init.io, init.gpa, a, args[2..]);
-    return drive(init.io, init.gpa, a, init.environ_map.get("MINISIGN2") orelse "minisign2");
+    return drive(init.io, init.gpa, a, init.environ_map.get("MINISIGN2"));
 }
 
 // ---- the program that updates itself --------------------------------------
@@ -168,7 +169,7 @@ const Run = struct {
     }
 };
 
-fn drive(io: Io, gpa: std.mem.Allocator, a: std.mem.Allocator, minisign2: []const u8) !u8 {
+fn drive(io: Io, gpa: std.mem.Allocator, a: std.mem.Allocator, minisign2: ?[]const u8) !u8 {
     // beside this program, in the build's cache: not a tmpfs mounted noexec
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const self = try a.dupe(u8, buf[0..try std.process.executablePath(io, &buf)]);
@@ -258,9 +259,11 @@ fn drive(io: Io, gpa: std.mem.Allocator, a: std.mem.Allocator, minisign2: []cons
     return 0;
 }
 
-fn second(gpa: std.mem.Allocator, io: Io, a: std.mem.Allocator, r: Run, dir: Io.Dir, key: *const minisign.KeyPair, program2: []const u8) !void {
+fn second(gpa: std.mem.Allocator, io: Io, a: std.mem.Allocator, r: Run, dir: Io.Dir, key: *const minisign.KeyPair, named: ?[]const u8) !void {
+    const program2 = named orelse "minisign2";
     const version = std.process.run(a, io, .{ .argv = &.{ program2, "-v" } }) catch |e| {
-        std.debug.print("interop-selfupdate: SKIP the second signature: {s}: {t} (set MINISIGN2)\n", .{ program2, e });
+        check(named == null, "MINISIGN2={s}: {t}", .{ program2, e });
+        if (named == null) std.debug.print("interop-selfupdate: SKIP the second signature: {s}: {t} (set MINISIGN2)\n", .{ program2, e });
         return;
     };
     check(std.mem.startsWith(u8, version.stdout, "minisign 2."), "not minisign 2.x: {s}", .{version.stdout});

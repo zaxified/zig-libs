@@ -832,6 +832,8 @@ curl -fsSL --retry 3 -o "$M2/m.tar.gz" https://github.com/jedisct1/minisign/rele
     && tar -xzf "$M2/m.tar.gz" -C "$M2" --warning=no-unknown-keyword \
     && sudo install -m 755 "$M2/minisign-linux/$(uname -m)/minisign" /usr/local/bin/minisign2 \
     && echo "minisign 2.0.1: OK" || echo "minisign 2.0.1: install failed"
+# named also when the install failed: the interop run then fails instead of skipping
+[[ -n "${GITHUB_ENV:-}" ]] && echo "MINISIGN2=/usr/local/bin/minisign2" >> "$GITHUB_ENV"
 else not_needed selfupdate; fi
 # validate: python-jsonschema is imported by the SYSTEM python3 (version is
 # part of the committed vectors' header: 4.19.2); pydantic is judged in the
