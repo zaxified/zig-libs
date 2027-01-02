@@ -77,6 +77,7 @@ fn buildOne(version: oa.OpenApiVersion, doc: ?*const router.RouteDoc, extra: oa.
 test "response_streams: each refusal is its own error, the same in 3.1 and 3.2" {
     const S = oa.ResponseStream;
     const json_doc: router.RouteDoc = .{ .responses = &.{.{ .status = 200, .description = "d", .schema = "{}", .media_type = "Application/JSONL" }} };
+    const params_doc: router.RouteDoc = .{ .responses = &.{.{ .status = 200, .description = "d", .schema = "{}", .media_type = "text/event-stream ; charset=utf-8" }} };
     const bare_doc: router.RouteDoc = .{ .responses = &.{.{ .status = 201, .description = "d" }} };
     const Case = struct {
         want: oa.BuildError,
@@ -96,6 +97,7 @@ test "response_streams: each refusal is its own error, the same in 3.1 and 3.2" 
         // response's own schema (media types compare without case).
         .{ .want = error.DuplicateResponseContent, .streams = &.{ .{ .content = .{ .jsonl = "{}" } }, .{ .content = .{ .ndjson = "{}" } }, .{ .content = .{ .jsonl = "true" } } } },
         .{ .want = error.DuplicateResponseContent, .doc = &json_doc, .streams = &.{.{ .content = .{ .jsonl = "{}" } }} },
+        .{ .want = error.DuplicateResponseContent, .doc = &params_doc, .streams = &.{.{ .content = .{ .event_stream = &.{} } }} },
         // A status the route does not document, with and without responses.
         .{ .want = error.UnknownRouteExtra, .doc = &bare_doc, .streams = &.{.{ .content = .{ .jsonl = "{}" } }} },
         .{ .want = error.UnknownRouteExtra, .streams = &.{.{ .status = 201, .content = .{ .jsonl = "{}" } }} },
@@ -116,6 +118,19 @@ test "response_streams: each refusal is its own error, the same in 3.1 and 3.2" 
         wrong += 1;
     };
     try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+fn returnedExtras() []const oa.RouteExtra {
+    return &.{.{ .method = .get, .pattern = "/s", .response_streams = &.{.{ .content = .{ .ndjson = oa.schemaRef("Entry") } }} }};
+}
+
+test "schemaRef: known at compile time, so a table that holds it is a constant wherever it is written" {
+    const ref = oa.schemaRef("Entry");
+    comptime std.debug.assert(ref.len != 0);
+    const given = returnedExtras();
+    const again = returnedExtras();
+    try testing.expectEqual(given.ptr, again.ptr);
+    try testing.expectEqualStrings(ref, given[0].response_streams[0].content.ndjson);
 }
 
 test "response_streams: one kind for two statuses, beside a response whose media type names it without a schema" {

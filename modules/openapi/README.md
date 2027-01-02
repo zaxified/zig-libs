@@ -54,6 +54,7 @@ try r.use(docs.middleware());          // middleware BEFORE routes (chi rule);
                                        // so a route added concurrently with that
                                        // read races it (audit finding openapi-F10)
 try r.get("/health", health);          // undocumented → minimal operation
+try r.get("/events", events);          // its stream is described below
 try r.addDoc(.post, "/users", createUser, .{
     .summary = "Create a user",
     .tags = &.{"users"},
@@ -73,7 +74,7 @@ const json2 = try openapi.Generator.buildRoutes(gpa, &.{
 }, .{ .title = "My API", .version = "1.0.0" });
 defer gpa.free(json2);
 
-// A stream of server-sent events, typed by event name (needs a 3.2 document):
+// The stream of `/events`, typed by event name (needs a 3.2 document):
 const json3 = try openapi.Generator.build(gpa, &r, .{
     .title = "My API",
     .version = "1.0.0",

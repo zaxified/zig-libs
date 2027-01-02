@@ -10,8 +10,8 @@ hold equal to the generator's output. A document's `openapi` field chooses the
 schema. The schemas (Apache-2.0, OpenAPI Initiative) are downloaded, checked
 against their hashes and not kept, unless ZIGLIBS_OAS31_SCHEMA /
 ZIGLIBS_OAS32_SCHEMA name a copy. They do not check Schema Objects (their own
-description says so), so every `schema`, `itemSchema` and `contentSchema` is
-also held to the JSON Schema 2020-12 meta-schema, and the event schema of the
+description says so), so every `schema`, `itemSchema`, `contentSchema` and named
+schema is also held to the JSON Schema 2020-12 meta-schema, and the event schema of the
 committed streams document judges the events of EVENTS below. Needs python3
 with `jsonschema` (4.19 or later).
 """
@@ -58,8 +58,12 @@ def schema_bytes(version):
 
 
 def schema_objects(v, path='$'):
-    """Every value under a `schema`, `itemSchema` or `contentSchema` key."""
+    """Every value under a `schema`, `itemSchema` or `contentSchema` key, and
+    the named ones of `components.schemas`."""
     if isinstance(v, dict):
+        if path == '$.components':
+            for name, child in v.get('schemas', {}).items():
+                yield f'{path}.schemas.{name}', child
         for k, child in v.items():
             if k in ('schema', 'itemSchema', 'contentSchema'):
                 yield f'{path}.{k}', child

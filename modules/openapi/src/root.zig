@@ -208,7 +208,10 @@ pub const NamedSchema = struct {
 
 /// The JSON text `{"$ref":"#/components/schemas/<name>"}`, for a
 /// `request_schema` / `Response.schema` that is just a registered model.
-pub fn schemaRef(comptime name: []const u8) []const u8 {
+/// Inline, so that the result is known at compile time: a table of
+/// `RouteExtra`s that holds it is a constant also where a function returns it,
+/// and not a pointer into that function's stack.
+pub inline fn schemaRef(comptime name: []const u8) []const u8 {
     return "{\"$ref\":\"#/components/schemas/" ++ name ++ "\"}";
 }
 
@@ -303,7 +306,10 @@ pub const RequestBody = struct {
 };
 
 /// An example body for the response with this `status`: JSON text, emitted as
-/// `example` on that response's media type.
+/// `example` on that response's media type (`RouteDoc.Response.media_type`,
+/// `application/json` by default), which the document then offers even where
+/// the response has no schema. It is never an example of a `ResponseStream`: a
+/// status that only streams takes none.
 pub const ResponseExample = struct {
     status: u16,
     json: []const u8,
@@ -375,8 +381,8 @@ pub const RouteExtra = struct {
     /// Streamed response bodies, emitted after the content derived from
     /// `RouteDoc.Response` (when it has a schema or an example). One status
     /// may have several with different media types; the same media type twice
-    /// for a status, the derived one included, is
-    /// `error.DuplicateResponseContent`.
+    /// for a status, the derived one included (compared without case and
+    /// without parameters), is `error.DuplicateResponseContent`.
     response_streams: []const ResponseStream = &.{},
     /// The `operationId`, replacing the derived `<method>_<path>` one
     /// (FastAPI's `operation_id`, utoipa's `operation_id`). Derived ids of
@@ -1345,8 +1351,9 @@ fn writeResponseContent(
     }
     for (streams orelse &.{}) |s| {
         const stream_type = s.content.mediaType();
-        if (derived and std.ascii.eqlIgnoreCase(media_type, stream_type)) return error.DuplicateResponseContent;
-        // Built for 3.1 too: a caller's mistake is the same error in both.
+        if (derived and std.ascii.eqlIgnoreCase(mediaTypeName(media_type), stream_type)) return error.DuplicateResponseContent;
+        // Built for 3.1 too: a caller's mistake is the same error in both,
+        // for a route that both have (3.1 leaves those for QUERY out).
         const item = try itemSchema(arena, s.content);
         try jw.objectField(stream_type);
         try jw.beginObject();
@@ -1360,6 +1367,12 @@ fn writeResponseContent(
         try jw.endObject();
     }
     try jw.endObject();
+}
+
+/// `text/event-stream` of `text/event-stream; charset=utf-8`.
+fn mediaTypeName(media_type: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, media_type, ';') orelse media_type.len;
+    return std.mem.trim(u8, media_type[0..end], " \t");
 }
 
 /// The specification's own generic schema of one `text/event-stream` item
