@@ -54,6 +54,7 @@ try r.use(docs.middleware());          // middleware BEFORE routes (chi rule);
                                        // so a route added concurrently with that
                                        // read races it (audit finding openapi-F10)
 try r.get("/health", health);          // undocumented → minimal operation
+try r.get("/events", events);          // its stream is described below
 try r.addDoc(.post, "/users", createUser, .{
     .summary = "Create a user",
     .tags = &.{"users"},
@@ -72,6 +73,20 @@ const json2 = try openapi.Generator.buildRoutes(gpa, &.{
     .{ .method = .get, .pattern = "/users/:id", .doc = &user_doc },
 }, .{ .title = "My API", .version = "1.0.0" });
 defer gpa.free(json2);
+
+// The stream of `/events`, typed by event name (needs a 3.2 document):
+const json3 = try openapi.Generator.build(gpa, &r, .{
+    .title = "My API",
+    .version = "1.0.0",
+    .openapi_version = .@"3.2",
+    .route_extras = &.{.{ .method = .get, .pattern = "/events", .response_streams = &.{.{
+        .content = .{ .event_stream = &.{
+            .{ .name = "progress", .data_schema = "{\"type\":\"object\",\"properties\":{\"done\":{\"type\":\"integer\"}}}" },
+            .{ .name = "end", .description = "The last event." },
+        } },
+    }} }},
+});
+defer gpa.free(json3);
 ```
 
 ## Emitted document (documented choices)
@@ -90,9 +105,10 @@ defer gpa.free(json2);
 | `components.schemas` | `Info.schemas` (name + JSON Schema text) is emitted once; routes point at it with `openapi.schemaRef("Name")` (`{"$ref":"#/components/schemas/Name"}`) in `request_schema` / `Response.schema` / `query_schema`. Same name with a different body → `error.SchemaConflict`; a `$ref` that resolves nowhere → `error.DanglingRef` |
 | Security | `bearer_auth` as before; `Info.security_schemes` adds apiKey (header/query/cookie), http basic/bearer, OAuth2 (implicit/password/clientCredentials/authorizationCode), openIdConnect; `Info.security` makes requirements document-wide, `RouteExtra.security` replaces them for one operation (`&.{}` = public). An undeclared name → `error.UnknownSecurityScheme` |
 | `route_extras` | `Info.route_extras` (matched by `method` + raw `pattern`, since `router.RouteDoc` is not ours to extend): `header_parameters`, `cookie_parameters`, `request_example`, `request_bodies` (further request media types, each with schema/example), `request_body_required`, `path_parameters` (schema/description per path parameter), `response_examples` (`example` on the media type), `security`, `operation_id` (replaces the derived id). An entry for no registered route → `error.UnknownRouteExtra`; a `path_parameters` name that is no capture → `error.UnknownPathParameter`; the same request media type twice → `error.DuplicateRequestBody`, an empty one → `error.InvalidMediaType` |
+| Streamed responses | `RouteExtra.response_streams`: `text/event-stream` (one entry per event name, with the schema of the JSON in `data`), `application/x-ndjson`, `application/jsonl`, `application/json-seq`, each by the schema of one item. 3.2 writes it as `itemSchema`; 3.1 has no such field and gets the media type alone. A bad event name (empty, a line break, twice) → `error.InvalidStreamEvent`; a media type twice for one status → `error.DuplicateResponseContent` |
 | Not emitted | the implicit HEAD→GET auto-route, 404/405 fallbacks, CONNECT and extension-method routes (no fixed field, and an `.other` route names no method for 3.2's `additionalOperations`), QUERY routes in a 3.1 document |
 | Self-check | `Generator.build` parses its own output back and runs `validateOpenApi31` on it before returning — a malformed document is a `BuildError`, never served |
-| `BuildError` | `InvalidRequestSchema` (bad `request_schema`), `InvalidQuerySchema` (bad `query_schema`), `InvalidResponseSchema` (bad response schema), `InvalidUtf8` (metadata/pattern isn't valid UTF-8 — JSON text must be), `PathCollision` (two different routes convert to the same `(path, method)`, e.g. `/f/:p` and `/f/*p` both → `/f/{p}`), `SelfCheckMalformed`, `InvalidComponentSchema`, `SchemaConflict`, `DuplicateSecurityScheme`, `InvalidParameterSchema`, `InvalidExample`, `UnknownRouteExtra`, `UnknownPathParameter`, `DuplicateRequestBody`, `InvalidMediaType`, `OutOfMemory` (never cached by `Endpoint`), plus every `ConformanceError` variant (the self-check above) |
+| `BuildError` | `InvalidRequestSchema` (bad `request_schema`), `InvalidQuerySchema` (bad `query_schema`), `InvalidResponseSchema` (bad response schema), `InvalidUtf8` (metadata/pattern isn't valid UTF-8 — JSON text must be), `PathCollision` (two different routes convert to the same `(path, method)`, e.g. `/f/:p` and `/f/*p` both → `/f/{p}`), `SelfCheckMalformed`, `InvalidComponentSchema`, `SchemaConflict`, `DuplicateSecurityScheme`, `InvalidParameterSchema`, `InvalidExample`, `UnknownRouteExtra`, `UnknownPathParameter`, `DuplicateRequestBody`, `InvalidMediaType`, `InvalidStreamEvent`, `DuplicateResponseContent`, `OutOfMemory` (never cached by `Endpoint`), plus every `ConformanceError` variant (the self-check above) |
 
 **Endpoint** is an *intercepting* `router.Middleware` (the
 `metrics.Endpoint` pattern — `router.Handler` is a stateless fn pointer and

@@ -6,7 +6,7 @@
 
 **Scope:** parity — nghttp3 1.20.0 (surveyed 2026-12-26; HTTP/3 server and client with the handlers of `http` for the main uses, extended CONNECT, HTTP datagrams and the figures of a connection included; the last gap closed 2026-12-27)
 
-**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src 15baccbf537f25ef
+**Audit:** review 2026-12-28 · mutation 2027-01-01 (2146/2260, 114 eq) · src 47585cd1651f90f0
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached; all three again 2026-12-27 after the changes to the server, 80,000 seeds each) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call; what came with datagrams, the ceiling, the loop driver and moving swept 2026-12-27 with drawn and extreme values: server connection options and datagrams from both ends, 40,000 seeds, 600 in every test run; options and calls of a loop-driven server, a client's datagram options and handle, `Client.move`, seeded in every test run; no panic. The counts of `Options.own` and `Ceiling.Shared` are sums of allocations and were not taken to where no allocator gets)
 
@@ -1628,6 +1628,11 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **Two tests of `max_memory` want a machine that is not crowded** (2027-01-02). With 12 copies side by side on two processors
+  "clients with half a head keep to the ceiling" fails almost every time and "clients whose requests wait keep to the ceiling" in
+  a few of a hundred runs (the same before and after the changes of that day): a worker that comes late finds more waiting than the bound of
+  the test allows for. In six whole suites side by side on four processors one failed. Wanted: a bound that follows from what the
+  workers had no turn to see, not from the clock. Size: S, tests only.
 - **A tunnel over HTTP/3 keeps its handler's thread** (2027-01-01). `http.Server`'s `Upgraded.leave` gives a tunnel
   over HTTP/2 to its connection, so that the handler returns and one task serves many; here it answers
   `error.Unsupported`, because this server's session of `http.mux` does not declare `stageLeft` and `unlockLeft`.

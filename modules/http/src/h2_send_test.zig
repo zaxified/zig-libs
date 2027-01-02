@@ -33,6 +33,8 @@ pub const Pipe = struct {
     closed: bool = false,
     /// The read that failed last did so for its task's cancelation. It took nothing.
     read_canceled: bool = false,
+    /// A read got nothing for `patience_ms`, as with a read timeout.
+    timed_out: bool = false,
     /// A writer waits for room.
     full: std.atomic.Value(bool) = .init(false),
     /// Whose octets a writer may have in its hands, uncopied.
@@ -119,6 +121,9 @@ pub const Pipe = struct {
                 return error.ReadFailed;
             };
         }
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        p.timed_out = true;
         return error.ReadFailed;
     }
 
@@ -159,9 +164,10 @@ pub const Rig = struct {
     events: std.ArrayList(h2.Event),
     seen: [16]Seen,
     acks: usize,
+    goaways: usize,
 
-    /// What came on a stream, by its id halved.
-    const Seen = struct { octets: usize = 0, right: bool = true, ended: bool = false, reset: ?h2.ErrorCode = null, status: u16 = 0 };
+    /// What came on a stream, by its id halved, and again after 16.
+    pub const Seen = struct { octets: usize = 0, right: bool = true, ended: bool = false, reset: ?h2.ErrorCode = null, status: u16 = 0 };
 
     pub fn start(r: *Rig, options: h2_server.Options) !void {
         return r.startOn(testing.allocator, options);
@@ -197,6 +203,7 @@ pub const Rig = struct {
         r.events = .empty;
         r.seen = @splat(.{});
         r.acks = 0;
+        r.goaways = 0;
         try r.conn.sendPreface(&r.wire);
         if (room != 0) try r.conn.sendWindowUpdate(&r.wire, 0, room);
         r.server = try std.Thread.spawn(.{}, serve, .{r});
@@ -245,18 +252,19 @@ pub const Rig = struct {
         for (r.events.items) |*ev| {
             switch (ev.*) {
                 .headers => |hd| {
-                    const s = &r.seen[hd.stream_id / 2];
+                    const s = &r.seen[hd.stream_id / 2 % 16];
                     s.status = try std.fmt.parseInt(u16, hd.headers.fields[0].value, 10);
                     s.ended = s.ended or hd.end_stream;
                 },
                 .data => |d| {
-                    const s = &r.seen[d.stream_id / 2];
+                    const s = &r.seen[d.stream_id / 2 % 16];
                     for (d.data, s.octets..) |b, at| s.right = s.right and b == octet(at);
                     s.octets += d.data.len;
                     s.ended = s.ended or d.end_stream;
                 },
-                .stream_reset => |x| r.seen[x.stream_id / 2].reset = x.code,
+                .stream_reset => |x| r.seen[x.stream_id / 2 % 16].reset = x.code,
                 .ping_ack => r.acks += 1,
+                .goaway => r.goaways += 1,
                 else => {},
             }
             ev.deinit(testing.allocator);
@@ -265,7 +273,7 @@ pub const Rig = struct {
     }
 
     pub fn receiveUntilEnd(r: *Rig, id: u31) !*Seen {
-        const s = &r.seen[id / 2];
+        const s = &r.seen[id / 2 % 16];
         while (!s.ended and s.reset == null) try r.receive();
         return s;
     }
