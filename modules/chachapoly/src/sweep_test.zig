@@ -6,7 +6,8 @@ const std = @import("std");
 const root = @import("root.zig");
 
 test "counterWouldWrap / counterWouldWrap64 are total on huge lengths (sweep CP-1)" {
-    const top = std.math.maxInt(usize);
+    const top = std.math.maxInt(u64);
+    if (@bitSizeOf(usize) != 64) return error.SkipZigTest; // no such length
     // `len + 63` overflowed here (panic in safe builds, wrap -> "fits" in ReleaseFast).
     try std.testing.expect(root.counterWouldWrap(top, 0));
     try std.testing.expect(root.counterWouldWrap(top - 62, 0));
@@ -21,6 +22,7 @@ test "counterWouldWrap / counterWouldWrap64 are total on huge lengths (sweep CP-
 }
 
 test "decrypt refuses a ciphertext beyond the block counter before the MAC (sweep REV-CP-1)" {
+    if (@bitSizeOf(usize) != 64) return error.SkipZigTest; // no such length
     const refuse = root.test_hooks.refuse;
     var m: [16]u8 = @splat(0xaa);
     // 64 * (2^32 - 1) bytes is the last length from counter 1; one more wraps.

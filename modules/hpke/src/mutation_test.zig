@@ -71,6 +71,7 @@ test "one-stage key schedule: shared_secret, psk, psk_id and info each take 6553
 // schedule.sealBody: a plaintext past the AEAD's message limit is InvalidLength
 // BEFORE any byte of it is read (fabricated slices; they are never touched).
 test "seal: a plaintext past max_message_len is InvalidLength without reading it" {
+    if (@bitSizeOf(usize) != 64) return error.SkipZigTest; // no such length
     inline for (.{ Aead, chachapoly.ChaCha20Poly1305 }) |A| {
         const C = schedule.Context(A, 32);
         var ctx: C = .{ .key = @splat(1), .base_nonce = @splat(2), .exporter_secret = @splat(3) };

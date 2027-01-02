@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — **Smaller, faster and cleaner on targets without vector registers** (MIPS, plain RISC-V or ARM, wasm
+  without simd128; bytes unchanged): the 8-block group was expanded there into about 270 KB of scalar instructions
+  whose frames were deeper than the stack clearing, so key octets stayed on the dead stack (MIPS32, measured under
+  qemu). Every call is now std's on such a target, with this module's contracts (`m` zeroed on a failed open, panics on
+  lengths and on a wrapping counter) and a 4 KiB clearing. A 1400-byte seal on emulated MIPS32, ReleaseSmall: 53 us,
+  was 273. New: `vectors`, and the value `std_delegated` of `Path` for the AEAD. Targets with vectors: the same machine
+  code as before (x86-64 compared).
 - **2026-12-30** — **Speed (bytes unchanged):** a ChaCha20-Poly1305 seal or open of 193 B to 4 KiB on x86-64 with
   AVX2 is level with Go `x/crypto` v0.58.0 at 1420/1424 B (0.99–1.00×, was 1.02–1.03× on the same host and day):
   the entry points call the x/crypto engine from their own frame, the engine takes its arguments in registers, reads

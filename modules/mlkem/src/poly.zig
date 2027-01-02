@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Ring arithmetic of ML-KEM (FIPS 203 §4.3): R_q = Z_q[X]/(X^256 + 1),
 //! q = 3329, computed on 16-lane `i16` vectors (one AVX2 register; LLVM
-//! lowers the same code to SSE2/NEON pairs elsewhere).
+//! lowers the same code to SSE2/NEON pairs elsewhere). A target without
+//! vector registers takes `scalar.zig` instead (`vectors`).
 //!
 //! **Layout.** A `Poly` is 256 `i16` coefficients held as sixteen vectors.
 //! In the normal domain they are in natural order. In the NTT domain (the
@@ -26,20 +27,37 @@
 //! unreduced layers stay below 8q = 26632 < 2^15.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const scalar = @import("scalar.zig");
+
+/// The target has vector registers. Without them (MIPS, plain RISC-V or ARM,
+/// wasm without simd128) this file's code expands to hundreds of kilobytes.
+pub const vectors = std.simd.suggestVectorLength(i16) != null;
+
+/// Test-only (`void` outside a test build): take the scalar engine on a target
+/// with vectors. The two keep the NTT domain in different orders, so it may
+/// change only between whole operations.
+pub var force_scalar: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// Comptime-known outside a test build, so the engine not taken is not built.
+pub inline fn scalarOnly() bool {
+    if (builtin.is_test) return !vectors or force_scalar;
+    return !vectors;
+}
 
 pub const n: usize = 256;
 pub const q: i16 = 3329;
 /// q^-1 mod 2^16, as a signed 16-bit value.
-const qinv: i16 = -3327;
+pub const qinv: i16 = -3327;
 /// 2^16 mod q, centred.
 const mont: i16 = -1044;
 /// 2^32 mod q: `fqmul(a, r2)` brings a into the Montgomery domain.
 const r2: i16 = 1353;
 /// R^2 / 128 mod q: the final scaling of the inverse NTT (leaves a factor R
 /// that cancels the R^-1 of `basemul`).
-const f_inv: i16 = 1441;
+pub const f_inv: i16 = 1441;
 /// round(2^26 / q): Barrett constant for `mulhi` + arithmetic shift by 10.
-const barrett_v: i16 = 20159;
+pub const barrett_v: i16 = 20159;
 
 pub const V = @Vector(16, i16);
 const W = @Vector(16, i32);
@@ -239,7 +257,8 @@ const base_zetas: [8][2]V = blk: {
     break :blk out;
 };
 
-/// FIPS 203 NTT-order index j → position in the internal layout.
+/// FIPS 203 NTT-order index j → position in the internal layout (the vector
+/// engine's; the scalar one keeps FIPS 203 order).
 pub const ntt_pos: [256]u8 = blk: {
     var t: [256]u8 = undefined;
     for (0..256) |j| {
@@ -270,28 +289,39 @@ pub const Poly = struct {
 
     pub fn add(a: Poly, b: Poly) Poly {
         var r: Poly = undefined;
+        if (scalarOnly()) {
+            scalar.add(r.coeffs(), a.coeffsConst(), b.coeffsConst());
+            return r;
+        }
         inline for (0..16) |i| r.v[i] = a.v[i] +% b.v[i];
         return r;
     }
 
     pub fn sub(a: Poly, b: Poly) Poly {
         var r: Poly = undefined;
+        if (scalarOnly()) {
+            scalar.sub(r.coeffs(), a.coeffsConst(), b.coeffsConst());
+            return r;
+        }
         inline for (0..16) |i| r.v[i] = a.v[i] -% b.v[i];
         return r;
     }
 
     /// Barrett-reduce every coefficient to [0, q].
     pub fn reduce(p: *Poly) void {
+        if (scalarOnly()) return scalar.reduce(p.coeffs());
         inline for (0..16) |i| p.v[i] = barrett(p.v[i]);
     }
 
     /// Reduce every coefficient to the canonical [0, q).
     pub fn normalize(p: *Poly) void {
+        if (scalarOnly()) return scalar.normalize(p.coeffs());
         inline for (0..16) |i| p.v[i] = csubq(barrett(p.v[i]));
     }
 
     /// Multiply by R (into the Montgomery domain); |r| < q.
     pub fn toMont(p: *Poly) void {
+        if (scalarOnly()) return scalar.scale(p.coeffs(), r2);
         const c = sp(r2);
         const cq = sp(r2 *% qinv);
         inline for (0..16) |i| p.v[i] = fqmulPre(p.v[i], c, cq);
@@ -300,6 +330,7 @@ pub const Poly = struct {
     /// Forward NTT (FIPS 203 Algorithm 9) into the internal NTT layout.
     /// Input |a| < q; output in [0, q].
     pub fn ntt(p: *Poly) void {
+        if (scalarOnly()) return scalar.ntt(p.coeffs());
         // Layers len = 128 .. 16: whole vectors, one broadcast zeta per group.
         comptime var k: usize = 1;
         inline for ([_]usize{ 128, 64, 32, 16 }) |len| {
@@ -339,6 +370,7 @@ pub const Poly = struct {
     /// Inverse NTT (FIPS 203 Algorithm 10) from the internal NTT layout,
     /// times R (cancelling `basemul`'s R^-1). Input |a| ≤ q; output |r| < q.
     pub fn invNtt(p: *Poly) void {
+        if (scalarOnly()) return scalar.invNtt(p.coeffs());
         inline for (0..8) |i| {
             const nat = interleave(p.v[2 * i], p.v[2 * i + 1]);
             var x = nat[0];
@@ -379,6 +411,7 @@ pub const Poly = struct {
     /// layout with |coefficient| ≤ q. Each call adds less than 2q in
     /// absolute value per coefficient; callers reduce after at most 4.
     pub fn baseMulAcc(r: *Poly, a: *const Poly, b: *const Poly) void {
+        if (scalarOnly()) return scalar.baseMulAcc(r.coeffs(), a.coeffsConst(), b.coeffsConst());
         inline for (0..8) |i| {
             const ae = a.v[2 * i];
             const ao = a.v[2 * i + 1];
@@ -396,6 +429,7 @@ pub const Poly = struct {
 
     /// FIPS 203 NTT order → internal layout (deinterleave every block).
     pub fn fromNttOrder(p: *Poly) void {
+        if (scalarOnly()) return;
         inline for (0..8) |i| {
             const d = deinterleave(p.v[2 * i], p.v[2 * i + 1]);
             p.v[2 * i] = d[0];
@@ -405,6 +439,7 @@ pub const Poly = struct {
 
     /// Internal layout → FIPS 203 NTT order.
     pub fn toNttOrder(p: *Poly) void {
+        if (scalarOnly()) return;
         inline for (0..8) |i| {
             const d = interleave(p.v[2 * i], p.v[2 * i + 1]);
             p.v[2 * i] = d[0];
@@ -576,6 +611,19 @@ pub fn rejUniform(c: *[256 + rej_slack]i16, ctr_in: usize, buf: []const u8) usiz
 
 const testing = std.testing;
 
+/// Test-only: `f(args...)` with the target's own engine, then, where that is
+/// the vector one, with the scalar engine too.
+pub fn withEachEngine(comptime f: anytype, args: anytype) !void {
+    try @call(.auto, f, args);
+    if (!vectors) return;
+    force_scalar = true;
+    defer force_scalar = false;
+    @call(.auto, f, args) catch |e| {
+        std.debug.print("failed with the scalar engine\n", .{});
+        return e;
+    };
+}
+
 /// Scalar reference: pq-crystals `ntt` + `poly_reduce` in FIPS order.
 fn refNtt(a: *[256]i16) void {
     var k: usize = 1;
@@ -626,7 +674,7 @@ test "vector NTT equals the scalar reference, mod q, in FIPS order" {
         p.ntt();
         refNtt(&ref);
         for (0..256) |j| {
-            const got = p.coeffs()[ntt_pos[j]];
+            const got = p.coeffs()[if (scalarOnly()) j else ntt_pos[j]];
             try testing.expect(got >= 0 and got <= q);
             try testing.expectEqual(modq(ref[j]), modq(got));
         }
@@ -840,6 +888,48 @@ test "barrett maps every i16 into [0, q] congruently, and normalize into [0, q)"
         const orig = p.coeffsConst().*;
         p.normalize();
         for (0..256) |i| try testing.expectEqual(@as(i16, @intCast(@mod(@as(i32, orig[i]), q))), p.coeffsConst()[i]);
+    }
+}
+
+test "the scalar engine gives the vector engine's representatives" {
+    defer force_scalar = false;
+    var prng = std.Random.DefaultPrng.init(0x5ca1a4);
+    const rnd = prng.random();
+    for (0..200) |_| {
+        // Full range for the steps that take any i16, [-q, q] for the products.
+        var wild: Poly = undefined;
+        var a: Poly = undefined;
+        var b: Poly = undefined;
+        for (0..256) |i| {
+            wild.coeffs()[i] = rnd.int(i16);
+            a.coeffs()[i] = rnd.intRangeAtMost(i16, -(q - 1), q - 1);
+            b.coeffs()[i] = rnd.intRangeAtMost(i16, -q, q);
+        }
+        // The engines keep the NTT domain in different orders: both really ran.
+        var raw: [2]Poly = .{ a, a };
+        for (&raw, [_]bool{ false, true }) |*p, s| {
+            force_scalar = s;
+            p.ntt();
+        }
+        try testing.expectEqual(!vectors, std.mem.eql(i16, raw[0].coeffsConst(), raw[1].coeffsConst()));
+        var got: [2][9]Poly = undefined;
+        for (&got, [_]bool{ false, true }) |*g, s| {
+            force_scalar = s;
+            g.* = .{ wild.add(a), wild.sub(a), wild, wild, a, a, a, b, wild };
+            g[2].reduce();
+            g[3].normalize();
+            g[4].toMont();
+            g[5].ntt();
+            g[5].toNttOrder();
+            g[6].fromNttOrder(); // a, b as NTT-domain values in FIPS 203 order
+            g[7].fromNttOrder();
+            g[8].fromNttOrder();
+            g[8].baseMulAcc(&g[6], &g[7]);
+            g[6].invNtt();
+            g[7].toNttOrder();
+            g[8].toNttOrder();
+        }
+        for (&got[0], &got[1]) |*v, *s| try testing.expectEqualSlices(i16, v.coeffsConst(), s.coeffsConst());
     }
 }
 

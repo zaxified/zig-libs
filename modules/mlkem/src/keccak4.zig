@@ -170,9 +170,8 @@ test "permute equals std KeccakF(1600) on four random states" {
     }
     for (0..4) |lane| {
         for (0..25) |w| {
-            const want = std.mem.readInt(u64, ref[lane].asBytes()[8 * w ..][0..8], .little);
             const got: [4]u64 = s[w];
-            try testing.expectEqual(want, got[lane]);
+            try testing.expectEqual(ref[lane].st[w], got[lane]);
         }
     }
 }

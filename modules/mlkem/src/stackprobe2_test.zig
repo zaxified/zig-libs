@@ -18,6 +18,7 @@
 const std = @import("std");
 const mlkem = @import("root.zig");
 const sp = @import("testkit").stackprobe;
+const withEachEngine = @import("poly.zig").withEachEngine;
 
 const P = sp.Probe(.{ .window = 256 * 1024 });
 
@@ -116,7 +117,7 @@ test "STACKPROBE: ML-KEM io, pairwise-check and by-value entry points leave no s
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     setupIo(&threaded);
-    try Suite(mlkem.MLKem512, "512").probe();
-    try Suite(mlkem.MLKem768, "768").probe();
-    try Suite(mlkem.MLKem1024, "1024").probe();
+    try withEachEngine(Suite(mlkem.MLKem512, "512").probe, .{});
+    try withEachEngine(Suite(mlkem.MLKem768, "768").probe, .{});
+    try withEachEngine(Suite(mlkem.MLKem1024, "1024").probe, .{});
 }
