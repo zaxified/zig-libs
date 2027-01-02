@@ -799,7 +799,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | an end that finds no memory for its frame is a reset (INTERNAL_ERROR), and if that finds none the connection ends: no client waits for the end of a response that is over here | `close` | `an end there is no memory for…` |
   | without a task for the carrier a push takes nothing and says `Overloaded`; what `close` staged, and its `gone`, go with what the connection or a handler does next | `push`, `leaveHandler` | `a dispatcher that is full…` |
   | a client that resets such a stream is not charged for it (`Limits.max_reset_streams`): it has no other way to leave, and the work of its request is done. What a handler still works on is charged as ever | `detach`, `h2.Stream.tunnel` | `the client resets one while the embedder pushes…` |
-  | it is an open stream: it counts for `max_concurrent_streams`, `idle`, `waits` and both GOAWAYs, and a connection that stops waits until the embedder closes it | `openCount`, `onHeaders` | `what is open counts…`, `a connection that stops…`, `the peer's GOAWAY…` |
+  | it is an open stream: it counts for `max_concurrent_streams`, `idle`, `waits` and both GOAWAYs, and a connection that stops waits until the embedder closes it. One that is over is none any more, told or not; so that a client faster than the hook does not pile up records, those above `max_concurrent_streams` that wait for `gone` count again | `openCount`, `onHeaders` | `what is open counts…`, `one that the client resets has given its place…`, `a client that resets them faster…`, `a connection that stops…`, `the peer's GOAWAY…` |
   | a write that failed ends them all at once, though the client may still be read | `sendBatch` | `once a write to the client failed…` |
   | what a connection keeps for them goes back | | `a thousand that come and go…` |
 
@@ -1862,13 +1862,10 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   `gone`, so what the handler noted for the stream stays until the embedder drops all it has for that connection (when
   `serveStream` has returned). Wanted: one more `mux.DetachedEvent` tag, told once in place of `open`, by both protocols.
   Size: S.
-- **Two limits of a response left open beside a dispatcher** (2027-01-02, from the review before its merge; neither loses
-  octets or ends a connection; (a), `Overloaded` for a client that is only slow to give credit, was closed the same day). (b) A response that is over counts
-  against `max_concurrent_streams` until `gone` was told, so a client that resets one and opens another in the same flight,
-  at the limit, is answered with REFUSED_STREAM, which it may retry. (c) Tunnels and handlers that keep the 128 KiB of what waits
+- **A response left open beside a dispatcher waits for tunnels and handlers that never pause** (2027-01-02, from the review
+  before its merge; it loses no octets and ends no connection). Tunnels and handlers that keep the 128 KiB of what waits
   for the socket full leave no room to the responses left open, and no `room` is told meanwhile: they wait until the
-  others pause. Wanted: for (b) the
-  count without those that are over, for (c) a turn for the one that waits, as handlers give each other. Size: S each.
+  others pause. Wanted: a turn for the one that waits, as handlers give each other. Size: S.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
   until the peer sends octets. An embedder that writes on its own initiative meanwhile (a WebSocket ping, an event

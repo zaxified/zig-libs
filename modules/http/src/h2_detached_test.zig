@@ -912,6 +912,54 @@ test "detached: an end there is no memory for is a reset, and without memory for
     }
 }
 
+test "detached: one that the client resets has given its place to the request behind it" {
+    var app: App = .{};
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .limits = .{ .max_concurrent_streams = 1 } });
+    defer stop(&r, &app);
+    const a = try open(&r, &app);
+    try app.waitQuiet(0);
+    r.conn.remote_settings.max_concurrent_streams = null;
+    // In one flight: nobody can have been told of the end by then.
+    try r.conn.sendRstStream(&r.wire, a, .cancel);
+    const b = try ask(&r, "/events");
+    const s = &r.seen[b / 2 % 16];
+    while (s.status == 0 and s.reset == null) try r.receive();
+    try testing.expectEqual(null, s.reset);
+    try app.hub.until(b, .open);
+    try app.hub.until(a, .gone);
+    try app.hub.expectRight();
+}
+
+test "detached: a client that resets them faster than the hook is told gets no more than twice its streams" {
+    var go: std.atomic.Value(bool) = .init(false);
+    var app: App = .{};
+    var r: Rig = undefined;
+    try start(&r, &app, .{ .limits = .{ .max_concurrent_streams = 1 } });
+    defer stop(&r, &app);
+    defer go.store(true, .release);
+    r.conn.remote_settings.max_concurrent_streams = null;
+    app.hub.stall = &go;
+    // The handler's task is in the hook with this, and nothing else can be told.
+    const a = try ask(&r, "/events");
+    try App.soon(&app.hub.stalls);
+    try r.conn.sendRstStream(&r.wire, a, .cancel);
+    const b = try ask(&r, "/events");
+    const s = &r.seen[b / 2 % 16];
+    while (s.status == 0 and s.reset == null) try r.receive();
+    try testing.expectEqual(null, s.reset);
+    try App.untilCount(&app.pool.busy, 1);
+    // Two that are over and not told: the next has to wait.
+    try r.conn.sendRstStream(&r.wire, b, .cancel);
+    try testing.expectEqual(.refused_stream, (try r.receiveUntilEnd(try ask(&r, "/events"))).reset);
+    go.store(true, .release);
+    try app.hub.until(a, .gone);
+    try app.hub.until(b, .gone);
+    try app.waitQuiet(0);
+    try expectServes(&r);
+    try app.hub.expectRight();
+}
+
 test "detached: what waits for a client that reads nothing is bounded, and who was refused is told when it is out" {
     var app: App = .{};
     var r: Rig = undefined;

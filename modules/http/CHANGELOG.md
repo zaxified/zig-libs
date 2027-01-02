@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — **BEHAVIOURAL (server, HTTP/2, responses left open beside a dispatcher):** one that is over no longer counts for
+  `Limits.max_concurrent_streams` until its `gone` was told. A client at the limit that reset one and sent its next request in
+  the same flight had that refused (REFUSED_STREAM). Only where more than the limit wait to be told, because the hook is slow, do those
+  above it count.
 - **2027-01-02** — **BEHAVIOURAL (server, HTTP/2, responses left open beside a dispatcher):** `Detached.push` says
   `error.WouldBlock`, and `room` follows, for every length the client could still give room for. It said `error.Overloaded`, with no `room`, for
   one longer than any window the client had given so far, so a client that begins with a window of 0 and gives credit by and

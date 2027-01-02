@@ -2069,9 +2069,12 @@ const Session = struct {
         // also caps in-flight request state (the jobs map): a peer cannot
         // force unbounded buffered streams awaiting the handler.
         // (Beside a dispatcher a response left open is one of them. Without one it
-        // never counted.)
-        const left_open = if (s.gate.threaded) s.detached.items.len else 0;
-        if (s.jobs.count() + left_open >= s.opts.limits.max_concurrent_streams) {
+        // never counted.) One that is over is no stream of the client's any more, and
+        // counts only where more than the limit wait for their `gone`: the client is
+        // faster than the hook then, and their records would pile up.
+        const most = s.opts.limits.max_concurrent_streams;
+        const left_open = if (s.gate.threaded) s.openCount() + (s.detached_over -| most) else 0;
+        if (s.jobs.count() + left_open >= most) {
             // F11: try to evict an idle, no-progress job to make room before
             // refusing the new stream outright (opt-in, see the field doc).
             if (!s.opts.limits.evict_idle_streams_on_capacity or !s.evictIdleJob()) {
