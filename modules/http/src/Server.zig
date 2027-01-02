@@ -329,7 +329,8 @@ pub const ErrorKind = enum {
     /// `err` is of `proxyproto` or `tlsserver`, and `status` 0.
     request_refused,
     /// The server could not serve a request it accepted: no working memory
-    /// (503), the response framing broke after the handler (500), or — `err`
+    /// (503), no memory for a body collected over HTTP/2 or HTTP/3 (413,
+    /// `error.OutOfMemory`), the response framing broke after the handler (500), or — `err`
     /// set, status 0 — no task could be spawned for an accepted connection
     /// and it was dropped (`Options.serve_inline_without_concurrency`).
     server_failed,
