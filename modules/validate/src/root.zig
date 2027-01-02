@@ -439,10 +439,19 @@ pub const Rule = struct {
     /// Accept an explicit JSON `null` regardless of `kind` (constraints and
     /// `custom` are then skipped for the null).
     allow_null: bool = false,
-    /// Inclusive numeric bounds (JSON Schema `minimum`/`maximum`). Compared
-    /// as f64 — exact for integers up to 2^53.
+    /// Inclusive numeric bounds (JSON Schema `minimum`/`maximum`). The value is
+    /// compared with the bound exactly, but the bound is an f64: every integer
+    /// up to 2^53, the nearest double beyond (`min_int`/`max_int` are exact).
     min: ?f64 = null,
     max: ?f64 = null,
+    /// `min`/`max` as integers: compared, named in the message and in
+    /// `Error.param`, and exported digit for digit, where an f64 would be
+    /// rounded (`maxInt(u64)`). Same codes, same kinds; a float value is held
+    /// to them too. A bound given both ways holds both ways, and the tighter of
+    /// the two is the one reported (one error) and exported. An exclusive
+    /// integer bound is the inclusive one a step further in.
+    min_int: ?i128 = null,
+    max_int: ?i128 = null,
     /// Exclusive numeric bounds (JSON Schema `exclusiveMinimum`/`exclusiveMaximum`,
     /// go-playground `gt`/`lt` on numbers; codes `greater_than`, `less_than`).
     /// Compared as `min`/`max` are. A length has `min_len`/`max_len`: go's `gt`
@@ -1732,12 +1741,17 @@ fn checkRuleBody(b: *Builder, path: []const u8, v: Value, rule: *const Rule) All
                 // An integer is held to the bound exactly (review
                 // M8: `9007199254740993` passed `max = 9007199254740992` as
                 // f64); a null order (NaN) fails both.
-                if (rule.min) |m| if (boundOrder(v, n, m)) |o| {
-                    if (o == .lt) try b.appendBound(path, "greater_than_equal", "Input should be greater than or equal to {d}", m);
-                } else try b.appendBound(path, "greater_than_equal", "Input should be greater than or equal to {d}", m);
-                if (rule.max) |m| if (boundOrder(v, n, m)) |o| {
-                    if (o == .gt) try b.appendBound(path, "less_than_equal", "Input should be less than or equal to {d}", m);
-                } else try b.appendBound(path, "less_than_equal", "Input should be less than or equal to {d}", m);
+                // `min_int` beside `min`: both hold, one error names the tighter.
+                const low = (if (rule.min_int) |m| (intBoundOrder(v, n, m) orelse .lt) != .lt else true) and
+                    (if (rule.min) |m| (boundOrder(v, n, m) orelse .lt) != .lt else true);
+                if (!low) switch (lowerBound(rule).?) {
+                    inline else => |m| try b.appendBound(path, "greater_than_equal", "Input should be greater than or equal to {d}", m),
+                };
+                const high = (if (rule.max_int) |m| (intBoundOrder(v, n, m) orelse .gt) != .gt else true) and
+                    (if (rule.max) |m| (boundOrder(v, n, m) orelse .gt) != .gt else true);
+                if (!high) switch (upperBound(rule).?) {
+                    inline else => |m| try b.appendBound(path, "less_than_equal", "Input should be less than or equal to {d}", m),
+                };
                 if (rule.gt) |m| if (boundOrder(v, n, m)) |o| {
                     if (o != .gt) try b.appendBound(path, "greater_than", "Input should be greater than {d}", m);
                 } else try b.appendBound(path, "greater_than", "Input should be greater than {d}", m);
@@ -1841,8 +1855,8 @@ fn checkRuleBody(b: *Builder, path: []const u8, v: Value, rule: *const Rule) All
 /// ⛔ The literal used to count as an int only when it parsed as an i64, so
 /// `100000000000000000000000` was `int_type` while the same number spelled
 /// `1e23` passed; JSON Schema says integer for both (python-jsonschema and
-/// ajv, `schema_oracle_test.zig`). Bounds still compare as f64;
-/// a typed `parseInto` bounds every integer field by its bit width.
+/// ajv, `schema_oracle_test.zig`). A typed `parseInto` bounds every integer
+/// field by its bit width.
 fn typeGate(v: Value, kind: Kind) bool {
     return switch (kind) {
         .any => true,
@@ -1873,18 +1887,48 @@ fn appendTypeError(b: *Builder, path: []const u8, kind: Kind) Allocator.Error!vo
     try b.append(path, ce[0], ce[1]);
 }
 
+/// Order of `v` against the bound `m`, exactly; null for NaN. `n` is
+/// `numValue(v)`, the f64 nearest to `v`: rounding keeps the order, so where
+/// `n` and `m` differ `v` is on the same side of `m` as `n`. Only a tie needs
+/// the integer itself, and the conversion of `m` to an i128 that goes with it.
+fn boundOrder(v: Value, n: f64, m: f64) ?std.math.Order {
+    if (n < m) return .lt;
+    if (n > m) return .gt;
+    if (std.math.isNan(n) or std.math.isNan(m)) return null;
+    return if (exactInt(v)) |a| intFloatOrder(a, m) else .eq;
+}
+
+/// `boundOrder` against an integer bound: exact for an integer of any size
+/// and for a float. Null for NaN, which the caller must count as outside.
+fn intBoundOrder(v: Value, n: f64, m: i128) ?std.math.Order {
+    if (exactInt(v)) |a| return std.math.order(a, m);
+    if (bigIntNegative(v)) |neg| return if (neg) .lt else .gt; // past i128, so past `m`
+    return if (intFloatOrder(m, n)) |o| o.invert() else null;
+}
+
+/// An inclusive bound as the rule states it.
+const NumBound = union(enum) { int: i128, float: f64 };
+
+/// The tighter of `min_int` and `min`, the integer when they are equal. A NaN
+/// bound refuses everything, so it is the tighter one.
+fn lowerBound(rule: *const Rule) ?NumBound {
+    const i = rule.min_int orelse return if (rule.min) |f| .{ .float = f } else null;
+    const f = rule.min orelse return .{ .int = i };
+    return if ((intFloatOrder(i, f) orelse .lt) == .lt) .{ .float = f } else .{ .int = i };
+}
+
+/// `lowerBound` for `max_int` and `max`.
+fn upperBound(rule: *const Rule) ?NumBound {
+    const i = rule.max_int orelse return if (rule.max) |f| .{ .float = f } else null;
+    const f = rule.max orelse return .{ .int = i };
+    return if ((intFloatOrder(i, f) orelse .gt) == .gt) .{ .float = f } else .{ .int = i };
+}
+
 /// Numeric value for bounds checks. Returns `null` when the value has no
 /// parseable numeric meaning — an unparseable `.number_string` — so the caller
 /// can fail closed instead of silently substituting 0. Well-formed but
 /// out-of-range number strings still saturate to ±inf, which orders correctly
 /// against finite bounds.
-/// Order of `v` (numeric value `n`) against the bound `m`; null for NaN.
-fn boundOrder(v: Value, n: f64, m: f64) ?std.math.Order {
-    if (exactInt(v)) |a| return intFloatOrder(a, m);
-    if (std.math.isNan(n) or std.math.isNan(m)) return null;
-    return std.math.order(n, m);
-}
-
 fn numValue(v: Value) ?f64 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
@@ -3251,8 +3295,8 @@ fn parseBool(s: []const u8) ?bool {
 /// Decimal integer text: an optional sign, then digits with single `_`
 /// between them (Python's and pydantic's grammar). An i64 becomes
 /// `.integer`; a longer one a `.number_string` of its bare digits, which the
-/// int gate takes and the bounds compare as f64 -- as a JSON integer past
-/// i64 does. Null when the text is no integer. Whitespace is not stripped
+/// int gate takes and the bounds compare exactly (within i128) -- as a JSON
+/// integer past i64 does. Null when the text is no integer. Whitespace is not stripped
 /// (pydantic strips it; Go's strconv and the JSON number grammar do not).
 fn coerceInt(a: Allocator, s: []const u8) Allocator.Error!?Value {
     const body = if (s.len != 0 and (s[0] == '+' or s[0] == '-')) s[1..] else s;
@@ -3417,10 +3461,11 @@ fn structFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]Struct
 ///   defaults and errors on other missing fields);
 /// - `?U` → `allow_null` (an explicit JSON null is accepted);
 /// - `bool`/ints/floats → `.bool`/`.int`/`.float`; integer types get
-///   `min`/`max` from their bit width -- exact up to 53 bits, rounded to the
-///   nearest f64 beyond (`i64` → ±2^63), so a value past the type is a pathed
-///   bound error, and only the few just past a 64-bit edge reach the decoder
-///   (an unpathed `invalid`);
+///   `min`/`max` from their bit width, and a bound at or past ±2^53 in
+///   `min_int`/`max_int` too, so a value past the type is a pathed error that
+///   names the type's own limit. The upper end of a type wider than an `i128`
+///   (`u128`) is the f64 alone: a value between it and the type's limit is
+///   the decoder's unpathed `invalid`;
 /// - `[]const u8` → `.string`; `[N]u8` → `.string` with exact length;
 /// - other slices → `.array` with a recursive element rule; `[N]U` adds the
 ///   exact length;
@@ -3474,6 +3519,13 @@ fn typedExtra(comptime T: type) []const Rule {
     return if (@hasDecl(T, "validate_rules")) T.validate_rules else &.{};
 }
 
+/// The integer form of a type's bound: null where the f64 says it digit for
+/// digit, and past i128 (the upper end of a `u128`), where only the f64 can.
+fn wideBound(comptime bound: comptime_int) ?i128 {
+    if (@abs(bound) < 1 << 53) return null;
+    return if (bound < std.math.minInt(i128) or bound > std.math.maxInt(i128)) null else bound;
+}
+
 fn ruleForType(comptime T: type) Rule {
     comptime {
         switch (@typeInfo(T)) {
@@ -3484,14 +3536,18 @@ fn ruleForType(comptime T: type) Rule {
             },
             .bool => return .{ .field = "", .kind = .bool },
             .int => {
-                // Exact up to 53 bits; wider, the nearest f64. The type gate
-                // takes any integer (JSON Schema's), so these bounds are what
-                // keeps `1e20` out of an `i64` with a path.
+                // The type gate takes any integer (JSON Schema's), so these
+                // bounds are what keeps `1e20` out of an `i64` with a path.
+                // `min`/`max` alone say a bound inside ±2^53; one outside is
+                // in `min_int`/`max_int` as well, for an f64 rounds it or
+                // prints it rounded.
                 return .{
                     .field = "",
                     .kind = .int,
                     .min = @floatFromInt(std.math.minInt(T)),
                     .max = @floatFromInt(std.math.maxInt(T)),
+                    .min_int = wideBound(std.math.minInt(T)),
+                    .max_int = wideBound(std.math.maxInt(T)),
                 };
             },
             .float => return .{ .field = "", .kind = .float },
@@ -3620,10 +3676,12 @@ fn parseValueGuarded(comptime T: type, gpa: Allocator, v: Value) !std.json.Parse
 /// default). Only allocation errors propagate as Zig errors.
 ///
 /// A float-spelled integer (`9.3e18`) for an integer member is accepted only
-/// when it is integral and inside the type, below the exact power of two
-/// (std's decoder panics on `2^63` for an `i64`); for 128-bit members only
-/// below 2^127, the same on `parseIntoLeaky`. Integer-spelled values are
-/// unaffected. A refused one answers `invalid` ("could not be decoded").
+/// when it is integral and, read as an f64, inside the type: one past it is
+/// `greater_than_equal` / `less_than_equal` like an integer-spelled one, and so
+/// is the limit of a 64-bit type spelled `9223372036854775807.0`, whose f64 is
+/// 2^63. A `u128` member takes a float-spelled value only below 2^127; above
+/// that, and for an integer just past the type, it answers `invalid` ("could
+/// not be decoded"). `parseIntoLeaky` does the same.
 pub fn parseInto(comptime T: type, gpa: Allocator, body: []const u8) Allocator.Error!ParseResult(T) {
     return parseIntoLimited(T, gpa, body, .{});
 }
@@ -3666,9 +3724,9 @@ pub fn parseIntoLimited(comptime T: type, gpa: Allocator, body: []const u8, limi
 
     const typed = parseValueGuarded(T, gpa, parsed.value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // Defensive: validation passed but the decode still refused (e.g. an
-        // i64/u64 field outside the f64-expressible bounds the derived schema
-        // could not carry). Surface as a validation error, never a crash.
+        // Defensive: validation passed but the decode still refused (e.g. a
+        // u128 field past its upper end, which the derived schema carries as
+        // an f64). Surface as a validation error, never a crash.
         else => {
             var db = Builder.init(gpa);
             errdefer db.abort();
@@ -3922,7 +3980,7 @@ fn parseMultiPass(comptime T: type, arena: Allocator, body: []const u8, limits: 
     const value = decodeLeaky(T, arena, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Defensive, as in `parseIntoLimited`: valid against the schema, yet
-        // the decode refused (a 64-bit integer past what f64 bounds express).
+        // the decode refused (a u128 past its upper end, an f64 bound).
         else => {
             var db = Builder.init(arena);
             errdefer db.abort();
@@ -5921,13 +5979,13 @@ fn writeRuleSchema(e: *Export, r: *const Rule) std.Io.Writer.Error!void {
             try s.endArray();
         } else try s.write(t);
     }
-    if (r.min) |m| {
+    if (lowerBound(r)) |m| {
         try s.objectField("minimum");
-        try writeNumber(s, m);
+        try writeBound(s, m);
     }
-    if (r.max) |m| {
+    if (upperBound(r)) |m| {
         try s.objectField("maximum");
-        try writeNumber(s, m);
+        try writeBound(s, m);
     }
     if (r.gt) |m| {
         try s.objectField("exclusiveMinimum");
@@ -6244,6 +6302,13 @@ fn writeEnumEntry(s: *std.json.Stringify, a: []const u8, numeric: bool) std.Io.W
     if (!numeric) return s.write(a);
     if (!isJsonNumberText(a)) return;
     try s.print("{s}", .{a});
+}
+
+fn writeBound(s: *std.json.Stringify, m: NumBound) std.Io.Writer.Error!void {
+    switch (m) {
+        .int => |i| try s.print("{d}", .{i}),
+        .float => |f| try writeNumber(s, f),
+    }
 }
 
 /// An integral bound as an integer (`255`, not `2.55e2`), anything else as
@@ -13966,4 +14031,354 @@ test "mutation 2026-11-27: every middleware answers problem+json, for the limit,
     try expectStatus(pp, "400");
     try testing.expect(std.mem.find(u8, pp, "Content-Type: application/problem+json\r\n") != null);
     try testing.expect(!probe.invoked);
+}
+
+// ── integer bounds, digit for digit ─────────────────────────────────────────
+//
+// Each test holds one path to the values around both ends of every type in
+// `edge_types`. A miss is printed and counted, not returned at once, so a run
+// against a broken bound names every type and value it breaks.
+
+const edge_types = .{ i64, u64, u63, i54, u53, u54, i128 };
+
+/// A value and what it must answer: accepted when `code` is empty.
+const EdgeCase = struct { text: []const u8, code: []const u8 = "", param: []const u8 = "" };
+
+fn digitsOf(comptime n: comptime_int) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{n});
+}
+
+/// The integers around both ends of `T`, and a float-spelled value on and past
+/// each end (`spelled`: a query or path integer has no such spelling).
+fn edgeCases(comptime T: type, comptime spelled: bool) []const EdgeCase {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const lo: comptime_int = std.math.minInt(T);
+        const hi: comptime_int = std.math.maxInt(T);
+        const below: EdgeCase = .{ .text = digitsOf(lo - 1), .code = "greater_than_equal", .param = digitsOf(lo) };
+        const above: EdgeCase = .{ .text = digitsOf(hi + 1), .code = "less_than_equal", .param = digitsOf(hi) };
+        const ints = [_]EdgeCase{
+            below,
+            .{ .text = digitsOf(lo) },
+            .{ .text = digitsOf(hi) },
+            above,
+            .{ .text = digitsOf(lo * 1000 - 1), .code = below.code, .param = below.param },
+            .{ .text = digitsOf(hi * 1000), .code = above.code, .param = above.param },
+        };
+        if (!spelled) return &ints;
+        return &(ints ++ [_]EdgeCase{
+            .{ .text = digitsOf(lo) ++ ".0" },
+            .{ .text = digitsOf(lo * 2 - 1) ++ ".0", .code = below.code, .param = below.param },
+            .{ .text = digitsOf(hi + 1) ++ ".0", .code = above.code, .param = above.param },
+            .{ .text = "-1e40", .code = below.code, .param = below.param },
+            .{ .text = "1e40", .code = above.code, .param = above.param },
+        });
+    }
+}
+
+/// 0 when `report` (null: accepted) is exactly what `c` asks for at `path`,
+/// else 1, with both printed.
+fn edgeMiss(comptime T: type, what: []const u8, c: EdgeCase, path: []const u8, report: ?*const Report) !usize {
+    const errors: []const Error = if (report) |r| r.errors else &.{};
+    var buf: [160]u8 = undefined;
+    const side: []const u8 = if (std.mem.eql(u8, c.code, "less_than_equal")) "less" else "greater";
+    const message = try std.mem.print(&buf, "Input should be {s} than or equal to {s}", .{ side, c.param });
+    const right = if (c.code.len == 0) errors.len == 0 else errors.len == 1 and
+        std.mem.eql(u8, errors[0].path, path) and std.mem.eql(u8, errors[0].code, c.code) and
+        std.mem.eql(u8, errors[0].param, c.param) and std.mem.eql(u8, errors[0].message, message);
+    if (right) return 0;
+    std.debug.print("\n{s} {s} {s}: want '{s}' {s} {s}\n", .{ @typeName(T), what, c.text, path, c.code, c.param });
+    for (errors) |e| std.debug.print("  got '{s}' {s} {s}: {s}\n", .{ e.path, e.code, e.param, e.message });
+    if (errors.len == 0) std.debug.print("  got no error\n", .{});
+    return 1;
+}
+
+/// Both typed entry points and every path under them on the body `{"n":<text>}`,
+/// `{"a":[0,<text>]}` or, with `B` a slice, `[0,<text>]`.
+fn edgeTyped(comptime T: type, comptime B: type, comptime c: EdgeCase, comptime body: []const u8, path: []const u8) !usize {
+    var misses: usize = 0;
+    var tree = try parseInto(B, testing.allocator, body);
+    defer tree.deinit();
+    misses += try edgeMiss(T, "parseInto", c, path, if (tree == .invalid) &tree.invalid else null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const leaky = try parseIntoLeaky(B, arena.allocator(), body, .{});
+    misses += try edgeMiss(T, "parseIntoLeaky", c, path, if (leaky == .invalid) &leaky.invalid else null);
+    const multi = try parseMultiPass(B, arena.allocator(), body, .{}, &.{});
+    misses += try edgeMiss(T, "parseMultiPass", c, path, if (multi == .invalid) &multi.invalid else null);
+    if (misses != 0) return misses;
+    // `parseIntoLeaky` keeps a 128-bit type off both: std's token decoder
+    // panics on a float-spelled 2^127.
+    if (comptime !wideInt(B, 113)) {
+        _ = try expectOnePassAgrees(B, body, .{});
+        _ = try expectCompiledAgrees(B, body, .{});
+    }
+    if (tree == .ok) try testing.expectEqualDeep(tree.ok.value, leaky.ok);
+    return 0;
+}
+
+fn edgeJson(comptime T: type, what: []const u8, c: EdgeCase, body: []const u8, schema: []const Rule, path: []const u8) !usize {
+    var tree = try validateJson(testing.allocator, body, schema);
+    defer tree.deinit();
+    var stream = try validateJsonStreaming(testing.allocator, body, schema, .{});
+    defer stream.deinit();
+    return try edgeMiss(T, what, c, path, &tree) + try edgeMiss(T, what, c, path, &stream);
+}
+
+test "integer bounds: a member of a body, tree and streaming, typed and by schema" {
+    var misses: usize = 0;
+    inline for (edge_types) |T| {
+        const B = struct { n: T };
+        inline for (comptime edgeCases(T, true)) |c| {
+            const body = "{\"n\":" ++ c.text ++ "}";
+            misses += try edgeTyped(T, B, c, body, "n");
+            misses += try edgeJson(T, "validateJson", c, body, comptime rulesFor(B), "n");
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+}
+
+test "integer bounds: an array's items, in a member and as the root" {
+    var misses: usize = 0;
+    inline for (edge_types) |T| {
+        const B = struct { a: []const T };
+        inline for (comptime edgeCases(T, true)) |c| {
+            const body = "{\"a\":[0," ++ c.text ++ "]}";
+            misses += try edgeTyped(T, B, c, body, "a[1]");
+            misses += try edgeJson(T, "validateJson items", c, body, comptime rulesFor(B), "a[1]");
+            misses += try edgeTyped(T, []const T, c, "[0," ++ c.text ++ "]", "[1]");
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+}
+
+test "integer bounds: a query value and a path value" {
+    var misses: usize = 0;
+    inline for (edge_types) |T| {
+        const Q = struct { n: T };
+        const schema = comptime rulesFor(Q);
+        inline for (comptime edgeCases(T, false)) |c| {
+            var q = try validateQuery(testing.allocator, "n=" ++ c.text, schema);
+            defer q.deinit();
+            misses += try edgeMiss(T, "validateQuery", c, "n", &q);
+
+            var params: router.Params = .{};
+            params.entries[0] = .{ .name = "n", .value = c.text };
+            params.len = 1;
+            var p = try validateParams(testing.allocator, &params, schema);
+            defer p.deinit();
+            misses += try edgeMiss(T, "validateParams", c, "n", &p);
+
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const typed = try parseQueryLeaky(Q, arena.allocator(), "n=" ++ c.text, .{});
+            misses += try edgeMiss(T, "parseQueryLeaky", c, "n", if (typed == .invalid) &typed.invalid else null);
+            if (typed == .ok) try testing.expectEqual(try std.fmt.parseInt(T, c.text, 10), typed.ok.n);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+}
+
+test "integer bounds: inside an any_of alternative" {
+    var misses: usize = 0;
+    inline for (edge_types) |T| {
+        const schema = [_]Rule{.{ .field = "n", .kind = .int, .any_of = &.{comptime ruleForType(T)} }};
+        inline for (comptime edgeCases(T, true), 0..) |c, i| {
+            const body = "{\"n\":" ++ c.text ++ "}";
+            const want: []const [2][]const u8 = if (c.code.len == 0) &.{} else &.{.{ "n", "any_of" }};
+            expectBoth(body, &schema, want) catch |err| {
+                if (err != error.TestExpectedEqual) return err;
+                std.debug.print("  {s} any_of {s}\n", .{ @typeName(T), c.text });
+                misses += 1;
+            };
+            if (i >= comptime edgeCases(T, false).len) continue;
+            var q = try validateQuery(testing.allocator, "n=" ++ c.text, &schema);
+            defer q.deinit();
+            if (q.ok() != (c.code.len == 0)) {
+                std.debug.print("\n{s} any_of query {s}\n", .{ @typeName(T), c.text });
+                misses += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+}
+
+test "integer bounds: the exported minimum and maximum are the type's own, as integers" {
+    @setEvalBranchQuota(1_000_000);
+    var misses: usize = 0;
+    inline for (edge_types) |T| {
+        const want = comptime "\"minimum\":" ++ digitsOf(std.math.minInt(T)) ++ ",\"maximum\":" ++ digitsOf(std.math.maxInt(T)) ++ "}";
+        const B = struct { n: T, a: []const T };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try writeJsonSchemaFor(B, &out.writer);
+        try writeJsonSchema(comptime rulesFor(B), &out.writer);
+        try writeJsonSchemaRoot(&comptime rootRuleFor([]const T), &out.writer);
+        const n = std.mem.count(u8, out.written(), want);
+        if (n != 5) {
+            std.debug.print("\n{s}: {d} of 5 times {s} in {s}\n", .{ @typeName(T), n, want, out.written() });
+            misses += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+}
+
+test "rulesFor: min_int/max_int only where the f64 does not say the bound digit for digit" {
+    const B = struct { a: i54, b: u53, c: u54, d: i64, e: u128, f: u200, g: u8 };
+    const s = comptime rulesFor(B);
+    const want = [_][2]?i128{
+        .{ -9007199254740992, null },
+        .{ null, null },
+        .{ null, 18014398509481983 },
+        .{ std.math.minInt(i64), std.math.maxInt(i64) },
+        .{ null, null },
+        .{ null, null },
+        .{ null, null },
+    };
+    for (s, want) |r, w| {
+        try testing.expectEqual(w[0], r.min_int);
+        try testing.expectEqual(w[1], r.max_int);
+        // The f64 pair is what it was, whatever stands beside it.
+        try testing.expect(r.min != null and r.max != null);
+    }
+    try testing.expectEqual(@as(?f64, 0x1p63), s[3].max);
+}
+
+test "min_int/max_int beside min/max: both hold, one error names the tighter" {
+    const gte = "greater_than_equal";
+    const lte = "less_than_equal";
+    const Case = struct { rule: Rule, value: []const u8, code: []const u8 = "", param: []const u8 = "" };
+    const cases = [_]Case{
+        // The f64 is the tighter one, then the integer, then they are equal.
+        .{ .rule = .{ .field = "n", .kind = .int, .max = 100, .max_int = 1000 }, .value = "101", .code = lte, .param = "100" },
+        .{ .rule = .{ .field = "n", .kind = .int, .max = 100, .max_int = 1000 }, .value = "1001", .code = lte, .param = "100" },
+        .{ .rule = .{ .field = "n", .kind = .int, .max = 1000, .max_int = 100 }, .value = "101", .code = lte, .param = "100" },
+        .{ .rule = .{ .field = "n", .kind = .int, .max = 1000, .max_int = 100 }, .value = "1001", .code = lte, .param = "100" },
+        .{ .rule = .{ .field = "n", .kind = .int, .max = 0x1p60, .max_int = 1 << 60 }, .value = "1152921504606846977", .code = lte, .param = "1152921504606846976" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = 5, .min_int = -5 }, .value = "4", .code = gte, .param = "5" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = 5, .min_int = -5 }, .value = "-6", .code = gte, .param = "5" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = -5, .min_int = 5 }, .value = "4", .code = gte, .param = "5" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = -0x1p60, .min_int = -(1 << 60) }, .value = "-1152921504606846977", .code = gte, .param = "-1152921504606846976" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = -5, .min_int = 5, .max = 9, .max_int = 7 }, .value = "7" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = -5, .min_int = 5, .max = 9, .max_int = 7 }, .value = "5" },
+        // A float value is held to an integer bound, on a float and an `.any` rule too.
+        .{ .rule = .{ .field = "n", .kind = .float, .max_int = 7 }, .value = "7.5", .code = lte, .param = "7" },
+        .{ .rule = .{ .field = "n", .kind = .float, .max_int = 7 }, .value = "7.0" },
+        .{ .rule = .{ .field = "n", .kind = .float, .min_int = 7 }, .value = "6.5", .code = gte, .param = "7" },
+        .{ .rule = .{ .field = "n", .min_int = 7 }, .value = "6", .code = gte, .param = "7" },
+        .{ .rule = .{ .field = "n", .min_int = 7 }, .value = "\"6\"" },
+        // Past i128 on both sides, as digits and as a number no f64 holds.
+        .{ .rule = .{ .field = "n", .kind = .int, .max_int = std.math.maxInt(i128) }, .value = "170141183460469231731687303715884105728", .code = lte, .param = "170141183460469231731687303715884105727" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min_int = std.math.minInt(i128) }, .value = "-170141183460469231731687303715884105729", .code = gte, .param = "-170141183460469231731687303715884105728" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min_int = std.math.minInt(i128) }, .value = "170141183460469231731687303715884105728" },
+        .{ .rule = .{ .field = "n", .kind = .float, .max_int = 7 }, .value = "1e400", .code = lte, .param = "7" },
+        // A NaN bound refuses everything and is the one named.
+        .{ .rule = .{ .field = "n", .kind = .int, .max = std.math.nan(f64), .max_int = 7 }, .value = "1", .code = lte, .param = "nan" },
+        .{ .rule = .{ .field = "n", .kind = .int, .min = std.math.nan(f64), .min_int = 7 }, .value = "9", .code = gte, .param = "nan" },
+        .{ .rule = .{ .field = "n", .kind = .float, .max = std.math.nan(f64) }, .value = "1.5", .code = lte, .param = "nan" },
+        .{ .rule = .{ .field = "n", .kind = .float, .min = std.math.nan(f64) }, .value = "1.5", .code = gte, .param = "nan" },
+    };
+    for (cases) |c| {
+        var buf: [96]u8 = undefined;
+        const body = try std.mem.print(&buf, "{{\"n\":{s}}}", .{c.value});
+        const edge: EdgeCase = .{ .text = c.value, .code = c.code, .param = c.param };
+        try testing.expectEqual(@as(usize, 0), try edgeJson(i128, "both", edge, body, &.{c.rule}, "n"));
+    }
+    // A query's NaN is outside an integer bound, as it is outside an f64 one.
+    const q = [_]Rule{.{ .field = "x", .kind = .float, .min_int = 0, .max_int = 9 }};
+    var r = try validateQuery(testing.allocator, "x=nan", &q);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 2), r.errors.len);
+    try testing.expectEqualStrings(gte, r.errors[0].code);
+    try testing.expectEqualStrings(lte, r.errors[1].code);
+
+    // The export states the tighter one, once.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeJsonSchema(&.{
+        .{ .field = "a", .kind = .int, .min = 5, .min_int = -5, .max = 1000, .max_int = 100 },
+        .{ .field = "b", .kind = .int, .min = -5, .min_int = 5, .max = 100.5, .max_int = 101 },
+    }, &out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\"a\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":100}") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\"b\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":100.5}") != null);
+}
+
+test "min_int/max_int beside min/max past 2^53: the tighter f64 refuses a value that rounds to it" {
+    const lte = "less_than_equal";
+    const gte = "greater_than_equal";
+    const two60 = 1 << 60;
+    // The f64 is the tighter one; the value is one past it and the same double.
+    const f64_max = [_]Rule{.{ .field = "n", .kind = .int, .max = 0x1p60, .max_int = two60 + 1 }};
+    const f64_min = [_]Rule{.{ .field = "n", .kind = .int, .min = -0x1p60, .min_int = -two60 - 1 }};
+    // The integer is the tighter one, by one, under the same double.
+    const int_max = [_]Rule{.{ .field = "n", .kind = .int, .max = 0x1p60, .max_int = two60 - 1 }};
+    const int_min = [_]Rule{.{ .field = "n", .kind = .int, .min = -0x1p60, .min_int = -two60 + 1 }};
+    const Case = struct { schema: []const Rule, edge: EdgeCase };
+    for ([_]Case{
+        .{ .schema = &f64_max, .edge = .{ .text = "1152921504606846977", .code = lte, .param = "1152921504606847000" } },
+        .{ .schema = &f64_max, .edge = .{ .text = "1152921504606846976" } },
+        .{ .schema = &f64_min, .edge = .{ .text = "-1152921504606846977", .code = gte, .param = "-1152921504606847000" } },
+        .{ .schema = &f64_min, .edge = .{ .text = "-1152921504606846976" } },
+        .{ .schema = &int_max, .edge = .{ .text = "1152921504606846976", .code = lte, .param = "1152921504606846975" } },
+        .{ .schema = &int_max, .edge = .{ .text = "1152921504606846975" } },
+        .{ .schema = &int_min, .edge = .{ .text = "-1152921504606846976", .code = gte, .param = "-1152921504606846975" } },
+        .{ .schema = &int_min, .edge = .{ .text = "-1152921504606846975" } },
+    }) |c| {
+        var buf: [64]u8 = undefined;
+        const body = try std.mem.print(&buf, "{{\"n\":{s}}}", .{c.edge.text});
+        try testing.expectEqual(@as(usize, 0), try edgeJson(i64, "tighter", c.edge, body, c.schema, "n"));
+    }
+}
+
+test "boundOrder: the nearest double decides as the integer itself would" {
+    // `intFloatOrder` never rounds the integer: it is the reference. Every
+    // power of two and its neighbours, either side of every double near it.
+    for (0..127) |e| {
+        const p = @as(i128, 1) << @intCast(e);
+        for ([_]i128{ p - 1, p, p + 1, p + @divFloor(p, 3) }) |mag| for ([_]i128{ mag, -mag }) |a| {
+            var buf: [48]u8 = undefined;
+            const text = try std.mem.print(&buf, "{d}", .{a});
+            const v: Value = if (std.math.cast(i64, a)) |i| .{ .integer = i } else .{ .number_string = text };
+            const n = numValue(v).?;
+            const inf = std.math.inf(f64);
+            for ([_]f64{ n, std.math.nextAfter(f64, n, inf), std.math.nextAfter(f64, n, -inf), -n, 0, inf, -inf, std.math.nan(f64) }) |m| {
+                try testing.expectEqual(intFloatOrder(a, m), boundOrder(v, n, m));
+            }
+        };
+    }
+}
+
+test "integer bounds: what stays with an f64, the upper end of a u128 and a limit spelled as a float" {
+    const U = struct { n: u128 };
+    inline for (.{
+        .{ "340282366920938463463374607431768211455", "" },
+        .{ "340282366920938463463374607431768211456", "invalid" }, // 2^128: the f64 bound itself
+        .{ "-1", "greater_than_equal" },
+        .{ "1e40", "less_than_equal" },
+    }) |c| {
+        const body = "{\"n\":" ++ c[0] ++ "}";
+        try expectTypedAgrees(U, body);
+        var r = try parseInto(U, testing.allocator, body);
+        defer r.deinit();
+        try testing.expectEqualStrings(c[1], if (r == .invalid) r.invalid.errors[0].code else "");
+    }
+    // Inside the type as text, 2^63 as the f64 it is read as: both entry points refuse it.
+    const I = struct { n: i64 };
+    const body = "{\"n\":9223372036854775807.0}";
+    try expectTypedAgrees(I, body);
+    var r = try parseInto(I, testing.allocator, body);
+    defer r.deinit();
+    try expectError(&r.invalid, "n", "less_than_equal");
+    // And so does the derived schema by itself, for each type whose limit an f64 rounds up.
+    var misses: usize = 0;
+    inline for (.{ i64, u64, u54 }) |T| {
+        const limit = comptime digitsOf(std.math.maxInt(T));
+        const c: EdgeCase = .{ .text = limit ++ ".0", .code = "less_than_equal", .param = limit };
+        misses += try edgeJson(T, "validateJson", c, "{\"n\":" ++ limit ++ ".0}", comptime rulesFor(struct { n: T }), "n");
+    }
+    try testing.expectEqual(@as(usize, 0), misses);
+    // A u128 inside its type, spelled as a float from 2^127 up.
+    var wide = try parseInto(U, testing.allocator, "{\"n\":2e38}");
+    defer wide.deinit();
+    try testing.expectEqualStrings("invalid", wide.invalid.errors[0].code);
 }

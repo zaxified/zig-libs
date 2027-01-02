@@ -136,6 +136,7 @@ body answers **413**. `Query` + `Body`/`TypedBody` stack on one route — the
 | `kind` | type gate | `string_type` `int_type` `float_type` `bool_type` `array_type` `object_type` |
 | `allow_null` | any | (accepts explicit JSON `null`) |
 | `min` / `max` (inclusive, f64) | int, float | `greater_than_equal` / `less_than_equal` |
+| `min_int` / `max_int` (inclusive, i128: exact past 2^53) | int, float | `greater_than_equal` / `less_than_equal` |
 | `gt` / `lt` (exclusive, f64) | int, float | `greater_than` / `less_than` |
 | `min_len` / `max_len` | string (**code points**) | `string_too_short` / `string_too_long` |
 | `min_bytes` / `max_bytes` | string (**encoded bytes**) | `string_bytes_too_short` / `string_bytes_too_long` |
@@ -258,17 +259,21 @@ allocation, never a panic.
   `Optional` shape); extra/unknown fields are permitted.
 - **Typed style** (`parseInto`/`rulesFor`): field with a default → not
   required (matches std.json's decoder, which errors on other missing
-  fields); `?U` → `allow_null`; integer widths ≤ 53 bits get exact
-  `min`/`max` from the type (wider unsigned keep `min = 0`; a value outside
-  a 54+-bit range surfaces as a defensive root-level `invalid` error, never
-  a crash); enums → `one_of` of the tag names; nested structs/slices recurse.
+  fields); `?U` → `allow_null`; integers get `min`/`max` from the type, and
+  `min_int`/`max_int` where an f64 would round the limit (a value past the
+  type is a pathed bound error naming the exact limit; only a `u128` or wider
+  has values that end as a root-level `invalid`: an integer just past the type, or a float-spelled one
+  from 2^127 up; never a crash); enums → `one_of` of the tag names; nested structs/slices recurse.
   Unknown fields are ignored on decode.
 - **Query strings** are percent-decoded (`+` = space; invalid escapes pass
   through literally), first duplicate key wins (Go `net/url` semantics), and
   values are coerced per the rule kind before the shared checks run. Path
   params arrive raw (the router matches byte-for-byte, its documented
   policy). `array`/`object` kinds are not representable in a query string.
-- **Bounds compare as f64** — exact for integers up to 2^53.
+- **Bounds**: an integer value within `i128` is compared with its bound exactly. `min`/`max`
+  are f64 and so name an integer exactly only up to 2^53; write a larger one
+  as `min_int`/`max_int` (`?i128`). With both set, both hold, and the tighter
+  is the one reported and exported.
 
 Known limits: `pattern` is literal/prefix/suffix/charset and the other string
 shapes only — **there is no general regex engine in this module** (pass the caller's
@@ -276,8 +281,8 @@ as `Pattern.matcher`; the repo's `regex` module is not a dependency, see SPEC *P
 `validate.postcode` carries a small engine of its own, for its country table). A JSON array root needs `validateJsonRoot` or a
 `[]const T` body (the field-rule schema describes objects). The go-playground
 tag list (~170) is not matched one-for-one — see SPEC *Where we are behind*.
-`min`/`max` are f64, so a bound past 2^53 is the nearest double (`maxInt(i64)` is 2^63); an
-integer VALUE is compared with it exactly. A duplicate JSON object key, at
+A float-spelled number is the f64 it reads as, so `9223372036854775807.0` is 2^63 and past an
+`i64`. A duplicate JSON object key, at
 any depth, refuses the whole body (`json_invalid`) on both paths -- never "last wins".
 
 ## Verification
