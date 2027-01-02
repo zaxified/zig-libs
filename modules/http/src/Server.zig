@@ -100,6 +100,7 @@ const http = @import("root.zig");
 const h1 = @import("h1.zig");
 const helpers = @import("helpers.zig");
 const h2 = @import("h2.zig");
+const h2_client = @import("h2_client.zig");
 const h2s = @import("h2_server.zig");
 const gzip = @import("gzip.zig");
 const crc32 = @import("crc32");
@@ -2140,6 +2141,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 sum_phase = .head;
             }
             sum_requests = control.requests.load(.monotonic);
+            if (control.read_ended.load(.acquire)) awaitTaken(s.io, stream);
             lingerClose(s.io, stream, &tr.reader);
             return;
         }
@@ -2245,6 +2247,32 @@ const max_linger_drain = 64 * 1024;
 /// unread-body drain.
 fn lingerClose(io: std.Io, stream: net.Stream, in: *Reader) void {
     return lingerFor(io, stream, in, max_linger_drain);
+}
+
+/// How long `awaitTaken` waits while the peer takes nothing, and in all
+/// (nginx lingers for up to 30 s, too).
+const taken_stall_ms = 5_000;
+const taken_max_ms = 30_000;
+
+/// For a connection whose read was ended by shutting the receive side down
+/// (`ConnControl.wakeRead`): `lingerClose` finds the end of the stream there and
+/// waits for nobody. Once our FIN is queued the kernel then answers whatever the
+/// peer still sends (credit, the answer to a PING) with a reset, and drops what
+/// the peer has not taken yet, the tail of the last response. So the FIN waits
+/// until all that was written is taken. Linux only: elsewhere the system does
+/// not say what is taken.
+fn awaitTaken(io: std.Io, stream: net.Stream) void {
+    const nap_ms = 5;
+    var least: usize = std.math.maxInt(usize);
+    var still: u32 = 0;
+    for (0..taken_max_ms / nap_ms) |_| {
+        const left = h2_client.unsentOctets(stream.socket) orelse return;
+        if (left == 0) return;
+        still = if (left < least) 0 else still + nap_ms;
+        if (still >= taken_stall_ms) return;
+        least = @min(least, left);
+        io.sleep(.fromMilliseconds(nap_ms), .awake) catch return;
+    }
 }
 
 /// How long, and for how many octets, an HTTP/1.1 connection that ends with
@@ -2925,6 +2953,8 @@ pub const ConnControl = struct {
     /// `draining`, the shutdown sets `draining` and THEN claims `idle` — so
     /// one of the two always sees the other.
     state: std.atomic.Value(State) = .init(.active),
+    /// `wakeRead` has shut the receive side down.
+    read_ended: std.atomic.Value(bool) = .init(false),
     /// When the connection was accepted (`nowNs`), for `fresh_grace_ns`.
     accepted_ns: u64 = 0,
     /// HTTP/2 only: asks a quiet peer whether it is there, while WebSockets are
@@ -3001,6 +3031,7 @@ pub const ConnControl = struct {
     /// connection ends (an h2 worker whose response was `Connection: close`).
     /// The write side stays open for the GOAWAY and the responses in flight.
     pub fn wakeRead(c: *ConnControl) void {
+        c.read_ended.store(true, .release);
         c.stream.shutdown(c.server.io, .recv) catch {};
     }
 

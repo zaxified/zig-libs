@@ -843,7 +843,8 @@ and of the answer only `max_bytes` is used.
 
 - **A response that outlives its handler** (a stream of events), for who serves connections with
   `h2_server.serveStream`. The handler begins the response, calls `rw.detach()` and returns; from then on
-  `h2_server.Detached` pushes to it. With a `dispatcher` from any task, with the same hook as HTTP/3:
+  `h2_server.Detached` pushes to it. With a `dispatcher` from any task (HTTP/3 has the same hook with an
+  event type of its own):
 
   ```zig
   .dispatcher = pool.dispatcher(),
@@ -858,6 +859,7 @@ and of the answer only `max_bytes` is used.
           .open => |id| hub.add(d, id), // `d.ptr` is what `h2_server.connectionOf(req)` was in the handler
           .room => |id| hub.pushAgain(d, id), // a push said WouldBlock, and as much fits now
           .gone => |id| hub.remove(d, id), // the last word for this one; `d` may be dead afterwards
+          else => {}, // later versions may tell more
       }
   }
   // From anywhere, under that lock: all of `bytes` or none. Never waits for the client.
@@ -868,10 +870,12 @@ and of the answer only `max_bytes` is used.
   `Overloaded` is a push longer than the client ever gave room for, or no memory or task to send it: no `room` follows. **Stop in
   `gone` what you started for a response**: a client that opens and resets them is bounded by its number of streams only.
   `connectionOf` is an address that a later connection uses again: drop what you noted for a connection when its `serveStream`
-  has returned. **From `LeftTunnel.onData`** push only to responses of the same connection, and without your lock, since the
+  has returned. **From `LeftTunnel.on_data`** push only to responses of the same connection, and without your lock, since the
   lock of the connection is held there; to publish to others, queue the octets and push them from another task. Two connections
   that push to each other from there wait for ever. **`.end_read`** (with `.end_read_ctx`) shuts the receive side of
   your transport down; with it a connection ends as soon as its last stream after a GOAWAY does, and without it at the client's next frame.
+  A TCP socket whose receive side is shut down answers what the client still sends with a reset as soon as you close it: wait until
+  the client has taken what you wrote (`SIOCOUTQ` on Linux), as `Server` does.
 
   Without a `dispatcher` it is `on_detached_idle`, called before each blocking read.
 

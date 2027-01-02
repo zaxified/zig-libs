@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
+const mux = @import("mux.zig");
 const h2 = @import("h2.zig");
 const h2_server = @import("h2_server.zig");
 const Server = @import("Server.zig");
@@ -224,6 +225,10 @@ pub const Pool = struct {
     /// Tasks taken and not ended.
     busy: std.atomic.Value(u32) = .init(0),
     threads: [3]std.Thread = undefined,
+    /// Where `spawn` looks whether another task of its thread would be taken for one that is in `on_data`.
+    gate: std.atomic.Value(?*const mux.Gate) = .init(null),
+    asked: std.atomic.Value(u32) = .init(0),
+    mistaken: std.atomic.Value(bool) = .init(false),
 
     pub fn start(p: *Pool) !void {
         for (&p.threads) |*t| t.* = try std.Thread.spawn(.{}, run, .{p});
@@ -255,6 +260,10 @@ pub const Pool = struct {
 
     pub fn spawn(ctx: ?*anyopaque, task: h2_server.Task) bool {
         const p: *Pool = @ptrCast(@alignCast(ctx.?));
+        if (p.gate.load(.acquire)) |g| {
+            if (g.inOnData()) p.mistaken.store(true, .release);
+            _ = p.asked.fetchAdd(1, .release);
+        }
         p.lock.lockUncancelable(testing.io);
         defer p.lock.unlock(testing.io);
         if (p.full.load(.acquire) or p.len == p.queue.len) return false;

@@ -198,6 +198,7 @@
 //! permissively licensed); their code was read for the rule, not copied.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testkit = @import("testkit");
 const http = @import("root.zig");
 const h1 = @import("h1.zig");
@@ -467,7 +468,8 @@ pub const Options = struct {
     /// found none, and when it is over (`DetachedEvent`). The `Detached` it
     /// comes with may be kept and used from any task (with `Dispatcher.io`, of
     /// that `Io`), and none of its calls waits for the client or calls this hook.
-    /// HTTP/3 has the same option, so one piece of code serves both. Without it a
+    /// HTTP/3 has the same option with the same three events in a type of its own
+    /// (`http3.server.DetachedEvent`): a hook for both is written over `anytype`. Without it a
     /// response does not stay open beside a dispatcher.
     ///
     /// Called without a lock held, one call at a time for a connection, on
@@ -914,6 +916,13 @@ const h2_detached = struct {
         of(ptr).flushWire() catch return error.Closed;
     }
 };
+
+/// For tests: the lock behind a `Detached` of a connection with a dispatcher.
+pub const gateOf = if (builtin.is_test) struct {
+    fn gateOf(d: Detached) *const mux.Gate {
+        return &h2_detached.of(d.ptr).gate;
+    }
+}.gateOf else {};
 
 /// `Detached` over HTTP/2 with a dispatcher: from any task, beside everything else.
 const h2_detached_beside = struct {
@@ -1718,6 +1727,11 @@ const Session = struct {
         const d = s.opts.dispatcher orelse return false;
         s.carrier = true;
         s.gate.leaving += 1; // the session has to outlive it
+        // `spawn` may run other tasks of this thread before it returns, and this one
+        // may go on on another thread: none of them is in `on_data` meanwhile.
+        const inside = s.gate.inOnData();
+        if (inside) s.gate.hooked.store(0, .monotonic);
+        defer if (inside) s.gate.hooked.store(std.Thread.getCurrentId(), .monotonic);
         if (d.spawn(d.ctx, .{ .func = carryLeft, .ctx = s })) return true;
         s.gate.leaving -= 1;
         s.carrier = false;
@@ -2302,7 +2316,7 @@ const Session = struct {
 
     /// Test builds only: every octet that came is given back, or will be, once.
     fn checkCredit(s: *const Session) void {
-        if (!@import("builtin").is_test) return;
+        if (!builtin.is_test) return;
         const owed: i64 = @intCast(s.conn_unsent + s.conn.conn_pad_owed);
         if (s.conn.conn_recv_window + owed != h2.default_initial_window_size)
             std.debug.panic("the connection's window is {d}, {d} octets are owed to it", .{ s.conn.conn_recv_window, owed });
@@ -2428,7 +2442,7 @@ const Session = struct {
     }
 
     fn awake(s: *const Session) u64 {
-        const own = if (@import("builtin").is_test) test_clock orelse Gate.futexIo() else Gate.futexIo();
+        const own = if (builtin.is_test) test_clock orelse Gate.futexIo() else Gate.futexIo();
         return @intCast(std.Io.Clock.awake.now(s.gate.io orelse own).nanoseconds);
     }
 

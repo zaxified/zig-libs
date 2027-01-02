@@ -773,7 +773,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   beside `max_concurrent_handlers`. A client that reads slowly keeps it in a write for as long as the write timeout
   allows, so a pool of threads needs one for each connection whose tunnels may have such a client.
 - *A response left open beside a dispatcher* (`h2_server.Options.on_detached`, `mux.DetachedEvent`, 2027-01-02). The hook and its
-  three events are those of `http3`, so one embedder's code serves both. Nobody waits for the client on behalf of such a
+  three events are those of `http3`, which has a type of its own for them, so one body over `anytype` serves both. Nobody waits for the client on behalf of such a
   response: `Detached` takes the gate for a moment, and the octets go with the carrier of the tunnels above. Without a dispatcher
   nothing changed (`on_detached_idle`).
 
@@ -786,8 +786,9 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | a push takes all or nothing: never more than the client's windows, nor what would bring the octets staged for the connection over 128 KiB (one push is taken whole with nothing staged). Refused, it notes its length, and `room` comes when that much fits. Several that wait get their turns | `pushRoom`, `tellNext` | `a stream without window is refused…`, `what waits for a client that reads nothing…`, `room that several wait for…` |
   | pushes that never stop keep nothing from the others: the carrier goes once around what is to be told after each batch, and while a response waits only for less to be staged, no other push adds to it (`WouldBlock`, and `room` in its turn). That holds while a batch is on its way too, where nothing is staged for a moment, and the room that one is told of is its own until the hook returns | `carryLeft`, `keptFor`, `offered` | `one that is pushed to without a pause…`, `room is kept for the one that waits…`, `while one waits for less to be staged…` |
   | a push longer than the client ever gave room for at once, for the stream or the connection, is `Overloaded` and not `WouldBlock`: its `room` might never come. `http3` answers so above its staging limits | `mostEver` | `a push longer than any window…` |
-  | `Detached` works from inside `LeftTunnel.on_data` of the same connection, where the gate is the caller's already: the thread in there is noted, and its calls neither take the gate nor let it go | `Gate.inOnData`, `h2_detached_beside.Turn` | `a tunnel pushes to the responses beside it…` |
+  | `Detached` works from inside `LeftTunnel.on_data` of the same connection, where the gate is the caller's already: the thread in there is noted, and its calls neither take the gate nor let it go. The note is taken out around `Dispatcher.spawn`, where a fiber of the same thread may run | `Gate.inOnData`, `h2_detached_beside.Turn`, `callCarrier` | `a tunnel pushes to the responses beside it…` |
   | after a GOAWAY of either side the last stream to end, a response left open or a handler's, ends the connection without another word of the client, and the client hears our GOAWAY. Over a transport of the caller's own that takes `Options.end_read` | `publishIdle`, `wakeOwner`, `run` | `the peer's GOAWAY…` (three) |
+  | a connection ended so closes when the client has taken what was written (Linux; 5 s without progress, 30 s in all): its receive side is shut down, and a FIN before that turns the client's next octets into a reset that drops the tail of the answer | `Server.awaitTaken` | `a client that says GOAWAY, reads slowly…` |
   | an end that finds no memory for its frame is a reset (INTERNAL_ERROR), and if that finds none the connection ends: no client waits for the end of a response that is over here | `close` | `an end there is no memory for…` |
   | without a task for the carrier a push takes nothing and says `Overloaded`; what `close` staged, and its `gone`, go with what the connection or a handler does next | `push`, `leaveHandler` | `a dispatcher that is full…` |
   | a client that resets such a stream is not charged for it (`Limits.max_reset_streams`): it has no other way to leave, and the work of its request is done. What a handler still works on is charged as ever | `detach`, `h2.Stream.tunnel` | `the client resets one while the embedder pushes…` |
@@ -1038,7 +1039,8 @@ Hardened for direct internet exposure (no reverse proxy required):
   configurable, safe by default (so `enable_h2c` is hardened out of the box), and the shipped
   default VALUES are pinned by tests, not only the mechanisms. The flood budget covers every
   no-progress frame class, WINDOW_UPDATE included: a grant that replenishes credit we actually
-  spent is progress, one to a sender that has not sent (or to a closed stream) is not. Three things are no
+  spent is progress, and ten for each DATA frame sent (of a large one, for each 16 KiB) are free, whatever they are for
+  (`h2.window_updates_per_data_frame`, Envoy's default; 2027-01-02, before that all but the first were charged). Three more things are no
   flood (2027-01-01; each ended honest connections before): the DATA of a stream we reset as far as the window it had
   pays for it, the first head of an answer, and the reset of a tunnel that was open. With
   `Options.h2_dispatcher` installed (concurrent handlers, off by default) two more caps apply:
@@ -1846,6 +1848,15 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   `gone`, so what the handler noted for the stream stays until the embedder drops all it has for that connection (when
   `serveStream` has returned). Wanted: one more `mux.DetachedEvent` tag, told once in place of `open`, by both protocols.
   Size: S.
+- **Three limits of a response left open beside a dispatcher** (2027-01-02, from the review before its merge; none loses
+  octets or ends a connection). (a) `push` says `Overloaded`, not `WouldBlock`, where the client has given the stream no credit at
+  all yet (`SETTINGS_INITIAL_WINDOW_SIZE` 0 and no WINDOW_UPDATE so far), or less than the push is long, and no `room` follows; an
+  embedder that closes on it ends the stream of a client that is only slow to give credit. (b) A response that is over counts
+  against `max_concurrent_streams` until `gone` was told, so a client that resets one and opens another in the same flight,
+  at the limit, is answered with REFUSED_STREAM, which it may retry. (c) Tunnels and handlers that keep the 128 KiB of what waits
+  for the socket full leave no room to the responses left open, and no `room` is told meanwhile: they wait until the
+  others pause. Wanted: for (a) a bound that only says `Overloaded` above what the client could ever allow, for (b) the
+  count without those that are over, for (c) a turn for the one that waits, as handlers give each other. Size: S each.
 - **`http3.server.DetachedEvent` is a type of its own** (2027-01-02), with the tags of `mux.DetachedEvent`. It should be that type
   (`pub const DetachedEvent = http.mux.DetachedEvent;`), so that one hook function serves both protocols without a copy of its
   event. Size: S, in `http3`.

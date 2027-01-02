@@ -4,10 +4,12 @@
 //! that nobody who pushes waits for the client, and that none of it outlives the connection.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const h2 = @import("h2.zig");
 const h2_server = @import("h2_server.zig");
 const Server = @import("Server.zig");
+const testkit = @import("testkit");
 const sending = @import("h2_send_test.zig");
 const tunnels = @import("left_tunnel_test.zig");
 const Rig = sending.Rig;
@@ -493,7 +495,11 @@ test "detached: the client resets one while the embedder pushes to it, and the o
         try receiveSome(&r, b, before + 20_000);
         try testing.expect(r.seen[b / 2].right);
         // (Read on: who pushes may be waiting for room that only this makes.)
-        while (app.hub.get(a).state != .gone) try r.receive();
+        const most = r.seen[b / 2].octets + 50_000_000;
+        while (app.hub.get(a).state != .gone) {
+            if (r.seen[b / 2].octets > most) return error.NeverTold;
+            try r.receive();
+        }
         try testing.expectEqual(.open, app.hub.get(b).state);
         try app.hub.expectRight();
     }
@@ -600,7 +606,7 @@ test "detached: an embedder that is slow in the hook holds up neither requests n
     try testing.expectError(error.WouldBlock, app.hub.push(a, 5));
     app.hub.stall = &go;
     const b = try ask(&r, "/events");
-    while (!app.hub.stalls.load(.acquire)) try r.io.sleep(nap, .awake);
+    try App.soon(&app.hub.stalls);
     try expectServes(&r);
     try r.conn.sendWindowUpdate(&r.wire, a, 10);
     try ping(&r);
@@ -635,10 +641,19 @@ test "detached: room that several wait for is offered in turn" {
     try app.hub.push(ids[0], 65_535);
     try receiveOctets(&r, ids[0], 65_535);
     for (ids) |id| try testing.expectError(error.WouldBlock, app.hub.push(id, 100));
+    var told: u32 = 0;
     for (1..4) |round| {
         for (ids) |_| {
             try r.conn.sendWindowUpdate(&r.wire, 0, 100);
-            try ping(&r);
+            try r.send();
+            // (The connection's own task tells it, after the answer to a PING has gone.)
+            told += 1;
+            for (0..sending.patience_ms) |_| {
+                var sum: u32 = 0;
+                for (ids) |id| sum += app.hub.get(id).rooms;
+                if (sum >= told) break;
+                try testing.io.sleep(nap, .awake);
+            } else return error.NeverTold;
             try app.waitQuiet(0);
         }
         for (ids) |id| try testing.expectEqual(round, app.hub.get(id).rooms);
@@ -775,6 +790,9 @@ test "detached: a tunnel pushes to the responses beside it from inside on_data, 
         const t = try askTunnel(&r, path);
         try r.conn.sendData(&r.wire, t, "12345", false);
         try ping(&r);
+        // The task that sends is asked for in there, and a dispatcher may run others before it has it.
+        try app.waitQuiet(@intFromBool(std.mem.eql(u8, path, "/left-late")));
+        app.pool.gate.store(h2_server.gateOf(app.left.d), .release);
         app.go[0].store(true, .release);
         try receiveOctets(&r, a, 50);
         for (0..20) |i| {
@@ -788,6 +806,8 @@ test "detached: a tunnel pushes to the responses beside it from inside on_data, 
         try app.hub.until(b, .gone);
         try ping(&r);
         try testing.expect(!app.left.wrong);
+        try testing.expect(app.pool.asked.load(.acquire) != 0);
+        try testing.expect(!app.pool.mistaken.load(.acquire));
         // From outside it is as ever: who is not in `on_data` takes the lock.
         try app.hub.get(a).d.push(a, &.{sending.octet(650)});
         try receiveOctets(&r, a, 651);
@@ -837,7 +857,8 @@ test "detached: a call from elsewhere waits while a tunnel is in on_data" {
     const t = try askTunnel(&r, "/left");
     try ping(&r);
     const Counter = struct {
-        fn run(of: Detached, done: *std.atomic.Value(bool)) void {
+        fn run(of: Detached, calls: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) void {
+            calls.store(true, .release);
             _ = of.count();
             done.store(true, .release);
         }
@@ -846,8 +867,10 @@ test "detached: a call from elsewhere waits while a tunnel is in on_data" {
     defer app.left.leave.store(true, .release);
     try r.conn.sendData(&r.wire, t, "\xff", false);
     try r.send();
-    try App.wait(&app.left.inside);
-    var thread = try std.Thread.spawn(.{}, Counter.run, .{ d, &done });
+    try App.soon(&app.left.inside);
+    var calls: std.atomic.Value(bool) = .init(false);
+    var thread = try std.Thread.spawn(.{}, Counter.run, .{ d, &calls, &done });
+    App.soon(&calls) catch {};
     try r.io.sleep(.fromMilliseconds(20), .awake);
     const early = done.load(.acquire);
     app.left.leave.store(true, .release);
@@ -1009,19 +1032,24 @@ test "detached: the connection is cut while others push: each is told once, and 
         var ids: [4]u31 = undefined;
         for (&ids) |*id| id.* = try open(&r, &app);
         const Sender = struct {
-            fn run(h: *Hub, id: u62) void {
-                while (true) h.push(id, 300) catch |err| switch (err) {
+            fn run(h: *Hub, id: u62, done: *std.atomic.Value(bool)) void {
+                while (!done.load(.acquire)) h.push(id, 300) catch |err| switch (err) {
                     error.WouldBlock => std.Thread.yield() catch {},
                     else => return,
                 };
             }
         };
+        var done: std.atomic.Value(bool) = .init(false);
         var threads: [4]std.Thread = undefined;
-        for (&threads, ids) |*t, id| t.* = try std.Thread.spawn(.{}, Sender.run, .{ &app.hub, id });
+        var n: usize = 0;
+        defer {
+            done.store(true, .release);
+            for (threads[0..n]) |t| t.join();
+        }
+        while (n < ids.len) : (n += 1) threads[n] = try std.Thread.spawn(.{}, Sender.run, .{ &app.hub, ids[n], &done });
         try r.to_client.waitFull();
         r.to_server.end(.closed);
         r.to_client.end(.cut);
-        for (threads) |t| t.join();
         for (ids) |id| try app.hub.until(id, .gone);
         try app.hub.expectRight();
     }
@@ -1056,10 +1084,10 @@ test "detached: once a write to the client failed all are over, though the clien
     const a = try open(&r, &app);
     const b = try open(&r, &app);
     r.to_client.end(.cut);
-    while (true) app.hub.push(a, 10) catch |err| switch (err) {
-        error.WouldBlock => std.Thread.yield() catch {},
-        else => break,
-    };
+    for (0..sending.patience_ms) |_| {
+        app.hub.push(a, 10) catch |err| if (err != error.WouldBlock) break;
+        try testing.io.sleep(nap, .awake);
+    } else return error.NeverSo;
     try app.hub.until(a, .gone);
     try app.hub.until(b, .gone);
     try testing.expect(!r.to_client.closed);
@@ -1178,4 +1206,86 @@ test "detached: a thousand that come and go leave nothing behind" {
     try testing.expectEqual(early, watched.out.load(.acquire));
     try testing.expectEqual(1, app.hub.get(stays).d.count());
     try app.hub.expectRight();
+}
+
+test "detached: a client that says GOAWAY, reads slowly and goes on sending has the whole of its last answer" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const length = 600_000;
+    const Big = struct {
+        fn handler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const some: [10_000]u8 = @splat('x');
+            for (0..length / some.len) |_| try rw.writeAll(&some);
+        }
+    };
+    var pool: Pool = .{};
+    try pool.start();
+    defer pool.stop();
+    var server = Server.init(io, gpa, .{
+        .handler = Big.handler,
+        .enable_h2c = true,
+        .h2_dispatcher = .{ .ctx = &pool, .spawn = Pool.spawn },
+    });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.serve() catch {};
+        }
+    }.run, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer stream.close(io);
+    // What the client has not read stays with the server.
+    try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&@as(c_int, 4096)));
+    var bufs: [2][4096]u8 = undefined;
+    var in = stream.reader(io, &bufs[0]);
+    var out = stream.writer(io, &bufs[1]);
+
+    var conn: h2.Connection = .init(gpa, .client, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+    defer conn.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try conn.sendPreface(&wire);
+    try conn.sendWindowUpdate(&wire, 0, 1 << 30);
+    _ = try conn.startStream(&wire, &.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "t" },
+    }, true);
+    try conn.sendGoaway(&wire, .no_error, "");
+    var events: std.ArrayList(h2.Event) = .empty;
+    defer events.deinit(gpa);
+    var octets: usize = 0;
+    var ended = false;
+    while (!ended) {
+        try out.interface.writeAll(wire.items);
+        try out.interface.flush();
+        wire.clearRetainingCapacity();
+        const bytes = try in.interface.peekGreedy(1);
+        try conn.recv(bytes, &wire, &events);
+        in.interface.toss(bytes.len);
+        for (events.items) |*ev| {
+            switch (ev.*) {
+                .data => |d| {
+                    octets += d.data.len;
+                    ended = ended or d.end_stream;
+                },
+                .stream_reset => return error.TestUnexpectedResult,
+                else => {},
+            }
+            ev.deinit(gpa);
+        }
+        events.clearRetainingCapacity();
+        // The last of it is in the server's socket by now, and nobody reads there.
+        if (octets > length / 2 and !ended) {
+            try io.sleep(nap, .awake);
+            try conn.sendPing(&wire, @splat('p'));
+        }
+    }
+    try testing.expectEqual(length, octets);
 }

@@ -35,11 +35,11 @@
 //! - **Control-frame floods**: frames that make no progress (PING,
 //!   SETTINGS after the handshake, PRIORITY, zero-length DATA without
 //!   END_STREAM, repeated HEADERS on an existing stream, unknown types,
-//!   and WINDOW_UPDATE that grants credit we have not spent — including
-//!   every grant to a closed stream) consume a shared budget of
+//!   and WINDOW_UPDATE beyond what the DATA we sent accounts for, see
+//!   `window_updates_per_data_frame`) consume a shared budget of
 //!   `max_unproductive_frames` consecutive frames; progress (a new request
 //!   stream, the first head of an answer, DATA that carries bytes or
-//!   END_STREAM, a WINDOW_UPDATE that replenishes credit `sendData` actually
+//!   END_STREAM, the first WINDOW_UPDATE that replenishes credit `sendData`
 //!   consumed) resets it. PINGs are still answered while under budget. DATA
 //!   for a stream we reset neither burns nor resets it while it fits the
 //!   window the stream had; what is beyond that burns it.
@@ -146,6 +146,21 @@ pub const Violation = struct {
     stream_id: u31,
     code: ErrorCode,
 };
+
+/// How many WINDOW_UPDATEs a peer may send for one DATA frame of ours before
+/// they count as no progress (`Connection.Options.max_unproductive_frames`);
+/// of a frame larger than 16 KiB, for each 16 KiB of it. An honest peer needs
+/// two, one for the stream and one for the connection, and more where it
+/// reads in small pieces. The value is the default of Envoy's option
+/// `max_inbound_window_update_frames_per_data_frame_sent`.
+pub const window_updates_per_data_frame = 10;
+
+/// The WINDOW_UPDATEs that `len` octets of DATA account for, sent in frames
+/// of at most `max_frag` octets. None for an empty frame: it spends no credit.
+fn windowUpdatesFor(len: usize, max_frag: usize) u32 {
+    const pieces = std.math.divCeil(usize, len, @min(max_frag, 16384)) catch unreachable; // `max_frag` is not 0
+    return std.math.lossyCast(u32, pieces *| window_updates_per_data_frame);
+}
 
 // ── §4.1 frame header ───────────────────────────────────────────────────────
 
@@ -957,6 +972,10 @@ pub const Connection = struct {
     /// before we spend again grants room to a sender that is not sending,
     /// which is no progress at all. See the `.window_update` dispatch arm.
     data_sent_since_window_update: bool = false,
+    /// How many WINDOW_UPDATEs the peer may still send for the DATA we sent
+    /// (`window_updates_per_data_frame`). They neither burn the budget nor
+    /// reset it.
+    window_updates_due: u32 = 0,
     /// Total peer-initiated streams ever opened on this connection; the
     /// serve layer's `max_streams_per_connection` cap reads this.
     remote_streams_total: u32 = 0,
@@ -1466,6 +1485,7 @@ pub const Connection = struct {
         // WINDOW_UPDATE is replenishing something real (see the
         // `.window_update` dispatch arm's flood accounting).
         c.data_sent_since_window_update = true;
+        c.window_updates_due +|= windowUpdatesFor(data.len, max_frag);
         if (end_stream) {
             sendEndStream(st);
             c.retireIfClosed(stream_id);
@@ -1982,10 +2002,17 @@ pub const Connection = struct {
                 // the flag) is the flow-control loop working, and a long
                 // download — where the peer sends nothing but WINDOW_UPDATEs
                 // for minutes — must not be mistaken for a flood. A grant to
-                // a sender that has not sent anything since the last grant
-                // makes no progress and is charged like its siblings. A
-                // grant to a CLOSED stream can never be spent at all, so it
-                // is never progress.
+                // a CLOSED stream can never be spent, so it is never
+                // progress.
+                //
+                // Not progress is not yet a flood: a peer may give back each
+                // small frame by itself, and it does so in one burst when it
+                // discards what was on its way to a stream it closed. So a
+                // grant that the DATA we sent accounts for is free, and only
+                // one beyond that is charged like its siblings. (Until
+                // 2027-01-02 every grant but the first was charged; a client
+                // that closed a tunnel with 1025 small packets in flight
+                // lost the connection.)
                 var replenishes_spent_credit = false;
                 if (wu.stream_id == 0) {
                     c.conn_send_window += wu.increment;
@@ -2002,10 +2029,12 @@ pub const Connection = struct {
                 } else if (!c.everExisted(wu.stream_id)) {
                     return c.fail(.connection, wu.stream_id, error.ProtocolError); // idle
                 } // closed and retired: same grace, same lack of progress
+                const due = c.window_updates_due != 0;
+                c.window_updates_due -|= 1;
                 if (replenishes_spent_credit) {
                     c.data_sent_since_window_update = false;
                     c.unproductive_frames = 0;
-                } else {
+                } else if (!due) {
                     try c.noteUnproductive();
                 }
                 try events.append(c.gpa, .{ .window_update = .{
@@ -3518,6 +3547,7 @@ fn expectSameData(a: *Connection, b: *Connection, sid: u31, data: []const u8, en
     try testing.expectEqualSlices(u8, list.items, aw.written());
     try testing.expectEqual(a.conn_send_window, b.conn_send_window);
     try testing.expectEqual(a.data_sent_since_window_update, b.data_sent_since_window_update);
+    try testing.expectEqual(a.window_updates_due, b.window_updates_due);
     const sa = a.stream(sid);
     const sb = b.stream(sid);
     try testing.expectEqual(sa == null, sb == null);
@@ -3953,9 +3983,66 @@ test "connection: a real download's WINDOW_UPDATE stream is NOT a flood — repl
         try conn.recv(wire.items, &out, &events);
         try testing.expectEqual(@as(?Violation, null), conn.violation);
     }
-    // The second grant of each pair had no freshly-spent credit behind it,
-    // so the budget sits at 1, not 0 — and never accumulates.
-    try testing.expectEqual(@as(u32, 1), conn.unproductive_frames);
+    // The second grant of each pair is no progress, but the DATA accounts for it.
+    try testing.expectEqual(@as(u32, 0), conn.unproductive_frames);
+}
+
+test "connection: one WINDOW_UPDATE for each small DATA frame is NOT a flood, also in one burst and after the stream is over" {
+    const gpa = testing.allocator;
+    const Burst = struct {
+        /// 40 DATA frames of 10 octets go out, then the peer, which reset the
+        /// stream where `reset`, answers with `grants` WINDOW_UPDATEs for `sid`.
+        fn run(reset: bool, sid: u31, grants: usize) !struct { ?Violation, u32 } {
+            var conn = try testServerWith(.{ .max_unproductive_frames = 4 });
+            defer conn.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            var events: std.ArrayList(Event) = .empty;
+            defer freeEvents(&events);
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            try encodeHeaders(gpa, &wire, 1, &.{0x82}, .{ .end_stream = true });
+            try conn.recv(wire.items, &out, &events);
+            try conn.sendHeaders(&out, 1, &.{.{ .name = ":status", .value = "200" }}, false);
+            for (0..40) |_| try conn.sendData(&out, 1, "0123456789", false);
+
+            wire.clearRetainingCapacity();
+            if (reset) try encodeRstStream(gpa, &wire, 1, .cancel);
+            for (0..grants) |_| try encodeWindowUpdate(gpa, &wire, sid, 10);
+            conn.recv(wire.items, &out, &events) catch |err| {
+                try testing.expectEqual(error.EnhanceYourCalm, err);
+                try testing.expect(conn.violation != null);
+            };
+            return .{ conn.violation, conn.unproductive_frames };
+        }
+    };
+    const allowed = 40 * window_updates_per_data_frame;
+    for ([_]bool{ false, true }) |reset| for ([_]u31{ 0, 1 }) |sid| {
+        // One for each frame, and all that the 40 frames account for.
+        for ([_]usize{ 40, allowed }) |n| {
+            const violation, const burnt = try Burst.run(reset, sid, n);
+            try testing.expectEqual(@as(?Violation, null), violation);
+            try testing.expectEqual(@as(u32, 0), burnt);
+        }
+        // Beyond that each one burns the budget, and the fifth ends it.
+        const at_limit, const burnt = try Burst.run(reset, sid, allowed + 4);
+        try testing.expectEqual(@as(?Violation, null), at_limit);
+        try testing.expectEqual(@as(u32, 4), burnt);
+        const over, _ = try Burst.run(reset, sid, allowed + 5);
+        try testing.expect(over.?.scope == .connection);
+    };
+}
+
+test "windowUpdatesFor: by the frame, by 16 KiB in a large one, and none for an empty one" {
+    const k = window_updates_per_data_frame;
+    try testing.expectEqual(@as(u32, 0), windowUpdatesFor(0, 16384));
+    try testing.expectEqual(@as(u32, k), windowUpdatesFor(1, 16384));
+    try testing.expectEqual(@as(u32, k), windowUpdatesFor(16384, 16384));
+    try testing.expectEqual(@as(u32, 2 * k), windowUpdatesFor(16385, 16384));
+    try testing.expectEqual(@as(u32, 4 * k), windowUpdatesFor(65536, 1 << 20));
+    try testing.expectEqual(@as(u32, 3 * k), windowUpdatesFor(300, 100));
+    if (@sizeOf(usize) == 8)
+        try testing.expectEqual(@as(u32, std.math.maxInt(u32)), windowUpdatesFor(1 << 50, 16384));
 }
 
 /// WINDOW_UPDATE frames in `octets`, for the connection and for a stream.

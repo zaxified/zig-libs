@@ -16,10 +16,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   to be sent, as it is for tunnels without a handler. A session of `mux` of your own may offer the hook from the tasks of
   handlers with one optional declaration, `tellDetached`. From `LeftTunnel.on_data` `Detached` may be used for the same connection only,
   and without a lock of your own (`mux.Gate.inOnData`).
-- **2027-01-02** — **FIX (server, HTTP/2 with a dispatcher):** once the client has said GOAWAY, the connection ends with its last stream
+- **2027-01-02** — **BEHAVIOURAL, FIX (server, HTTP/2 with a dispatcher):** once the client has said GOAWAY, the connection ends with its last stream
   also when that ends in a handler's task, as it did after a GOAWAY of ours. It waited for another frame of the client, or for the
   read timeout. The client hears our GOAWAY(NO_ERROR) before that end, also where it closed its side meanwhile. **ADDITIVE:** `h2_server.Options.end_read` and `end_read_ctx`, which end the read under way where the transport is
   the caller's own (`h2_server.serveStream`); without them such a connection waits as before.
+- **2027-01-02** — **FIX (server, HTTP/2 over a socket):** a connection that ends with its last stream after a GOAWAY of either side closes
+  only when the client has taken all that was written (Linux; given up after 5 s without progress, 30 s in all). It closed at
+  once with its receive side shut down, so a client that still sent something (credit, the answer to a PING) was answered with a
+  reset and lost the tail of its last response.
+- **2027-01-02** — **FIX:** an HTTP/2 connection is no longer ended as flooded because the peer gives back each small DATA frame
+  by itself. Of the WINDOW_UPDATEs that followed one send only the first was no charge, so a client that closed a tunnel
+  with more than 1024 small packets on their way to it, and returned the credit of each, lost the connection
+  (`error.EnhanceYourCalm` here, `error.RequestLost` or a failed read there). Ten for each DATA frame sent are free now, of a
+  frame larger than 16 KiB ten for each 16 KiB (the default of Envoy); what is beyond that counts as before.
+  **ADDITIVE:** `h2.window_updates_per_data_frame`, `h2.Connection.window_updates_due`.
 - **2027-01-01** — **FIX:** an HTTP/2 connection remembers the last 128 streams it reset (it was 32), so that the 100 a
   server allows at once by default can all be given up together. Of more than 32, the frames still on their way came
   out as stream errors, and a hundred of those ended the connection. A connection is about 1 KB larger for it.

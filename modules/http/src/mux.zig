@@ -500,7 +500,8 @@ pub const Gate = struct {
 
     /// The caller is inside `LeftTunnel.on_data` of this connection, so the lock is his already. Asked without the
     /// lock: whoever else is in there has another id, and his own a thread reads as it wrote it. (Tasks that share a
-    /// thread have one id. `on_data` waits for nothing, so none of the others runs meanwhile.)
+    /// thread have one id. `on_data` waits for nothing, so none of the others runs meanwhile, but in `Dispatcher.spawn`,
+    /// for which a session takes the id out.)
     pub fn inOnData(g: *const Gate) bool {
         if (builtin.single_threaded) return false;
         return g.hooked.load(.monotonic) == std.Thread.getCurrentId();
