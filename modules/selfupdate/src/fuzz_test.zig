@@ -11,6 +11,9 @@
 //!     never `BadSignature`, never a panic;
 //!   - the signature of another key, or damage to the signature file: refused, or (a changed
 //!     untrusted comment) the same manifest as before;
+//!   - `verifyBoth` over a manifest signed by minisign 2.0.1 (signing here would take a second per
+//!     run), the first signature fresh: accepted as it is; with the second signature damaged, or the
+//!     two handed over in any other combination, refused or the same manifest;
 //!   - no leak: everything verify allocates comes from the arena over the passed allocator.
 //!
 //! Harness `selfupdate-download`: a payload (text, random or zeros), stored as it is or as one to three
@@ -26,9 +29,10 @@ const testkit = @import("testkit");
 const minisign = @import("minisign");
 const zstd = @import("zstd");
 const selfupdate = @import("root.zig");
+const second = @import("second_vectors.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { accepted, bad_signature, bad_manifest };
+const Label = enum { accepted, bad_signature, bad_manifest, both_accepted, both_refused };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -105,7 +109,7 @@ pub fn fuzzVerify(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     const text = try manifestText(S, src, a, &m);
     const sig = try selfupdate.signManifest(a, &key, text, "shop 1.4.0");
 
-    switch (src.index(6)) {
+    switch (src.index(7)) {
         0 => {
             const got = try selfupdate.verify(a, &keys, text, sig);
             if (!same(got, m) or !std.mem.eql(u8, got.notes, m.notes)) return error.ManifestChanged;
@@ -150,6 +154,32 @@ pub fn fuzzVerify(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             } else |err| {
                 if (err != error.BadSignature) return err;
                 mark(.bad_signature);
+            }
+        },
+        5 => {
+            const kind = src.index(5);
+            const keys_pq = [_]minisign.RawPublicKey{try minisign.slh.parsePublicKeyBase64(if (kind == 4) second.pub_b else second.pub_a)};
+            const own = try selfupdate.signManifest(a, &key, second.manifest, "x");
+            const first: []const u8 = if (kind == 1) second.signature else own;
+            const other: []const u8 = switch (kind) {
+                0, 4 => second.signature,
+                1 => if (src.index(2) == 0) second.signature else own,
+                2 => canned[src.index(canned.len)],
+                else => try damage(S, src, a, second.signature),
+            };
+            if (selfupdate.verifyBoth(a, &keys, &keys_pq, second.manifest, first, other)) |got| {
+                if (kind != 0 and kind != 3) return error.UnsignedAccepted;
+                // only the untrusted comment may differ
+                const was = try minisign.slh.parseSignatureFile(second.signature);
+                const is = try minisign.slh.parseSignatureFile(other);
+                if (!std.mem.eql(u8, &was.signature.toBytes(), &is.signature.toBytes()) or
+                    !std.mem.eql(u8, was.trusted_comment, is.trusted_comment)) return error.DamagedSignatureAccepted;
+                if (!std.mem.eql(u8, got.version, "2.0.0")) return error.ManifestChanged;
+                mark(.both_accepted);
+            } else |err| {
+                if (err != error.BadSignature) return err;
+                if (kind == 0) return error.GoodSignatureRefused;
+                mark(.both_refused);
             }
         },
         else => {

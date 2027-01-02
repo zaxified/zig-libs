@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — **ADDITIVE:** a second, post-quantum signature (SLH-DSA, the format of minisign 2.0) in
+  `manifest.json.minisig2`. `Options.public_keys_pq` (default empty: nothing changes, the file is not asked for); not empty,
+  a release needs both signatures, and a missing second one is `BadSignature`. New `publishBoth`, `verifyBoth`,
+  `signManifestPq`, `signature_pq_name`, `max_signature_pq`. `PublishError` gets `SecondKeyNeeded` (`publish` into a
+  directory that has a second signature): an exhaustive `switch` over it needs the new arm.
 - **2026-12-25** — **FIX:** a cancel arriving while `begin` brought the previous version back was swallowed, and the bad version, already marked and no longer pending, stayed for good. The rollback now completes and the request stays pending.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the file operations inside the swap are private to their file.
 - **2026-12-23** — **Fix:** a FIFO among the source files is `Unreachable` instead of blocking; a version whose manifest lied is marked bad even when the store after the swap failed; the downloaded part is renamed under its lock; state and swap renames are synced to the directory; a cancellation during `install` or `confirm` stays pending instead of being swallowed.
