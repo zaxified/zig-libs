@@ -735,7 +735,8 @@ the record layer, ticket handling and the decrypted ECH inner hello under tainte
 second-hello check too (`helloDigest`, +75 contexts on 2026-11-21): branches on the decrypted inner hello's
 extension types and lengths, the client's plaintext the server parses anyway, not key material. The
 search for a hybrid among its key shares (`prefer_hybrid`) added 3 of the same kind on 2026-12-26, and hashing with
-`sha2` 37 on 2026-12-28 (32 on the x86_64 baseline): its `update` and `final` on the length of that hello.
+`sha2` 37 on 2026-12-28 (32 on the x86_64 baseline): its `update` and `final` on the length of that hello. The search
+for a P-384 share (`prefer_p384`, 2027-01-02) added 2, on the group ids of that hello.
 
 Dead stack (`CONVENTIONS.md` §2.1.1): secrets in by `*const`, key state held in the caller's
 `Protection`, wiped by `Protection.wipe`. `init` / `initKeyIv` run under a 1 KiB burn (their

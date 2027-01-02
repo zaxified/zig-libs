@@ -1733,7 +1733,9 @@ tlsserver	ReleaseFast	ticket	1	82	c54f37698ec40c0d	915935a402728fb8
 # under the transcript and `helloDigest`. Every context that is new is in `sha2` `update` / `final`, or in the `memset` /
 # `memcpy` they call, and branches on the LENGTH of the decrypted inner hello, where std's `update` / `final` did
 # before. None is on a key; hs / app / load unchanged.
-tlsserver	ReleaseFast	ech	1	496	c54f37698ec40c0d	c257fcbb1b68d8df
+# 2027-01-02 -- ech 496 -> 498 (cpu=x86_64 477 -> 479), read by --stacks on both commits: `chooseGroup` / `enabledShare` look for a
+# P-384 share among the key shares of the decrypted inner hello (`prefer_p384`): group ids, the client's plaintext.
+tlsserver	ReleaseFast	ech	1	498	c54f37698ec40c0d	c257fcbb1b68d8df
 # 2026-12-13: load, CertKeyPair.fromPem of PEM keys (see ssh ecload): per curve keycodec's three scans that are
 # false on every base64 character (row keycodec pem), its scalar range verdict, the key-to-leaf compare of public
 # keys and its result; P-256's identity verdict. The same on x86_64.
@@ -2749,7 +2751,7 @@ tlsclient	ReleaseFast	cv	1	23	564f4fa98d6c29e1	a92e71f50313cf2b	cpu=x86_64
 # printed result differs because without AES instructions the ClientHello lists ChaCha20-Poly1305 first.
 tlsclient	ReleaseFast	quic	1	5	7d35770eff83c6e7	3e455e7766f2856c	cpu=x86_64
 tlsserver	ReleaseFast	hs	1	22	c54f37698ec40c0d	18b712e147be54c3	cpu=x86_64
-tlsserver	ReleaseFast	ech	1	477	c54f37698ec40c0d	c257fcbb1b68d8df	cpu=x86_64
+tlsserver	ReleaseFast	ech	1	479	c54f37698ec40c0d	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	c5614de4129d4449	40f18e84501394fa	cpu=x86_64
 wireguard	ReleaseFast	tunnel	1	14	c5614de4129d4449	8f458611fc103bea	cpu=x86_64
 tls13	ReleaseFast	x25519_shared	1	1	1d7c47fe8e8f3eab	d94c3e5680258153	cpu=x86_64
