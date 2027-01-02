@@ -223,6 +223,10 @@ decoded struct; bad query param → 400).
 
 ## Backlog / deferred
 
+- **Bounds for `parseQueryLeaky`** (2027-01-02, a consumer's request). Every field looks through every pair, and
+  nothing bounds their number (30 000 empty pairs fit into 64 KiB); of a name that comes twice the first counts, and it cannot be
+  refused. Until then count the pairs before the call. Wanted: `Limits.max_query_pairs` with a default that is safe (PHP
+  and Express take 1000), and an option to refuse a name that comes twice. The bound is BEHAVIOURAL. Size: S.
 - *BOUNCED (waits-external):* **`cidrv4` with host bits set.** Waits for the go-playground release that has it. go-playground accepts `10.0.0.1/8` since commit a2209a974 (#1741, 2026-12-21,
   unreleased at v10.30.6); ours requires a network address, as go did before. Decided by the
   owner 2026-12-26: follow once it is released. BEHAVIOURAL. Size S.

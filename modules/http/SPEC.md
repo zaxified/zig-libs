@@ -1825,6 +1825,11 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **`conditional.evaluate` does not know QUERY** (2027-01-02, a consumer's request; read in the code). A matching
+  `If-None-Match` is 304 for GET and HEAD and 412 for every other method, `Method.query` included, and
+  `If-Modified-Since` is not looked at for it. RFC 10008 (section 2.6, appendix A.5) answers a conditional QUERY as the GET of its equivalent
+  resource. Until then pass `.get` for a QUERY. Wanted: QUERY beside GET and HEAD in steps 3 and 4, and the same for
+  ranges (section 2.8). BEHAVIOURAL. Size: S.
 - **`PeerWatch` cannot watch an HTTP/2 request served without a dispatcher** (2026-12-31, exposure audit; the
   audit's first wording, "a handler cannot ask whether its client is still there", was wrong: `PeerWatch` and `Hold`
   answer it on HTTP/1.1 over a socket and on HTTP/2 with `h2_dispatcher`). Sequentially the connection's own task

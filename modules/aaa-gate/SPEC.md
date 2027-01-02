@@ -207,7 +207,10 @@ line; that line is authoritative.
 
 ## Backlog / deferred
 
-None open.
+- **Which entry matched** (2027-01-02, a consumer's request). `verifyApiKey` and `verifyBasic` answer with a `Verdict`
+  only, so a caller that has scopes, a quota or a log for each of its clients has to look the key up once more itself. Wanted:
+  entries with an id, and the id of the one that matched in the result, without a time that tells which ids exist (every entry
+  is compared, in constant time, whether one matched or not). ADDITIVE. Size: M.
 
 ## Anchoring
 
