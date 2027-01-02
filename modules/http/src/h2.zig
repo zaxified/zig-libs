@@ -4045,6 +4045,26 @@ test "windowUpdatesFor: by the frame, by 16 KiB in a large one, and none for an 
         try testing.expectEqual(@as(u32, std.math.maxInt(u32)), windowUpdatesFor(1 << 50, 16384));
 }
 
+test "connection: one send in several frames accounts for the WINDOW_UPDATEs of each of them" {
+    const gpa = testing.allocator;
+    var conn = try testServerWith(.{});
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try encodeHeaders(gpa, &wire, 1, &.{0x82}, .{ .end_stream = true });
+    try conn.recv(wire.items, &out, &events);
+    try conn.sendHeaders(&out, 1, &.{.{ .name = ":status", .value = "200" }}, false);
+    const body: [40_000]u8 = @splat('x');
+    try conn.sendData(&out, 1, &body, false); // 16384, 16384 and 7232
+    try testing.expectEqual(@as(u32, 3 * window_updates_per_data_frame), conn.window_updates_due);
+    try conn.sendData(&out, 1, "", true);
+    try testing.expectEqual(@as(u32, 3 * window_updates_per_data_frame), conn.window_updates_due);
+}
+
 /// WINDOW_UPDATE frames in `octets`, for the connection and for a stream.
 fn windowUpdates(octets: []const u8) [2]u32 {
     var n: [2]u32 = @splat(0);
