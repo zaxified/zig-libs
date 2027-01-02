@@ -2435,7 +2435,7 @@ fn bothRelease(t: *Trial) !void {
     try publishBoth(t, .{ .userdata = io.userdata, .vtable = &Shared.vtable }, &try keyPq(), "1.1.0");
     Shared.key = t.key;
     var files: [3][]const u8 = undefined;
-    for (names, &files) |name, *text| text.* = try std.heap.page_allocator.dupe(u8, try t.read(name));
+    for (names, &files) |name, *text| text.* = try std.heap.page_allocator.dupe(u8, try t.read(name)); // global-alloc-ok: shared by all tests of the process; testing.allocator would report it in the one that made it
     Shared.files = files;
 }
 
