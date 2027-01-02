@@ -378,7 +378,7 @@ pub const RouteExtra = struct {
     /// for a status, the derived one included, is
     /// `error.DuplicateResponseContent`.
     response_streams: []const ResponseStream = &.{},
-    /// The `operationId`,replacing the derived `<method>_<path>` one
+    /// The `operationId`, replacing the derived `<method>_<path>` one
     /// (FastAPI's `operation_id`, utoipa's `operation_id`). Derived ids of
     /// other routes step around it (`_2` ...); two routes given the same id
     /// fail the build's self-check (`error.DuplicateOperationId`).
