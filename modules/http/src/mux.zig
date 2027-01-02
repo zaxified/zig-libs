@@ -86,8 +86,8 @@ pub const Detached = struct {
     /// round of pushes is done. `error.StreamGone` means the stream is dead,
     /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
     /// to retire it. `error.Overloaded`: not taken either, for a reason that no
-    /// event tells the end of (more octets than the peer, or this side, ever gave
-    /// room for at once; memory; nobody to send it): send less, try again later, or
+    /// event tells the end of (more octets than the protocol, or this side, can
+    /// have room for at once; memory; nobody to send it): send less, try again later, or
     /// close the stream. `WouldBlock` has an event, but a peer may keep a stream
     /// without room for ever: a time limit for that is the embedder's.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {

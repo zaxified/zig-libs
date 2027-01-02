@@ -993,10 +993,10 @@ const h2_detached_beside = struct {
         const s = t.s;
         const open = s.openResponseWide(id) orelse return error.StreamGone;
         if (bytes.len == 0) return;
-        const most = s.mostEver(open);
         if (bytes.len > s.pushRoom(open)) {
-            // A push of as much would wait for a `room` that may never be.
-            if (bytes.len > most) return error.Overloaded;
+            // No client can ever give room for as much at once (§6.9.1). Less it may, however
+            // little it gave so far.
+            if (bytes.len > h2.max_window_size) return error.Overloaded;
             open.wanted = bytes.len;
             return error.WouldBlock;
         }
@@ -1108,8 +1108,6 @@ const Session = struct {
     /// The response that is being told of `room`: until the hook returns no other one
     /// takes it.
     offered: ?u31 = null,
-    /// The largest window the client gave the connection (`mostEver`).
-    most_conn: i64 = h2.default_initial_window_size,
     /// The connection's task is at a batch of the peer's (`pump`). It asks by
     /// itself afterwards whether the connection is over.
     taking: bool = false,
@@ -1170,8 +1168,6 @@ const Session = struct {
         over: bool = false,
         /// Octets of the last push there was no room for, until `room` is told.
         wanted: usize = 0,
-        /// The largest send window its stream was seen with.
-        most: i64 = 0,
     };
 
     const Fault = struct { kind: Server.ErrorKind, err: anyerror };
@@ -1830,14 +1826,6 @@ const Session = struct {
         return false;
     }
 
-    /// The most a push for `open` could have had at any time so far: what the client
-    /// gives a stream at first, or has given this one, and the same for the
-    /// connection. **Caller holds the lock.**
-    fn mostEver(s: *Session, open: *OpenResponse) usize {
-        if (s.conn.stream(open.id)) |st| open.most = @max(open.most, st.send_window);
-        return @intCast(@min(@max(open.most, s.conn.remote_settings.initial_window_size), s.most_conn));
-    }
-
     /// It takes nothing more. `gone` is to be told. **Caller holds the lock.**
     fn retireOpen(s: *Session, open: *OpenResponse) void {
         open.over = true;
@@ -1960,10 +1948,7 @@ const Session = struct {
         defer s.gate.announce();
         s.stopClocks();
         s.taking = true;
-        defer {
-            s.taking = false;
-            s.most_conn = @max(s.most_conn, s.conn.conn_send_window);
-        }
+        defer s.taking = false;
         if (s.opts.waits) |w| w.heard.store(w.heard.raw +% 1, .monotonic);
         const bytes = s.in.buffered();
         var chunk: []const u8 = bytes;

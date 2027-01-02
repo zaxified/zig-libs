@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2027-01-02** — **BEHAVIOURAL (server, HTTP/2, responses left open beside a dispatcher):** `Detached.push` says
+  `error.WouldBlock`, and `room` follows, for every length the client could still give room for. It said `error.Overloaded`, with no `room`, for
+  one longer than any window the client had given so far, so a client that begins with a window of 0 and gives credit by and
+  by lost its stream to an embedder that closes on that. `Overloaded` is now for more than 2^31 - 1 octets at once, for memory and for a full
+  dispatcher.
 - **2027-01-02** — **BEHAVIOURAL (server):** `on_error` says why a request was refused. `ErrorKind.request_refused` comes with a name of
   the new closed set `Server.RefusedError` (`error.BadTarget`, `error.HostMismatch`, `error.MalformedTrailers` …, each documented there)
   over HTTP/1.1, HTTP/2 and HTTP/3, where `err` was null before: **a hook that took `err == null` for "refused" has to look at `kind`**.

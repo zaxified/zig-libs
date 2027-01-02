@@ -550,45 +550,44 @@ test "detached: a stream without window is refused and told of room once there i
     try app.hub.expectRight();
 }
 
-test "detached: a push longer than any window the client gave is not one to wait with" {
+test "detached: a push longer than any window the client gave waits for room, and one longer than it can ever give does not" {
     var app: App = .{};
     var r: Rig = undefined;
-    try start(&r, &app, .{ .window = 10 });
+    // No credit for any stream at first.
+    try start(&r, &app, .{ .window = 0 });
     defer stop(&r, &app);
     const a = try open(&r, &app);
-    try testing.expectError(error.Overloaded, app.hub.push(a, 11));
-    try app.hub.push(a, 10);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 10));
-    try testing.expectError(error.Overloaded, app.hub.push(a, 11));
-    // One that gives its streams more by and by has shown that there may be more.
-    try r.conn.sendWindowUpdate(&r.wire, a, 1000);
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 11));
+    // (Nobody reads it: there is one octet.)
+    const octet: [1]u8 = .{'x'};
+    const above = @as([*]const u8, &octet)[0 .. h2.max_window_size + 1];
+    try testing.expectError(error.Overloaded, app.hub.get(a).d.push(a, above));
+    // The refused one still waits for its room.
+    try r.conn.sendWindowUpdate(&r.wire, a, 10);
+    try ping(&r);
+    try testing.expectEqual(0, app.hub.get(a).rooms);
+    try r.conn.sendWindowUpdate(&r.wire, a, 1);
     try ping(&r);
     try app.hub.untilRooms(a, 1);
-    try testing.expectError(error.Overloaded, app.hub.push(a, 1001));
-    try app.hub.push(a, 990);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 1000));
-    try testing.expectError(error.Overloaded, app.hub.push(a, 1001));
-    try receiveOctets(&r, a, 1000);
-    try r.conn.sendWindowUpdate(&r.wire, a, 990);
+    try app.hub.push(a, 11);
+    try receiveOctets(&r, a, 11);
+    // One that gives its streams more by its settings.
+    try testing.expectError(error.WouldBlock, app.hub.push(a, 3000));
+    try h2.encodeSettings(testing.allocator, &r.wire, .{ .initial_window_size = 3000 });
+    r.conn.streams.getPtr(a).?.recv_window += 3000; // (`conn` was not told)
     try ping(&r);
     try app.hub.untilRooms(a, 2);
-    try app.hub.push(a, 1000);
-    try receiveOctets(&r, a, 2000);
-    // And by its settings.
-    try h2.encodeSettings(testing.allocator, &r.wire, .{ .initial_window_size = 3000 });
-    try ping(&r);
-    try testing.expectError(error.WouldBlock, app.hub.push(a, 3000)); // it has 2990 now
-    try testing.expectError(error.Overloaded, app.hub.push(a, 3001));
-    // The window of the connection is such a bound as well: 2000 of its 65535 are used.
+    try app.hub.push(a, 3000);
+    try receiveOctets(&r, a, 3011);
+    // The same for the window of the connection: 3011 of its 65,535 are used.
     const b = try open(&r, &app);
     try r.conn.sendWindowUpdate(&r.wire, b, 1 << 20);
     try ping(&r);
-    try testing.expectError(error.Overloaded, app.hub.push(b, 65_536));
+    try testing.expectError(error.WouldBlock, app.hub.push(b, 150_000));
     try r.conn.sendWindowUpdate(&r.wire, 0, 100_000);
     try ping(&r);
+    try app.hub.untilRooms(b, 1);
     try app.hub.push(b, 150_000);
-    try testing.expectError(error.WouldBlock, app.hub.push(b, 163_535));
-    try testing.expectError(error.Overloaded, app.hub.push(b, 163_536));
     try receiveOctets(&r, b, 150_000);
     try app.hub.expectRight();
 }

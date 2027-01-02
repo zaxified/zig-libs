@@ -867,7 +867,8 @@ and of the answer only `max_bytes` is used.
   d.flush() catch {};
   ```
 
-  `Overloaded` is a push longer than the client ever gave room for, or no memory or task to send it: no `room` follows. **Stop in
+  `Overloaded` is a push longer than any window of HTTP/2 (2^31 - 1 octets), or no memory or task to send it: no `room` follows. A
+  client may give no room for ever, so set a limit to how long you wait for `room`, and close. **Stop in
   `gone` what you started for a response**: a client that opens and resets them is bounded by its number of streams only.
   `connectionOf` is an address that a later connection uses again: drop what you noted for a connection when its `serveStream`
   has returned. **From `LeftTunnel.on_data`** push only to responses of the same connection, and without your lock, since the

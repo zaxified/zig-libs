@@ -792,7 +792,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | no push is inside a session that is gone: as for tunnels, the embedder's lock is around its pushes and `gone` takes it. At the end every response is over first, then told, and only then the handlers are waited for; one that detaches after that is refused | `loseDetached`, `detach` | `the connection is cut while others push…`, `the end of the connection is told at once…` |
   | a push takes all or nothing: never more than the client's windows, nor what would bring the octets staged for the connection over 128 KiB (one push is taken whole with nothing staged). Refused, it notes its length, and `room` comes when that much fits. Several that wait get their turns | `pushRoom`, `tellNext` | `a stream without window is refused…`, `what waits for a client that reads nothing…`, `room that several wait for…` |
   | pushes that never stop keep nothing from the others: the carrier goes once around what is to be told after each batch, and while a response waits only for less to be staged, no other push adds to it (`WouldBlock`, and `room` in its turn). That holds while a batch is on its way too, where nothing is staged for a moment, and the room that one is told of is its own until the hook returns | `carryLeft`, `keptFor`, `offered` | `one that is pushed to without a pause…`, `room is kept for the one that waits…`, `while one waits for less to be staged…` |
-  | a push longer than the client ever gave room for at once, for the stream or the connection, is `Overloaded` and not `WouldBlock`: its `room` might never come. `http3` answers so above its staging limits | `mostEver` | `a push longer than any window…` |
+  | a push longer than the largest window there is (2^31 - 1 octets) is `Overloaded`; any other that does not fit is `WouldBlock`, however little the client gave so far, and its `room` comes when that much fits. A client may never give it: how long to wait is the embedder's. `http3` says `Overloaded` above its staging limits | `h2_detached_beside.push` | `a push longer than any window…` |
   | `Detached` works from inside `LeftTunnel.on_data` of the same connection, where the gate is the caller's already: the thread in there is noted, and its calls neither take the gate nor let it go. The note is taken out around `Dispatcher.spawn`, where a fiber of the same thread may run | `Gate.inOnData`, `h2_detached_beside.Turn`, `callCarrier` | `a tunnel pushes to the responses beside it…` |
   | after a GOAWAY of either side the last stream to end, a response left open or a handler's, ends the connection without another word of the client, and the client hears our GOAWAY. Over a transport of the caller's own that takes `Options.end_read` | `publishIdle`, `wakeOwner`, `run` | `the peer's GOAWAY…` (three) |
   | a connection ended so closes when the client has taken what was written (Linux; 5 s without progress, 30 s in all): its receive side is shut down, and a FIN before that turns the client's next octets into a reset that drops the tail of the answer | `Server.awaitTaken` | `a client that says GOAWAY, reads slowly…` |
@@ -807,8 +807,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   connection's own). A dispatcher that is full for long delays the `gone` of a stream closed on a connection where nothing else
   happens. `Server.Options` has no field for the hook: it is for who serves a connection with `h2_server.serveStream`.
   Who is told of `room` and pushes only after the hook has returned may find it taken, again and again where others push without a
-  pause: push from inside the hook. DATA of handlers and tunnels is not held back for a response that waits for the backlog, only pushes are. The largest window is
-  what was seen so far, so a client that widens its windows by and by may be told `Overloaded` for a length it would take later.
+  pause: push from inside the hook. DATA of handlers and tunnels is not held back for a response that waits for the backlog, only pushes are.
   A client that resets such responses as fast as it opens them is bounded by the number of streams at once and in all, and by
   nothing else: what the embedder started for one it has to stop in `gone`.
 
@@ -1863,14 +1862,12 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   `gone`, so what the handler noted for the stream stays until the embedder drops all it has for that connection (when
   `serveStream` has returned). Wanted: one more `mux.DetachedEvent` tag, told once in place of `open`, by both protocols.
   Size: S.
-- **Three limits of a response left open beside a dispatcher** (2027-01-02, from the review before its merge; none loses
-  octets or ends a connection). (a) `push` says `Overloaded`, not `WouldBlock`, where the client has given the stream no credit at
-  all yet (`SETTINGS_INITIAL_WINDOW_SIZE` 0 and no WINDOW_UPDATE so far), or less than the push is long, and no `room` follows; an
-  embedder that closes on it ends the stream of a client that is only slow to give credit. (b) A response that is over counts
+- **Two limits of a response left open beside a dispatcher** (2027-01-02, from the review before its merge; neither loses
+  octets or ends a connection; (a), `Overloaded` for a client that is only slow to give credit, was closed the same day). (b) A response that is over counts
   against `max_concurrent_streams` until `gone` was told, so a client that resets one and opens another in the same flight,
   at the limit, is answered with REFUSED_STREAM, which it may retry. (c) Tunnels and handlers that keep the 128 KiB of what waits
   for the socket full leave no room to the responses left open, and no `room` is told meanwhile: they wait until the
-  others pause. Wanted: for (a) a bound that only says `Overloaded` above what the client could ever allow, for (b) the
+  others pause. Wanted: for (b) the
   count without those that are over, for (c) a turn for the one that waits, as handlers give each other. Size: S each.
 - **A read of an upgraded stream cannot be interrupted and resumed** (2026-12-29, a consumer's request). After
   `ResponseWriter.upgrade` on an extended CONNECT (HTTP/2, HTTP/3), `Request.upgraded(rw).reader` parks the handler
