@@ -100,6 +100,7 @@ const http = @import("root.zig");
 const h1 = @import("h1.zig");
 const helpers = @import("helpers.zig");
 const h2 = @import("h2.zig");
+const h2_client = @import("h2_client.zig");
 const h2s = @import("h2_server.zig");
 const gzip = @import("gzip.zig");
 const crc32 = @import("crc32");
@@ -2140,6 +2141,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 sum_phase = .head;
             }
             sum_requests = control.requests.load(.monotonic);
+            if (control.read_ended.load(.acquire)) awaitTaken(s.io, stream, taken_stall_ms, taken_max_ms);
             lingerClose(s.io, stream, &tr.reader);
             return;
         }
@@ -2245,6 +2247,92 @@ const max_linger_drain = 64 * 1024;
 /// unread-body drain.
 fn lingerClose(io: std.Io, stream: net.Stream, in: *Reader) void {
     return lingerFor(io, stream, in, max_linger_drain);
+}
+
+/// How long `awaitTaken` waits while the peer takes nothing, and in all
+/// (nginx lingers for up to 30 s, too).
+const taken_stall_ms = 5_000;
+const taken_max_ms = 30_000;
+
+/// For a connection whose read was ended by shutting the receive side down
+/// (`ConnControl.wakeRead`): `lingerClose` finds the end of the stream there and
+/// waits for nobody. Once our FIN is queued the kernel then answers whatever the
+/// peer still sends (credit, the answer to a PING) with a reset, and drops what
+/// the peer has not taken yet, the tail of the last response. So the FIN waits
+/// until all that was written is taken. Linux only: elsewhere the system does
+/// not say what is taken.
+fn awaitTaken(io: std.Io, stream: net.Stream, stall_ms: u32, max_ms: u32) void {
+    const nap_ms = 5;
+    var least: usize = std.math.maxInt(usize);
+    var still: u32 = 0;
+    for (0..max_ms / nap_ms) |_| {
+        const left = h2_client.unsentOctets(stream.socket) orelse return;
+        if (left == 0) return;
+        still = if (left < least) 0 else still + nap_ms;
+        if (still >= stall_ms) return;
+        least = @min(least, left);
+        io.sleep(.fromMilliseconds(nap_ms), .awake) catch return;
+    }
+}
+
+test "awaitTaken: waits while the peer takes something, not for one that takes nothing, and not for ever" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const any: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = any.listen(io, .{}) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer listener.deinit(io);
+    const peer = listener.socket.address.connect(io, .{ .mode = .stream }) catch |err|
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    defer peer.close(io);
+    const ours = try listener.accept(io);
+    defer ours.close(io);
+    const Since = struct {
+        fn ms(of: std.Io, start: std.Io.Timestamp) i64 {
+            return start.durationTo(std.Io.Clock.awake.now(of)).toMilliseconds();
+        }
+    };
+
+    // Nothing is on its way: no wait.
+    var start = std.Io.Clock.awake.now(io);
+    awaitTaken(io, ours, 60_000, 60_000);
+    try testing.expect(Since.ms(io, start) < 30_000);
+
+    // The peer reads nothing until its socket is full, and some stays with us.
+    const linux = std.os.linux;
+    const some: [4096]u8 = @splat('x');
+    while (true) {
+        const rc = linux.sendto(ours.socket.handle, &some, some.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .AGAIN => if (h2_client.unsentOctets(ours.socket).? != 0) break,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    start = std.Io.Clock.awake.now(io);
+    awaitTaken(io, ours, 200, 60_000); // takes nothing
+    var took = Since.ms(io, start);
+    try testing.expect(took >= 190 and took < 30_000);
+    start = std.Io.Clock.awake.now(io);
+    awaitTaken(io, ours, 60_000, 200); // in all
+    took = Since.ms(io, start);
+    try testing.expect(took >= 190 and took < 30_000);
+
+    // It reads, with pauses that together are longer than the wait for one that takes nothing.
+    const Reader_ = struct {
+        fn run(of: std.Io, s: net.Stream, left: *std.atomic.Value(bool)) void {
+            var buf: [65_536]u8 = undefined;
+            while (!left.load(.acquire)) {
+                _ = linux.recvfrom(s.socket.handle, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
+                of.sleep(.fromMilliseconds(20), .awake) catch return;
+            }
+        }
+    };
+    var left: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, Reader_.run, .{ io, peer, &left });
+    defer thread.join();
+    defer left.store(true, .release);
+    awaitTaken(io, ours, 2_000, 60_000);
+    try testing.expectEqual(0, h2_client.unsentOctets(ours.socket).?);
 }
 
 /// How long, and for how many octets, an HTTP/1.1 connection that ends with
@@ -2925,6 +3013,8 @@ pub const ConnControl = struct {
     /// `draining`, the shutdown sets `draining` and THEN claims `idle` — so
     /// one of the two always sees the other.
     state: std.atomic.Value(State) = .init(.active),
+    /// `wakeRead` has shut the receive side down.
+    read_ended: std.atomic.Value(bool) = .init(false),
     /// When the connection was accepted (`nowNs`), for `fresh_grace_ns`.
     accepted_ns: u64 = 0,
     /// HTTP/2 only: asks a quiet peer whether it is there, while WebSockets are
@@ -3001,6 +3091,7 @@ pub const ConnControl = struct {
     /// connection ends (an h2 worker whose response was `Connection: close`).
     /// The write side stays open for the GOAWAY and the responses in flight.
     pub fn wakeRead(c: *ConnControl) void {
+        c.read_ended.store(true, .release);
         c.stream.shutdown(c.server.io, .recv) catch {};
     }
 
@@ -5781,16 +5872,18 @@ pub const ResponseWriter = struct {
     /// Hand the response back to the embedder with its framing left OPEN —
     /// the handler returns, and the response is not ended.
     ///
-    /// On h2 (single task): the stream stays open past the handler and the
+    /// On h2: the stream stays open past the handler and the
     /// embedder pushes DATA on it through `h2_server.Detached` (no
-    /// END_STREAM until it closes the stream). On h1: the serve loop stops
+    /// END_STREAM until it closes the stream): inside
+    /// `h2_server.Options.on_detached_idle`, or with a dispatcher from any task
+    /// (`on_detached`, as on h3). Without that hook the flag is ignored and the
+    /// response finishes normally. On h1: the serve loop stops
     /// without writing the chunked terminator and reports `.close`; an
     /// embedder that detached on purpose keeps writing body bytes — framed
     /// as the response was (chunked, unless the handler declared otherwise)
     /// — and then closes the socket, while one that did not simply closes,
     /// so a stray detach degrades to a truncated-looking close rather than
-    /// a corrupted next response. The h2 dispatcher path ignores the flag
-    /// and finishes normally.
+    /// a corrupted next response.
     ///
     /// Over HTTP/2 and HTTP/3 the response has to have begun, or it ends. The
     /// request may still be arriving: what is left of it is thrown away.
@@ -5799,7 +5892,8 @@ pub const ResponseWriter = struct {
     /// every protocol: nothing may follow its head. So does one the handler
     /// has ended. `staysOpen` says it, after this call. Whoever pushes to such
     /// a stream gets `error.StreamGone` (`mux.Detached.push`), and the
-    /// `on_detached` of HTTP/3 never hears of it; on h1 the connection closes
+    /// `on_detached` hook never hears of it, nor of a stream that its client
+    /// reset before the handler returned; on h1 the connection closes
     /// behind the response.
     ///
     /// Nor does a compressed response stay open: the encoder is this writer's,

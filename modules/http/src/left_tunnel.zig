@@ -12,7 +12,9 @@ pub const LeftTunnel = struct {
     /// Octets of the client, in the order it sent them and cut anywhere; `bytes` lasts for the call. Called on the
     /// task that reads the connection (for what had come before, on the handler's, inside `leave`), one call at a
     /// time, **with the lock of the whole connection held**: take what is there and go, wait for nothing, and call
-    /// nothing of this tunnel but `reply`. The client's window is given back as the call returns, so what is not
+    /// nothing of this tunnel but `reply`. (`Detached` of the same connection may be called too, without a lock of
+    /// your own. For another connection, or where your own lock is needed, note the octets and publish them from
+    /// another task.) The client's window is given back as the call returns, so what is not
     /// taken here is lost: a tunnel that cannot keep up drops, or ends.
     on_data: *const fn (t: *LeftTunnel, bytes: []const u8) Next,
     /// The tunnel is over, and this is the last call for it: on the task of the connection or the handler's, without

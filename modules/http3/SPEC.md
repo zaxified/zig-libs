@@ -1628,6 +1628,11 @@ over a kernel's QUIC sockets has to answer these.
 
 ## Backlog / deferred
 
+- **Two tests of `max_memory` want a machine that is not crowded** (2027-01-02). With 12 copies side by side on two processors
+  "clients with half a head keep to the ceiling" fails almost every time and "clients whose requests wait keep to the ceiling" in
+  a few of a hundred runs (the same before and after the changes of that day): a worker that comes late finds more waiting than the bound of
+  the test allows for. In six whole suites side by side on four processors one failed. Wanted: a bound that follows from what the
+  workers had no turn to see, not from the clock. Size: S, tests only.
 - **A tunnel over HTTP/3 keeps its handler's thread** (2027-01-01). `http.Server`'s `Upgraded.leave` gives a tunnel
   over HTTP/2 to its connection, so that the handler returns and one task serves many; here it answers
   `error.Unsupported`, because this server's session of `http.mux` does not declare `stageLeft` and `unlockLeft`.
